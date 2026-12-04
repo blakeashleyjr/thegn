@@ -39,11 +39,13 @@ The destination is fixed for a provider API where shown; otherwise it comes
 from the configured URL, repository remote, provider, host, or local socket.
 Helper processes inherit the destination rules of their command or service.
 
-| Feature / operation | Client and destination | Trigger and address source |
+| Feature / operation | Client and destination | Trigger, normal idle bound, and unchanged-result cost |
 | --- | --- | --- |
-| Release check | `crates/thegn-host/src/update_notice.rs`; `api.github.com` | Stable builds check once per day unless `[update] check = false`. No redirect is followed. |
-| AI usage gauge | `crates/thegn-svc/src/usage.rs`; `api.anthropic.com` and `cloudcode-pa.googleapis.com` | The local gauge is enabled by default, but Claude and Antigravity OAuth requests need `[usage] allow_network = true` (off by default); `[usage] enabled = false` disables the gauge. No redirect is followed. |
-| GitHub PR and CI | `crates/thegn-svc/src/forge/native.rs` (GitHub GraphQL), `crates/thegn-svc/src/ci.rs`, `crates/thegn-svc/src/issue/`, plus `gh` / `glab` helpers | Refresh/poll uses the checkout's GitHub or configured provider origin and its existing credentials. Helpers may contact the provider using their own HTTP clients. |
+| Release check | `crates/thegn-host/src/update_notice.rs`; `api.github.com` | Stable builds make at most one successful check per 24 hours (one request per day); `[update] check = false` disables it. A failed check is retried on a later startup. The latest release tag is cached locally; the response is still downloaded and decoded on a due check. No redirect is followed. |
+| AI usage gauge | `crates/thegn-svc/src/usage.rs`; `api.anthropic.com` and `cloudcode-pa.googleapis.com` | The default poll is every 300 seconds (at most 12 gather passes per hour). Claude and Antigravity OAuth requests need `[usage] allow_network = true`; `[usage] enabled = false` disables gathering. A no-change response still costs one provider request per enabled network-backed account. No redirect is followed. |
+| GitHub PR feed | `crates/thegn-svc/src/forge/native.rs` (GitHub GraphQL), plus `gh` / `glab` helpers | The focused checkout's default safety tick is every 20 seconds, but the 30-second `[pr] ttl_secs` cache limits normal online refreshes to at most 120 passes per hour per checkout. The result is cached per worktree; repeated unchanged feeds still cost the provider call. The forge circuit breaker backs off after errors. |
+| CI run history | `crates/thegn-svc/src/ci.rs`, plus `gh` / `glab` helpers | The focused worktree is polled at the default 30-second `[ci] poll_interval_secs`, with a 30-second `[ci] ttl_secs` (up to 120 passes per hour per focused worktree). Results are cached by repository and branch, so sibling worktrees on that branch share freshness. An unchanged response still costs the provider call; failures back off up to five minutes. |
+| Issue tracker lists | `crates/thegn-svc/src/issue/` and configured tracker clients | The scheduled focused-repository refresh runs every 300 seconds (at most 12 passes per hour per configured account). Worktrees in one repository coalesce into one refresh; daemon account list results are memoized across repositories for one tick. An unchanged result still costs the provider list call. |
 | Git operations | system `git` helper | Fetch/push/clone use the remote URL and transport configured for that repository, including SSH hosts or credential helpers. Background fetch is controlled by `[git] auto_fetch`. |
 | Calendars | `crates/thegn-svc/src/calendar/`; configured CalDAV or ICS URL | Polls only configured accounts; the endpoint and any credentials come from each account. |
 | Inbox | `crates/thegn-svc/src/inbox/`; configured CalDAV, ICS, or IMAP URL; Todoist defaults to `api.todoist.com` | Fetches only configured inbox accounts. Todoist can override its base URL; IMAP uses configured host and port. |
@@ -61,6 +63,14 @@ sandbox, remote-pane, and provider connections. They are not a shared
 background reporting channel. This inventory names the transport call sites
 and explains which configured address supplies each destination; a provider's
 own helper may make additional requests under that provider's address rules.
+
+The refresh bounds above describe the default online idle schedule, not a
+hard cap when users lower configurable TTLs or poll intervals, explicitly
+request a refresh, or use provider helpers that make their own requests. These
+refresh clients do not currently send ETag or updated-at conditional requests;
+the documented unchanged-result costs are full refresh/list calls. Error
+backoff exists for CI and the forge; tracker list failures are retried on the
+next five-minute scheduled pass.
 
 The first-run trace used to show one TCP connect to the default MPD address
 (`127.0.0.1:6600`). That probe is gone: `[media] backend = "auto"` no longer
