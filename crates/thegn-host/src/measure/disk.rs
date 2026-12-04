@@ -160,6 +160,21 @@ fn active_walk_due(last_walk: i64, now: i64) -> bool {
     elapsed_at_least(Some(last_walk), now, ACTIVE_WALK_FLOOR_SECS)
 }
 
+/// Whether a changed active worktree should pay for a real size walk now.
+/// Watch signals may bypass the quiet-sentinel check, but they must not bypass
+/// the active-path floor: a save burst can otherwise start a full-tree walk
+/// every time the diff watcher's 500 ms debounce expires.
+fn active_should_walk(
+    cached_at: i64,
+    last_walk: i64,
+    now: i64,
+    quiet: bool,
+    changed: bool,
+) -> bool {
+    (cached_at <= 0 || active_walk_due(last_walk, now))
+        && should_walk(cached_at, last_walk, now, quiet, changed)
+}
+
 /// Claim a once-per-`period` slot recorded in `memo`.
 fn take_slot(memo: &Mutex<Option<i64>>, now: i64, period: i64) -> bool {
     let mut last = memo
@@ -352,28 +367,16 @@ pub(crate) fn spawn_scan(
             let last_walk = last_walk_at(path, cached_at);
             let quiet = thegn_core::disk::likely_unchanged_since(path, cached_at)
                 && cached_all.contains_key(path_s.as_str());
-            if !should_walk(
-                cached_at,
-                last_walk,
-                now,
-                quiet,
-                trigger == RoundTrigger::Watch,
-            ) && let Some(&(total, target)) = cached_all.get(path_s.as_str())
+            let changed = trigger == RoundTrigger::Watch;
+            let walk = if active.as_deref() == Some(path_s.as_str()) {
+                active_should_walk(cached_at, last_walk, now, quiet, changed)
+            } else {
+                should_walk(cached_at, last_walk, now, quiet, changed)
+            };
+            if !walk && let Some(&(total, target)) = cached_all.get(path_s.as_str())
             {
                 // Re-stamp so the scheduler treats the row as fresh; without
                 // this it stays due forever and the round never idles.
-                let _ = db.put_worktree_disk(path_s, total, target); // best-effort: cache write: the DB is a cache
-                skipped += 1;
-                continue;
-            }
-            // ACTIVE WALK FLOOR. The on-screen worktree is the one being
-            // built in, so its sentinels move constantly; without a floor it
-            // would be `du`d on every 45 s TTL. Inside the floor, re-stamp it
-            // from cache exactly like a lazy skip.
-            if active.as_deref() == Some(path_s.as_str())
-                && !active_walk_due(last_walk, now)
-                && let Some(&(total, target)) = cached_all.get(path_s.as_str())
-            {
                 let _ = db.put_worktree_disk(path_s, total, target); // best-effort: cache write: the DB is a cache
                 skipped += 1;
                 continue;
@@ -1702,6 +1705,23 @@ mod generation_tests {
         assert!(active_walk_due(now - 120, now));
         assert!(active_walk_due(0, now), "never walked this process");
         assert!(!active_walk_due(now + 50, now), "a future stamp holds");
+    }
+
+    #[test]
+    fn active_watch_changes_respect_the_two_minute_walk_floor() {
+        let now = 1_000_000;
+        let cached_at = now - 30;
+        let last_walk = now - 30;
+
+        assert!(!active_should_walk(cached_at, last_walk, now, true, true));
+        assert!(active_should_walk(
+            cached_at,
+            last_walk,
+            last_walk + ACTIVE_WALK_FLOOR_SECS,
+            true,
+            true,
+        ));
+        assert!(active_should_walk(0, 0, now, true, true));
     }
 
     #[test]
