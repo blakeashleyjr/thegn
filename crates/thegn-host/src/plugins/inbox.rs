@@ -48,6 +48,7 @@ struct QueuedEvent {
     sequence: u64,
     key: Option<CoalesceKey>,
     bytes: usize,
+    wake_suppressed: bool,
 }
 
 #[derive(Default)]
@@ -61,6 +62,7 @@ struct InboxState {
     rejected_plugin_counts: HashMap<String, usize>,
     diagnostics: BTreeMap<String, PluginInboxCounts>,
     next_sequence: u64,
+    active_app: String,
 }
 
 #[derive(Default)]
@@ -69,6 +71,10 @@ pub(crate) struct PluginInbox {
 }
 
 impl PluginInbox {
+    pub(crate) fn set_active_app(&self, active_app: &str) {
+        lock(&self.state).active_app = active_app.to_owned();
+    }
+
     pub(crate) fn push(
         &self,
         plugin: String,
@@ -86,6 +92,8 @@ impl PluginInbox {
     ) -> (PushOutcome, bool) {
         let mut state = lock(&self.state);
         let was_empty = state.plugin_counts.get(&plugin).copied().unwrap_or(0) == 0;
+        let wake_suppressed = hidden_app_view(&state.active_app, &plugin, &event);
+        let has_wakeable = state.queue.iter().any(|queued| !queued.wake_suppressed);
         let key = coalesce_key(&plugin, session, &event);
         let bytes = event_bytes(&event);
         let mut replaced = false;
@@ -176,6 +184,7 @@ impl PluginInbox {
             sequence,
             key,
             bytes,
+            wake_suppressed,
         });
         *state.plugin_counts.entry(plugin.clone()).or_default() += 1;
         *state.plugin_bytes.entry(plugin.clone()).or_default() += bytes;
@@ -186,7 +195,7 @@ impl PluginInbox {
             } else {
                 PushOutcome::Queued
             },
-            is_exit || was_empty,
+            is_exit || (!wake_suppressed && (was_empty || !has_wakeable)),
         )
     }
 
@@ -231,6 +240,29 @@ impl PluginInbox {
     pub(crate) fn len(&self) -> usize {
         lock(&self.state).queue.len()
     }
+}
+
+fn hidden_app_view(active_app: &str, plugin: &str, event: &SessionEvent) -> bool {
+    let SessionEvent::Message(message) = event else {
+        return false;
+    };
+    if message.id.is_some() || message.method != "update" {
+        return false;
+    }
+    let Some(params) = message.params.as_object() else {
+        return false;
+    };
+    if params.get("focus").is_some() || params.get("focus_ticket").is_some() {
+        return false;
+    }
+    let Some(surface) = params.get("surface").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    if params.get("app").is_none() {
+        return false;
+    }
+    let contribution = surface.rsplit('/').next().unwrap_or(surface);
+    active_app != format!("plugin:{plugin}:{contribution}")
 }
 
 fn coalesce_key(plugin: &str, session: SessionGen, event: &SessionEvent) -> Option<CoalesceKey> {
@@ -327,7 +359,7 @@ mod tests {
     use serde_json::json;
 
     fn update(surface: Option<&str>, text: &str, id: Option<u64>) -> SessionEvent {
-        let mut params = json!({"view":{"spans":[{"text":text,"role":"Default"}]}});
+        let mut params = json!({"app":{"status":text}});
         if let Some(surface) = surface {
             params["surface"] = json!(surface);
         }
@@ -406,6 +438,29 @@ mod tests {
         inbox.push("p".into(), 1, update(Some("seg"), "v1", Some(1)));
         inbox.push("p".into(), 1, update(Some("seg"), "v2", Some(2)));
         assert_eq!(inbox.len(), 2);
+    }
+
+    #[test]
+    fn hidden_app_views_suppress_only_their_ordinary_wake() {
+        let inbox = PluginInbox::default();
+        inbox.set_active_app("work");
+        assert_eq!(
+            inbox.push_with_wake("p".into(), 1, update(Some("p/app"), "hidden", None)),
+            (PushOutcome::Queued, false)
+        );
+        // A focus or lifecycle contribution in the same queued session still
+        // wakes the host, even though a hidden view is already buffered.
+        assert_eq!(
+            inbox.push_with_wake("p".into(), 1, register()),
+            (PushOutcome::Queued, true)
+        );
+
+        let visible = PluginInbox::default();
+        visible.set_active_app("plugin:p:app");
+        assert_eq!(
+            visible.push_with_wake("p".into(), 1, update(Some("p/app"), "shown", None)),
+            (PushOutcome::Queued, true)
+        );
     }
 
     #[test]

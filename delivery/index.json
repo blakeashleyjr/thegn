@@ -1797,6 +1797,18 @@
       "summary": "Sprites model_credentials grant, destroy proof, exec deadline, close snapshot and literal search default; live checks open."
     },
     {
+      "change": "hidden-app-tiles-cost-nothing",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3058",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "THE-3058 keeps hidden Observe and plugin app work parked; production idle wake comparison and show/resume coverage remain open."
+    },
+    {
       "change": "hide-credentials-in-standard-sandbox",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

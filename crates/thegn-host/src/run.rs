@@ -7209,8 +7209,9 @@ async fn ensure_app_loaded(
     if !matches!(app_host.slots[i].state, crate::apps::SlotState::Unloaded) {
         return true;
     }
+    let visible = app_host.active == target;
     let slot = &mut app_host.slots[i];
-    crate::apps::start_slot_tile(slot, i, app_tx, waker, current_config)
+    crate::apps::start_slot_tile(slot, i, app_tx, waker, current_config, visible)
 }
 
 // === media control (optional [media] feature) ==============================
@@ -14390,16 +14391,12 @@ async fn event_loop<T: Terminal>(
         }
 
         // App-tab change-hooks fired (async results landed in a tile). Drain the
-        // signals, fold every running tile's messages, and repaint — the chip
-        // badges track unfocused tiles, the active tile shows its new state.
+        // signals and fold messages from the active Observe tile. A show also
+        // forces this drain because its result may have arrived before activation.
         let mut app_signalled = false;
         while app_rx.try_recv().is_ok() {
             loop_perf.tick(crate::perf::WakeSource::App);
             app_signalled = true;
-        }
-        if app_signalled {
-            app_host.pump_observe();
-            dirty = true;
         }
 
         // Fresh metrics readings from the scrape supervisor (sidebar section).
@@ -17490,7 +17487,10 @@ async fn event_loop<T: Terminal>(
             // Tab switches (any path that assigns `active`, config reload
             // included) park/resume hidden tiles. Here, after every drain, so
             // the tile being rendered has been told it is visible.
-            app_host.sync_visibility();
+            let observe_shown = app_host.sync_visibility();
+            if app_host.active_id() == Some("observe") && (app_signalled || observe_shown) {
+                dirty |= app_host.pump_observe() || observe_shown;
+            }
             let app_top = chrome.divider.y + chrome.divider.rows;
             app_host.prepare_active_size(
                 cols as u16,

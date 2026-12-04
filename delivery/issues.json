@@ -1460,6 +1460,13 @@
       "changes": [
         "bound-client-runtime-workers"
       ]
+    },
+    {
+      "issue": "THE-3058",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "hidden-app-tiles-cost-nothing"
+      ]
     }
   ]
 }
