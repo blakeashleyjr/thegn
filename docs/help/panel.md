@@ -279,6 +279,14 @@ for a PR in this repo, otherwise the browser. `b` branches only from issue
 rows and refuses when there is no local checkout, including in all-repos
 scope.
 
+Tracker issues use this repo's effective `[issues]` overlay when configured.
+Otherwise, the section infers exact issue references from linked issues, local
+Git branch refs that match listed tracker issues, and Linear integration
+attachments whose repository identity matches this repo's `origin`. A branch
+prefix by itself does not scope unrelated tracker rows. If there is no evidence,
+it shows issues from all accounts and suggests setting `[issues] accounts` in
+`.thegn.toml`.
+
 {{keys:mine}}
 
 If the repo has no `origin` remote the repo-scoped PR search cannot run;

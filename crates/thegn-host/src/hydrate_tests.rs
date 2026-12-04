@@ -3899,3 +3899,9 @@ fn workspace_list_gives_the_sessions_own_fallback_its_root() {
     let beta = list.iter().find(|w| w.0 == "beta").unwrap();
     assert_eq!(beta.3, "/r/beta");
 }
+#[test]
+fn my_work_branch_evidence_requires_a_matching_tracker_issue_key() {
+    assert!(super::branch_names_issue("the-3036-fix", "THE-3036"));
+    assert!(!super::branch_names_issue("release-2026.12", "RELEASE-2026"));
+    assert!(!super::branch_names_issue("the-3036-fix", "THE-3037"));
+}
