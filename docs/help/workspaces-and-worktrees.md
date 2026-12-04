@@ -273,7 +273,8 @@ for every knob.
 
 `thegn wt prune --merged` inventories lane worktrees against the target and
 classifies each branch as `ancestor`, `patch-equivalent`, `empty`, `unique`, or
-`unknown`. It removes ancestor branches by default. Add `--cherry` to also allow
+`unknown`. It removes ancestor worktrees by default and leaves their branches.
+Add `--cherry` to also allow
 patch-equivalent branches (all branch-only commits have equivalent patches in
 the target) and empty branches (the branch tip equals the target). Cherry
 classification is limited to 256 branch-only commits; branches without a merge
@@ -292,6 +293,16 @@ skipped if it changed meanwhile. A removal that fails is reported and the rest
 continue; the exit status is non-zero if any failed.
 Git-registered worktrees whose directories are already gone are skipped with
 reason `missing` and do not stop the command.
+
+Add `--contained` to include branches whose changes are already present in the
+target tree or in a local branch merged into the target; the inventory names
+the containing ref. Add `--missing` (alias `--orphaned`) to remove stale local
+database rows for missing worktree folders. Remote and provider rows are kept
+with an explanatory reason. `--delete-branch` opts into deleting branches;
+otherwise pruning only removes the worktree or stale row. With `--wip
+--stale-days N`, a dirty worktree recorded at least N days old is committed to
+its own branch as `wip: preserved before prune` before removal. This option
+requires `--wip` and only writes the commit when `--apply` is also set.
 
 ## Info screen
 

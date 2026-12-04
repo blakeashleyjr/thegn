@@ -406,7 +406,8 @@ dry-run and apply output, including JSON output.
 ### Requirement: Worktree pruning classifies cherry-aware branch state
 
 `thegn wt prune --merged` SHALL classify each existing candidate branch as
-`ancestor`, `patch-equivalent`, `empty`, `unique`, or `unknown`, and report the
+`ancestor`, `patch-equivalent`, `empty`, `unique`, or `unknown` (and as
+`contained` when `--contained` is enabled), and report the
 class in human and JSON inventory output. `--cherry` SHALL allow removal of
 patch-equivalent and empty branches in addition to ancestors. Without
 `--cherry`, only ancestors are eligible. Patch classification SHALL be bounded
@@ -433,3 +434,35 @@ sandbox binding, and branch-tip stability.
 - **WHEN** a branch tip equals the target, has no merge base, or exceeds the
   bounded unique-commit limit
 - **THEN** it is classified `empty`, `unknown`, or `unknown`, respectively
+
+### Requirement: Worktree pruning recognizes contained trees and missing rows
+
+`thegn wt prune --merged --contained` SHALL allow a branch when merging its tip
+into the target or a local branch already merged into the target produces the
+same tree as that containing ref, and SHALL report the containing ref.
+`thegn wt prune --missing` (alias `--orphaned`) SHALL offer missing local
+worktree database rows for removal. Remote and provider rows SHALL remain and
+report why they were skipped.
+
+#### Scenario: Branch changes are present through an integration branch
+
+- **WHEN** a branch's changes are present in a local integration branch whose
+  tip is merged into the target
+- **THEN** `--contained` classifies it as contained and identifies that ref
+
+#### Scenario: Missing local row is pruned safely
+
+- **WHEN** `--missing --apply` encounters a local database row with no folder
+- **THEN** it removes the stale row while leaving its branch intact
+
+### Requirement: Dirty stale worktrees preserve changes before pruning
+
+`thegn wt prune --stale-days N` SHALL require `--wip`. With both options, a
+dirty worktree recorded at least N days old SHALL be committed on its own
+branch as `wip: preserved before prune` before removal. Worktree branches SHALL
+remain unless `--delete-branch` is explicitly passed.
+
+#### Scenario: Old dirty worktree is preserved
+
+- **WHEN** `--wip --stale-days N --apply` prunes an old dirty worktree
+- **THEN** its uncommitted changes are committed before the folder is removed

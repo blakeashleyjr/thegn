@@ -347,12 +347,18 @@ those facts or read the live branch; a detached HEAD also refuses.
 
 `thegn wt new <name> --exact-branch` uses `<name>` verbatim as the branch (no
 configured prefix or numbering); it conflicts with `--from-issue` and
-`--program`. `thegn wt prune --merged [--cherry] [--target <branch>] [--apply] [--json]`
+`--program`. `thegn wt prune [--merged [--cherry] [--contained] | --missing] [--target <branch>] [--apply] [--delete-branch] [--wip --stale-days N] [--json]`
 inventories lane branches as `ancestor`, `patch-equivalent`, `empty`, `unique`,
-or `unknown`. By default, `--apply` removes only ancestors. `--cherry` also
+or `unknown`; `--contained` reports branches whose trees are already included
+in a containing ref. By default, `--apply` removes only ancestors and leaves
+branches in place. `--cherry` also
 allows patch-equivalent and empty branches. Classification is bounded to 256
 branch-only commits; a branch with no merge base or more commits is `unknown`.
-Without `--apply` it is a dry run. See [[workspaces-and-worktrees]].
+Without `--apply` it is a dry run. `--missing` (alias `--orphaned`) removes
+missing local rows, while provider and remote rows are kept. Branches are kept
+unless `--delete-branch` is passed. `--wip --stale-days N` commits old dirty
+worktrees to their own branch as `wip: preserved before prune` before removal.
+See [[workspaces-and-worktrees]].
 
 `thegn wt disk --lanes [--worktree PATH] [--json]` explains the build lane
 directories under one checkout's `target/lanes/`: apparent bytes, the
