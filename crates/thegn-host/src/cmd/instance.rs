@@ -210,6 +210,7 @@ impl Target {
         )
     }
 
+    #[cfg(test)]
     fn new(instance: Instance, home: &Path, path: Option<&OsStr>) -> Result<Self> {
         let exe = if host_os() == HostOs::Windows {
             "thegn.exe"
@@ -529,7 +530,7 @@ mod tests {
             .collect();
         for key in &names {
             assert!(
-                INSTANCE_VARS.contains(&key),
+                INSTANCE_VARS.contains(key),
                 "wrapper variable is not scrubbed: {key}"
             );
         }

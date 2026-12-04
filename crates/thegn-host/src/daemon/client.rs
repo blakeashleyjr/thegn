@@ -605,6 +605,10 @@ pub(crate) async fn ensure_daemon(dcfg: &DaemonConfig) -> Result<ControlClient> 
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the child is reaped on a dedicated spawn_blocking waiter"
+)]
 async fn terminate_spawned_daemon(mut child: std::process::Child) {
     match child.try_wait() {
         Ok(Some(_)) => return,

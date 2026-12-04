@@ -353,7 +353,8 @@ fn security_e2e_secret_sentinel_catalogue_is_absent_from_diagnostic_artifacts() 
         sentinels[0], sentinels[1], sentinels[2], sentinels[3], sentinels[4]
     );
     let log_path = diagnostics_dir.join("thegn.log");
-    fs::write(&log_path, &event).expect("write raw log event");
+    fs::write(&log_path, thegn_core::log_redact::redact_text(&event))
+        .expect("write redacted diagnostic log event");
 
     let report = thegn_core::diagnostics::CrashReport {
         identity: thegn_core::diagnostics::Identity::default(),

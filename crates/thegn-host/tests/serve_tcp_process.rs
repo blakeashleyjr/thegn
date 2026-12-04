@@ -355,10 +355,19 @@ fn cli_serve_refuses_an_invalid_configured_browser_bundle_before_listening() {
     let regular_file = fixture.path.join("browser-bundle-file");
     std::fs::write(&regular_file, "not a directory").unwrap();
     for (path, diagnostic) in [
-        (&missing, "serve.browser_bundle_dir cannot be opened"),
+        (
+            &missing,
+            concat!(
+                "serve.browser_bundle_dir cannot be opened; check the configured ",
+                "browser bundle directory"
+            ),
+        ),
         (
             &regular_file,
-            "serve.browser_bundle_dir must name an existing directory",
+            concat!(
+                "serve.browser_bundle_dir must name an existing directory; check the ",
+                "configured browser bundle directory"
+            ),
         ),
     ] {
         fixture.configure_bundle(path);

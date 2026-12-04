@@ -413,7 +413,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut socket, _) = source.accept().unwrap();
             let mut request = [0; 2048];
-            socket.read(&mut request).unwrap();
+            socket.read_exact(&mut request).unwrap();
             write!(
                 socket,
                 "HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"

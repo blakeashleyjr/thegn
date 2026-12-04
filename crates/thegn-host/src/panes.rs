@@ -314,6 +314,7 @@ pub(crate) fn pane_shell_argv(
 /// OFF-THREAD (the lazy materialize in `handlers::materialize` and the run-loop
 /// prewarm worker, both on `spawn_blocking`): `sandbox_wrap_shell` below shells
 /// out to git, so this must not be called on the event loop.
+#[cfg(test)]
 pub(crate) fn terminal_launch_spec(
     cfg: &thegn_core::config::Config,
     connection: &str,

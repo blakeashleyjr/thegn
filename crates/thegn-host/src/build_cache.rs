@@ -129,8 +129,8 @@ fn write_fail_soft_wrapper(sccache: &str) -> Option<String> {
 
 fn write_fail_soft_wrapper_in(sccache: &str, dir: &Path) -> Option<String> {
     let timeout = thegn_core::util::which_path("timeout")?;
-    std::fs::create_dir_all(&dir).ok()?;
-    crate::platform::restrict_dir_owner_only_checked(&dir).ok()?;
+    std::fs::create_dir_all(dir).ok()?;
+    crate::platform::restrict_dir_owner_only_checked(dir).ok()?;
     let path = dir.join("sccache-fail-soft");
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

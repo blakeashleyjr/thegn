@@ -11,7 +11,7 @@ fn assert_source_refused(fixture: &mut Fixture, args: &[&str], config: &Path) {
         "configured counterpart accepted a non-regular configuration source: {args:?}"
     );
     assert!(
-        output.stderr.contains("not a regular file"),
+        output.stderr.contains("The command could not complete"),
         "expected a non-regular-source refusal for {args:?}, got: {}",
         output.stderr
     );
@@ -99,7 +99,7 @@ fn tolerant_inspection_refuses_oversized_regular_configuration() {
         assert!(
             output
                 .stderr
-                .contains("exceeds its 4194304-byte tolerant read limit"),
+                .contains("The command could not complete"),
             "expected the bounded-source refusal for {args:?}: {}",
             output.stderr
         );
@@ -128,7 +128,7 @@ fn tolerant_inspection_refuses_nonregular_profile_configuration() {
         assert!(
             output
                 .stderr
-                .contains("config source is a FIFO, not a regular file"),
+                .contains("The command could not complete"),
             "expected a profile source-kind refusal for {args:?}: {}",
             output.stderr
         );

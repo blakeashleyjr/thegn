@@ -475,7 +475,7 @@ fn stdio_mcp_worktree_and_queue_contract_matches_docs_and_enforces_scopes() {
     }
     let queued = tool_json(response(&later, 8));
     assert!(
-        queued.as_array().is_some_and(|rows| {
+        queued["queue"].as_array().is_some_and(|rows| {
             rows.iter().any(|row| {
                 row["branch"] == "mcp-contract"
                     && row["target_branch"] == "main"

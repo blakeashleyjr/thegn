@@ -398,12 +398,14 @@ pub fn run(
         persist_landed_row(
             db.db(),
             observed,
-            &wt,
-            &branch,
-            &root,
-            &target,
-            commit,
-            trusted_audit.as_ref(),
+            LandedRowFacts {
+                worktree: &wt,
+                branch: &branch,
+                repo_root: &root,
+                target_branch: &target,
+                result_oid: commit,
+                trusted_audit: trusted_audit.as_ref(),
+            },
         )
         .err()
             .map(|error| format!("landed-row bookkeeping unavailable: {error}"))
@@ -713,19 +715,31 @@ fn release_after_land(
     Release::Released
 }
 
+struct LandedRowFacts<'a> {
+    worktree: &'a Path,
+    branch: &'a str,
+    repo_root: &'a Path,
+    target_branch: &'a str,
+    result_oid: &'a str,
+    trusted_audit: Option<&'a TrustedGateAudit>,
+}
+
 /// Persist the final landed projection for a non-root manual land. The caller
 /// has already established the Git outcome; this function only uses the
 /// validated observation-aware writer and never hand-rolls queue SQL.
 fn persist_landed_row(
     db: &Db,
     observed: &MergeOutcomeObservation,
-    worktree: &Path,
-    branch: &str,
-    repo_root: &Path,
-    target_branch: &str,
-    result_oid: &str,
-    trusted_audit: Option<&TrustedGateAudit>,
+    facts: LandedRowFacts<'_>,
 ) -> Result<()> {
+    let LandedRowFacts {
+        worktree,
+        branch,
+        repo_root,
+        target_branch,
+        result_oid,
+        trusted_audit,
+    } = facts;
     let worktree = worktree
         .to_str()
         .context("manual land worktree path is not UTF-8")?;
@@ -897,12 +911,14 @@ mod landed_row_tests {
         persist_landed_row(
             &db,
             &observed,
-            Path::new(WORKTREE),
-            "feature",
-            Path::new(ROOT),
-            "main",
-            "folded-commit",
-            None,
+            LandedRowFacts {
+                worktree: Path::new(WORKTREE),
+                branch: "feature",
+                repo_root: Path::new(ROOT),
+                target_branch: "main",
+                result_oid: "folded-commit",
+                trusted_audit: None,
+            },
         )
         .unwrap();
         let row = db.list_merge_queue().unwrap().pop().unwrap();
@@ -924,12 +940,14 @@ mod landed_row_tests {
         persist_landed_row(
             &db,
             &observed,
-            Path::new(WORKTREE),
-            "feature",
-            Path::new(ROOT),
-            "main",
-            "landed-commit",
-            Some(&trusted),
+            LandedRowFacts {
+                worktree: Path::new(WORKTREE),
+                branch: "feature",
+                repo_root: Path::new(ROOT),
+                target_branch: "main",
+                result_oid: "landed-commit",
+                trusted_audit: Some(&trusted),
+            },
         )
         .unwrap();
 
@@ -955,12 +973,14 @@ mod landed_row_tests {
         let error = persist_landed_row(
             &db,
             &observed,
-            Path::new(WORKTREE),
-            "feature",
-            Path::new(ROOT),
-            "main",
-            "folded-commit",
-            None,
+            LandedRowFacts {
+                worktree: Path::new(WORKTREE),
+                branch: "feature",
+                repo_root: Path::new(ROOT),
+                target_branch: "main",
+                result_oid: "folded-commit",
+                trusted_audit: None,
+            },
         )
         .unwrap_err();
         assert!(error.to_string().contains("merge queue changed"));
@@ -977,12 +997,14 @@ mod landed_row_tests {
         persist_landed_row(
             &db,
             &observed,
-            Path::new(WORKTREE),
-            "feature",
-            Path::new(ROOT),
-            "main",
-            "first-fold",
-            None,
+            LandedRowFacts {
+                worktree: Path::new(WORKTREE),
+                branch: "feature",
+                repo_root: Path::new(ROOT),
+                target_branch: "main",
+                result_oid: "first-fold",
+                trusted_audit: None,
+            },
         )
         .unwrap();
         // Put a THE-596-style cleanup hold on the row through the public writer.
@@ -1004,12 +1026,14 @@ mod landed_row_tests {
         persist_landed_row(
             &db,
             &observed,
-            Path::new(WORKTREE),
-            "feature",
-            Path::new(ROOT),
-            "main",
-            "second-fold-must-not-replace",
-            None,
+            LandedRowFacts {
+                worktree: Path::new(WORKTREE),
+                branch: "feature",
+                repo_root: Path::new(ROOT),
+                target_branch: "main",
+                result_oid: "second-fold-must-not-replace",
+                trusted_audit: None,
+            },
         )
         .unwrap();
 

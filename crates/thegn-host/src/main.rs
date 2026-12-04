@@ -1129,6 +1129,39 @@ fn user_error_message(error: &anyhow::Error) -> String {
     let chain = error.chain().map(ToString::to_string).collect::<Vec<_>>();
     for (marker, message) in [
         (
+            "serve.browser_bundle_dir cannot be opened",
+            concat!(
+                "serve.browser_bundle_dir cannot be opened; check the configured ",
+                "browser bundle directory and retry."
+            ),
+        ),
+        (
+            "serve.browser_bundle_dir must name an existing directory",
+            concat!(
+                "serve.browser_bundle_dir must name an existing directory; check the ",
+                "configured browser bundle directory and retry."
+            ),
+        ),
+        (
+            "belongs to a different state directory",
+            concat!(
+                "The pane daemon belongs to a different state directory; select the ",
+                "matching state directory and retry."
+            ),
+        ),
+        (
+            "is being worked by a drain; remove it after the drain finishes",
+            "The merge-queue row is being worked by a drain; remove it after the drain finishes.",
+        ),
+        (
+            "is being worked by a drain; retry it after the drain finishes",
+            "The merge-queue row is being worked by a drain; retry it after the drain finishes.",
+        ),
+        (
+            "merge-queue row is folding, not ready",
+            "The merge-queue row is folding, not ready; wait for the drain to finish.",
+        ),
+        (
             "daemon allocation lock",
             "Daemon startup refused: daemon allocation lock is held by another process; retry after it exits.",
         ),
@@ -1228,6 +1261,32 @@ mod user_error_tests {
         );
         assert!(!message.contains("foreign-user"));
         assert!(!message.contains("SENTINEL_TOKEN"));
+    }
+
+    #[test]
+    fn safe_refusal_causes_are_preserved_without_paths() {
+        for (cause, expected) in [
+            (
+                concat!(
+                    "pane daemon socket /private/run/daemon.sock belongs to a different ",
+                    "state directory (reported scope secret)"
+                ),
+                "belongs to a different state directory",
+            ),
+            (
+                "/private/worktree is being worked by a drain; remove it after the drain finishes",
+                "is being worked by a drain; remove it after the drain finishes",
+            ),
+            (
+                "merge-queue row is folding, not ready",
+                "merge-queue row is folding, not ready",
+            ),
+        ] {
+            let message = user_error_message(&anyhow::anyhow!("{cause}"));
+            assert!(message.contains(expected), "{message}");
+            assert!(!message.contains("/private"), "{message}");
+            assert!(!message.contains("secret"), "{message}");
+        }
     }
 }
 

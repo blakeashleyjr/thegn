@@ -3,7 +3,7 @@
   "violations": [
     {
       "check": "ssh_persistence",
-      "detail": "SSH env `example-host` has no usable persistence path for its configured transport",
+      "detail": "SSH env `example` has no usable persistence path for its configured transport",
       "next_step": "install dtach on the remote host"
     }
   ]

@@ -87,6 +87,7 @@ where
 }
 
 #[cfg(target_os = "linux")]
+#[expect(clippy::disallowed_methods, reason = "security fixture reads sibling process metadata")]
 fn scrape_agent_proc(pid: u32) -> (std::process::Output, std::process::Output) {
     let cmdline = std::process::Command::new("cat")
         .arg(format!("/proc/{pid}/cmdline"))
@@ -100,6 +101,7 @@ fn scrape_agent_proc(pid: u32) -> (std::process::Output, std::process::Output) {
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "security fixture reads its owner-only prompt file")]
 fn autonomous_credential_free_launch_has_no_sentinel_value_path_or_mount() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().to_path_buf();

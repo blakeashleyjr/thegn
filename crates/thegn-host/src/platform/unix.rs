@@ -233,6 +233,7 @@ mod terminal_teardown_tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "panic hook subprocess is isolated test coverage")]
     fn panic_notice_eio_does_not_replace_original_panic() {
         let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
             .args([
@@ -282,6 +283,7 @@ mod terminal_teardown_tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "fatal UI behavior is exercised in an isolated child")]
     fn fatal_ui_panic_subprocess_restores_pty_and_exits_101() {
         use std::os::unix::process::CommandExt as _;
 

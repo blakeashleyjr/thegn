@@ -1619,9 +1619,11 @@ fn prepare_sandbox_env_with_selection_on_host_os(
         guard.commit();
     }
     if exec_placement.is_local() && !env_is_remote {
-        let mut host_spec = sandbox::SandboxSpec::default();
-        host_spec.limits = sandbox::SandboxLimits::from(&sb.limits);
-        host_spec.pids_limit = sb.profile.pids_limit();
+        let host_spec = sandbox::SandboxSpec {
+            limits: sandbox::SandboxLimits::from(&sb.limits),
+            pids_limit: sb.profile.pids_limit(),
+            ..Default::default()
+        };
         warnings.extend(sandbox::local_resource_limit_warnings(&host_spec, host_os));
     }
     Ok(SandboxOutcome {

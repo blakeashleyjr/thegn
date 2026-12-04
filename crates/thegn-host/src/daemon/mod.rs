@@ -1215,7 +1215,7 @@ fn legacy_connect_error(path: &std::path::Path) -> Option<std::io::ErrorKind> {
         .spawn(move || {
             let result = std::os::unix::net::UnixStream::connect(path).map(|_| ());
             let result = result.map_err(|error| error.kind());
-            if tx.send(result).is_err() {}
+            drop(tx.send(result));
             LEGACY_CONNECT_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
         });
     if spawned.is_err() {
