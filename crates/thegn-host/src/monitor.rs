@@ -658,6 +658,11 @@ impl MonitorOverlay {
                 .is_some_and(|s| s <= LIVE_WINDOW_MAX_SECS)
     }
 
+    /// Whether the visible Memory tab consumes the targeted process readings.
+    pub fn wants_process_metrics(&self) -> bool {
+        !self.paused && self.tab == MonitorTab::Memory
+    }
+
     /// True while the Processes tab is the live view — the gate for the
     /// expensive full process enumeration.
     pub fn wants_procs(&self) -> bool {
@@ -1103,8 +1108,23 @@ pub fn wants_live_stats(
     telemetry_section_open: bool,
     process_attribution_open: bool,
     monitor: Option<&MonitorOverlay>,
+    obscured: bool,
 ) -> bool {
-    telemetry_section_open || process_attribution_open || monitor.is_some_and(|m| m.wants_live())
+    telemetry_section_open
+        || process_attribution_open
+        || (!obscured && monitor.is_some_and(|m| m.wants_live()))
+}
+
+/// Whether targeted self/daemon/child readings have an active consumer.
+pub fn wants_process_metrics(
+    status_open: bool,
+    attribution_open: bool,
+    monitor: Option<&MonitorOverlay>,
+    obscured: bool,
+) -> bool {
+    status_open
+        || attribution_open
+        || (!obscured && monitor.is_some_and(MonitorOverlay::wants_process_metrics))
 }
 
 /// Whether the ticker should run the expensive full process enumeration.

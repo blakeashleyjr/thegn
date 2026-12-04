@@ -883,6 +883,33 @@ mod tests {
         assert!(!refresh_open(&mut none, &fresh, &ctx));
     }
 
+    #[test]
+    fn open_popup_refreshes_targeted_self_daemon_fallback_without_process_summary() {
+        let hist = TelemetryHistory::default();
+        let ctx = StatusCtx::new_for_test(&hist);
+        let item = Rect { x: 80, y: 0, cols: 8, rows: 1 };
+        let mut initial = FrameModel::default();
+        initial.procs.summary = None;
+        initial.procs.enabled = false;
+        let mut slot = Some(
+            open_detail_for(&BarItemId::Widget("cpu".into()), item, &initial, &ctx)
+                .expect("CPU popup"),
+        );
+
+        initial.stats.self_cpu_pct = Some(7.0);
+        initial.stats.self_rss_bytes = Some(10 << 20);
+        initial.stats.daemon_cpu_pct = Some(2.0);
+        initial.stats.daemon_rss_bytes = Some(5 << 20);
+        assert!(refresh_open(&mut slot, &initial, &ctx));
+        let Some(ov) = &slot else { unreachable!() };
+        let DetailContent::Sections(detail) = &ov.content else {
+            panic!("CPU popup should be sectioned");
+        };
+        let lines = texts(&detail.sections);
+        assert!(lines.iter().any(|line| line.starts_with("thegn|7%|")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.starts_with("daemon|2%|")), "{lines:?}");
+    }
+
     fn one(id: &str, v: Option<f32>) -> Vec<(String, Option<f32>)> {
         vec![(id.to_string(), v)]
     }

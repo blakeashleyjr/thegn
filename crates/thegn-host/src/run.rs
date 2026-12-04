@@ -1271,6 +1271,9 @@ pub async fn main(
     // Set while the telemetry overlay is open: the ticker samples stats at
     // its 500ms half-tick instead of the user-cycled rate.
     let stats_live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stats_demand = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let base_stats_demand = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let process_stats_live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Set while a per-container-stats surface is visible (the monitor's
     // Containers tab, or the Sandbox panel section). Gates the expensive
     // `stats --no-stream` + `system df` enrichment in the container tick, so a
@@ -1325,6 +1328,9 @@ pub async fn main(
         daemon_status_slot.clone(),
         stats_interval_ms.clone(),
         stats_live.clone(),
+        stats_demand.clone(),
+        base_stats_demand.clone(),
+        process_stats_live.clone(),
         containers_live.clone(),
         container_demand.clone(),
         disk_fs_path,
@@ -14047,6 +14053,18 @@ async fn event_loop<T: Terminal>(
                 dirty = true;
             }
         }
+        // When full enumeration is disabled, the popup still has a useful
+        // self/daemon fallback. Targeted stats arrive independently of process
+        // publications, so rebuild from the fresh stats snapshot here.
+        if stats_moved && attrib_open && !processes_live {
+            let sctx = crate::detail::StatusCtx::new(
+                &panel_ui.docs,
+                start.elapsed().as_secs(),
+                Rect::full(cols, rows),
+                &current_config.daemon,
+            );
+            dirty |= crate::detail::cpu_attrib::refresh_open(&mut bar_detail, &model, &sctx);
+        }
         // F7 ingests frames here; F6b reads the history later. Recycle to keep the pool bounded.
         if let Some(frame) = monitor_sampler.take_latest() {
             loop_perf.tick(crate::perf::WakeSource::Stats);
@@ -16548,19 +16566,50 @@ async fn event_loop<T: Terminal>(
         let telemetry_now =
             chrome.panel.is_some() && panel_ui.open == crate::panel::Section::Telemetry;
         let process_attribution_now = crate::detail::cpu_attrib::is_open(bar_detail.as_ref());
-        stats_live.store(
-            crate::monitor::wants_live_stats(
-                telemetry_now,
-                process_attribution_now,
-                monitor.as_ref(),
-            ),
-            std::sync::atomic::Ordering::Relaxed,
-        );
         let obscured = help_overlay.is_some()
             || board.is_some()
             || pr_view.is_some()
             || diff_view.is_some()
             || theme_builder.is_some();
+        stats_live.store(
+            crate::monitor::wants_live_stats(
+                telemetry_now,
+                process_attribution_now,
+                monitor.as_ref(),
+                obscured,
+            ),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let process_demand = crate::monitor::wants_process_metrics(
+            crate::detail::status_modal::is_open(bar_detail.as_ref()),
+            process_attribution_now,
+            monitor.as_ref(),
+            obscured,
+        );
+        process_stats_live.store(process_demand, std::sync::atomic::Ordering::Relaxed);
+        let metric_widget_visible = current_config
+            .bars
+            .top_left
+            .iter()
+            .chain(&current_config.bars.top_right)
+            .chain(&current_config.bars.bottom_left)
+            .chain(&current_config.bars.bottom_right)
+            .any(|id| {
+                matches!(
+                    id.as_str(),
+                    "cpu" | "mem" | "gpu" | "temp" | "net" | "battery" | "disk"
+                        | "swap" | "freq" | "load" | "uptime"
+                )
+            });
+        let alerts_armed = current_config.stats.alerts.enabled;
+        let base_stats_needed = metric_widget_visible
+            || telemetry_now
+            || (!obscured && monitor.is_some())
+            || alerts_armed
+            || current_config.observe.enabled;
+        base_stats_demand.store(base_stats_needed, std::sync::atomic::Ordering::Relaxed);
+        let stats_needed = base_stats_needed || process_demand;
+        stats_demand.store(stats_needed, std::sync::atomic::Ordering::Relaxed);
         let sampler_mode = crate::monitor_sampler::mode_for(
             monitor.is_some(),
             monitor.as_ref().is_some_and(|overlay| overlay.is_paused()),

@@ -3,13 +3,29 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::cgroup::{DeviceFilter, HeldFiles, RealFs, cgroup2_root, read_group};
+use super::cgroup::{DeviceFilter, HeldFiles, cgroup2_root, read_group_held};
 use crate::collect::env::{self, Env};
 use crate::collect::frame::MonitorFrame;
 use crate::collect::health::{Absent, Health};
 use crate::collect::policy::cgroup_classify::{THEGN_SLICE, slice_prefix};
 use crate::collect::schedule::Cadence;
 use crate::collect::{CollectError, Collector, CollectorId, TickCtx};
+
+const SLICE_FILES: [&str; 13] = [
+    "cpu.stat",
+    "memory.current",
+    "memory.peak",
+    "memory.stat",
+    "memory.events",
+    "memory.swap.current",
+    "pids.current",
+    "cpu.pressure",
+    "memory.pressure",
+    "io.pressure",
+    "io.stat",
+    "memory.max",
+    "memory.high",
+];
 
 pub fn discover_slice(root: &Path, self_cgroup_bytes: &[u8]) -> Option<PathBuf> {
     let membership = env::self_cgroup_v2(self_cgroup_bytes)?;
@@ -85,9 +101,7 @@ pub struct CgroupSliceCollector {
     own_chain: Vec<PathBuf>,
     held: HeldFiles,
     filter: DeviceFilter,
-    fs: RealFs,
     buffer: Vec<u8>,
-    path_buffer: PathBuf,
 }
 
 impl CgroupSliceCollector {
@@ -116,11 +130,7 @@ impl CgroupSliceCollector {
                 dir.join("memory.high"),
             ]
         });
-        self.held.discover(own_paths.chain([
-            slice_path.join("memory.current"),
-            slice_path.join("memory.max"),
-            slice_path.join("memory.high"),
-        ]));
+        self.held.discover(own_paths.chain(SLICE_FILES.iter().map(|name| slice_path.join(name))));
     }
 }
 
@@ -157,36 +167,34 @@ impl Collector for CgroupSliceCollector {
     }
 
     fn sample(&mut self, _ctx: &TickCtx, frame: &mut MonitorFrame) -> Result<(), CollectError> {
-        let Some(path) = self.path.as_ref() else {
+        if self.path.is_none() {
             return Err(CollectError::Gone);
-        };
+        }
         let part = &mut frame.parts.cgroup_slice;
         crate::collect::frame::Part::clear(part);
         part.found = true;
-        self.path_buffer.clear();
-        self.path_buffer.push(path);
-        read_group(
-            &mut self.fs,
+        let slice_file_base = self.own_chain.len().saturating_mul(3);
+        read_group_held(
+            &mut self.held,
+            slice_file_base,
             &self.filter,
             &mut self.buffer,
             &mut part.sample,
-            &mut self.path_buffer,
         );
-        let slice_file_base = self.own_chain.len().saturating_mul(3);
-        if let Some(length) = self.held.read(slice_file_base, &mut self.buffer) {
+        if let Some(length) = self.held.read(slice_file_base + 1, &mut self.buffer) {
             part.sample.mem_current =
                 crate::collect::parse::cgroup::single_u64(&self.buffer[..length]);
         }
         if let Some(length) = self
             .held
-            .read(slice_file_base.saturating_add(1), &mut self.buffer)
+            .read(slice_file_base + 11, &mut self.buffer)
         {
             part.sample.mem_max =
                 crate::collect::parse::cgroup::memory_limit(&self.buffer[..length]);
         }
         if let Some(length) = self
             .held
-            .read(slice_file_base.saturating_add(2), &mut self.buffer)
+            .read(slice_file_base + 12, &mut self.buffer)
         {
             part.sample.mem_high =
                 crate::collect::parse::cgroup::memory_limit(&self.buffer[..length]);
@@ -230,7 +238,6 @@ impl Collector for CgroupSliceCollector {
         self.held = HeldFiles::default();
         self.filter.devices.clear();
         self.buffer.clear();
-        self.path_buffer.clear();
     }
 }
 

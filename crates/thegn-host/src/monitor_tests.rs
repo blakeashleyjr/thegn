@@ -428,15 +428,31 @@ fn pausing_reduces_the_sampling_gate_and_closing_clears_it() {
     // The 0%-idle contract: a paused monitor must not keep the ticker in fast
     // mode, and a closed one must not keep any gate on.
     let (mut ov, _m, _h) = open();
-    assert!(wants_live_stats(false, false, Some(&ov)));
+    assert!(wants_live_stats(false, false, Some(&ov), false));
     ch(&mut ov, ' ');
-    assert!(!wants_live_stats(false, false, Some(&ov)));
-    assert!(!wants_live_stats(false, false, None));
+    assert!(!wants_live_stats(false, false, Some(&ov), false));
+    assert!(!wants_live_stats(false, false, None, false));
     // The panel's telemetry section still forces it independently.
-    assert!(wants_live_stats(true, false, None));
+    assert!(wants_live_stats(true, false, None, false));
     // The process attribution popup consumes these fields even with the
     // telemetry section and monitor modal closed.
-    assert!(wants_live_stats(false, true, None));
+    assert!(wants_live_stats(false, true, None, false));
+}
+
+#[test]
+fn memory_process_demand_tracks_pause_and_occlusion() {
+    let (_, model, hist) = open();
+    let mut prefs = MonitorPrefs::default();
+    prefs.tab_mut(MonitorTab::Memory).window = Window::from_secs(3600);
+    let ctx = ctx_at(&hist, Rect::full(120, 40));
+    let mut ov = MonitorOverlay::open(MonitorTab::Memory, prefs, &model, &ctx);
+    assert!(crate::monitor::wants_process_metrics(false, false, Some(&ov), false));
+    assert!(!wants_live_stats(false, false, Some(&ov), false));
+    assert!(!wants_live_stats(false, false, Some(&ov), true));
+    ch(&mut ov, ' ');
+    assert!(!crate::monitor::wants_process_metrics(false, false, Some(&ov), false));
+    assert!(crate::monitor::wants_process_metrics(true, false, None, false));
+    assert!(!crate::monitor::wants_process_metrics(false, false, None, false));
 }
 
 #[test]

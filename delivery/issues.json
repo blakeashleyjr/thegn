@@ -1425,6 +1425,13 @@
       "changes": [
         "account-qualified-tracker-commands"
       ]
+    },
+    {
+      "issue": "THE-3051",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "the-3051-metrics-demand-cadence"
+      ]
     }
   ]
 }
