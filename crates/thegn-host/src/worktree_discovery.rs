@@ -339,6 +339,20 @@ fn discover_root<F>(
     F: Fn(&Path) -> Option<Vec<WorktreeEntry>>,
 {
     let common_dir = thegn_core::util::git_common_dir(root);
+    // The directory metadata is the add-only discovery signal. In the steady
+    // state, avoid enumerating every admin entry and statting its gitdir/HEAD;
+    // enumerate only after Git changes the shared `worktrees/` directory.
+    let worktrees_dir = common_dir.join("worktrees");
+    let Ok(worktrees_stamp) = metadata(&worktrees_dir) else {
+        tracing::debug!(target: "thegn::worktree", root = %root.display(), "worktree directory metadata unavailable; discovery will retry");
+        return;
+    };
+    if cache
+        .get(root)
+        .is_some_and(|previous| previous.worktrees_dir == worktrees_stamp)
+    {
+        return;
+    }
     let Ok(current) = fingerprint(&common_dir) else {
         tracing::debug!(target: "thegn::worktree", root = %root.display(), "worktree fingerprint unavailable; discovery will retry");
         return;

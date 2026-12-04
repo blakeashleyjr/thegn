@@ -1533,7 +1533,22 @@ pub(crate) fn db_worktree_list_with_snapshot(
             Vec::new()
         }
     };
-    let branch_observations = observe_rows_warm(&rows);
+    // Sidebar display may use cached observations, but only scoped glyph scans
+    // below are allowed to perform fresh branch reads during model hydration.
+    let cached_branches: std::collections::HashMap<String, String> = {
+        let cache = glyph_cache().lock().unwrap_or_else(|error| error.into_inner());
+        rows.iter()
+            .filter_map(|row| {
+                cache
+                    .get(&row.worktree)
+                    .and_then(|(glyph, _)| glyph.branch.clone())
+                    .map(|branch| (row.worktree.clone(), branch))
+            })
+            .collect()
+    };
+    let branch_observations = crate::worktree_snapshot::observe_rows_cached(&rows, |path| {
+        cached_branches.get(path).cloned()
+    });
     // THE-516: legacy slugged tab names can alias distinct worktrees
     // (`feat/a` and `feat-a` both registered as `app/feat-a`). Such a tab is
     // quarantined: neither claimant is surfaced for tab-keyed routing, and the
@@ -2046,37 +2061,19 @@ fn collect_sidebar_status(
     let active_path: Option<String> = session.active_group().map(|g| g.path.clone());
     let live_agents = crate::agent_output::snapshot_live_agents();
     let live_panes = crate::agent_output::snapshot_live_pane_worktrees();
-    let visible_paths: std::collections::HashSet<String> = session
-        .worktrees
+    // Session membership is not sidebar visibility: collapsed workspaces keep
+    // their groups in the session. The active row, recent activity, and live
+    // pane/agent signals below are the admission signals for fresh Git work.
+    let visible_paths: std::collections::HashSet<String> = active_path
         .iter()
-        .filter(|group| !group.path.is_empty())
-        .map(|group| group.path.clone())
+        .cloned()
         .collect();
-    let mut live_paths: std::collections::HashSet<String> =
+    let live_paths: std::collections::HashSet<String> =
         live_agents.iter().chain(live_panes.iter()).cloned().collect();
-    live_paths.extend(
-        activity_agents
-            .iter()
-            .filter(|(_, is_agent)| **is_agent)
-            .map(|(path, _)| path.clone()),
-    );
     let mut seen = std::collections::HashSet::new();
     let candidates: Vec<String> = db_worktrees
         .iter()
         .map(|wt| wt.worktree.clone())
-        .chain(
-            session
-                .worktrees
-                .iter()
-                .filter(|g| !g.path.is_empty())
-                .map(|g| g.path.clone()),
-        )
-        .chain(
-            activity_agents
-                .iter()
-                .filter(|(_, is_agent)| **is_agent)
-                .map(|(path, _)| path.clone()),
-        )
         .chain(live_agents.iter().cloned())
         .chain(live_panes.iter().cloned())
         .filter(|p| {
@@ -2827,7 +2824,7 @@ fn refresh_commit_cache_inner(db: &thegn_core::db::Db, session: &crate::session:
     if !cwd.is_dir() {
         return false;
     }
-    let loc = GitLoc::for_worktree(&cwd);
+    let loc = git_loc_from_hydration_db(db, &cwd);
     let rows = match CliGit.log_commits(&loc, 80) {
         Ok(rows) => rows,
         Err(_) => {
@@ -3052,7 +3049,7 @@ pub(crate) fn build_model(
     let _cpu = crate::perf::measure(crate::perf::Subsys::Hydrate);
     let t0 = std::time::Instant::now();
     let cwd = active_tab_path(session);
-    let loc = GitLoc::for_worktree(&cwd);
+    let loc = git_loc_from_hydration_db(db, &cwd);
     // Record the active worktree's log tag so the Logs section can filter the
     // shared thegn.log tail to this worktree's + host-global lines by default.
     crate::panel::scope::set_active_wt_tag(&thegn_core::log_trace::wt_slug(&cwd));
@@ -3202,7 +3199,7 @@ pub(crate) fn build_model(
     let active_placement_label = show_placement.then(|| active_env.placement.label());
 
     let panel_t0 = crate::perf::enabled().then(std::time::Instant::now);
-    let panel = build_panel(&cwd, db, &hints, &app_cfg);
+    let panel = build_panel_with_loc(&cwd, &loc, db, &hints, &app_cfg);
     let panel_us = panel_t0.map(|t| t.elapsed().as_micros() as u64);
 
     // Decorate the tab-bar placement chip with the backing host's readiness
@@ -3536,9 +3533,27 @@ pub(crate) fn build_panel(
     hints: &HydrateHints,
     app_cfg: &thegn_core::config::Config,
 ) -> crate::panel::PanelData {
-    use thegn_core::remote::GitLoc;
+    let loc = git_loc_from_hydration_db(db, cwd);
+    build_panel_with_loc(cwd, &loc, db, hints, app_cfg)
+}
 
-    let loc = GitLoc::for_worktree(cwd);
+fn git_loc_from_hydration_db(
+    db: &thegn_core::db::Db,
+    path: &std::path::Path,
+) -> thegn_core::remote::GitLoc {
+    let path = path.to_string_lossy();
+    let location = db.location_for(path.as_ref()).ok().flatten();
+    thegn_core::remote::GitLoc::from_db(path.as_ref(), location.as_deref())
+}
+
+fn build_panel_with_loc(
+    cwd: &std::path::Path,
+    loc: &thegn_core::remote::GitLoc,
+    db: &thegn_core::db::Db,
+    hints: &HydrateHints,
+    app_cfg: &thegn_core::config::Config,
+) -> crate::panel::PanelData {
+    use thegn_core::remote::GitLoc;
 
     // Section-gate flags precomputed as plain `Copy` values so the fan-out
     // closures below never capture `&HydrateHints` (keeps them trivially `Send`).

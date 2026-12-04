@@ -13,6 +13,31 @@ two concurrent scans. Each hydration SHALL submit at most two git glyph scans,
 regardless of how many in-scope worktrees are uncached or stale; the active
 worktree SHALL be preferred within that budget.
 
+The host SHALL perform fresh branch, glyph, and panel Git reads only for the
+active or otherwise admitted worktree, or when a relevant filesystem/ref change
+signal invalidates its cached snapshot. A missing observation SHALL remain
+unavailable to consumers that make Git-backed decisions; display code MAY use
+the registry branch as a labeled fallback. Idle hydration SHALL NOT issue a
+fresh branch lookup for every uncached registry row. Worktree discovery SHALL
+use the shared `worktrees/` directory metadata as its change signal and SHALL
+enumerate per-worktree admin entries only after that signal changes. Signal
+gaps SHALL have a bounded recovery check.
+
+#### Scenario: Idle registry branch observations
+
+- **WHEN** repeated model hydrations run without a worktree or ref change
+- **THEN** uncached dormant rows SHALL remain unavailable to Git-backed
+  decisions and SHALL use cached values or their existing display fallback
+- **AND** fresh Git branch work SHALL remain scoped to admitted rows rather
+  than growing with the registry
+
+#### Scenario: Worktree metadata changes
+
+- **WHEN** the shared Git `worktrees/` directory metadata changes
+- **THEN** discovery SHALL enumerate its entries and refresh newly registered
+  worktrees
+- **AND** unchanged directory metadata SHALL avoid per-entry admin-file stats
+
 #### Scenario: Large dormant worktree registry
 
 - **WHEN** the host is idle with a registry containing 1,000 worktrees

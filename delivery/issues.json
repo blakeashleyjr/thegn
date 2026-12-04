@@ -1192,6 +1192,13 @@
       ]
     },
     {
+      "issue": "THE-3050",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "bound-idle-worktree-refresh"
+      ]
+    },
+    {
       "issue": "THE-2775",
       "project": "Workspace Product & Observability",
       "changes": [
