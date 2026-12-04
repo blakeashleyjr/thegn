@@ -1095,10 +1095,14 @@ mod tests {
         let ssh_script = concat!(
             "#!/bin/sh\n",
             "while [ \"$1\" != -- ] && [ $# -gt 0 ]; do shift; done\n",
-            "[ $# -gt 0 ] && shift\n",
+            "[ $# -gt 1 ] && shift 2\n",
             "PATH=''\n",
             "export PATH\n",
-            "exec /bin/sh -c \"$*\"\n",
+            "# Decode ssh's single remote command argument, then run the remote\n",
+            "# script without a login shell that could source host startup files.\n",
+            "remote_command=$1\n",
+            "eval \"set -- $remote_command\"\n",
+            "exec /bin/sh -c \"$3\"\n",
         );
         if write_fake(&mosh, mosh_script).is_err()
             || write_fake(
@@ -1124,8 +1128,8 @@ mod tests {
             .output();
         std::fs::remove_dir_all(&fake_bin).expect("remove fake SSH tools");
         let output = output.expect("run fake mosh and SSH launch");
-        assert_eq!(output.status.code(), Some(125));
         let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(125), "{stderr}");
         assert!(stderr.contains(MOSH_SERVER_MISSING_NOTICE), "{stderr}");
         assert!(stderr.contains("no usable dtach"), "{stderr}");
         assert!(!String::from_utf8_lossy(&output.stdout).contains("remote backend ran"));

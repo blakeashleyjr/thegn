@@ -1621,7 +1621,8 @@ impl Db {
             let _ = crate::fsperm::restrict_to_owner(path); // best-effort: hardening: a failed chmod must never block DB open
             Ok(db)
         } else {
-            let db = Self::init(conn).map_err(|error| add_open_context(error, path))?;
+            let db = Self::init_with(conn, schema_downgrade_allowed(), None, Some(path))
+                .map_err(|error| add_open_context(error, path))?;
             let _ = crate::fsperm::restrict_to_owner(path); // best-effort: hardening: a failed chmod must never block DB open
             Ok(db)
         }

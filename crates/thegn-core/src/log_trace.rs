@@ -1796,9 +1796,10 @@ mod tests {
                 });
                 install_panic_hook();
                 install_panic_hook();
-                let result = std::panic::catch_unwind(|| {
+                let result = std::thread::spawn(|| {
                     std::panic::panic_any("TOKEN=panic-payload-secret-sentinel");
-                });
+                })
+                .join();
                 let worker_result = std::thread::spawn(|| {
                     panic!("failed\u{2003}TOKEN=panic-secret-sentinel");
                 })

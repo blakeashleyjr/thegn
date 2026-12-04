@@ -14,8 +14,9 @@ normalizing them, resolving configuration, probing repositories, or launching
 processes. Names MUST reject empty or overlong input, parent traversal (`..`),
 absolute paths, leading dashes, NUL, and newline/control characters. Git branch
 names MAY contain hierarchy separators but MUST also satisfy Git ref-name
-rules. Revision expressions use the shared Git operand checks while retaining
-supported revision syntax such as `HEAD~2` and `HEAD..HEAD~2`.
+rules; backslashes MUST be rejected for every name, including hierarchical
+branch names. Revision expressions use the shared Git operand checks while
+retaining supported syntax such as `HEAD~2` and `HEAD..HEAD~2`.
 
 Fields that represent actual paths, such as a repository or worktree path, MUST
 retain their path-specific validation and MUST NOT be reinterpreted as names.

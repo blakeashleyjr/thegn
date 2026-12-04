@@ -160,8 +160,6 @@ impl GatedRequest {
     /// object keys in insertion order, so we build the object with a fixed
     /// shape.
     pub fn canonical(&self) -> String {
-        // Values here are scalars/strings/arrays of strings, so their own
-        // serialization is already canonical.
         format!(
             "{{\"key\":{},\"value\":{}}}",
             serde_json::to_string(&self.key).unwrap_or_default(),
@@ -762,6 +760,13 @@ pub fn classify_repo_overlay(
                     union.push(m);
                 }
             } else {
+                events.push(ClampEvent::deny(
+                    layer,
+                    "sandbox.mounts",
+                    RepoFieldRule::AccumulateGated,
+                    json!(m),
+                    "mount request is pending explicit trust approval",
+                ));
                 pending.push(gr);
             }
         }

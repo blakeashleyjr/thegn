@@ -398,6 +398,39 @@ pub fn restrict_dir_to_owner(path: &Path) -> std::io::Result<()> {
     restrict(path, 0o700)
 }
 
+/// Exclusively create an owner-only directory without replacing an existing
+/// path. Unix applies mode 0700 at creation; other platforms apply their
+/// owner-only permission mechanism immediately after creation.
+pub fn create_owner_only_dir_exclusive(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(path)?;
+        restrict_created_dir(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(path)?;
+        restrict_created_dir(path)
+    }
+}
+
+fn restrict_created_dir(path: &Path) -> std::io::Result<()> {
+    if let Err(error) = restrict_dir_to_owner(path) {
+        if let Err(cleanup_error) = std::fs::remove_dir(path) {
+            tracing::debug!(
+                %cleanup_error,
+                path = %path.display(),
+                "could not remove an insecure temporary directory"
+            );
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Make an owner-private file executable (`0o700` on Unix; a no-op where
 /// permission bits carry no execute meaning). Keeps platform `#[cfg]` out of
 /// call sites.

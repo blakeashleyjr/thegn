@@ -451,6 +451,7 @@ self: {
     clipboard.remote_dir = cfg.clipboardRemoteDir;
     clipboard.keep_hours = cfg.clipboardKeepHours;
     clipboard.persist_registers = cfg.clipboardPersistRegisters;
+    clipboard.allow_pane_writes = cfg.clipboardAllowPaneWrites;
     loc.enabled = cfg.locEnabled;
     loc.scan_interval_secs = cfg.locScanIntervalSecs;
     loc.max_scan_per_round = cfg.locMaxScanPerRound;
@@ -1199,6 +1200,12 @@ in {
       type = lib.types.nullOr (lib.types.bool);
       default = null;
       description = "Keep yanked text in the state database across restarts (default off: registers stay in memory). Unset (null) = the binary's default.";
+    };
+
+    clipboardAllowPaneWrites = lib.mkOption {
+      type = lib.types.nullOr (lib.types.bool);
+      default = null;
+      description = "Allow pane OSC 52 sets to write the outer terminal clipboard (default off; reads remain disabled). Unset (null) = the binary's default.";
     };
 
     locEnabled = lib.mkOption {

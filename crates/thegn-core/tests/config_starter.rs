@@ -125,14 +125,16 @@ fn validation_errors_locate_syntax_unknown_keys_and_wrong_types() {
         "{errors:?}"
     );
 
-    let legacy = "# the legacy spelling stays locatable\nprojects_dir = 17\n";
-    let errors = thegn_core::config_validate::validate_str(legacy);
-    assert!(
-        errors.iter().any(|error| {
-            error.contains("config would be rejected on load") && error.contains("line 2")
-        }),
-        "{errors:?}"
-    );
+    for spelling in ["projects_dir", "workspaces_dir"] {
+        let legacy = format!("# the legacy spelling stays locatable\n{spelling} = 17\n");
+        let errors = thegn_core::config_validate::validate_str(&legacy);
+        assert!(
+            errors.iter().any(|error| {
+                error.contains("config would be rejected on load") && error.contains("line 2")
+            }),
+            "{spelling}: {errors:?}"
+        );
+    }
 
     let repeated = "[sandbox.git]\ndeny_refs = [\n  \"refs/heads/ok\",\n  \"heads/main\",\n]\n";
     let errors = thegn_core::config_validate::validate_str(repeated);
@@ -142,6 +144,23 @@ fn validation_errors_locate_syntax_unknown_keys_and_wrong_types() {
         }),
         "{errors:?}"
     );
+}
+
+#[test]
+fn ignorable_unknown_key_does_not_hide_deserialization_rejection() {
+    let body = "future_top_level_key = true\n[stats]\nbattery_warn = 256\n";
+    let diagnostics = thegn_core::config_validate::validate_diagnostics_with_policy(
+        body,
+        thegn_core::config_validate::UnknownKeys::RejectSecurityRelevant,
+    );
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic.severity == thegn_core::config_validate::ValidationSeverity::Warning
+            && diagnostic.message.contains("unknown key")
+    }), "{diagnostics:?}");
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic.severity == thegn_core::config_validate::ValidationSeverity::Error
+            && diagnostic.message.contains("config would be rejected on load")
+    }), "{diagnostics:?}");
 }
 
 #[test]

@@ -59,7 +59,7 @@ pub fn validate_path_identity_name<'a>(
     if name.chars().any(char::is_control) {
         return Err(invalid("must not contain control characters"));
     }
-    if !hierarchical && (name.contains('/') || name.contains('\\')) {
+    if name.contains('\\') || (!hierarchical && name.contains('/')) {
         return Err(invalid("must be a single path component"));
     }
     Ok(name)

@@ -419,8 +419,7 @@ fn validate_date(date: &str) -> Result<(), String> {
 }
 fn validate_archive_path(path: &str) -> Result<(), String> {
     let valid = path.strip_prefix("openspec/changes/archive/").and_then(|rest| rest.strip_suffix('/')).is_some_and(|rest| {
-        let Some((date, slug)) = rest.split_once('-') else { return false; };
-        let _ = date;
+        let Some((_, slug)) = rest.split_once('-') else { return false; };
         let split = rest.splitn(4, '-').collect::<Vec<_>>();
         split.len() == 4 && split[0].len() == 4 && split[1].len() == 2 && split[2].len() == 2
             && split.iter().take(3).all(|part| part.bytes().all(|b| b.is_ascii_digit()))
@@ -496,8 +495,8 @@ fn pretty_registry_json(value: &Value, context: &str, depth: usize) -> Result<St
 mod tests {
     use super::*;
 
-    const INDEX: &str = r#"{"schema_version":1,"entries":[]}"#;
-    const ISSUES: &str = r#"{"schema_version":1,"issues":[]}"#;
+    const INDEX: &str = r#"{"schema_version":1,"projects":["Project"],"entries":[{"change":"zzz-baseline-change","lifecycle":"active","disposition":"alpha-delivery","owners":[],"summary":"Baseline delivery registry entry."}]}"#;
+    const ISSUES: &str = r#"{"schema_version":1,"scope":"baseline issue inventory for registry tests","issues":[{"issue":"THE-999999999","project":"Project","changes":["zzz-baseline-change"]}]}"#;
 
     #[test]
     fn registration_is_idempotent_and_sorts_changes_and_issues() {
@@ -507,7 +506,7 @@ mod tests {
         };
         let one = Registration {
             change: "second-change",
-            issue: "THE-20",
+            issue: "THE-1000",
             project: "Project",
             delivered_at: None,
             deliver: false,
@@ -517,7 +516,7 @@ mod tests {
         assert_eq!(first, second);
         let lower = Registration {
             change: "first-change",
-            issue: "THE-3",
+            issue: "THE-999",
             project: "Project",
             delivered_at: None,
             deliver: false,
@@ -526,7 +525,7 @@ mod tests {
         let index: Value = serde_json::from_str(&sorted.index).expect("valid index");
         assert_eq!(index["entries"][0]["change"], "first-change");
         let issues: Value = serde_json::from_str(&sorted.issues).expect("valid issues");
-        assert_eq!(issues["issues"][0]["issue"], "THE-3");
+        assert_eq!(issues["issues"][0]["issue"], "THE-999");
     }
 
     #[test]
@@ -537,7 +536,7 @@ mod tests {
         };
         let mut registration = Registration {
             change: "done-change",
-            issue: "THE-5",
+            issue: "THE-20261235",
             project: "Project",
             delivered_at: Some("2026-12-02"),
             deliver: false,
@@ -559,7 +558,7 @@ mod tests {
 
     #[test]
     fn reconcile_reports_missing_orphan_and_ready_changes() {
-        let index = r#"{"entries":[{"change":"orphan-change","lifecycle":"active"},{"change":"ready-change","lifecycle":"active"}]}"#;
+        let index = r#"{"schema_version":1,"projects":["Project"],"entries":[{"change":"orphan-change","lifecycle":"active","disposition":"alpha-delivery","owners":[],"summary":"An orphaned registry entry."},{"change":"ready-change","lifecycle":"active","disposition":"alpha-delivery","owners":[],"summary":"A change ready for delivery."}]}"#;
         let report = reconcile(
             index,
             &[

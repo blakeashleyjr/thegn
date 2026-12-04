@@ -427,8 +427,10 @@ pub fn build_call(
 }
 
 fn encode_query(query: &serde_json::Map<String, serde_json::Value>) -> String {
-    query
-        .iter()
+    let mut entries: Vec<_> = query.iter().collect();
+    entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    entries
+        .into_iter()
         .map(|(k, v)| {
             let v = match v {
                 serde_json::Value::String(s) => s.clone(),

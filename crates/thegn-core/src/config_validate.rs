@@ -503,7 +503,12 @@ fn source_location(body: &str, offset: usize) -> String {
 /// tree. This preserves locations through compatibility normalization and
 /// distinguishes repeated array elements.
 fn locate_diagnostic(body: &str, message: String) -> String {
-    let Some((path, _)) = message.split_once(": ") else {
+    let diagnostic = message
+        .split_once("config would be rejected on load: ")
+        .map_or(message.as_str(), |(_, detail)| {
+            detail.split_once("; ").map_or(detail, |(_, raw)| raw)
+        });
+    let Some((path, _)) = diagnostic.split_once(": ") else {
         return message;
     };
     let Ok(document) = toml_edit::Document::<&str>::parse(body) else {
@@ -511,7 +516,7 @@ fn locate_diagnostic(body: &str, message: String) -> String {
     };
     let mut candidates = vec![path.to_string()];
     for (canonical, legacy) in [
-        ("workspaces_dir", "projects_dir"),
+        ("projects_dir", "workspaces_dir"),
         ("ui.confirm_delete_project", "ui.confirm_delete_workspace"),
         ("ui.sidebar_project_sort", "ui.sidebar_workspace_sort"),
     ] {
@@ -745,31 +750,38 @@ fn validate_normalized(body: &str) -> Vec<String> {
     // This catches shape/type errors; the schema walk below catches the
     // warn-and-default enum values `Deserialize` never rejects.
     let load_error = match toml::from_str::<Config>(body) {
-        Err(e) => Some(e),
+        Err(_) => true,
         // Templates are strings as far as the schema is concerned, so their
         // placeholders can only be checked once the file has deserialized.
         Ok(cfg) => {
             errs.extend(typed_semantic_errors(&cfg, SemanticMode::AllDiagnostics));
-            None
+            false
         }
     };
     let val = serde_json::to_value(val).expect("TOML values are JSON-compatible");
     let root = config_schema();
     let before_schema = errs.len();
     walk_object(&root.schema, root, &val, "", &mut errs, true);
-    if load_error.is_some() {
-        let type_errors: Vec<String> = errs[before_schema..]
+    if load_error {
+        let schema_errors = &errs[before_schema..];
+        let unknown_key_errors: Vec<String> = schema_errors
+            .iter()
+            .filter(|message| message.contains(": unknown key"))
+            .cloned()
+            .collect();
+        let type_errors: Vec<String> = schema_errors
             .iter()
             .filter(|message| message.contains(": expected "))
             .cloned()
             .collect();
         errs.truncate(before_schema);
+        errs.extend(unknown_key_errors);
         if type_errors.is_empty() {
             errs.push("config would be rejected on load: invalid value type".to_string());
         } else {
-            let located = locate_diagnostic(body, type_errors[0].clone());
             errs.push(format!(
-                "config would be rejected on load: invalid value type; {located}"
+                "config would be rejected on load: invalid value type; {}",
+                type_errors[0]
             ));
         }
     }

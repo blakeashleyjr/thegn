@@ -135,24 +135,8 @@ fn temporary_backup_dir(dir: &Path, stamp: &str, from_version: i64) -> Result<Pa
             ".{PREFIX}{stamp}-v{from_version}-{}-{nonce}.tmp",
             std::process::id()
         ));
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
-        }
-        match builder.create(&path) {
-            Ok(()) => {
-                if let Err(error) = crate::fsperm::restrict_dir_to_owner(&path) {
-                    if let Err(cleanup_error) = std::fs::remove_dir(&path) {
-                        tracing::debug!(%cleanup_error, path = %path.display(), "could not remove an insecure temporary backup directory");
-                    }
-                    return Err(error).with_context(|| {
-                        format!("restrict temporary backup directory {}", path.display())
-                    });
-                }
-                return Ok(path);
-            }
+        match crate::fsperm::create_owner_only_dir_exclusive(&path) {
+            Ok(()) => return Ok(path),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
                 return Err(error).with_context(|| {
