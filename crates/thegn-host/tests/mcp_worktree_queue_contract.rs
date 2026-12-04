@@ -46,13 +46,13 @@ impl Fixture {
         std::fs::create_dir_all(&config_dir).expect("create thegn config directory");
         let worktrees_dir = root.path().join("worktrees");
         std::fs::write(
-            // `gate_sandbox = "off"`: this contract covers the MCP queue verbs,
-            // not the gate sandbox. A sealed gate resolves the host's backend
-            // chain (containers first), so a host with Docker would route it
-            // into an OCI gate path that is not supported yet (THE-3073).
+            // The unattended drain requires the sealed gate. Pin its sandbox
+            // chain to bwrap: the default chain tries containers first, so a
+            // host with Docker would route the gate into the OCI path, which
+            // cannot mount the gate workspace (THE-3073).
             config_dir.join("config.toml"),
             format!(
-                "worktrees_dir = {:?}\n\n[mcp.serve]\nscopes = {:?}\n\n[merge_queue]\nenabled = true\ntarget_branch = \"main\"\ngate_on = true\ngate_command = \"true\"\ngate_sandbox = \"off\"\n",
+                "worktrees_dir = {:?}\n\n[mcp.serve]\nscopes = {:?}\n\n[merge_queue]\nenabled = true\ntarget_branch = \"main\"\ngate_on = true\ngate_command = \"true\"\n\n[sandbox]\nbackend_chain = [\"bwrap\"]\n",
                 worktrees_dir,
                 scopes.split(',').collect::<Vec<_>>()
             ),
