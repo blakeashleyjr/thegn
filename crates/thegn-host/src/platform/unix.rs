@@ -221,10 +221,12 @@ mod terminal_teardown_tests {
         if std::env::var_os("THEGN_PANIC_EIO_CHILD").is_none() {
             return;
         }
-        let (master, slave) = pty();
-        drop(slave);
-        // A PTY master with no open slave returns EIO on write.
-        thegn_core::log_trace::register_crash_notice(master);
+        // A notice writer whose writes always fail. A PTY master with a closed
+        // slave is NOT reliable for this: some kernels buffer the write instead
+        // of returning EIO, and the notice then never reaches stderr. A
+        // read-only descriptor fails every write (EBADF) on every platform.
+        let failing = std::fs::File::open("/dev/null").expect("open /dev/null read-only");
+        thegn_core::log_trace::register_crash_notice(failing);
         thegn_core::log_trace::install_panic_hook();
         let outcome = std::panic::catch_unwind(|| {
             panic!("--token panic-secret-sentinel safe");

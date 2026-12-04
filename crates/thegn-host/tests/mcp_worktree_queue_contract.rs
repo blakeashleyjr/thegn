@@ -101,6 +101,21 @@ impl Fixture {
             "git init failed: {}",
             String::from_utf8_lossy(&init.stderr)
         );
+        // The merge drain under test commits with the ambient environment, so
+        // the identity must live in the fixture repo: machines without a
+        // global git identity (fresh build VMs) must still pass.
+        for (key, value) in [
+            ("user.name", "Thegn Test"),
+            ("user.email", "test@example.invalid"),
+        ] {
+            let set = thegn_core::util::git_cmd(&self.repo)
+                .args(["config", key, value])
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .expect("set fixture identity");
+            assert!(set.status.success(), "git config {key} failed");
+        }
         let commit = thegn_core::util::git_cmd(&self.repo)
             .args([
                 "-c",

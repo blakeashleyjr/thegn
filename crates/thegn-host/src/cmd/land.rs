@@ -1094,6 +1094,11 @@ mod landed_row_tests {
             &repo,
             &["-c", "commit.gpgsign=false", "init", "-q", "-b", "main"],
         );
+        // The code under test (the fold's `git commit-tree`) runs with the
+        // ambient environment, so the identity must live in the repo itself:
+        // a machine without a global git identity must still pass.
+        git(&repo, &["config", "user.name", "t"]);
+        git(&repo, &["config", "user.email", "t@e"]);
         git(
             &repo,
             &[
