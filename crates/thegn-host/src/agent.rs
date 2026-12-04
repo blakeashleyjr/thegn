@@ -7068,6 +7068,9 @@ pub fn launch_spec_full(
     daemon_persistent: bool,
     extras: LaunchExtras<'_>,
 ) -> anyhow::Result<LaunchSpec> {
+    let _phase = crate::perf_timing::LaunchPhase::start(
+        "pane.environment_and_toolchain_resolution",
+    );
     // One state-DB handle for the whole resolution (each open re-runs the
     // pragmas). The location read hands back the handle it opened, so the
     // state reads below reuse it instead of opening SQLite a second time —

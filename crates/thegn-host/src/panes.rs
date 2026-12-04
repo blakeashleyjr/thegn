@@ -229,7 +229,52 @@ fn command_on_path(name: &str) -> Option<String> {
         .map(|candidate| candidate.to_string_lossy().into_owned())
 }
 
+const PANE_SHELL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+const PANE_SHELL_CACHE_LIMIT: usize = 16;
+
+type PaneShellKey = (
+    Option<String>,
+    Option<std::ffi::OsString>,
+    Option<std::ffi::OsString>,
+);
+type PaneShellCache = std::collections::HashMap<PaneShellKey, (std::time::Instant, String)>;
+
+fn cached_pane_shell(
+    cache: &mut PaneShellCache,
+    key: PaneShellKey,
+    now: std::time::Instant,
+    resolve: impl FnOnce() -> String,
+) -> String {
+    if let Some((at, shell)) = cache.get(&key)
+        && now.saturating_duration_since(*at) < PANE_SHELL_CACHE_TTL
+    {
+        return shell.clone();
+    }
+    let shell = resolve();
+    if cache.len() >= PANE_SHELL_CACHE_LIMIT {
+        cache.clear();
+    }
+    cache.insert(key, (now, shell.clone()));
+    shell
+}
+
+static PANE_SHELL_CACHE: std::sync::OnceLock<std::sync::Mutex<PaneShellCache>> =
+    std::sync::OnceLock::new();
+
 fn resolve_pane_shell(shell_env: Option<String>) -> String {
+    let path = std::env::var_os("PATH");
+    let comspec = std::env::var_os("COMSPEC");
+    let key = (shell_env.clone(), path, comspec);
+    let cache = PANE_SHELL_CACHE.get_or_init(Default::default);
+    if let Ok(mut cache) = cache.lock() {
+        return cached_pane_shell(&mut cache, key, std::time::Instant::now(), || {
+            resolve_pane_shell_uncached(shell_env)
+        });
+    }
+    resolve_pane_shell_uncached(shell_env)
+}
+
+fn resolve_pane_shell_uncached(shell_env: Option<String>) -> String {
     if let Some(shell) = shell_env {
         let trimmed = shell.trim();
         if !trimmed.is_empty() && path_is_executable_file(std::path::Path::new(trimmed)) {
@@ -276,7 +321,9 @@ pub(crate) fn pane_shell_argv(
     terminal_connection: &str,
 ) -> (String, Vec<String>) {
     let raw = if terminal_connection.is_empty() {
+        let phase = crate::perf_timing::LaunchPhase::start("pane.shell_resolution");
         let shell = resolve_pane_shell(std::env::var("SHELL").ok());
+        phase.finish();
         let login = std::env::var("THEGN_LOGIN_SHELL")
             .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
             .unwrap_or(false);
@@ -342,7 +389,10 @@ pub(crate) fn terminal_launch_spec_for_group(
     // every caller of this builder runs off-thread.
     let backend = sandbox_backend.trim();
     if connection.is_empty() && !backend.is_empty() && backend != "host" && backend != "none" {
-        let wrapped = match sandbox_wrap_shell(cfg, backend, &argv) {
+        let phase = crate::perf_timing::LaunchPhase::start("pane.sandbox_selection_and_mount_plan");
+        let wrapped_result = sandbox_wrap_shell(cfg, backend, &argv);
+        phase.finish();
+        let wrapped = match wrapped_result {
             Err(error) => return Err(error.context("sandbox entry refused")),
             Ok(Some(wrapped)) => wrapped,
             Ok(None) => {
@@ -1376,6 +1426,8 @@ impl Panes {
         // longer in the tree: spawning for its departed id would orphan the
         // fresh pane (the identity binding below would find no leaf to attach it to).
         let leaves: std::collections::HashSet<u32> = tab.center.pane_ids().into_iter().collect();
+        let spawn_phase =
+            crate::perf_timing::LaunchPhase::start("pane.spawn_and_daemon_session");
         for (old, spec) in specs {
             if !leaves.contains(old) {
                 tracing::debug!(
@@ -1660,6 +1712,7 @@ impl Panes {
                 }
             }
         }
+        spawn_phase.finish();
         tracing::info!(
             target: "thegn::startup",
             spawn_ms = spawn_t0.elapsed().as_millis() as u64,
@@ -2662,6 +2715,42 @@ mod tests {
             std::path::Path::new(&shell).is_file(),
             "fallback shell should exist on disk: {shell}"
         );
+    }
+
+    #[test]
+    fn repeated_pane_shell_resolution_reuses_cached_probe() {
+        let mut cache = PaneShellCache::default();
+        let now = std::time::Instant::now();
+        let key = (
+            Some("/example/shell".to_string()),
+            Some(std::ffi::OsString::from("/example/bin")),
+            None,
+        );
+        let mut probes = 0;
+        let first = cached_pane_shell(&mut cache, key.clone(), now, || {
+            probes += 1;
+            "/example/bin/zsh".to_string()
+        });
+        let second = cached_pane_shell(&mut cache, key.clone(), now, || {
+            probes += 1;
+            "/example/bin/bash".to_string()
+        });
+
+        assert_eq!(first, "/example/bin/zsh");
+        assert_eq!(second, first);
+        assert_eq!(probes, 1, "the second pane launch should skip shell probes");
+
+        let after_expiry = cached_pane_shell(
+            &mut cache,
+            key,
+            now + PANE_SHELL_CACHE_TTL,
+            || {
+                probes += 1;
+                "/example/bin/bash".to_string()
+            },
+        );
+        assert_eq!(after_expiry, "/example/bin/bash");
+        assert_eq!(probes, 2, "expired shell resolutions should be re-probed");
     }
 
     #[test]
