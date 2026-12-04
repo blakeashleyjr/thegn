@@ -419,8 +419,7 @@ fn validate_date(date: &str) -> Result<(), String> {
 }
 fn validate_archive_path(path: &str) -> Result<(), String> {
     let valid = path.strip_prefix("openspec/changes/archive/").and_then(|rest| rest.strip_suffix('/')).is_some_and(|rest| {
-        let Some((date, slug)) = rest.split_once('-') else { return false; };
-        let _ = date;
+        let Some((_date, slug)) = rest.split_once('-') else { return false; };
         let split = rest.splitn(4, '-').collect::<Vec<_>>();
         split.len() == 4 && split[0].len() == 4 && split[1].len() == 2 && split[2].len() == 2
             && split.iter().take(3).all(|part| part.bytes().all(|b| b.is_ascii_digit()))

@@ -65,8 +65,8 @@ Schema bump and migration land with the slice that adds the table.
 
 ## Polling cadence and cost budget
 
-- Background sampler: one probe per running remote sandbox every 60 s while a
-  thegn client is attached, 300 s otherwise; never probes a sandbox the
+- Background sampler: one probe per running remote sandbox every 300 s while a
+  thegn client is attached or detached; never probes a sandbox the
   provider reports cold or stopped (a probe would wake and bill it).
 - Concurrency: one probe in flight per provider account (shares the provider
   control gate); a probe that times out backs the sandbox off to 5 min.

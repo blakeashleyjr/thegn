@@ -33,8 +33,9 @@ use thegn_core::store::NotificationStore;
 use thegn_svc::provider::Provider;
 
 /// Probe cadence while a thegn client is attached (every hydrate pass runs in
-/// one).
-const ATTACHED_INTERVAL: Duration = Duration::from_secs(60);
+/// one). Keep periodic health reads bounded; exec stream ends still probe at
+/// once through the event hook.
+const ATTACHED_INTERVAL: Duration = Duration::from_secs(300);
 
 /// Probe cadence with no client attached (a headless producer).
 const DETACHED_INTERVAL: Duration = Duration::from_secs(300);
@@ -496,7 +497,7 @@ mod tests {
 
     #[test]
     fn cadence_and_lifetime_tables() {
-        assert_eq!(cadence(true), Duration::from_secs(60));
+        assert_eq!(cadence(true), Duration::from_secs(300));
         assert_eq!(cadence(false), Duration::from_secs(300));
         assert_eq!(
             lifetime_left_secs(Some(NOW - 3_000_000), 3600, NOW),
@@ -511,12 +512,27 @@ mod tests {
     }
 
     #[test]
+    fn attached_probe_policy_caps_steady_sampling_at_twelve_per_hour() {
+        let mut schedule = Schedule::default();
+        let interval = cadence(true);
+        let mut due_probes = 0;
+        for elapsed_secs in (0..3600).step_by(interval.as_secs() as usize) {
+            let now_ms = NOW + (elapsed_secs as i64 * 1000);
+            if schedule.due("sx/s1", now_ms) {
+                due_probes += 1;
+                schedule.sampled("sx/s1", now_ms, interval);
+            }
+        }
+        assert_eq!(due_probes, 12);
+    }
+
+    #[test]
     fn schedule_throttles_and_backs_off() {
         let mut s = Schedule::default();
         assert!(s.due("k", NOW));
         s.sampled("k", NOW, ATTACHED_INTERVAL);
-        assert!(!s.due("k", NOW + 59_000));
-        assert!(s.due("k", NOW + 60_000));
+        assert!(!s.due("k", NOW + 299_000));
+        assert!(s.due("k", NOW + 300_000));
         s.failed("k", NOW);
         assert!(!s.due("k", NOW + 299_000));
         assert!(s.due("k", NOW + 300_000));

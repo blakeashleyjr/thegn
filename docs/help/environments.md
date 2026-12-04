@@ -506,8 +506,8 @@ cases remain called out below where they have not been exercised.
   example `sprite out of memory: kernel killed rustc 3.7 GB`, and a lifetime
   under an hour. With `--json` the same report is the `health` object.
 - **Background health sampler.** While thegn runs, it probes each running
-  provider sandbox that belongs to a worktree about once a minute (every
-  5 minutes after a failed or timed-out probe). A sandbox the provider reports
+  provider sandbox that belongs to a worktree about once every 5 minutes
+  (including after a failed or timed-out probe). A sandbox the provider reports
   cold, warm or stopped is never probed, since that would wake and bill it. A
   changed boot id raises one notification naming the cause (`sprite restarted:
 likely out of memory (3.7 GB of 4.0 GB used before the restart)`, `it slept
