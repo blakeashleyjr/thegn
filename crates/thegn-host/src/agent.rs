@@ -972,6 +972,8 @@ fn prepare_sandbox_env_with_selection_on_host_os(
         // re-walk every entry — N² probes and N copies of the host-fallback
         // warning for one spawn. The single fallback notice is emitted below,
         // after the last candidate.
+        let backend_phase =
+            crate::perf_timing::LaunchPhase::start("pane.sandbox_backend_and_mount_plan");
         let resolved = sandbox::resolve_placed_exact(
             &candidate,
             loc,
@@ -979,6 +981,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
             hardening,
             exec_placement.clone(),
         );
+        backend_phase.finish();
         if resolved.is_none() && exec_placement.is_local()
             && let Some(backend) = sandbox::Backend::from_config(candidate.backend)
         {
@@ -7069,7 +7072,7 @@ pub fn launch_spec_full(
     extras: LaunchExtras<'_>,
 ) -> anyhow::Result<LaunchSpec> {
     let _phase = crate::perf_timing::LaunchPhase::start(
-        "pane.environment_and_toolchain_resolution",
+        "pane.worktree_environment_and_toolchain_resolution",
     );
     // One state-DB handle for the whole resolution (each open re-runs the
     // pragmas). The location read hands back the handle it opened, so the

@@ -480,6 +480,7 @@ impl PtyPane {
         let detach_on_drop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let pid_cell = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let (lifetime, owner_gone) = tokio::sync::oneshot::channel();
+        let spawn_phase = crate::perf_timing::LaunchPhase::start("pane.stream_relay_schedule");
         rt.spawn(relay_exec_owned(
             id,
             source,
@@ -494,6 +495,7 @@ impl PtyPane {
             pid_cell.clone(),
             Some(owner_gone),
         ));
+        spawn_phase.finish();
         Self {
             io: PaneIo::Stream {
                 control: ctrl_tx,

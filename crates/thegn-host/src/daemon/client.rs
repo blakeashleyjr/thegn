@@ -1219,7 +1219,13 @@ impl LazyDaemonSource {
 
 impl ExecSource for LazyDaemonSource {
     fn open<'a>(&'a self, spec: &'a ExecSpec) -> BoxFuture<'a, Result<ExecSession>> {
-        Box::pin(async move { self.source().await?.open_and_attach(spec).await })
+        Box::pin(async move {
+            let phase =
+                crate::perf_timing::LaunchPhase::start("pane.daemon_discovery_and_session_open");
+            let result = self.source().await?.open_and_attach(spec).await;
+            phase.finish();
+            result
+        })
     }
 
     fn attach<'a>(

@@ -497,6 +497,36 @@ pub struct Mount {
     pub cache: bool,
 }
 
+// Host toolchain/cache mounts are reusable across a launch burst, but the
+// underlying directories can appear or disappear while the compositor runs.
+const STABLE_MOUNT_PLAN_TTL: Duration = Duration::from_secs(30);
+type StableMountPlanCache = std::collections::HashMap<String, (std::time::Instant, Vec<Mount>)>;
+
+fn cached_stable_mount_plan(
+    cache: &std::sync::Mutex<StableMountPlanCache>,
+    key: String,
+    build: impl FnOnce() -> Vec<Mount>,
+) -> Vec<Mount> {
+    let now = std::time::Instant::now();
+    if let Ok(entries) = cache.lock()
+        && let Some((at, plan)) = entries.get(&key)
+        && now.saturating_duration_since(*at) < STABLE_MOUNT_PLAN_TTL
+    {
+        return plan.clone();
+    }
+    let plan = build();
+    if let Ok(mut entries) = cache.lock() {
+        if entries.len() >= 32 {
+            entries.clear();
+        }
+        entries.insert(key, (now, plan.clone()));
+    }
+    plan
+}
+
+static STABLE_MOUNT_PLAN_CACHE: std::sync::OnceLock<std::sync::Mutex<StableMountPlanCache>> =
+    std::sync::OnceLock::new();
+
 /// Resolved per-pane / aggregate ceilings for a spec. See
 /// [`crate::sandbox_cpucap`] for how each field maps onto the backend argv.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2582,13 +2612,31 @@ fn resolve_placed_with(
     let seal_home: Option<String> = profile
         .hides_home()
         .then(|| std::env::var("HOME").unwrap_or_default());
-    let host_toolchain = || {
-        if seal_home.is_some() {
-            crate::sandbox_mounts::host_toolchain_mounts_sealed_home()
-        } else {
-            host_toolchain_mounts_ro_home(home_ro)
-        }
-    };
+    let stable_mount_key = format!(
+        "toolchain|{}|{:?}|{:?}|{}|{}|{}",
+        std::env::var("HOME").unwrap_or_default(),
+        backend,
+        profile,
+        home_ro,
+        seal_home.is_some(),
+        inject_host_toolchain
+    );
+    let host_toolchain_mounts = cached_stable_mount_plan(
+        STABLE_MOUNT_PLAN_CACHE.get_or_init(Default::default),
+        stable_mount_key,
+        || {
+            if inject_host_toolchain {
+                if seal_home.is_some() {
+                    crate::sandbox_mounts::host_toolchain_mounts_sealed_home()
+                } else {
+                    host_toolchain_mounts_ro_home(home_ro)
+                }
+            } else {
+                Vec::new()
+            }
+        },
+    );
+    let host_toolchain = || host_toolchain_mounts.clone();
 
     // Emit the host-toolchain substrate (ro $HOME) BEFORE the worktree/caches so
     // the read-write worktree, git dir, and caches — which live *under* $HOME —
@@ -2615,7 +2663,12 @@ fn resolve_placed_with(
             }
             add_worktree_mounts(&mut mounts);
             if cfg.auto_caches {
-                mounts.extend(auto_cache_mounts());
+                let cache_key = format!("auto-cache|{}", std::env::var("HOME").unwrap_or_default());
+                mounts.extend(cached_stable_mount_plan(
+                    STABLE_MOUNT_PLAN_CACHE.get_or_init(Default::default),
+                    cache_key,
+                    auto_cache_mounts,
+                ));
             }
         }
         FileAccess::Custom => add_worktree_mounts(&mut mounts),
@@ -2821,7 +2874,9 @@ fn resolve_placed_with(
             &worktree,
             git_common.as_deref(),
             std::env::var("THEGN_PROFILE").ok().as_deref(),
-            std::env::var_os("CLAUDE_CONFIG_DIR").as_deref().map(std::path::Path::new),
+            std::env::var_os("CLAUDE_CONFIG_DIR")
+                .as_deref()
+                .map(std::path::Path::new),
         )
     } else {
         Vec::new()

@@ -761,6 +761,7 @@ pub(crate) fn prune_output_degraded(
 /// drawer control channel, and mark pane damage. Moved verbatim from the run.rs drain
 /// (adapted to `ctx` borrows; per-chunk work now runs once per merged buffer).
 fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bool) {
+    ctx.panes.record_first_output_proxy(id);
     // First output ⇒ THE-213 retire: the pane's spawn card (and, on the next
     // derive, its sampler target) dies now, so a card can never outlive real
     // content. A single hash lookup per chunk; a miss after the first retire.
