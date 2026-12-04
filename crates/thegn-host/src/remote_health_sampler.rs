@@ -513,17 +513,15 @@ mod tests {
 
     #[test]
     fn attached_probe_policy_caps_steady_sampling_at_twelve_per_hour() {
+        let db = Db::open_memory().unwrap();
+        let fake = Fake::new((0..12).map(|_| probe("boot-a", 1_000)).collect());
         let mut schedule = Schedule::default();
-        let interval = cadence(true);
-        let mut due_probes = 0;
-        for elapsed_secs in (0..3600).step_by(interval.as_secs() as usize) {
+        let t = target("running");
+        for elapsed_secs in (0..3600).step_by(5) {
             let now_ms = NOW + (elapsed_secs as i64 * 1000);
-            if schedule.due("sx/s1", now_ms) {
-                due_probes += 1;
-                schedule.sampled("sx/s1", now_ms, interval);
-            }
+            visit(&db, &fake, &mut schedule, &t, true, now_ms);
         }
-        assert_eq!(due_probes, 12);
+        assert_eq!(*fake.calls.borrow(), 12);
     }
 
     #[test]
@@ -572,7 +570,7 @@ mod tests {
             visit(&db, &fake, &mut schedule, &t, true, NOW + 1_000),
             Visit::NotDue
         );
-        let Visit::Sampled(events) = visit(&db, &fake, &mut schedule, &t, true, NOW + 61_000)
+        let Visit::Sampled(events) = visit(&db, &fake, &mut schedule, &t, true, NOW + 300_000)
         else {
             panic!("expected a sample");
         };
@@ -597,7 +595,7 @@ mod tests {
         assert_eq!(unread[0].worktree_path, "/wt");
         assert!(unread[0].message.contains("likely out of memory"));
         // The same boot again raises nothing new.
-        let Visit::Sampled(again) = visit(&db, &fake, &mut schedule, &t, true, NOW + 130_000)
+        let Visit::Sampled(again) = visit(&db, &fake, &mut schedule, &t, true, NOW + 600_000)
         else {
             panic!("expected a sample");
         };
@@ -629,7 +627,7 @@ mod tests {
             &mut schedule,
             &target("running"),
             true,
-            NOW + 90_000,
+            NOW + 300_000,
         ) else {
             panic!("expected a sample");
         };
@@ -695,7 +693,10 @@ mod tests {
                 .any(|m| m == "sprite reaches its maximum lifetime in 10m")
         );
         // The next visit re-reads the same log tail and the same lifetime.
-        visit(&db, &fake, &mut schedule, &t, true, NOW + 60_000);
+        assert_eq!(
+            visit(&db, &fake, &mut schedule, &t, true, NOW + 300_000),
+            Visit::Sampled(vec![])
+        );
         assert_eq!(db.get_unread_notifications().unwrap().len(), 2);
     }
 

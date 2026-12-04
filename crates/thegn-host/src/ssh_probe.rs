@@ -2,13 +2,22 @@
 
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use thegn_core::placement::{Placement, SshPlacement};
 use thegn_proc::{Limits, Stream};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const PROBE_MARKER: &str = "THEGN_SSH_PROBE";
+/// SSH status can be read from several report surfaces. Refresh at most once
+/// every five minutes per placement, even when `env status --watch` ticks more
+/// often or control API clients request the same status repeatedly.
+const STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+struct ProbeCache {
+    entries: std::collections::HashMap<String, (Instant, SshStatus)>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub(crate) enum SshProbeResult {
@@ -29,7 +38,49 @@ pub(crate) struct SshStatus {
 
 /// Gather host reachability and optional remote worktree facts in one bounded SSH call.
 pub(crate) fn probe(ssh: &SshPlacement, path: Option<&str>) -> SshStatus {
-    probe_with(ssh, path, run_probe)
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ProbeCache>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(ProbeCache::default()));
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    probe_cached_with(&mut cache, ssh, path, Instant::now(), run_probe)
+}
+
+fn probe_cached_with(
+    cache: &mut ProbeCache,
+    ssh: &SshPlacement,
+    path: Option<&str>,
+    now: Instant,
+    runner: impl FnOnce(&[String], Duration) -> Option<(SshProbeResult, String)>,
+) -> SshStatus {
+    cache.entries.retain(|_, (sampled_at, _)| {
+        now.saturating_duration_since(*sampled_at) < STATUS_REFRESH_INTERVAL
+    });
+    let key = placement_key(ssh);
+    if let Some((sampled_at, status)) = cache.entries.get(&key)
+        && now.saturating_duration_since(*sampled_at) < STATUS_REFRESH_INTERVAL
+    {
+        let mut status = status.clone();
+        status.worktree_path = path.map(str::to_owned);
+        return status;
+    }
+    let status = probe_with(ssh, path, runner);
+    cache.entries.insert(key, (now, status.clone()));
+    status
+}
+
+fn placement_key(ssh: &SshPlacement) -> String {
+    format!(
+        "{}:{}:{:?}:{}:{:?}:{:?}:{:?}:{:?}",
+        ssh.host,
+        ssh.port,
+        ssh.kind,
+        ssh.forward_agent,
+        ssh.ssh_config,
+        ssh.jump_host,
+        ssh.identity,
+        ssh.extra_args,
+    )
 }
 
 pub(crate) fn probe_with(
@@ -240,6 +291,59 @@ mod tests {
         });
         assert_eq!(status.probe_result, SshProbeResult::TimedOut);
         assert!(!status.reachable);
+    }
+
+    #[test]
+    fn idle_five_second_status_refreshes_launch_at_most_twelve_probes_per_hour() {
+        let mut cache = ProbeCache::default();
+        let start = Instant::now();
+        let mut launches = 0;
+        for elapsed_secs in (0..3600).step_by(5) {
+            let status = probe_cached_with(
+                &mut cache,
+                &ssh(),
+                Some("/srv/worktree"),
+                start + Duration::from_secs(elapsed_secs as u64),
+                |_, _| {
+                    launches += 1;
+                    Some((
+                        SshProbeResult::Reachable,
+                        format!("{PROBE_MARKER} DTACH=1 MOSH=0"),
+                    ))
+                },
+            );
+            assert!(status.reachable);
+            assert_eq!(status.worktree_path.as_deref(), Some("/srv/worktree"));
+        }
+        assert_eq!(launches, 12);
+    }
+
+    #[test]
+    fn cached_status_refreshes_at_five_minutes_and_uses_the_requested_path() {
+        let mut cache = ProbeCache::default();
+        let start = Instant::now();
+        let mut launches = 0;
+        for (elapsed, path) in [
+            (0, "/srv/first"),
+            (299, "/srv/second"),
+            (300, "/srv/second"),
+        ] {
+            let status = probe_cached_with(
+                &mut cache,
+                &ssh(),
+                Some(path),
+                start + Duration::from_secs(elapsed),
+                |_, _| {
+                    launches += 1;
+                    Some((
+                        SshProbeResult::Reachable,
+                        format!("{PROBE_MARKER} DTACH=0 MOSH=1"),
+                    ))
+                },
+            );
+            assert_eq!(status.worktree_path.as_deref(), Some(path));
+        }
+        assert_eq!(launches, 2);
     }
 
 }
