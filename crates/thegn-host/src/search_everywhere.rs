@@ -824,6 +824,7 @@ impl PaletteSession {
                 .filter_map(|source| {
                     let rows = matches
                         .iter()
+                        .copied()
                         .enumerate()
                         .filter(|(_, item)| crate::palette::palette_item_source(item) == source)
                         .collect::<Vec<_>>();

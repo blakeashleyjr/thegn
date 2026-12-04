@@ -8150,7 +8150,7 @@ mod usage_default_tests {
             !cfg.allow_network,
             "no credentialed fetch until the user opts in"
         );
-        let stable = Config {
+        let mut stable = Config {
             usage: cfg,
             ..Config::default()
         };
