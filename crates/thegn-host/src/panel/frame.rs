@@ -580,6 +580,36 @@ fn section_ctx<'a>(
     }
 }
 
+/// Avoid constructing an open section body when the panel's skeleton leaves it
+/// no rows to display. The empty-body plan is sufficient to decide this: body
+/// content can only reduce the available rows, never create them.
+fn content_with_budget(
+    rows: usize,
+    header_rows: usize,
+    sections: usize,
+    build: impl FnOnce() -> Vec<PanelRow>,
+) -> (Vec<PanelRow>, budget::Plan) {
+    // One row is enough to ask whether the skeleton leaves any body space.
+    // `allocate` caps its result at `content_len`, so an empty probe always
+    // reports zero even when the panel has room for content.
+    let probe_plan = budget::allocate(rows, header_rows, 1, sections);
+    if probe_plan.content_rows == 0 {
+        return (Vec::new(), probe_plan);
+    }
+
+    let content = build();
+    let plan = budget::allocate(rows, header_rows, content.len(), sections);
+    (content, plan)
+}
+
+fn content_with_body_rows(body_rows: usize, build: impl FnOnce() -> Vec<PanelRow>) -> Vec<PanelRow> {
+    if body_rows == 0 {
+        Vec::new()
+    } else {
+        build()
+    }
+}
+
 /// Assemble the whole panel for a `cols` × `rows` rect. `focused` colors the
 /// header branch row with the accent. The Full width renders the slim-rail
 /// layout; Normal/Half keep the vertical accordion skeleton.
@@ -632,18 +662,17 @@ pub fn build_panel(
         model.panel.merge.is_some(),
     );
     let ctx = section_ctx(model, ui, cols, rows_for_body, header.len());
-    let content_raw = sections::content(ui.open, &ctx);
     let visible_secs: Vec<_> = ui
         .order
         .iter()
         .copied()
         .filter(|s| s.tab() == ui.tab)
         .collect();
-    let plan = budget::allocate(
+    let (content_raw, plan) = content_with_budget(
         rows_for_body,
         header.len(),
-        content_raw.len(),
         visible_secs.len(),
+        || sections::content(ui.open, &ctx),
     );
 
     let mut out: Vec<PanelRow> = Vec::new();
@@ -687,10 +716,12 @@ pub fn build_panel(
                 (format!("/ {}", ui.help.query), Tok::Slot(S::Text))
             };
             vec![seg(tok, text), sp(1)]
-        } else {
+        } else if out.len() < rows {
             let mut r = sections::summary(section, model);
             r.push(sp(1));
             r
+        } else {
+            Vec::new()
         };
         let mut srow =
             PanelRow::plain(Line::split(left, right)).with_hit(PanelHit::OpenSection(section));
@@ -873,7 +904,7 @@ fn build_full(
         cols: cols.saturating_sub(2),
         rows: plan.body_rows,
     };
-    let content = sections::content(ui.open, &ctx);
+    let content = content_with_body_rows(plan.body_rows, || sections::content(ui.open, &ctx));
     let pad_one = |line: Line| match line {
         Line::Segs(mut v) => {
             v.insert(0, sp(1));
@@ -1032,6 +1063,44 @@ mod tests {
                 format!("{}|{}", segs(l), segs(r))
             }
         }
+    }
+
+    #[test]
+    fn panel_skips_open_section_work_when_the_body_has_no_rows() {
+        let mut built = false;
+        let (content, plan) = content_with_budget(7, 3, 5, || {
+            built = true;
+            vec![PanelRow::blank()]
+        });
+
+        assert!(!built, "a body hidden by the panel height must not be built");
+        assert!(content.is_empty());
+        assert_eq!(plan.content_rows, 0);
+    }
+
+    #[test]
+    fn panel_builds_open_section_when_one_body_row_fits() {
+        let mut built = false;
+        let (content, plan) = content_with_budget(12, 3, 5, || {
+            built = true;
+            vec![PanelRow::blank()]
+        });
+
+        assert!(built, "a body builder runs as soon as one body row fits");
+        assert_eq!(content.len(), 1);
+        assert_eq!(plan.content_rows, 1);
+    }
+
+    #[test]
+    fn full_layout_skips_hidden_body_builder() {
+        let mut built = false;
+        let rows = content_with_body_rows(0, || {
+            built = true;
+            vec![PanelRow::blank()]
+        });
+
+        assert!(!built, "a Full layout with no body rows must do no body work");
+        assert!(rows.is_empty());
     }
 
     #[test]
