@@ -271,6 +271,10 @@ impl Tab {
         if live.contains(&closed) {
             return false;
         }
+        self.pane_cwds.remove(&closed);
+        self.pane_cmds.remove(&closed);
+        self.pane_sessions.remove(&closed);
+        self.pane_scrollback.remove(&closed);
         self.focus_history
             .retain(|pane| *pane != closed && live.contains(pane));
         // Closing a pane that was not focused leaves focus where it is.
@@ -2072,6 +2076,46 @@ mod tests {
         assert!(tab.remove_pane_and_refocus(2));
         assert_eq!(tab.center.pane_ids(), vec![1, 3]);
         assert_eq!(tab.focused_pane, 3, "MRU survivor, not the first pane");
+    }
+
+    #[test]
+    fn closing_a_pane_releases_its_persisted_metadata() {
+        let mut tab = tab_with_panes(&[1, 2], 2);
+        tab.pane_cwds.insert(2, "/repo/wt".into());
+        tab.pane_cmds.insert(
+            2,
+            PaneCmd {
+                argv: vec!["editor".into()],
+                cwd: Some("/repo/wt".into()),
+            },
+        );
+        tab.pane_sessions.insert(
+            2,
+            ProviderSession {
+                provider: "test".into(),
+                id: "sandbox".into(),
+                session: "session".into(),
+            },
+        );
+        tab.pane_scrollback.insert(2, "recent output".into());
+
+        assert!(tab.remove_pane_and_refocus(2));
+        assert!(!tab.pane_cwds.contains_key(&2));
+        assert!(!tab.pane_cmds.contains_key(&2));
+        assert!(!tab.pane_sessions.contains_key(&2));
+        assert!(!tab.pane_scrollback.contains_key(&2));
+    }
+
+    #[test]
+    fn refusing_to_close_the_last_pane_keeps_its_metadata() {
+        let mut tab = tab_with_panes(&[1], 1);
+        tab.pane_scrollback.insert(1, "still live".into());
+
+        assert!(!tab.remove_pane_and_refocus(1));
+        assert_eq!(
+            tab.pane_scrollback.get(&1).map(String::as_str),
+            Some("still live")
+        );
     }
 
     #[test]

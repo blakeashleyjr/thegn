@@ -1096,6 +1096,7 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
     let pooled_drawer = ctx.drawer_runtime.pool.key_for_id(id).is_some();
     let was_drawer = visible_drawer || pooled_drawer;
     ctx.panes.table.remove(&id);
+    ctx.panes.forget_pane_metadata(id);
     // Set only in the sole-pane leave-for-materialize branch below.
     let mut left_for_materialize = false;
     // The visible drawer manager's process ended. Clear it, mark the worktree's

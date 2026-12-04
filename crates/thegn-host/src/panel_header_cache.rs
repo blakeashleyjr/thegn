@@ -17,9 +17,13 @@
 //! Failed list reads retain their last successful rows and expose unavailable flags.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
 use thegn_svc::git::{FileStatus, LogRow, MergeInfo};
+
+/// Each process-global panel cache keeps at most this many worktree entries.
+const CACHE_CAPACITY: usize = 64;
 
 /// One worktree's last-known-good header fields.
 #[derive(Clone, Default)]
@@ -59,6 +63,18 @@ fn list_cache() -> &'static Mutex<HashMap<String, ListRow>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Discard cached panel state for worktrees removed from the registry.
+pub(crate) fn retain_registered_worktrees(keep: &HashSet<String>) {
+    cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|path, _| keep.contains(path));
+    list_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|path, _| keep.contains(path));
+}
+
 pub(crate) struct MergedLists {
     pub status: Vec<FileStatus>,
     pub status_unavailable: bool,
@@ -92,6 +108,9 @@ pub(crate) fn merge_lists(
         Ok(value) => (value, false),
         Err(()) => (prior.incoming.clone(), true),
     };
+    if !map.contains_key(path) && map.len() >= CACHE_CAPACITY {
+        map.clear();
+    }
     let row = map.entry(path.to_string()).or_default();
     if !status_unavailable {
         row.status.clone_from(&status);
@@ -147,6 +166,9 @@ pub(crate) fn merge_header(
         Err(()) => prior.merge.clone(),
     };
 
+    if !map.contains_key(path) && map.len() >= CACHE_CAPACITY {
+        map.clear();
+    }
     map.insert(
         path.to_string(),
         HeaderRow {
@@ -369,5 +391,22 @@ mod tests {
         let failed = merge_lists(p, Ok(Vec::new()), None, Err(()));
         assert!(failed.incoming.contains("src/incoming.rs"));
         assert!(failed.incoming_unavailable);
+    }
+
+    #[test]
+    fn panel_caches_are_bounded_and_registry_cleanup_evicts_removed_worktrees() {
+        cache().lock().unwrap().clear();
+        list_cache().lock().unwrap().clear();
+        for index in 0..(CACHE_CAPACITY + 1) {
+            let path = format!("/panel-cache-bound/{index}");
+            merge_header(&path, Ok("main".into()), Ok(None), Ok(None));
+            merge_lists(&path, Ok(Vec::new()), None, Ok(Default::default()));
+        }
+        assert!(cache().lock().unwrap().len() <= CACHE_CAPACITY);
+        assert!(list_cache().lock().unwrap().len() <= CACHE_CAPACITY);
+
+        retain_registered_worktrees(&HashSet::from(["/panel-cache-bound/64".to_string()]));
+        assert_eq!(cache().lock().unwrap().len(), 1);
+        assert_eq!(list_cache().lock().unwrap().len(), 1);
     }
 }

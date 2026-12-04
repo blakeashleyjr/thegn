@@ -1247,6 +1247,16 @@ impl Panes {
         self.spawn_times.remove(&id);
     }
 
+    /// Release per-pane bookkeeping when an explicit close or process exit
+    /// removes the pane from the live table.
+    pub(crate) fn forget_pane_metadata(&mut self, id: u32) {
+        self.spawn_times.remove(&id);
+        self.editor_files.remove(&id);
+        self.dispatch_panes.remove(&id);
+        self.spawn_progress.remove(&id);
+        self.spawn_pending.retain(|(_, _, leaf), _| *leaf != id);
+    }
+
     /// Remove a pane from the table as an **incidental drop** (resident-pool
     /// park/evict), not an explicit user close: mark it detach-on-drop first so
     /// a daemon-backed pane's server-side session KEEPS RUNNING (the daemon owns
@@ -2065,9 +2075,14 @@ mod tests {
         let mut panes = Panes::new(tx);
         panes.insert_test_pane(7);
         panes.note_editor_file(7, "/repo/src/main.rs".into());
+        panes.dispatch_panes.insert(7, 42);
+        panes.spawn_times.insert(7, std::time::Instant::now());
         assert_eq!(panes.editor_file(7), Some("/repo/src/main.rs"));
         panes.table.remove(&7);
+        panes.forget_pane_metadata(7);
         assert_eq!(panes.editor_file(7), None);
+        assert!(!panes.dispatch_panes.contains_key(&7));
+        assert!(panes.pane_age(7).is_none());
         panes.note_editor_file(8, "/repo/src/other.rs".into());
         assert!(panes.editor_files.is_empty());
     }

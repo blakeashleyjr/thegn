@@ -12,7 +12,7 @@
 //! incomplete registration) never gets a print, so it never touches the cache
 //! and behaves exactly as before.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -64,6 +64,14 @@ pub(crate) fn put(path: &Path, key: PanelKey, reads: GitReads) {
     c.insert(path.to_path_buf(), (key, reads));
 }
 
+/// Drop snapshots for worktrees no longer present in the registry.
+pub(crate) fn retain_registered_worktrees(keep: &HashSet<String>) {
+    cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|path, _| keep.contains(&path.to_string_lossy().into_owned()));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,5 +118,19 @@ mod tests {
         }
         let n = cache().lock().unwrap().len();
         assert!(n <= CAP, "{n} entries");
+    }
+
+    #[test]
+    fn registry_cleanup_evicts_closed_worktree_snapshots() {
+        let kept = Path::new("/tmp/tg-panel-git-cache/registered");
+        let closed = Path::new("/tmp/tg-panel-git-cache/closed");
+        let key = (WatchPrint::for_test(1, 1), 0);
+        put(kept, key, reads(1));
+        put(closed, key, reads(2));
+
+        retain_registered_worktrees(&HashSet::from([kept.to_string_lossy().into_owned()]));
+
+        assert!(get(kept, key).is_some());
+        assert!(get(closed, key).is_none());
     }
 }

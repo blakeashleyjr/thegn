@@ -44,6 +44,7 @@ pub(crate) fn close_pane(cx: &mut CloseCtx<'_>) {
             .unwrap_or(false);
         if removed {
             cx.panes.table.remove(&focused);
+            cx.panes.forget_pane_metadata(focused);
             *cx.need_relayout = true;
             persist_session_layout_cached(cx.session);
         }
@@ -108,6 +109,7 @@ pub(crate) fn close_tab(
         crate::session::CloseResult::Tab(tab) => {
             for id in tab.center.pane_ids() {
                 cx.panes.table.remove(&id);
+                cx.panes.forget_pane_metadata(id);
             }
             if let Some((name, path, gi, ti, is_terminal)) = target {
                 tab_state.on_tab_closed(&name, gi, ti);
