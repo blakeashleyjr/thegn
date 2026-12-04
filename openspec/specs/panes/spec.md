@@ -494,6 +494,10 @@ it SHALL abbreviate longer titles with a middle ellipsis while keeping titles
 distinguishable, and SHALL keep the active tab visible. If even minimum-width
 titles do not fit, it SHALL show a contiguous window containing the active tab
 and report the hidden tab counts on either side.
+Overflow chips SHALL be clickable to select a hidden adjacent tab, and the
+strip SHALL route vertical wheel input to adjacent tabs while keeping the
+selected tab visible. Hovering an abbreviated chip SHALL show its full title in
+the status line and restore the prior status when the pointer leaves.
 
 #### Scenario: Long titles share the strip fairly
 
@@ -511,6 +515,23 @@ and report the hidden tab counts on either side.
 
 - **WHEN** tab titles contain CJK characters or emoji
 - **THEN** their chip widths and truncation use terminal display cells
+
+#### Scenario: Overflow chips select hidden tabs
+
+- **WHEN** a tab window hides tabs and the user clicks an overflow chip
+- **THEN** the adjacent hidden tab is selected and becomes visible
+- **AND** the control does not overlap the pin or environment chips
+
+#### Scenario: Wheel input scrolls the visible tab window
+
+- **WHEN** the user wheels over the tab-chip area
+- **THEN** the active tab moves in that direction and remains visible
+
+#### Scenario: An abbreviated tab reveals its full title
+
+- **WHEN** the pointer enters or moves over an abbreviated tab chip
+- **THEN** the status line shows that tab's full title
+- **AND** leaving the tab strip restores the status that preceded the hover
 
 ### Requirement: A focused pane's split can be rotated
 

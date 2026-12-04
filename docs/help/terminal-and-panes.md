@@ -76,6 +76,9 @@ folder paths are ignored. A custom tab name takes precedence. Set
 When the center strip is crowded, longer tab titles use a middle ellipsis and
 the strip keeps the active tab visible with counts for tabs hidden on either
 side. Chip widths follow terminal cells, including for CJK titles and emoji.
+Click an overflow count to reveal the adjacent hidden tab, or use the mouse
+wheel over the tab chips to move through tabs. Hover an abbreviated chip to
+show its full title in the status line.
 
 - `Alt-t` — new tab on the _same_ worktree; `Alt-T` — a standalone
   terminal tab (no worktree).

@@ -730,12 +730,9 @@ pub async fn main(
     // modifyOtherKeys gives us the same disambiguation in a form termwiz
     // parses correctly, so dropping the kitty push is a strict win here.
     //
-    // SGR mouse (1002 button+drag, 1006 SGR) drives click/drag/wheel. termwiz's
-    // `set_raw_mode` above already pushed 1003 (ANY-motion) + 1006; the write
-    // below corrects it: 1003 off always (nothing renders on hover, and pure
-    // pointer motion would wake the idle loop per move — the ~0%-idle
-    // contract; an inner app requesting AnyEventMouse loses only pure-hover
-    // motion), and ALL reporting off on mouse-less terminals.
+    // SGR mouse (1003 motion, 1002 button+drag, 1006 SGR) drives tab-title
+    // hover, click/drag, and wheel. Buttonless motion is enabled for the
+    // abbreviated-tab title status affordance.
     // Autowrap OFF (DECRST 7): the compositor positions every cell absolutely
     // and never relies on the cursor wrapping to the next line. With autowrap
     // left ON (the alt-screen default), writing the bottom-right cell — e.g. a
@@ -750,7 +747,7 @@ pub async fn main(
         let mouse_ok =
             thegn_core::termcaps::detect(&thegn_core::termcaps::TermEnv::from_env()).mouse;
         let seq: &[u8] = if mouse_ok {
-            b"\x1b[?1003l\x1b[?1002h\x1b[?1006h\x1b[?7l"
+            b"\x1b[?1003h\x1b[?1002h\x1b[?1006h\x1b[?7l"
         } else {
             b"\x1b[?1003l\x1b[?1006l\x1b[?1002l\x1b[?7l"
         };
@@ -1569,7 +1566,7 @@ pub async fn main(
         // no-op in the kitty spec, and it is defensive against an inner app
         // that pushed flags and died without popping them. Leave the bytes.
         let outcome = crate::frame_writer::write_terminal_teardown(
-            b"\x1b[?1006l\x1b[?1002l\x1b[?7h\x1b[>4m\x1b[<u\x1b[?25h\x1b[?1049l\x1b[?2004l",
+            b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?7h\x1b[>4m\x1b[<u\x1b[?25h\x1b[?1049l\x1b[?2004l",
         );
         if outcome != crate::frame_writer::TeardownWrite::Written {
             tracing::warn!(
@@ -1595,7 +1592,7 @@ pub async fn main(
 /// the process immediately so the measured time is time-to-first-frame.
 fn bench_first_frame_exit() -> ! {
     let _ = crate::frame_writer::write_terminal_teardown(
-        b"\x1b[?1006l\x1b[?1002l\x1b[?7h\x1b[>4m\x1b[<u\x1b[?25h\x1b[?1049l\x1b[?2004l",
+        b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?7h\x1b[>4m\x1b[<u\x1b[?25h\x1b[?1049l\x1b[?2004l",
     ); // best-effort: bench exit; the process is leaving regardless
     thegn_core::log_trace::run_panic_restore_once();
     std::process::exit(0)
@@ -8289,6 +8286,7 @@ async fn event_loop<T: Terminal>(
     // grid selection). Drags highlight within ONE pane only and auto-copy
     // (OSC 52) on release, zellij-style.
     let mut mouse_left_down = false;
+    let mut tab_hover = crate::chrome::TabHoverState::default();
     let mut panel_drill_drag: Option<usize> = None;
     // Panel-separator drag: press on the separator BAND (the separator column
     // plus the center column's frame cell beside it — `crate::drag_hit`) grabs
@@ -18631,6 +18629,20 @@ async fn event_loop<T: Terminal>(
                 ) {
                     continue;
                 }
+                if m.mouse_buttons.is_empty() {
+                    let title = if tab_lift.is_none() && chrome.center_tabs.contains(mx, my) {
+                        crate::chrome::center_tab_hover_title(&model, chrome.center_tabs, mx, my)
+                    } else {
+                        None
+                    };
+                    if tab_hover.update(&mut model.status, title) {
+                        dirty = true;
+                    }
+                    mouse_left_down = left;
+                    continue;
+                } else if tab_hover.update(&mut model.status, None) {
+                    dirty = true;
+                }
                 if let Some(builder) = theme_builder.as_mut() {
                     let keep = crate::handlers::theme_builder::mouse(
                         builder,
@@ -19258,7 +19270,52 @@ async fn event_loop<T: Terminal>(
                 // sidebar it scrolls THAT widget (never the terminal behind).
                 if m.mouse_buttons.contains(MouseButtons::VERT_WHEEL) {
                     let up = m.mouse_buttons.contains(MouseButtons::WHEEL_POSITIVE);
-                    if let Some((id, _)) = hit_pane {
+                    if crate::chrome::center_tab_wheel_target(
+                        &model,
+                        chrome.center_tabs,
+                        mx,
+                        my,
+                        up,
+                        1,
+                    )
+                    .is_some()
+                    {
+                        let (ticks, leftover) = drain_wheel_ticks(up, || {
+                            pending_input.pop_front().or_else(|| {
+                                buf.terminal()
+                                    .poll_input(Some(std::time::Duration::ZERO))
+                                    .ok()
+                                    .flatten()
+                            })
+                        });
+                        if let Some(event) = leftover {
+                            pending_input.push_front(event);
+                        }
+                        if let Some(target) = crate::chrome::center_tab_wheel_target(
+                            &model,
+                            chrome.center_tabs,
+                            mx,
+                            my,
+                            up,
+                            ticks.max(1),
+                        ) {
+                            let active_group = session.active;
+                            session.switch_to_tab(active_group, target);
+                            refresh_tab_model(&mut model, &session, &mut sb);
+                            reconcile_drawer_runtime(
+                                &session,
+                                &mut panes,
+                                &mut drawer,
+                                &mut drawer_runtime,
+                                &mut drawer_home,
+                                keymap.config(),
+                                chrome.center,
+                            );
+                            need_relayout = true;
+                            dirty = true;
+                        }
+                        continue;
+                    } else if let Some((id, _)) = hit_pane {
                         // A wheel scroll ends a search walk and its mark (the
                         // next key would have done the same).
                         if search_walk.take().is_some() {
@@ -19781,6 +19838,27 @@ async fn event_loop<T: Terminal>(
                             }
                         }
                     } else if chrome.center_tabs.contains(mx, my) {
+                        if let Some(crate::element::ElementAction::TabOverflow(target)) =
+                            crate::chrome::center_tab_action(&model, chrome.center_tabs, mx, my)
+                        {
+                            let active_group = session.active;
+                            session.switch_to_tab(active_group, target);
+                            refresh_tab_model(&mut model, &session, &mut sb);
+                            need_relayout = true;
+                            reconcile_drawer_runtime(
+                                &session,
+                                &mut panes,
+                                &mut drawer,
+                                &mut drawer_runtime,
+                                &mut drawer_home,
+                                keymap.config(),
+                                chrome.center,
+                            );
+                            focus.zone = crate::focus::Zone::Center;
+                            mouse_left_down = true;
+                            dirty = true;
+                            continue;
+                        }
                         // Arm a tab lift without switching: chip widths stay
                         // fixed until release confirms a click or drag.
                         if let Some(lift) = crate::chrome::begin_tab_lift(
