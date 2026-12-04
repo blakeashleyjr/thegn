@@ -781,13 +781,18 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
         .find(|(_, _, tab)| tab.center.pane_ids().contains(&id))
         .map(|(gi, _, _)| {
             let worktree = ctx.session.worktrees[gi].path.clone();
+            let displayed = ctx
+                .session
+                .active_group()
+                .is_some_and(|group| group.path == worktree);
             let session = ctx.panes.table.get(&id).and_then(|pane| pane.session_id());
             let cols = ctx.panes.table.get(&id).map(|pane| pane.size().1);
-            (worktree, session, cols)
+            (worktree, session, cols, displayed)
         });
-    if let Some((worktree, session, cols)) = preview_meta
+    if let Some((worktree, session, cols, displayed)) = preview_meta
         && !worktree.is_empty()
         && ctx.preview.pane_output(id, &worktree, session, b, cols)
+        && displayed
     {
         *ctx.dirty = true;
     }
@@ -1959,7 +1964,15 @@ mod tests {
 
     #[test]
     fn hidden_pane_output_does_not_schedule_render_damage() {
-        let visible = HashSet::from([2]);
+        let tree = crate::center::CenterTree::Stack {
+            panes: vec![1, 2],
+            active: 1,
+        };
+        let visible: HashSet<u32> = tree
+            .layout(crate::compositor::Rect::full(80, 24))
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
         let mut dirty_panes = HashSet::new();
 
         mark_visible_pane_damage(&visible, &mut dirty_panes, 1);
