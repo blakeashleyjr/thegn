@@ -16547,8 +16547,13 @@ async fn event_loop<T: Terminal>(
         // section is on screen, so its graphs actually move.
         let telemetry_now =
             chrome.panel.is_some() && panel_ui.open == crate::panel::Section::Telemetry;
+        let process_attribution_now = crate::detail::cpu_attrib::is_open(bar_detail.as_ref());
         stats_live.store(
-            crate::monitor::wants_live_stats(telemetry_now, monitor.as_ref()),
+            crate::monitor::wants_live_stats(
+                telemetry_now,
+                process_attribution_now,
+                monitor.as_ref(),
+            ),
             std::sync::atomic::Ordering::Relaxed,
         );
         let obscured = help_overlay.is_some()

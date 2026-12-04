@@ -1094,13 +1094,17 @@ impl MonitorOverlay {
 }
 
 /// Whether the ticker should sample at its fast half-tick: only while a human
-/// is looking at a live surface.
+/// is looking at a live metrics surface, including process attribution.
 ///
 /// Pausing the monitor therefore *reduces* the wake rate back to the configured
 /// cadence, and closing it drops the fast path entirely — the 0%-idle contract
 /// holds by construction rather than by remembering to clear a flag.
-pub fn wants_live_stats(telemetry_section_open: bool, monitor: Option<&MonitorOverlay>) -> bool {
-    telemetry_section_open || monitor.is_some_and(|m| m.wants_live())
+pub fn wants_live_stats(
+    telemetry_section_open: bool,
+    process_attribution_open: bool,
+    monitor: Option<&MonitorOverlay>,
+) -> bool {
+    telemetry_section_open || process_attribution_open || monitor.is_some_and(|m| m.wants_live())
 }
 
 /// Whether the ticker should run the expensive full process enumeration.

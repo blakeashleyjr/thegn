@@ -428,12 +428,15 @@ fn pausing_reduces_the_sampling_gate_and_closing_clears_it() {
     // The 0%-idle contract: a paused monitor must not keep the ticker in fast
     // mode, and a closed one must not keep any gate on.
     let (mut ov, _m, _h) = open();
-    assert!(wants_live_stats(false, Some(&ov)));
+    assert!(wants_live_stats(false, false, Some(&ov)));
     ch(&mut ov, ' ');
-    assert!(!wants_live_stats(false, Some(&ov)));
-    assert!(!wants_live_stats(false, None));
+    assert!(!wants_live_stats(false, false, Some(&ov)));
+    assert!(!wants_live_stats(false, false, None));
     // The panel's telemetry section still forces it independently.
-    assert!(wants_live_stats(true, None));
+    assert!(wants_live_stats(true, false, None));
+    // The process attribution popup consumes these fields even with the
+    // telemetry section and monitor modal closed.
+    assert!(wants_live_stats(false, true, None));
 }
 
 #[test]

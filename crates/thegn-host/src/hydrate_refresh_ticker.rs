@@ -786,6 +786,7 @@ impl TickerIo for LiveIo {
     fn prime_stats(&mut self) {
         let mut sampler =
             thegn_metrics::StatsSampler::new(self.disk_path.take().expect("one prime"));
+        sampler.set_process_metrics_enabled(self.stats_live.load(Ordering::Relaxed));
         // Best-effort initial sends preserve the existing startup behavior.
         let tick = StatsTick::now(sampler.sample());
         crate::apps::feed_observe_sample(
@@ -839,15 +840,18 @@ impl TickerIo for LiveIo {
         }
         self.last_stats = Some(Instant::now());
         let sampler = self.sampler.as_mut().expect("stats primed");
-        sampler.set_tracked(
-            thegn_core::proc_registry::tracked()
-                .into_iter()
-                .map(|tracked| thegn_metrics::TrackedSpec {
-                    pid: tracked.pid,
-                    group: tracked.group.to_string(),
-                })
-                .collect(),
-        );
+        sampler.set_process_metrics_enabled(live);
+        if live {
+            sampler.set_tracked(
+                thegn_core::proc_registry::tracked()
+                    .into_iter()
+                    .map(|tracked| thegn_metrics::TrackedSpec {
+                        pid: tracked.pid,
+                        group: tracked.group.to_string(),
+                    })
+                    .collect(),
+            );
+        }
         let snap = {
             let _guard = crate::perf::measure(crate::perf::Subsys::Stats);
             sampler.sample()

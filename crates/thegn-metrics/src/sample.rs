@@ -87,8 +87,11 @@ pub struct StatsSampler {
     last_cpu_freq: Option<u64>,
     #[cfg(target_os = "linux")]
     base_cpu: crate::base_cpu::BaseCpu,
-    /// This process's PID — always watched for the daemon/status modal.
+    /// This process's PID, refreshed only while targeted process metrics are enabled.
     self_pid: Pid,
+    /// Targeted process accounting is useful to the telemetry surface, but
+    /// costs a sysinfo refresh for this process and every tracked child.
+    process_metrics_enabled: bool,
     /// The pane-daemon's PID once the host resolves it (`None` = unknown).
     daemon_pid: Option<Pid>,
     /// Per-process CPU usage also needs a delta; primed on the first refresh of
@@ -96,9 +99,9 @@ pub struct StatsSampler {
     proc_primed: bool,
     /// Child processes registered as thegn's own (language servers, plugin
     /// hosts, watchers) — see `thegn_core::proc_registry`. The host refreshes
-    /// this each tick via [`StatsSampler::set_tracked`]; the sampler itself has
-    /// no opinion about what belongs, which is what lets a new producer be
-    /// accounted for without changing this crate.
+    /// this while process metrics are enabled via [`StatsSampler::set_tracked`];
+    /// the sampler itself has no opinion about what belongs, which lets a new
+    /// producer be accounted for without changing this crate.
     tracked: Vec<TrackedSpec>,
     /// When the network counters were last read (for bytes/sec).
     prev_net: Instant,
@@ -231,6 +234,7 @@ impl StatsSampler {
             #[cfg(target_os = "linux")]
             base_cpu: crate::base_cpu::BaseCpu::new(),
             self_pid: Pid::from_u32(std::process::id()),
+            process_metrics_enabled: true,
             daemon_pid: None,
             proc_primed: false,
             tracked: Vec::new(),
@@ -265,13 +269,23 @@ impl StatsSampler {
         }
     }
 
+    /// Enable targeted process accounting while a metrics consumer is active.
+    /// Disabling it skips all per-process refreshes until re-enabled; the next
+    /// enabled sample primes CPU deltas again.
+    pub fn set_process_metrics_enabled(&mut self, enabled: bool) {
+        if self.process_metrics_enabled != enabled {
+            self.process_metrics_enabled = enabled;
+            self.proc_primed = false;
+        }
+    }
+
     /// Point the sampler at the child processes registered as thegn's own
     /// (`thegn_core::proc_registry::tracked()`), as `(pid, group)` pairs.
     ///
-    /// Called every tick — the set is expected to churn as language servers
-    /// start and stop. Only a *change* re-primes the CPU delta, so a steady set
-    /// keeps its history; without that guard a single server starting would
-    /// blank every other child's CPU reading.
+    /// Called while targeted process metrics are enabled — the set can churn as
+    /// language servers start and stop. Only a *change* re-primes the CPU delta,
+    /// so a steady set keeps its history; without that guard a single server
+    /// starting would blank every other child's CPU reading.
     ///
     /// Deliberately takes plain data rather than reading the registry itself:
     /// this crate stays dependency-lean (sysinfo only) and unit-testable with
@@ -547,7 +561,7 @@ impl StatsSampler {
         // Only the specific PIDs are refreshed — sysinfo's cheap targeted path,
         // not a full process enumeration. CPU is a delta, so the first refresh
         // of the set only primes it (mirrors `cpu_primed`).
-        {
+        if self.process_metrics_enabled {
             let pids = refresh_pid_list(self.self_pid, self.daemon_pid, &self.tracked);
             self.sys.refresh_processes_specifics(
                 ProcessesToUpdate::Some(&pids),
