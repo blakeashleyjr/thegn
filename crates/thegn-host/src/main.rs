@@ -2060,6 +2060,7 @@ mod runtime_sizing_tests {
     fn client_runtime_thread_counts_are_bounded_for_a_tui() {
         assert_eq!(CLIENT_RUNTIME_WORKER_THREADS, 4);
         assert_eq!(CLIENT_RUNTIME_MAX_BLOCKING_THREADS, 8);
-        assert!(CLIENT_RUNTIME_WORKER_THREADS + CLIENT_RUNTIME_MAX_BLOCKING_THREADS <= 12);
     }
 }
+
+const _: () = assert!(CLIENT_RUNTIME_WORKER_THREADS + CLIENT_RUNTIME_MAX_BLOCKING_THREADS <= 12);

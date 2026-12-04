@@ -4,6 +4,7 @@
 //! `relay_exec`'s reconnect ladder).
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -25,11 +26,8 @@ use crate::pane_source::ExecSource;
 const SCOPE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// One scope-probe budget shared by every startup candidate.
 const CONNECT_DAEMON_TOTAL_DEADLINE: Duration = SCOPE_PROBE_TIMEOUT;
-/// The spawn wait is bounded by the 3 s already promised by its timeout error
-/// (the old 60 x 50 ms loop).
+/// The spawn wait is bounded by the 3 s already promised by its timeout error.
 pub(super) const SPAWN_WAIT_DEADLINE: Duration = Duration::from_secs(3);
-/// Interval between checks while waiting for the spawned daemon to start.
-const SPAWN_WAIT_POLL: Duration = Duration::from_millis(50);
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -388,8 +386,8 @@ enum SpawnWait {
 
 async fn wait_for_spawned_daemon(
     deadline: Duration,
-    poll: Duration,
     probe: impl Fn() -> BoxFuture<'static, StopProbe>,
+    ready: &mut tokio_mpsc::Receiver<()>,
 ) -> SpawnWait {
     let deadline_at = tokio::time::Instant::now() + deadline;
     loop {
@@ -400,15 +398,42 @@ async fn wait_for_spawned_daemon(
         if remaining.is_zero() {
             return SpawnWait::TimedOut;
         }
-        tokio::time::sleep(poll.min(remaining)).await;
         match tokio::time::timeout_at(deadline_at, probe()).await {
             Ok(StopProbe::Ours) => return SpawnWait::Up,
             Ok(StopProbe::Foreign(actual)) => return SpawnWait::Foreign(actual),
-            Ok(StopProbe::NotRunning) => {}
-            Ok(StopProbe::Unverified(_)) => {}
+            Ok(StopProbe::NotRunning) | Ok(StopProbe::Unverified(_)) => {
+                if tokio::time::timeout_at(deadline_at, ready.recv())
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none()
+                {
+                    return SpawnWait::TimedOut;
+                }
+            }
             Err(_) => return SpawnWait::TimedOut,
         }
     }
+}
+
+fn watch_socket_parent(
+    socket: &Path,
+) -> Result<(notify::RecommendedWatcher, tokio_mpsc::Receiver<()>)> {
+    use notify::Watcher;
+    let parent = socket
+        .parent()
+        .ok_or_else(|| anyhow!("daemon socket has no parent directory"))?;
+    let (ready_tx, ready_rx) = tokio_mpsc::channel(1);
+    let mut watcher = notify::RecommendedWatcher::new(
+        move |result: notify::Result<notify::Event>| {
+            if result.is_ok() {
+                drop(ready_tx.try_send(()));
+            }
+        },
+        notify::Config::default(),
+    )?;
+    watcher.watch(parent, notify::RecursiveMode::NonRecursive)?;
+    Ok((watcher, ready_rx))
 }
 
 fn own_spawned_daemon(child: std::process::Child) {
@@ -559,6 +584,8 @@ pub(crate) async fn ensure_daemon(dcfg: &DaemonConfig) -> Result<ControlClient> 
         .context("resolving this executable's path for daemon spawn")?;
     let mut cmd = thegn_core::util::detached(&exe.to_string_lossy());
     cmd.arg("daemon").arg("--socket").arg(&sock);
+    let (_socket_watcher, mut ready) = watch_socket_parent(&sock)
+        .context("watching daemon socket directory during startup")?;
     let child = cmd.spawn().context("spawn pane daemon")?;
     let probe_dcfg = dcfg.clone();
     let last_probe_socket = std::sync::Arc::new(std::sync::Mutex::new(sock.clone()));
@@ -579,7 +606,7 @@ pub(crate) async fn ensure_daemon(dcfg: &DaemonConfig) -> Result<ControlClient> 
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     };
-    match wait_for_spawned_daemon(SPAWN_WAIT_DEADLINE, SPAWN_WAIT_POLL, probe).await {
+    match wait_for_spawned_daemon(SPAWN_WAIT_DEADLINE, probe, &mut ready).await {
         SpawnWait::Up => {
             own_spawned_daemon(child);
             let sock = probed_socket();
@@ -1279,41 +1306,85 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn spawn_wait_bounds_a_probe_that_never_answers() {
         let started = tokio::time::Instant::now();
-        let result = wait_for_spawned_daemon(SPAWN_WAIT_DEADLINE, SPAWN_WAIT_POLL, || {
-            Box::pin(std::future::pending::<StopProbe>())
-        })
+        let (_ready_tx, mut ready) = tokio_mpsc::channel(1);
+        let result = wait_for_spawned_daemon(
+            SPAWN_WAIT_DEADLINE,
+            || Box::pin(std::future::pending::<StopProbe>()),
+            &mut ready,
+        )
         .await;
         let elapsed = tokio::time::Instant::now().duration_since(started);
 
         assert!(matches!(result, SpawnWait::TimedOut));
-        assert!(elapsed <= SPAWN_WAIT_DEADLINE + SPAWN_WAIT_POLL);
+        assert!(elapsed <= SPAWN_WAIT_DEADLINE);
     }
 
     #[tokio::test(start_paused = true)]
     async fn spawn_wait_retries_not_running_until_up() {
         let calls = std::sync::Arc::new(AtomicUsize::new(0));
         let probe_calls = calls.clone();
-        let result = wait_for_spawned_daemon(SPAWN_WAIT_DEADLINE, SPAWN_WAIT_POLL, move || {
-            let calls = probe_calls.clone();
-            Box::pin(async move {
-                if calls.fetch_add(1, Ordering::SeqCst) < 2 {
-                    StopProbe::NotRunning
-                } else {
-                    StopProbe::Ours
-                }
-            })
-        })
+        let (ready_tx, mut ready) = tokio_mpsc::channel(1);
+        ready_tx.try_send(()).expect("ready notification queued");
+        let result = wait_for_spawned_daemon(
+            SPAWN_WAIT_DEADLINE,
+            move || {
+                let calls = probe_calls.clone();
+                Box::pin(async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) < 1 {
+                        StopProbe::NotRunning
+                    } else {
+                        StopProbe::Ours
+                    }
+                })
+            },
+            &mut ready,
+        )
         .await;
 
         assert!(matches!(result, SpawnWait::Up));
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spawn_wait_sleeps_until_a_socket_readiness_notification() {
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let probe_calls = calls.clone();
+        let (ready_tx, mut ready) = tokio_mpsc::channel(1);
+        let signal = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            ready_tx.send(()).await.expect("waiter still active");
+        });
+        let started = tokio::time::Instant::now();
+        let result = wait_for_spawned_daemon(
+            SPAWN_WAIT_DEADLINE,
+            move || {
+                let calls = probe_calls.clone();
+                Box::pin(async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        StopProbe::NotRunning
+                    } else {
+                        StopProbe::Ours
+                    }
+                })
+            },
+            &mut ready,
+        )
+        .await;
+        signal.await.expect("readiness notifier completes");
+
+        assert!(matches!(result, SpawnWait::Up));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(tokio::time::Instant::now(), started);
     }
 
     #[tokio::test(start_paused = true)]
     async fn spawn_wait_reports_a_foreign_scope() {
-        let result = wait_for_spawned_daemon(SPAWN_WAIT_DEADLINE, SPAWN_WAIT_POLL, || {
-            Box::pin(async { StopProbe::Foreign("other".into()) })
-        })
+        let (_ready_tx, mut ready) = tokio_mpsc::channel(1);
+        let result = wait_for_spawned_daemon(
+            SPAWN_WAIT_DEADLINE,
+            || Box::pin(async { StopProbe::Foreign("other".into()) }),
+            &mut ready,
+        )
         .await;
 
         assert!(matches!(result, SpawnWait::Foreign(actual) if actual == "other"));
@@ -1323,17 +1394,22 @@ mod tests {
     async fn spawn_wait_times_out_when_the_daemon_never_comes_up() {
         let calls = std::sync::Arc::new(AtomicUsize::new(0));
         let probe_calls = calls.clone();
-        let result = wait_for_spawned_daemon(SPAWN_WAIT_DEADLINE, SPAWN_WAIT_POLL, move || {
-            let calls = probe_calls.clone();
-            Box::pin(async move {
-                calls.fetch_add(1, Ordering::SeqCst);
-                StopProbe::NotRunning
-            })
-        })
+        let (_ready_tx, mut ready) = tokio_mpsc::channel(1);
+        let result = wait_for_spawned_daemon(
+            SPAWN_WAIT_DEADLINE,
+            move || {
+                let calls = probe_calls.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    StopProbe::NotRunning
+                })
+            },
+            &mut ready,
+        )
         .await;
 
         assert!(matches!(result, SpawnWait::TimedOut));
-        assert!(calls.load(Ordering::SeqCst) <= 61);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

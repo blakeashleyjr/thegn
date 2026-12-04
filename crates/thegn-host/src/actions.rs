@@ -582,7 +582,7 @@ fn submit_ci_detail(request: CiDetailRequest) {
 }
 
 fn spawn_ci_detail_worker(mut request: CiDetailRequest) {
-    tokio::task::spawn_blocking(move || {
+    thegn_core::thread_name::spawn_named("thegn-ci-detail", move || {
         loop {
             let _guard = CiDetailFlightGuard {
                 cancel: std::sync::Arc::clone(&request.token.cancel),

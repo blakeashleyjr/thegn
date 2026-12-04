@@ -1025,6 +1025,19 @@
       "summary": "Bound proc.list path vectors to keep process scans and responses within the bridge frame budget."
     },
     {
+      "change": "bound-client-runtime-workers",
+      "lifecycle": "delivered-awaiting-archive",
+      "delivered_at": "2026-12-04",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3057",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "Bound the interactive client runtime, move long-lived clone and CI detail supervisors off its blocking pool, and use readiness/completion notifications for daemon startup and clipboard helpers."
+    },
+    {
       "change": "bound-daemon-fallback-probes",
       "lifecycle": "active",
       "disposition": "verification-gated",

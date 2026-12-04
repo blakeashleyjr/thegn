@@ -1484,7 +1484,7 @@ pub(crate) fn spawn_workspace_clone(
         }
     };
     if should_start {
-        tokio::task::spawn_blocking(run_clone_supervisor);
+        thegn_core::thread_name::spawn_named("thegn-clone", run_clone_supervisor);
     }
 }
 

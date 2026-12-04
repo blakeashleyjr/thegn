@@ -258,6 +258,8 @@ pub(crate) struct DaemonService {
     pub layout_owners: Arc<Mutex<HashMap<(String, String), String>>>,
     /// Session actor receipts are retained and joined by graceful shutdown.
     pub actor_tasks: Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    /// Serializes concurrent drain requests so every caller observes the same teardown.
+    pub shutdown_serial: tokio::sync::Mutex<()>,
     /// Once false, no new session may be admitted.
     pub accepting: std::sync::atomic::AtomicBool,
     /// Recently-exited sessions, kept briefly so a supervisor that polls a
@@ -635,8 +637,12 @@ impl DaemonService {
     }
 
     async fn shutdown_sessions_within(&self, drain_deadline: std::time::Duration) {
+        let _shutdown = self.shutdown_serial.lock().await;
         self.accepting
             .store(false, std::sync::atomic::Ordering::Release);
+        // Registration holds this lock across session publication and task
+        // insertion, so the shutdown snapshot cannot miss an in-flight actor.
+        let mut registered_tasks = self.actor_tasks.lock().await;
         let sessions = self.sessions.lock().await;
         let ids = sessions.keys().cloned().collect::<Vec<_>>();
         let n = ids.len();
@@ -646,8 +652,9 @@ impl DaemonService {
             .map(|entry| entry.msg_tx.clone())
             .collect::<Vec<_>>();
         drop(sessions);
+        let mut tasks = std::mem::take(&mut *registered_tasks);
+        drop(registered_tasks);
         let deadline = tokio::time::Instant::now() + drain_deadline;
-        let mut tasks = Vec::new();
         let drain = tokio::time::timeout_at(deadline, async {
             for tx in senders {
                 if let Err(error) = tx.send(SessionMsg::Kill).await {
@@ -657,7 +664,6 @@ impl DaemonService {
             // Actor receipts are the completion notification for session
             // teardown. Joining them avoids polling the session map while
             // preserving the drain deadline for actors that do not exit.
-            tasks = std::mem::take(&mut *self.actor_tasks.lock().await);
             while let Some(task) = tasks.last_mut() {
                 if let Err(error) = task.await {
                     tracing::debug!(%error, "session actor task ended during shutdown");
@@ -760,6 +766,52 @@ impl DaemonService {
                 );
             }
             self.sessions.lock().await.clear();
+        }
+        let (residual_ids, residual) = {
+            let sessions = self.sessions.lock().await;
+            (
+                sessions.keys().cloned().collect::<Vec<_>>(),
+                sessions
+                    .iter()
+                    .filter_map(|(id, entry)| {
+                        entry.process.clone().map(|owner| (id.clone(), owner))
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        if !residual_ids.is_empty() {
+            tracing::warn!(
+                ?residual_ids,
+                "session actors exited with live entries; reaping residual processes"
+            );
+            if !residual.is_empty() {
+                let reap = async {
+                    let mut tasks = tokio::task::JoinSet::new();
+                    for (id, owner) in residual {
+                        tasks.spawn(async move {
+                            let code = owner.terminate_and_reap_off_runtime().await;
+                            (id, code)
+                        });
+                    }
+                    while let Some(result) = tasks.join_next().await {
+                        match result {
+                            Ok((id, Some(_))) => tracing::debug!(session_id = %id, "residual session process reaped"),
+                            Ok((id, None)) => tracing::warn!(session_id = %id, "residual session process was not reaped"),
+                            Err(error) => tracing::warn!(%error, "residual session process reap task failed"),
+                        }
+                    }
+                };
+                if tokio::time::timeout(SHUTDOWN_REAP_DEADLINE, reap)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("residual session process reap deadline expired");
+                }
+            }
+            if !self.sessions.lock().await.is_empty() {
+                tracing::warn!("clearing residual session entries after process reap");
+                self.sessions.lock().await.clear();
+            }
         }
     }
 }
@@ -5742,6 +5794,55 @@ mod tests {
         assert!(svc.sessions.lock().await.is_empty());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_waits_for_actor_registration_and_does_not_advance_the_clock() {
+        let (svc, _rx) = service(0);
+        let svc = Arc::new(svc);
+        let (msg_tx, mut msg_rx) = mpsc::channel(1);
+        let mut registration = svc.actor_tasks.lock().await;
+        svc.sessions
+            .lock()
+            .await
+            .insert("registering".into(), shutdown_test_entry(msg_tx));
+        let shutdown_service = Arc::clone(&svc);
+        let shutdown = tokio::spawn(async move { shutdown_service.shutdown_sessions().await });
+        tokio::task::yield_now().await;
+        assert!(!shutdown.is_finished(), "shutdown must wait for registration");
+        let sessions = Arc::clone(&svc.sessions);
+        let actor = tokio::spawn(async move {
+            if matches!(msg_rx.recv().await, Some(SessionMsg::Kill)) {
+                sessions.lock().await.remove("registering");
+            }
+        });
+        registration.push(actor);
+        drop(registration);
+
+        let started = tokio::time::Instant::now();
+        shutdown.await.expect("shutdown task completes");
+
+        assert_eq!(tokio::time::Instant::now(), started);
+        assert!(svc.sessions.lock().await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_clears_a_live_entry_left_by_an_exited_actor() {
+        let (svc, _rx) = service(0);
+        let (msg_tx, mut msg_rx) = mpsc::channel(1);
+        svc.sessions
+            .lock()
+            .await
+            .insert("orphaned".into(), shutdown_test_entry(msg_tx));
+        svc.actor_tasks.lock().await.push(tokio::spawn(async move {
+            drop(msg_rx.recv().await);
+        }));
+
+        let started = tokio::time::Instant::now();
+        svc.shutdown_sessions().await;
+
+        assert_eq!(tokio::time::Instant::now(), started);
+        assert!(svc.sessions.lock().await.is_empty());
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn shutdown_sessions_leaves_no_session_process_or_pty_fd() {
@@ -7728,6 +7829,7 @@ mod tests {
             shared_layouts: Arc::new(Mutex::new(HashMap::new())),
             layout_owners: Arc::new(Mutex::new(HashMap::new())),
             actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            shutdown_serial: tokio::sync::Mutex::new(()),
             accepting: std::sync::atomic::AtomicBool::new(true),
             tombs: Arc::new(tokio::sync::Mutex::new(Graveyard::new(
                 super::super::tombstone::MAX_TOMBSTONES,
