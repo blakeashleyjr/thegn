@@ -229,7 +229,134 @@ fn command_on_path(name: &str) -> Option<String> {
         .map(|candidate| candidate.to_string_lossy().into_owned())
 }
 
-fn resolve_pane_shell(shell_env: Option<String>) -> String {
+const PANE_SHELL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+const PANE_SHELL_CACHE_LIMIT: usize = 16;
+
+type PaneShellKey = (
+    Option<String>,
+    Option<std::ffi::OsString>,
+    Option<std::ffi::OsString>,
+);
+type PaneShellCache = std::collections::HashMap<PaneShellKey, (std::time::Instant, String)>;
+
+fn cached_pane_shell(
+    cache: &std::sync::Mutex<PaneShellCache>,
+    key: PaneShellKey,
+    now: std::time::Instant,
+    is_available: impl Fn(&str) -> bool,
+    resolve: impl FnOnce() -> String,
+) -> String {
+    let cached = cache.lock().ok().and_then(|entries| {
+        entries.get(&key).and_then(|(at, shell)| {
+            (now.saturating_duration_since(*at) < PANE_SHELL_CACHE_TTL).then(|| shell.clone())
+        })
+    });
+    if let Some(shell) = cached {
+        if is_available(&shell) {
+            return shell;
+        }
+        if let Ok(mut entries) = cache.lock()
+            && entries
+                .get(&key)
+                .is_some_and(|(_, current)| current == &shell)
+        {
+            entries.remove(&key);
+        }
+    }
+
+    // PATH scans and executable checks can touch a slow or remote filesystem.
+    // Resolve after releasing the process-wide mutex so other launches proceed.
+    let shell = resolve();
+    if let Ok(mut entries) = cache.lock() {
+        if entries.len() >= PANE_SHELL_CACHE_LIMIT {
+            entries.clear();
+        }
+        entries.insert(key, (now, shell.clone()));
+    }
+    shell
+}
+
+static PANE_SHELL_CACHE: std::sync::OnceLock<std::sync::Mutex<PaneShellCache>> =
+    std::sync::OnceLock::new();
+
+fn prepare_pane_shell_argv_with(
+    cache: &std::sync::Mutex<PaneShellCache>,
+    key: PaneShellKey,
+    shell_env: Option<String>,
+    login: bool,
+    now: std::time::Instant,
+    is_available: impl Fn(&str) -> bool,
+    resolve: impl FnOnce(Option<String>) -> String,
+) -> Vec<String> {
+    let shell = cached_pane_shell(cache, key, now, is_available, || resolve(shell_env));
+    shell_argv_from(&shell, login)
+}
+
+fn cached_pane_shell_only(
+    cache: &std::sync::Mutex<PaneShellCache>,
+    key: &PaneShellKey,
+    now: std::time::Instant,
+    is_available: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let cached = cache.lock().ok().and_then(|entries| {
+        entries.get(key).and_then(|(at, shell)| {
+            (now.saturating_duration_since(*at) < PANE_SHELL_CACHE_TTL).then(|| shell.clone())
+        })
+    })?;
+    if is_available(&cached) {
+        return Some(cached);
+    }
+    if let Ok(mut entries) = cache.lock()
+        && entries
+            .get(key)
+            .is_some_and(|(_, current)| current == &cached)
+    {
+        entries.remove(key);
+    }
+    None
+}
+
+/// Loop-owned fallbacks may use a warm shell result, but never start the cold
+/// PATH scan there. Normal terminal spec preparation resolves misses off-loop.
+pub(crate) fn cached_pane_shell_argv_or_default(
+    _cfg: &thegn_core::config::Config,
+) -> (String, Vec<String>) {
+    let shell_env = std::env::var("SHELL").ok();
+    let key = (
+        shell_env.clone(),
+        std::env::var_os("PATH"),
+        std::env::var_os("COMSPEC"),
+    );
+    let cache = PANE_SHELL_CACHE.get_or_init(Default::default);
+    let shell = cached_pane_shell_only(cache, &key, std::time::Instant::now(), |shell| {
+        path_is_executable_file(std::path::Path::new(shell))
+    })
+    .unwrap_or_else(|| {
+        #[cfg(windows)]
+        {
+            std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into())
+        }
+        #[cfg(not(windows))]
+        {
+            shell_env
+                .as_deref()
+                .filter(|shell| path_is_executable_file(std::path::Path::new(shell)))
+                .map(|shell| shell.to_string())
+                .unwrap_or_else(|| "/bin/sh".into())
+        }
+    });
+    let login = std::env::var("THEGN_LOGIN_SHELL")
+        .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .unwrap_or(false);
+    let argv = shell_argv_from(&shell, login);
+    if argv.is_empty() {
+        ("sh".into(), vec![])
+    } else {
+        (argv[0].clone(), argv.into_iter().skip(1).collect())
+    }
+}
+
+fn resolve_pane_shell_uncached(shell_env: Option<String>) -> String {
     if let Some(shell) = shell_env {
         let trimmed = shell.trim();
         if !trimmed.is_empty() && path_is_executable_file(std::path::Path::new(trimmed)) {
@@ -276,11 +403,26 @@ pub(crate) fn pane_shell_argv(
     terminal_connection: &str,
 ) -> (String, Vec<String>) {
     let raw = if terminal_connection.is_empty() {
-        let shell = resolve_pane_shell(std::env::var("SHELL").ok());
+        let phase = crate::perf_timing::LaunchPhase::start("pane.shell_resolution");
+        let shell_env = std::env::var("SHELL").ok();
+        let path = std::env::var_os("PATH");
+        let comspec = std::env::var_os("COMSPEC");
+        let key = (shell_env.clone(), path, comspec);
         let login = std::env::var("THEGN_LOGIN_SHELL")
             .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
             .unwrap_or(false);
-        shell_argv_from(&shell, login)
+        let cache = PANE_SHELL_CACHE.get_or_init(Default::default);
+        let argv = prepare_pane_shell_argv_with(
+            cache,
+            key,
+            shell_env,
+            login,
+            std::time::Instant::now(),
+            |shell| path_is_executable_file(std::path::Path::new(shell)),
+            resolve_pane_shell_uncached,
+        );
+        phase.finish();
+        argv
     } else {
         // SSH / Mosh connection. Split the remainder on whitespace so a target
         // carrying flags (e.g. `ssh -p 2222 user@host`, as the new-terminal
@@ -331,7 +473,38 @@ pub(crate) fn terminal_launch_spec_for_group(
     sandbox_backend: &str,
     group_name: &str,
 ) -> anyhow::Result<crate::agent::LaunchSpec> {
-    let (cmd, args) = pane_shell_argv(cfg, connection);
+    let backend = sandbox_backend.trim();
+    let sandbox_requested =
+        connection.is_empty() && !backend.is_empty() && backend != "host" && backend != "none";
+    let (cmd, args, prepared) = if sandbox_requested {
+        std::thread::scope(|scope| {
+            let argv_task = scope.spawn(|| {
+                let phase =
+                    crate::perf_timing::LaunchPhase::start("pane.terminal_argv_preparation");
+                let argv = pane_shell_argv(cfg, connection);
+                phase.finish();
+                argv
+            });
+            let sandbox_task = scope.spawn(|| {
+                let phase = crate::perf_timing::LaunchPhase::start("pane.sandbox_backend_and_spec");
+                let spec = sandbox_prepare_shell(cfg, backend);
+                phase.finish();
+                spec
+            });
+            let argv = argv_task
+                .join()
+                .map_err(|_| anyhow::anyhow!("terminal argv preparation panicked"))?;
+            let prepared = sandbox_task
+                .join()
+                .map_err(|_| anyhow::anyhow!("terminal sandbox preparation panicked"))??;
+            Ok::<_, anyhow::Error>((argv.0, argv.1, prepared))
+        })?
+    } else {
+        let phase = crate::perf_timing::LaunchPhase::start("pane.terminal_argv_preparation");
+        let (cmd, args) = pane_shell_argv(cfg, connection);
+        phase.finish();
+        (cmd, args, None)
+    };
     let mut argv = vec![cmd];
     argv.extend(args);
     // Wrap a LOCAL shell in the chosen sandbox. Remote ssh/mosh terminals are
@@ -341,9 +514,11 @@ pub(crate) fn terminal_launch_spec_for_group(
     // first use) — but resolution itself is NOT free: `sandbox_wrap_shell`
     // runs a git subprocess and probes backends, which is why
     // every caller of this builder runs off-thread.
-    let backend = sandbox_backend.trim();
-    if connection.is_empty() && !backend.is_empty() && backend != "host" && backend != "none" {
-        let wrapped = match sandbox_wrap_shell(cfg, backend, &argv) {
+    if sandbox_requested {
+        let wrapped_result = prepared
+            .map(|prepared| wrap_prepared_shell(prepared, &argv).map(Some))
+            .unwrap_or(Ok(None));
+        let wrapped = match wrapped_result {
             Err(error) => return Err(error.context("sandbox entry refused")),
             Ok(Some(wrapped)) => wrapped,
             Ok(None) => {
@@ -537,6 +712,12 @@ struct WrappedShell {
     network_note: Option<String>,
 }
 
+struct PreparedShell {
+    spec: thegn_core::sandbox::SandboxSpec,
+    isolation: thegn_core::capabilities::IsolationClass,
+    network_note: Option<String>,
+}
+
 /// Build the sandbox-wrapping argv for a local terminal shell: force the chosen
 /// `backend` into a [`thegn_core::sandbox::SandboxSpec`] anchored at `$HOME`
 /// and `exec` the shell inside it (via
@@ -549,11 +730,22 @@ struct WrappedShell {
 /// probing can run
 /// `sudo -n podman version` — run it off-thread (`handlers::materialize` /
 /// the prewarm worker do).
+#[cfg(test)]
 fn sandbox_wrap_shell(
     cfg: &thegn_core::config::Config,
     backend: &str,
     shell_argv: &[String],
 ) -> anyhow::Result<Option<WrappedShell>> {
+    let Some(prepared) = sandbox_prepare_shell(cfg, backend)? else {
+        return Ok(None);
+    };
+    Ok(Some(wrap_prepared_shell(prepared, shell_argv)?))
+}
+
+fn sandbox_prepare_shell(
+    cfg: &thegn_core::config::Config,
+    backend: &str,
+) -> anyhow::Result<Option<PreparedShell>> {
     // Invalid configured sources remain a refusal even when HOME or the
     // requested backend is unavailable; neither may produce a host fallback.
     thegn_core::sandbox::admit_volume_sources(cfg.sandbox.volumes.keys().map(String::as_str))?;
@@ -561,7 +753,7 @@ fn sandbox_wrap_shell(
     // "no sandbox" outcome below becomes a visible refusal instead. The per-worktree
     // profile verb does not affect these standalone terminal tabs; they use global config.
     let sealed = cfg.sandbox.profile.hides_home();
-    let refuse = |why: &str| -> anyhow::Result<Option<WrappedShell>> {
+    let refuse = |why: &str| -> anyhow::Result<Option<PreparedShell>> {
         anyhow::bail!(
             "profile `{}` requires a sandbox that hides $HOME, but {why}; refusing a host shell. Standalone terminal tabs follow the global [sandbox] profile: set `profile = \"standard\"` in trusted config for compatibility.",
             cfg.sandbox.profile.as_str()
@@ -614,19 +806,30 @@ fn sandbox_wrap_shell(
     if let Some(miss) = thegn_core::sandbox_floor::home_gate(&spec) {
         anyhow::bail!("{miss}");
     }
-    // `enter_argv` execs `inner` as the pane's foreground program; the shell
-    // argv (path + login flags) is the interactive shell that owns the pane.
-    let inner = shell_words_join(shell_argv);
     let isolation = spec.capabilities().isolation;
     let network_note = thegn_core::sandbox::hostname_rules_note(&spec);
-    Ok(Some(WrappedShell {
-        argv: thegn_core::sandbox::enter_argv(&spec, &inner).map_err(|error| {
-            let hint = error.remediation_hint();
-            anyhow::Error::new(error).context(hint)
-        })?,
+    Ok(Some(PreparedShell {
+        spec,
         isolation,
         network_note,
     }))
+}
+
+fn wrap_prepared_shell(
+    prepared: PreparedShell,
+    shell_argv: &[String],
+) -> anyhow::Result<WrappedShell> {
+    // `enter_argv` execs `inner` as the pane's foreground program; the shell
+    // argv (path + login flags) is the interactive shell that owns the pane.
+    let inner = shell_words_join(shell_argv);
+    Ok(WrappedShell {
+        argv: thegn_core::sandbox::enter_argv(&prepared.spec, &inner).map_err(|error| {
+            let hint = error.remediation_hint();
+            anyhow::Error::new(error).context(hint)
+        })?,
+        isolation: prepared.isolation,
+        network_note: prepared.network_note,
+    })
 }
 
 /// Grant Nix daemon access to a standalone interactive terminal only after the
@@ -692,6 +895,9 @@ pub(crate) struct Panes {
     /// pane exits within the threshold it's counted as a crash even if it wrote
     /// output (bwrap prints an error message before dying).
     spawn_times: std::collections::HashMap<u32, std::time::Instant>,
+    /// Start stamps retained until each pane's first output, which is an
+    /// explicit shell-readiness proxy rather than a prompt detector.
+    launch_started_at: std::collections::HashMap<u32, std::time::Instant>,
     /// Repo file last opened by the UI in each editor pane (absolute path).
     editor_files: std::collections::HashMap<u32, String>,
     /// Pane id -> `agent_dispatches` row id for a pane the UI launched as a
@@ -782,6 +988,7 @@ impl Panes {
             tx,
             waker: None,
             spawn_times: std::collections::HashMap::new(),
+            launch_started_at: std::collections::HashMap::new(),
             editor_files: std::collections::HashMap::new(),
             dispatch_panes: std::collections::HashMap::new(),
             rt: tokio::runtime::Handle::try_current().ok(),
@@ -835,6 +1042,7 @@ impl Panes {
             tx,
             waker: Some(waker),
             spawn_times: std::collections::HashMap::new(),
+            launch_started_at: std::collections::HashMap::new(),
             editor_files: std::collections::HashMap::new(),
             dispatch_panes: std::collections::HashMap::new(),
             rt: tokio::runtime::Handle::try_current().ok(),
@@ -927,7 +1135,7 @@ impl Panes {
         cwd: Option<&std::path::Path>,
         center: Rect,
     ) -> Result<u32> {
-        let (cmd, args) = pane_shell_argv(cfg, "");
+        let (cmd, args) = cached_pane_shell_argv_or_default(cfg);
         let mut argv = vec![cmd];
         argv.extend(args);
         self.spawn_argv(&argv, cwd, center)
@@ -973,6 +1181,7 @@ impl Panes {
         env: &[(String, String)],
         center: Rect,
     ) -> Result<u32> {
+        let _phase = crate::perf_timing::LaunchPhase::start("pane.host_spawn_and_session_schedule");
         let argv = strip_git_scrub_prefix(argv).unwrap_or(argv);
         let env = git_scrubbed_env(env);
         let _admission =
@@ -1040,6 +1249,7 @@ impl Panes {
         )?;
         self.table.insert(id, pane);
         self.spawn_times.insert(id, std::time::Instant::now());
+        self.mark_launch_start(id);
         self.maybe_record(id, center.rows.max(1) as u16, center.cols.max(1) as u16);
         Ok(id)
     }
@@ -1149,6 +1359,7 @@ impl Panes {
         );
         self.table.insert(id, pane);
         self.spawn_times.insert(id, std::time::Instant::now());
+        self.mark_launch_start(id);
         self.maybe_record(id, rows, cols);
         Ok(id)
     }
@@ -1194,6 +1405,7 @@ impl Panes {
         );
         self.table.insert(id, pane);
         self.spawn_times.insert(id, std::time::Instant::now());
+        self.mark_launch_start(id);
         self.maybe_record(id, center.rows.max(1) as u16, center.cols.max(1) as u16);
         Ok(id)
     }
@@ -1246,6 +1458,24 @@ impl Panes {
     /// Remove the spawn-time entry for a pane that has exited.
     pub(crate) fn forget_spawn_time(&mut self, id: u32) {
         self.spawn_times.remove(&id);
+        self.launch_started_at.remove(&id);
+    }
+
+    fn mark_launch_start(&mut self, id: u32) {
+        if crate::perf::enabled() {
+            self.launch_started_at.insert(id, std::time::Instant::now());
+        }
+    }
+
+    pub(crate) fn record_first_output_proxy(&mut self, id: u32) {
+        if let Some(started) = self.launch_started_at.remove(&id) {
+            tracing::info!(
+                target: "thegn::perf",
+                phase = "pane.first_output_proxy",
+                duration_us = started.elapsed().as_micros() as u64,
+                "pane launch readiness proxy"
+            );
+        }
     }
 
     /// Release per-pane bookkeeping when an explicit close or process exit
@@ -1404,6 +1634,8 @@ impl Panes {
         // longer in the tree: spawning for its departed id would orphan the
         // fresh pane (the identity binding below would find no leaf to attach it to).
         let leaves: std::collections::HashSet<u32> = tab.center.pane_ids().into_iter().collect();
+        let spawn_phase =
+            crate::perf_timing::LaunchPhase::start("pane.materialize_host_spawn_batch");
         for (old, spec) in specs {
             if !leaves.contains(old) {
                 tracing::debug!(
@@ -1569,7 +1801,7 @@ impl Panes {
                         "provider pane was not started because its active account could not be read: {reason}; opened a plain shell instead"
                     );
                     crate::launch_notice::post(worktree, &notice);
-                    let (shell, args) = pane_shell_argv(cfg, "");
+                    let (shell, args) = cached_pane_shell_argv_or_default(cfg);
                     let mut argv = vec![shell];
                     argv.extend(args);
                     match self.spawn_for_leaf(*old, |panes| {
@@ -1688,6 +1920,7 @@ impl Panes {
                 }
             }
         }
+        spawn_phase.finish();
         tracing::info!(
             target: "thegn::startup",
             spawn_ms = spawn_t0.elapsed().as_millis() as u64,
@@ -2714,12 +2947,112 @@ mod tests {
 
     #[test]
     fn pane_shell_resolution_falls_back_when_shell_env_points_to_missing_binary() {
-        let shell = resolve_pane_shell(Some("/definitely/missing/thegn-shell".into()));
+        let shell = resolve_pane_shell_uncached(Some("/definitely/missing/thegn-shell".into()));
 
         assert_ne!(shell, "/definitely/missing/thegn-shell");
         assert!(
             std::path::Path::new(&shell).is_file(),
             "fallback shell should exist on disk: {shell}"
+        );
+    }
+
+    #[test]
+    fn repeated_pane_shell_resolution_reuses_cached_probe() {
+        let cache = std::sync::Mutex::new(PaneShellCache::default());
+        let now = std::time::Instant::now();
+        let key = (
+            Some("/example/shell".to_string()),
+            Some(std::ffi::OsString::from("/example/bin")),
+            None,
+        );
+        let mut probes = 0;
+        let first = prepare_pane_shell_argv_with(
+            &cache,
+            key.clone(),
+            Some("/example/shell".to_string()),
+            false,
+            now,
+            |_| true,
+            |_| {
+                probes += 1;
+                "/example/bin/zsh".to_string()
+            },
+        );
+        let second = prepare_pane_shell_argv_with(
+            &cache,
+            key.clone(),
+            Some("/example/shell".to_string()),
+            false,
+            now,
+            |_| true,
+            |_| {
+                probes += 1;
+                "/example/bin/bash".to_string()
+            },
+        );
+
+        assert_eq!(
+            first,
+            vec!["/example/bin/zsh".to_string(), "-i".to_string()]
+        );
+        assert_eq!(second, first);
+        assert_eq!(probes, 1, "the second pane launch should skip shell probes");
+
+        let removed_target = prepare_pane_shell_argv_with(
+            &cache,
+            key,
+            Some("/example/shell".to_string()),
+            false,
+            now + PANE_SHELL_CACHE_TTL,
+            |_| true,
+            |_| {
+                probes += 1;
+                "/example/bin/bash".to_string()
+            },
+        );
+        assert_eq!(
+            removed_target,
+            vec!["/example/bin/bash".to_string(), "-i".to_string()]
+        );
+        assert_eq!(probes, 2, "expired shell resolutions should be re-probed");
+    }
+
+    #[test]
+    fn missing_cached_shell_is_refreshed_before_ttl_expires() {
+        let cache = std::sync::Mutex::new(PaneShellCache::default());
+        let now = std::time::Instant::now();
+        let dir = tempfile::tempdir().unwrap();
+        let cached_path = dir.path().join("shell");
+        std::fs::write(&cached_path, "shell").unwrap();
+        let cached_shell = cached_path.to_string_lossy().into_owned();
+        let key = (Some(cached_shell.clone()), None, None);
+        let mut probes = 0;
+        let first = cached_pane_shell(
+            &cache,
+            key.clone(),
+            now,
+            |shell| std::path::Path::new(shell).is_file(),
+            || {
+                probes += 1;
+                cached_shell.clone()
+            },
+        );
+        std::fs::remove_file(&cached_path).unwrap();
+        let refreshed = cached_pane_shell(
+            &cache,
+            key,
+            now + std::time::Duration::from_secs(1),
+            |shell| std::path::Path::new(shell).is_file(),
+            || {
+                probes += 1;
+                "/example/bin/bash".into()
+            },
+        );
+        assert_eq!(first, cached_shell);
+        assert_eq!(refreshed, "/example/bin/bash");
+        assert_eq!(
+            probes, 2,
+            "a vanished cached target is resolved again immediately"
         );
     }
 
@@ -3129,16 +3462,20 @@ mod tests {
             "nonsense-backend",
             "terminal-missing-backend",
         )
-            .expect_err("a missing backend must not produce a host launch spec");
+        .expect_err("a missing backend must not produce a host launch spec");
         let halt = error
             .downcast_ref::<crate::agent::SandboxHalt>()
             .expect("missing terminal backend must use the sandbox halt route");
-        assert!(halt.ask, "the halt modal must offer the explicit host opt-out");
+        assert!(
+            halt.ask,
+            "the halt modal must offer the explicit host opt-out"
+        );
         assert_eq!(halt.env_name, "terminal-missing-backend");
         assert!(halt.reason.contains("nonsense-backend"), "{}", halt.reason);
         assert!(halt.reason.contains("floor"), "{}", halt.reason);
         assert!(
-            halt.reason.contains(thegn_core::sandbox_floor::NO_BACKEND_MARKER),
+            halt.reason
+                .contains(thegn_core::sandbox_floor::NO_BACKEND_MARKER),
             "{}",
             halt.reason
         );

@@ -88,6 +88,42 @@ pub(crate) fn flush_early_startup_phases() {
     }
 }
 
+/// One pane-launch phase, emitted to the perf log only while profiling is on.
+pub(crate) struct LaunchPhase {
+    name: &'static str,
+    started: Option<Instant>,
+}
+
+impl LaunchPhase {
+    pub(crate) fn start(name: &'static str) -> Self {
+        Self {
+            name,
+            started: crate::perf::enabled().then(Instant::now),
+        }
+    }
+
+    pub(crate) fn finish(mut self) {
+        self.record();
+    }
+
+    fn record(&mut self) {
+        if let Some(started) = self.started.take() {
+            tracing::info!(
+                target: "thegn::perf",
+                phase = self.name,
+                duration_us = started.elapsed().as_micros() as u64,
+                "pane launch phase"
+            );
+        }
+    }
+}
+
+impl Drop for LaunchPhase {
+    fn drop(&mut self) {
+        self.record();
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ActiveClock(Option<Instant>);
 

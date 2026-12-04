@@ -1,6 +1,28 @@
 use super::*;
 use crate::sandbox_mounts::{host_toolchain_mounts, parse_mount};
 
+#[test]
+fn stable_mount_plan_is_reused_and_changed_inputs_rebuild_it() {
+    let cache = std::sync::Mutex::new(StableMountPlanCache::default());
+    let mut builds = 0;
+    let first = cached_stable_mount_plan(&cache, "home-a|standard".into(), || {
+        builds += 1;
+        vec![]
+    });
+    let warm = cached_stable_mount_plan(&cache, "home-a|standard".into(), || {
+        builds += 1;
+        vec![]
+    });
+    let changed = cached_stable_mount_plan(&cache, "home-b|standard".into(), || {
+        builds += 1;
+        vec![]
+    });
+
+    assert_eq!(first, warm);
+    assert_eq!(warm, changed);
+    assert_eq!(builds, 2, "warm plans reuse work, changed inputs rebuild");
+}
+
 #[cfg(unix)]
 fn private_tempdir() -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
