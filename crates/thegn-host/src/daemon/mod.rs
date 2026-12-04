@@ -60,6 +60,16 @@ pub(crate) const SESSION_MIGRATION_FENCE_VERSION_SUFFIX: &str = "+session-migrat
 /// [`thegn_svc::control::client::DAEMON_HEARTBEAT_TTL_MS`] as live.
 const HEARTBEAT_SECS: u64 = 15;
 
+/// The daemon mostly multiplexes session actors and control sockets; blocking
+/// filesystem/process work uses Tokio's separate blocking pool. Keep the idle
+/// async worker floor independent of the host's available CPU count.
+const DAEMON_RUNTIME_WORKERS: usize = 4;
+
+/// Bound concurrent blocking jobs as well as async workers. Git, database and
+/// process operations can queue behind this limit instead of creating hundreds
+/// of idle Tokio blocking threads.
+const DAEMON_RUNTIME_BLOCKING_THREADS: usize = 16;
+
 /// Maximum registry rows handled per scope during one startup sweep (THE-295).
 const MAX_SCOPE_REGISTRY_ROWS: usize = 256;
 
@@ -1534,6 +1544,8 @@ fn direct_control_secret() -> Result<[u8; 32]> {
 /// owns the socket.
 pub(crate) fn run_blocking(cfg: &Config, socket_override: Option<PathBuf>) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(DAEMON_RUNTIME_WORKERS)
+        .max_blocking_threads(DAEMON_RUNTIME_BLOCKING_THREADS)
         .enable_all()
         .build()
         .context("daemon runtime")?;
@@ -1544,6 +1556,8 @@ pub(crate) fn run_blocking(cfg: &Config, socket_override: Option<PathBuf>) -> Re
 /// listener (HTTP/WS + gRPC, bearer-token auth) + a printed pairing URL.
 pub(crate) fn serve_blocking(cfg: &Config, opts: ServeOpts) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(DAEMON_RUNTIME_WORKERS)
+        .max_blocking_threads(DAEMON_RUNTIME_BLOCKING_THREADS)
         .enable_all()
         .build()
         .context("daemon runtime")?;
@@ -2365,6 +2379,16 @@ fn daemon_busy(sessions: usize, schedule_or_producer_armed: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn daemon_tokio_thread_budget_is_bounded() {
+        assert_eq!(super::DAEMON_RUNTIME_WORKERS, 4);
+        assert_eq!(super::DAEMON_RUNTIME_BLOCKING_THREADS, 16);
+        assert_eq!(
+            super::DAEMON_RUNTIME_WORKERS + super::DAEMON_RUNTIME_BLOCKING_THREADS,
+            20
+        );
+    }
+
     use super::*;
 
     #[cfg(unix)]
