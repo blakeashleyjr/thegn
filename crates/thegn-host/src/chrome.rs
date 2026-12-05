@@ -1153,13 +1153,13 @@ fn layout_tab_chips(titles: &[String], active: usize, available: usize) -> Vec<T
             let base_width =
                 widths[start..end].iter().sum::<usize>() + count * 2 + count.saturating_sub(1);
             let full_active_extra = full_widths[active].saturating_sub(widths[active]);
-            if base_width + full_active_extra + separate_controls <= available {
-                best = Some((start, end, false, true));
-                break;
-            }
             let combined_control = (before + after).to_string().len() + 1;
             if before > 0 && after > 0 && base_width + combined_control < available {
                 best = Some((start, end, true, false));
+                break;
+            }
+            if base_width + full_active_extra + separate_controls <= available {
+                best = Some((start, end, false, true));
                 break;
             }
             if base_width + separate_controls <= available {
@@ -1233,6 +1233,47 @@ fn layout_tab_chips(titles: &[String], active: usize, available: usize) -> Vec<T
         display.push(text);
         indexes.push(None);
         overflow_targets.push(Some(end));
+    }
+
+    // Keep the final painted geometry within the same budget used to choose
+    // the window. This also accounts for display-width rounding in shortened
+    // grapheme sequences and the inter-chip gaps around overflow controls.
+    loop {
+        let occupied = display_widths
+            .iter()
+            .enumerate()
+            .map(|(i, width)| *width + if indexes[i].is_some() { 2 } else { 0 })
+            .sum::<usize>()
+            + display.len().saturating_sub(1);
+        if occupied <= available {
+            break;
+        }
+        let over = occupied - available;
+        let index = (0..display.len())
+            .filter(|i| indexes[*i].is_some_and(|tab| tab != active))
+            .chain((0..display.len()).filter(|i| indexes[*i] == Some(active)))
+            .find(|i| display_widths[*i] > TAB_TITLE_MIN_CELLS);
+        let Some(index) = index else {
+            let padded = available >= 3;
+            let title_width = if padded { available - 2 } else { available };
+            let text = middle_ellipsis_parts(&clusters[active], full_widths[active], title_width);
+            let width = UnicodeWidthStr::width(text.as_str()).min(available)
+                + if padded { 2 } else { 0 };
+            return vec![TabStripChip {
+                x: 0,
+                width,
+                text,
+                tab_index: Some(active),
+                overflow_target: None,
+                padded,
+            }];
+        };
+        let tab = indexes[index].unwrap_or(active);
+        let next_width = display_widths[index]
+            .saturating_sub(over)
+            .max(TAB_TITLE_MIN_CELLS);
+        display[index] = middle_ellipsis_parts(&clusters[tab], full_widths[tab], next_width);
+        display_widths[index] = UnicodeWidthStr::width(display[index].as_str());
     }
     position_tab_chips(display, display_widths, indexes, overflow_targets, 0)
 }
