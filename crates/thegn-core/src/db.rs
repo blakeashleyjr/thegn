@@ -12,7 +12,7 @@
 pub use crate::db_lanes::{LaneRow, NewLane};
 use crate::util;
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -1162,6 +1162,114 @@ fn spawn_semantic_sweep(path: PathBuf) -> std::io::Result<std::thread::JoinHandl
 }
 
 impl Db {
+    /// Open an existing database for writes without bootstrapping, migrating,
+    /// changing journal mode, or running startup pruning. Callers must hold the
+    /// shared maintenance lease before using the returned handle.
+    pub fn open_existing_write_at(path: &std::path::Path) -> Result<Option<Db>> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        let ver = query_user_version(&conn).with_context(|| {
+            format!(
+                "cannot read schema version from database at {}",
+                path.display()
+            )
+        })?;
+        if ver < 0 {
+            anyhow::bail!("database schema version {ver} is negative");
+        }
+        if schema_refusal(ver, SCHEMA_VERSION, false).is_some() {
+            return Err(MigrationAccessError::NewerSchema {
+                observed: ver,
+                supported: SCHEMA_VERSION,
+            }
+            .into());
+        }
+        Ok(Some(Db {
+            conn,
+            schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
+            _slot: None,
+        }))
+    }
+
+    /// Worktree paths whose repository association is missing, location is
+    /// local, dispatch is inactive, and checkout folder is definitely absent.
+    pub fn orphaned_worktree_rows(&self) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT worktree FROM worktrees WHERE (repo_path IS NULL OR repo_path = '') AND (location IS NULL OR location = '' OR location = 'local') ORDER BY worktree",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            let worktree = row?;
+            if !self.worktree_has_active_dispatch(&worktree)? && checkout_folder_absent(&worktree) {
+                candidates.push(worktree);
+            }
+        }
+        Ok(candidates)
+    }
+
+    /// Remove eligible worktree rows whose directories are absent. Eligibility
+    /// is rechecked under the write transaction so a concurrent dispatch or
+    /// repo-path repair preserves the row.
+    pub fn remove_orphaned_worktree_rows(&self, worktrees: &[String]) -> Result<Vec<String>> {
+        self.transaction_immediate(|db| {
+            let mut removed = Vec::new();
+            for worktree in worktrees {
+                if !checkout_folder_absent(worktree)
+                    || !db.worktree_repo_path_is_empty(worktree)?
+                    || !db.worktree_location_is_local(worktree)?
+                    || db.worktree_has_active_dispatch(worktree)?
+                {
+                    continue;
+                }
+                let count = db.conn().execute(
+                    "DELETE FROM worktrees WHERE worktree = ?1 AND (repo_path IS NULL OR repo_path = '')",
+                    [worktree],
+                )?;
+                if count > 0 {
+                    removed.push(worktree.clone());
+                }
+            }
+            Ok(removed)
+        })
+    }
+
+    fn worktree_repo_path_is_empty(&self, worktree: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT repo_path IS NULL OR repo_path = '' FROM worktrees WHERE worktree = ?1",
+            [worktree],
+            |row| row.get(0),
+        ).optional()?.unwrap_or(false))
+    }
+
+    fn worktree_location_is_local(&self, worktree: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT location IS NULL OR location = '' OR location = 'local' FROM worktrees WHERE worktree = ?1",
+            [worktree],
+            |row| row.get(0),
+        ).optional()?.unwrap_or(false))
+    }
+
+    fn worktree_has_active_dispatch(&self, worktree: &str) -> Result<bool> {
+        let mut stmt = self.conn().prepare(
+            "SELECT status FROM agent_dispatches WHERE worktree_path = ?1",
+        )?;
+        let statuses = stmt.query_map([worktree], |row| row.get::<_, String>(0))?;
+        for status in statuses {
+            if crate::issue::AgentDispatchStatus::parse(&status?).is_active() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Connection accessor for sibling `impl Db` query modules (`conn` stays private).
     pub(crate) fn conn(&self) -> &Connection {
         &self.conn
@@ -1172,6 +1280,14 @@ impl Db {
     #[cfg(test)]
     pub(crate) fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
+    }
+}
+
+fn checkout_folder_absent(worktree: &str) -> bool {
+    match std::path::Path::new(worktree).metadata() {
+        Ok(metadata) => !metadata.is_dir(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
     }
 }
 

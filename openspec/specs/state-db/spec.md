@@ -113,6 +113,40 @@ Any test or benchmark that opens the DB or spawns the host SHALL isolate `XDG_ST
 - **THEN** it uses an isolated `XDG_STATE_HOME` and leaves the real database
   unchanged
 
+### Requirement: Explicit tidy command removes only dead state records and old backups
+
+`thegn db tidy` SHALL preview by default and SHALL apply changes only when
+`--apply` is supplied. It SHALL list worktree rows with a NULL or empty repo
+path only when their local folder is definitely absent and they have no active
+dispatch row. Lookup errors and recorded remote locations SHALL preserve the
+row because local inspection cannot establish that the checkout is absent.
+It SHALL list `live-backup-*` directories and pre-migration database copies
+older than seven days, including their sizes, while preserving the newest copy
+of each kind. Apply mode SHALL take the database maintenance lease, recheck
+worktree eligibility before deletion, and SHALL NOT remove the live database
+or its WAL/SHM files. `--json` SHALL emit one machine-readable report.
+
+#### Scenario: Tidy previews only eligible worktrees and expired backups
+
+- **WHEN** `thegn db tidy` runs against a state directory with dead rows,
+  retained worktrees, active dispatches, and old recovery copies
+- **THEN** its report lists only rows without a repo path or existing folder
+  and without an active dispatch, plus old backups except the newest of each
+  kind, and makes no changes
+
+#### Scenario: Apply tidies eligible records while preserving live state
+
+- **WHEN** `thegn db tidy --apply` runs against the same state
+- **THEN** it removes only the listed worktree rows and backups, preserves
+  worktrees with folders or active dispatches and the newest backup of each
+  kind, and leaves the live database and its WAL/SHM files in place
+
+#### Scenario: Tidy preserves uncertain and remote worktree locations
+
+- **WHEN** a candidate path lookup fails or its row records a remote location
+- **THEN** tidy preserves the row because local inspection cannot prove the
+  checkout folder is absent
+
 ### Requirement: Tabs persist within worktree groups
 
 The persisted layout SHALL model tabs as belonging to worktree groups (one group per worktree, each with at least one tab and its own active tab) rather than a flat tab list, and resurrection MUST restore each group's active tab.
