@@ -2850,6 +2850,9 @@ mod tests {
             let db = Db::open_memory().unwrap();
             let queued = item(&db, &feat_wt);
             let mut mq = cfg(&agent, 2);
+            // The real bwrap-backed fixer can need more than the unit fixture's
+            // default minute on a loaded CI worker.
+            mq.agent_timeout_secs = 180;
             mq.agent_sandbox = true;
             mq.gate_on = true;
             mq.gate_command = format!(

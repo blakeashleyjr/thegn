@@ -1652,6 +1652,7 @@ mod tests {
     fn stale_wip_is_committed_before_removal_and_branch_is_kept_by_default() {
         let _state = crate::testenv::IsolatedState::with_env(&[("GIT_CONFIG_GLOBAL", "/dev/null")]);
         let main = repo();
+        git(main.path(), &["config", "commit.gpgsign", "false"]);
         let wt = merged_lane(main.path(), "stale-wip");
         std::fs::write(wt.join("user-change"), "preserve me\n").unwrap();
         std::fs::create_dir_all(wt.join(".thegn")).unwrap();
@@ -1686,7 +1687,11 @@ mod tests {
                 Ok(())
             },
         );
-        assert_eq!(out.removed, 1);
+        assert_eq!(
+            out.removed, 1,
+            "skipped: {:?}; failed: {:?}",
+            out.skipped, out.failed
+        );
         assert!(!deleted_branch);
         assert!(!wt.exists());
         assert!(util::git_ok(

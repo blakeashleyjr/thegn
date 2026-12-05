@@ -22,7 +22,8 @@ fn panel_key_reference_blocks_render_only_on_help_or_an_empty_panel() {
     assert!(panel_reference_blocks_allowed(&empty));
 
     let rect = Rect { x: 0, y: 0, cols: 44, rows: 40 };
-    let model = layout_hint_model();
+    let mut model = layout_hint_model();
+    model.keyhints = vec![("↵".to_string(), "open".to_string())];
     let mut surface = Surface::new(44, 40);
     draw_panel(&mut surface, rect, &model, &content);
     let rendered = surface.screen_chars_to_string();

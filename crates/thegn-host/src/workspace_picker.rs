@@ -1934,7 +1934,11 @@ mod tests {
 
     #[test]
     fn offer_is_last_after_non_exact_matches_but_hidden_for_exact_match() {
+        let temp = tempfile::tempdir().unwrap();
+        let projects = temp.path().join("projects");
+        std::fs::create_dir(&projects).unwrap();
         let mut p = picker(&["/code/foo-tool"]);
+        p.set_projects_dir(projects.to_string_lossy().into_owned());
         type_str(&mut p, "foo");
         cache_offer(&mut p);
         assert_eq!(p.selectable_count(), 2);
@@ -1942,6 +1946,7 @@ mod tests {
         assert!(matches!(key(&mut p, KeyCode::Enter), PickerOutcome::Manual(_)));
         p.query = TextField::new("foo-tool");
         p.recompute();
+        cache_offer(&mut p);
         assert_eq!(p.selectable_count(), 1);
     }
 

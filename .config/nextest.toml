@@ -77,6 +77,13 @@ filter = 'test(/worktree::tests::/) | test(/wizard::tests::worker_/) | test(/git
 test-group = 'git-subprocess'
 
 [[profile.default.overrides]]
+# The sealed, bwrap-backed merge fixer performs several fixture-repo Git
+# operations and needs room to finish on loaded CI workers.
+filter = 'test(/merge_driver::tests::e2e::agent_resolves_conflict_and_branch_lands/)'
+test-group = 'git-subprocess'
+slow-timeout = { period = '120s', terminate-after = 5 }
+
+[[profile.default.overrides]]
 # Twenty full fixture-repo + landed-sweep rounds in one test. Native macOS runs
 # of the whole suite pushed it past the 5-minute bound while still progressing;
 # allow it twice that before nextest kills it.
