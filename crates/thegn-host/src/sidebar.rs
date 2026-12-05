@@ -869,11 +869,10 @@ pub fn row_display_branch(row: &SidebarRow) -> &str {
     if row.label == "home" {
         return &row.label;
     }
-    let branch = row.branch
+    row.branch
         .as_deref()
         .filter(|b| !b.is_empty())
-        .unwrap_or(&row.label);
-    branch
+        .unwrap_or(&row.label)
 }
 
 /// A workspace's worktree, ready to sort and render: the branch label plus its

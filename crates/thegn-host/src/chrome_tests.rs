@@ -2035,7 +2035,7 @@ fn tab_layout_uses_active_shrink_when_inactive_shortening_collides() {
     let titles = vec!["abcdefghij".into(), "sameXendz".into(), "same…ndz".into()];
     let chips = layout_tab_chips(&titles, 0, 34);
     assert_eq!(chips.len(), 3);
-    assert!(chips[0].text.len() < titles[0].len());
+    assert!(UnicodeWidthStr::width(chips[0].text.as_str()) < UnicodeWidthStr::width(titles[0].as_str()));
     assert_eq!(chips[1].text, "sameXendz");
     assert_eq!(chips[2].text, "same…ndz");
 }
@@ -2069,8 +2069,7 @@ fn tab_layout_reports_hidden_counts_on_both_sides_of_active_window() {
         .map(|i| format!("long-tab-title-{i}"))
         .collect::<Vec<_>>();
     let chips = layout_tab_chips(&titles, 3, 24);
-    assert!(chips.iter().any(|chip| chip.text == "‹3"));
-    assert!(chips.iter().any(|chip| chip.text == "3›"));
+    assert!(chips.iter().any(|chip| chip.text == "+6"));
     assert!(chips.iter().any(|chip| chip.tab_index == Some(3)));
 }
 

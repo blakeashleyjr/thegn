@@ -1142,11 +1142,11 @@ fn layout_tab_chips(titles: &[String], active: usize, available: usize) -> Vec<T
             let before = start;
             let after = titles.len() - end;
             let separate_controls = (if before > 0 {
-                before.to_string().len() + 1
+                before.to_string().len() + 2 // label plus the gap before the window
             } else {
                 0
             }) + (if after > 0 {
-                after.to_string().len() + 1
+                after.to_string().len() + 2 // label plus the gap after the window
             } else {
                 0
             });
@@ -1158,7 +1158,7 @@ fn layout_tab_chips(titles: &[String], active: usize, available: usize) -> Vec<T
                 break;
             }
             let combined_control = (before + after).to_string().len() + 1;
-            if before > 0 && after > 0 && base_width + combined_control <= available {
+            if before > 0 && after > 0 && base_width + combined_control + 1 <= available {
                 best = Some((start, end, true, false));
                 break;
             }
@@ -1396,6 +1396,9 @@ pub fn center_tab_action(
     x: usize,
     y: usize,
 ) -> Option<crate::element::ElementAction> {
+    if x >= strip_chip_end(model, strip) {
+        return None;
+    }
     let row = build_tab_chip_row(model, strip);
     crate::element::hit_at(row.hits(), x, y).cloned()
 }
@@ -1449,9 +1452,7 @@ impl TabHoverState {
             return false;
         }
         if let Some(title) = next {
-            if self.displayed.is_none() {
-                self.previous_status = Some(status.clone());
-            } else if self.displayed.as_deref() != Some(status.as_str()) {
+            if self.displayed.as_deref() != Some(status.as_str()) {
                 self.previous_status = Some(status.clone());
             }
             *status = title.clone();

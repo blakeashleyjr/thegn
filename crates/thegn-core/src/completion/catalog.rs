@@ -1022,6 +1022,7 @@ pub const CATALOG: &[Slot] = &[
     slot("wt diff", "base", SourceKind::Reserved(Reserved::Branch)),
     slot("wt new", "base", SourceKind::Reserved(Reserved::Branch)),
     slot("wt prune", "target", SourceKind::Reserved(Reserved::Branch)),
+    slot("wt prune", "stale_days", SourceKind::Reserved(Reserved::Freeform)),
     slot("wt folder", "name", SourceKind::Reserved(Reserved::Folder)),
     slot("wt new", "folder", SourceKind::Reserved(Reserved::Folder)),
     slot(

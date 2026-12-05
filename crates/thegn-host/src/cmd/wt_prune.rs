@@ -385,10 +385,11 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
         .as_secs();
     let mut stale_wip = HashMap::<String, bool>::new();
     let mut missing_rows = Vec::<thegn_core::models::WorktreeRow>::new();
-    let containment_refs = args
-        .contained
-        .then(|| merged_local_refs(&root, &target))
-        .unwrap_or_default();
+    let containment_refs = if args.contained {
+        merged_local_refs(&root, &target)
+    } else {
+        HashMap::new()
+    };
     for worktree in super::list::collect(cfg)? {
         if worktree.repo != root_s {
             continue;
@@ -1649,7 +1650,7 @@ mod tests {
 
     #[test]
     fn stale_wip_is_committed_before_removal_and_branch_is_kept_by_default() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::testenv::IsolatedState::with_env(&[("GIT_CONFIG_GLOBAL", "/dev/null")]);
         let main = repo();
         let wt = merged_lane(main.path(), "stale-wip");
         std::fs::write(wt.join("user-change"), "preserve me\n").unwrap();

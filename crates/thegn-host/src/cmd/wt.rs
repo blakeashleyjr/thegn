@@ -273,7 +273,7 @@ pub fn run_with_config(cfg: &Config, action: Action, config_path: &std::path::Pa
             force,
         } => {
             if force {
-                eprintln!("{}", rm_force_warning());
+                tracing::warn!(message = %rm_force_warning());
             }
             let (yes, discard_sandbox, legacy_force) =
                 rm_action_policy(yes, discard_sandbox, force);

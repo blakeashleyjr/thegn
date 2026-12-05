@@ -4,8 +4,6 @@ use anyhow::{Context, Result};
 use clap::Subcommand;
 use serde::Serialize;
 use std::ffi::OsString;
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::Duration;
 use std::time::SystemTime;
@@ -256,7 +254,7 @@ fn tidy_report_locked(
             || metadata.modified().ok() != Some(backup.modified)
             || !backup.identity_matches(&metadata)
             || !expected_type_matches
-            || contains_live_state_alias(&path, &backup.directory)?
+            || crate::platform::contains_live_state_alias(&path, &backup.directory)?
         {
             continue;
         }
@@ -290,21 +288,12 @@ struct BackupCandidate {
     directory: std::path::PathBuf,
     file_name: OsString,
     modified: SystemTime,
-    #[cfg(unix)]
-    device: u64,
-    #[cfg(unix)]
-    inode: u64,
+    identity: Option<(u64, u64)>,
 }
 
 impl BackupCandidate {
-    #[cfg(unix)]
     fn identity_matches(&self, metadata: &std::fs::Metadata) -> bool {
-        metadata.dev() == self.device && metadata.ino() == self.inode
-    }
-
-    #[cfg(not(unix))]
-    fn identity_matches(&self, _metadata: &std::fs::Metadata) -> bool {
-        true
+        crate::platform::state_backup_identity(metadata) == self.identity
     }
 }
 
@@ -343,7 +332,7 @@ fn tidy_backup_candidates(state_dir: &Path, now: i64) -> Result<Vec<BackupCandid
         } else {
             continue;
         };
-        if contains_live_state_alias(&path, &root)? {
+        if crate::platform::contains_live_state_alias(&path, &root)? {
             continue;
         }
         let Some(modified) = metadata.modified().ok() else {
@@ -363,10 +352,7 @@ fn tidy_backup_candidates(state_dir: &Path, now: i64) -> Result<Vec<BackupCandid
                 directory: root.clone(),
                 file_name,
                 modified,
-                #[cfg(unix)]
-                device: metadata.dev(),
-                #[cfg(unix)]
-                inode: metadata.ino(),
+                identity: crate::platform::state_backup_identity(&metadata),
             },
             modified,
         ));
@@ -400,40 +386,6 @@ fn tidy_backup_candidates(state_dir: &Path, now: i64) -> Result<Vec<BackupCandid
             .then_with(|| a.file_name.cmp(&b.file_name))
     });
     Ok(candidates)
-}
-
-#[cfg(unix)]
-fn contains_live_state_alias(path: &Path, state_dir: &Path) -> Result<bool> {
-    fn visit(path: &Path, live: &[std::fs::Metadata]) -> Result<bool> {
-        let metadata = std::fs::symlink_metadata(path)?;
-        if live.iter().any(|live| same_file_identity(&metadata, live)) {
-            return Ok(true);
-        }
-        if metadata.is_dir() {
-            for entry in std::fs::read_dir(path)? {
-                if visit(&entry?.path(), live)? {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
-    }
-
-    let live = ["thegn.db", "thegn.db-wal", "thegn.db-shm"]
-        .into_iter()
-        .filter_map(|name| std::fs::metadata(state_dir.join(name)).ok())
-        .collect::<Vec<_>>();
-    visit(path, &live)
-}
-
-#[cfg(unix)]
-fn same_file_identity(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
-    left.dev() == right.dev() && left.ino() == right.ino()
-}
-
-#[cfg(not(unix))]
-fn contains_live_state_alias(_path: &Path, _state_dir: &Path) -> Result<bool> {
-    Ok(false)
 }
 
 fn directory_size(path: &Path) -> Result<u64> {

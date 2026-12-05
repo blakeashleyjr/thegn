@@ -937,16 +937,6 @@ fn effective_agent_sandbox_at(
     Ok(env.sandbox)
 }
 
-fn agent_floor_gate_with_effective(
-    full: &thegn_core::config::Config,
-    worktree: &str,
-    floor: thegn_core::config::IsolationFloor,
-    on_miss: thegn_core::config::OnFloorMiss,
-    effective: Result<thegn_core::config::SandboxConfig, String>,
-) -> AgentDispatch {
-    agent_floor_gate_with_effective_check(full, worktree, floor, on_miss, effective, |_| None)
-}
-
 fn agent_floor_gate_with_effective_check(
     full: &thegn_core::config::Config,
     worktree: &str,

@@ -509,6 +509,63 @@ pub(crate) fn cleanup_file_identity(file: &std::fs::File) -> std::io::Result<Cle
     platform_cleanup_file_identity(file)
 }
 
+/// Stable identity for a state backup candidate, when this platform exposes
+/// device and inode metadata.
+pub(crate) fn state_backup_identity(metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
+/// Refuse cleanup when a backup contains a hard link to the live state DB.
+pub(crate) fn contains_live_state_alias(
+    path: &std::path::Path,
+    state_dir: &std::path::Path,
+) -> anyhow::Result<bool> {
+    #[cfg(unix)]
+    {
+        fn visit(
+            path: &std::path::Path,
+            live: &[std::fs::Metadata],
+        ) -> anyhow::Result<bool> {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::symlink_metadata(path)?;
+            if live
+                .iter()
+                .any(|candidate| candidate.dev() == metadata.dev() && candidate.ino() == metadata.ino())
+            {
+                return Ok(true);
+            }
+            if metadata.is_dir() {
+                for entry in std::fs::read_dir(path)? {
+                    if visit(&entry?.path(), live)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
+
+        let live = ["thegn.db", "thegn.db-wal", "thegn.db-shm"]
+            .into_iter()
+            .filter_map(|name| std::fs::metadata(state_dir.join(name)).ok())
+            .collect::<Vec<_>>();
+        visit(path, &live)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, state_dir);
+        Ok(false)
+    }
+}
+
 /// Remove the already-revalidated entry without resolving a fresh parent
 /// pathname. Unix uses `unlinkat`; Windows deletes the validated file handle.
 pub(crate) fn unlink_cleanup_file_at(

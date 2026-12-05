@@ -616,7 +616,7 @@ fn stdio_mcp_worktree_and_queue_contract_matches_docs_and_enforces_scopes() {
             .is_some_and(Vec::is_empty)
     );
     assert!(
-        tool_json(response(&state, 92))
+        tool_json(response(&state, 92))["queue"]
             .as_array()
             .is_some_and(Vec::is_empty)
     );

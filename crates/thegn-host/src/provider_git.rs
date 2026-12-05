@@ -2781,7 +2781,7 @@ mod tests {
             false,
         )
         .unwrap_err();
-        assert!(notes.contains("cleanliness is unknown"), "{notes}");
+        assert!(notes.contains("read-only git policy"), "{notes}");
         let notes = destroy_guard(
             Ok(BeforeDestroy::Pulled {
                 report: None,

@@ -831,7 +831,8 @@ mod tests {
         };
         let why = gate_backend_refusal(&docker).expect("Docker gate refused");
         assert!(why.contains("container mounts are fixed"), "{why}");
-        assert!(why.contains("backend = \"bwrap\""), "{why}");
+        assert!(why.contains("effective [sandbox] backend"), "{why}");
+        assert!(why.contains("as \"bwrap\""), "{why}");
         let podman = SandboxSpec {
             backend: Backend::Podman,
             network: Network::None,

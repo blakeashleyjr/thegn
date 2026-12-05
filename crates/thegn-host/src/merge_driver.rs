@@ -2810,6 +2810,10 @@ mod tests {
 
         #[test]
         fn agent_resolves_conflict_and_branch_lands() {
+            let _gate_env = crate::testenv::EnvVarGuard::set_and_unset(
+                &[],
+                &[crate::gate_sandbox::REQUIRE_SEALED_ENV],
+            );
             let (_fixture, root, feat_wt) = conflicting_repo("resolve");
             let before = out(&root, &["rev-parse", "main"]);
             let prompt_file = feat_wt.join("conflict-task.txt");

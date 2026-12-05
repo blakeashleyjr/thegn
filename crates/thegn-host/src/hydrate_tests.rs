@@ -1731,10 +1731,9 @@ fn db_worktree_list_marks_missing_local_rows_but_never_marks_remote_rows() {
     assert!(rows.iter().any(|row| row.worktree == ssh));
     assert!(rows.iter().any(|row| row.worktree == kubernetes));
     assert!(rows.iter().any(|row| row.worktree == dormant_local));
-    let gone = " [folder gone]";
-    assert!(listed.iter().find(|row| row.path == dormant_local).unwrap().branch.ends_with(gone));
-    assert!(!listed.iter().find(|row| row.path == ssh).unwrap().branch.ends_with(gone));
-    assert!(!listed.iter().find(|row| row.path == kubernetes).unwrap().branch.ends_with(gone));
+    assert!(listed.iter().find(|row| row.path == dormant_local).unwrap().folder_gone);
+    assert!(!listed.iter().find(|row| row.path == ssh).unwrap().folder_gone);
+    assert!(!listed.iter().find(|row| row.path == kubernetes).unwrap().folder_gone);
 }
 
 #[test]
@@ -2192,7 +2191,7 @@ fn prune_reaps_a_branch_group_whose_dir_is_a_dot_git_less_remnant() {
         1
     );
     assert!(session.worktrees.is_empty());
-    assert!(db.worktrees().unwrap().is_empty());
+    assert_eq!(db.worktrees().unwrap().len(), 1, "the gone registry row remains available for explicit Forget");
 
     let _ = std::fs::remove_dir_all(&base); // best-effort: test cleanup: scratch removal must never fail the test
 }
