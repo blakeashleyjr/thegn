@@ -1158,7 +1158,7 @@ fn layout_tab_chips(titles: &[String], active: usize, available: usize) -> Vec<T
                 break;
             }
             let combined_control = (before + after).to_string().len() + 1;
-            if before > 0 && after > 0 && base_width + combined_control + 1 <= available {
+            if before > 0 && after > 0 && base_width + combined_control < available {
                 best = Some((start, end, true, false));
                 break;
             }

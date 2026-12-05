@@ -1826,7 +1826,7 @@ mod tests {
         path_picker.set_projects_dir(projects.to_string_lossy().into_owned());
         type_str(&mut path_picker, "present");
         cache_offer(&mut path_picker);
-        let (label, input) = path_picker.create_offer().expect("existing path offer");
+        let (label, _input) = path_picker.create_offer().expect("existing path offer");
         assert_eq!(label, format!("+ add {}", existing.display()));
         let mut surface = Surface::new(100, 20);
         path_picker.render(

@@ -388,7 +388,7 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
     let containment_refs = if args.contained {
         merged_local_refs(&root, &target)
     } else {
-        HashMap::new()
+        Vec::new()
     };
     for worktree in super::list::collect(cfg)? {
         if worktree.repo != root_s {
