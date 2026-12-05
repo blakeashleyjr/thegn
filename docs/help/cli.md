@@ -112,8 +112,9 @@ write-ahead log, without writing it; it refuses a non-empty log without its
 `-shm` index.
 
 `thegn db tidy` previews cleanup by default. It lists worktree rows with an
-empty repository path when the worktree folder is gone and no active dispatch
-still refers to it, plus `live-backup-*` directories and pre-migration database
+empty repository path when the local worktree folder is definitely absent and
+no active dispatch still refers to it. Rows with remote locations or failed
+folder lookups are preserved. It also lists `live-backup-*` directories and pre-migration database
 copies older than seven days. It reports backup sizes and keeps the newest
 backup of each kind. Add `--apply` to remove the listed rows and copies; `--json`
 prints the same plan or result as one document. The command takes the state

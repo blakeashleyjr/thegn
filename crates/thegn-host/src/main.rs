@@ -1620,6 +1620,18 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
     {
         anyhow::bail!("{}", stable_refusal_message(verb, feat.id()));
     }
+    // Tidy owns its own no-init DB admission: preview must not enter configured
+    // startup (which opens and prunes the writable state store) before choosing
+    // whether it is read-only or taking the maintenance lease.
+    if let Command::Db {
+        action: cmd::db::Action::Tidy { .. },
+    } = &command
+    {
+        return cmd::db::run(match &command {
+            Command::Db { action } => action.clone(),
+            _ => unreachable!(),
+        });
+    }
     // Only processes that actually own long-lived shared state are controllers;
     // a worktree-resolved `thegn dispatch report` is always a client.
     let migration_actor = if matches!(

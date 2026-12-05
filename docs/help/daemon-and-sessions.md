@@ -506,7 +506,9 @@ their own OSC 52 write after an explicit copy gesture.
 ## State database cleanup
 
 `thegn db tidy` previews cleanup of worktree rows whose repository path is
-empty, whose folder is gone, and which have no active dispatch. It also lists
+empty, whose local folder is definitely absent, and which have no active
+dispatch. Rows with recorded remote locations or failed folder lookups are
+preserved. It also lists
 old `live-backup-*` directories and pre-migration database copies with their
 sizes, keeping the newest copy of each kind. Add `--apply` to remove the listed
 items; `--json` prints a machine-readable report. Cleanup takes the database

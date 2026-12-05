@@ -3,8 +3,12 @@
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use serde::Serialize;
+use std::ffi::OsString;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::Duration;
+use std::time::SystemTime;
 use thegn_core::db::Db;
 use thegn_core::outln;
 use thegn_core::{
@@ -88,26 +92,30 @@ pub fn run(action: Action) -> Result<()> {
             } else {
                 None
             };
-            let db_path = Db::state_db_path();
-            let db = if apply && db_path.exists() {
-                Some(Db::open()?)
+            let db_path = thegn_core::db::state_db_path();
+            let db = if apply {
+                Db::open_existing_write_at(&db_path)?
             } else {
                 Db::open_read_only_current()?
             };
-            let report = tidy_report_locked(
-                db.as_ref(),
-                &state_dir,
-                apply,
-                thegn_core::util::now(),
-            )?;
+            let report =
+                tidy_report_locked(db.as_ref(), &state_dir, apply, thegn_core::util::now())?;
             if json {
                 return super::emit_json(&report);
             }
             for worktree in &report.worktrees {
-                outln!("worktree row: {worktree}");
+                outln!(
+                    "worktree row: {}",
+                    thegn_core::terminal_text::display_text(worktree)
+                );
             }
             for backup in &report.backups {
-                outln!("{}: {} ({} bytes)", backup.kind, backup.name, backup.bytes);
+                outln!(
+                    "{}: {} ({} bytes)",
+                    backup.kind,
+                    thegn_core::terminal_text::display_text(&backup.name),
+                    backup.bytes
+                );
             }
             if apply {
                 outln!(
@@ -193,6 +201,7 @@ pub fn run(action: Action) -> Result<()> {
     }
 }
 
+#[cfg(test)]
 fn tidy_report_with(
     db: Option<&Db>,
     state_dir: &Path,
@@ -211,14 +220,14 @@ fn tidy_report_locked(
     now: i64,
 ) -> Result<TidyReport> {
     let worktrees = match db {
-        Some(db) => db
-            .orphaned_worktree_rows()?
-            .into_iter()
-            .filter(|path| !Path::new(path).is_dir())
-            .collect(),
+        Some(db) => db.orphaned_worktree_rows()?,
         None => Vec::new(),
     };
-    let backups = tidy_backup_candidates(state_dir, now)?;
+    let candidates = tidy_backup_candidates(state_dir, now)?;
+    let backups = candidates
+        .iter()
+        .map(|candidate| candidate.report.clone())
+        .collect();
     if !apply {
         return Ok(TidyReport {
             worktrees,
@@ -234,15 +243,38 @@ fn tidy_report_locked(
         None => anyhow::bail!("state database does not exist yet"),
     };
     let mut removed_backups = Vec::new();
-    for backup in &backups {
-        let path = state_dir.join(&backup.name);
-        let result = match backup.kind {
+    for backup in &candidates {
+        let path = backup.directory.join(&backup.file_name);
+        let metadata = std::fs::symlink_metadata(&path)
+            .with_context(|| format!("recheck state backup {}", path.display()))?;
+        let expected_type_matches = match backup.report.kind {
+            "live-backup" => metadata.is_dir(),
+            "pre-migration" => metadata.is_file(),
+            _ => false,
+        };
+        if !thegn_core::fsperm::owned_by_current_user(&metadata)
+            || metadata.modified().ok() != Some(backup.modified)
+            || !backup.identity_matches(&metadata)
+            || !expected_type_matches
+            || contains_live_state_alias(&path, &backup.directory)?
+        {
+            continue;
+        }
+        let current_size = if backup.report.kind == "live-backup" {
+            directory_size(&path)?
+        } else {
+            metadata.len()
+        };
+        if current_size != backup.report.bytes {
+            continue;
+        }
+        let result = match backup.report.kind {
             "live-backup" => std::fs::remove_dir_all(&path),
             "pre-migration" => std::fs::remove_file(&path),
             _ => continue,
         };
         result.with_context(|| format!("remove state backup {}", path.display()))?;
-        removed_backups.push(backup.name.clone());
+        removed_backups.push(backup.report.name.clone());
     }
     Ok(TidyReport {
         worktrees,
@@ -253,18 +285,50 @@ fn tidy_report_locked(
     })
 }
 
-fn tidy_backup_candidates(state_dir: &Path, now: i64) -> Result<Vec<TidyBackup>> {
-    let entries = match std::fs::read_dir(state_dir) {
+struct BackupCandidate {
+    report: TidyBackup,
+    directory: std::path::PathBuf,
+    file_name: OsString,
+    modified: SystemTime,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl BackupCandidate {
+    #[cfg(unix)]
+    fn identity_matches(&self, metadata: &std::fs::Metadata) -> bool {
+        metadata.dev() == self.device && metadata.ino() == self.inode
+    }
+
+    #[cfg(not(unix))]
+    fn identity_matches(&self, _metadata: &std::fs::Metadata) -> bool {
+        true
+    }
+}
+
+fn tidy_backup_candidates(state_dir: &Path, now: i64) -> Result<Vec<BackupCandidate>> {
+    let root = match state_dir.canonicalize() {
+        Ok(root) => root,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("resolve {}", state_dir.display()));
+        }
+    };
+    let entries = match std::fs::read_dir(&root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error).with_context(|| format!("list {}", state_dir.display())),
     };
-    let cutoff = now.saturating_sub(7 * 86_400);
-    let mut found: Vec<(TidyBackup, i64)> = Vec::new();
+    let cutoff_secs = u64::try_from(now.saturating_sub(7 * 86_400)).unwrap_or(0);
+    let cutoff = std::time::UNIX_EPOCH + Duration::from_secs(cutoff_secs);
+    let mut found: Vec<(BackupCandidate, SystemTime)> = Vec::new();
     for entry in entries {
         let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy().into_owned();
+        let path = root.join(&file_name);
         let metadata = std::fs::symlink_metadata(&path)?;
         if !thegn_core::fsperm::owned_by_current_user(&metadata) {
             continue;
@@ -279,76 +343,115 @@ fn tidy_backup_candidates(state_dir: &Path, now: i64) -> Result<Vec<TidyBackup>>
         } else {
             continue;
         };
+        if contains_live_state_alias(&path, &root)? {
+            continue;
+        }
         let Some(modified) = metadata.modified().ok() else {
             continue;
         };
-        let Ok(age) = modified.duration_since(std::time::UNIX_EPOCH) else {
-            continue;
-        };
-        let Ok(mtime) = i64::try_from(age.as_secs()) else {
-            continue;
-        };
         found.push((
-            TidyBackup {
-                kind,
-                name,
-                bytes: if kind == "live-backup" {
-                    directory_size(&path)
-                } else {
-                    metadata.len()
+            BackupCandidate {
+                report: TidyBackup {
+                    kind,
+                    name,
+                    bytes: if kind == "live-backup" {
+                        directory_size(&path)?
+                    } else {
+                        metadata.len()
+                    },
                 },
+                directory: root.clone(),
+                file_name,
+                modified,
+                #[cfg(unix)]
+                device: metadata.dev(),
+                #[cfg(unix)]
+                inode: metadata.ino(),
             },
-            mtime,
+            modified,
         ));
     }
-    let newest: std::collections::HashMap<&'static str, (i64, String)> = [
-        "live-backup",
-        "pre-migration",
-    ]
-    .into_iter()
-    .filter_map(|kind| {
-        found
-            .iter()
-            .filter(|(backup, _)| backup.kind == kind)
-            .map(|(backup, mtime)| (*mtime, backup.name.clone()))
-            .max()
-            .map(|(mtime, name)| (kind, (mtime, name)))
-    })
-    .collect();
-    let mut candidates: Vec<TidyBackup> = found
+    let newest: std::collections::HashMap<&'static str, SystemTime> =
+        ["live-backup", "pre-migration"]
+            .into_iter()
+            .filter_map(|kind| {
+                found
+                    .iter()
+                    .filter(|(backup, _)| backup.report.kind == kind)
+                    .map(|(_, mtime)| *mtime)
+                    .max()
+                    .map(|mtime| (kind, mtime))
+            })
+            .collect();
+    let mut candidates: Vec<BackupCandidate> = found
         .into_iter()
-        .filter(|(backup, mtime)| {
-            *mtime < cutoff
+        .filter(|(backup, modified)| {
+            *modified < cutoff
                 && newest
-                    .get(backup.kind)
-                    .is_some_and(|latest| latest.1 != backup.name)
+                    .get(backup.report.kind)
+                    .is_some_and(|latest| latest != modified)
         })
         .map(|(backup, _)| backup)
         .collect();
-    candidates.sort_by(|a, b| a.kind.cmp(b.kind).then_with(|| a.name.cmp(&b.name)));
+    candidates.sort_by(|a, b| {
+        a.report
+            .kind
+            .cmp(b.report.kind)
+            .then_with(|| a.file_name.cmp(&b.file_name))
+    });
     Ok(candidates)
 }
 
-fn directory_size(path: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return 0;
-    };
-    entries
-        .filter_map(std::result::Result::ok)
-        .map(|entry| {
-            let path = entry.path();
-            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-                return 0;
-            };
-            if metadata.is_file() {
-                metadata.len()
-            } else if metadata.is_dir() {
-                directory_size(&path)
-            } else {
-                0
+#[cfg(unix)]
+fn contains_live_state_alias(path: &Path, state_dir: &Path) -> Result<bool> {
+    fn visit(path: &Path, live: &[std::fs::Metadata]) -> Result<bool> {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if live.iter().any(|live| same_file_identity(&metadata, live)) {
+            return Ok(true);
+        }
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(path)? {
+                if visit(&entry?.path(), live)? {
+                    return Ok(true);
+                }
             }
-        })
-        .sum()
+        }
+        Ok(false)
+    }
+
+    let live = ["thegn.db", "thegn.db-wal", "thegn.db-shm"]
+        .into_iter()
+        .filter_map(|name| std::fs::metadata(state_dir.join(name)).ok())
+        .collect::<Vec<_>>();
+    visit(path, &live)
+}
+
+#[cfg(unix)]
+fn same_file_identity(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    left.dev() == right.dev() && left.ino() == right.ino()
+}
+
+#[cfg(not(unix))]
+fn contains_live_state_alias(_path: &Path, _state_dir: &Path) -> Result<bool> {
+    Ok(false)
+}
+
+fn directory_size(path: &Path) -> Result<u64> {
+    let entries = std::fs::read_dir(path)
+        .with_context(|| format!("measure state backup {}", path.display()))?;
+    let mut total = 0_u64;
+    for entry in entries {
+        let entry = entry?;
+        let child = entry.path();
+        let metadata = std::fs::symlink_metadata(&child)
+            .with_context(|| format!("measure state backup entry {}", child.display()))?;
+        if metadata.is_file() {
+            total = total.saturating_add(metadata.len());
+        } else if metadata.is_dir() {
+            total = total.saturating_add(directory_size(&child)?);
+        }
+    }
+    Ok(total)
 }
 
 fn db_room(db: &Db) -> HostRoom {
@@ -577,8 +680,7 @@ mod tests {
         use std::fs::{self, File, OpenOptions};
         use std::time::{Duration as StdDuration, SystemTime};
 
-        fn set_old_mtime(path: &Path, seconds: u64) {
-            let time = SystemTime::UNIX_EPOCH + StdDuration::from_secs(seconds);
+        fn set_mtime(path: &Path, time: SystemTime) {
             let file = OpenOptions::new()
                 .write(true)
                 .open(path)
@@ -597,16 +699,53 @@ mod tests {
         let existing_folder = temp.path().join("existing-folder");
         fs::create_dir(&existing_folder).unwrap();
         let dead = temp.path().join("gone/dead").to_string_lossy().into_owned();
+        let missing_empty = temp
+            .path()
+            .join("gone/empty-repo")
+            .to_string_lossy()
+            .into_owned();
+        let missing_populated = temp
+            .path()
+            .join("gone/populated-repo")
+            .to_string_lossy()
+            .into_owned();
+        let uncertain = temp
+            .path()
+            .join("not-a-directory/checkout")
+            .to_string_lossy()
+            .into_owned();
         let with_folder = existing_folder.to_string_lossy().into_owned();
-        let active = temp.path().join("gone/active").to_string_lossy().into_owned();
+        let active = temp
+            .path()
+            .join("gone/active")
+            .to_string_lossy()
+            .into_owned();
+        let remote = temp
+            .path()
+            .join("remote/gone")
+            .to_string_lossy()
+            .into_owned();
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        for (worktree, repo_path) in [(&dead, None), (&with_folder, Some("")), (&active, None)] {
+        for (worktree, repo_path) in [
+            (&dead, None),
+            (&missing_empty, Some("")),
+            (&missing_populated, Some("/repo")),
+            (&uncertain, Some("")),
+            (&with_folder, Some("")),
+            (&active, None),
+        ] {
             conn.execute(
                 "INSERT INTO worktrees(worktree, repo_path) VALUES(?1, ?2)",
                 rusqlite::params![worktree, repo_path],
             )
             .unwrap();
         }
+        std::fs::write(temp.path().join("not-a-directory"), b"file").unwrap();
+        conn.execute(
+            "INSERT INTO worktrees(worktree, repo_path, location) VALUES(?1, '', '{\"host\":\"builder\",\"path\":\"/gone\"}')",
+            [&remote],
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO agent_dispatches(issue_id, worktree_path, agent_name, dispatched_at_ms, status)
              VALUES('linear:THE-1', ?1, 'fixture', 0, 'running')",
@@ -618,21 +757,27 @@ mod tests {
         let old = state_dir.join("live-backup-old");
         let newest_live = state_dir.join("live-backup-newest");
         for path in [&old, &newest_live] {
-            fs::create_dir(&path).unwrap();
+            fs::create_dir(path).unwrap();
             fs::write(path.join("copy"), b"db-copy").unwrap();
         }
         let old_pre = state_dir.join("thegn.db.pre-migrate-20200101T000000Z-v1.bak");
         let newest_pre = state_dir.join("thegn.db.pre-migrate-20200102T000000Z-v1.bak");
         fs::write(&old_pre, b"old").unwrap();
         fs::write(&newest_pre, b"newest").unwrap();
-        let ancient = 1_700_000_000;
-        set_old_mtime(&old.join("copy"), ancient);
-        set_old_mtime(&old, ancient);
-        set_old_mtime(&newest_live.join("copy"), ancient + 1);
-        set_old_mtime(&newest_live, ancient + 1);
-        set_old_mtime(&old_pre, ancient);
-        set_old_mtime(&newest_pre, ancient + 1);
-        let newest_live_name = newest_live.file_name().unwrap().to_string_lossy().into_owned();
+        let ancient: i64 = 1_700_000_000;
+        let old_time = SystemTime::UNIX_EPOCH + StdDuration::from_secs(ancient as u64);
+        let newer_time = SystemTime::UNIX_EPOCH + StdDuration::from_secs((ancient + 1) as u64);
+        set_mtime(&old.join("copy"), old_time);
+        set_mtime(&old, old_time);
+        set_mtime(&newest_live.join("copy"), newer_time);
+        set_mtime(&newest_live, newer_time);
+        set_mtime(&old_pre, old_time);
+        set_mtime(&newest_pre, newer_time);
+        let newest_live_name = newest_live
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
 
         let preview = tidy_report_with(
             Some(&db),
@@ -642,9 +787,13 @@ mod tests {
             ancient + 9 * 86_400,
         )
         .unwrap();
-        assert_eq!(preview.worktrees, vec![dead.clone()]);
+        assert_eq!(preview.worktrees, vec![dead.clone(), missing_empty.clone()]);
         assert_eq!(
-            preview.backups.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(),
+            preview
+                .backups
+                .iter()
+                .map(|item| item.name.as_str())
+                .collect::<Vec<_>>(),
             vec![
                 "live-backup-old",
                 "thegn.db.pre-migrate-20200101T000000Z-v1.bak"
@@ -653,17 +802,42 @@ mod tests {
         assert!(preview.backups.iter().all(|backup| backup.bytes > 0));
         assert!(db_path.exists());
         assert!(!Path::new(&dead).is_dir());
+        let worktrees_before = {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let mut stmt = conn
+                .prepare("SELECT worktree FROM worktrees ORDER BY worktree")
+                .unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert!(worktrees_before.contains(&dead));
+        assert!(worktrees_before.contains(&missing_empty));
+        assert!(worktrees_before.contains(&missing_populated));
+        assert!(worktrees_before.contains(&uncertain));
+        assert!(worktrees_before.contains(&with_folder));
+        assert!(worktrees_before.contains(&active));
+        assert!(worktrees_before.contains(&remote));
 
         let lock_path = temp.path().join("db-maintain.lock");
         let applied = tidy_report_with(
             Some(&db),
             &state_dir,
             true,
-            || Ok(OpenOptions::new().create(true).append(true).open(&lock_path)?),
+            || {
+                Ok(OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&lock_path)?)
+            },
             ancient + 9 * 86_400,
         )
         .unwrap();
-        assert_eq!(applied.removed_worktrees, vec![dead]);
+        assert_eq!(
+            applied.removed_worktrees,
+            vec![dead.clone(), missing_empty.clone()]
+        );
         assert_eq!(
             applied.removed_backups,
             preview
@@ -673,13 +847,106 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(db_path.exists());
+        let worktrees_after = {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let mut stmt = conn
+                .prepare("SELECT worktree FROM worktrees ORDER BY worktree")
+                .unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert!(!worktrees_after.contains(&dead));
+        assert!(!worktrees_after.contains(&missing_empty));
+        assert!(worktrees_after.contains(&missing_populated));
+        assert!(worktrees_after.contains(&uncertain));
+        assert!(worktrees_after.contains(&with_folder));
+        assert!(worktrees_after.contains(&active));
+        assert!(worktrees_after.contains(&remote));
+        assert!(db_path.with_extension("db-wal").exists());
+        assert!(db_path.with_extension("db-shm").exists());
         assert!(existing_folder.is_dir());
-        assert!(db.worktrees_with_active_dispatch().unwrap().contains(&active));
+        assert!(
+            db.worktrees_with_active_dispatch()
+                .unwrap()
+                .contains(&active)
+        );
         assert!(newest_live.join("copy").exists());
         assert!(state_dir.join(newest_live_name).exists());
         assert!(newest_pre.exists());
         assert!(!old.exists());
         assert!(!old_pre.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tidy_backup_selection_keeps_native_names_and_subsecond_newest() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::time::{Duration as StdDuration, SystemTime};
+
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        std::fs::create_dir(&state_dir).unwrap();
+        let old_name = OsString::from_vec(b"thegn.db.pre-migrate-\xff.bak".to_vec());
+        let newer_name = OsString::from("thegn.db.pre-migrate-\u{fffd}.bak");
+        assert_eq!(old_name.to_string_lossy(), newer_name.to_string_lossy());
+        let old_path = state_dir.join(&old_name);
+        let newer_path = state_dir.join(&newer_name);
+        std::fs::write(&old_path, b"old").unwrap();
+        std::fs::write(&newer_path, b"newer").unwrap();
+        let same_second = SystemTime::UNIX_EPOCH + StdDuration::from_secs(1_700_000_000);
+        set_mtime_for_test(&old_path, same_second + StdDuration::from_nanos(100));
+        set_mtime_for_test(&newer_path, same_second + StdDuration::from_nanos(200));
+
+        std::fs::write(state_dir.join("thegn.db"), b"live database").unwrap();
+        let alias_backup = state_dir.join("live-backup-alias");
+        std::fs::create_dir(&alias_backup).unwrap();
+        std::fs::hard_link(state_dir.join("thegn.db"), alias_backup.join("copy")).unwrap();
+        set_mtime_for_test(&alias_backup, same_second);
+
+        let recent = state_dir.join("live-backup-recent");
+        std::fs::create_dir(&recent).unwrap();
+        let report_now = 1_800_000_000_i64;
+        set_mtime_for_test(
+            &recent,
+            SystemTime::UNIX_EPOCH + StdDuration::from_secs((report_now - 86_400) as u64),
+        );
+
+        let candidates = tidy_backup_candidates(&state_dir, report_now).unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].file_name, old_name);
+        assert!(!candidates.iter().any(|entry| entry.file_name == newer_name));
+    }
+
+    #[cfg(unix)]
+    fn set_mtime_for_test(path: &Path, time: std::time::SystemTime) {
+        use std::fs::{File, OpenOptions};
+        let file = OpenOptions::new()
+            .write(true)
+            .open(path)
+            .or_else(|_| File::open(path))
+            .unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(time))
+            .unwrap();
+    }
+
+    #[test]
+    fn tidy_human_values_are_single_line_and_json_round_trips_original() {
+        let original = "/tmp/worktree\nforged cleanup line";
+        let shown = thegn_core::terminal_text::display_text(original);
+        assert!(!shown.contains('\n'));
+        let report = TidyReport {
+            worktrees: vec![original.into()],
+            backups: vec![],
+            removed_worktrees: vec![],
+            removed_backups: vec![],
+            applied: false,
+        };
+        let json = super::super::serialize_terminal_json(&report).unwrap();
+        let decoded: TidyReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.worktrees, vec![original]);
     }
 
     #[test]

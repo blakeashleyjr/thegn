@@ -1162,19 +1162,53 @@ fn spawn_semantic_sweep(path: PathBuf) -> std::io::Result<std::thread::JoinHandl
 }
 
 impl Db {
-    /// Worktree paths whose repository association is missing and which have
-    /// no active dispatch. The caller decides whether the checkout still
-    /// exists before asking to remove a row.
+    /// Open an existing database for writes without bootstrapping, migrating,
+    /// changing journal mode, or running startup pruning. Callers must hold the
+    /// shared maintenance lease before using the returned handle.
+    pub fn open_existing_write_at(path: &std::path::Path) -> Result<Option<Db>> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        let ver = query_user_version(&conn).with_context(|| {
+            format!(
+                "cannot read schema version from database at {}",
+                path.display()
+            )
+        })?;
+        if ver < 0 {
+            anyhow::bail!("database schema version {ver} is negative");
+        }
+        if schema_refusal(ver, SCHEMA_VERSION, false).is_some() {
+            return Err(MigrationAccessError::NewerSchema {
+                observed: ver,
+                supported: SCHEMA_VERSION,
+            }
+            .into());
+        }
+        Ok(Some(Db {
+            conn,
+            schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
+            _slot: None,
+        }))
+    }
+
+    /// Worktree paths whose repository association is missing, location is
+    /// local, dispatch is inactive, and checkout folder is definitely absent.
     pub fn orphaned_worktree_rows(&self) -> Result<Vec<String>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT worktree FROM worktrees WHERE repo_path IS NULL OR repo_path = '' ORDER BY worktree",
+            "SELECT worktree FROM worktrees WHERE (repo_path IS NULL OR repo_path = '') AND (location IS NULL OR location = '' OR location = 'local') ORDER BY worktree",
         )?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut candidates = Vec::new();
         for row in rows {
             let worktree = row?;
-            if !self.worktree_has_active_dispatch(&worktree)? {
+            if !self.worktree_has_active_dispatch(&worktree)? && checkout_folder_absent(&worktree) {
                 candidates.push(worktree);
             }
         }
@@ -1188,8 +1222,9 @@ impl Db {
         self.transaction_immediate(|db| {
             let mut removed = Vec::new();
             for worktree in worktrees {
-                if std::path::Path::new(worktree).is_dir()
+                if !checkout_folder_absent(worktree)
                     || !db.worktree_repo_path_is_empty(worktree)?
+                    || !db.worktree_location_is_local(worktree)?
                     || db.worktree_has_active_dispatch(worktree)?
                 {
                     continue;
@@ -1209,6 +1244,14 @@ impl Db {
     fn worktree_repo_path_is_empty(&self, worktree: &str) -> Result<bool> {
         Ok(self.conn().query_row(
             "SELECT repo_path IS NULL OR repo_path = '' FROM worktrees WHERE worktree = ?1",
+            [worktree],
+            |row| row.get(0),
+        ).optional()?.unwrap_or(false))
+    }
+
+    fn worktree_location_is_local(&self, worktree: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT location IS NULL OR location = '' OR location = 'local' FROM worktrees WHERE worktree = ?1",
             [worktree],
             |row| row.get(0),
         ).optional()?.unwrap_or(false))
@@ -1237,6 +1280,14 @@ impl Db {
     #[cfg(test)]
     pub(crate) fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
+    }
+}
+
+fn checkout_folder_absent(worktree: &str) -> bool {
+    match std::path::Path::new(worktree).metadata() {
+        Ok(metadata) => !metadata.is_dir(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
     }
 }
 

@@ -117,7 +117,9 @@ Any test or benchmark that opens the DB or spawns the host SHALL isolate `XDG_ST
 
 `thegn db tidy` SHALL preview by default and SHALL apply changes only when
 `--apply` is supplied. It SHALL list worktree rows with a NULL or empty repo
-path only when their folder is absent and they have no active dispatch row.
+path only when their local folder is definitely absent and they have no active
+dispatch row. Lookup errors and recorded remote locations SHALL preserve the
+row because local inspection cannot establish that the checkout is absent.
 It SHALL list `live-backup-*` directories and pre-migration database copies
 older than seven days, including their sizes, while preserving the newest copy
 of each kind. Apply mode SHALL take the database maintenance lease, recheck
@@ -138,6 +140,12 @@ or its WAL/SHM files. `--json` SHALL emit one machine-readable report.
 - **THEN** it removes only the listed worktree rows and backups, preserves
   worktrees with folders or active dispatches and the newest backup of each
   kind, and leaves the live database and its WAL/SHM files in place
+
+#### Scenario: Tidy preserves uncertain and remote worktree locations
+
+- **WHEN** a candidate path lookup fails or its row records a remote location
+- **THEN** tidy preserves the row because local inspection cannot prove the
+  checkout folder is absent
 
 ### Requirement: Tabs persist within worktree groups
 
