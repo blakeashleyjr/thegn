@@ -1650,7 +1650,12 @@ mod tests {
 
     #[test]
     fn stale_wip_is_committed_before_removal_and_branch_is_kept_by_default() {
-        let _state = crate::testenv::IsolatedState::with_env(&[("GIT_CONFIG_GLOBAL", "/dev/null")]);
+        let _state = crate::testenv::IsolatedState::with_env(&[
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_COUNT", "0"),
+            ("GIT_CONFIG_PARAMETERS", ""),
+        ]);
         let main = repo();
         let wt = merged_lane(main.path(), "stale-wip");
         std::fs::write(wt.join("user-change"), "preserve me\n").unwrap();
@@ -1663,6 +1668,10 @@ mod tests {
         assert!(facts.dirty_path.is_some());
         facts.tree_clean = true;
         let plan = wt_prune::plan(vec![facts]);
+        assert!(
+            matches!(plan[0].1, PruneDecision::Remove { .. }),
+            "planned: {plan:?}"
+        );
         let tips = HashMap::from([(path.clone(), tip)]);
         let branch_of = HashMap::from([(path.as_str(), branch)]);
         let stale_wip = HashMap::from([(path.clone(), true)]);
@@ -1686,7 +1695,21 @@ mod tests {
                 Ok(())
             },
         );
-        assert_eq!(out.removed, 1);
+        assert_eq!(
+            out.removed, 1,
+            "planned: {plan:?}; skipped: {:?}; failed: {:?}",
+            out.skipped, out.failed
+        );
+        assert!(
+            out.skipped.is_empty(),
+            "planned: {plan:?}; skipped: {:?}; failed: {:?}",
+            out.skipped, out.failed
+        );
+        assert!(
+            out.failed.is_empty(),
+            "planned: {plan:?}; skipped: {:?}; failed: {:?}",
+            out.skipped, out.failed
+        );
         assert!(!deleted_branch);
         assert!(!wt.exists());
         assert!(util::git_ok(

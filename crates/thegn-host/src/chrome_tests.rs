@@ -22,17 +22,18 @@ fn panel_key_reference_blocks_render_only_on_help_or_an_empty_panel() {
     assert!(panel_reference_blocks_allowed(&empty));
 
     let rect = Rect { x: 0, y: 0, cols: 44, rows: 40 };
-    let model = layout_hint_model();
+    let mut model = layout_hint_model();
+    model.keyhints = vec![("Alt-1".into(), "next tab".into())];
+    let mut help_model = model.clone();
+    help_model.panel_focused = false;
+    help_model.center_focused = true;
     let mut surface = Surface::new(44, 40);
-    draw_panel(&mut surface, rect, &model, &content);
+    draw_panel(&mut surface, rect, &help_model, &content);
     let rendered = surface.screen_chars_to_string();
     assert!(rendered.contains("NAVIGATE"));
     assert!(!rendered.contains("PANE KEYS"));
     assert!(!rendered.contains("LAYOUT KEYS"));
 
-    let mut help_model = model.clone();
-    help_model.panel_focused = false;
-    help_model.center_focused = true;
     let mut surface = Surface::new(44, 40);
     draw_panel(&mut surface, rect, &help_model, &help);
     let rendered = surface.screen_chars_to_string();
@@ -2041,6 +2042,30 @@ fn tab_layout_uses_active_shrink_when_inactive_shortening_collides() {
 }
 
 #[test]
+fn tab_layout_window_keeps_shortened_titles_distinguishable() {
+    let titles = vec![
+        "sameXendz".into(),
+        "same…ndz".into(),
+        "abcdefghijk".into(),
+        "mnopqrstuvw".into(),
+    ];
+    let chips = layout_tab_chips(&titles, 2, 36);
+    let visible = chips
+        .iter()
+        .filter(|chip| chip.tab_index.is_some())
+        .map(|chip| chip.text.as_str())
+        .collect::<Vec<_>>();
+    assert!(visible.iter().enumerate().all(|(index, label)| {
+        visible
+            .iter()
+            .skip(index + 1)
+            .all(|other| label != other)
+    }));
+    assert!(chips.iter().any(|chip| chip.tab_index == Some(2)));
+    assert!(chips.iter().all(|chip| chip.x + chip.width <= 36));
+}
+
+#[test]
 fn tab_layout_restores_full_active_title_when_window_controls_fit() {
     let titles = vec!["abcdefghijk".into(), "abcdefgh".into(), "ijklmnop".into()];
     let chips = layout_tab_chips(&titles, 0, 16);
@@ -2069,8 +2094,23 @@ fn tab_layout_reports_hidden_counts_on_both_sides_of_active_window() {
         .map(|i| format!("long-tab-title-{i}"))
         .collect::<Vec<_>>();
     let chips = layout_tab_chips(&titles, 3, 24);
-    assert!(chips.iter().any(|chip| chip.text == "+6"));
+    assert!(chips.iter().any(|chip| chip.text == "+5"));
+    assert!(chips.iter().any(|chip| chip.tab_index == Some(2)));
     assert!(chips.iter().any(|chip| chip.tab_index == Some(3)));
+
+    let chips = layout_tab_chips(&titles, 3, 27);
+    assert!(chips.iter().any(|chip| chip.text == "‹2"));
+    assert!(chips.iter().any(|chip| chip.text == "3›"));
+    assert!(chips.iter().any(|chip| chip.tab_index == Some(2)));
+    assert!(chips.iter().any(|chip| chip.tab_index == Some(3)));
+    assert_eq!(
+        chips.iter().find(|chip| chip.text == "‹2").unwrap().overflow_target,
+        Some(1)
+    );
+    assert_eq!(
+        chips.iter().find(|chip| chip.text == "3›").unwrap().overflow_target,
+        Some(4)
+    );
 }
 
 #[test]
