@@ -101,6 +101,26 @@ fn bridge_git_argv(loc: &GitLoc, args: &[&str]) -> Vec<String> {
     argv
 }
 
+/// The empty tree's object id when `HEAD` is unborn (a repository with no
+/// commits yet), else `None`. The id depends on the repository's object format.
+fn unborn_head_empty_tree(loc: &GitLoc) -> Result<Option<String>> {
+    let (exit, _) = run_status(loc, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
+    if exit == 0 {
+        return Ok(None);
+    }
+    let (exit, format) = run_status(loc, &["rev-parse", "--show-object-format"])?;
+    anyhow::ensure!(exit == 0, "git rev-parse --show-object-format exited with status {exit}");
+    Ok(Some(empty_tree_oid(format.trim()).to_string()))
+}
+
+/// The well-known empty tree object id for a repository object format.
+fn empty_tree_oid(object_format: &str) -> &'static str {
+    match object_format {
+        "sha256" => "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321",
+        _ => "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+    }
+}
+
 fn numstat_diff_args(base: &str) -> [&str; 9] {
     [
         "-c",
@@ -2860,7 +2880,18 @@ impl GitBackend for CliGit {
     fn diff_files(&self, loc: &GitLoc, base: &str) -> Result<Vec<DiffEntry>> {
         // Keep Git's raw path spelling so tabs and newlines remain distinct in
         // the status join. Invalid UTF-8 is quoted only at the parser boundary.
-        let base = op::revision(base)?;
+        let unborn_base;
+        let base = if base == "HEAD"
+            && let Some(empty) = unborn_head_empty_tree(loc)?
+        {
+            // A repository with no commits yet has no HEAD to diff against:
+            // everything in the index is new, so diff against the empty tree
+            // instead of failing the whole Changes section as "unavailable".
+            unborn_base = empty;
+            unborn_base.as_str()
+        } else {
+            op::revision(base)?
+        };
         let args = numstat_diff_args(base);
         if local_cli(loc) {
             let out = run_status_bytes(loc, &args, true)?;
@@ -4477,6 +4508,27 @@ mod tests {
         let rows = parse_numstat_z(&output).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].path, "new-name.txt");
+    }
+
+    #[test]
+    fn diff_files_on_an_unborn_head_lists_staged_files_as_added() {
+        let repo = testutil::TestRepo::new("numstat-unborn-head");
+        std::fs::write(repo.dir.join("new.txt"), "one\ntwo\n").unwrap();
+        testutil::git_in(&repo.dir, &["add", "new.txt"]);
+        let entries = CliGit.diff_files(&repo.loc(), "HEAD").unwrap();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].path, "new.txt");
+        assert_eq!(entries[0].added, 2);
+        assert_eq!(entries[0].deleted, 0);
+    }
+
+    #[test]
+    fn empty_tree_oid_follows_the_object_format() {
+        assert_eq!(empty_tree_oid("sha1"), "4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+        assert_eq!(
+            empty_tree_oid("sha256"),
+            "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
+        );
     }
 
     #[test]
