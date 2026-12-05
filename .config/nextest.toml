@@ -42,9 +42,11 @@ test-threads = 8
 
 # Concurrency cap for git-subprocess-heavy tests.
 #
-# The worktree / wizard-worker / git-backend / mcp-git tests each shell out to
-# real `git` (init, commit, worktree add, rebase, stash) — fsync-heavy ops. Run
-# at the full default parallelism (one test per core) the suite self-saturates:
+# The worktree / wizard-worker / git-backend / mcp-git / prune tests each shell
+# out to real `git` (init, commit, worktree add, rebase, stash) — fsync-heavy
+# ops. The merge-driver e2e also launches a sandbox and multiple Git commands.
+# Running at the full default parallelism (one test per core) makes the suite
+# self-saturate:
 # dozens of these tests fire hundreds of concurrent `git` processes doing fsync
 # on the same filesystem, and it gets pathological when the box is already busy
 # (a live `thegn` tracing git on the same repo, or a second `cargo test`). Under
@@ -73,7 +75,7 @@ heavy = { max-threads = 1 }
 # `pty_over_iroh` were both here and both matched zero tests (`cargo nextest
 # list -E …` returns empty); they were removed rather than left as decoration.
 # Re-add a module here when it starts shelling out to real `git`.
-filter = 'test(/worktree::tests::/) | test(/wizard::tests::worker_/) | test(/git::tests::/) | test(e2e_cargo_real_repo)'
+filter = 'test(/worktree::tests::/) | test(/wizard::tests::worker_/) | test(/git::tests::/) | test(/cmd::wt_prune::tests::/) | test(e2e_cargo_real_repo)'
 test-group = 'git-subprocess'
 
 [[profile.default.overrides]]

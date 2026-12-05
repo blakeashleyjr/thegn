@@ -1657,6 +1657,7 @@ mod tests {
             ("GIT_CONFIG_PARAMETERS", ""),
         ]);
         let main = repo();
+        git(main.path(), &["config", "commit.gpgsign", "false"]);
         let wt = merged_lane(main.path(), "stale-wip");
         std::fs::write(wt.join("user-change"), "preserve me\n").unwrap();
         std::fs::create_dir_all(wt.join(".thegn")).unwrap();
@@ -1700,16 +1701,8 @@ mod tests {
             "planned: {plan:?}; skipped: {:?}; failed: {:?}",
             out.skipped, out.failed
         );
-        assert!(
-            out.skipped.is_empty(),
-            "planned: {plan:?}; skipped: {:?}; failed: {:?}",
-            out.skipped, out.failed
-        );
-        assert!(
-            out.failed.is_empty(),
-            "planned: {plan:?}; skipped: {:?}; failed: {:?}",
-            out.skipped, out.failed
-        );
+        assert!(out.skipped.is_empty(), "skipped: {:?}; failed: {:?}", out.skipped, out.failed);
+        assert!(out.failed.is_empty(), "skipped: {:?}; failed: {:?}", out.skipped, out.failed);
         assert!(!deleted_branch);
         assert!(!wt.exists());
         assert!(util::git_ok(
