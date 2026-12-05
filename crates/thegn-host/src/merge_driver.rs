@@ -2393,26 +2393,29 @@ mod tests {
                     &shell,
                     b"#!/bin/sh\n[ \"$#\" -eq 2 ] || exit 97\ncase \"$1\" in -lc|-c) ;; *) exit 97 ;; esac\nexec /bin/sh -c \"$2\"\n",
                 ).unwrap();
-                let env = crate::testenv::EnvVarGuard::set(&[
-                    ("XDG_CONFIG_HOME", config.to_str().unwrap()),
-                    ("XDG_STATE_HOME", state.to_str().unwrap()),
-                    ("XDG_CACHE_HOME", cache.to_str().unwrap()),
-                    ("THEGN_DIR", thegn.to_str().unwrap()),
-                    ("THEGN_PROFILE", ""),
-                    ("TMPDIR", temporary.to_str().unwrap()),
-                    ("TMP", temporary.to_str().unwrap()),
-                    ("TEMP", temporary.to_str().unwrap()),
-                    ("APPDATA", appdata.to_str().unwrap()),
-                    ("LOCALAPPDATA", appdata.to_str().unwrap()),
-                    ("GIT_CONFIG_GLOBAL", global.to_str().unwrap()),
-                    ("GIT_CONFIG_NOSYSTEM", "1"),
-                    ("GIT_CONFIG_COUNT", "0"),
-                    ("GIT_CONFIG_PARAMETERS", ""),
-                    ("GIT_TEMPLATE_DIR", template.to_str().unwrap()),
-                    ("SHELL", shell.to_str().unwrap()),
-                    ("ENV", ""),
-                    ("BASH_ENV", ""),
-                ]);
+                let env = crate::testenv::EnvVarGuard::set_and_unset(
+                    &[
+                        ("XDG_CONFIG_HOME", config.to_str().unwrap()),
+                        ("XDG_STATE_HOME", state.to_str().unwrap()),
+                        ("XDG_CACHE_HOME", cache.to_str().unwrap()),
+                        ("THEGN_DIR", thegn.to_str().unwrap()),
+                        ("THEGN_PROFILE", ""),
+                        ("TMPDIR", temporary.to_str().unwrap()),
+                        ("TMP", temporary.to_str().unwrap()),
+                        ("TEMP", temporary.to_str().unwrap()),
+                        ("APPDATA", appdata.to_str().unwrap()),
+                        ("LOCALAPPDATA", appdata.to_str().unwrap()),
+                        ("GIT_CONFIG_GLOBAL", global.to_str().unwrap()),
+                        ("GIT_CONFIG_NOSYSTEM", "1"),
+                        ("GIT_CONFIG_COUNT", "0"),
+                        ("GIT_CONFIG_PARAMETERS", ""),
+                        ("GIT_TEMPLATE_DIR", template.to_str().unwrap()),
+                        ("SHELL", shell.to_str().unwrap()),
+                        ("ENV", ""),
+                        ("BASH_ENV", ""),
+                    ],
+                    &[crate::gate_sandbox::REQUIRE_SEALED_ENV],
+                );
                 // CanonicalHistory uses its own on-disk connection, not the
                 // driver's in-memory queue cache. Bootstrap it in this fixture.
                 drop(Db::open().expect("initialize private canonical-history registry"));
@@ -2810,10 +2813,6 @@ mod tests {
 
         #[test]
         fn agent_resolves_conflict_and_branch_lands() {
-            let _gate_env = crate::testenv::EnvVarGuard::set_and_unset(
-                &[],
-                &[crate::gate_sandbox::REQUIRE_SEALED_ENV],
-            );
             let (_fixture, root, feat_wt) = conflicting_repo("resolve");
             let before = out(&root, &["rev-parse", "main"]);
             let prompt_file = feat_wt.join("conflict-task.txt");
@@ -2850,9 +2849,6 @@ mod tests {
             let db = Db::open_memory().unwrap();
             let queued = item(&db, &feat_wt);
             let mut mq = cfg(&agent, 2);
-            // The real bwrap-backed fixer can need more than the unit fixture's
-            // default minute on a loaded CI worker.
-            mq.agent_timeout_secs = 180;
             mq.agent_sandbox = true;
             mq.gate_on = true;
             mq.gate_command = format!(

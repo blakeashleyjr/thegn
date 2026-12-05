@@ -1650,7 +1650,14 @@ mod tests {
 
     #[test]
     fn stale_wip_is_committed_before_removal_and_branch_is_kept_by_default() {
-        let _state = crate::testenv::IsolatedState::with_env(&[("GIT_CONFIG_GLOBAL", "/dev/null")]);
+        let _state = crate::testenv::IsolatedState::with_env_unset(
+            &[
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_CONFIG_COUNT", "0"),
+            ],
+            &["GIT_CONFIG_PARAMETERS"],
+        );
         let main = repo();
         git(main.path(), &["config", "commit.gpgsign", "false"]);
         let wt = merged_lane(main.path(), "stale-wip");

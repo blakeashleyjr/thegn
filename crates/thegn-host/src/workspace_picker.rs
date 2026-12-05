@@ -1952,7 +1952,11 @@ mod tests {
 
     #[test]
     fn selected_offer_survives_db_seed_merge_and_exact_match_removes_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let projects = temp.path().join("projects");
+        std::fs::create_dir(&projects).unwrap();
         let mut p = picker(&[]);
+        p.set_projects_dir(projects.to_string_lossy().into_owned());
         type_str(&mut p, "foo");
         cache_offer(&mut p);
         assert_eq!(p.selectable_count(), 1);
