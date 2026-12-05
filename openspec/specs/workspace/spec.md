@@ -97,7 +97,8 @@ When repositories exist under the configured root directories, the native create
 #### Scenario: No repos discovered
 
 - **WHEN** the user triggers the create action and no repositories are discovered
-- **THEN** the host opens the path-or-URL entry prompt directly
+- **THEN** the fuzzy picker opens with an empty seed and Tab opens the path-or-URL
+  entry prompt
 
 #### Scenario: Create offer appears for an unmatched picker query
 

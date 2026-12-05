@@ -11737,6 +11737,7 @@ async fn event_loop<T: Terminal>(
                                         seed, excluded,
                                     );
                                     picker.set_projects_dir(current_config.workspaces_dir.clone());
+                                    picker.set_offer_lookup_waker(waker.clone());
                                     picker.start_manual(path.clone());
                                     picker.mark_db_pending(key.cache_id(), generation);
                                     workspace_picker = Some(picker);
@@ -12184,10 +12185,9 @@ async fn event_loop<T: Terminal>(
         // Background workspace-clone results: finish the create/switch that
         // the NewWorkspace prompt started for a URL input.
         // Off-loop repo discovery for the new-workspace fuzzy picker.
-        if let Some(p) = workspace_picker.as_mut()
-            && p.drain_discovery()
-        {
-            dirty = true;
+        if let Some(p) = workspace_picker.as_mut() {
+            dirty |= p.drain_offer_lookup();
+            dirty |= p.drain_discovery();
         }
         // THE-657: budgeted sources take a bounded, lossless batch; anything
         // left queued re-arms one wake after the refresh drain below (no
@@ -30456,6 +30456,7 @@ async fn event_loop<T: Terminal>(
                                 let mut p =
                                     crate::workspace_picker::WorkspacePicker::new(seed, excluded);
                                 p.set_projects_dir(current_config.workspaces_dir.clone());
+                                p.set_offer_lookup_waker(waker.clone());
                                 p.start_manual("");
                                 p.mark_db_pending(key.cache_id(), generation);
                                 workspace_picker = Some(p);
@@ -30539,6 +30540,7 @@ async fn event_loop<T: Terminal>(
                                 let mut p =
                                     crate::workspace_picker::WorkspacePicker::new(seed, excluded);
                                 p.set_projects_dir(current_config.workspaces_dir.clone());
+                                p.set_offer_lookup_waker(waker.clone());
                                 p.mark_db_pending(key.cache_id(), generation);
                                 p.spawn_discovery(current_config.clone(), waker.clone());
                                 workspace_picker = Some(p);
