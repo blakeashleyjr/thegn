@@ -945,8 +945,8 @@ mod tests {
             applied: false,
         };
         let json = super::super::serialize_terminal_json(&report).unwrap();
-        let decoded: TidyReport = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded.worktrees, vec![original]);
+        let decoded: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded["worktrees"], serde_json::json!([original]));
     }
 
     #[test]

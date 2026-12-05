@@ -1062,6 +1062,7 @@ mod tests {
         let parked = crate::sidebar::DbWorktree {
             slug: "app".into(),
             branch: "parked".into(),
+            folder_gone: false,
             repo_path: "/repo".into(),
             tab_name: "app/parked".into(),
             path: "/tmp/parked".into(),

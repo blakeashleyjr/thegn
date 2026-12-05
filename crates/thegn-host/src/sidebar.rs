@@ -4364,6 +4364,7 @@ mod tests {
             DbWorktree {
                 slug: "app".into(),
                 branch: "zebra".into(),
+                folder_gone: false,
                 repo_path: "/repos/app".into(),
                 tab_name: "app/zebra".into(),
                 path: "/wt/zebra".into(),
@@ -4377,6 +4378,7 @@ mod tests {
             DbWorktree {
                 slug: "app".into(),
                 branch: "alpha".into(),
+                folder_gone: false,
                 repo_path: "/repos/app".into(),
                 tab_name: "app/alpha".into(),
                 path: "/wt/alpha".into(),

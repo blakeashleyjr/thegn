@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "process integration tests invoke and reap isolated CLI children"
+)]
+
 use std::process::Command;
 
 fn isolated_command(state_home: &std::path::Path) -> Command {

@@ -729,11 +729,11 @@ fn confirmed_absent(path: &Path) -> bool {
     matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
-fn row_action_reason(
+fn row_action_reason<'a>(
     path: &str,
-    skipped: &[(String, String)],
-    failed: &[(String, String)],
-) -> Option<&str> {
+    skipped: &'a [(String, String)],
+    failed: &'a [(String, String)],
+) -> Option<&'a str> {
     skipped
         .iter()
         .find(|(p, _)| p == path)
