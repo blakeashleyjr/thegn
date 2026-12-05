@@ -5385,9 +5385,33 @@ impl Default for PaletteConfig {
 }
 
 /// `[panel]` — the right accordion panel.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Deserialize,
+    Serialize,
+    schemars::JsonSchema,
+    PartialEq,
+    Eq,
+    Default,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum PlainTerminalPanel {
+    /// Keep the panel hidden until the user opens it.
+    #[default]
+    Hidden,
+    /// Show the panel at its resting width.
+    Collapsed,
+    /// Show the panel at half width.
+    Shown,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct PanelConfig {
+    /// Default right-panel visibility when the active terminal is outside git.
+    pub plain_terminal: PlainTerminalPanel,
     /// Section display order, by key (`"changes"`, `"git"`, `"files"`,
     /// `"tests"`, `"debug"`, `"sandbox"`, `"db"`, `"telemetry"`, `"keys"`).
     /// Sections omitted from the list are hidden; an empty list (the default)
@@ -5420,6 +5444,7 @@ pub struct PanelConfig {
 impl Default for PanelConfig {
     fn default() -> Self {
         Self {
+            plain_terminal: PlainTerminalPanel::default(),
             sections: Vec::new(),
             collapse_on_escape: true,
             width: None,

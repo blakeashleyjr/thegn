@@ -350,6 +350,7 @@ panel.collapse_on_escape
 panel.context_hints
 panel.half_ratio
 panel.layout_hints
+panel.plain_terminal
 panel.sections
 panel.width
 pins.args

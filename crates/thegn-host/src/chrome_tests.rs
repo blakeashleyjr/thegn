@@ -4,6 +4,24 @@ use crate::layout;
 use crate::panel::hints::panel_help_pairs;
 use crate::sidebar_view::{build_sidebar, draw_sidebar, hit_rows, row_at, scroll_to_reveal};
 
+#[test]
+fn panel_key_reference_blocks_are_limited_to_help_or_an_empty_panel() {
+    let content = crate::panel::PanelUi::default();
+    assert!(!panel_hints_allowed(&content));
+
+    let help = crate::panel::PanelUi {
+        tab: crate::panel::PanelTab::Help,
+        ..Default::default()
+    };
+    assert!(panel_hints_allowed(&help));
+
+    let empty = crate::panel::PanelUi {
+        order: Vec::new(),
+        ..Default::default()
+    };
+    assert!(panel_hints_allowed(&empty));
+}
+
 fn lines(s: &Surface) -> Vec<String> {
     s.screen_chars_to_string()
         .lines()

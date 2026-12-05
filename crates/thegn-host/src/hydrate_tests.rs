@@ -4,6 +4,24 @@ use crate::session::{GroupKind, Session, WorktreeGroup};
 use std::fmt::Write as _;
 
 #[test]
+fn local_repo_presence_recognizes_nested_worktrees_and_plain_directories() {
+    let root = tempfile::tempdir().unwrap();
+    let nested = root.path().join("pane");
+    std::fs::create_dir(&nested).unwrap();
+    assert!(!local_repo_presence(&nested));
+
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir(repo.path().join(".git")).unwrap();
+    let repo_nested = repo.path().join("pane");
+    std::fs::create_dir(&repo_nested).unwrap();
+    assert!(local_repo_presence(&repo_nested));
+
+    let linked = tempfile::tempdir().unwrap();
+    std::fs::write(linked.path().join(".git"), "gitdir: /some/worktree").unwrap();
+    assert!(local_repo_presence(linked.path()));
+}
+
+#[test]
 fn config_source_path_is_none_until_set() {
     assert!(super::config_source_path().is_none());
 }

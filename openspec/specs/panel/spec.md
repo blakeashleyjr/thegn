@@ -53,6 +53,38 @@ The right panel SHALL present switchable tabs (e.g. Git / Work / System) each co
 - **THEN** the panel renders that tab's sections without resizing the panel or
   other chrome
 
+### Requirement: Plain terminal contexts omit Git noise
+
+Hydration SHALL classify a local cwd outside a Git work tree as NotARepo on a
+blocking worker and cache that classification per cwd. In that context, the
+panel SHALL omit Git sections and the Git tab, fall back from an active Git tab
+to Work, and use `[panel] plain_terminal` (`hidden`, `collapsed`, or `shown`)
+for its initial visibility. An explicit visibility toggle SHALL be remembered
+for that cwd. A Git read failure inside a work tree SHALL remain visibly
+unavailable. Repositories with an unborn HEAD SHALL still be classified as
+repositories.
+
+#### Scenario: Open a plain terminal
+
+- **WHEN** a panel is hydrated for a cwd outside every Git work tree
+- **THEN** it contains no Git unavailable rows and the Git tab is absent
+- **AND** an active Git selection falls back to Work
+
+#### Scenario: Git reads fail in a repository
+
+- **WHEN** a Git read fails for a cwd with Git metadata
+- **THEN** the affected panel data remains marked unavailable
+
+### Requirement: Key references do not displace panel content
+
+The PANE KEYS and LAYOUT KEYS reference blocks SHALL render only when the panel
+has no substantive content or the Help tab is active.
+
+#### Scenario: A content section is visible on a short terminal
+
+- **WHEN** the panel shows a real section and the terminal has spare rows
+- **THEN** key-reference blocks do not occupy those rows
+
 ### Requirement: Issues aggregate across multiple trackers
 
 The panel SHALL aggregate issues from all active tracker providers (the `IssueRouter` fans out and concatenates), and a failing provider MUST contribute an empty result rather than breaking the others.

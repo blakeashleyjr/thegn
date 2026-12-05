@@ -3571,6 +3571,16 @@ fn build_panel_with_loc(
 ) -> crate::panel::PanelData {
     use thegn_core::remote::GitLoc;
 
+    // A plain terminal has no Git metadata to read. Classify it once on the
+    // blocking hydration worker so the many normal Git reads below do not turn
+    // a non-repository into a wall of unavailable rows.
+    if matches!(loc, GitLoc::Local(_)) && !local_repo_presence(cwd) {
+        return crate::panel::PanelData {
+            repo_presence: crate::panel::RepoPresence::NotARepo,
+            ..Default::default()
+        };
+    }
+
     // Section-gate flags precomputed as plain `Copy` values so the fan-out
     // closures below never capture `&HydrateHints` (keeps them trivially `Send`).
     let want_log = hints.open == crate::panel::Section::Pr;
@@ -4350,6 +4360,52 @@ fn build_panel_with_loc(
         panel.log_tail = thegn_core::log_view::error_inclusive_tail(&tail_lines, 400, 200);
     }
     panel
+}
+
+/// Cached local repository-presence probe. Walking `.git` markers handles
+/// nested terminal directories and linked worktrees without launching Git.
+/// Negative results expire so `git init` in an already-open terminal is seen.
+fn local_repo_presence(cwd: &std::path::Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, (Instant, bool)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(cache) = cache.lock()
+        && let Some((checked, found)) = cache.get(cwd)
+        && checked.elapsed() < Duration::from_secs(5)
+    {
+        return *found;
+    }
+
+    let mut found = false;
+    let mut path = cwd;
+    loop {
+        match std::fs::symlink_metadata(path.join(".git")) {
+            Ok(_) => {
+                found = true;
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            // An inaccessible marker must not be misreported as NotARepo.
+            Err(_) => {
+                found = true;
+                break;
+            }
+        }
+        let Some(parent) = path.parent() else {
+            break;
+        };
+        if parent == path {
+            break;
+        }
+        path = parent;
+    }
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(cwd.to_path_buf(), (Instant::now(), found));
+    }
+    found
 }
 
 /// Join durable review-task lifecycle rows with THE-27's cached provider

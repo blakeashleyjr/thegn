@@ -449,7 +449,12 @@ fn short_tab_label(tab: PanelTab, one: bool) -> &'static str {
 /// Choose how the tab strip fits `cols`: full labels, then 2-letter, then
 /// 1-letter labels, and only then hide tabs — never the active tab or the
 /// primary (`work`) tab, with a `+` overflow marker for what is hidden.
-fn tab_plan(active: PanelTab, cols: usize) -> TabPlan {
+fn tab_plan(active: PanelTab, cols: usize, git_available: bool) -> TabPlan {
+    let tabs: Vec<PanelTab> = TAB_ORDER
+        .iter()
+        .copied()
+        .filter(|tab| git_available || *tab != PanelTab::Git)
+        .collect();
     // Cells for a run: lead pad + labels + separators + the overflow marker.
     let width = |labels: &[&str], sep: usize, overflow: bool| {
         1 + labels.iter().map(|l| l.len()).sum::<usize>()
@@ -464,10 +469,10 @@ fn tab_plan(active: PanelTab, cols: usize) -> TabPlan {
         (" ", |t| short_tab_label(t, true)),
     ];
     for (sep, lab) in levels {
-        let labels: Vec<&str> = TAB_ORDER.iter().map(|&t| lab(t)).collect();
+        let labels: Vec<&str> = tabs.iter().map(|&t| lab(t)).collect();
         if width(&labels, sep.len(), false) <= cols {
             return TabPlan {
-                tabs: TAB_ORDER.iter().map(|&t| (t, lab(t))).collect(),
+                tabs: tabs.iter().map(|&t| (t, lab(t))).collect(),
                 sep,
                 overflow: false,
             };
@@ -476,10 +481,10 @@ fn tab_plan(active: PanelTab, cols: usize) -> TabPlan {
     // Still too wide: keep the active and primary tabs, then fill by order.
     let (sep, lab) = levels[2];
     let mut keep: Vec<PanelTab> = vec![active];
-    if active != PanelTab::Work {
+    if tabs.contains(&PanelTab::Work) && active != PanelTab::Work {
         keep.push(PanelTab::Work);
     }
-    for &t in &TAB_ORDER {
+    for &t in &tabs {
         if keep.contains(&t) {
             continue;
         }
@@ -490,9 +495,9 @@ fn tab_plan(active: PanelTab, cols: usize) -> TabPlan {
             keep = trial;
         }
     }
-    let overflow = keep.len() < TAB_ORDER.len();
+    let overflow = keep.len() < tabs.len();
     TabPlan {
-        tabs: TAB_ORDER
+        tabs: tabs
             .iter()
             .filter(|t| keep.contains(t))
             .map(|&t| (t, lab(t)))
@@ -513,9 +518,15 @@ type TabBar = (
 /// and the width chip right-aligned when it fits (its [`ColHit`] on row 0
 /// resolves to `Expand`). Every tab `Tab`/`Shift-Tab` can cycle onto is
 /// rendered — an invisible tab made the 4th press look like a dead keystroke.
-fn tab_bar_row(ui: &PanelUi, focused: bool, cols: usize) -> TabBar {
+fn tab_bar_row(model: &FrameModel, ui: &PanelUi, focused: bool, cols: usize) -> TabBar {
     use crate::seg::{seg, sp};
-    let plan = tab_plan(ui.tab, cols);
+    let git_available = model.panel.repo_presence != super::RepoPresence::NotARepo;
+    let active = if !git_available && ui.tab == PanelTab::Git {
+        PanelTab::Work
+    } else {
+        ui.tab
+    };
+    let plan = tab_plan(active, cols, git_available);
     let mut segs = vec![sp(1)];
     let mut spans: Vec<(std::ops::Range<usize>, PanelTab)> = Vec::new();
     let mut col = 1usize; // column after the leading sp(1)
@@ -524,7 +535,7 @@ fn tab_bar_row(ui: &PanelUi, focused: bool, cols: usize) -> TabBar {
             segs.push(seg(Tok::Slot(S::Ghost3), plan.sep));
             col += plan.sep.len();
         }
-        let on = *tab == ui.tab;
+        let on = *tab == active;
         let tok = if on && focused {
             Tok::Slot(S::Accent)
         } else if on {
@@ -620,6 +631,19 @@ pub fn build_panel(
     rows: usize,
     focused: bool,
 ) -> PanelFrame {
+    let fallback_ui;
+    let ui = if model.panel.repo_presence == super::RepoPresence::NotARepo
+        && ui.tab == PanelTab::Git
+    {
+        fallback_ui = {
+            let mut fallback = ui.clone();
+            fallback.fallback_from_git(false);
+            fallback
+        };
+        &fallback_ui
+    } else {
+        ui
+    };
     if ui.width == crate::layout::PanelWidth::Full {
         if ui.open.is_git_family() {
             return super::gitfull::build_git_full(model, ui, cols, rows, focused);
@@ -653,7 +677,7 @@ pub fn build_panel(
     }
 
     // Reserve 1 row for the tab bar at the top; account for it in the budget.
-    let (tab_row, tab_spans, chip_hit) = tab_bar_row(ui, focused, cols);
+    let (tab_row, tab_spans, chip_hit) = tab_bar_row(model, ui, focused, cols);
     let rows_for_body = rows.saturating_sub(1);
 
     let header = with_flow_chips(
@@ -869,7 +893,7 @@ fn build_full(
     focused: bool,
 ) -> PanelFrame {
     // Reserve 1 row for the tab bar.
-    let (tab_row, tab_spans, chip_hit) = tab_bar_row(ui, focused, cols);
+    let (tab_row, tab_spans, chip_hit) = tab_bar_row(model, ui, focused, cols);
     let rows_for_body = rows.saturating_sub(1);
 
     let header = with_flow_chips(
@@ -1975,6 +1999,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn plain_terminal_hides_git_tab_and_falls_back_from_git_to_work() {
+        let model = model_with(PanelData {
+            repo_presence: super::super::RepoPresence::NotARepo,
+            ..Default::default()
+        });
+        let mut ui = PanelUi {
+            tab: PanelTab::Git,
+            ..Default::default()
+        };
+        let frame = build_panel(&model, &ui, 44, 30, true);
+        let tabs: Vec<PanelTab> = frame.tab_spans.iter().map(|(_, tab)| *tab).collect();
+        assert!(!tabs.contains(&PanelTab::Git));
+        assert!(tabs.contains(&PanelTab::Work));
+        assert!(tabs.contains(&PanelTab::System));
+        assert!(tabs.contains(&PanelTab::Help));
+        ui.fallback_from_git(false);
+        assert_eq!(ui.tab, PanelTab::Work);
     }
 
     #[test]

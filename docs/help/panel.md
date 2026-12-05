@@ -37,6 +37,13 @@ accordion — four tabs, one open section at a time:
 - **help** — this documentation, docked (a scrollable reader alongside the
   `F1` overlay)
 
+Outside a Git work tree, the Git tab is omitted and a remembered Git selection
+falls back to Work. Git rows marked unavailable are reserved for read failures
+inside a repository. The panel starts hidden in plain terminals; use
+`Ctrl-Alt-p` to open it. `[panel] plain_terminal` chooses the default: `hidden`,
+`collapsed` (visible at the resting width), or `shown` (visible at half width).
+An explicit toggle is remembered for that terminal directory across restarts.
+
 When the panel is narrow the tab strip compacts its labels first (`gt wk sy
 hp`, then `g w s h`) and only then hides tabs, marking the hidden ones with a
 trailing `+`. The active tab and `work` are never hidden.
@@ -62,6 +69,8 @@ hides when there is no room. Each row puts a bold action on the left and its
 keybind in a right-aligned keycap; at narrow widths the action shortens first.
 The colors follow the active theme. The sidebar keeps its own footer. Set
 `[panel] context_hints = false` to show only the panel's NAVIGATE block.
+These reference blocks appear only when the panel has no substantive rows or
+when the Help tab is active, so they do not take space from section content.
 
 ## Keys
 
@@ -174,6 +183,8 @@ those workflows.
 - **`[panel] layout_hints`** — show (default) or hide the Layout keys block.
 - **`[panel] context_hints`** — show (default) or hide the focused zone's keys
   in the panel's blank rows.
+- **`[panel] plain_terminal`** — choose whether the panel is hidden, at resting
+  width, or half width when the active terminal is outside a Git work tree.
 - **`[panel] width` / `half_ratio`** — the resting column count and the
   half-screen fraction are configurable (see the configuration reference).
 - **Drag** — at the resting width, drag the panel's left separator to resize;

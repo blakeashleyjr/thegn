@@ -1304,6 +1304,20 @@ fn panel_sections_parse_and_default_empty() {
 }
 
 #[test]
+fn plain_terminal_panel_defaults_hidden_and_parses_modes() {
+    assert_eq!(
+        PanelConfig::default().plain_terminal,
+        PlainTerminalPanel::Hidden
+    );
+    let cfg: Config = toml::from_str("").unwrap();
+    assert_eq!(cfg.panel.plain_terminal, PlainTerminalPanel::Hidden);
+    let cfg: Config = toml::from_str("[panel]\nplain_terminal = \"collapsed\"\n").unwrap();
+    assert_eq!(cfg.panel.plain_terminal, PlainTerminalPanel::Collapsed);
+    let cfg: Config = toml::from_str("[panel]\nplain_terminal = \"shown\"\n").unwrap();
+    assert_eq!(cfg.panel.plain_terminal, PlainTerminalPanel::Shown);
+}
+
+#[test]
 fn panel_layout_hints_defaults_true_and_parses() {
     assert!(PanelConfig::default().layout_hints);
     let cfg: Config = toml::from_str("").unwrap();
