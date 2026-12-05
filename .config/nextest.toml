@@ -75,7 +75,7 @@ heavy = { max-threads = 1 }
 # `pty_over_iroh` were both here and both matched zero tests (`cargo nextest
 # list -E …` returns empty); they were removed rather than left as decoration.
 # Re-add a module here when it starts shelling out to real `git`.
-filter = 'test(/worktree::tests::/) | test(/wizard::tests::worker_/) | test(/git::tests::/) | test(/cmd::wt_prune::tests::/) | test(merge_driver::tests::e2e::agent_resolves_conflict_and_branch_lands) | test(e2e_cargo_real_repo)'
+filter = 'test(/worktree::tests::/) | test(/wizard::tests::worker_/) | test(/git::tests::/) | test(/cmd::wt_prune::tests::/) | test(e2e_cargo_real_repo)'
 test-group = 'git-subprocess'
 
 [[profile.default.overrides]]

@@ -1142,11 +1142,11 @@ fn layout_tab_chips(titles: &[String], active: usize, available: usize) -> Vec<T
             let before = start;
             let after = titles.len() - end;
             let separate_controls = (if before > 0 {
-                before.to_string().len() + 1 // label plus the gap before the window
+                before.to_string().len() + 2 // glyph, count, and the gap before the window
             } else {
                 0
             }) + (if after > 0 {
-                after.to_string().len() + 1 // label plus the gap after the window
+                after.to_string().len() + 2 // count, glyph, and the gap after the window
             } else {
                 0
             });
@@ -1157,13 +1157,13 @@ fn layout_tab_chips(titles: &[String], active: usize, available: usize) -> Vec<T
                 best = Some((start, end, false, true));
                 break;
             }
-            let combined_control = (before + after).to_string().len() + 1;
-            if before > 0 && after > 0 && base_width + combined_control <= available {
-                best = Some((start, end, true, false));
-                break;
-            }
             if base_width + separate_controls <= available {
                 best = Some((start, end, false, false));
+                break;
+            }
+            let combined_control = (before + after).to_string().len() + 2;
+            if before > 0 && after > 0 && base_width + combined_control <= available {
+                best = Some((start, end, true, false));
                 break;
             }
         }
@@ -1207,7 +1207,7 @@ fn layout_tab_chips(titles: &[String], active: usize, available: usize) -> Vec<T
         let w = target_width.min(available.saturating_sub(2));
         display.push(if w < target_width {
             middle_ellipsis_parts(&clusters[i], full_widths[i], w)
-        } else if i == active {
+        } else if i == active && full_active {
             full_labels[i].clone()
         } else {
             labels[i].clone()

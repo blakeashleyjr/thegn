@@ -1953,6 +1953,7 @@ mod tests {
         assert!(matches!(key(&mut p, KeyCode::Enter), PickerOutcome::Manual(_)));
         p.query = TextField::new("foo-tool");
         p.recompute();
+        cache_create_offer(&mut p);
         assert_eq!(p.selectable_count(), 1);
     }
 

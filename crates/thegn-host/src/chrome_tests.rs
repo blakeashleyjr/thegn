@@ -35,6 +35,13 @@ fn panel_key_reference_blocks_render_only_on_help_or_an_empty_panel() {
     help_model.panel_focused = false;
     help_model.center_focused = true;
     let mut surface = Surface::new(44, 40);
+    draw_panel(&mut surface, rect, &help_model, &content);
+    let rendered = surface.screen_chars_to_string();
+    assert!(rendered.contains("NAVIGATE"));
+    assert!(!rendered.contains("PANE KEYS"));
+    assert!(!rendered.contains("LAYOUT KEYS"));
+
+    let mut surface = Surface::new(44, 40);
     draw_panel(&mut surface, rect, &help_model, &help);
     let rendered = surface.screen_chars_to_string();
     assert!(rendered.contains("PANE KEYS"));
@@ -2066,13 +2073,16 @@ fn tab_layout_window_keeps_active_tab_visible_past_the_right_edge() {
 
 #[test]
 fn tab_layout_reports_hidden_counts_on_both_sides_of_active_window() {
-    let titles = (0..7)
+    let titles = (0..5)
         .map(|i| format!("long-tab-title-{i}"))
         .collect::<Vec<_>>();
-    let chips = layout_tab_chips(&titles, 3, 24);
-    assert!(chips.iter().any(|chip| chip.text == "‹3"));
-    assert!(chips.iter().any(|chip| chip.text == "3›"));
-    assert!(chips.iter().any(|chip| chip.tab_index == Some(3)));
+    let chips = layout_tab_chips(&titles, 2, 27);
+    let before = chips.iter().find(|chip| chip.text == "‹1").unwrap();
+    let after = chips.iter().find(|chip| chip.text == "2›").unwrap();
+    assert_eq!(before.overflow_target, Some(0));
+    assert_eq!(after.overflow_target, Some(3));
+    assert!(chips.iter().any(|chip| chip.tab_index == Some(2)));
+    assert_eq!(chips.last().unwrap().x + chips.last().unwrap().width, 27);
 }
 
 #[test]
@@ -2115,8 +2125,15 @@ fn tab_layout_counts_every_overflow_gap_and_uses_compact_narrow_fallback() {
     ];
     let thirteen = layout_tab_chips(&titles, 1, 13);
     assert!(thirteen.iter().any(|chip| chip.overflow_target.is_some()));
-    assert!(thirteen.iter().any(|chip| chip.text == "+2"));
+    let combined = thirteen.iter().find(|chip| chip.text == "+2").unwrap();
+    assert_eq!(combined.width, 2);
+    let active = thirteen.iter().find(|chip| chip.tab_index == Some(1)).unwrap();
+    assert_ne!(active.text, titles[1]);
     assert!(thirteen.last().unwrap().x + thirteen.last().unwrap().width <= 13);
+
+    let twelve = layout_tab_chips(&titles, 1, 12);
+    assert!(twelve.iter().all(|chip| chip.overflow_target.is_none()));
+    assert!(twelve.last().unwrap().x + twelve.last().unwrap().width <= 12);
 
     let one = layout_tab_chips(&titles, 1, 1);
     assert_eq!(one.len(), 1);
