@@ -321,6 +321,9 @@ pub(crate) struct WorkspacePicker {
     query: TextField,
     /// Manual-entry field (kept across Tab toggles).
     manual: TextField,
+    /// Configured projects directory used to turn a fuzzy create offer into
+    /// the same concrete path accepted by the manual submit flow.
+    projects_dir: String,
     items: Vec<RepoEntry>,
     /// Paths in `items`, so discovery and seed merges dedup in O(1) on the event loop.
     item_paths: HashSet<String>,
@@ -397,6 +400,7 @@ impl WorkspacePicker {
             phase: Phase::Browse,
             query: TextField::default(),
             manual: TextField::default(),
+            projects_dir: String::new(),
             item_paths: items.iter().map(|item| item.path.clone()).collect(),
             item_ids,
             items,
@@ -432,6 +436,10 @@ impl WorkspacePicker {
     pub(crate) fn start_manual(&mut self, prefill: impl Into<String>) {
         self.mode = PickerMode::Manual;
         self.manual = TextField::new(prefill);
+    }
+
+    pub(crate) fn set_projects_dir(&mut self, projects_dir: impl Into<String>) {
+        self.projects_dir = projects_dir.into();
     }
 
     pub(crate) fn mark_db_pending(&mut self, key: String, generation: u64) {
@@ -710,6 +718,48 @@ impl WorkspacePicker {
             .map(|e| e.path.as_str())
     }
 
+    /// The virtual last row that lets the current fuzzy query enter the
+    /// existing manual classification/confirmation flow.
+    fn create_offer(&self) -> Option<(String, String)> {
+        let query = self.query.as_str().trim();
+        if query.is_empty() || self.has_exact_match(query) {
+            return None;
+        }
+        if crate::workspace_create::looks_like_git_url(query) {
+            return Some((format!("⇣ clone {query}"), query.to_string()));
+        }
+        let path = std::path::PathBuf::from(thegn_core::util::expand_tilde(query));
+        let path = if path.is_absolute() {
+            path
+        } else if let Ok(cwd) = std::env::current_dir() {
+            cwd.join(path)
+        } else {
+            path
+        };
+        if path.is_dir() {
+            return Some((format!("+ add {query}"), query.to_string()));
+        }
+        let projects_dir = std::path::PathBuf::from(thegn_core::util::expand_tilde(
+            &self.projects_dir,
+        ));
+        Some((
+            format!("+ create new repo \"{query}\" in {}", projects_dir.display()),
+            projects_dir.join(query).to_string_lossy().into_owned(),
+        ))
+    }
+
+    fn has_exact_match(&self, query: &str) -> bool {
+        self.matches.iter().any(|&index| {
+            self.items.get(index).is_some_and(|item| {
+                item.name == query || item.path == query
+            })
+        })
+    }
+
+    fn selectable_count(&self) -> usize {
+        self.matches.len() + usize::from(self.create_offer().is_some())
+    }
+
     fn recompute(&mut self) {
         if self.query.as_str().trim().is_empty() {
             self.matches.clear();
@@ -782,15 +832,17 @@ impl WorkspacePicker {
     }
 
     fn clamp_selection_and_scroll(&mut self) {
-        if self.selected >= self.matches.len() {
-            self.selected = self.matches.len().saturating_sub(1);
+        let count = self.selectable_count();
+        if self.selected >= count {
+            self.selected = count.saturating_sub(1);
         }
         self.clamp_scroll();
     }
 
     fn move_down(&mut self) {
-        if !self.matches.is_empty() {
-            self.selected = (self.selected + 1).min(self.matches.len() - 1);
+        let count = self.selectable_count();
+        if count > 0 {
+            self.selected = (self.selected + 1).min(count - 1);
             self.clamp_scroll();
         }
     }
@@ -875,20 +927,43 @@ impl WorkspacePicker {
         }
         // Any interaction clears a stale inline error.
         self.phase = Phase::Browse;
-        // Tab flips fuzzy ⇄ manual; both buffers survive the round-trip.
+        // Tab carries the active text into the other field. The field being
+        // switched from wins when both contain different text.
         if matches!(key, KeyCode::Tab) {
-            self.mode = match self.mode {
-                PickerMode::Fuzzy => PickerMode::Manual,
-                PickerMode::Manual => PickerMode::Fuzzy,
-            };
+            match self.mode {
+                PickerMode::Fuzzy => {
+                    let query = self.query.as_str().to_string();
+                    if !query.is_empty() || self.manual.is_empty() {
+                        self.manual = TextField::new(query);
+                    }
+                    self.mode = PickerMode::Manual;
+                }
+                PickerMode::Manual => {
+                    let manual = self.manual.as_str().to_string();
+                    if !manual.is_empty() || self.query.is_empty() {
+                        self.query = TextField::new(manual);
+                    }
+                    self.mode = PickerMode::Fuzzy;
+                    self.selected = 0;
+                    self.scroll_offset = 0;
+                    self.recompute();
+                }
+            }
             return PickerOutcome::Pending;
         }
         match self.mode {
             PickerMode::Fuzzy => match key {
-                KeyCode::Enter => self
-                    .selected_path()
-                    .map(|p| PickerOutcome::OpenRepo(p.to_string()))
-                    .unwrap_or(PickerOutcome::Pending),
+                KeyCode::Enter => {
+                    if self.selected < self.matches.len() {
+                        self.selected_path()
+                            .map(|p| PickerOutcome::OpenRepo(p.to_string()))
+                            .unwrap_or(PickerOutcome::Pending)
+                    } else {
+                        self.create_offer()
+                            .map(|(_, input)| PickerOutcome::Manual(input))
+                            .unwrap_or(PickerOutcome::Pending)
+                    }
+                }
                 KeyCode::UpArrow => {
                     self.move_up();
                     PickerOutcome::Pending
@@ -1112,7 +1187,9 @@ impl WorkspacePicker {
             fg: Tok::Slot(S::Ghost3),
         };
         {
-            let shown = self.matches.len().min(MAX_ITEMS);
+            let offer = self.create_offer();
+            let total_rows = self.matches.len() + usize::from(offer.is_some());
+            let shown = total_rows.min(MAX_ITEMS);
             let broad_root = self.broad_roots.first();
             let warning_rows = usize::from(broad_root.is_some());
             let spec = LayerSpec {
@@ -1166,23 +1243,37 @@ impl WorkspacePicker {
             let rows_avail = inner.rows.saturating_sub(4 + warning_rows);
             for row in 0..rows_avail {
                 let match_idx = self.scroll_offset + row;
-                let Some(&item_idx) = self.matches.get(match_idx) else {
-                    break;
-                };
-                let Some(item) = self.items.get(item_idx) else {
-                    continue;
-                };
                 let selected = match_idx == self.selected;
                 let pad = if selected { Tok::SelAccent } else { panel };
-                let name = if selected {
-                    seg(Tok::Slot(S::Text), item.name.clone()).bold()
+                let line = if match_idx < self.matches.len() {
+                    let Some(&item_idx) = self.matches.get(match_idx) else {
+                        break;
+                    };
+                    let Some(item) = self.items.get(item_idx) else {
+                        continue;
+                    };
+                    let name = if selected {
+                        seg(Tok::Slot(S::Text), item.name.clone()).bold()
+                    } else {
+                        seg(Tok::Slot(S::Dim), item.name.clone())
+                    };
+                    Line::split(
+                        vec![sp(1), name],
+                        vec![seg(Tok::Slot(S::Ghost3), item.path.clone()), sp(1)],
+                    )
                 } else {
-                    seg(Tok::Slot(S::Dim), item.name.clone())
+                    let Some((label, _)) = offer.as_ref() else {
+                        break;
+                    };
+                    Line::segs(vec![
+                        sp(1),
+                        seg(
+                            if selected { Tok::Slot(S::Text) } else { Tok::Slot(S::Accent) },
+                            label.clone(),
+                        )
+                        .bold(),
+                    ])
                 };
-                let line = Line::split(
-                    vec![sp(1), name],
-                    vec![seg(Tok::Slot(S::Ghost3), item.path.clone()), sp(1)],
-                );
                 seg::draw_line(
                     surface,
                     inner.x,
@@ -1196,18 +1287,26 @@ impl WorkspacePicker {
             if inner.rows >= 4 {
                 let fy = inner.y + inner.rows - 2;
                 seg::draw_line(surface, inner.x, fy, inner.cols, &rule, panel);
-                let total = self.matches.len();
+                let total = total_rows;
                 let count_str = if self.truncated {
-                    format!("{total} repos (partial scan)")
+                    format!("{total} rows (partial scan)")
                 } else if self.scanning {
-                    format!("{total} · scanning repo roots…")
+                    format!("{total} rows · scanning repo roots…")
                 } else if total > MAX_ITEMS {
                     let end = (self.scroll_offset + MAX_ITEMS).min(total);
                     format!("{}-{}/{}", self.scroll_offset + 1, end, total)
                 } else {
-                    format!("{total} repos")
+                    format!("{total} rows")
                 };
-                let footer = Line::split(
+                let hints = if offer.is_some() {
+                    vec![
+                        seg(Tok::Slot(S::Ghost2), "↑↓"),
+                        seg(Tok::Slot(S::Ghost), " move   "),
+                        seg(Tok::Slot(S::Ghost2), "↵"),
+                        seg(Tok::Slot(S::Ghost), " open / create   "),
+                        seg(Tok::Slot(S::Ghost3), "Enter creates a new repo"),
+                    ]
+                } else {
                     vec![
                         seg(Tok::Slot(S::Ghost2), "↑↓"),
                         seg(Tok::Slot(S::Ghost), " move   "),
@@ -1217,7 +1316,10 @@ impl WorkspacePicker {
                         seg(Tok::Slot(S::Ghost), " manual   "),
                         seg(Tok::Slot(S::Ghost2), "esc"),
                         seg(Tok::Slot(S::Ghost), " dismiss"),
-                    ],
+                    ]
+                };
+                let footer = Line::split(
+                    hints,
                     vec![seg(Tok::Slot(S::Ghost3), count_str)],
                 );
                 seg::draw_line(surface, inner.x, fy + 1, inner.cols, &footer, panel);
@@ -1421,21 +1523,116 @@ mod tests {
     }
 
     #[test]
-    fn tab_toggles_mode_and_preserves_both_buffers() {
+    fn tab_carries_text_between_modes_and_fuzzy_text_wins_conflicts() {
         let mut p = picker(&["/code/a"]);
-        type_str(&mut p, "abc");
+        type_str(&mut p, "foo");
+        p.manual = TextField::new("older text");
         key(&mut p, KeyCode::Tab);
         assert_eq!(p.mode(), PickerMode::Manual);
-        type_str(&mut p, "/tmp/x");
+        assert_eq!(p.manual.as_str(), "foo");
         key(&mut p, KeyCode::Tab);
         assert_eq!(p.mode(), PickerMode::Fuzzy);
-        assert_eq!(p.query.as_str(), "abc");
+        assert_eq!(p.query.as_str(), "foo");
         key(&mut p, KeyCode::Tab);
-        assert_eq!(p.manual.as_str(), "/tmp/x");
+        assert_eq!(p.manual.as_str(), "foo");
         assert_eq!(
             key(&mut p, KeyCode::Enter),
-            PickerOutcome::Manual("/tmp/x".into())
+            PickerOutcome::Manual("foo".into())
         );
+    }
+
+    #[test]
+    fn manual_text_is_carried_back_into_fuzzy_mode_and_wins_conflicts() {
+        let mut p = picker(&["/code/foo", "/code/other"]);
+        type_str(&mut p, "foo");
+        key(&mut p, KeyCode::Tab);
+        p.manual = TextField::new("different path");
+        key(&mut p, KeyCode::Tab);
+        assert_eq!(p.query.as_str(), "different path");
+        assert_eq!(p.query.cursor(), "different path".len());
+        key(&mut p, KeyCode::Tab);
+        assert_eq!(p.manual.as_str(), "different path");
+    }
+
+    #[test]
+    fn no_match_offer_enters_create_new_submit_plan() {
+        let projects = std::env::temp_dir()
+            .join(format!("tg-picker-projects-{}", std::process::id()));
+        std::fs::create_dir_all(&projects).unwrap();
+        let mut p = picker(&[]);
+        p.set_projects_dir(projects.to_string_lossy().into_owned());
+        type_str(&mut p, "foo");
+        let (label, _) = p.create_offer().expect("non-empty query has an offer");
+        assert!(label.contains("+ create new repo \"foo\" in "));
+        assert_eq!(p.selectable_count(), 1);
+        let mut surface = Surface::new(100, 20);
+        p.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 100,
+                rows: 20,
+            },
+        );
+        assert!(surface
+            .screen_chars_to_string()
+            .contains("Enter creates a new repo"));
+        let PickerOutcome::Manual(input) = key(&mut p, KeyCode::Enter) else {
+            panic!("offer Enter must use the manual submit path");
+        };
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.workspaces_dir = projects.to_string_lossy().into_owned();
+        assert_eq!(
+            crate::workspace_create::plan_new_workspace_input(&input, &cfg),
+            crate::workspace_create::SubmitPlan::CreateNew {
+                leaf: projects.join("foo")
+            }
+        );
+    }
+
+    #[test]
+    fn fuzzy_offer_uses_clone_and_add_labels_for_urls_and_existing_paths() {
+        let mut url_picker = picker(&[]);
+        type_str(&mut url_picker, "https://example.com/team/repo.git");
+        let (label, _) = url_picker.create_offer().expect("URL offer");
+        assert_eq!(label, "⇣ clone https://example.com/team/repo.git");
+        assert_eq!(
+            key(&mut url_picker, KeyCode::Enter),
+            PickerOutcome::Manual("https://example.com/team/repo.git".into())
+        );
+        assert!(matches!(
+            crate::workspace_create::plan_new_workspace_input(
+                "https://example.com/team/repo.git",
+                &thegn_core::config::Config::default()
+            ),
+            crate::workspace_create::SubmitPlan::Clone { .. }
+        ));
+
+        let existing = std::env::temp_dir();
+        let mut path_picker = picker(&[]);
+        type_str(&mut path_picker, existing.to_string_lossy().as_ref());
+        let (label, input) = path_picker.create_offer().expect("existing path offer");
+        assert_eq!(label, format!("+ add {}", existing.display()));
+        assert_eq!(
+            crate::workspace_create::plan_new_workspace_input(
+                &input,
+                &thegn_core::config::Config::default()
+            ),
+            crate::workspace_create::SubmitPlan::Local(input.clone())
+        );
+    }
+
+    #[test]
+    fn offer_is_last_after_non_exact_matches_but_hidden_for_exact_match() {
+        let mut p = picker(&["/code/foo-tool"]);
+        type_str(&mut p, "foo");
+        assert_eq!(p.selectable_count(), 2);
+        key(&mut p, KeyCode::DownArrow);
+        assert!(matches!(key(&mut p, KeyCode::Enter), PickerOutcome::Manual(_)));
+        p.query = TextField::new("foo-tool");
+        p.recompute();
+        assert_eq!(p.selectable_count(), 1);
     }
 
     #[test]

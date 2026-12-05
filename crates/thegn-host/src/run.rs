@@ -11736,6 +11736,7 @@ async fn event_loop<T: Terminal>(
                                     let mut picker = crate::workspace_picker::WorkspacePicker::new(
                                         seed, excluded,
                                     );
+                                    picker.set_projects_dir(current_config.workspaces_dir.clone());
                                     picker.start_manual(path.clone());
                                     picker.mark_db_pending(key.cache_id(), generation);
                                     workspace_picker = Some(picker);
@@ -30454,6 +30455,7 @@ async fn event_loop<T: Terminal>(
                                 };
                                 let mut p =
                                     crate::workspace_picker::WorkspacePicker::new(seed, excluded);
+                                p.set_projects_dir(current_config.workspaces_dir.clone());
                                 p.start_manual("");
                                 p.mark_db_pending(key.cache_id(), generation);
                                 workspace_picker = Some(p);
@@ -30536,6 +30538,7 @@ async fn event_loop<T: Terminal>(
                                 };
                                 let mut p =
                                     crate::workspace_picker::WorkspacePicker::new(seed, excluded);
+                                p.set_projects_dir(current_config.workspaces_dir.clone());
                                 p.mark_db_pending(key.cache_id(), generation);
                                 p.spawn_discovery(current_config.clone(), waker.clone());
                                 workspace_picker = Some(p);

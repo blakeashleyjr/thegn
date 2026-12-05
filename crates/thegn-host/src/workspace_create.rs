@@ -302,7 +302,7 @@ struct ParsedWorkspaceUrl {
     destination_name: String,
 }
 
-fn looks_like_git_url(input: &str) -> bool {
+pub(crate) fn looks_like_git_url(input: &str) -> bool {
     input.starts_with("http://")
         || input.starts_with("https://")
         || input.starts_with("ssh://")

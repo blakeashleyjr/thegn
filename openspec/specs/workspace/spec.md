@@ -99,6 +99,22 @@ When repositories exist under the configured root directories, the native create
 - **WHEN** the user triggers the create action and no repositories are discovered
 - **THEN** the host opens the path-or-URL entry prompt directly
 
+#### Scenario: Create offer appears for an unmatched picker query
+
+- **WHEN** the user types a non-empty query with no exact repo match in the
+  fuzzy workspace picker
+- **THEN** the final selectable row offers to create that name in the configured
+  projects directory, add an existing path, or clone a git URL
+- **AND** selecting the row uses the existing manual input flow, including its
+  create-project confirmation
+
+#### Scenario: Tab carries the active picker text
+
+- **WHEN** the user switches between fuzzy and manual picker modes with Tab
+- **THEN** the active field's text is carried into the other field with its
+  cursor at the end
+- **AND** when both fields differ, the field being switched from takes priority
+
 ### Requirement: Delete a workspace with confirmation, keeping files optional
 
 Deleting a workspace SHALL require confirmation and MUST remove the database registration while leaving the workspace's worktree files on disk when the user chooses to keep them, reporting how many worktrees remain, and MUST switch to the next available workspace or fall back to an empty home when none remain; a destructive option that also deletes the branch worktree directories from disk MAY be offered as an explicit confirmed choice.
