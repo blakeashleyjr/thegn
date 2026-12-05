@@ -200,17 +200,25 @@ removed worktree is never resurrected at the next launch).
 ### `wt prune`
 
 ```sh
-thegn wt prune --merged [--cherry] [--target BRANCH] [--apply] [--json]
+thegn wt prune [--merged [--cherry] [--contained]] [--missing] [--target BRANCH] [--apply] [--delete-branch] [--wip --stale-days N] [--json]
 ```
 
 The command classifies each candidate branch as `ancestor`,
 `patch-equivalent`, `empty`, `unique`, or `unknown`. By default, `--apply`
-removes clean, idle ancestor worktrees and their branches. `--cherry` also
+removes clean, idle ancestor worktrees and keeps their branches. `--cherry` also
 allows patch-equivalent branches and branches whose tip equals the target.
+`--contained` also allows a branch whose merged tree matches the target or a
+local branch already merged into it, and reports the containing ref. These
+modes combine: `--cherry` and `--contained` add eligible classes to `--merged`.
 Patch classification is limited to 256 branch-only commits; a branch without
 a merge base or above the limit is `unknown`. Without `--apply`, the command
-only reports what it would remove. Each removal rechecks the classification,
-branch tip, and safety guards.
+only reports what it would remove. `--missing` removes only stale local database
+rows whose folders are confirmed absent; it leaves any Git worktree registration
+and branch untouched. Provider and remote rows are kept. `--delete-branch` opts
+into branch deletion. With `--wip --stale-days N`, a dirty worktree at least N
+days old is committed as `wip: preserved before prune`; its branch is kept even
+when `--delete-branch` is also given so the commit remains reachable. Each
+removal rechecks identity, classification, branch tip, and safety guards.
 
 `wt new --batch FILE` creates one lane for each non-comment, non-blank line in
 the file. Each line is `<name>` or `<name> <base>`; a per-line base overrides

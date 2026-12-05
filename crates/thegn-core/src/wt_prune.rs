@@ -1,4 +1,4 @@
-//! `thegn wt prune`: which worktrees are safe to remove.
+//! `thegn wt prune --merged`: which worktrees are safe to remove.
 //!
 //! Pure policy over facts the host gathered; no I/O. The host module of the
 //! same name collects the facts and performs the removals.
@@ -12,7 +12,7 @@
 //!    taken down explicitly.
 //! 4. [`KeepReason::DetachedHead`] — no branch to prove merged.
 //! 5. [`KeepReason::NotMerged`] — the branch is neither an ancestor nor an
-//!    enabled contained, patch-equivalent or empty branch (or Git could not say).
+//!    enabled patch-equivalent or empty branch (or Git could not say).
 //! 6. [`KeepReason::NoWork`] — the branch tip equals the target tip and the
 //!    cherry-aware mode is disabled.
 //! 7. [`KeepReason::Dirty`] — uncommitted or untracked files.
@@ -164,7 +164,7 @@ pub fn decide(f: &PruneFacts) -> PruneDecision {
         return PruneDecision::Keep(LiveSession);
     }
     PruneDecision::Remove {
-        delete_branch: false,
+        delete_branch: true,
     }
 }
 
@@ -224,11 +224,11 @@ mod tests {
     }
 
     #[test]
-    fn merged_clean_idle_is_removed_without_its_branch_by_default() {
+    fn merged_clean_idle_is_removed_with_branch() {
         assert_eq!(
             decide(&removable()),
             PruneDecision::Remove {
-                delete_branch: false
+                delete_branch: true
             }
         );
     }

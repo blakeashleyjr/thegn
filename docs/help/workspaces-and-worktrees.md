@@ -303,6 +303,9 @@ otherwise pruning only removes the worktree or stale row. With `--wip
 --stale-days N`, a dirty worktree recorded at least N days old is committed to
 its own branch as `wip: preserved before prune` before removal. This option
 requires `--wip` and only writes the commit when `--apply` is also set.
+The WIP branch remains reachable even if `--delete-branch` is also supplied.
+For `--missing`, prune removes only the absent local database row and
+path-keyed caches; a surviving Git worktree registration and its branch remain.
 
 ## Info screen
 

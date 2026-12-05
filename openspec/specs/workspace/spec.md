@@ -409,8 +409,9 @@ dry-run and apply output, including JSON output.
 `ancestor`, `patch-equivalent`, `empty`, `unique`, or `unknown` (and as
 `contained` when `--contained` is enabled), and report the
 class in human and JSON inventory output. `--cherry` SHALL allow removal of
-patch-equivalent and empty branches in addition to ancestors. Without
-`--cherry`, only ancestors are eligible. Patch classification SHALL be bounded
+patch-equivalent and empty branches in addition to ancestors. `--contained`
+SHALL independently allow a branch whose merged tree matches the target or a
+local ref already merged into it. Without either option, only ancestors are eligible. Patch classification SHALL be bounded
 to 256 branch-only commits; branches without a merge base or above that limit
 SHALL be `unknown`. Before removal, the command SHALL recheck the classification
 and existing safety guards, including clean state, live processes, provider
@@ -459,8 +460,13 @@ report why they were skipped.
 
 `thegn wt prune --stale-days N` SHALL require `--wip`. With both options, a
 dirty worktree recorded at least N days old SHALL be committed on its own
-branch as `wip: preserved before prune` before removal. Worktree branches SHALL
-remain unless `--delete-branch` is explicitly passed.
+branch as `wip: preserved before prune` before removal. Pruning SHALL retain
+branches by default. `--delete-branch` opts into deletion, except that a branch
+holding a newly preserved WIP commit SHALL be retained so the commit stays reachable.
+
+`--missing` SHALL remove only the stale local database row and path-keyed
+caches after revalidating confirmed absence, row identity, provider binding and
+cleanup holds. Any surviving Git worktree registration and its branch remain.
 
 #### Scenario: Old dirty worktree is preserved
 

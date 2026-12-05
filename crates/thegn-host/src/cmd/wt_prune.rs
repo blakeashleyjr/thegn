@@ -86,21 +86,30 @@ impl MergeClass {
     }
 }
 
-/// Classify without allowing Git to walk an unbounded branch history. The
-/// bounded rev-list count is checked before `git cherry` is run.
-fn contained_by_ref(dir: &Path, branch_tip: &str, target: &str) -> Option<String> {
+/// Find a ref whose merged tree contains the candidate tree.
+fn merged_local_refs(dir: &Path, target: &str) -> Vec<String> {
     let git = GitLoc::Local(dir.to_path_buf());
-    let refs = git
-        .git_text(&["for-each-ref", "--format=%(refname:short)", "refs/heads"])
-        .ok()?;
-    for reference in refs
-        .lines()
+    let Ok(refs) = git.git_text(&["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+    else {
+        return Vec::new();
+    };
+    refs.lines()
+        .filter(|reference| util::git_is_ancestor(dir, reference, target) == Some(true))
         .map(str::to_owned)
-        .chain(std::iter::once(target.to_string()))
+        .chain(std::iter::once(target.to_owned()))
+        .collect()
+}
+
+fn contained_by_refs(dir: &Path, branch_tip: &str, refs: &[String]) -> Option<String> {
+    let git = GitLoc::Local(dir.to_path_buf());
+    // A configured custom driver can execute arbitrary commands during merge-tree.
+    if git
+        .git_text(&["config", "--get-regexp", r"^merge\..*\.driver$"])
+        .is_ok()
     {
-        if reference != target && util::git_is_ancestor(dir, &reference, target) != Some(true) {
-            continue;
-        }
+        return None;
+    }
+    for reference in refs {
         let Ok(target_tree) = git.git_text(&[
             "rev-parse",
             "--verify",
@@ -109,21 +118,34 @@ fn contained_by_ref(dir: &Path, branch_tip: &str, target: &str) -> Option<String
         ]) else {
             continue;
         };
-        let Ok(merge_output) =
-            git.git_text(&["merge-tree", "--write-tree", &reference, branch_tip])
-        else {
+        let Ok(merge_output) = git.git_text(&[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "merge-tree",
+            "--write-tree",
+            reference,
+            branch_tip,
+        ]) else {
             continue;
         };
         let Some(merged_tree) = merge_output.lines().next() else {
             continue;
         };
         if merged_tree == target_tree.as_str() {
-            return Some(reference);
+            return Some(reference.clone());
         }
     }
     None
 }
 
+#[cfg(test)]
+fn contained_by_ref(dir: &Path, branch_tip: &str, target: &str) -> Option<String> {
+    contained_by_refs(dir, branch_tip, &merged_local_refs(dir, target))
+}
+
+#[cfg(test)]
 fn classify_branch(dir: &Path, branch: &str, target: &str) -> MergeClass {
     classify_branch_with_contained(dir, branch, target, false)
 }
@@ -134,6 +156,7 @@ fn classify_branch_with_contained(
     target: &str,
     contained: bool,
 ) -> MergeClass {
+    // The bounded rev-list count is checked before `git cherry` is run.
     if branch.is_empty() {
         return MergeClass::Unknown;
     }
@@ -152,7 +175,7 @@ fn classify_branch_with_contained(
     if util::git_is_ancestor(dir, branch, target) == Some(true) {
         return MergeClass::Ancestor;
     }
-    if contained && contained_by_ref(dir, &branch_tip, target).is_some() {
+    if contained && contained_by_refs(dir, &branch_tip, &merged_local_refs(dir, target)).is_some() {
         return MergeClass::Contained;
     }
     match git.git_text(&["merge-base", target, branch]) {
@@ -205,9 +228,21 @@ fn branch_tip(dir: &Path, branch: &str) -> Result<Option<String>> {
     }
 }
 
+fn common_git_dir(dir: &Path) -> Result<std::path::PathBuf> {
+    let common = GitLoc::Local(dir.to_path_buf()).git_text(&["rev-parse", "--git-common-dir"])?;
+    let path = Path::new(&common);
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        dir.join(path)
+    };
+    Ok(path.canonicalize()?)
+}
+
 /// Gather the facts for one worktree. Git read failures (status, target ref,
 /// branch tip) are returned as errors; only an absent branch ref reads as no
 /// tip. `git merge-base --is-ancestor` failures still count against removal.
+#[cfg(test)]
 fn facts_for(
     path: &str,
     branch: &str,
@@ -317,16 +352,25 @@ fn gather_candidate<T>(
 pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
     if !args.merged && !args.missing {
         anyhow::bail!(
-            "wt prune needs a mode: pass --merged (remove worktrees already merged into the target)"
+            "wt prune needs a mode: pass --merged or --missing (remove stale rows whose folders are gone)"
         );
     }
     let start = super::resolve_worktree(None);
     let Some(root) = thegn_core::repo::main_worktree(&start) else {
         anyhow::bail!("not a git repo: {}", start.display());
     };
-    let target = match args.target.clone() {
+    let target_name = match args.target.clone() {
         Some(t) => t,
         None => crate::integrate::resolve_target(&cfg.repo_merge_queue(&root), &root),
+    };
+    let target = match GitLoc::Local(root.clone()).git_text(&[
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        &format!("{target_name}^{{commit}}"),
+    ]) {
+        Ok(oid) => oid,
+        Err(error) => anyhow::bail!("could not resolve prune target {target_name}: {error}"),
     };
     let root_s = root.to_string_lossy().into_owned();
     let db = Db::open()?;
@@ -341,12 +385,24 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
         .as_secs();
     let mut stale_wip = HashMap::<String, bool>::new();
     let mut missing_rows = Vec::<thegn_core::models::WorktreeRow>::new();
+    let containment_refs = args
+        .contained
+        .then(|| merged_local_refs(&root, &target))
+        .unwrap_or_default();
     for worktree in super::list::collect(cfg)? {
         if worktree.repo != root_s {
             continue;
         }
         if !worktree.exists {
-            if !args.missing {
+            if args.missing {
+                if let Ok(Some(row)) = db.worktree_record(&worktree.path) {
+                    if let Some(reason) = missing_row_skip_reason(cfg, &row) {
+                        skipped.push((worktree.path, reason.to_string()));
+                    } else if confirmed_absent(Path::new(&worktree.path)) {
+                        missing_rows.push(row);
+                    }
+                }
+            } else {
                 skipped.push((worktree.path, "missing".to_string()));
             }
             continue;
@@ -360,18 +416,21 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
                 crate::provider_git::bound_offline(cfg, &worktree.path),
                 Ok(crate::provider_git::OfflineBinding::Unbound)
             );
-            let class = classify_branch_with_contained(
+            let mut class = classify_branch_with_contained(
                 Path::new(&worktree.path),
                 &worktree.branch,
                 &target,
-                args.contained,
+                false,
             );
-            let containing_ref = if class == MergeClass::Contained {
+            let containing_ref = if args.contained {
                 tip.as_deref()
-                    .and_then(|tip| contained_by_ref(Path::new(&worktree.path), tip, &target))
+                    .and_then(|tip| contained_by_refs(&root, tip, &containment_refs))
             } else {
                 None
             };
+            if containing_ref.is_some() {
+                class = MergeClass::Contained;
+            }
             let held_by_session = db.has_cleanup_dispatch(&worktree.path)?;
             let mut facts = facts_for_classified(
                 &worktree.path,
@@ -411,12 +470,16 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
     }
     if args.missing {
         for row in db.worktrees()? {
-            if row.repo_root != root_s || Path::new(&row.worktree).exists() {
+            if row.repo_root != root_s {
                 continue;
             }
             if let Some(reason) = missing_row_skip_reason(cfg, &row) {
                 skipped.push((row.worktree, reason.into()));
-            } else {
+            } else if confirmed_absent(Path::new(&row.worktree))
+                && !missing_rows
+                    .iter()
+                    .any(|candidate| candidate.worktree == row.worktree)
+            {
                 missing_rows.push(row);
             }
         }
@@ -457,34 +520,47 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
             args.wip,
             &stale_wip,
             args.delete_branch,
-            &mut |path, del| super::wt::rm_with(cfg, path, del, true, !args.json),
+            &mut |path, del| {
+                let git = GitLoc::Local(Path::new(path).to_path_buf());
+                let status =
+                    git.git_text(&["status", "--porcelain=v1", "--untracked-files=all"])?;
+                anyhow::ensure!(
+                    wt_prune::status_dirty_path(&status).is_none(),
+                    "user changes appeared immediately before worktree teardown"
+                );
+                super::wt::rm_with(cfg, path, del, true, !args.json)
+            },
         );
         removed = out.removed;
         skipped.extend(out.skipped);
         failed = out.failed;
         for row in &missing_rows {
-            match remove_missing_row(&db, row) {
+            match remove_missing_row(&db, row, cfg) {
                 Ok(()) => removed += 1,
                 Err(error) => failed.push((row.worktree.clone(), format!("{error:#}"))),
             }
         }
     }
+    skipped.sort_by(|left, right| left.0.cmp(&right.0));
+    skipped.dedup_by(|left, right| left.0 == right.0);
     let kept = kept + skipped.len();
 
     if args.json {
-        let items: Vec<serde_json::Value> = plan
+        let mut items: Vec<serde_json::Value> = plan
             .iter()
             .map(|(path, d)| match d {
                 PruneDecision::Remove { .. } => serde_json::json!({
-                    "path": path, "action": "remove", "delete_branch": args.delete_branch,
+                    "path": path, "action": effective_action(path, args.apply, removed, &skipped, &failed), "delete_branch": args.delete_branch && !stale_wip.contains_key(path),
                     "class": classes.get(path).copied().unwrap_or(MergeClass::Unknown).code(),
-                    "reason": if stale_wip.contains_key(path) {
-                        "stale dirty worktree; preserve as WIP commit".to_string()
-                    } else if let Some(reference) = contained_refs.get(path) {
-                        format!("contained by {reference}")
-                    } else {
-                        "merged".to_string()
-                    },
+                    "reason": row_action_reason(path, &skipped, &failed).map(str::to_owned).unwrap_or_else(|| {
+                        if stale_wip.contains_key(path) {
+                            "stale dirty worktree; preserve as WIP commit".to_string()
+                        } else if let Some(reference) = contained_refs.get(path) {
+                            format!("contained by {reference}")
+                        } else {
+                            "merged".to_string()
+                        }
+                    }),
                 }),
                 PruneDecision::Keep(r) => serde_json::json!({
                     "path": path, "action": "keep", "reason": r.code(),
@@ -495,12 +571,23 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
             .chain(missing_rows.iter().map(|row| {
                 serde_json::json!({
                     "path": row.worktree,
-                    "action": "remove",
-                    "reason": "missing local worktree folder",
+                    "action": effective_action(&row.worktree, args.apply, removed, &skipped, &failed),
+                    "reason": row_action_reason(&row.worktree, &skipped, &failed).unwrap_or("missing local worktree folder"),
                     "delete_branch": false
                 })
             }))
             .collect();
+        items.extend(
+            skipped
+                .iter()
+                .filter(|(path, _)| {
+                    !plan.iter().any(|(candidate, _)| candidate == path)
+                        && !missing_rows.iter().any(|candidate| candidate.worktree == *path)
+                })
+                .map(|(path, reason)| {
+                    serde_json::json!({"path":path,"action":"keep","reason":reason})
+                }),
+        );
         let out = serde_json::json!({
             "target": target,
             "applied": args.apply,
@@ -518,6 +605,11 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
                 .get(path)
                 .map(|reference| format!("contained by {reference}"))
                 .unwrap_or_else(|| class.code().to_string());
+            let reason = if stale_wip.contains_key(path) {
+                "; stale dirty changes will be preserved as WIP"
+            } else {
+                ""
+            };
             let dirty_path = dirty_paths
                 .get(path)
                 .map(|dirty| format!(" ({dirty})"))
@@ -525,13 +617,25 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
             outln!(
                 "{}{} [{}]",
                 match d {
-                    PruneDecision::Remove { .. } if args.delete_branch => {
+                    PruneDecision::Remove { .. }
+                        if args.apply && failed.iter().any(|(candidate, _)| candidate == path) =>
+                    {
+                        format!("failed to remove {path}")
+                    }
+                    PruneDecision::Remove { .. }
+                        if args.apply && skipped.iter().any(|(candidate, _)| candidate == path) =>
+                    {
+                        format!("kept {path}")
+                    }
+                    PruneDecision::Remove { .. }
+                        if args.delete_branch && !stale_wip.contains_key(path) =>
+                    {
                         format!("remove {path} (and branch)")
                     }
                     _ => wt_prune::render(path, d),
                 },
                 dirty_path,
-                class_label
+                format!("{class_label}{reason}")
             );
         }
         for (path, why) in &skipped {
@@ -540,8 +644,17 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
         for row in &missing_rows {
             outln!(
                 "{}",
-                if args.apply {
+                if args.apply && row_action_reason(&row.worktree, &skipped, &failed).is_none() {
                     format!("removed {}: missing local worktree folder", row.worktree)
+                } else if failed.iter().any(|(path, _)| path == &row.worktree) {
+                    format!(
+                        "failed to remove {}: {}",
+                        row.worktree,
+                        row_action_reason(&row.worktree, &skipped, &failed)
+                            .unwrap_or("unknown error")
+                    )
+                } else if let Some(reason) = row_action_reason(&row.worktree, &skipped, &failed) {
+                    format!("kept {}: {reason}", row.worktree)
                 } else {
                     format!(
                         "would remove {}: missing local worktree folder",
@@ -570,14 +683,85 @@ fn finish(failed: &[(String, String)]) -> Result<()> {
     }
 }
 
-fn remove_missing_row(db: &Db, row: &thegn_core::models::WorktreeRow) -> Result<()> {
-    db.del_worktree(&row.worktree)?;
-    if !row.tab_name.is_empty() && !row.repo_root.is_empty() {
-        db.del_worktree_for_tab(&row.repo_root, &row.tab_name)?;
-        db.delete_tab_groups_for_worktree(&row.repo_root, &row.worktree)?;
+fn remove_missing_row(db: &Db, row: &thegn_core::models::WorktreeRow, cfg: &Config) -> Result<()> {
+    anyhow::ensure!(
+        confirmed_absent(Path::new(&row.worktree)),
+        "worktree path exists or metadata is unavailable"
+    );
+    let current = db
+        .worktree_record(&row.worktree)?
+        .ok_or_else(|| anyhow!("worktree row changed since planning"))?;
+    anyhow::ensure!(
+        current.repo_root == row.repo_root
+            && current.branch == row.branch
+            && current.location == row.location,
+        "worktree row identity changed since planning"
+    );
+    anyhow::ensure!(
+        missing_row_skip_reason(cfg, &current).is_none(),
+        "worktree became provider-bound since planning"
+    );
+    anyhow::ensure!(
+        !db.has_cleanup_dispatch(&row.worktree)?,
+        "worktree acquired a cleanup hold since planning"
+    );
+    db.transaction_immediate(|tx| {
+        anyhow::ensure!(
+            confirmed_absent(Path::new(&row.worktree)),
+            "worktree path was recreated during cleanup"
+        );
+        let latest = tx
+            .worktree_record(&row.worktree)?
+            .ok_or_else(|| anyhow!("worktree row changed during cleanup"))?;
+        anyhow::ensure!(
+            latest.repo_root == row.repo_root
+                && latest.branch == row.branch
+                && latest.location == row.location,
+            "worktree row identity changed during cleanup"
+        );
+        tx.del_worktree(&row.worktree)?;
+        tx.delete_tab_groups_for_worktree_all_sessions(&row.worktree)?;
+        Ok(())
+    })
+}
+
+fn confirmed_absent(path: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn row_action_reason(
+    path: &str,
+    skipped: &[(String, String)],
+    failed: &[(String, String)],
+) -> Option<&str> {
+    skipped
+        .iter()
+        .find(|(p, _)| p == path)
+        .map(|(_, r)| r.as_str())
+        .or_else(|| {
+            failed
+                .iter()
+                .find(|(p, _)| p == path)
+                .map(|(_, r)| r.as_str())
+        })
+}
+
+fn effective_action(
+    path: &str,
+    apply: bool,
+    _removed: usize,
+    skipped: &[(String, String)],
+    failed: &[(String, String)],
+) -> &'static str {
+    if !apply {
+        "remove"
+    } else if failed.iter().any(|(p, _)| p == path) {
+        "failed"
+    } else if skipped.iter().any(|(p, _)| p == path) {
+        "keep"
+    } else {
+        "removed"
     }
-    db.delete_tab_groups_for_worktree_all_sessions(&row.worktree)?;
-    Ok(())
 }
 
 fn missing_row_skip_reason(
@@ -610,6 +794,7 @@ struct Applied {
 /// an opted-in stale dirty candidate first receives its preservation commit.
 /// A failing removal does not stop the rest.
 #[allow(clippy::too_many_arguments)] // test seam: every effect is injected
+#[cfg(test)]
 fn apply_plan(
     plan: &[(String, PruneDecision)],
     tips: &HashMap<String, Option<String>>,
@@ -668,6 +853,13 @@ fn apply_plan_with_options(
             crate::provider_git::bound_offline(cfg, path),
             Ok(crate::provider_git::OfflineBinding::Unbound)
         );
+        if provider_sandbox {
+            out.skipped.push((
+                path.clone(),
+                "provider binding changed since planning".to_string(),
+            ));
+            continue;
+        }
         match db.has_cleanup_dispatch(path) {
             Ok(true) => {
                 out.skipped.push((
@@ -686,6 +878,25 @@ fn apply_plan_with_options(
             }
         }
         let planned_tip = tips.get(path).cloned().flatten();
+        let expected_head = format!("refs/heads/{branch}");
+        let live_head =
+            GitLoc::Local(Path::new(path).to_path_buf()).git_text(&["symbolic-ref", "-q", "HEAD"]);
+        let live_root = GitLoc::Local(Path::new(path).to_path_buf())
+            .git_text(&["rev-parse", "--show-toplevel"]);
+        if !matches!(live_head.as_deref(), Ok(head) if head == expected_head)
+            || live_root
+                .as_ref()
+                .ok()
+                .and_then(|live| Path::new(live).canonicalize().ok())
+                != Path::new(path).canonicalize().ok()
+            || common_git_dir(Path::new(path)).ok() != common_git_dir(root).ok()
+        {
+            out.skipped.push((
+                path.clone(),
+                "checkout identity changed since planning".to_string(),
+            ));
+            continue;
+        }
         let original_tip = match branch_tip(Path::new(path), branch) {
             Ok(tip) => tip,
             Err(error) => {
@@ -702,6 +913,32 @@ fn apply_plan_with_options(
             continue;
         }
         let preserving_wip = wip_enabled && stale_wip.get(path).copied().unwrap_or(false);
+        if preserving_wip {
+            let expected_head = format!("refs/heads/{branch}");
+            let live_head = GitLoc::Local(Path::new(path).to_path_buf()).git_text(&[
+                "symbolic-ref",
+                "-q",
+                "HEAD",
+            ]);
+            let live_tip = branch_tip(Path::new(path), branch);
+            let live_root = GitLoc::Local(Path::new(path).to_path_buf())
+                .git_text(&["rev-parse", "--show-toplevel"]);
+            if !matches!(live_head.as_deref(), Ok(head) if head == expected_head)
+                || live_tip.as_ref().ok().and_then(Option::as_deref) != planned_tip.as_deref()
+                || live_root
+                    .as_ref()
+                    .ok()
+                    .and_then(|live| Path::new(live).canonicalize().ok())
+                    != Path::new(path).canonicalize().ok()
+                || common_git_dir(Path::new(path)).ok() != common_git_dir(root).ok()
+            {
+                out.skipped.push((
+                    path.clone(),
+                    "checkout identity or expected parent changed since planning".into(),
+                ));
+                continue;
+            }
+        }
         let mut fresh = match facts_for_with_contained(
             path,
             branch,
@@ -743,13 +980,98 @@ fn apply_plan_with_options(
         };
         if preserving_wip {
             let git = GitLoc::Local(Path::new(path).to_path_buf());
-            if let Err(error) = git
-                .git_text(&["add", "-A"])
-                .and_then(|_| git.git_text(&["commit", "-m", "wip: preserved before prune"]))
-            {
+            // Refuse configured clean/process filters, which can execute programs
+            // while staging. `.thegn/` untracked state is disposable; tracked
+            // edits there are included by `add -u` above the explicit paths.
+            let filters =
+                git.git_text(&["config", "--get-regexp", r"^filter\..*\.(clean|process)$"]);
+            if filters.is_ok() {
+                out.skipped.push((
+                    path.clone(),
+                    "configured Git clean/process filters make WIP staging unsafe".into(),
+                ));
+                continue;
+            }
+            let staged = git
+                .git_text(&[
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "add",
+                    "-u",
+                ])
+                .and_then(|_| git.git_text(&["ls-files", "--others", "--exclude-standard"]))
+                .and_then(|files| {
+                    for file in files
+                        .lines()
+                        .filter(|file| *file != ".thegn" && !file.starts_with(".thegn/"))
+                    {
+                        git.git_text(&[
+                            "-c",
+                            "core.hooksPath=/dev/null",
+                            "-c",
+                            "core.fsmonitor=false",
+                            "add",
+                            "--",
+                            file,
+                        ])?;
+                    }
+                    Ok(String::new())
+                })
+                .and_then(|_| {
+                    git.git_text(&[
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "-c",
+                        "core.fsmonitor=false",
+                        "commit",
+                        "-m",
+                        "wip: preserved before prune",
+                    ])
+                });
+            if let Err(error) = staged {
                 out.skipped.push((
                     path.clone(),
                     format!("could not preserve dirty changes as WIP: {error}"),
+                ));
+                continue;
+            }
+            let expected_head = format!("refs/heads/{branch}");
+            let git = GitLoc::Local(Path::new(path).to_path_buf());
+            let head = git.git_text(&["symbolic-ref", "-q", "HEAD"]);
+            let new_tip = branch_tip(Path::new(path), branch);
+            let head_tip = git.git_text(&["rev-parse", "--verify", "HEAD"]);
+            let parent_line = new_tip
+                .as_ref()
+                .ok()
+                .and_then(Option::as_deref)
+                .and_then(|tip| {
+                    git.git_text(&["rev-list", "--parents", "-n", "1", tip])
+                        .ok()
+                });
+            let has_expected_parent = parent_line
+                .as_deref()
+                .is_some_and(|line| line.split_whitespace().nth(1) == planned_tip.as_deref());
+            let status = git.git_text(&["status", "--porcelain=v1", "--untracked-files=all"]);
+            if !matches!(head.as_deref(), Ok(head) if head == expected_head)
+                || new_tip.as_ref().ok().and_then(Option::as_deref) == planned_tip.as_deref()
+                || head_tip.as_ref().ok().and_then(|tip| {
+                    new_tip
+                        .as_ref()
+                        .ok()
+                        .and_then(Option::as_deref)
+                        .map(|new| tip == new)
+                }) != Some(true)
+                || !has_expected_parent
+                || common_git_dir(Path::new(path)).ok() != common_git_dir(root).ok()
+                || status
+                    .map(|s| wt_prune::status_dirty_path(&s).is_some())
+                    .unwrap_or(true)
+            {
+                out.skipped.push((
+                    path.clone(),
+                    "checkout changed or residual user changes remain after WIP commit".into(),
                 ));
                 continue;
             }
@@ -773,7 +1095,7 @@ fn apply_plan_with_options(
                 .push((path.clone(), "branch moved since planning".to_string()));
             continue;
         }
-        match remove(path, delete_branch_enabled) {
+        match remove(path, delete_branch_enabled && !preserving_wip) {
             Ok(()) => out.removed += 1,
             Err(_) if !Path::new(path).is_dir() => {
                 out.skipped.push((path.clone(), "missing".to_string()));
@@ -862,9 +1184,25 @@ mod tests {
             .unwrap();
         git(main.path(), &["switch", "main"]);
         git(main.path(), &["switch", "-c", "tg/polish"]);
+        git(
+            main.path(),
+            &[
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-m",
+                "polish starts from a distinct parent",
+            ],
+        );
         git(main.path(), &["cherry-pick", &feature_tip]);
         git(main.path(), &["switch", "main"]);
         git(main.path(), &["merge", "--no-ff", "-q", "tg/polish"]);
+        std::fs::write(main.path().join("same-change"), "target later edit\n").unwrap();
+        git(main.path(), &["add", "same-change"]);
+        git(
+            main.path(),
+            &["commit", "-q", "-m", "target diverges after integration"],
+        );
 
         assert_eq!(
             util::git_is_ancestor(main.path(), "tg/contained", "main"),
@@ -1222,11 +1560,17 @@ mod tests {
             false,
             &mut |p, d| {
                 seen.push((p.to_string(), d));
+                git(main.path(), &["worktree", "remove", "--force", p]);
                 Ok(())
             },
         );
         assert_eq!(out.removed, 1);
-        assert_eq!(seen, vec![(wt.to_str().unwrap().to_string(), true)]);
+        assert_eq!(seen, vec![(wt.to_str().unwrap().to_string(), false)]);
+        assert!(!wt.exists());
+        assert!(util::git_ok(
+            main.path(),
+            &["show-ref", "--verify", "refs/heads/tg/ok"]
+        ));
     }
 
     #[test]
@@ -1309,6 +1653,8 @@ mod tests {
         let main = repo();
         let wt = merged_lane(main.path(), "stale-wip");
         std::fs::write(wt.join("user-change"), "preserve me\n").unwrap();
+        std::fs::create_dir_all(wt.join(".thegn")).unwrap();
+        std::fs::write(wt.join(".thegn/runtime.json"), "disposable\n").unwrap();
         let path = wt.to_string_lossy().into_owned();
         let branch = "tg/stale-wip";
         let tip = branch_tip(&wt, branch).unwrap();
@@ -1332,23 +1678,29 @@ mod tests {
             false,
             true,
             &stale_wip,
-            false,
-            &mut |_, delete_branch| {
+            true,
+            &mut |path, delete_branch| {
                 deleted_branch = delete_branch;
+                git(main.path(), &["worktree", "remove", "--force", path]);
                 Ok(())
             },
         );
         assert_eq!(out.removed, 1);
         assert!(!deleted_branch);
-        assert_eq!(
-            GitLoc::Local(wt.clone())
-                .git_text(&["log", "-1", "--format=%s"])
-                .unwrap(),
-            "wip: preserved before prune"
-        );
+        assert!(!wt.exists());
         assert!(util::git_ok(
             main.path(),
             &["show-ref", "--verify", "refs/heads/tg/stale-wip"]
+        ));
+        assert_eq!(
+            GitLoc::Local(main.path().to_path_buf())
+                .git_text(&["show", "tg/stale-wip:user-change"])
+                .unwrap(),
+            "preserve me"
+        );
+        assert!(!util::git_ok(
+            main.path(),
+            &["cat-file", "-e", "tg/stale-wip:.thegn/runtime.json"]
         ));
     }
 
@@ -1376,6 +1728,37 @@ mod tests {
             },
         );
         assert!(!called && out.skipped.len() == 1);
+    }
+
+    #[test]
+    fn switched_checkout_is_not_committed_or_removed() {
+        let _state = crate::testenv::IsolatedState::new();
+        let main = repo();
+        let wt = merged_lane(main.path(), "switched");
+        let (plan, tips, branch) = one(main.path(), &wt, "switched");
+        git(&wt, &["switch", "-c", "tg/other-checkout"]);
+        let branch_of = HashMap::from([(wt.to_str().unwrap(), branch.as_str())]);
+        let mut called = false;
+        let out = apply_plan(
+            &plan,
+            &tips,
+            &branch_of,
+            &Config::default(),
+            "main",
+            main.path(),
+            &Db::open_memory().unwrap(),
+            false,
+            &mut |_, _| {
+                called = true;
+                Ok(())
+            },
+        );
+        assert!(!called && out.removed == 0);
+        assert!(out.skipped[0].1.contains("checkout identity changed"));
+        assert_eq!(
+            branch_tip(&wt, &branch).unwrap(),
+            tips[wt.to_str().unwrap()]
+        );
     }
 
     #[test]
@@ -1432,7 +1815,7 @@ mod tests {
             .find(|row| row.worktree == path)
             .unwrap();
 
-        remove_missing_row(&db, &row).unwrap();
+        remove_missing_row(&db, &row, &Config::default()).unwrap();
 
         assert!(
             !db.worktrees()
@@ -1445,6 +1828,55 @@ mod tests {
             main.path(),
             &["show-ref", "--verify", "refs/heads/tg/lane"]
         ));
+    }
+
+    #[test]
+    fn missing_row_cleanup_is_path_keyed_when_tab_names_are_shared() {
+        let main = repo();
+        let db = Db::open_memory().unwrap();
+        let repo_root = main.path().to_string_lossy().into_owned();
+        let parent = tempfile::tempdir().unwrap();
+        let a = parent
+            .path()
+            .join("missing-a")
+            .to_string_lossy()
+            .into_owned();
+        let b = parent
+            .path()
+            .join("missing-b")
+            .to_string_lossy()
+            .into_owned();
+        db.put_worktree("repo/shared", &repo_root, &a, "tg/a", None, None)
+            .unwrap();
+        db.put_worktree("repo/shared", &repo_root, &b, "tg/b", None, None)
+            .unwrap();
+        let row = db.worktree_record(&a).unwrap().unwrap();
+
+        remove_missing_row(&db, &row, &Config::default()).unwrap();
+
+        assert!(db.worktree_record(&a).unwrap().is_none());
+        assert!(db.worktree_record(&b).unwrap().is_some());
+    }
+
+    #[test]
+    fn missing_row_rebound_after_planning_is_retained() {
+        let main = repo();
+        let db = Db::open_memory().unwrap();
+        let repo_root = main.path().to_string_lossy().into_owned();
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent
+            .path()
+            .join("missing-rebound")
+            .to_string_lossy()
+            .into_owned();
+        db.put_worktree("repo/lane", &repo_root, &path, "tg/lane", None, None)
+            .unwrap();
+        let row = db.worktree_record(&path).unwrap().unwrap();
+        let provider = GitLoc::provider_db_string(&["sprite".into(), "exec".into()], &path);
+        db.set_worktree_location(&path, &provider).unwrap();
+
+        assert!(remove_missing_row(&db, &row, &Config::default()).is_err());
+        assert!(db.worktree_record(&path).unwrap().is_some());
     }
 
     #[test]
