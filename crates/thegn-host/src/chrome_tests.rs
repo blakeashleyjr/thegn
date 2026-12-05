@@ -22,7 +22,8 @@ fn panel_key_reference_blocks_render_only_on_help_or_an_empty_panel() {
     assert!(panel_reference_blocks_allowed(&empty));
 
     let rect = Rect { x: 0, y: 0, cols: 44, rows: 40 };
-    let model = layout_hint_model();
+    let mut model = layout_hint_model();
+    model.keyhints = vec![("Alt-n".into(), "next row".into())];
     let mut surface = Surface::new(44, 40);
     draw_panel(&mut surface, rect, &model, &content);
     let rendered = surface.screen_chars_to_string();
@@ -2069,7 +2070,8 @@ fn tab_layout_reports_hidden_counts_on_both_sides_of_active_window() {
         .map(|i| format!("long-tab-title-{i}"))
         .collect::<Vec<_>>();
     let chips = layout_tab_chips(&titles, 3, 24);
-    assert!(chips.iter().any(|chip| chip.text == "+6"));
+    assert!(chips.iter().any(|chip| chip.text == "‹3"));
+    assert!(chips.iter().any(|chip| chip.text == "3›"));
     assert!(chips.iter().any(|chip| chip.tab_index == Some(3)));
 }
 

@@ -1576,6 +1576,17 @@ mod tests {
         p.apply_offer_lookup_for_test(query, destination);
     }
 
+    fn cache_create_offer(p: &mut WorkspacePicker) {
+        let query = p.query.as_str().trim().to_string();
+        p.apply_offer_lookup_for_test(
+            query.clone(),
+            Some(OfferDestination::Create {
+                label: format!("+ create new repo \"{query}\" in /projects"),
+                input: format!("/projects/{query}"),
+            }),
+        );
+    }
+
     #[test]
     fn render_shows_broad_root_warning_above_repo_rows() {
         let mut p = picker(&["/code/repo"]);
@@ -1936,7 +1947,7 @@ mod tests {
     fn offer_is_last_after_non_exact_matches_but_hidden_for_exact_match() {
         let mut p = picker(&["/code/foo-tool"]);
         type_str(&mut p, "foo");
-        cache_offer(&mut p);
+        cache_create_offer(&mut p);
         assert_eq!(p.selectable_count(), 2);
         key(&mut p, KeyCode::DownArrow);
         assert!(matches!(key(&mut p, KeyCode::Enter), PickerOutcome::Manual(_)));
@@ -1949,7 +1960,7 @@ mod tests {
     fn selected_offer_survives_db_seed_merge_and_exact_match_removes_it() {
         let mut p = picker(&[]);
         type_str(&mut p, "foo");
-        cache_offer(&mut p);
+        cache_create_offer(&mut p);
         assert_eq!(p.selectable_count(), 1);
         let generation = p.generation;
         p.result_tx
