@@ -5384,27 +5384,14 @@ impl Default for PaletteConfig {
     }
 }
 
-/// `[panel]` — the right accordion panel.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Deserialize,
-    Serialize,
-    schemars::JsonSchema,
-    PartialEq,
-    Eq,
-    Default,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum PlainTerminalPanel {
-    /// Keep the panel hidden until the user opens it.
-    #[default]
-    Hidden,
-    /// Show the panel at its resting width.
-    Collapsed,
-    /// Show the panel at half width.
-    Shown,
+config_enum! {
+    /// `[panel] plain_terminal` controls a local UI default, so it is a file-only
+    /// setting; per-cwd explicit toggles remain runtime state.
+    pub enum PlainTerminalPanel: "panel plain_terminal" {
+        Hidden = "hidden",
+        Collapsed = "collapsed",
+        Shown = "shown",
+    } default = Hidden;
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]

@@ -631,19 +631,9 @@ pub fn build_panel(
     rows: usize,
     focused: bool,
 ) -> PanelFrame {
-    let fallback_ui;
-    let ui = if model.panel.repo_presence == super::RepoPresence::NotARepo
-        && ui.tab == PanelTab::Git
-    {
-        fallback_ui = {
-            let mut fallback = ui.clone();
-            fallback.fallback_from_git(false);
-            fallback
-        };
-        &fallback_ui
-    } else {
-        ui
-    };
+    // The loop applies the Git → Work fallback to its live `PanelUi` when a
+    // hydrated context changes. Keep rendering and hit targets derived from
+    // that same state; `PanelUi` is loop-owned and cannot be cloned here.
     if ui.width == crate::layout::PanelWidth::Full {
         if ui.open.is_git_family() {
             return super::gitfull::build_git_full(model, ui, cols, rows, focused);
@@ -2011,14 +2001,17 @@ mod tests {
             tab: PanelTab::Git,
             ..Default::default()
         };
+        ui.fallback_from_git(false);
+        assert_eq!(ui.tab, PanelTab::Work);
         let frame = build_panel(&model, &ui, 44, 30, true);
         let tabs: Vec<PanelTab> = frame.tab_spans.iter().map(|(_, tab)| *tab).collect();
         assert!(!tabs.contains(&PanelTab::Git));
         assert!(tabs.contains(&PanelTab::Work));
         assert!(tabs.contains(&PanelTab::System));
         assert!(tabs.contains(&PanelTab::Help));
-        ui.fallback_from_git(false);
-        assert_eq!(ui.tab, PanelTab::Work);
+        assert!(frame.rows.iter().any(|row| {
+            matches!(row.hit, Some(super::super::PanelHit::OpenSection(section)) if section.tab() == PanelTab::Work)
+        }));
     }
 
     #[test]

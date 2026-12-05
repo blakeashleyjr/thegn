@@ -2931,15 +2931,15 @@ pub fn draw_statusbar(surface: &mut Surface, rect: Rect, model: &FrameModel) {
     }
 }
 
+fn panel_reference_blocks_allowed(ui: &crate::panel::PanelUi) -> bool {
+    ui.tab == crate::panel::PanelTab::Help || ui.visible_section_count() == 0
+}
+
 /// Draw the right panel: the accordion frame (branch header zone, the
 /// numbered section rows with the open section's content), rendered
 /// row-by-row through the seg layer. `build_panel` is the single source of
 /// truth for placement; mouse hit-testing reuses the same pass via
 /// [`panel_hit_at`], so paint and clicks can never drift apart.
-fn panel_hints_allowed(ui: &crate::panel::PanelUi) -> bool {
-    ui.tab == crate::panel::PanelTab::Help || ui.visible_section_count() == 0
-}
-
 pub fn draw_panel(
     surface: &mut Surface,
     rect: Rect,
@@ -3017,8 +3017,8 @@ pub fn draw_panel(
     // over the NAVIGATE footer, which then stacks above it.
     let free = body.rows.saturating_sub(frame.rows.len());
     // Keep the reference blocks out of the way when a tab has real content.
-    let hints_allowed = panel_hints_allowed(ui);
-    let layout_pairs = if hints_allowed {
+    let reference_blocks_allowed = panel_reference_blocks_allowed(ui);
+    let layout_pairs = if reference_blocks_allowed {
         crate::panel::layout_hints::rows(model, rect.cols, free.saturating_sub(1))
     } else {
         Vec::new()
@@ -3046,7 +3046,9 @@ pub fn draw_panel(
     // NAVIGATE while the panel has focus, PANE / DRAWER / BAR KEYS otherwise
     // (`[panel] context_hints`). Chords the Layout block already shows are
     // skipped.
-    if hints_allowed && let Some(title) = crate::panel::context_hints::title(model) {
+    if let Some(title) = crate::panel::context_hints::title(model)
+        && (reference_blocks_allowed || title.trim() == "NAVIGATE")
+    {
         let avail = body.rows.saturating_sub(frame.rows.len() + layout_h);
         // `avail - 1` keeps a one-row gap between the last panel row and the
         // block, so `hint_h` (title + one row per tip) is always `< avail`.

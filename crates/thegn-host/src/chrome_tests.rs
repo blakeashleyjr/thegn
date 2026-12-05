@@ -5,21 +5,45 @@ use crate::panel::hints::panel_help_pairs;
 use crate::sidebar_view::{build_sidebar, draw_sidebar, hit_rows, row_at, scroll_to_reveal};
 
 #[test]
-fn panel_key_reference_blocks_are_limited_to_help_or_an_empty_panel() {
+fn panel_key_reference_blocks_render_only_on_help_or_an_empty_panel() {
     let content = crate::panel::PanelUi::default();
-    assert!(!panel_hints_allowed(&content));
+    assert!(!panel_reference_blocks_allowed(&content));
 
     let help = crate::panel::PanelUi {
         tab: crate::panel::PanelTab::Help,
         ..Default::default()
     };
-    assert!(panel_hints_allowed(&help));
+    assert!(panel_reference_blocks_allowed(&help));
 
     let empty = crate::panel::PanelUi {
         order: Vec::new(),
         ..Default::default()
     };
-    assert!(panel_hints_allowed(&empty));
+    assert!(panel_reference_blocks_allowed(&empty));
+
+    let rect = Rect { x: 0, y: 0, cols: 44, rows: 40 };
+    let model = layout_hint_model();
+    let mut surface = Surface::new(44, 40);
+    draw_panel(&mut surface, rect, &model, &content);
+    let rendered = surface.screen_chars_to_string();
+    assert!(rendered.contains("NAVIGATE"));
+    assert!(!rendered.contains("PANE KEYS"));
+    assert!(!rendered.contains("LAYOUT KEYS"));
+
+    let mut help_model = model.clone();
+    help_model.panel_focused = false;
+    help_model.center_focused = true;
+    let mut surface = Surface::new(44, 40);
+    draw_panel(&mut surface, rect, &help_model, &help);
+    let rendered = surface.screen_chars_to_string();
+    assert!(rendered.contains("PANE KEYS"));
+    assert!(rendered.contains("LAYOUT KEYS"));
+
+    let mut surface = Surface::new(44, 40);
+    draw_panel(&mut surface, rect, &help_model, &empty);
+    let rendered = surface.screen_chars_to_string();
+    assert!(rendered.contains("PANE KEYS"));
+    assert!(rendered.contains("LAYOUT KEYS"));
 }
 
 fn lines(s: &Surface) -> Vec<String> {
@@ -3829,8 +3853,12 @@ fn panel_shows_layout_keys_block_and_follows_a_rebind() {
     };
     let mut model = layout_hint_model();
     model.chord_hints.insert("zoom".into(), "Ctrl-q".into());
+    let ui = crate::panel::PanelUi {
+        tab: crate::panel::PanelTab::Help,
+        ..Default::default()
+    };
     let mut s = Surface::new(44, 30);
-    draw_panel(&mut s, rect, &model, &crate::panel::PanelUi::default());
+    draw_panel(&mut s, rect, &model, &ui);
     let text = s.screen_chars_to_string();
     assert!(text.contains("LAYOUT KEYS"), "title missing: {text:?}");
     assert!(
@@ -3858,8 +3886,12 @@ fn panel_shows_the_focused_panes_keys_below_content_and_skips_layout_dupes() {
         ("chord-zoom".to_string(), "zoom twice".to_string()),
         ("Alt-n".to_string(), "new pane here".to_string()),
     ];
+    let ui = crate::panel::PanelUi {
+        tab: crate::panel::PanelTab::Help,
+        ..Default::default()
+    };
     let mut s = Surface::new(44, 40);
-    draw_panel(&mut s, rect, &model, &crate::panel::PanelUi::default());
+    draw_panel(&mut s, rect, &model, &ui);
     let text = s.screen_chars_to_string();
     assert!(text.contains("PANE KEYS"), "title missing: {text:?}");
     assert!(text.contains("new pane here"), "pane key missing: {text:?}");
@@ -3871,7 +3903,7 @@ fn panel_shows_the_focused_panes_keys_below_content_and_skips_layout_dupes() {
 
     model.context_hints_off = true;
     let mut s = Surface::new(44, 40);
-    draw_panel(&mut s, rect, &model, &crate::panel::PanelUi::default());
+    draw_panel(&mut s, rect, &model, &ui);
     assert!(!s.screen_chars_to_string().contains("PANE KEYS"));
 }
 
