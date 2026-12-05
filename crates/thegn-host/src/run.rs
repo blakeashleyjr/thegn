@@ -13648,13 +13648,11 @@ async fn event_loop<T: Terminal>(
                     want_panel = plain_panel_visibility
                         .get(context)
                         .copied()
-                        .unwrap_or_else(|| {
-                            matches!(
-                                current_config.panel.plain_terminal,
-                                thegn_core::config::PlainTerminalPanel::Collapsed
-                                    | thegn_core::config::PlainTerminalPanel::Shown
-                            )
-                        });
+                        .unwrap_or(matches!(
+                            current_config.panel.plain_terminal,
+                            thegn_core::config::PlainTerminalPanel::Collapsed
+                                | thegn_core::config::PlainTerminalPanel::Shown
+                        ));
                     if !plain_panel_visibility.contains_key(context) {
                         panel_ui.width = match current_config.panel.plain_terminal {
                             thegn_core::config::PlainTerminalPanel::Shown => {

@@ -24,6 +24,7 @@ fn panel_key_reference_blocks_render_only_on_help_or_an_empty_panel() {
     let rect = Rect { x: 0, y: 0, cols: 44, rows: 40 };
     let mut model = layout_hint_model();
     model.keyhints = vec![("Alt-1".into(), "next tab".into()), ("Alt-n".into(), "next row".into())];
+    model.keyhints.push(("↵".to_string(), "open".to_string()));
     let mut surface = Surface::new(44, 40);
     draw_panel(&mut surface, rect, &model, &content);
     let rendered = surface.screen_chars_to_string();
