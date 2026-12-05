@@ -18632,10 +18632,11 @@ async fn event_loop<T: Terminal>(
                 if m.mouse_buttons.is_empty() {
                     let title = if tab_lift.is_none() && chrome.center_tabs.contains(mx, my) {
                         crate::chrome::center_tab_hover_title(&model, chrome.center_tabs, mx, my)
+                            .map(str::to_owned)
                     } else {
                         None
                     };
-                    if tab_hover.update(&mut model.status, title) {
+                    if tab_hover.update(&mut model.status, title.as_deref()) {
                         dirty = true;
                     }
                     mouse_left_down = left;

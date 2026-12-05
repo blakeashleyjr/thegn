@@ -1425,7 +1425,7 @@ pub(crate) fn center_tab_wheel_target(
 }
 
 /// Full title for an abbreviated tab chip under the pointer.
-pub fn center_tab_hover_title(model: &FrameModel, strip: Rect, x: usize, y: usize) -> Option<&str> {
+pub fn center_tab_hover_title(model: &FrameModel, strip: Rect, x: usize, _y: usize) -> Option<&str> {
     let chip = strip_chip_layout(model, strip).into_iter().find(|chip| {
         chip.tab_index
             .is_some_and(|_| x >= chip.x && x < chip.x + chip.width)
@@ -1827,7 +1827,6 @@ fn draw_center_tabs(surface: &mut Surface, strip: Rect, model: &FrameModel) {
         return;
     }
     let accent = theme_color(model.accent_or_default());
-    let dim = col(S::Dim);
     let bg = col(S::Bg0);
     let end = strip.x + strip.cols;
     fill(
