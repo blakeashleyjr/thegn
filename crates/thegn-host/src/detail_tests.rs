@@ -923,6 +923,7 @@ fn needs_you_enter_activates_a_dormant_pipeline_worktree_target() {
         group: Some("feat/pipeline".into()),
     };
     model.sidebar_rows.push(crate::sidebar::SidebarRow {
+        folder_gone: false,
         worktree_path: Some(path.into()),
         tab_target: Some(target.clone()),
         ..crate::sidebar::SidebarRow::base(

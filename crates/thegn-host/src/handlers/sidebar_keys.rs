@@ -1739,6 +1739,7 @@ mod tests {
                 env_degraded: false,
                 sandbox_profile: None,
                 external: false,
+                folder_gone: false,
             }],
             ..FrameModel::default()
         };
@@ -1975,6 +1976,7 @@ mod tests {
                     env_degraded: false,
                     sandbox_profile: None,
                     external: false,
+                    folder_gone: false,
                 })
                 .collect(),
             ..Default::default()
@@ -2128,6 +2130,7 @@ mod tests {
 
         let mut model = FrameModel {
             sidebar_rows: vec![SidebarRow {
+                folder_gone: false,
                 worktree_path: Some("/repos/app".into()),
                 pin_key: "app".into(),
                 ..SidebarRow::base(RowKind::Workspace, 0, "app", "app")
@@ -2168,6 +2171,7 @@ mod tests {
 
         let mut model = FrameModel {
             sidebar_rows: vec![SidebarRow {
+                folder_gone: false,
                 worktree_path: Some("/repos/app-feature".into()),
                 pin_key: "app-feature".into(),
                 ..SidebarRow::base(RowKind::Worktree, 1, "feature", "app")
@@ -2206,11 +2210,13 @@ mod tests {
             )],
             sidebar_rows: vec![
                 SidebarRow {
+                    folder_gone: false,
                     worktree_path: Some("/repos/app".into()),
                     pin_key: "app".into(),
                     ..SidebarRow::base(RowKind::Workspace, 0, "app", "app")
                 },
                 SidebarRow {
+                    folder_gone: false,
                     worktree_path: Some("/repos/app-pipeline".into()),
                     pin_key: "app/app-pipeline".into(),
                     branch: Some("feature".into()),

@@ -169,6 +169,7 @@ mod tests {
         let model = FrameModel {
             active_sandbox_backend: "devcontainer".into(),
             sidebar_rows: vec![crate::sidebar::SidebarRow {
+                folder_gone: false,
                 active: true,
                 devcontainer_status: Some(status.into()),
                 ..crate::sidebar::SidebarRow::base(

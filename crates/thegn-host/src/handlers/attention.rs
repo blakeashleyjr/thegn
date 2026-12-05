@@ -678,6 +678,7 @@ mod tests {
         }
         for (i, p) in ["/wt/b", "/wt/c", "/wt/d"].iter().enumerate() {
             model.sidebar_rows.push(SidebarRow {
+                folder_gone: false,
                 worktree_path: Some((*p).into()),
                 tab_target: Some(RowTarget::Tab(i, 0)),
                 ..SidebarRow::base(RowKind::Worktree, 1, &p[4..], "app")
@@ -769,6 +770,7 @@ mod tests {
         let mut model = two_repo_model();
         // Mark `/wt/mine` as the focused row.
         model.sidebar_rows.push(crate::sidebar::SidebarRow {
+            folder_gone: false,
             active: true,
             worktree_path: Some("/wt/mine".into()),
             ..crate::sidebar::SidebarRow::base(crate::sidebar::RowKind::Worktree, 1, "mine", "app")

@@ -44,8 +44,9 @@ live rendering: same folders, sort order, pin behavior, and gutter alignment.
 
 ### Requirement: Missing local worktree folders remain recoverable
 
-Sidebar hydration SHALL retain a local worktree registry row when its folder is
-absent and Git no longer lists it, and SHALL render a dimmed `folder gone`
+Sidebar hydration SHALL retain a local worktree registry row when its checkout
+is absent and Git no longer lists it, and SHALL also mark a `.git`-less remnant
+as gone even when Git still has a stale registration. It SHALL render a dimmed `folder gone`
 badge after normal worktrees in that workspace. The check SHALL run during
 background hydration; rendering SHALL NOT perform filesystem I/O. Rows whose
 location or effective environment is remote SHALL never be marked gone by a

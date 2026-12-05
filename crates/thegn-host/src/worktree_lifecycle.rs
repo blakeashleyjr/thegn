@@ -3429,6 +3429,7 @@ mod tests {
                 sandbox_profile: None,
                 env_degraded: false,
                 external: false,
+                folder_gone: false,
             }],
             ..Default::default()
         };

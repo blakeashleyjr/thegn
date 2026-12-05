@@ -2078,8 +2078,8 @@ fn prune_keeps_a_git_listed_group_whose_dir_is_gone() {
         "the git-listed registry row must NOT be deleted"
     );
     assert!(
-        !rows.iter().any(|w| w.worktree == ghost_s),
-        "the row git never listed is still reaped"
+        rows.iter().any(|w| w.worktree == ghost_s),
+        "session cleanup preserves the registry row for sidebar Forget"
     );
 
     drop(_env);
@@ -2237,7 +2237,7 @@ fn db_worktree_list_marks_a_missing_local_registry_row_git_no_longer_lists() {
         crate::testenv::EnvVarGuard::set(&[("XDG_STATE_HOME", state_home.to_str().unwrap())]);
     let listed = db_worktree_list(&db, &thegn_core::config::Config::default());
     assert_eq!(listed.len(), 1);
-    assert!(listed[0].branch.ends_with(" [folder gone]"));
+    assert!(listed[0].folder_gone);
     assert_eq!(db.worktrees().unwrap().len(), 1);
 
     let _ = std::fs::remove_dir_all(&base); // best-effort: test cleanup: scratch removal must never fail the test
@@ -2261,6 +2261,7 @@ fn db_worktree_list_keeps_a_remnant_row_git_still_lists() {
     let listed = db_worktree_list(&db, &thegn_core::config::Config::default());
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].path, far_s);
+    assert!(listed[0].folder_gone, "a .git-less remnant is not a live checkout");
     assert_eq!(db.worktrees().unwrap().len(), 1);
 }
 
@@ -2523,6 +2524,7 @@ fn db_wt(slug: &str, repo_path: &str) -> crate::sidebar::DbWorktree {
         env_degraded: false,
         sandbox_profile: None,
         external: false,
+        folder_gone: false,
     }
 }
 

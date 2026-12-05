@@ -77,9 +77,10 @@ the count before hiding the marker, and the token is never painted in rail
 mode.
 
 A local worktree removed outside the running TUI stays visible with a dim
-`folder gone` badge when its folder is absent and Git no longer lists it. The
-row appears after the other worktrees in its repo so its stale registry entry
-is easy to identify. Remote worktrees are not judged by a local path check.
+`folder gone` badge when its checkout is absent and Git no longer lists it. A
+leftover directory without a `.git` checkout marker is also marked gone. The row
+appears after the other worktrees in its repo so its stale registry entry is
+easy to identify. Remote worktrees are not judged by a local path check.
 
 ## Navigate
 

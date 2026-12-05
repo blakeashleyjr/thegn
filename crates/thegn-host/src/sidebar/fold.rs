@@ -144,6 +144,7 @@ pub(crate) fn push_batch_group(
     let holds_active = members.iter().any(|m| m.active);
     let open = view.batch_open.contains(&pin_key) || holds_active;
     rows.push(SidebarRow {
+        folder_gone: false,
         pin_key,
         collapsed: !open,
         visible: !parent_collapsed,
@@ -366,6 +367,7 @@ pub(crate) fn apply_row_limits(rows: &mut Vec<SidebarRow>, view: &ViewState) {
         rows.insert(
             at,
             SidebarRow {
+                folder_gone: false,
                 pin_key: crate::sidebar::show_more_key(&key),
                 collapsed: !open,
                 child_count: hidden,
@@ -386,6 +388,7 @@ mod tests {
 
     fn wt(label: &str) -> SidebarRow {
         SidebarRow {
+            folder_gone: false,
             pin_key: format!("app/{label}"),
             ..SidebarRow::base(RowKind::Worktree, 1, label, "app")
         }
