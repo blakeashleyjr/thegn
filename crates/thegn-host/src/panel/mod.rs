@@ -48,6 +48,15 @@ pub enum UpstreamRead {
     Unavailable,
 }
 
+/// Whether this panel's location is a git work tree, outside git, or could not
+/// be classified. Read failures after `Repository` remain visible as unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RepoPresence {
+    #[default]
+    Repository,
+    NotARepo,
+}
+
 /// Zone membership shown in the panel header.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ZoneChip {
@@ -109,6 +118,24 @@ impl PanelTab {
         match self {
             PanelTab::Git => PanelTab::Help,
             PanelTab::Work => PanelTab::Git,
+            PanelTab::System => PanelTab::Work,
+            PanelTab::Help => PanelTab::System,
+        }
+    }
+
+    /// Next tab when Git is unavailable for the focused context.
+    pub fn next_without_git(self) -> PanelTab {
+        match self {
+            PanelTab::Git | PanelTab::Work => PanelTab::System,
+            PanelTab::System => PanelTab::Help,
+            PanelTab::Help => PanelTab::Work,
+        }
+    }
+
+    /// Previous tab when Git is unavailable for the focused context.
+    pub fn prev_without_git(self) -> PanelTab {
+        match self {
+            PanelTab::Git | PanelTab::Work => PanelTab::Help,
             PanelTab::System => PanelTab::Work,
             PanelTab::Help => PanelTab::System,
         }
@@ -731,6 +758,9 @@ pub(crate) enum PendingRead {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PanelData {
+    /// Local cwd classification from hydration. Git read errors inside a repo
+    /// remain represented by the per-field unavailable flags below.
+    pub repo_presence: RepoPresence,
     pub branch: String,
     pub files: Vec<DiffFile>,
     /// `Some` when a PR exists; `None` otherwise (see `pr_note`).
@@ -1544,6 +1574,13 @@ impl PanelUi {
         self.scroll = 0;
         self.ensure_open_valid();
         self.recall_width();
+    }
+
+    /// Keep a remembered Git tab usable when the active context has no repo.
+    pub fn fallback_from_git(&mut self, git_available: bool) {
+        if !git_available && self.tab == PanelTab::Git {
+            self.switch_tab(PanelTab::Work);
+        }
     }
 
     /// Record the current width as the open section's preference (called on

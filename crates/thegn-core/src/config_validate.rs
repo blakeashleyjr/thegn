@@ -2256,9 +2256,11 @@ mod tests {
         // a new enum, so the definition count stays 112.)
         // 112 → 113 (THE-2970): `[merge.strategies]` strategy (MergeStrategyKind)
         // — pure append-only conflict resolution for configured paths.
+        // 113 → 114: `[panel] plain_terminal` (PlainTerminalPanel) — the local
+        // terminal panel default; explicit visibility is persisted per cwd.
         assert_eq!(
             defs.len(),
-            113,
+            114,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );

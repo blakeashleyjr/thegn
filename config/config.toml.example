@@ -2603,6 +2603,10 @@ visible = true
 # as aliases for "pr" and "jobs".
 # Unknown keys are ignored; reloads apply live.
 [panel]
+# Plain terminal (outside a Git work tree): "hidden" keeps the panel closed,
+# "collapsed" shows it at its resting width, and "shown" opens it at half width.
+# An explicit panel toggle takes precedence for that terminal context.
+# plain_terminal = "hidden"
 # sections = ["changes", "pr", "files", "tests", "telemetry", "keys"]
 # When Esc returns focus to the center terminal from any chrome zone (sidebar,
 # panel, a bar, the drawer), snap the right panel back to its default width and

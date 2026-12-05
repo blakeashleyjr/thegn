@@ -350,6 +350,10 @@ panel.collapse_on_escape
 panel.context_hints
 panel.half_ratio
 panel.layout_hints
+# panel.plain_terminal is a local UI default. The explicit per-cwd preference
+# is persisted by the panel toggle, so inheriting this through the environment
+# would override a user's runtime choice.
+panel.plain_terminal
 panel.sections
 panel.width
 pins.args

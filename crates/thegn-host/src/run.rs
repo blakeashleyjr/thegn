@@ -7411,6 +7411,14 @@ async fn event_loop<T: Terminal>(
     let mut first_frame_logged = false;
     let mut want_sidebar = true;
     let mut want_panel = true;
+    // Plain-terminal visibility is context-local for this UI lifetime. An
+    // explicit toggle wins over the config default when returning to a cwd.
+    let mut plain_panel_visibility = std::collections::HashMap::<std::path::PathBuf, bool>::new();
+    let mut panel_context: Option<std::path::PathBuf> = None;
+    let mut last_repo_panel_tab = crate::panel::PanelTab::default();
+    let mut panel_context_is_plain = false;
+    let mut panel_before_plain = true;
+    let mut panel_width_before_plain = crate::layout::PanelWidth::Normal;
     // An explicit un-hide on a small screen overrides the panel's auto-hide
     // threshold (readable width up to nearly full screen); cleared on hide.
     let mut panel_forced = false;
@@ -7830,6 +7838,14 @@ async fn event_loop<T: Terminal>(
                     }
                 }
                 _ => {}
+            }
+        }
+        for (path, value) in db.ui_state_in_scope("panel.plain").unwrap_or_default() {
+            if value == "0" || value == "1" {
+                plain_panel_visibility.insert(
+                    std::path::PathBuf::from(path),
+                    value == "1",
+                );
             }
         }
         // Restore collapsed directories in the Files tree.
@@ -13617,6 +13633,55 @@ async fn event_loop<T: Terminal>(
             model.ctrl_digits_reportable = ctrl_digits_reportable;
             model.notification_delivery = notification_delivery;
             model.notification_delivery_configured = notification_delivery_configured;
+            let active_context = active_cwd(&session);
+            let panel_visibility_before_hydration = want_panel;
+            let plain_context = model.panel.repo_presence == crate::panel::RepoPresence::NotARepo;
+            if plain_context {
+                if !panel_context_is_plain {
+                    last_repo_panel_tab = panel_ui.tab;
+                    panel_before_plain = want_panel;
+                    panel_width_before_plain = panel_ui.width;
+                }
+                if let Some(context) = active_context.as_ref()
+                    && panel_context.as_ref() != Some(context)
+                {
+                    want_panel = plain_panel_visibility
+                        .get(context)
+                        .copied()
+                        .unwrap_or_else(|| {
+                            matches!(
+                                current_config.panel.plain_terminal,
+                                thegn_core::config::PlainTerminalPanel::Collapsed
+                                    | thegn_core::config::PlainTerminalPanel::Shown
+                            )
+                        });
+                    if !plain_panel_visibility.contains_key(context) {
+                        panel_ui.width = match current_config.panel.plain_terminal {
+                            thegn_core::config::PlainTerminalPanel::Shown => {
+                                crate::layout::PanelWidth::Half
+                            }
+                            thegn_core::config::PlainTerminalPanel::Hidden
+                            | thegn_core::config::PlainTerminalPanel::Collapsed => {
+                                crate::layout::PanelWidth::Normal
+                            }
+                        };
+                    }
+                    panel_context = Some(context.clone());
+                }
+                panel_ui.fallback_from_git(false);
+            } else {
+                if panel_context_is_plain {
+                    want_panel = panel_before_plain;
+                    panel_ui.width = panel_width_before_plain;
+                    panel_ui.switch_tab(last_repo_panel_tab);
+                }
+                panel_context = active_context;
+            }
+            panel_context_is_plain = plain_context;
+            if panel_visibility_before_hydration != want_panel {
+                chrome = recompute_chrome!();
+                need_relayout = true;
+            }
             let active = active_tab_path(&session);
             let print = crate::diff_watch::current_print(&active);
             if submodule_merged_for.as_deref() != Some(active.as_path()) {
@@ -24574,7 +24639,14 @@ async fn event_loop<T: Terminal>(
                     && k.modifiers.is_empty()
                     && k.key == KeyCode::Tab
                 {
-                    panel_ui.switch_tab(panel_ui.tab.next());
+                    let next_tab = if model.panel.repo_presence
+                        == crate::panel::RepoPresence::NotARepo
+                    {
+                        panel_ui.tab.next_without_git()
+                    } else {
+                        panel_ui.tab.next()
+                    };
+                    panel_ui.switch_tab(next_tab);
                     persist_panel_state(&panel_ui);
                     dirty = true;
                     continue;
@@ -24761,7 +24833,14 @@ async fn event_loop<T: Terminal>(
                     && k.modifiers == Modifiers::SHIFT
                     && k.key == KeyCode::Tab
                 {
-                    panel_ui.switch_tab(panel_ui.tab.prev());
+                    let previous_tab = if model.panel.repo_presence
+                        == crate::panel::RepoPresence::NotARepo
+                    {
+                        panel_ui.tab.prev_without_git()
+                    } else {
+                        panel_ui.tab.prev()
+                    };
+                    panel_ui.switch_tab(previous_tab);
                     persist_panel_state(&panel_ui);
                     dirty = true;
                     continue;
@@ -28722,6 +28801,15 @@ async fn event_loop<T: Terminal>(
                                 } else {
                                     want_panel = true;
                                     panel_forced = cols < layout::PANEL_MIN_COLS;
+                                }
+                                if panel_context_is_plain
+                                    && let Some(context) = active_cwd(&session)
+                                {
+                                    plain_panel_visibility.insert(context.clone(), want_panel);
+                                    crate::panel_util::persist_plain_panel_visibility(
+                                        &context,
+                                        want_panel,
+                                    );
                                 }
                                 chrome = recompute_chrome!();
                                 if !want_panel && focus.panel() {
