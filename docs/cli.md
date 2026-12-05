@@ -177,7 +177,7 @@ and `notes`.
 ```sh
 wt=$(thegn wt new fix-parser --repo ~/code/app)   # prints the path only
 cd "$wt"
-thegn wt rm fix-parser --force                    # teardown + git + DB
+thegn wt rm fix-parser --yes                      # teardown + git + DB
 ```
 
 `wt new` reuses the TUI wizard's pipeline (branch naming templates, base
@@ -191,11 +191,16 @@ Inspect it with `thegn sandbox profile show`; change it with
 `thegn sandbox profile set <standard|sealed>` or remove the override with
 `thegn sandbox profile clear` to inherit again. Each profile command accepts
 `--worktree <path>`.
-`wt rm` runs provider/sandbox teardown synchronously and refuses to delete
-when it cannot confirm the sandbox is gone (it names the sandbox and the two
-ways out; see the environments help page), then
-`git worktree remove`, then cleans every DB row (including tab groups, so a
-removed worktree is never resurrected at the next launch).
+`wt rm` runs provider/sandbox teardown synchronously. `--yes` skips only the
+confirmation prompt; a failed sandbox pull still refuses removal and keeps the
+sandbox and worktree row. `--discard-sandbox` permits losing unpulled or
+uncommitted sandbox work and prompts with the sandbox name unless paired with
+`--yes`. Deprecated `--force` aliases `--yes --discard-sandbox` and warns on
+stderr. The combined flags keep the legacy forced-removal behavior for
+blocking hooks and offline remote branch resolution. A provider-confirmed
+not-found sandbox is reported as already gone and does not block removal. Git
+removes the worktree before the command cleans every DB row, including tab
+groups, so a removed worktree is never resurrected at the next launch.
 
 ### `wt prune`
 

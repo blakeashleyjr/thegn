@@ -170,7 +170,13 @@ pub enum Action {
         /// Also delete the branch (`git branch -D`).
         #[arg(long)]
         delete_branch: bool,
-        /// Skip the confirmation prompt (teardown still runs). A provider sandbox's commits are still pulled first; with --force it is destroyed even when that pull fails or it has uncommitted changes.
+        /// Skip the confirmation prompt only. A provider sandbox is kept if its pull fails.
+        #[arg(short = 'y', long, conflicts_with = "force")]
+        yes: bool,
+        /// Allow destroying a provider sandbox when its pull fails or it has uncommitted changes.
+        #[arg(long)]
+        discard_sandbox: bool,
+        /// Deprecated: same as --yes --discard-sandbox.
         #[arg(long)]
         force: bool,
     },
@@ -262,8 +268,24 @@ pub fn run_with_config(cfg: &Config, action: Action, config_path: &std::path::Pa
         Action::Rm {
             target,
             delete_branch,
+            yes,
+            discard_sandbox,
             force,
-        } => rm(cfg, &target, delete_branch, force),
+        } => {
+            if force {
+                eprintln!("{}", rm_force_warning());
+            }
+            let (yes, discard_sandbox, legacy_force) =
+                rm_action_policy(yes, discard_sandbox, force);
+            rm(
+                cfg,
+                &target,
+                delete_branch,
+                yes,
+                discard_sandbox,
+                legacy_force,
+            )
+        }
         Action::Diff(a) => {
             super::diff::run(cfg, a.target.worktree, a.base, a.stat, a.file, a.structural)
         }
@@ -278,6 +300,18 @@ pub fn run_with_config(cfg: &Config, action: Action, config_path: &std::path::Pa
         Action::Prune(a) => super::wt_prune::run(cfg, a),
         Action::Reopen { path } => reopen(&path),
     }
+}
+
+fn rm_action_policy(yes: bool, discard_sandbox: bool, force: bool) -> (bool, bool, bool) {
+    (
+        yes || force,
+        discard_sandbox || force,
+        force || (yes && discard_sandbox),
+    )
+}
+
+fn rm_force_warning() -> &'static str {
+    "warning: wt rm --force is deprecated; use --yes --discard-sandbox"
 }
 
 /// `wt new` — the TUI wizard's creation pipeline (wizard.rs `run_worker`)
@@ -1623,8 +1657,15 @@ fn branch_for_delete(
 
 /// `wt rm` — the TUI's `delete_groups` pipeline, synchronous: resolve →
 /// confirm → provider/sandbox teardown → `git worktree remove` → DB cleanup.
-pub(super) fn rm(cfg: &Config, target: &str, delete_branch: bool, force: bool) -> Result<()> {
-    rm_with(cfg, target, delete_branch, force, true)
+pub(super) fn rm(
+    cfg: &Config,
+    target: &str,
+    delete_branch: bool,
+    yes: bool,
+    discard_sandbox: bool,
+    legacy_force: bool,
+) -> Result<()> {
+    rm_with(cfg, target, delete_branch, yes, discard_sandbox, legacy_force, true)
 }
 
 fn should_observe_remote_rows(force: bool, local_hit: bool) -> bool {
@@ -1650,7 +1691,9 @@ pub(super) fn rm_with(
     cfg: &Config,
     target: &str,
     mut delete_branch: bool,
-    force: bool,
+    yes: bool,
+    discard_sandbox: bool,
+    legacy_force: bool,
     announce: bool,
 ) -> Result<()> {
     let db = Db::open()?;
@@ -1658,7 +1701,7 @@ pub(super) fn rm_with(
 
     // Resolve by exact path first, then by Git's current worktree snapshot.
     // `WorktreeRow.branch` is creation metadata; it selects a remote target only
-    // under `--force`, when a live branch read is deliberately skipped.
+    // under legacy `--force`, when a live branch read is deliberately skipped.
     let target_path = std::fs::canonicalize(target)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| target.to_string());
@@ -1724,7 +1767,7 @@ pub(super) fn rm_with(
             !is_remote(row)
                 && observations.get(&row.worktree).and_then(|o| o.branch()) == Some(target)
         });
-    if should_observe_remote_rows(force, local_hit) && !remote_rows.is_empty() {
+    if should_observe_remote_rows(legacy_force, local_hit) && !remote_rows.is_empty() {
         observations.extend(crate::worktree_snapshot::observe_rows(
             &*crate::git_handle::get(),
             &remote_rows,
@@ -1746,7 +1789,7 @@ pub(super) fn rm_with(
                     target,
                     &prefixed_target,
                     live_branch(row).as_deref(),
-                    force && is_remote(row),
+                    legacy_force && is_remote(row),
                 )
             })
             .collect();
@@ -1867,24 +1910,66 @@ pub(super) fn rm_with(
     if root_s == path {
         anyhow::bail!("refusing to remove the main worktree: {path}");
     }
-    if !force {
+    if !yes {
+        let prompted_binding = if discard_sandbox {
+            let binding = match crate::provider_git::bound_offline(cfg, &path) {
+                Ok(crate::provider_git::OfflineBinding::Bound { sandbox }) => Some(sandbox),
+                Ok(crate::provider_git::OfflineBinding::Unbound) => None,
+                Ok(crate::provider_git::OfflineBinding::BoundUnknown) => anyhow::bail!(
+                    "cannot name the provider sandbox for {path}; pass --yes to confirm its discard"
+                ),
+                Err(error) => anyhow::bail!(
+                    "cannot resolve the provider sandbox for {path} ({error:#}); pass --yes to confirm its discard"
+                ),
+            };
+            Some(binding)
+        } else {
+            None
+        };
+        let sandbox_loss = prompted_binding
+            .as_ref()
+            .and_then(Option::as_deref)
+            .map(|name| {
+                format!(
+                    "; discard sandbox {name} and lose any unpulled commits or uncommitted changes"
+                )
+            })
+            .unwrap_or_default();
         let prompt = format!(
-            "remove worktree {path} (branch {branch}{})?",
+            "remove worktree {path} (branch {branch}{}){}?",
             if delete_branch {
                 ", branch deleted"
             } else {
                 ""
-            }
+            },
+            sandbox_loss
         );
         // Without a TTY there's no way to answer the prompt — refuse (non-zero)
         // rather than silently no-op on a piped/scripted invocation that forgot
-        // --force; an interactive decline is a clean abort.
+        // --yes; an interactive decline is a clean abort.
         if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            anyhow::bail!("{prompt} refusing without a TTY — pass --force to confirm");
+            anyhow::bail!("{prompt} refusing without a TTY — pass --yes to confirm");
         }
         if !super::confirm(&prompt) {
             outln!("aborted");
             return Ok(());
+        }
+        if let Some(expected) = prompted_binding {
+            let current = match crate::provider_git::bound_offline(cfg, &path) {
+                Ok(crate::provider_git::OfflineBinding::Bound { sandbox }) => Some(sandbox),
+                Ok(crate::provider_git::OfflineBinding::Unbound) => None,
+                Ok(crate::provider_git::OfflineBinding::BoundUnknown) => anyhow::bail!(
+                    "provider sandbox binding changed after confirmation; refusing removal"
+                ),
+                Err(error) => anyhow::bail!(
+                    "cannot verify the provider sandbox binding after confirmation ({error:#}); refusing removal"
+                ),
+            };
+            if current != expected {
+                anyhow::bail!(
+                    "provider sandbox binding changed after confirmation; refusing removal"
+                );
+            }
         }
     }
 
@@ -1892,10 +1977,10 @@ pub(super) fn rm_with(
     // also namespaces their persisted context, so a basename fallback must
     // not stand in for the DB-assigned identity when the slug store is broken.
     let workspace = removal_workspace_slug(&db, &root)?;
-    // Keep the CLI and TUI on the same transaction. This is synchronous so a
-    // CLI exit cannot orphan provider resources, while `--force` selects the
-    // explicit non-blocking hook policy.
-    let (removed, message) = crate::worktree_lifecycle::destroy_one(
+    // `--yes` controls only confirmation. Legacy `--force` retains its former
+    // hook policy while sandbox loss requires the explicit discard choice.
+    let mode = crate::worktree_lifecycle::mode_for_user(legacy_force, false);
+    let (removed, message) = crate::worktree_lifecycle::destroy_one_with_loss(
         cfg,
         &root,
         std::path::Path::new(&path),
@@ -1903,11 +1988,13 @@ pub(super) fn rm_with(
         &workspace,
         false,
         delete_branch,
-        crate::worktree_lifecycle::mode_for_user(force, false),
+        mode,
+        discard_sandbox,
         Some(&db),
     );
     if !removed {
-        anyhow::bail!("{message}; retry with --force");
+        let recovery = rm_recovery_suffix(&message, yes, discard_sandbox);
+        anyhow::bail!("{message}{recovery}");
     }
 
     // DB cleanup (best-effort: the DB is a cache; git above was the truth).
@@ -1923,9 +2010,40 @@ pub(super) fn rm_with(
     let _ = db.delete_tab_groups_for_worktree(&root_s, &path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
 
     if announce {
-        outln!("removed {path}");
+        outln!("{}", rm_success_line(&path, &message));
     }
     Ok(())
+}
+
+fn rm_recovery_suffix(message: &str, yes: bool, discard_sandbox: bool) -> String {
+    if discard_sandbox || !rm_refusal_needs_discard(message) {
+        return String::new();
+    }
+    if yes {
+        "; to accept sandbox loss, retry with --discard-sandbox".to_string()
+    } else {
+        "; to accept sandbox loss, retry with --discard-sandbox and confirm, or pass --yes --discard-sandbox".to_string()
+    }
+}
+
+fn rm_success_line(path: &str, teardown_message: &str) -> String {
+    if teardown_message.contains("already gone") {
+        let details = teardown_message
+            .strip_prefix("removed; ")
+            .unwrap_or(teardown_message);
+        format!("removed {path}; {details}")
+    } else {
+        format!("removed {path}")
+    }
+}
+
+fn rm_refusal_needs_discard(message: &str) -> bool {
+    message.contains("sandbox")
+        && (message.contains("pull")
+            || message.contains("uncommitted")
+            || message.contains("dirty-state")
+            || message.contains("cleanliness")
+            || message.contains("cannot tell whether"))
 }
 
 fn removal_workspace_slug(db: &Db, root: &std::path::Path) -> Result<String> {
@@ -1995,6 +2113,38 @@ mod dev_env_daemon_tests {
 #[cfg(test)]
 mod rm_tests {
     use super::*;
+
+    #[test]
+    fn rm_recovery_advice_preserves_the_refusal_and_matches_the_flags() {
+        let refusal = "could not pull sandbox sandbox-a; nothing was destroyed";
+        assert_eq!(
+            rm_recovery_suffix(refusal, true, false),
+            "; to accept sandbox loss, retry with --discard-sandbox"
+        );
+        assert_eq!(
+            rm_recovery_suffix(refusal, false, false),
+            "; to accept sandbox loss, retry with --discard-sandbox and confirm, or pass --yes --discard-sandbox"
+        );
+        assert!(rm_recovery_suffix("pre-destroy hook failed", true, false).is_empty());
+        assert!(rm_recovery_suffix(refusal, true, true).is_empty());
+    }
+
+    #[test]
+    fn rm_force_alias_preserves_legacy_forced_removal_behavior() {
+        assert_eq!(rm_action_policy(true, false, false), (true, false, false));
+        assert_eq!(rm_action_policy(true, true, false), (true, true, true));
+        assert_eq!(rm_action_policy(false, false, true), (true, true, true));
+        assert!(rm_force_warning().contains("--yes --discard-sandbox"));
+    }
+
+    #[test]
+    fn rm_success_reports_provider_confirmed_absence() {
+        assert_eq!(
+            rm_success_line("/wt/a", "removed; sandbox sprite-a is already gone; nothing was lost"),
+            "removed /wt/a; sandbox sprite-a is already gone; nothing was lost"
+        );
+        assert_eq!(rm_success_line("/wt/a", "removed"), "removed /wt/a");
+    }
 
     #[test]
     fn removal_identity_fails_closed_when_slug_store_is_unavailable() {

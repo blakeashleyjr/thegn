@@ -897,12 +897,12 @@ Latency and throughput are measured and printed, not held to fixed budgets.
 
 Every command that would destroy, recycle or release a provider sandbox first
 pulls its commits home, and refuses when the pull fails or the sandbox holds
-uncommitted or untracked paths (any `git status --porcelain` line). Force skips
-only the refusal and says what is lost.
+uncommitted or untracked paths (any `git status --porcelain` line). Each command
+documents its explicit loss override.
 
 | command                         | behaviour                                                                                                                                                                                              | instead                                                                      |
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------- |
-| `wt rm`, TUI delete             | pulls first; refuses on a failed pull or a dirty sandbox. `--force` (and the TUI force delete) destroys anyway. With `--delete-branch`, a branch that received sandbox commits is kept, with a warning | commit inside the sandbox and retry, or `--force`                            |
+| `wt rm`, TUI delete             | pulls first; refuses on a failed pull or a dirty sandbox. `wt rm --yes` skips only the prompt; `--discard-sandbox` allows loss after an explicit confirmation, and deprecated `--force` aliases both. TUI force delete retains its existing behavior. With `--delete-branch`, a branch that received sandbox commits is kept, with a warning | commit inside the sandbox and retry, or `wt rm --yes --discard-sandbox`    |
 | `env down`                      | refuses a dirty sandbox or a failed pull: `could not pull back from sandbox <id>: ...; nothing was destroyed. Re-run with --force to destroy anyway`. `--stop` never refuses                           | `env down --force`, or `env down --stop` to park it                          |
 | `env deprovision <id>`          | never destroys a sandbox bound to a registered worktree; `--all` skips those and refuses when a binding cannot be resolved                                                                             | `env down --worktree <wt>` or `wt rm <wt>` first                             |
 | `env rm`                        | refuses while a registered worktree resolves to that env with a provider sandbox                                                                                                                       | `env down --worktree <wt>`, `wt rm <wt>`, or `env set <env> --worktree <wt>` |

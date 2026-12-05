@@ -325,7 +325,7 @@ resolution above.
 ```sh
 wt=$(thegn wt new fix-parser --repo ~/code/app)   # prints the path only
 cd "$wt"
-thegn wt rm fix-parser --force                    # teardown + git + DB
+thegn wt rm fix-parser --yes                      # teardown + git + DB
 ```
 
 `wt new` reuses the TUI wizard's pipeline — branch-name templates, base
@@ -333,9 +333,13 @@ resolution, the git-mutation lock, DB registration — but never provisions
 a sandbox; the compositor prepares that lazily on first open. It runs
 `pre_create` before git and waits for post-create hooks before printing the
 new path. `wt rm` runs `pre_destroy` before teardown, then `git worktree
-remove`, `post_destroy`, and DB cleanup. A failed blocking destroy hook leaves
-the worktree in place and names `--force`; that existing flag is also the
-explicit confirmation and skips the veto. Repo hooks are still warn-only.
+remove`, `post_destroy`, and DB cleanup. `--yes` skips only the confirmation
+prompt. A failed sandbox pull still keeps the sandbox and row; use
+`--discard-sandbox` to explicitly accept losing unpulled commits or uncommitted
+changes. Without `--yes`, that option prompts with the sandbox name and what
+will be lost. Deprecated `--force` aliases `--yes --discard-sandbox` and warns
+on stderr. The combined flags retain the legacy hook-veto override and offline
+remote branch resolution. Repo hooks are still warn-only.
 `<target>` is a path or a branch; a short name such as `fix-parser` also matches the
 branch `<branch_prefix>fix-parser` (for example `tg/fix-parser`) when no branch is literally
 that name, and several matches are refused as ambiguous.
