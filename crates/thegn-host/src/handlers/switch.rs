@@ -496,6 +496,7 @@ mod tests {
         let model = FrameModel {
             sidebar_rows: vec![
                 crate::sidebar::SidebarRow {
+                    folder_gone: false,
                     visible: true,
                     tab_target: Some(crate::sidebar::RowTarget::Tab(0, 0)),
                     ..crate::sidebar::SidebarRow::base(
@@ -506,6 +507,7 @@ mod tests {
                     )
                 },
                 crate::sidebar::SidebarRow {
+                    folder_gone: false,
                     visible: true,
                     tab_target: Some(crate::sidebar::RowTarget::Tab(1, 0)),
                     ..crate::sidebar::SidebarRow::base(
@@ -516,6 +518,7 @@ mod tests {
                     )
                 },
                 crate::sidebar::SidebarRow {
+                    folder_gone: false,
                     visible: true,
                     tab_target: Some(crate::sidebar::RowTarget::Tab(2, 0)),
                     ..crate::sidebar::SidebarRow::base(

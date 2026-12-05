@@ -164,6 +164,7 @@ mod tests {
             env_degraded: false,
             sandbox_profile: None,
             external: false,
+            folder_gone: false,
         }
     }
 
@@ -171,6 +172,7 @@ mod tests {
     fn tier_one_resolves_a_live_worktree_row_to_its_tab_target() {
         let mut model = FrameModel::default();
         model.sidebar_rows.push(SidebarRow {
+            folder_gone: false,
             worktree_path: Some("/wt/a".into()),
             tab_target: Some(RowTarget::Tab(2, 1)),
             ..SidebarRow::base(RowKind::Worktree, 1, "a", "app")
@@ -185,6 +187,7 @@ mod tests {
     fn tier_one_resolves_a_live_pipeline_leaf_to_its_tab_target() {
         let mut model = FrameModel::default();
         model.sidebar_rows.push(SidebarRow {
+            folder_gone: false,
             worktree_path: Some("/wt/pipeline".into()),
             tab_target: Some(RowTarget::Tab(4, 2)),
             ..SidebarRow::base(RowKind::PipelineWorktree, 3, "pipeline", "app")
@@ -218,6 +221,7 @@ mod tests {
         // open tab must beat re-switching to its workspace.
         let mut model = FrameModel::default();
         model.sidebar_rows.push(SidebarRow {
+            folder_gone: false,
             worktree_path: Some("/wt/a".into()),
             tab_target: Some(RowTarget::Tab(2, 1)),
             ..SidebarRow::base(RowKind::Worktree, 1, "a", "app")
@@ -235,6 +239,7 @@ mod tests {
         // Right path, but no target to land on (a collapsed-parent placeholder)
         // and no DB row either.
         model.sidebar_rows.push(SidebarRow {
+            folder_gone: false,
             worktree_path: Some("/wt/a".into()),
             tab_target: None,
             ..SidebarRow::base(RowKind::Worktree, 1, "a", "app")
@@ -242,6 +247,7 @@ mod tests {
         // Right target, wrong kind — a workspace row must not answer for a
         // worktree jump.
         model.sidebar_rows.push(SidebarRow {
+            folder_gone: false,
             worktree_path: Some("/wt/b".into()),
             tab_target: Some(RowTarget::Tab(0, 0)),
             ..SidebarRow::base(RowKind::Workspace, 0, "b", "app")

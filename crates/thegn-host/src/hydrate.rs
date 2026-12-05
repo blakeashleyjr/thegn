@@ -849,9 +849,9 @@ pub(crate) fn prune_stale_worktree_groups(
     };
     if session.worktrees.len() != before {
         for g in &dead {
-            // `del_worktree` cascades caches + merge-queue; the activity-FSM
-            // entry is file-based and pruned separately.
-            let _ = db.del_worktree(&g.path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+            // Session resurrection is independent of the worktree registry:
+            // keep the row so sidebar hydration can present a gone checkout
+            // for an explicit Forget action.
             thegn_core::activity::forget(&g.path);
         }
         session.active = active_name
@@ -1591,49 +1591,39 @@ pub(crate) fn db_worktree_list_with_snapshot(
         if ambiguous.contains(&(w.repo_root.clone(), w.tab_name.clone())) {
             continue;
         }
-        // git is the source of truth: a LOCAL registry row that git no longer
-        // lists and whose checkout vanished (deleted outside thegn) is dead — delete
-        // it here (we're on the hydration thread) instead of merely hiding it,
-        // so deceased worktrees stop resurfacing in the tree. Remote rows (a set
+        // git is the source of truth: a LOCAL registry row whose folder is gone
+        // and which Git no longer lists stays available as an explicitly
+        // forgettable sidebar row. Remote rows (a set
         // `location` OR a non-local env placement, including one INHERITED from
         // the repo's ambient default) are exempt: their tree lives off the host,
         // so a missing local dir is not proof of deletion.
         //
         // The git probe is LAST, so it runs only for a row the cheap checks have
         // already condemned — the steady state spawns no subprocess.
-        if !row_is_remote_effective(
+        let is_remote = row_is_remote_effective(
             db,
             cfg,
             &w.location,
             w.env_name.as_deref(),
             &w.repo_root,
             &mut ambient_cache,
-        ) && !checkout_present(&w.worktree, &w.repo_root)
-        {
-            if row_is_git_listed(&w.repo_root, &w.worktree, &mut git_cache) {
-                // An unreadable dir is not proof of deletion (THE-73): a
-                // git-listed worktree keeps its row wherever on disk it lives.
-                tracing::debug!(
-                    target: "thegn::hydrate",
-                    worktree = %w.worktree,
-                    tab = %w.tab_name,
-                    repo_root = %w.repo_root,
-                    "registry row kept: checkout missing but git still lists this worktree"
-                );
-            } else {
-                tracing::warn!(
-                    target: "thegn::hydrate",
-                    worktree = %w.worktree,
-                    tab = %w.tab_name,
-                    repo_root = %w.repo_root,
-                    "reaping registry row: git no longer lists this worktree, its checkout is gone and its env resolves local"
-                );
-                // `del_worktree` cascades caches + merge-queue; the activity-FSM
-                // entry is file-based and pruned separately.
-                let _ = db.del_worktree(&w.worktree); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-                thegn_core::activity::forget(&w.worktree);
-                continue;
-            }
+        );
+        let has_checkout = is_remote || checkout_present(&w.worktree, &w.repo_root);
+        let path_exists = is_remote || Path::new(&w.worktree).try_exists().unwrap_or(true);
+        let git_listed = is_remote
+            || has_checkout
+            || row_is_git_listed(&w.repo_root, &w.worktree, &mut git_cache);
+        let folder_gone = is_folder_gone(is_remote, has_checkout, path_exists, git_listed);
+        if !is_remote && !has_checkout && git_listed {
+            // An unreadable dir is not proof of deletion (THE-73): a
+            // git-listed worktree keeps its row wherever on disk it lives.
+            tracing::debug!(
+                target: "thegn::hydrate",
+                worktree = %w.worktree,
+                tab = %w.tab_name,
+                repo_root = %w.repo_root,
+                "registry row kept: checkout missing but git still lists this worktree"
+            );
         }
         let Some((slug, registry_branch)) = crate::sidebar::split_tab(&w.tab_name) else {
             continue;
@@ -1679,6 +1669,7 @@ pub(crate) fn db_worktree_list_with_snapshot(
         out.push(crate::sidebar::DbWorktree {
             slug,
             branch,
+            folder_gone,
             repo_path: w.repo_root.clone(),
             tab_name: w.tab_name.clone(),
             path: w.worktree.clone(),
@@ -1701,6 +1692,18 @@ pub(crate) fn db_worktree_list_with_snapshot(
         });
     }
     (out, branch_observations)
+}
+
+/// Whether a local row has no usable checkout, including a `.git`-less remnant
+/// left behind while Git still has a stale registration. Shared by hydration
+/// and `wt list` so both surfaces use the same definition.
+pub(crate) fn is_folder_gone(
+    is_remote: bool,
+    checkout_present: bool,
+    path_exists: bool,
+    git_listed: bool,
+) -> bool {
+    !is_remote && !checkout_present && (path_exists || !git_listed)
 }
 
 /// Whether a LOCAL registry row is an external worktree (see

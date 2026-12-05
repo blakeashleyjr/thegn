@@ -1014,6 +1014,7 @@ mod tests {
 
     fn wt_row(slug: &str, branch: &str, gi: usize) -> SidebarRow {
         SidebarRow {
+            folder_gone: false,
             tab_target: Some(RowTarget::Tab(gi, 0)),
             worktree_path: Some(format!("/wt/{branch}")),
             pin_key: format!("{slug}/{branch}"),
@@ -1024,6 +1025,7 @@ mod tests {
 
     fn pipeline_wt_row(slug: &str, branch: &str, gi: usize) -> SidebarRow {
         SidebarRow {
+            folder_gone: false,
             tab_target: Some(RowTarget::Tab(gi, 0)),
             worktree_path: Some(format!("/wt/{branch}")),
             pin_key: format!("{slug}/{branch}"),
@@ -1034,6 +1036,7 @@ mod tests {
 
     fn ws_row(slug: &str) -> SidebarRow {
         SidebarRow {
+            folder_gone: false,
             worktree_path: Some(format!("/repos/{slug}")),
             pin_key: slug.into(),
             ..SidebarRow::base(RowKind::Workspace, 0, slug, slug)
@@ -1042,6 +1045,7 @@ mod tests {
 
     fn folder_row(slug: &str, id: i64, name: &str) -> SidebarRow {
         SidebarRow {
+            folder_gone: false,
             pin_key: format!("{slug}/folder:{id}"),
             folder_id: Some(id),
             ..SidebarRow::base(RowKind::Folder, 1, name, slug)
@@ -1415,6 +1419,7 @@ mod tests {
                 .map(|i| {
                     let name = format!("wt{i}");
                     SidebarRow {
+                        folder_gone: false,
                         worktree_path: Some(format!("/wt/{name}")),
                         pin_key: format!("app/{name}"),
                         ..SidebarRow::base(RowKind::Worktree, 1, &name, "app")
@@ -1461,6 +1466,7 @@ mod tests {
 
     fn filed_row(slug: &str, branch: &str, fid: i64, gi: usize) -> SidebarRow {
         SidebarRow {
+            folder_gone: false,
             tab_target: Some(RowTarget::Tab(gi, 0)),
             worktree_path: Some(format!("/wt/{branch}")),
             pin_key: format!("{slug}/{branch}/folder:{fid}"),
@@ -2428,6 +2434,7 @@ mod tests {
         model.sidebar_rows.insert(
             4,
             SidebarRow {
+                folder_gone: false,
                 pin_key: crate::sidebar::show_more_key("app"),
                 collapsed: true,
                 child_count: 3,
@@ -2459,6 +2466,7 @@ mod tests {
         model.sidebar_rows.insert(
             4,
             SidebarRow {
+                folder_gone: false,
                 pin_key: "batch:app/b158".into(),
                 collapsed: true,
                 child_count: 3,
@@ -2489,6 +2497,7 @@ mod tests {
         model.sidebar_rows.insert(
             4,
             SidebarRow {
+                folder_gone: false,
                 pin_key: "batch:app/b158".into(),
                 collapsed: true,
                 ..SidebarRow::base(RowKind::BatchGroup, 1, "b158", "app")

@@ -66,6 +66,13 @@ MUST be reported as already gone.
 - **WHEN** `thegn wt rm <path> --force` runs
 - **THEN** it warns on stderr and behaves as `--yes --discard-sandbox`
 
+#### Scenario: Missing local folders remain visible in reconciliation output
+
+- **WHEN** a registered local worktree's folder is absent and Git no longer
+  lists that worktree
+- **THEN** `thegn wt list` includes it with `folder_gone: true` in JSON and a
+  `folder gone` marker in human-readable output
+
 #### Scenario: Removal cleans resurrection state
 
 - **WHEN** `thegn wt rm <path> --force` completes

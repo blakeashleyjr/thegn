@@ -317,6 +317,7 @@ pub struct WorktreeView {
     pub behind: i64,
     pub created_at: i64,
     pub exists: bool,
+    pub folder_gone: bool,
 }
 
 /// A persistent folder in the sidebar.
@@ -381,6 +382,7 @@ mod tests {
             behind: 0,
             created_at: 3,
             exists: true,
+            folder_gone: false,
         };
         let j = serde_json::to_string(&v).unwrap();
         assert!(j.contains("\"branch\":\"tg/x\"") && j.contains("\"exists\":true"));

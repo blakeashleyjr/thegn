@@ -152,6 +152,7 @@ fn schema_refusal_banner_owns_statusbar_until_compatible_hydration() {
 /// Build a minimal sidebar row for renderer tests.
 fn row(kind: crate::sidebar::RowKind, label: &str) -> crate::sidebar::SidebarRow {
     crate::sidebar::SidebarRow {
+        folder_gone: false,
         pin_key: label.into(),
         ..crate::sidebar::SidebarRow::base(
             kind,
