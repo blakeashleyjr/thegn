@@ -1154,16 +1154,16 @@ fn layout_tab_chips(titles: &[String], active: usize, available: usize) -> Vec<T
                 widths[start..end].iter().sum::<usize>() + count * 2 + count.saturating_sub(1);
             let full_active_extra = full_widths[active].saturating_sub(widths[active]);
             let combined_control = (before + after).to_string().len() + 1;
-            if before > 0 && after > 0 && base_width + combined_control < available {
-                best = Some((start, end, true, false));
-                break;
-            }
             if base_width + full_active_extra + separate_controls <= available {
                 best = Some((start, end, false, true));
                 break;
             }
             if base_width + separate_controls <= available {
                 best = Some((start, end, false, false));
+                break;
+            }
+            if before > 0 && after > 0 && base_width + combined_control <= available {
+                best = Some((start, end, true, false));
                 break;
             }
         }
@@ -1208,7 +1208,11 @@ fn layout_tab_chips(titles: &[String], active: usize, available: usize) -> Vec<T
         display.push(if w < target_width {
             middle_ellipsis_parts(&clusters[i], full_widths[i], w)
         } else if i == active {
-            full_labels[i].clone()
+            if full_active {
+                full_labels[i].clone()
+            } else {
+                labels[i].clone()
+            }
         } else {
             labels[i].clone()
         });
@@ -1252,7 +1256,24 @@ fn layout_tab_chips(titles: &[String], active: usize, available: usize) -> Vec<T
         let index = (0..display.len())
             .filter(|i| indexes[*i].is_some_and(|tab| tab != active))
             .chain((0..display.len()).filter(|i| indexes[*i] == Some(active)))
-            .find(|i| display_widths[*i] > TAB_TITLE_MIN_CELLS);
+            .find(|i| {
+                if display_widths[*i] <= TAB_TITLE_MIN_CELLS {
+                    return false;
+                }
+                let tab = indexes[*i].unwrap_or(active);
+                let shortened = middle_ellipsis_parts(
+                    &clusters[tab],
+                    full_widths[tab],
+                    display_widths[*i].saturating_sub(over).max(TAB_TITLE_MIN_CELLS),
+                );
+                display.iter().enumerate().all(|(other, label)| {
+                    other == *i
+                        || indexes[other].is_none()
+                        || (shortened.as_str() != label.as_str()
+                            && shortened.as_str()
+                                != full_labels[indexes[other].unwrap_or(active)].as_str())
+                })
+            });
         let Some(index) = index else {
             let padded = available >= 3;
             let title_width = if padded { available - 2 } else { available };

@@ -494,6 +494,8 @@ it SHALL abbreviate longer titles with a middle ellipsis while keeping titles
 distinguishable, and SHALL keep the active tab visible. If even minimum-width
 titles do not fit, it SHALL show a contiguous window containing the active tab
 and report the hidden tab counts on either side.
+It SHALL show separate directional counts when both controls fit and a combined
+hidden count when the strip is too narrow for both controls.
 Overflow chips SHALL be clickable to select a hidden adjacent tab, and the
 strip SHALL route vertical wheel input to adjacent tabs while keeping the
 selected tab visible. Hovering an abbreviated chip SHALL show its full title in
