@@ -580,7 +580,7 @@ fn strip_credential_mounts(
 /// Provision a resolved dispatch target before a queue can claim its work.
 /// VPN attachment is not yet supported for queued agents, so a requested VPN
 /// fails closed instead of entering a sandbox without its required network.
-fn provision_dispatch(
+pub(crate) fn provision_dispatch(
     dispatch: AgentDispatch,
     provision: &dyn Fn(&thegn_core::sandbox::SandboxSpec) -> Result<Option<String>, String>,
 ) -> AgentDispatch {
@@ -616,6 +616,25 @@ fn provision_dispatch(
         (Some(warning), None) => AgentDispatch::RunDegraded(Some(spec), warning),
         (None, Some(warning)) => AgentDispatch::RunDegraded(Some(spec), warning),
         (None, None) => AgentDispatch::Run(Some(spec)),
+    }
+}
+
+/// Apply a resolver-specific refusal after floor admission but before a
+/// dispatch can provision its sandbox or run a preflight.
+pub(crate) fn check_dispatch_before_provision(
+    dispatch: AgentDispatch,
+    check: impl FnOnce(&thegn_core::sandbox::SandboxSpec) -> Option<String>,
+) -> AgentDispatch {
+    match dispatch {
+        AgentDispatch::Run(Some(spec)) => match check(&spec) {
+            Some(reason) => AgentDispatch::InfraHold(reason),
+            None => AgentDispatch::Run(Some(spec)),
+        },
+        AgentDispatch::RunDegraded(Some(spec), warning) => match check(&spec) {
+            Some(reason) => AgentDispatch::InfraHold(reason),
+            None => AgentDispatch::RunDegraded(Some(spec), warning),
+        },
+        other => other,
     }
 }
 
@@ -734,6 +753,29 @@ pub(crate) fn agent_floor_gate_with_profile(
     on_miss: thegn_core::config::OnFloorMiss,
     required_profile: Option<thegn_core::config::SandboxProfile>,
 ) -> AgentDispatch {
+    agent_floor_gate_with_profile_check(
+        full,
+        worktree,
+        sandbox_on,
+        floor,
+        on_miss,
+        required_profile,
+        |_| None,
+    )
+}
+
+/// Resolve a queued sandbox and run `check` after its isolation floor passes,
+/// but before provisioning or preflight. Merge gates use this to reject
+/// backends they cannot safely use before those backends can create resources.
+pub(crate) fn agent_floor_gate_with_profile_check(
+    full: &thegn_core::config::Config,
+    worktree: &str,
+    sandbox_on: bool,
+    floor: thegn_core::config::IsolationFloor,
+    on_miss: thegn_core::config::OnFloorMiss,
+    required_profile: Option<thegn_core::config::SandboxProfile>,
+    check: impl FnOnce(&thegn_core::sandbox::SandboxSpec) -> Option<String>,
+) -> AgentDispatch {
     if !sandbox_on {
         let (effective, profile_known) = match effective_uncontained_agent_sandbox(full, worktree) {
             Ok(effective) => effective,
@@ -743,7 +785,7 @@ pub(crate) fn agent_floor_gate_with_profile(
     }
     let effective = effective_agent_sandbox(full, worktree)
         .map(|effective| require_sandbox_profile(effective, required_profile));
-    agent_floor_gate_with_effective(full, worktree, floor, on_miss, effective)
+    agent_floor_gate_with_effective_check(full, worktree, floor, on_miss, effective, check)
 }
 
 fn require_sandbox_profile(
@@ -902,6 +944,17 @@ fn agent_floor_gate_with_effective(
     on_miss: thegn_core::config::OnFloorMiss,
     effective: Result<thegn_core::config::SandboxConfig, String>,
 ) -> AgentDispatch {
+    agent_floor_gate_with_effective_check(full, worktree, floor, on_miss, effective, |_| None)
+}
+
+fn agent_floor_gate_with_effective_check(
+    full: &thegn_core::config::Config,
+    worktree: &str,
+    floor: thegn_core::config::IsolationFloor,
+    on_miss: thegn_core::config::OnFloorMiss,
+    effective: Result<thegn_core::config::SandboxConfig, String>,
+    check: impl FnOnce(&thegn_core::sandbox::SandboxSpec) -> Option<String>,
+) -> AgentDispatch {
     use thegn_core::sandbox_floor::{AgentGate, queue_agent_gate};
     let effective = match effective {
         Ok(effective) => effective,
@@ -965,6 +1018,7 @@ fn agent_floor_gate_with_effective(
         AgentGate::RunDegraded(w) => AgentDispatch::RunDegraded(Some(spec), w),
         AgentGate::InfraHold(r) => AgentDispatch::InfraHold(r),
     };
+    let dispatch = check_dispatch_before_provision(dispatch, check);
     hold_unready_worker(provision_dispatch(dispatch, &|spec| {
         let report =
             thegn_core::sandbox::ensure_attested(spec, &crate::daemon::compose_guard(&full.daemon))

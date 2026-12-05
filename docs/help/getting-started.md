@@ -92,7 +92,7 @@ outside the worktree read-only, while your home directory and its credentials
 remain readable, as do `~/.ssh`, cloud credentials and the network, so
 `standard` is an accident guard, not a security boundary. `sealed` hides `$HOME`
 and the network but shares toolchain caches read-only. Only interactive panes
-are sandboxed, and so is the merge gate when Podman or Docker is available.
+are sandboxed, and so is the merge gate when local bwrap is configured.
 Headless agent runs, the queue, tests and language servers run on the host.
 Plugins run in the plugin sandbox on Linux and macOS and need
 `trusted_native = true` where it cannot be enforced (see [[plugins]]). If no

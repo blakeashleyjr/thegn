@@ -4,6 +4,15 @@ use std::time::{Duration, Instant};
 use thegn_core::fold::Branch;
 
 #[test]
+fn sealed_gates_use_the_private_workspace_even_with_default_reuse_settings() {
+    let default = MergeQueueConfig::default();
+    assert!(default.gate_reuse_worktree);
+    let sealed = sealed_workspace_config(&default);
+    assert!(!sealed.gate_reuse_worktree);
+    assert!(sealed.gate_target_dir.is_empty());
+}
+
+#[test]
 #[expect(clippy::disallowed_methods)]
 fn replacement_refs_never_change_gate_materialization_or_inherited_git_view() {
     fn assert_explicit_no_replace(command: &std::process::Command) {

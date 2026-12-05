@@ -15,11 +15,12 @@
 //!   it), and every mount the profile brings (caches included);
 //! - never mounted: the repo's main checkout and its `.git` carve-outs.
 //!
-//! Only a local Podman or Docker sandbox with network `none` and no host daemon
-//! socket qualifies. Remote placement runs the gate on another host, and a
-//! bound socket (the Nix daemon, a `[sandbox] mounts` socket or device, or a
-//! mounted `/run`, `/var/run` or `/dev` tree) reaches a host service that the
-//! network boundary does not block.
+//! Only a local bwrap sandbox with network `none` and no host daemon socket
+//! qualifies. OCI containers are refused because their mounts are fixed before
+//! the throwaway gate checkout exists. Remote placement runs the gate on another
+//! host, and a bound socket (the Nix daemon, a `[sandbox] mounts` socket or
+//! device, or a mounted `/run`, `/var/run` or `/dev` tree) reaches a host service
+//! that the network boundary does not block.
 //!
 //! The guarded entry masks the daemon socket, state run dir, runtime dir and
 //! Lead control dir; the sealed floor hides `$HOME`. The sealed command
@@ -72,30 +73,27 @@ fn sealed_spec(full: &Config, repo_root: &Path) -> Result<GateExec, String> {
     let Some(root) = repo_root.to_str() else {
         return Err(format!("{NEEDS_SEALED} (repo path is not UTF-8)"));
     };
-    let gate = crate::agent_run::agent_floor_gate_with_profile(
+    let gate = crate::agent_run::agent_floor_gate_with_profile_check(
         full,
         root,
         true,
         thegn_core::config::IsolationFloor::SharedKernel,
         thegn_core::config::OnFloorMiss::Fail,
         Some(thegn_core::config::SandboxProfile::Sealed),
+        gate_backend_refusal,
     );
     match gate {
         AgentDispatch::Run(Some(spec)) if host_validation_isolated(&spec) => {
-            match gate_backend_refusal(&spec) {
-                None => match spec.mounts.iter().find(|m| {
-                    m.host != "/dev/null"
-                        && (reaches_host_services(&m.host)
-                            || std::fs::metadata(&m.host)
-                                .is_ok_and(|md| !md.is_dir() && !md.is_file()))
-                }) {
-                    Some(m) => Err(format!(
-                        "the sealed merge gate refuses mount '{}': it is, or contains, a host socket or device, which reaches a host service",
-                        m.dest
-                    )),
-                    None => Ok(GateExec::Sealed(Box::new(spec))),
-                },
-                Some(why) => Err(with_runtime_remedy(why)),
+            match spec.mounts.iter().find(|m| {
+                m.host != "/dev/null"
+                    && (reaches_host_services(&m.host)
+                        || std::fs::metadata(&m.host).is_ok_and(|md| !md.is_dir() && !md.is_file()))
+            }) {
+                Some(m) => Err(format!(
+                    "the sealed merge gate refuses mount '{}': it is, or contains, a host socket or device, which reaches a host service",
+                    m.dest
+                )),
+                None => Ok(GateExec::Sealed(Box::new(spec))),
             }
         }
         other => {
@@ -108,7 +106,7 @@ fn sealed_spec(full: &Config, repo_root: &Path) -> Result<GateExec, String> {
 /// Add the user actions that resolve a missing or unusable gate runtime.
 fn with_runtime_remedy(reason: String) -> String {
     format!(
-        "{reason}; install Podman or Docker, or set \
+        "{reason}; configure [sandbox] backend = \"bwrap\" (install bubblewrap if needed), or set \
          [merge_queue] gate_sandbox = \"off\" to opt out"
     )
 }
@@ -133,9 +131,10 @@ fn reaches_host_services(host: &str) -> bool {
     })
 }
 
-/// Why `spec` cannot carry the sealed gate, or `None`. Local OCI sandboxes
-/// honour the gate's re-rooted mounts and worktree; remote placements run
-/// elsewhere. The gate runs with no network. Pure.
+/// Why `spec` cannot carry the sealed gate, or `None`. Bwrap receives the
+/// gate's re-rooted mounts and worktree at launch. OCI mounts are fixed when
+/// their container is created, before the gate checkout exists. The gate runs
+/// with no network. Pure.
 fn gate_backend_refusal(spec: &SandboxSpec) -> Option<String> {
     const NIX_DAEMON: &str = "/nix/var/nix/daemon-socket";
     let nix = Path::new(NIX_DAEMON);
@@ -152,18 +151,22 @@ fn gate_backend_refusal(spec: &SandboxSpec) -> Option<String> {
         );
     }
     let profile = spec.backend.profile();
-    if matches!(
-        spec.backend,
-        thegn_core::sandbox::Backend::Podman
-            | thegn_core::sandbox::Backend::PodmanRootful
-            | thegn_core::sandbox::Backend::Docker
-    ) && spec.placement.is_local()
+    if spec.backend.is_oci() {
+        return Some(
+            "the sealed merge gate cannot use OCI backends because container mounts are fixed \
+             before its throwaway workspace exists; configure the effective [sandbox] backend \
+             for this repo or environment as \"bwrap\" (install bubblewrap if needed)"
+                .into(),
+        );
+    }
+    if spec.backend == thegn_core::sandbox::Backend::Bwrap
+        && spec.placement.is_local()
         && spec.network == Network::None
     {
         return None;
     }
     Some(format!(
-        "the sealed merge gate needs a local Podman or Docker sandbox with network none; \
+        "the sealed merge gate needs a local bwrap sandbox with network none; \
          this repo resolves to backend '{}', network '{}'",
         profile.label,
         spec.network.as_str()
@@ -565,6 +568,81 @@ mod tests {
     }
 
     #[test]
+    fn sealed_bwrap_argv_keeps_private_checkout_target_and_git_common_binds() {
+        use thegn_core::sandbox::Backend;
+
+        let temp = tempfile::Builder::new()
+            .prefix("thegn-gate-test-")
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).expect("canonical temp"))
+            .expect("private gate temp");
+        let checkout = temp.path().join("wt");
+        let target = temp.path().join("target");
+        let common = temp.path().join("git-common");
+        std::fs::create_dir(&checkout).expect("checkout dir");
+        std::fs::create_dir(&target).expect("target dir");
+        std::fs::create_dir(&common).expect("common dir");
+        let checkout = std::fs::canonicalize(checkout).expect("canonical checkout");
+        let target = std::fs::canonicalize(target).expect("canonical target");
+        let common = std::fs::canonicalize(common).expect("canonical common dir");
+        let spec = SandboxSpec {
+            backend: Backend::Bwrap,
+            network: Network::None,
+            seal_home: std::env::var("HOME").ok(),
+            ..base()
+        };
+        let (argv, _env_file) = sealed_argv(
+            &spec,
+            &checkout,
+            Some(&target),
+            &common,
+            "true",
+            &gate_env(),
+        )
+        .expect("sealed gate argv");
+        let checkout = checkout.to_string_lossy().into_owned();
+        let target = target.to_string_lossy().into_owned();
+        assert!(argv.contains(&checkout), "checkout bind missing: {argv:?}");
+        assert!(argv.contains(&target), "target bind missing: {argv:?}");
+        let common = common.to_string_lossy().into_owned();
+        let common_bind = argv.windows(3).any(|args| {
+            args[0] == "--ro-bind" && args[1] == common.as_str() && args[2] == common.as_str()
+        });
+        assert!(
+            common_bind,
+            "git common dir was not read-only bound: {argv:?}"
+        );
+    }
+
+    #[test]
+    fn resolved_oci_spec_is_refused_before_provision_or_preflight() {
+        use thegn_core::sandbox::Backend;
+
+        let provisioned = Cell::new(false);
+        let docker = SandboxSpec {
+            backend: Backend::Docker,
+            network: Network::None,
+            ..base()
+        };
+        let dispatch = crate::agent_run::check_dispatch_before_provision(
+            crate::agent_run::AgentDispatch::Run(Some(docker)),
+            gate_backend_refusal,
+        );
+        let dispatch = crate::agent_run::provision_dispatch(dispatch, &|_| {
+            provisioned.set(true);
+            Ok(None)
+        });
+        let crate::agent_run::AgentDispatch::InfraHold(reason) = dispatch else {
+            panic!("Docker gate was not held before provisioning");
+        };
+        assert!(reason.contains("cannot use OCI backends"), "{reason}");
+        assert!(reason.contains("effective [sandbox] backend"), "{reason}");
+        assert!(
+            !provisioned.get(),
+            "provision and preflight must be skipped"
+        );
+    }
+
+    #[test]
     fn a_target_under_the_checkout_gets_no_second_bind() {
         let spec = gate_spec(
             &base(),
@@ -737,29 +815,29 @@ mod tests {
     }
 
     #[test]
-    fn only_a_local_container_sandbox_without_network_carries_the_gate() {
+    fn only_local_bwrap_without_network_carries_the_gate() {
         use thegn_core::placement::{Placement, SshPlacement, TransportKind};
         use thegn_core::sandbox::Backend;
-        let ok = SandboxSpec {
-            backend: Backend::Podman,
-            network: Network::None,
-            ..SandboxSpec::default()
-        };
-        assert_eq!(gate_backend_refusal(&ok), None);
-        let docker = SandboxSpec {
-            backend: Backend::Docker,
-            network: Network::None,
-            ..SandboxSpec::default()
-        };
-        assert_eq!(gate_backend_refusal(&docker), None);
         let bwrap = SandboxSpec {
             backend: Backend::Bwrap,
             network: Network::None,
             ..SandboxSpec::default()
         };
-        let why = gate_backend_refusal(&bwrap).expect("bwrap refused");
-        assert!(why.contains("Podman or Docker"), "{why}");
-        assert!(why.contains("network 'none'"), "{why}");
+        assert_eq!(gate_backend_refusal(&bwrap), None);
+        let docker = SandboxSpec {
+            backend: Backend::Docker,
+            network: Network::None,
+            ..SandboxSpec::default()
+        };
+        let why = gate_backend_refusal(&docker).expect("Docker gate refused");
+        assert!(why.contains("container mounts are fixed"), "{why}");
+        assert!(why.contains("backend = \"bwrap\""), "{why}");
+        let podman = SandboxSpec {
+            backend: Backend::Podman,
+            network: Network::None,
+            ..SandboxSpec::default()
+        };
+        assert!(gate_backend_refusal(&podman).is_some());
         let smol = SandboxSpec {
             backend: Backend::Smol,
             network: Network::None,
@@ -1043,8 +1121,11 @@ mod tests {
 
     #[test]
     fn a_missing_runtime_refusal_names_install_and_opt_out_fixes() {
-        let refusal = with_runtime_remedy("no container runtime is available".into());
-        assert!(refusal.contains("install Podman or Docker"), "{refusal}");
+        let refusal = with_runtime_remedy("no sandbox runtime is available".into());
+        assert!(
+            refusal.contains("configure [sandbox] backend = \"bwrap\""),
+            "{refusal}"
+        );
         assert!(
             refusal.contains("gate_sandbox = \"off\" to opt out"),
             "{refusal}"
