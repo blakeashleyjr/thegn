@@ -281,6 +281,16 @@ fn parse(template: &str) -> Result<Vec<Piece>, TemplateError> {
                 if !closed {
                     return Err(TemplateError::Unterminated);
                 }
+                // Shell compound commands use `{ command; }`. Keep that
+                // complete construct literal instead of treating its body as
+                // a template variable; Rust format strings may already have
+                // collapsed the doubled braces before command rendering.
+                if name.contains(';') && name.chars().last().is_some_and(char::is_whitespace) {
+                    lit.push('{');
+                    lit.push_str(&name);
+                    lit.push('}');
+                    continue;
+                }
                 let name = name.trim().to_string();
                 if name.is_empty() {
                     return Err(TemplateError::EmptyPlaceholder);
@@ -1715,6 +1725,15 @@ mod tests {
         assert_eq!(
             render_prompt("a {} b", &vars),
             Err(TemplateError::EmptyPlaceholder)
+        );
+    }
+
+    #[test]
+    fn shell_brace_group_remains_literal_in_command_templates() {
+        let group = "{ if printf pwned; then echo succeeded; else echo denied; fi; }";
+        assert_eq!(
+            substitute_command(group, "prompt", &TaskVars::new()).unwrap(),
+            group
         );
     }
 

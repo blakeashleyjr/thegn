@@ -262,6 +262,13 @@ merge guard hold. Each agent invocation SHALL be bounded by
 - **THEN** the row is held as `agent_blocked`, no agent starts, and no attempt is
   spent
 
+#### Scenario: Sandboxed queue fixer can commit its repair
+
+- **WHEN** an admitted merge-queue fixer resolves a conflict in the queued
+  worktree, including a top-level branch
+- **THEN** it can write the commit and branch metadata needed to land the repair
+  while writes outside its sandbox mounts remain denied
+
 #### Scenario: The agent cannot fix it within the attempt budget
 
 - **WHEN** the agent fails to make the branch landable within `agent_max_attempts`

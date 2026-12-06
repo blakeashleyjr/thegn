@@ -452,6 +452,8 @@ so a drain says so out loud when `agent` names nothing that exists.
 **Write placeholders bare.** Values are shell-quoted for you, so
 `-p {prompt}` is right and `-p "{prompt}"` hands the agent a prompt
 wrapped in literal quote characters. `thegn config validate` catches it.
+POSIX shell brace groups such as `{ command; }` are kept literal in a command
+template.
 
 `{prompt_file}` (for example, `my-agent --prompt-file {prompt_file}`) passes
 the agent an owner-only file under the worktree's git directory. Its contents

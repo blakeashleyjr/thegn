@@ -934,7 +934,14 @@ fn effective_agent_sandbox_at(
         ));
     }
     crate::handlers::repo_trust::apply_zone(&db, full, &worktree.to_string_lossy(), &mut env);
-    Ok(env.sandbox)
+    let mut sandbox = env.sandbox;
+    // Queue fixers commit the repair on the queued branch themselves. Keep
+    // the repo's sandbox placement, profile, network and other policy, while
+    // allowing this worker to update git metadata (including top-level refs).
+    sandbox.git.mode = thegn_core::config::SandboxGitMode::Full;
+    sandbox.git.credential = thegn_core::config::GitCredential::None;
+    sandbox.git.deploy_key.clear();
+    Ok(sandbox)
 }
 
 #[cfg(test)]
@@ -2207,6 +2214,46 @@ mod tests {
             dispatch,
             AgentDispatch::InfraHold(reason) if reason.contains("requires a sandbox that hides $HOME")
         ));
+    }
+
+    #[test]
+    fn queue_agent_git_policy_allows_commits_without_dropping_repo_sandbox_policy() {
+        let _state = crate::testenv::IsolatedState::new();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(
+            repo.path().join(".thegn.toml"),
+            r#"
+                [sandbox]
+                network = "none"
+                [sandbox.git]
+                mode = "commit-only"
+                credential = "deploy-key"
+                deploy_key = "~/.ssh/id_ed25519"
+            "#,
+        )
+        .unwrap();
+        let full: thegn_core::config::Config = toml::from_str(
+            r#"
+                [sandbox]
+                enabled = true
+                backend = "none"
+                network = "nat"
+            "#,
+        )
+        .unwrap();
+
+        let effective = effective_agent_sandbox_at(&full, repo.path(), repo.path()).unwrap();
+
+        assert_eq!(effective.network, thegn_core::config::Network::None);
+        assert_eq!(
+            effective.git.mode,
+            thegn_core::config::SandboxGitMode::Full
+        );
+        assert_eq!(
+            effective.git.credential,
+            thegn_core::config::GitCredential::None
+        );
+        assert!(effective.git.deploy_key.is_empty());
     }
 
     #[test]
