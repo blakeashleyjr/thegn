@@ -56,7 +56,45 @@ install github:blakeashleyjr/thegn` gives users `.#default`, bridge included,
    just rehearse-packages deb=thegn_<version>_amd64.deb rpm=thegn-<version>-1.x86_64.rpm manifest=thegn-<tag>-manifest.json
    ```
 
-6. **Tag + push.**
+6. **Run the local sandbox red-team matrix before tagging.** The release host
+   matrix requires Linux bwrap with working user namespaces and Docker, plus
+   macOS Docker and Podman. If Colima is installed, its Docker socket is tested
+   as a separate endpoint. Set `TMPDIR` to a writable directory outside `/tmp`
+   because the sandbox gives `/tmp` a private mount. The recipe pulls the
+   digest-pinned fixture image before the offline policy probes, then runs both
+   test targets even if one fails.
+
+   Linux release host:
+
+   ```sh
+   export TMPDIR="$(mktemp -d /var/tmp/thegn-sandbox-redteam.XXXXXX)"
+   bwrap --unshare-user --ro-bind / / /bin/true
+   docker info
+   just sandbox-redteam
+   ```
+
+   macOS release host (Docker Desktop and Podman must both answer):
+
+   ```sh
+   export TMPDIR="$(mktemp -d /var/tmp/thegn-sandbox-redteam.XXXXXX)"
+   docker info
+   podman info
+   just sandbox-redteam
+   ```
+
+   When Colima is installed, also select its Docker daemon explicitly. The
+   default Colima socket path is shared with the test by `-H`:
+
+   ```sh
+   colima status
+   docker -H "unix://$HOME/.colima/default/docker.sock" info
+   THEGN_SANDBOX_REDTEAM_COLIMA_SOCKET="unix://$HOME/.colima/default/docker.sock" just sandbox-redteam
+   ```
+
+   `THEGN_REQUIRE_SECURITY_TESTS=1` makes each required runtime prerequisite a
+   failure when unavailable. The recipe requires Docker on Linux and Docker plus
+   Podman on macOS; the Colima pass is required only when its socket is supplied.
+7. **Tag + push.**
 
    ```sh
    git tag -a v<version> -m "thegn v<version>"

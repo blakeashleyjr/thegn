@@ -1217,11 +1217,29 @@ sandbox-userns-e2e:
 # THEGN_REQUIRE_SECURITY_TESTS makes an absent required backend fail the run.
 sandbox-redteam:
     #!/usr/bin/env bash
-    set -euo pipefail
+    set -uo pipefail
     : "${TMPDIR:?set TMPDIR to a writable directory outside /tmp}"
+    image='docker.io/alpine/git@sha256:e4b3f90659bd0bb4f68a3ebbefe976ec5d7b65e9297ec7f11448ecb876b719ec'
+    # Pull during setup, outside the network-none probes. Tests then exercise policy against a cached digest.
+    setup_status=0
+    docker pull "$image" || setup_status=1
+    if [[ "$(uname -s)" == Darwin ]]; then
+      podman pull "$image" || setup_status=1
+      if command -v colima >/dev/null 2>&1; then
+        export THEGN_SANDBOX_REDTEAM_COLIMA_SOCKET="unix://$HOME/.colima/default/docker.sock"
+        colima status || setup_status=1
+        docker -H "$THEGN_SANDBOX_REDTEAM_COLIMA_SOCKET" pull "$image" || setup_status=1
+      fi
+    fi
     printf 'attack\tbackend\tprofile\texpected\tactual\tresult\n'
     THEGN_SANDBOX_REDTEAM=1 THEGN_REQUIRE_SECURITY_TESTS=1 cargo test -p thegn-host --test sandbox_redteam_bwrap -- --nocapture
+    bwrap_status=$?
     THEGN_SANDBOX_REDTEAM=1 THEGN_REQUIRE_SECURITY_TESTS=1 cargo test -p thegn-host --test sandbox_redteam_oci -- --nocapture
+    oci_status=$?
+    printf 'target\tbwrap\t%s\n' "$bwrap_status"
+    printf 'target\toci\t%s\n' "$oci_status"
+    printf 'setup\timage-pull\t%s\n' "$setup_status"
+    [[ "$setup_status" -eq 0 && "$bwrap_status" -eq 0 && "$oci_status" -eq 0 ]]
 
 # Same, but against the built Nix package (verifies the wrapper + injected deps).
 smoke-pkg:
