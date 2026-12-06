@@ -1576,17 +1576,6 @@ mod tests {
         p.apply_offer_lookup_for_test(query, destination);
     }
 
-    fn cache_create_offer(p: &mut WorkspacePicker) {
-        let query = p.query.as_str().trim().to_string();
-        p.apply_offer_lookup_for_test(
-            query.clone(),
-            Some(OfferDestination::Create {
-                label: format!("+ create new repo \"{query}\" in /projects"),
-                input: format!("/projects/{query}"),
-            }),
-        );
-    }
-
     #[test]
     fn render_shows_broad_root_warning_above_repo_rows() {
         let mut p = picker(&["/code/repo"]);

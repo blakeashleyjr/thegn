@@ -1153,7 +1153,6 @@ fn layout_tab_chips(titles: &[String], active: usize, available: usize) -> Vec<T
             let base_width =
                 widths[start..end].iter().sum::<usize>() + count * 2 + count.saturating_sub(1);
             let full_active_extra = full_widths[active].saturating_sub(widths[active]);
-            let combined_control = (before + after).to_string().len() + 1;
             if base_width + full_active_extra + separate_controls <= available {
                 best = Some((start, end, false, true));
                 break;

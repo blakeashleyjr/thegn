@@ -38,7 +38,9 @@ fn panel_key_reference_blocks_render_only_on_help_or_an_empty_panel() {
     let mut surface = Surface::new(44, 40);
     draw_panel(&mut surface, rect, &help_model, &content);
     let rendered = surface.screen_chars_to_string();
-    assert!(rendered.contains("NAVIGATE"));
+    // Center focused on a content tab: the context block would be PANE KEYS,
+    // which a content tab suppresses; NAVIGATE belongs to a focused panel.
+    assert!(!rendered.contains("NAVIGATE"));
     assert!(!rendered.contains("PANE KEYS"));
     assert!(!rendered.contains("LAYOUT KEYS"));
 
