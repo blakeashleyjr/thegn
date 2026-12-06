@@ -266,9 +266,10 @@ remains configurable regardless of what thegn knows about it.
 #### Scenario: A shell brace group remains literal in a command template
 
 - **WHEN** a command template contains a POSIX shell brace group such as
-  `{ command; }`
-- **THEN** the group is preserved as shell syntax rather than parsed as a
-  template variable
+  `{ printf '%s' {branch}; }`
+- **THEN** the outer braces remain shell syntax, the bare `{branch}` is
+  validated and substituted, and an unknown placeholder inside the group is
+  still reported
 
 #### Scenario: Neither configured means no agent
 
