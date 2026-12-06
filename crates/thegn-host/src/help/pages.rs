@@ -51,6 +51,7 @@ pub const SOURCES: &[&str] = &[
     include_str!("../../../../docs/help/projects.md"),
     include_str!("../../../../docs/help/comparison.md"),
     include_str!("../../../../docs/help/sandboxing.md"),
+    include_str!("../../../../docs/help/atuin.md"),
     include_str!("../../../../docs/help/sandbox-backends.md"),
     include_str!("../../../../docs/help/sandbox-devcontainers.md"),
     include_str!("../../../../docs/help/sandbox-resources.md"),
