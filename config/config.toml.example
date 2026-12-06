@@ -130,6 +130,9 @@ dismiss_overlay_on_click_outside = true
 # menu: manual/name/recent/attention; manual — rows stay where you put them —
 # is the default).
 sidebar_project_sort = "manual"
+# Bold unread worktree names for "ready" (finished/awaiting input), "attention"
+# (blocked or failed), "activity" (any unread work), or "off". Default: ready.
+sidebar_emphasize = "ready"
 # Hold the sidebar's worktree order steady while you navigate it: for as long as
 # the sidebar has focus, and for ~2s after an Alt+↑/↓ (or Alt+<digit>) jump made
 # from a pane. Only the *computed* sorts can move a row on their own — attention

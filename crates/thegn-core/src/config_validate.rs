@@ -2258,9 +2258,11 @@ mod tests {
         // — pure append-only conflict resolution for configured paths.
         // 113 → 114: `[panel] plain_terminal` (PlainTerminalPanel) — the local
         // terminal panel default; explicit visibility is persisted per cwd.
+        // 114 → 115: `[ui] sidebar_emphasize` (SidebarEmphasis) — which unread
+        // worktree signals receive bold emphasis.
         assert_eq!(
             defs.len(),
-            114,
+            115,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );

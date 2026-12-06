@@ -9,6 +9,15 @@ use crate::config::{config_enum, config_warn};
 use serde::{Deserialize, Serialize};
 
 config_enum! {
+    /// When worktree names are bold in the sidebar. `ready` marks unread
+    /// finished turns and requests for input; `attention` preserves the prior
+    /// blocked/failure behavior; `activity` marks any unread work; `off` disables it.
+    pub enum SidebarEmphasis: "sidebar emphasis" {
+        Ready = "ready", Attention = "attention", Activity = "activity", Off = "off",
+    } default = Ready;
+}
+
+config_enum! {
     /// How workspaces (repos) order in the sidebar. "manual" preserves the
     /// user's persisted order (`workspaces.position`, Ctrl+Alt+↑/↓);
     /// "attention" bubbles the workspace whose worktrees are most urgent to
@@ -275,6 +284,8 @@ pub struct UiConfig {
     /// most-urgent project to the top (see [`WorkspaceSort`]).
     #[serde(rename = "sidebar_project_sort", alias = "sidebar_workspace_sort")]
     pub sidebar_workspace_sort: WorkspaceSort,
+    /// What sidebar worktree-name bolding represents.
+    pub sidebar_emphasize: SidebarEmphasis,
     /// Sidebar TERMINALS section visibility (see [`TerminalsSection`]).
     pub sidebar_terminals_section: TerminalsSection,
     /// Hold the sidebar's worktree order steady while you are navigating it —
@@ -401,6 +412,7 @@ impl Default for UiConfig {
             full_mode_chip: true,
             dismiss_overlay_on_click_outside: true,
             sidebar_workspace_sort: WorkspaceSort::default(),
+            sidebar_emphasize: SidebarEmphasis::default(),
             sidebar_terminals_section: TerminalsSection::default(),
             sidebar_freeze_sort: true,
             sidebar_nav_skips_collapsed: true,
