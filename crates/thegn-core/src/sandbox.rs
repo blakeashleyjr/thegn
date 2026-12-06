@@ -5207,9 +5207,6 @@ fn backend_enter_argv_guarded_with_env(
                             })
                         });
             }
-            // bwrap applies filesystem setup in argv order. A queue fixture (or
-            // any user worktree) can live under `/tmp`, which was replaced above;
-            // mount the worktree back before changing into its path.
             if spec.file_access != FileAccess::None {
                 v.extend(["--chdir".into(), wt]);
             }

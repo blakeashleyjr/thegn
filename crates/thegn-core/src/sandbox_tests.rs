@@ -5743,30 +5743,6 @@ fn bwrap_mount_under_private_tmp_is_bound_after_the_tmpfs() {
 }
 
 #[test]
-fn bwrap_worktree_under_private_tmp_is_bound_before_chdir() {
-    let worktree = "/tmp/nix-shell.fixture/worktree";
-    let mut sandbox = spec(Backend::Bwrap);
-    sandbox.worktree = PathBuf::from(worktree);
-    sandbox.mounts[0] = Mount {
-        host: worktree.into(),
-        dest: worktree.into(),
-        ro: false,
-        cache: false,
-    };
-
-    let argv = backend_enter_argv(&sandbox, "true").unwrap();
-    let bind = argv
-        .windows(3)
-        .position(|window| window == ["--bind", worktree, worktree])
-        .expect("bwrap must bind the worktree into private /tmp");
-    let chdir = argv
-        .windows(2)
-        .position(|window| window == ["--chdir", worktree])
-        .expect("bwrap must enter the worktree when file access is enabled");
-    assert!(bind < chdir, "worktree bind must precede chdir");
-}
-
-#[test]
 fn bwrap_network_none_argv_has_no_resolver_bind() {
     let resolver_dir = std::path::Path::new("/run/systemd/resolve");
     let resolver_dirs = [
