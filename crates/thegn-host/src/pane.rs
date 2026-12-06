@@ -621,6 +621,10 @@ impl PtyPane {
         &self.program
     }
 
+    pub(crate) fn is_stream(&self) -> bool {
+        matches!(&self.io, PaneIo::Stream { .. })
+    }
+
     /// Mark the output that is about to arrive as *solicited* — a repaint the
     /// user or the transport caused, not agent work. Used for a daemon reattach's
     /// scrollback replay ([`PaneEvent::Reattached`]); [`Self::resize`] does the

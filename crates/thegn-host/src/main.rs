@@ -19,6 +19,7 @@ mod agent_ssh;
 mod agent_teardown;
 mod alerts;
 mod apps;
+mod atuin_history;
 mod attention_status;
 mod automation_arming;
 mod automation_budget;

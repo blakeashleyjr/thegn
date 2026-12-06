@@ -23748,6 +23748,7 @@ async fn event_loop<T: Terminal>(
                             file_index.as_ref(),
                             active_tab_path(&session),
                             &current_config,
+                            panes.table.get(&focused).is_some_and(|pane| pane.is_stream()),
                             lsp_supervisor.handle(),
                             &model.panel,
                             &panel_ui.tests,
@@ -23772,6 +23773,7 @@ async fn event_loop<T: Terminal>(
                                 file_index.as_ref(),
                                 active_tab_path(&session),
                                 &current_config,
+                                panes.table.get(&focused).is_some_and(|pane| pane.is_stream()),
                                 lsp_supervisor.handle(),
                                 &model.panel,
                                 &panel_ui.tests,
@@ -23788,7 +23790,38 @@ async fn event_loop<T: Terminal>(
                                     }
                                 });
                                 // --- new: file/git/symbol dispatch prefixes ---
-                                if let Some(payload) = key.strip_prefix("open-file:") {
+                                if let Some(index) = key
+                                    .strip_prefix("atuin-history:")
+                                    .and_then(|value| value.parse::<usize>().ok())
+                                {
+                                    let command = p.async_results.history.get(index).cloned();
+                                    let pane = panes.table.get_mut(&focused);
+                                    match (command, pane) {
+                                        (Some(command), Some(pane))
+                                            if !pane.is_stream()
+                                                && crate::pane::is_interactive_shell(
+                                                    pane.program(),
+                                                )
+                                                && pane.foreground_program().is_none() =>
+                                        {
+                                            match paste_text_into_pane(pane, &command) {
+                                                Ok(()) => {
+                                                    model.status = "History command inserted".into()
+                                                }
+                                                Err(error) => {
+                                                    model.status = format!(
+                                                        "Could not insert history command: {error}"
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        _ => {
+                                            model.status =
+                                                "History insertion requires a local shell prompt"
+                                                    .into()
+                                        }
+                                    }
+                                } else if let Some(payload) = key.strip_prefix("open-file:") {
                                     // "open-file:{rel_path}:{line_no}"
                                     let worktree_root = active_tab_path(&session);
                                     if let Some((rel_path, line_str)) = payload.rsplit_once(':') {
@@ -24460,6 +24493,7 @@ async fn event_loop<T: Terminal>(
                                 file_index.as_ref(),
                                 active_tab_path(&session),
                                 &current_config,
+                                panes.table.get(&focused).is_some_and(|pane| pane.is_stream()),
                                 lsp_supervisor.handle(),
                                 &model.panel,
                                 &panel_ui.tests,
@@ -24474,6 +24508,7 @@ async fn event_loop<T: Terminal>(
                                 file_index.as_ref(),
                                 active_tab_path(&session),
                                 &current_config,
+                                panes.table.get(&focused).is_some_and(|pane| pane.is_stream()),
                                 lsp_supervisor.handle(),
                                 &model.panel,
                                 &panel_ui.tests,
@@ -28415,6 +28450,7 @@ async fn event_loop<T: Terminal>(
                                         file_index.as_ref(),
                                         active_tab_path(&session),
                                         &current_config,
+                                        panes.table.get(&focused).is_some_and(|pane| pane.is_stream()),
                                         lsp_supervisor.handle(),
                                         &model.panel,
                                         &panel_ui.tests,
