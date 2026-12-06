@@ -2852,13 +2852,7 @@ mod tests {
                 util::sh_quote(&outside.to_string_lossy()),
             );
             let db = Db::open_memory().unwrap();
-            let worktree = feat_wt.to_string_lossy().into_owned();
-            db.enqueue_merge(&worktree, "tg/feat", "main").unwrap();
-            let queued = QueueItem {
-                worktree,
-                branch: "tg/feat".into(),
-                location: String::new(),
-            };
+            let queued = item(&db, &feat_wt);
             let mut mq = cfg(&agent, 2);
             mq.agent_sandbox = true;
             mq.gate_on = true;
