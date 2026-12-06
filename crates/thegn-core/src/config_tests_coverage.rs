@@ -1169,6 +1169,7 @@ fn config_overlay_apply_sets_every_field() {
             max_body_bytes: Some(8192),
             allow_external_urls: Some(true),
         },
+        palette_atuin_history: Some(true),
         sandbox: SandboxOverlay {
             enabled: Some(false),
             ..Default::default()
@@ -1253,6 +1254,7 @@ fn config_overlay_apply_sets_every_field() {
     assert_eq!(cfg.preview.fetch_timeout_ms, 850);
     assert_eq!(cfg.preview.max_body_bytes, 8192);
     assert!(cfg.preview.allow_external_urls);
+    assert!(cfg.palette.atuin_history);
     assert!(!cfg.sandbox.enabled);
 }
 

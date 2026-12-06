@@ -23748,7 +23748,14 @@ async fn event_loop<T: Terminal>(
                             file_index.as_ref(),
                             active_tab_path(&session),
                             &current_config,
-                            panes.table.get(&focused).is_some_and(|pane| pane.is_stream()),
+                            panes
+                                .table
+                                .get(&focused)
+                                .is_some_and(|pane| pane.is_stream()),
+                            focused,
+                            panes.table.get(&focused).and_then(|pane| pane.live_pid()),
+                            current_config.sandbox.profile.hides_home()
+                                || model.active_sandbox_profile.is_some_and(thegn_core::config::SandboxProfile::hides_home),
                             lsp_supervisor.handle(),
                             &model.panel,
                             &panel_ui.tests,
@@ -23773,7 +23780,14 @@ async fn event_loop<T: Terminal>(
                                 file_index.as_ref(),
                                 active_tab_path(&session),
                                 &current_config,
-                                panes.table.get(&focused).is_some_and(|pane| pane.is_stream()),
+                                panes
+                                    .table
+                                    .get(&focused)
+                                    .is_some_and(|pane| pane.is_stream()),
+                                focused,
+                                panes.table.get(&focused).and_then(|pane| pane.live_pid()),
+                                current_config.sandbox.profile.hides_home()
+                                    || model.active_sandbox_profile.is_some_and(thegn_core::config::SandboxProfile::hides_home),
                                 lsp_supervisor.handle(),
                                 &model.panel,
                                 &panel_ui.tests,
@@ -23783,12 +23797,14 @@ async fn event_loop<T: Terminal>(
                         KeyCode::Enter => {
                             if let Some(key) = p.selected_key() {
                                 // Record frecency so the choice floats up next time.
-                                let saved_key = key.clone();
-                                crate::db_task::persist(move |db| {
-                                    if let Err(error) = db.bump_palette_usage(&saved_key) {
-                                        tracing::debug!(target: "thegn::db", error = %error, "palette usage persist failed");
-                                    }
-                                });
+                                if !key.starts_with("atuin-history:") {
+                                    let saved_key = key.clone();
+                                    crate::db_task::persist(move |db| {
+                                        if let Err(error) = db.bump_palette_usage(&saved_key) {
+                                            tracing::debug!(target: "thegn::db", error = %error, "palette usage persist failed");
+                                        }
+                                    });
+                                }
                                 // --- new: file/git/symbol dispatch prefixes ---
                                 if let Some(index) = key
                                     .strip_prefix("atuin-history:")
@@ -23798,11 +23814,25 @@ async fn event_loop<T: Terminal>(
                                     let pane = panes.table.get_mut(&focused);
                                     match (command, pane) {
                                         (Some(command), Some(pane))
-                                            if !pane.is_stream()
-                                                && crate::pane::is_interactive_shell(
+                                            if (crate::atuin_history::InsertionEligibility {
+                                                enabled: current_config.palette.atuin_history,
+                                                sealed: current_config.sandbox.profile.hides_home()
+                                                    || model.active_sandbox_profile.is_some_and(
+                                                        thegn_core::config::SandboxProfile::hides_home,
+                                                    ),
+                                                same_target: p.history_target.as_ref().is_some_and(
+                                                    |(pane_id, path)| {
+                                                        *pane_id == focused
+                                                            && path == &active_tab_path(&session)
+                                                    },
+                                                ),
+                                                local: !pane.is_stream(),
+                                                shell_prompt: crate::pane::is_interactive_shell(
                                                     pane.program(),
-                                                )
-                                                && pane.foreground_program().is_none() =>
+                                                ),
+                                                known_busy: p.async_results.history_known_busy,
+                                            })
+                                            .allows() =>
                                         {
                                             match paste_text_into_pane(pane, &command) {
                                                 Ok(()) => {
@@ -24493,7 +24523,14 @@ async fn event_loop<T: Terminal>(
                                 file_index.as_ref(),
                                 active_tab_path(&session),
                                 &current_config,
-                                panes.table.get(&focused).is_some_and(|pane| pane.is_stream()),
+                                panes
+                                    .table
+                                    .get(&focused)
+                                    .is_some_and(|pane| pane.is_stream()),
+                                focused,
+                                panes.table.get(&focused).and_then(|pane| pane.live_pid()),
+                                current_config.sandbox.profile.hides_home()
+                                    || model.active_sandbox_profile.is_some_and(thegn_core::config::SandboxProfile::hides_home),
                                 lsp_supervisor.handle(),
                                 &model.panel,
                                 &panel_ui.tests,
@@ -24508,7 +24545,14 @@ async fn event_loop<T: Terminal>(
                                 file_index.as_ref(),
                                 active_tab_path(&session),
                                 &current_config,
-                                panes.table.get(&focused).is_some_and(|pane| pane.is_stream()),
+                                panes
+                                    .table
+                                    .get(&focused)
+                                    .is_some_and(|pane| pane.is_stream()),
+                                focused,
+                                panes.table.get(&focused).and_then(|pane| pane.live_pid()),
+                                current_config.sandbox.profile.hides_home()
+                                    || model.active_sandbox_profile.is_some_and(thegn_core::config::SandboxProfile::hides_home),
                                 lsp_supervisor.handle(),
                                 &model.panel,
                                 &panel_ui.tests,
@@ -28450,7 +28494,14 @@ async fn event_loop<T: Terminal>(
                                         file_index.as_ref(),
                                         active_tab_path(&session),
                                         &current_config,
-                                        panes.table.get(&focused).is_some_and(|pane| pane.is_stream()),
+                                        panes
+                                            .table
+                                            .get(&focused)
+                                            .is_some_and(|pane| pane.is_stream()),
+                                        focused,
+                                        panes.table.get(&focused).and_then(|pane| pane.live_pid()),
+                                        current_config.sandbox.profile.hides_home()
+                                            || model.active_sandbox_profile.is_some_and(thegn_core::config::SandboxProfile::hides_home),
                                         lsp_supervisor.handle(),
                                         &model.panel,
                                         &panel_ui.tests,

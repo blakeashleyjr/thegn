@@ -375,6 +375,14 @@ mod tests {
     }
 
     #[test]
+    fn history_command_paste_contains_no_submit_byte() {
+        let out = build_paste_bytes("git status", false);
+        assert_eq!(out, b"git status".to_vec());
+        assert!(!out.contains(&b'\n'));
+        assert!(!out.contains(&b'\r'));
+    }
+
+    #[test]
     fn build_paste_bytes_bracketed_neutralizes_embedded_markers() {
         // Bracketed-paste injection: an embedded end marker must not close the
         // bracket early (hardened for BOTH the register and terminal paths).

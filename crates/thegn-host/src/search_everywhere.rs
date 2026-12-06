@@ -29,6 +29,27 @@ use thegn_svc::lsp::CancelToken;
 
 /// Maximum visible rows for async-mode result lists (Files/Content/Git/Symbols).
 const MAX_ASYNC_ITEMS: usize = 8;
+
+fn history_has_status_row(has_hint: bool, commands_empty: bool, searching: bool) -> bool {
+    has_hint || (commands_empty && !searching)
+}
+
+fn history_command_rows(rows_avail: usize, has_status_row: bool) -> usize {
+    rows_avail.saturating_sub(usize::from(has_status_row))
+}
+
+fn async_range(offset: usize, rendered: usize, total: usize) -> String {
+    if rendered == 0 {
+        format!("0/{total}")
+    } else {
+        format!(
+            "{}-{}/{}",
+            offset + 1,
+            (offset + rendered).min(total),
+            total
+        )
+    }
+}
 const FILE_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
 
 use termwiz::surface::Surface;
@@ -334,6 +355,7 @@ pub enum AsyncSearchResult {
         sg: u64,
         commands: Vec<String>,
         hint: Option<String>,
+        known_busy: bool,
     },
 }
 
@@ -355,6 +377,7 @@ pub struct AsyncResults {
     pub worktrees: Vec<WorktreeNavMatch>,
     pub history: Vec<String>,
     pub history_hint: Option<String>,
+    pub history_known_busy: bool,
 }
 
 impl AsyncResults {
@@ -371,6 +394,7 @@ impl AsyncResults {
         self.worktrees.clear();
         self.history.clear();
         self.history_hint = None;
+        self.history_known_busy = false;
     }
 }
 
@@ -398,6 +422,7 @@ pub struct PaletteSession {
     pub(crate) symbol_search: CancelOnDrop,
     pub(crate) file_search: CancelOnDrop,
     pub(crate) history_search: CancelOnDrop,
+    pub(crate) history_target: Option<(u32, PathBuf)>,
     pub searching: bool,
     pub(crate) db_pending: bool,
     pub(crate) db_key: Option<String>,
@@ -472,6 +497,7 @@ impl PaletteSession {
             symbol_search: CancelOnDrop(CancelToken::new()),
             file_search: CancelOnDrop(CancelToken::new()),
             history_search: CancelOnDrop(CancelToken::new()),
+            history_target: None,
             searching: false,
             db_pending: false,
             db_key: None,
@@ -529,13 +555,21 @@ impl PaletteSession {
 
     /// Remove the last character, re-detect mode.
     pub fn backspace(&mut self) -> (PaletteMode, String) {
-        self.raw_query.pop();
+        if self.mode != PaletteMode::All && self.raw_query == self.mode.prefix() {
+            self.raw_query.clear();
+        } else {
+            self.raw_query.pop();
+        }
         self.apply_query()
     }
 
     pub fn escape_empty_prefix(&mut self) -> Option<(PaletteMode, String)> {
-        (self.mode != PaletteMode::All && self.raw_query == self.mode.prefix())
-            .then(|| self.backspace())
+        if self.mode != PaletteMode::All && self.raw_query == self.mode.prefix() {
+            self.raw_query.clear();
+            Some(self.apply_query())
+        } else {
+            None
+        }
     }
 
     /// Cycle to the next mode, updating the raw_query prefix.
@@ -580,6 +614,7 @@ impl PaletteSession {
         self.search_gen += 1;
         self.async_results.history.clear();
         self.async_results.history_hint = None;
+        self.async_results.history_known_busy = false;
         self.async_results.files.clear();
         self.async_results
             .partial_sources
@@ -609,7 +644,7 @@ impl PaletteSession {
             self.selected = self.palette.selected_idx();
         } else {
             self.selected = self.selected.saturating_sub(1);
-            self.clamp_scroll(MAX_ASYNC_ITEMS);
+            self.clamp_scroll(self.async_visible_rows());
         }
     }
 
@@ -622,7 +657,7 @@ impl PaletteSession {
             let total = self.visible_count();
             if total > 0 {
                 self.selected = (self.selected + 1).min(total - 1);
-                self.clamp_scroll(MAX_ASYNC_ITEMS);
+                self.clamp_scroll(self.async_visible_rows());
             }
         }
     }
@@ -632,6 +667,20 @@ impl PaletteSession {
             self.scroll_offset = self.selected;
         } else if self.selected >= self.scroll_offset + visible {
             self.scroll_offset = self.selected + 1 - visible;
+        }
+    }
+
+    fn async_visible_rows(&self) -> usize {
+        if self.mode == PaletteMode::History
+            && history_has_status_row(
+                self.async_results.history_hint.is_some(),
+                self.async_results.history.is_empty(),
+                self.searching,
+            )
+        {
+            MAX_ASYNC_ITEMS.saturating_sub(1)
+        } else {
+            MAX_ASYNC_ITEMS
         }
     }
 
@@ -821,9 +870,11 @@ impl PaletteSession {
                     sg: g,
                     commands,
                     hint,
+                    known_busy,
                 } if g == sg => {
                     self.async_results.history = commands;
                     self.async_results.history_hint = hint;
+                    self.async_results.history_known_busy = known_busy;
                     self.searching = false;
                     dirty = true;
                 }
@@ -880,6 +931,11 @@ impl PaletteSession {
         // Two-line modes need 2 rows per item.
         let item_rows = match self.mode {
             PaletteMode::Content | PaletteMode::Symbols => shown * 2,
+            PaletteMode::History => shown.max(usize::from(history_has_status_row(
+                self.async_results.history_hint.is_some(),
+                self.async_results.history.is_empty(),
+                self.searching,
+            ))),
             PaletteMode::All if sectioned => shown + all_sections.len(),
             PaletteMode::Files
                 if self
@@ -1055,13 +1111,19 @@ impl PaletteSession {
                 }
             }
             PaletteMode::History => {
+                let has_hint = history_has_status_row(
+                    self.async_results.history_hint.is_some(),
+                    self.async_results.history.is_empty(),
+                    self.searching,
+                );
+                let command_rows = history_command_rows(rows_avail, has_hint);
                 for (row, command) in self
                     .async_results
                     .history
                     .iter()
                     .enumerate()
                     .skip(self.scroll_offset)
-                    .take(rows_avail)
+                    .take(command_rows)
                 {
                     let display = thegn_core::log_redact::redact_text_line(command);
                     draw_single_line_item(
@@ -1073,6 +1135,7 @@ impl PaletteSession {
                         row == self.selected,
                     );
                     row_y += 1;
+                    rendered_hit_count += 1;
                 }
                 if let Some(hint) = &self.async_results.history_hint {
                     let hint = seg(Tok::Slot(S::Ghost2), hint.clone());
@@ -1365,15 +1428,14 @@ impl PaletteSession {
             let total = self.visible_count();
             let count_str = if sectioned {
                 let offset = all_offset;
-                let end = (offset + rendered_hit_count).min(total);
                 if rendered_hit_count == 0 {
                     if total == 0 {
                         "0 matches".to_string()
                     } else {
-                        format!("0/{total}")
+                        async_range(offset, 0, total)
                     }
                 } else {
-                    format!("{}-{}/{}", offset + 1, end, total)
+                    async_range(offset, rendered_hit_count, total)
                 }
             } else if total > MAX_ASYNC_ITEMS {
                 let offset = if self.mode == PaletteMode::All || self.mode.source().is_some() {
@@ -1381,8 +1443,7 @@ impl PaletteSession {
                 } else {
                     self.scroll_offset
                 };
-                let end = (offset + rendered_hit_count).min(total);
-                format!("{}-{}/{}", offset + 1, end, total)
+                async_range(offset, rendered_hit_count, total)
             } else if self.mode == PaletteMode::Content && !self.async_results.content_done {
                 format!("{total}+ matches")
             } else {
@@ -2044,6 +2105,9 @@ pub fn kick_palette_search(
     worktree_root: PathBuf,
     cfg: &thegn_core::config::Config,
     remote_or_stream: bool,
+    target_pane: u32,
+    foreground_pid: Option<u32>,
+    sealed: bool,
     lsp: std::sync::Arc<crate::lsp::LspInner>,
     panel: &crate::panel::PanelData,
     tests: &crate::panel::TestPanelState,
@@ -2084,9 +2148,11 @@ pub fn kick_palette_search(
             // These modes filter the main palette's in-memory source snapshot.
         }
         PaletteMode::History => {
+            session.history_target = Some((target_pane, worktree_root.clone()));
             let all_history = query.starts_with('*');
             let query = query.strip_prefix('*').unwrap_or(&query).to_owned();
-            if let Some(hint) = crate::atuin_history::state_hint(cfg.palette.atuin_history, false, true)
+            if let Some(hint) =
+                crate::atuin_history::state_hint(cfg.palette.atuin_history, false, true)
             {
                 session.async_results.history_hint = Some(hint.to_owned());
                 session.searching = false;
@@ -2094,16 +2160,19 @@ pub fn kick_palette_search(
             }
             session.async_results.history_hint = None;
             let cancel = session.history_search.replace();
-            crate::atuin_history::spawn_search(
+            crate::atuin_history::spawn_search(crate::atuin_history::SearchRequest {
                 query,
-                worktree_root,
+                cwd: worktree_root,
                 all_history,
                 remote_or_stream,
+                sealed: sealed || cfg.sandbox.profile.hides_home(),
+                foreground_pid,
                 sg,
                 tx,
-                waker.clone(),
+                waker: waker.clone(),
                 cancel,
-            );
+                deadline: std::time::Instant::now() + std::time::Duration::from_millis(300),
+            });
         }
         // The frecency opener: filled synchronously from the palette's own
         // frecency-ordered item list — no I/O, no worker.
@@ -2302,6 +2371,32 @@ mod tests {
         let (mode, inner) = PaletteMode::parse("#fn_name");
         assert_eq!(mode, PaletteMode::Symbols);
         assert_eq!(inner, "fn_name");
+    }
+
+    #[test]
+    fn history_prefix_reset_clears_both_characters() {
+        let mut session = PaletteSession::new(Vec::new());
+        session.push_char('h');
+        let (mode, query) = session.push_char(':');
+        assert_eq!(mode, PaletteMode::History);
+        assert!(query.is_empty());
+        let (mode, query) = session.backspace();
+        assert_eq!((mode, query.as_str()), (PaletteMode::All, ""));
+
+        session.push_char('h');
+        session.push_char(':');
+        let reset = session.escape_empty_prefix();
+        assert_eq!(reset, Some((PaletteMode::All, String::new())));
+    }
+
+    #[test]
+    fn history_hints_keep_a_row_and_scrolled_ranges_count_commands() {
+        assert!(history_has_status_row(true, true, false));
+        assert!(history_has_status_row(false, true, false));
+        assert!(!history_has_status_row(false, false, false));
+        assert_eq!(history_command_rows(8, true), 7);
+        assert_eq!(history_command_rows(8, false), 8);
+        assert_eq!(async_range(4, 8, 50), "5-12/50");
     }
 
     #[test]

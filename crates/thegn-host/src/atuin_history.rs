@@ -2,13 +2,16 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use std::{io::Read, thread};
 use thegn_svc::lsp::CancelToken;
 
 pub(crate) const LIMIT: usize = 50;
 const TIMEOUT: Duration = Duration::from_millis(300);
+const MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
+const MAX_ERROR_BYTES: u64 = 64 * 1024;
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
 static ATUIN_FORMAT: OnceLock<Mutex<Option<Option<OutputFormat>>>> = OnceLock::new();
 
 pub(crate) fn state_hint(enabled: bool, remote: bool, installed: bool) -> Option<&'static str> {
@@ -29,6 +32,27 @@ pub(crate) enum OutputFormat {
     Plain,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InsertionEligibility {
+    pub enabled: bool,
+    pub sealed: bool,
+    pub same_target: bool,
+    pub local: bool,
+    pub shell_prompt: bool,
+    pub known_busy: bool,
+}
+
+impl InsertionEligibility {
+    pub(crate) fn allows(self) -> bool {
+        self.enabled
+            && !self.sealed
+            && self.same_target
+            && self.local
+            && self.shell_prompt
+            && !self.known_busy
+    }
+}
+
 pub(crate) fn format_for_version(version: &str) -> OutputFormat {
     let version = version
         .split_whitespace()
@@ -40,7 +64,13 @@ pub(crate) fn format_for_version(version: &str) -> OutputFormat {
         .unwrap_or_default()
         .parse::<u32>()
         .unwrap_or(0);
-    if major >= 18 {
+    let minor = version
+        .split('.')
+        .nth(1)
+        .unwrap_or_default()
+        .parse::<u32>()
+        .unwrap_or(0);
+    if major > 18 || (major == 18 && minor >= 26) {
         OutputFormat::Json
     } else {
         OutputFormat::Plain
@@ -56,11 +86,14 @@ pub(crate) fn search_argv(
     let mut args = vec!["search".to_owned(), "--limit".to_owned(), LIMIT.to_string()];
     match format {
         OutputFormat::Json => args.extend(["--style".to_owned(), "json".to_owned()]),
-        OutputFormat::Plain => args.extend(["--format".to_owned(), "{command}\u{1e}".to_owned()]),
+        OutputFormat::Plain => args.extend(["--cmd-only".to_owned(), "--print0".to_owned()]),
     }
+    let filter_mode = if all_history { "global" } else { "directory" };
+    args.extend(["--filter-mode".to_owned(), filter_mode.to_owned()]);
     if !all_history {
         args.extend(["--cwd".to_owned(), cwd.to_string_lossy().into_owned()]);
     }
+    args.push("--".to_owned());
     if !query.is_empty() {
         args.push(query.to_owned());
     }
@@ -84,9 +117,19 @@ fn repository_root(cwd: &Path) -> Option<std::path::PathBuf> {
     if cwd.join(".git").is_dir() {
         return Some(cwd.to_path_buf());
     }
-    let marker = std::fs::read_to_string(cwd.join(".git")).ok()?;
-    let gitdir = marker.trim().strip_prefix("gitdir:")?;
-    linked_worktree_repo_root(cwd, gitdir)
+    let mut directory = cwd;
+    loop {
+        let marker_path = directory.join(".git");
+        if marker_path.is_dir() {
+            return Some(directory.to_path_buf());
+        }
+        if let Ok(marker) = std::fs::read_to_string(&marker_path) {
+            if let Some(gitdir) = marker.trim().strip_prefix("gitdir:") {
+                return linked_worktree_repo_root(directory, gitdir);
+            }
+        }
+        directory = directory.parent()?;
+    }
 }
 
 pub(crate) fn sanitize_command(command: &str) -> Option<String> {
@@ -117,10 +160,10 @@ pub(crate) fn parse_output(output: &str, format: OutputFormat) -> Vec<String> {
                 .collect()
         }
         OutputFormat::Plain => {
-            let records = if output.contains('\u{1e}') {
-                output.split('\u{1e}').collect::<Vec<_>>()
-            } else if !output.contains('\n') {
-                vec![output]
+            let records = if output.contains('\0') && output.ends_with('\0') {
+                output[..output.len() - 1].split('\0').collect::<Vec<_>>()
+            } else if output.contains('\0') {
+                return Vec::new();
             } else {
                 Vec::new()
             };
@@ -144,17 +187,45 @@ fn output_with_deadline(
     cancel: &CancelToken,
     deadline: Instant,
 ) -> Option<std::process::Output> {
+    if cancel.is_cancelled() || Instant::now() >= deadline {
+        return None;
+    }
     let mut child = Command::new("atuin")
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
+        .env_remove("ATUIN_QUERY")
         .spawn()
         .ok()?;
     let mut stdout = child.stdout.take()?;
+    let stderr = child.stderr.take()?;
+    let (reader_tx, reader_rx) = mpsc::channel();
     let reader = thread::spawn(move || {
         let mut output = Vec::new();
-        stdout.read_to_end(&mut output).map(|()| output)
+        let result = stdout
+            .take(MAX_OUTPUT_BYTES + 1)
+            .read_to_end(&mut output)
+            .and_then(|_| {
+                if output.len() as u64 > MAX_OUTPUT_BYTES {
+                    Err(std::io::Error::other(
+                        "Atuin output exceeded its byte limit",
+                    ))
+                } else {
+                    Ok(output)
+                }
+            });
+        let _sent = reader_tx.send(result);
+    });
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    let stderr_reader = thread::spawn(move || {
+        let mut stderr = stderr;
+        let mut output = Vec::new();
+        let result = stderr
+            .take(MAX_ERROR_BYTES + 1)
+            .read_to_end(&mut output)
+            .map(|()| output);
+        let _sent = stderr_tx.send(result);
     });
     loop {
         if cancel.is_cancelled() {
@@ -169,11 +240,14 @@ fn output_with_deadline(
         match child.try_wait() {
             Ok(Some(_)) => {
                 let status = child.wait().ok()?;
-                let stdout = reader.join().ok()?.ok()?;
+                let stdout = receive_until(&reader_rx, cancel, deadline)?.ok()?;
+                let stderr = receive_until(&stderr_rx, cancel, deadline)?.ok()?;
+                let _joined = reader.join();
+                let _stderr_joined = stderr_reader.join();
                 return Some(std::process::Output {
                     status,
                     stdout,
-                    stderr: Vec::new(),
+                    stderr,
                 });
             }
             Ok(None) => {}
@@ -201,42 +275,115 @@ fn output_with_deadline(
     }
 }
 
-fn installed_format(cancel: &CancelToken) -> Option<OutputFormat> {
+fn receive_until<T>(
+    receiver: &mpsc::Receiver<T>,
+    cancel: &CancelToken,
+    deadline: Instant,
+) -> Option<T> {
+    loop {
+        if cancel.is_cancelled() || Instant::now() >= deadline {
+            return None;
+        }
+        let wait = deadline
+            .saturating_duration_since(Instant::now())
+            .min(POLL_INTERVAL);
+        match receiver.recv_timeout(wait) {
+            Ok(value) => return Some(value),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
+fn installed_format(cancel: &CancelToken, deadline: Instant) -> Option<OutputFormat> {
     let cache = ATUIN_FORMAT.get_or_init(|| Mutex::new(None));
-    let mut cached = cache.lock().unwrap_or_else(|poison| poison.into_inner());
-    if let Some(format) = *cached {
+    if let Some(format) = *cache.lock().unwrap_or_else(|poison| poison.into_inner()) {
         return format;
     }
-    let probed = output_with_deadline(&["--version".to_owned()], cancel, Instant::now() + TIMEOUT)
+    let probed = output_with_deadline(&["--version".to_owned()], cancel, deadline)
         .filter(|output| output.status.success())
         .map(|output| format_for_version(&String::from_utf8_lossy(&output.stdout)));
-    if cancel.is_cancelled() {
+    if cancel.is_cancelled() || Instant::now() >= deadline {
         return None;
     }
-    *cached = Some(probed);
+    if let Some(format) = probed {
+        *cache.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(Some(format));
+    }
     probed
 }
 
-pub(crate) fn spawn_search(
-    query: String,
-    cwd: std::path::PathBuf,
+fn unsupported_option(stderr: &[u8]) -> bool {
+    let message = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    message.contains("unknown option")
+        || message.contains("unexpected argument")
+        || message.contains("invalid value")
+}
+
+fn no_matches(output: &std::process::Output, format: OutputFormat) -> bool {
+    output.status.code() == Some(1)
+        && match format {
+            OutputFormat::Json => String::from_utf8_lossy(&output.stdout).trim() == "[]",
+            OutputFormat::Plain => output.stdout.is_empty(),
+        }
+}
+
+fn should_search_repo_root(
     all_history: bool,
-    remote_or_stream: bool,
-    sg: u64,
-    tx: tokio::sync::mpsc::UnboundedSender<crate::search_everywhere::AsyncSearchResult>,
-    waker: termwiz::terminal::TerminalWaker,
-    cancel: CancelToken,
-) {
+    commands_empty: bool,
+    hint_is_none: bool,
+    root_differs: bool,
+) -> bool {
+    !all_history && commands_empty && hint_is_none && root_differs
+}
+
+pub(crate) struct SearchRequest {
+    pub query: String,
+    pub cwd: std::path::PathBuf,
+    pub all_history: bool,
+    pub remote_or_stream: bool,
+    pub sealed: bool,
+    pub foreground_pid: Option<u32>,
+    pub sg: u64,
+    pub tx: tokio::sync::mpsc::UnboundedSender<crate::search_everywhere::AsyncSearchResult>,
+    pub waker: termwiz::terminal::TerminalWaker,
+    pub cancel: CancelToken,
+    pub deadline: Instant,
+}
+
+pub(crate) fn spawn_search(request: SearchRequest) {
     tokio::task::spawn_blocking(move || {
+        let SearchRequest {
+            query,
+            cwd,
+            all_history,
+            remote_or_stream,
+            sealed,
+            foreground_pid,
+            sg,
+            tx,
+            waker,
+            cancel,
+            deadline: search_deadline,
+        } = request;
         if cancel.is_cancelled() {
             return;
         }
-        if remote_or_stream || thegn_core::remote::GitLoc::for_worktree(&cwd).is_remote() {
+        if Instant::now() >= search_deadline {
+            return;
+        }
+        if remote_or_stream
+            || sealed
+            || !matches!(
+                thegn_core::remote::GitLoc::for_worktree_checked(&cwd),
+                Ok(thegn_core::remote::GitLoc::Local(_))
+            )
+        {
             let _sent = tx.send(
                 crate::search_everywhere::AsyncSearchResult::HistoryMatches {
                     sg,
                     commands: Vec::new(),
                     hint: state_hint(true, true, true).map(str::to_owned),
+                    known_busy: false,
                 },
             );
             if let Err(error) = _sent {
@@ -248,8 +395,12 @@ pub(crate) fn spawn_search(
             }
             return;
         }
-        let search_deadline = Instant::now() + TIMEOUT;
-        let (mut commands, mut hint, format) = match installed_format(&cancel) {
+        let known_busy = foreground_pid
+            .is_some_and(|pid| crate::pane::foreground_program_for_pid(pid).is_some());
+        if cancel.is_cancelled() || Instant::now() >= search_deadline {
+            return;
+        }
+        let (mut commands, mut hint, format) = match installed_format(&cancel, search_deadline) {
             _ if cancel.is_cancelled() => return,
             None => (
                 Vec::new(),
@@ -265,6 +416,28 @@ pub(crate) fn spawn_search(
                         None,
                         Some(format),
                     ),
+                    Some(output) if no_matches(&output, format) => (Vec::new(), None, Some(format)),
+                    Some(output)
+                        if format == OutputFormat::Json && unsupported_option(&output.stderr) =>
+                    {
+                        let fallback = OutputFormat::Plain;
+                        let fallback_args = search_argv(&query, &cwd, all_history, fallback);
+                        match output_with_deadline(&fallback_args, &cancel, search_deadline) {
+                            Some(output) if output.status.success() => (
+                                parse_output(&String::from_utf8_lossy(&output.stdout), fallback),
+                                None,
+                                Some(fallback),
+                            ),
+                            Some(output) if no_matches(&output, fallback) => {
+                                (Vec::new(), None, Some(fallback))
+                            }
+                            _ => (
+                                Vec::new(),
+                                Some("Atuin search timed out or failed".to_owned()),
+                                Some(fallback),
+                            ),
+                        }
+                    }
                     _ => (
                         Vec::new(),
                         Some("Atuin search timed out or failed".to_owned()),
@@ -273,32 +446,50 @@ pub(crate) fn spawn_search(
                 }
             }
         };
-        if hint.is_none()
-            && !all_history
-            && let Some(format) = format
+        let root = if should_search_repo_root(
+            all_history,
+            commands.is_empty(),
+            hint.is_none(),
+            true,
+        ) {
+            repository_root(&cwd)
+        } else {
+            None
+        };
+        if should_search_repo_root(
+            all_history,
+            commands.is_empty(),
+            hint.is_none(),
+            root.as_ref().is_some_and(|root| root != &cwd),
+        ) && let Some(format) = format
+            && let Some(root) = root
         {
-            if let Some(root) = repository_root(&cwd).filter(|root| root != &cwd) {
-                let args = search_argv(&query, &root, false, format);
-                match output_with_deadline(&args, &cancel, search_deadline) {
-                    None if cancel.is_cancelled() => return,
-                    Some(output) if output.status.success() => {
-                        let mut seen = commands
-                            .iter()
-                            .cloned()
-                            .collect::<std::collections::HashSet<_>>();
-                        commands.extend(
-                            parse_output(&String::from_utf8_lossy(&output.stdout), format)
-                                .into_iter()
-                                .filter(|command| seen.insert(command.clone())),
-                        );
-                        commands.truncate(LIMIT);
-                    }
-                    _ => hint = Some("Atuin repo-root search timed out or failed".to_owned()),
+            let args = search_argv(&query, &root, false, format);
+            match output_with_deadline(&args, &cancel, search_deadline) {
+                None if cancel.is_cancelled() => return,
+                Some(output) if output.status.success() => {
+                    let mut seen = commands
+                        .iter()
+                        .cloned()
+                        .collect::<std::collections::HashSet<_>>();
+                    commands.extend(
+                        parse_output(&String::from_utf8_lossy(&output.stdout), format)
+                            .into_iter()
+                            .filter(|command| seen.insert(command.clone())),
+                    );
+                    commands.truncate(LIMIT);
                 }
+                Some(output) if no_matches(&output, format) => {}
+                _ => hint = Some("Atuin repo-root search timed out or failed".to_owned()),
             }
         }
         if let Err(error) = tx.send(
-            crate::search_everywhere::AsyncSearchResult::HistoryMatches { sg, commands, hint },
+            crate::search_everywhere::AsyncSearchResult::HistoryMatches {
+                sg,
+                commands,
+                hint,
+                known_busy,
+            },
         ) {
             tracing::debug!(target: "thegn::palette", %error, "Atuin result consumer closed");
             return;
@@ -329,8 +520,11 @@ mod tests {
                 "50",
                 "--style",
                 "json",
+                "--filter-mode",
+                "directory",
                 "--cwd",
                 "/work/tree",
+                "--",
                 "git status"
             ]
             .into_iter()
@@ -343,7 +537,28 @@ mod tests {
         );
         assert_eq!(
             search_argv("x", Path::new("/work/tree"), true, OutputFormat::Plain)[4],
-            "{command}\u{1e}"
+            "--print0"
+        );
+        let leading_hyphen =
+            search_argv("--help", Path::new("/work/tree"), false, OutputFormat::Json);
+        assert_eq!(
+            leading_hyphen[leading_hyphen.len() - 2..]
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["--", "--help"]
+        );
+        let empty = search_argv("", Path::new("/work/tree"), false, OutputFormat::Json);
+        assert_eq!(empty.last().map(String::as_str), Some("--"));
+        assert!(
+            empty
+                .windows(2)
+                .any(|pair| pair[0] == "--filter-mode" && pair[1] == "directory")
+        );
+        let all = search_argv("x", Path::new("/work/tree"), true, OutputFormat::Json);
+        assert!(
+            all.windows(2)
+                .any(|pair| pair[0] == "--filter-mode" && pair[1] == "global")
         );
     }
 
@@ -359,8 +574,36 @@ mod tests {
     }
 
     #[test]
-    fn version_selects_json_only_for_supported_major_versions() {
-        assert_eq!(format_for_version("atuin 18.3.0"), OutputFormat::Json);
+    fn repository_root_walks_up_from_a_subdirectory() {
+        let root = std::env::temp_dir().join(format!(
+            "thegn-atuin-history-root-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default()
+        ));
+        let nested = root.join("src/nested");
+        std::fs::create_dir_all(&nested).expect("create nested temporary worktree");
+        std::fs::create_dir(root.join(".git")).expect("create repository marker");
+        assert_eq!(repository_root(&nested), Some(root.clone()));
+        std::fs::remove_dir_all(root).expect("remove temporary repository");
+    }
+
+    #[test]
+    fn empty_worktree_results_qualify_for_repo_root_fallback() {
+        assert!(should_search_repo_root(false, true, true, true));
+        assert!(!should_search_repo_root(false, false, true, true));
+        assert!(!should_search_repo_root(false, true, false, true));
+        assert!(!should_search_repo_root(true, true, true, true));
+        assert!(!should_search_repo_root(false, true, true, false));
+    }
+
+    #[test]
+    fn version_selects_json_only_from_18_26() {
+        assert_eq!(format_for_version("atuin 18.3.0"), OutputFormat::Plain);
+        assert_eq!(format_for_version("atuin 18.25.0"), OutputFormat::Plain);
+        assert_eq!(format_for_version("atuin 18.26.0"), OutputFormat::Json);
         assert_eq!(format_for_version("atuin 17.2.0"), OutputFormat::Plain);
         assert_eq!(format_for_version("unknown"), OutputFormat::Plain);
     }
@@ -375,10 +618,7 @@ mod tests {
             vec!["git status".to_owned()]
         );
         assert_eq!(
-            parse_output(
-                "git status\u{1e}\necho\x1b[31munsafe\u{1e}\n",
-                OutputFormat::Plain
-            ),
+            parse_output("git status\0echo\x1b[31munsafe\0", OutputFormat::Plain),
             vec!["git status".to_owned()]
         );
         assert_eq!(
@@ -389,6 +629,14 @@ mod tests {
             vec!["one".to_owned(), "two".to_owned()]
         );
         assert!(parse_output("partial one\npartial two", OutputFormat::Plain).is_empty());
+        assert_eq!(
+            parse_output(
+                "echo one\u{1e}two\0multi\nline\0echo safe\0",
+                OutputFormat::Plain
+            ),
+            vec!["echo safe".to_owned()]
+        );
+        assert!(unsupported_option(b"unexpected argument '--style'"));
     }
 
     #[test]
@@ -410,5 +658,63 @@ mod tests {
         );
         assert_eq!(state_hint(true, false, false), Some("Atuin not found"));
         assert_eq!(state_hint(true, false, true), None);
+    }
+
+    #[test]
+    fn insertion_requires_the_same_opted_in_local_idle_shell_target() {
+        let eligible = InsertionEligibility {
+            enabled: true,
+            sealed: false,
+            same_target: true,
+            local: true,
+            shell_prompt: true,
+            known_busy: false,
+        };
+        assert!(
+            eligible.allows(),
+            "daemon-backed local shell remains eligible"
+        );
+        assert!(
+            !InsertionEligibility {
+                local: false,
+                ..eligible
+            }
+            .allows()
+        );
+        assert!(
+            !InsertionEligibility {
+                enabled: false,
+                ..eligible
+            }
+            .allows()
+        );
+        assert!(
+            !InsertionEligibility {
+                sealed: true,
+                ..eligible
+            }
+            .allows()
+        );
+        assert!(
+            !InsertionEligibility {
+                same_target: false,
+                ..eligible
+            }
+            .allows()
+        );
+        assert!(
+            !InsertionEligibility {
+                known_busy: true,
+                ..eligible
+            }
+            .allows()
+        );
+        assert!(
+            !InsertionEligibility {
+                shell_prompt: false,
+                ..eligible
+            }
+            .allows()
+        );
     }
 }

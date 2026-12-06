@@ -79,6 +79,11 @@ selectable; the selected index SHALL continue to refer only to result rows.
 
 The palette SHALL support prefix-routed modes (e.g. All, Files, Content, Git, Symbols). Files search MUST use a synchronous, gitignore-aware in-process walk and the pure-Rust fuzzy matcher, with gitignored paths available as a second pass. Content search MUST use the in-process ignore walker and regex matcher rather than shelling out to an external palette process. Search work runs off the event loop.
 
+#### Scenario: Content search mode
+
+- **WHEN** the user enters the content-search prefix and a query
+- **THEN** the palette returns ripgrep matches across the workspace
+
 ### Requirement: Opt-in local Atuin history source
 
 When `[palette] atuin_history = true`, Search Everywhere SHALL provide an `h:` source that searches history through the local public Atuin CLI with bounded arguments, a result limit, and a short timeout. Unless the query uses the all-history toggle, search SHALL be scoped to the active worktree path. Results SHALL contain only single-line commands without control characters; selecting one SHALL insert it into a local shell prompt without submitting it. The source SHALL be unavailable by default and disabled for remote worktrees or stream panes.
@@ -88,10 +93,15 @@ When `[palette] atuin_history = true`, Search Everywhere SHALL provide an `h:` s
 - **WHEN** a user selects a history result
 - **THEN** thegn pastes the command into the local pane and does not send Enter
 
-#### Scenario: Content search mode
+#### Scenario: Disabled History states
 
-- **WHEN** the user enters the content-search prefix and a query
-- **THEN** the palette returns ripgrep matches across the workspace
+- **WHEN** History is disabled, Atuin is unavailable, or the target pane is remote or sealed
+- **THEN** the History mode shows one explanatory row and exposes no commands
+
+#### Scenario: Safe History insertion
+
+- **WHEN** a user selects a History result for the same eligible local shell pane and worktree
+- **THEN** thegn inserts the command at an idle shell prompt without submitting it
 
 ### Requirement: Bounded file provider work
 
