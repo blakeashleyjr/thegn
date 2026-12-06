@@ -17,6 +17,22 @@ config_enum! {
     } default = Ready;
 }
 
+/// `[sidebar]` settings.
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct SidebarConfig {
+    /// What unread worktree-name bolding represents.
+    pub emphasize: SidebarEmphasis,
+}
+
+impl Default for SidebarConfig {
+    fn default() -> Self {
+        Self {
+            emphasize: SidebarEmphasis::default(),
+        }
+    }
+}
+
 config_enum! {
     /// How workspaces (repos) order in the sidebar. "manual" preserves the
     /// user's persisted order (`workspaces.position`, Ctrl+Alt+↑/↓);
@@ -284,8 +300,6 @@ pub struct UiConfig {
     /// most-urgent project to the top (see [`WorkspaceSort`]).
     #[serde(rename = "sidebar_project_sort", alias = "sidebar_workspace_sort")]
     pub sidebar_workspace_sort: WorkspaceSort,
-    /// What sidebar worktree-name bolding represents.
-    pub sidebar_emphasize: SidebarEmphasis,
     /// Sidebar TERMINALS section visibility (see [`TerminalsSection`]).
     pub sidebar_terminals_section: TerminalsSection,
     /// Hold the sidebar's worktree order steady while you are navigating it —
@@ -412,7 +426,6 @@ impl Default for UiConfig {
             full_mode_chip: true,
             dismiss_overlay_on_click_outside: true,
             sidebar_workspace_sort: WorkspaceSort::default(),
-            sidebar_emphasize: SidebarEmphasis::default(),
             sidebar_terminals_section: TerminalsSection::default(),
             sidebar_freeze_sort: true,
             sidebar_nav_skips_collapsed: true,
@@ -580,6 +593,26 @@ mod tests {
         // (mirrors `[panel] width`), so a silly number must not fail the load.
         let cfg: UiConfig = toml::from_str("sidebar_width = 9999").unwrap();
         assert_eq!(cfg.sidebar_width, Some(9999));
+    }
+
+    #[test]
+    fn sidebar_emphasis_config_defaults_and_parses_all_modes() {
+        use crate::config::Config;
+
+        assert_eq!(
+            Config::default().sidebar.emphasize,
+            SidebarEmphasis::Ready
+        );
+        for (value, expected) in [
+            ("ready", SidebarEmphasis::Ready),
+            ("attention", SidebarEmphasis::Attention),
+            ("activity", SidebarEmphasis::Activity),
+            ("off", SidebarEmphasis::Off),
+        ] {
+            let config: Config = toml::from_str(&format!("[sidebar]\nemphasize = \"{value}\""))
+                .unwrap();
+            assert_eq!(config.sidebar.emphasize, expected, "{value}");
+        }
     }
 
     #[test]

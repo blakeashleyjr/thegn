@@ -176,6 +176,7 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     // Unlisted `[ui]` keys default to Restart (unsure they are re-read).
     ("ui.*", Restart, H::None),
     ("ui.sidebar_*", Live, H::Sidebar),
+    ("sidebar.*", Live, H::Sidebar),
     ("ui.fullscreen_*", Live, H::Layout),
     ("ui.confirm_delete_project", NextUse, H::None),
     ("ui.confirm_quit", NextUse, H::None),

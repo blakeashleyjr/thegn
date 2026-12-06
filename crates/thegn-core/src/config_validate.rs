@@ -2258,7 +2258,7 @@ mod tests {
         // — pure append-only conflict resolution for configured paths.
         // 113 → 114: `[panel] plain_terminal` (PlainTerminalPanel) — the local
         // terminal panel default; explicit visibility is persisted per cwd.
-        // 114 → 115: `[ui] sidebar_emphasize` (SidebarEmphasis) — which unread
+        // 114 → 115: `[sidebar] emphasize` (SidebarEmphasis) — which unread
         // worktree signals receive bold emphasis.
         assert_eq!(
             defs.len(),
@@ -2304,6 +2304,7 @@ mod tests {
         has("issues.provider", "IssueProviderKind");
         has("ui.sidebar_focus_detail", "FocusDetail");
         has("ui.sidebar_detail_when", "DetailWhen");
+        has("sidebar.emphasize", "SidebarEmphasis");
         has("sandbox.git.mode", "SandboxGitMode");
         has("sandbox.git.transport", "GitTransport");
         has("sandbox.git.credential", "GitCredential");

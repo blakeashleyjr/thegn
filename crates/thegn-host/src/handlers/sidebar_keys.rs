@@ -1393,8 +1393,8 @@ impl SidebarState {
     /// This is the runtime toggle for `[ui] sidebar_focus_detail`, which was
     /// previously reachable only by editing config. The choice is held as an
     /// *override* rather than written into `self.view.display`, because a
-    /// config reload rebuilds `view.display` wholesale from `[ui]`
-    /// (`SidebarDisplay::from_ui`) and would silently discard it.
+    /// config reload rebuilds `view.display` wholesale from config
+    /// (`SidebarDisplay::from_config`) and would silently discard it.
     pub(crate) fn cycle_focus_detail(&mut self, model: &mut FrameModel) -> SidebarOutcome {
         use thegn_core::config::FocusDetail;
         let next = match self.focus_detail() {

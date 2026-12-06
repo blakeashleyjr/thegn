@@ -117,7 +117,7 @@ impl SidebarDisplay {
     /// Snapshot the row-display options from `[ui]` config.
     pub fn from_ui(ui: &thegn_core::config::UiConfig) -> Self {
         Self {
-            emphasize: ui.sidebar_emphasize,
+            emphasize: thegn_core::config::SidebarEmphasis::default(),
             show_status_icon: ui.sidebar_show_status_icon,
             show_diff_stat: ui.sidebar_show_diff_stat,
             show_ahead_behind: ui.sidebar_show_ahead_behind,
@@ -150,6 +150,13 @@ impl SidebarDisplay {
             batch_group_min: ui.sidebar_batch_group_min,
             finished_pipeline_days: ui.sidebar_finished_pipeline_days,
         }
+    }
+
+    /// Snapshot `[ui]` row details and `[sidebar]` emphasis settings.
+    pub fn from_config(config: &thegn_core::config::Config) -> Self {
+        let mut display = Self::from_ui(&config.ui);
+        display.emphasize = config.sidebar.emphasize;
+        display
     }
 
     /// The `ahead` marker glyph: the config override, or the caps default (`↑` /
@@ -1928,23 +1935,37 @@ fn emphasis_reason(
     use crate::sidebar::ActivityState;
     use thegn_core::attention::{AttentionReason as R, AttentionTier as T};
     use thegn_core::config::SidebarEmphasis as M;
+    if row.folder_gone || row.active {
+        return None;
+    }
     let score = row.attention;
     match mode {
         M::Off => None,
-        M::Ready => match row.activity {
-            ActivityState::Waiting => match score.map(|s| s.reason) {
-                Some(R::AgentNeedsInput) => Some("needs input"),
-                Some(R::GateError | R::AgentBlocked | R::QueueNeedsHuman) => None,
-                _ => Some("agent ready"),
-            },
-            _ if score.is_some_and(|s| matches!(s.reason, R::AgentDone | R::AgentWaiting)) => {
-                Some("agent ready")
+        M::Ready => {
+            let reason = score.map(|s| s.reason);
+            if row.activity == ActivityState::Waiting && row.has_agent {
+                Some(if reason == Some(R::AgentNeedsInput) {
+                    "needs input"
+                } else {
+                    "agent ready"
+                })
+            } else {
+                match reason {
+                    Some(R::AgentNeedsInput)
+                        if row.activity != ActivityState::Read =>
+                    {
+                        Some("needs input")
+                    }
+                    Some(R::AgentDone)
+                        if row.has_agent
+                            && !matches!(row.activity, ActivityState::Active | ActivityState::Read) =>
+                    {
+                        Some("agent ready")
+                    }
+                    _ => None,
+                }
             }
-            _ if score.is_some_and(|s| s.tier == T::Blocked && s.reason == R::AgentNeedsInput) => {
-                Some("needs input")
-            }
-            _ => None,
-        },
+        }
         M::Attention => {
             if row.activity == ActivityState::Failed {
                 Some("bring-up failed")
@@ -1957,13 +1978,22 @@ fn emphasis_reason(
         }
         M::Activity => match row.activity {
             ActivityState::Active | ActivityState::Loading => Some("activity"),
-            ActivityState::Waiting => match score.map(|s| s.reason) {
-                Some(R::AgentNeedsInput) => Some("needs input"),
-                _ => Some("agent ready"),
-            },
+            ActivityState::Waiting if row.has_agent => {
+                if score.is_some_and(|s| s.reason == R::AgentNeedsInput) {
+                    Some("needs input")
+                } else {
+                    Some("agent ready")
+                }
+            }
+            ActivityState::Waiting => None,
             ActivityState::Failed => Some("bring-up failed"),
+            ActivityState::Read => None,
             _ => score.and_then(|s| match s.tier {
-                T::Blocked | T::Failure | T::Waiting => Some(s.reason.label()),
+                T::Blocked | T::Failure | T::Waiting
+                    if !matches!(s.reason, R::GateError | R::AgentBlocked | R::QueueNeedsHuman) =>
+                {
+                    Some(s.reason.label())
+                }
                 _ => None,
             }),
         },
@@ -2388,11 +2418,9 @@ fn compose_row_lines(
             let label = seg(tone, display_cell(&row.label));
             let emphasize_group = match disp.emphasize {
                 thegn_core::config::SidebarEmphasis::Ready
+                | thegn_core::config::SidebarEmphasis::Activity
                 | thegn_core::config::SidebarEmphasis::Off => false,
                 thegn_core::config::SidebarEmphasis::Attention => stats.blocked > 0,
-                thegn_core::config::SidebarEmphasis::Activity => {
-                    stats.blocked > 0 || stats.active > 0 || stats.done > 0
-                }
             };
             l.push(if emphasize_group {
                 label.bold()
@@ -2491,6 +2519,10 @@ fn compose_row_lines(
                 display_cell(shown_name(&label, row.batch_prefix.as_deref())),
             );
             left.push(if name_bold { name.bold() } else { name });
+            if is_cursor && let Some(reason) = emphasis_reason(row, disp.emphasize) {
+                left.push(sp(2));
+                left.push(seg(Tok::Slot(S::Faint), format!("· {reason}")));
+            }
             if row.folder_gone {
                 left.push(sp(1));
                 left.push(seg(Tok::Slot(S::Ghost), "folder gone"));
@@ -2698,11 +2730,6 @@ fn compose_row_lines(
                 }
             {
                 lines.push(detail);
-            }
-            if is_cursor && let Some(reason) = emphasis_reason(row, disp.emphasize) {
-                let (mut lead, _) = detail_tree_lead(row.depth, is_last, guides);
-                lead.push(seg(Tok::Slot(S::Faint), reason));
-                lines.push(Line::Segs(lead));
             }
             lines
         }
@@ -5368,14 +5395,23 @@ mod tests {
         use crate::sidebar::{ActivityState as A, SidebarRow};
         use thegn_core::attention::{AttentionReason as R, AttentionScore, AttentionTier as T};
         use thegn_core::config::SidebarEmphasis as M;
-        let mut row = |activity| SidebarRow {
+        let row = |activity| SidebarRow {
             folder_gone: false,
+            has_agent: true,
             activity,
             ..SidebarRow::base(RowKind::Worktree, 1, "wt", "ws")
         };
         let signals = [
             (
-                row(A::Waiting),
+                {
+                    let mut r = row(A::Waiting);
+                    r.attention = Some(AttentionScore {
+                        tier: T::Waiting,
+                        reason: R::AgentWaiting,
+                        ..Default::default()
+                    });
+                    r
+                },
                 [Some("agent ready"), None, Some("agent ready")],
             ),
             (
@@ -5392,7 +5428,19 @@ mod tests {
             ),
             (
                 {
-                    let mut r = row(A::Waiting);
+                    let mut r = row(A::Read);
+                    r.attention = Some(AttentionScore {
+                        tier: T::Waiting,
+                        reason: R::AgentDone,
+                        ..Default::default()
+                    });
+                    r
+                },
+                [None, None, None],
+            ),
+            (
+                {
+                    let mut r = row(A::Read);
                     r.attention = Some(AttentionScore {
                         tier: T::Blocked,
                         reason: R::AgentNeedsInput,
@@ -5401,14 +5449,14 @@ mod tests {
                     r
                 },
                 [
-                    Some("needs input"),
+                    None,
                     Some("agent needs input"),
-                    Some("needs input"),
+                    None,
                 ],
             ),
             (
                 {
-                    let mut r = row(A::Waiting);
+                    let mut r = row(A::Read);
                     r.attention = Some(AttentionScore {
                         tier: T::Blocked,
                         reason: R::QueueNeedsHuman,
@@ -5419,7 +5467,23 @@ mod tests {
                 [
                     None,
                     Some("merge queue needs you"),
-                    Some("merge queue needs you"),
+                    None,
+                ],
+            ),
+            (
+                {
+                    let mut r = row(A::Read);
+                    r.attention = Some(AttentionScore {
+                        tier: T::Blocked,
+                        reason: R::GateError,
+                        ..Default::default()
+                    });
+                    r
+                },
+                [
+                    None,
+                    Some("merge gate could not run"),
+                    None,
                 ],
             ),
             (
@@ -5433,10 +5497,30 @@ mod tests {
                     r
                 },
                 [
-                    None,
+                    Some("agent ready"),
                     Some("merge gate could not run"),
-                    Some("merge gate could not run"),
+                    Some("agent ready"),
                 ],
+            ),
+            (
+                {
+                    let mut r = row(A::Active);
+                    r.attention = Some(AttentionScore {
+                        tier: T::Waiting,
+                        reason: R::AgentDone,
+                        ..Default::default()
+                    });
+                    r
+                },
+                [None, None, Some("activity")],
+            ),
+            (
+                {
+                    let mut r = row(A::Waiting);
+                    r.has_agent = false;
+                    r
+                },
+                [None, None, None],
             ),
             (
                 row(A::Failed),
@@ -5464,6 +5548,56 @@ mod tests {
             ] {
                 assert_eq!(name_tone(&r, false, mode).1, reason.is_some());
             }
+        }
+    }
+
+    #[test]
+    fn build_sidebar_keeps_emphasis_reason_with_and_without_detail() {
+        use crate::sidebar::{ActivityState, SidebarRow};
+        use thegn_core::attention::{AttentionReason, AttentionScore, AttentionTier};
+
+        for with_detail in [false, true] {
+            let row = SidebarRow {
+                folder_gone: false,
+                activity: ActivityState::Read,
+                has_agent: true,
+                branch: with_detail.then(|| "topic".to_string()),
+                branch_meta: with_detail.then_some(thegn_svc::git::BranchMeta {
+                    dirty_files: Some(1),
+                    ..Default::default()
+                }),
+                attention: Some(AttentionScore {
+                    tier: AttentionTier::Blocked,
+                    reason: AttentionReason::AgentNeedsInput,
+                    ..Default::default()
+                }),
+                ..SidebarRow::base(RowKind::Worktree, 1, "topic", "ws")
+            };
+            let model = FrameModel {
+                sidebar_rows: vec![row],
+                sidebar_selected: 0,
+                sidebar_focused: true,
+                sidebar_display: SidebarDisplay {
+                    focus_detail: thegn_core::config::FocusDetail::All,
+                    detail_when: thegn_core::config::DetailWhen::Focused,
+                    detail_branch: with_detail,
+                    ..SidebarDisplay::default()
+                },
+                ..FrameModel::default()
+            };
+            let frame = build_sidebar(
+                &model,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    cols: 60,
+                    rows: 12,
+                },
+                0,
+            );
+            let placement = frame.rows.iter().find(|row| row.visible_index == 0).unwrap();
+            assert_eq!(placement.height, if with_detail { 2 } else { 1 });
+            assert!(line_text(&placement.lines).contains("needs input"));
         }
     }
 

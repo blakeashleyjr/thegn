@@ -292,7 +292,7 @@ fn sidebar(plan: &ReloadPlan, ctx: &mut ReloadCtx<'_>) {
     ctx.sb.view.lead_setup_row = !ctx.sb.view.lead_enabled;
     ctx.sb.view.lead_disabled_reason = crate::lead::disabled_reason(ctx.new_cfg);
     crate::sidebar_freeze::set_enabled(ctx.sb, ui.sidebar_freeze_sort, &ctx.model.sidebar_status);
-    ctx.sb.view.display = crate::sidebar_view::SidebarDisplay::from_ui(ui);
+    ctx.sb.view.display = crate::sidebar_view::SidebarDisplay::from_config(ctx.new_cfg);
     let changed = plan
         .live
         .get(&ReloadHook::Sidebar)
@@ -411,11 +411,11 @@ mod tests {
         fn new(old: &Config) -> Self {
             let model = FrameModel {
                 weather_cfg: old.weather.clone(),
-                sidebar_display: crate::sidebar_view::SidebarDisplay::from_ui(&old.ui),
+                sidebar_display: crate::sidebar_view::SidebarDisplay::from_config(old),
                 ..FrameModel::default()
             };
             let mut sb = SidebarState::default();
-            sb.view.display = crate::sidebar_view::SidebarDisplay::from_ui(&old.ui);
+            sb.view.display = crate::sidebar_view::SidebarDisplay::from_config(old);
             Self {
                 model,
                 sb,
