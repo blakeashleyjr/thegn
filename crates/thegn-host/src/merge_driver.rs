@@ -2814,11 +2814,6 @@ mod tests {
         #[test]
         fn agent_resolves_conflict_and_branch_lands() {
             let (_fixture, root, feat_wt) = conflicting_repo("resolve");
-            // The hardened agent sandbox's commit-only git policy confines a
-            // lane to a NAMESPACED branch (a top-level `feat` would expose every
-            // top-level ref, so it falls back to read-only git and the worker is
-            // held). Lane branches are always namespaced (`tg/<name>`).
-            git(&feat_wt, &["branch", "-m", "feat", "tg/feat"]);
             let before = out(&root, &["rev-parse", "main"]);
             let prompt_file = feat_wt.join("conflict-task.txt");
             let gate_log = root.join("conflict-gate-runs.txt");
@@ -2870,13 +2865,13 @@ mod tests {
             );
             assert_eq!(
                 out_.landed,
-                ["tg/feat"],
+                ["feat"],
                 "branch should land after the agent fix"
             );
             assert!(out_.needs_human.is_empty());
             assert_ne!(out(&root, &["rev-parse", "main"]), before, "main advanced");
             let prompt = std::fs::read_to_string(prompt_file).unwrap();
-            assert!(prompt.contains("branch `tg/feat`"), "{prompt}");
+            assert!(prompt.contains("branch `feat`"), "{prompt}");
             assert!(prompt.contains("onto `main`"), "{prompt}");
             assert!(prompt.contains(&before), "target base {before} missing: {prompt}");
             assert!(prompt.contains("base.txt"), "{prompt}");
