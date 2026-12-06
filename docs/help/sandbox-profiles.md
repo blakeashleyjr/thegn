@@ -10,7 +10,8 @@ actions: [sandbox-profile, zone-assign]
 `standard` is an accident guard. It hides well-known credential files and the
 repositories beside the worktree, but it is not a boundary against a hostile
 agent: the rest of home is readable, network is direct by default, and the
-kernel is shared.
+kernel is shared. Atuin history remains writable, while its key, session, and
+metadata database are hidden so sync credentials stay with the host.
 `sealed` is the hardened tier. See [[sandbox-security-model]] for the full
 posture.
 
@@ -41,6 +42,13 @@ A `sealed` worktree on a host-backed container does not receive host `$HOME`
 personal layers. The `[sandbox.home]` atuin key and session and the dotfiles are
 not copied into the container, and thegn logs one warning per provisioning run
 when it drops them.
+
+Remote sandboxes never receive Atuin history databases. On Atuin versions whose
+login state is not represented by the copied key and session files, run
+`atuin login` inside a trusted remote environment before using sync there.
+
+A local sealed pane has a private writable Atuin store under thegn state for
+that worktree. Automatic sync is disabled, and host history is not mounted.
 
 Compose-backed sandboxes refuse launch when the selected profile or sandbox
 settings require controls Compose does not apply, including capability changes,

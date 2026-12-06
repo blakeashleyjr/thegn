@@ -617,7 +617,14 @@ fn sealed_scrub_script_with(home: &str, dotfiles: &[(String, String)], mountinfo
         "  scrub \"$1\" \"$2\"".into(),
         "}".into(),
     ];
-    for rel in [".local/share/atuin/key", ".local/share/atuin/session"] {
+    for rel in [
+        ".atuin/data/key",
+        ".atuin/data/session",
+        ".atuin/data/meta.db",
+        ".local/share/atuin/key",
+        ".local/share/atuin/session",
+        ".local/share/atuin/meta.db",
+    ] {
         lines.push(format!("scrub {}", sh_single(rel)));
     }
     for (rel, digest) in named {
@@ -849,29 +856,63 @@ fn fill_atuin_staging(
     staging: &std::path::Path,
     host_home: &std::path::Path,
 ) -> Result<(), String> {
-    // Atuin runs on defaults without config.toml; its encryption key is required.
-    let config = safe_relative_path(".config/atuin/config.toml")?;
-    let config_source = host_home.join(&config);
+    // Keep both supported config layouts available; neither block transfers a
+    // history database. Prefer the 18.26 home/data layout when it is installed.
+    let modern_home = env_path_beneath_home("ATUIN_HOME", host_home)
+        .unwrap_or_else(|| host_home.join(".atuin"));
+    let modern_data = modern_home.join("data");
+    let legacy_data = env_path_beneath_home("XDG_DATA_HOME", host_home)
+        .unwrap_or_else(|| host_home.join(".local/share"))
+        .join("atuin");
+    let modern_key = modern_data.join("key");
+    let (data_dir, target_data_dir) = if modern_key.is_file() {
+        (modern_data, safe_relative_path(".atuin/data")?)
+    } else {
+        (legacy_data, safe_relative_path(".local/share/atuin")?)
+    };
+
+    let modern_config = modern_home.join("config.toml");
+    let legacy_config = host_home.join(".config/atuin/config.toml");
+    let (config_source, config_target) = if modern_config.is_file() {
+        (modern_config, safe_relative_path(".atuin/config.toml")?)
+    } else {
+        (
+            legacy_config,
+            safe_relative_path(".config/atuin/config.toml")?,
+        )
+    };
     match resolve_source_beneath(&config_source, &[host_home]) {
-        Ok(resolved) => stage_file(staging, &resolved, &staging.join(config), false)?,
+        Ok(resolved) => stage_file(staging, &resolved, &staging.join(config_target), false)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("resolve {}: {error}", config_source.display())),
     }
 
-    let key = safe_relative_path(".local/share/atuin/key")?;
-    let key_source = host_home.join(&key);
+    let key = data_dir.join("key");
+    let target_key = target_data_dir.join("key");
+    let key_source = key;
     let resolved_key = resolve_source_beneath(&key_source, &[host_home])
         .map_err(|error| format!("resolve {}: {error}", key_source.display()))?;
-    stage_file(staging, &resolved_key, &staging.join(key), false)?;
+    stage_file(staging, &resolved_key, &staging.join(target_key), false)?;
 
     // Session exists only while logged in.
-    let session = safe_relative_path(".local/share/atuin/session")?;
-    let session_source = host_home.join(&session);
+    let session_source = data_dir.join("session");
+    let session_target = target_data_dir.join("session");
     match resolve_source_beneath(&session_source, &[host_home]) {
-        Ok(resolved) => stage_file(staging, &resolved, &staging.join(session), false),
+        Ok(resolved) => stage_file(staging, &resolved, &staging.join(session_target), false),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("resolve {}: {error}", session_source.display())),
     }
+}
+
+fn env_path_beneath_home(name: &str, host_home: &std::path::Path) -> Option<std::path::PathBuf> {
+    let value = std::env::var_os(name)?;
+    let path = std::path::PathBuf::from(value);
+    (path.is_absolute()
+        && std::fs::canonicalize(&path)
+            .ok()
+            .zip(std::fs::canonicalize(host_home).ok())
+            .is_some_and(|(resolved, home)| resolved.starts_with(home)))
+    .then_some(path)
 }
 
 fn resolve_source_beneath(
@@ -1132,6 +1173,9 @@ mod tests {
         );
         for want in [
             "H='/home/u'",
+            "scrub '.atuin/data/key'",
+            "scrub '.atuin/data/session'",
+            "scrub '.atuin/data/meta.db'",
             "scrub '.local/share/atuin/key'",
             "scrub '.local/share/atuin/session'",
             "rm -f -- \"$p\"",
@@ -1273,8 +1317,12 @@ mod tests {
         let (_mi, mountinfo) = mountinfo_fixture("");
         let home = dir.path().to_str().unwrap();
         for rel in [
+            ".atuin/data/key",
+            ".atuin/data/session",
+            ".atuin/data/meta.db",
             ".local/share/atuin/key",
             ".local/share/atuin/session",
+            ".local/share/atuin/meta.db",
             ".config/atuin/config.toml",
             ".zshrc",
             "keep.txt",
@@ -1285,6 +1333,9 @@ mod tests {
         let script = sealed_scrub_script_with(home, &[entry(".zshrc", "x")], &mountinfo);
         assert!(run_scrub(&script, dir.path()).success());
         for rel in [
+            ".atuin/data/key",
+            ".atuin/data/session",
+            ".atuin/data/meta.db",
             ".local/share/atuin/key",
             ".local/share/atuin/session",
             ".zshrc",
@@ -2176,6 +2227,29 @@ mod tests {
                 .join(".local/share/atuin/key")
                 .is_file()
         );
+    }
+
+    #[test]
+    fn atuin_modern_staging_copies_auth_files_but_never_history_databases() {
+        let home = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".atuin/data")).unwrap();
+        std::fs::write(home.path().join(".atuin/data/key"), "key\n").unwrap();
+        std::fs::write(home.path().join(".atuin/data/session"), "session\n").unwrap();
+        for db in ["history.db", "records.db", "meta.db", "kv.db", "scripts.db"] {
+            std::fs::write(home.path().join(".atuin/data").join(db), "history").unwrap();
+        }
+
+        fill_atuin_staging(staging.path(), home.path()).unwrap();
+
+        assert!(staging.path().join(".atuin/data/key").is_file());
+        assert!(staging.path().join(".atuin/data/session").is_file());
+        for db in ["history.db", "records.db", "meta.db", "kv.db", "scripts.db"] {
+            assert!(
+                !staging.path().join(".atuin/data").join(db).exists(),
+                "provisioning copied {db}"
+            );
+        }
     }
 
     #[test]

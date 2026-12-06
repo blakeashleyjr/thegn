@@ -138,6 +138,28 @@ pub fn standard_hidden_paths(
     active_profile: Option<&str>,
     claude_config_dir: Option<&Path>,
 ) -> Vec<String> {
+    standard_hidden_paths_with_env(
+        home,
+        os,
+        worktree,
+        git_common,
+        active_profile,
+        claude_config_dir,
+        &|key| std::env::var_os(key),
+    )
+}
+
+/// Like `standard_hidden_paths`, with an injectable environment lookup for
+/// Atuin's configurable data roots.
+pub fn standard_hidden_paths_with_env(
+    home: &Path,
+    os: HostOs,
+    worktree: &Path,
+    git_common: Option<&Path>,
+    active_profile: Option<&str>,
+    claude_config_dir: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<String> {
     if !home.is_absolute() {
         return Vec::new();
     }
@@ -154,6 +176,34 @@ pub fn standard_hidden_paths(
     for rel in STANDARD_CREDENTIAL_PATHS {
         if let Some(target) = hide_target(&home.join(rel), &home_canon) {
             push(target);
+        }
+    }
+
+    let mut atuin_roots = vec![home.join(".atuin"), home.join(".atuin/data")];
+    if let Some(data) = crate::sandbox_mounts::atuin_data_dir(home, env) {
+        atuin_roots.push(data);
+    }
+    for (variable, child) in [
+        ("ATUIN_HOME", Some("data")),
+        ("ATUIN_DATA_DIR", None),
+        ("XDG_DATA_HOME", Some("atuin")),
+    ] {
+        if let Some(raw) = env(variable) {
+            let root = PathBuf::from(raw);
+            if root.is_absolute() {
+                atuin_roots.push(child.map_or(root.clone(), |child| root.join(child)));
+                if variable == "ATUIN_HOME" {
+                    atuin_roots.push(root);
+                }
+            }
+        }
+    }
+    atuin_roots.push(home.join(".local/share/atuin"));
+    for root in atuin_roots {
+        for name in ["key", "session", "meta.db"] {
+            if let Some(target) = hide_target(&root.join(name), &home_canon) {
+                push(target);
+            }
         }
     }
 
@@ -361,7 +411,8 @@ pub(crate) fn systemd_hidden_props(
 mod tests {
     use super::{
         HostOs, MACOS_CREDENTIAL_PATHS, MAX_SCAN, STANDARD_CREDENTIAL_PATHS, host_hidden_masks,
-        ssh_entry_is_public, standard_hidden_paths, systemd_hidden_props,
+        ssh_entry_is_public, standard_hidden_paths, standard_hidden_paths_with_env,
+        systemd_hidden_props,
     };
     use crate::sandbox_runtime_escape::EscapeMask;
     use std::path::{Path, PathBuf};
@@ -624,6 +675,50 @@ mod tests {
         }
         assert!(!h.contains(&s(group)));
         assert!(h.contains(&s(f.home.join(".aws"))));
+    }
+
+    #[test]
+    fn standard_hides_atuin_credentials_in_modern_legacy_and_env_selected_data() {
+        let f = fixture();
+        let modern = f.home.join(".atuin/data");
+        let legacy = f.home.join(".local/share/atuin");
+        let custom = f.home.join("custom-atuin");
+        for root in [&modern, &legacy, &custom] {
+            std::fs::create_dir_all(root).unwrap();
+            std::fs::write(root.join("key"), "secret").unwrap();
+            std::fs::write(root.join("session"), "token").unwrap();
+        }
+        let env = |key: &str| match key {
+            "ATUIN_DATA_DIR" => Some(custom.as_os_str().to_owned()),
+            _ => None,
+        };
+        let hidden = standard_hidden_paths_with_env(
+            &f.home,
+            HostOs::Linux,
+            &f.worktree,
+            Some(&f.common),
+            None,
+            None,
+            &env,
+        );
+        for path in [
+            modern.join("key"),
+            modern.join("session"),
+            legacy.join("key"),
+            legacy.join("session"),
+            custom.join("key"),
+            custom.join("session"),
+        ] {
+            assert!(hidden.contains(&s(path.clone())), "{path:?} not hidden");
+        }
+        let home = f.home.as_path();
+        let masks = host_hidden_masks(&hidden, &[(home, home)], &[]);
+        assert!(masks.contains(&EscapeMask::NullBind(modern.join("key"))));
+        assert!(masks.contains(&EscapeMask::NullBind(legacy.join("session"))));
+        assert!(
+            !hidden.contains(&s(modern)),
+            "history directory must remain accessible"
+        );
     }
 
     #[test]

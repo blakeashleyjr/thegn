@@ -2705,6 +2705,22 @@ fn resolve_placed_with(
         ));
     }
 
+    let private_atuin_home = if let Some(home) = seal_home.as_deref()
+        && placement.is_local()
+        && matches!(
+            cfg.file_access,
+            FileAccess::Worktree | FileAccess::WorktreePlusCaches
+        )
+    {
+        crate::sandbox_mounts::sealed_atuin_store(std::path::Path::new(home), &worktree)
+            .map(|mount| {
+                mounts.push(mount);
+                format!("{home}/.atuin")
+            })
+    } else {
+        None
+    };
+
     for m in &cfg.mounts {
         let parsed = match parse_mount_checked(m) {
             Ok(parsed) => parsed,
@@ -2868,7 +2884,7 @@ fn resolve_placed_with(
             FileAccess::Worktree | FileAccess::WorktreePlusCaches
         ) {
         let home = std::env::var("HOME").unwrap_or_default();
-        crate::sandbox_hidden::standard_hidden_paths(
+        crate::sandbox_hidden::standard_hidden_paths_with_env(
             std::path::Path::new(&home),
             crate::sandbox_backend::host_os(),
             &worktree,
@@ -2877,10 +2893,27 @@ fn resolve_placed_with(
             std::env::var_os("CLAUDE_CONFIG_DIR")
                 .as_deref()
                 .map(std::path::Path::new),
+            &|key| std::env::var_os(key),
         )
     } else {
         Vec::new()
     };
+
+    let mut env_overrides = std::collections::HashMap::new();
+    let mut env_block: Vec<String> = crate::util::GIT_ENV_VARS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    if let Some(atuin_home) = private_atuin_home {
+        env_overrides.insert("ATUIN_HOME".into(), atuin_home.clone());
+        env_overrides.insert("ATUIN_CONFIG_DIR".into(), atuin_home);
+        env_overrides.insert("ATUIN_AUTO_SYNC".into(), "false".into());
+        env_block.extend([
+            "ATUIN_DATA_DIR".into(),
+            "ATUIN_DB_PATH".into(),
+            "ATUIN_RECORD_STORE_PATH".into(),
+        ]);
+    }
 
     let mut spec = SandboxSpec {
         backend,
@@ -2889,15 +2922,12 @@ fn resolve_placed_with(
         worktree,
         mounts,
         env,
-        env_overrides: std::collections::HashMap::new(),
+        env_overrides,
         // Strip the repo-targeting git env inside the sandbox: bwrap/systemd
         // inherit the host env, so an `unset GIT_DIR …` at the top of the wrapped
         // script ensures a sandboxed shell/agent can't be misdirected at the
         // shared `.git` (defense in depth atop the read-only `.git/config` mount).
-        env_block: crate::util::GIT_ENV_VARS
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
+        env_block,
         // A profile with a no-network floor (sealed) overrides the configured
         // network mode; otherwise the worktree's `[sandbox] network` stands.
         network: lower_universal_deny(
