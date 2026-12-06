@@ -1212,6 +1212,17 @@ security-e2e:
 sandbox-userns-e2e:
     ./test/userns-e2e.sh
 
+# Opt-in adversarial runtime probes for the local bwrap and OCI backends.
+# TMPDIR must be outside /tmp because the sandboxes mount a private /tmp.
+# THEGN_REQUIRE_SECURITY_TESTS makes an absent required backend fail the run.
+sandbox-redteam:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    : "${TMPDIR:?set TMPDIR to a writable directory outside /tmp}"
+    printf 'attack\tbackend\tprofile\texpected\tactual\tresult\n'
+    THEGN_SANDBOX_REDTEAM=1 THEGN_REQUIRE_SECURITY_TESTS=1 cargo test -p thegn-host --test sandbox_redteam_bwrap -- --nocapture
+    THEGN_SANDBOX_REDTEAM=1 THEGN_REQUIRE_SECURITY_TESTS=1 cargo test -p thegn-host --test sandbox_redteam_oci -- --nocapture
+
 # Same, but against the built Nix package (verifies the wrapper + injected deps).
 smoke-pkg:
     ./test/smoke.sh "$(nix build .#default --no-link --print-out-paths)/bin/thegn"
