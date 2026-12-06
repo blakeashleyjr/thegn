@@ -121,7 +121,7 @@ fn is_repository(dir: &Path) -> bool {
 ///
 /// - each [`STANDARD_CREDENTIAL_PATHS`] entry that exists under `home`;
 /// - sibling Thegn and Claude profiles, leaving the active profiles visible;
-/// - on macOS, each [`MACOS_CREDENTIAL_PATHS`] entry and matching 1Password
+/// - on macOS, each `MACOS_CREDENTIAL_PATHS` entry and matching 1Password
 ///   group containers;
 /// - each non-public entry of `~/.ssh` ([`ssh_entry_is_public`]);
 /// - each git repository (not dot-named) in the parent directory of the
@@ -201,10 +201,51 @@ pub fn standard_hidden_paths_with_env(
     atuin_roots.push(home.join(".local/share/atuin"));
     for root in atuin_roots {
         for name in ["key", "session", "meta.db"] {
-            if let Some(target) = hide_target(&root.join(name), &home_canon) {
-                push(target);
-            }
+            push_sqlite_credential(&mut push, &root.join(name), &home_canon);
         }
+    }
+    let config_path = crate::sandbox_mounts::atuin_config_path(home, env);
+    let config = config_path
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|contents| toml::from_str::<toml::Value>(&contents).ok());
+    let config_base = config_path
+        .as_deref()
+        .and_then(Path::parent)
+        .unwrap_or(home);
+    let configured_key = config
+        .as_ref()
+        .and_then(|value| value.get("key_path"))
+        .and_then(toml::Value::as_str)
+        .map(PathBuf::from);
+    for path in [env("ATUIN_KEY_PATH").map(PathBuf::from), configured_key]
+        .into_iter()
+        .flatten()
+    {
+        push_sqlite_credential(
+            &mut push,
+            &resolve_atuin_path(path, config_base, home),
+            &home_canon,
+        );
+    }
+    let configured_meta = config
+        .as_ref()
+        .and_then(|value| value.get("meta"))
+        .and_then(|meta| meta.get("db_path"))
+        .and_then(toml::Value::as_str)
+        .map(PathBuf::from);
+    for path in [
+        env("ATUIN_META__DB_PATH").map(PathBuf::from),
+        configured_meta,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        push_sqlite_credential(
+            &mut push,
+            &resolve_atuin_path(path, config_base, home),
+            &home_canon,
+        );
     }
 
     let active_profile = active_profile.map(crate::profile::normalize_name);
@@ -323,6 +364,35 @@ pub fn standard_hidden_paths_with_env(
         .into_iter()
         .map(|path| path.to_string_lossy().into_owned())
         .collect()
+}
+
+fn resolve_atuin_path(path: PathBuf, base: &Path, home: &Path) -> PathBuf {
+    if path == Path::new("~") {
+        home.to_path_buf()
+    } else if let Ok(relative) = path.strip_prefix("~/") {
+        home.join(relative)
+    } else if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    }
+}
+
+fn push_sqlite_credential(
+    push: &mut impl FnMut(PathBuf),
+    path: &Path,
+    home_canon: &Path,
+) {
+    for candidate in [
+        path.to_path_buf(),
+        PathBuf::from(format!("{}-wal", path.display())),
+        PathBuf::from(format!("{}-shm", path.display())),
+        PathBuf::from(format!("{}-journal", path.display())),
+    ] {
+        if let Some(target) = hide_target(&candidate, home_canon) {
+            push(target);
+        }
+    }
 }
 
 fn hide_profile_siblings(
@@ -688,8 +758,24 @@ mod tests {
             std::fs::write(root.join("key"), "secret").unwrap();
             std::fs::write(root.join("session"), "token").unwrap();
         }
+        let configured_key = f.home.join("configured-key.bin");
+        let configured_meta = f.home.join("configured-meta.sqlite");
+        let env_key = f.home.join("env-key.bin");
+        let env_meta = f.home.join("env-meta.sqlite");
+        std::fs::write(&configured_key, "private-key").unwrap();
+        std::fs::write(&configured_meta, "private-meta").unwrap();
+        std::fs::write(&env_key, "env-private-key").unwrap();
+        std::fs::write(&env_meta, "env-private-meta").unwrap();
+        std::fs::write(format!("{}-wal", configured_meta.display()), "sidecar").unwrap();
+        std::fs::write(
+            f.home.join(".atuin/config.toml"),
+            "key_path = \"~/configured-key.bin\"\n[meta]\ndb_path = \"~/configured-meta.sqlite\"\n",
+        )
+        .unwrap();
         let env = |key: &str| match key {
             "ATUIN_DATA_DIR" => Some(custom.as_os_str().to_owned()),
+            "ATUIN_KEY_PATH" => Some(env_key.as_os_str().to_owned()),
+            "ATUIN_META__DB_PATH" => Some(env_meta.as_os_str().to_owned()),
             _ => None,
         };
         let hidden = standard_hidden_paths_with_env(
@@ -708,6 +794,11 @@ mod tests {
             legacy.join("session"),
             custom.join("key"),
             custom.join("session"),
+            configured_key.clone(),
+            configured_meta.clone(),
+            env_key.clone(),
+            env_meta.clone(),
+            f.home.join("configured-meta.sqlite-wal"),
         ] {
             assert!(hidden.contains(&s(path.clone())), "{path:?} not hidden");
         }
@@ -715,6 +806,8 @@ mod tests {
         let masks = host_hidden_masks(&hidden, &[(home, home)], &[]);
         assert!(masks.contains(&EscapeMask::NullBind(modern.join("key"))));
         assert!(masks.contains(&EscapeMask::NullBind(legacy.join("session"))));
+        assert!(masks.contains(&EscapeMask::NullBind(configured_key)));
+        assert!(masks.contains(&EscapeMask::NullBind(configured_meta)));
         assert!(
             !hidden.contains(&s(modern)),
             "history directory must remain accessible"

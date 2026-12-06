@@ -485,7 +485,7 @@ const SEALED_SCRUB_STEP: &str = "sealed_scrub";
 
 /// One-time marker (inside the container home) written only after a fully
 /// verified scrub, so the scrub runs once per container.
-const SEALED_SCRUB_DONE: &str = ".thegn-sealed-scrub-v1";
+const SEALED_SCRUB_DONE: &str = ".thegn-sealed-scrub-v2";
 
 /// Always single-quote: the script and its tests agree on one exact form.
 fn sh_single(value: &str) -> String {
@@ -690,7 +690,9 @@ fn provision_generation(plan: &EnvPlan, toolchain_digest: Option<&str>) -> Strin
         if step.id == SEALED_SCRUB_STEP {
             // A constant tag, not the script: editing `[sandbox.home] dotfiles`
             // (never applied when sealed) must not reprovision every container.
-            hash.update(b"sealed_scrub:v2");
+            hash.update(b"sealed_scrub:v3");
+        } else if matches!(&step.kind, StepKind::AtuinSync) {
+            hash.update(b"atuin_sync:v2");
         } else {
             hash.update(format!("{:?}", step.kind).as_bytes());
         }
@@ -1214,6 +1216,20 @@ mod tests {
         with_sealed_scrub(&mut q, false, Ok("/home/u"), &[entry(".zshrc", "z")]);
         let ids = |plan: &EnvPlan| plan.steps.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(&q), ids(&base));
+    }
+
+    #[test]
+    fn sealed_scrub_ignores_old_completion_marker_and_uses_new_generation() {
+        let script = sealed_scrub_script("/home/u", &[]);
+        assert!(script.contains(".thegn-sealed-scrub-v2"));
+        assert!(!script.contains(".thegn-sealed-scrub-v1"));
+        let old = personal_plan(vec![], false);
+        let mut current = old.clone();
+        with_sealed_scrub(&mut current, true, Ok("/home/u"), &[]);
+        assert_ne!(provision_generation(&old, None), provision_generation(&current, None));
+        let atuin = personal_plan(vec![], true);
+        assert!(atuin.steps.iter().any(|step| matches!(&step.kind, StepKind::AtuinSync)));
+        assert_ne!(provision_generation(&old, None), provision_generation(&atuin, None));
     }
 
     #[test]

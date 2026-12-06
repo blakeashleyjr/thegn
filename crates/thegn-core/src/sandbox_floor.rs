@@ -517,7 +517,13 @@ pub fn home_gate(spec: &crate::sandbox::SandboxSpec) -> Option<String> {
     if let Some(m) = spec
         .mounts
         .iter()
-        .find(|m| crate::sandbox_mounts::sealed_mount_covers_deny(m, home_path))
+        .find(|m| {
+            crate::sandbox_mounts::sealed_mount_covers_deny_for(
+                m,
+                home_path,
+                Some(&spec.worktree),
+            )
+        })
     {
         return Some(format!(
             "sealed profile refused: mount `{}` contains protected $HOME paths (credentials, \

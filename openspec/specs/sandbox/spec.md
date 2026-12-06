@@ -11,14 +11,16 @@ gracefully across the available container/sandbox runtimes.
 
 ### Requirement: Atuin history is isolated from pane credentials
 
-A local non-sealed pane MAY write to the host Atuin history directory, but it
-MUST NOT read Atuin key or session files. The writable directory SHALL follow
+A local standard pane MAY write to the host Atuin history directory, but it
+MUST NOT read Atuin key, session, or metadata files. The writable directory SHALL follow
 Atuin's selected data layout, including `ATUIN_HOME`, `data_dir` in its
 configuration, `~/.atuin/data`, and the legacy XDG fallback, and SHALL respect
 explicit Atuin data-root environment overrides.
 Symlinked data leaves SHALL be followed only when their resolved target stays
-inside the host home. A sealed pane SHALL receive a private writable Atuin home
-per worktree with automatic sync disabled and no host history mounted.
+inside the host home. A sealed local worktree file-access pane SHALL receive a
+private writable Atuin home per worktree with automatic sync disabled and no
+host history mounted. Other sealed placements SHALL not receive a host Atuin
+store.
 Provisioning SHALL copy only Atuin configuration and authentication files and
 MUST NOT copy history databases.
 
@@ -33,6 +35,13 @@ MUST NOT copy history databases.
 - **WHEN** the current `~/.atuin/data` layout exists, or only the legacy XDG
   Atuin directory exists
 - **THEN** the existing selected data directory is mounted writable
+
+#### Scenario: Symlinked Atuin data leaf stays in the home
+
+- **WHEN** the selected Atuin data leaf is a symlink to a directory inside the
+  host home
+- **THEN** the resolved directory is writable at the selected namespace path
+  and the report does not create or modify host directories
 
 #### Scenario: Sealed Atuin state is private
 

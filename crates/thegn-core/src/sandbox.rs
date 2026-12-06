@@ -1124,7 +1124,7 @@ pub fn sealed_view(spec: &SandboxSpec) -> std::borrow::Cow<'_, SandboxSpec> {
     // Warn once per path per process, and never for the built-in agent-config
     // carve (`~/.claude`/`~/.codex`), which a sealed launch always drops.
     let ok = |m: &Mount| {
-        let keep = crate::sandbox_mounts::sealed_mount_still_ok(m, home);
+        let keep = crate::sandbox_mounts::sealed_mount_still_ok(m, home, &spec.worktree);
         if !keep && !crate::sandbox_mounts::is_builtin_agent_carve(&m.host) {
             warn_dropped_mount_once(
                 &m.host,
@@ -1137,7 +1137,7 @@ pub fn sealed_view(spec: &SandboxSpec) -> std::borrow::Cow<'_, SandboxSpec> {
     if spec
         .mounts
         .iter()
-        .all(|m| crate::sandbox_mounts::sealed_mount_still_ok(m, home))
+        .all(|m| crate::sandbox_mounts::sealed_mount_still_ok(m, home, &spec.worktree))
     {
         return std::borrow::Cow::Borrowed(spec);
     }
@@ -2912,6 +2912,9 @@ fn resolve_placed_with(
             "ATUIN_DATA_DIR".into(),
             "ATUIN_DB_PATH".into(),
             "ATUIN_RECORD_STORE_PATH".into(),
+            "ATUIN_KEY_PATH".into(),
+            "ATUIN_META__DB_PATH".into(),
+            "ATUIN_DAEMON__ADDRESS".into(),
         ]);
     }
 
@@ -4658,7 +4661,11 @@ fn sealed_home_offending_path(spec: &SandboxSpec) -> Option<String> {
     spec.mounts
         .iter()
         .find(|mount| {
-            crate::sandbox_mounts::sealed_mount_covers_deny(mount, home)
+            crate::sandbox_mounts::sealed_mount_covers_deny_for(
+                mount,
+                home,
+                Some(&spec.worktree),
+            )
                 || (spec.backend.profile().family == BackendFamily::Systemd
                     && std::path::Path::new(&mount.dest).starts_with(home)
                     && (crate::sandbox_mounts::systemd_path_refusal(&mount.host).is_some()

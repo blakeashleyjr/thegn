@@ -217,7 +217,7 @@ pub fn auto_cache_mounts() -> Vec<Mount> {
 /// `/tmp` is intentionally absent — it is already writable on every backend
 /// (bwrap `--tmpfs /tmp`, OCI `--tmpfs /tmp`, systemd `PrivateTmp=yes`). Users
 /// extend this via `[sandbox] mounts` (e.g. `~/.gnupg`, a custom history file);
-/// the resolve-time covered-check ([`keep_cfg_mount`]) lets a read-write
+/// the resolve-time covered-check (`keep_cfg_mount`) lets a read-write
 /// directory *or* existing file overmount the read-only `$HOME`.
 ///
 /// `~/.keychain` (shell scripts host login shells later *source*) and
@@ -405,14 +405,6 @@ pub fn xdg_carveout_report_at(
         ] {
             if let Some((root, namespace_root)) = root {
                 for leaf in leaves {
-                    if *leaf == "atuin"
-                        && matches!(
-                            profile,
-                            SandboxProfile::Sealed | SandboxProfile::SealedTunnel
-                        )
-                    {
-                        continue;
-                    }
                     let destination = namespace_root.join(leaf);
                     let source_path = root.join(leaf);
                     let Ok(source) = source_path.canonicalize() else {
@@ -422,7 +414,7 @@ pub fn xdg_carveout_report_at(
                         });
                         continue;
                     };
-                    if !source.starts_with(root) {
+                    if !source.starts_with(&root) {
                         omissions.push(XdgOmissionEntry {
                             path: source_path,
                             reason: XdgOmission::LeafEscapesRoot,
@@ -473,10 +465,16 @@ pub fn xdg_carveout_report_at(
         }
         if !matches!(profile, SandboxProfile::Sealed | SandboxProfile::SealedTunnel)
             && let Some(atuin) = atuin_data_dir(home, env)
+            && let Some(mount) = approved_atuin_mount(&atuin, home, false, &mut omissions)
         {
-            if let Some(mount) = approved_atuin_mount(&atuin, home, &mut omissions) {
-                mounts.push(mount);
-            }
+            mounts.push(mount);
+        }
+        if !matches!(profile, SandboxProfile::Sealed | SandboxProfile::SealedTunnel)
+            && let Some(database_dir) = atuin_database_dir(home, env)
+            && let Some(mount) = approved_atuin_mount(&database_dir, home, false, &mut omissions)
+            && !mounts.iter().any(|existing| existing.dest == mount.dest)
+        {
+            mounts.push(mount);
         }
     }
     // Coding-agent config dirs (Claude Code's `CLAUDE_CONFIG_DIR` / `~/.claude`,
@@ -539,31 +537,28 @@ pub(crate) fn atuin_data_dir(
     }
     if let Some(raw) = env("ATUIN_HOME") {
         let root = PathBuf::from(raw);
-        let data = root.join("data");
-        return root.is_absolute().then_some(data);
+        if root.is_absolute() {
+            return Some(root.join("data"));
+        }
     }
     let modern = home.join(".atuin/data");
     if modern.exists() {
         return Some(modern);
     }
-    let legacy_dirs = [
-        env("XDG_DATA_HOME").map(|root| PathBuf::from(root).join("atuin")),
-        Some(home.join(".local/share/atuin")),
-    ];
-    Some(
-        legacy_dirs
-            .into_iter()
-            .flatten()
-            .find(|path| path.exists())
-            .unwrap_or(modern),
-    )
+    if let Some(root) = env("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return Some(root.join("atuin"));
+    }
+    let legacy = home.join(".local/share/atuin");
+    Some(if legacy.exists() { legacy } else { modern })
 }
 
-fn atuin_config_data_dir(
+pub(crate) fn atuin_config_path(
     home: &Path,
     env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
     if let Some(raw) = env("ATUIN_CONFIG_DIR") {
         let dir = PathBuf::from(raw);
         let dir = if dir.is_absolute() {
@@ -571,86 +566,118 @@ fn atuin_config_data_dir(
         } else {
             std::env::current_dir().ok()?.join(dir)
         };
-        candidates.push(dir.join("config.toml"));
+        return Some(dir.join("config.toml"));
     }
     if let Some(raw) = env("ATUIN_HOME") {
         let dir = PathBuf::from(raw);
         if dir.is_absolute() {
-            candidates.push(dir.join("config.toml"));
+            return Some(dir.join("config.toml"));
         }
     }
-    candidates.push(home.join(".atuin/config.toml"));
-    let legacy_config_root = env("XDG_CONFIG_HOME")
+    let modern = home.join(".atuin/config.toml");
+    if modern.exists() {
+        return Some(modern);
+    }
+    let xdg = env("XDG_CONFIG_HOME")
         .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
         .unwrap_or_else(|| home.join(".config"));
-    candidates.push(legacy_config_root.join("atuin/config.toml"));
-    candidates.push(home.join(".config/atuin/config.toml"));
+    let legacy = xdg.join("atuin/config.toml");
+    Some(if legacy.exists() { legacy } else { modern })
+}
 
-    for config in candidates {
-        let Ok(contents) = std::fs::read_to_string(&config) else {
-            continue;
-        };
-        let Ok(value) = toml::from_str::<toml::Value>(&contents) else {
-            continue;
-        };
-        let Some(raw) = value.get("data_dir").and_then(toml::Value::as_str) else {
-            continue;
-        };
-        let raw = raw.trim();
-        if raw.is_empty() {
-            continue;
-        }
-        if raw == "~" {
-            return Some(home.to_path_buf());
-        }
-        if let Some(rel) = raw.strip_prefix("~/") {
-            return Some(home.join(rel));
-        }
-        let expanded = if let Some(var) = raw.strip_prefix('$') {
-            let (name, suffix) = if let Some(braced) = var.strip_prefix('{') {
-                let end = braced.find('}')?;
-                (&braced[..end], &braced[end + 1..])
-            } else {
-                let end = var.find('/').unwrap_or(var.len());
-                (&var[..end], &var[end..])
-            };
-            env(name)
-                .and_then(|value| value.into_string().ok())
-                .map(|value| PathBuf::from(value).join(suffix.trim_start_matches('/')))
-        } else {
-            None
-        };
-        if let Some(path) = expanded {
-            return Some(if path.is_absolute() {
-                path
-            } else {
-                config.parent()?.join(path)
-            });
-        }
-        let path = PathBuf::from(raw);
-        return Some(if path.is_absolute() {
-            path
-        } else {
-            config.parent()?.join(path)
-        });
+fn atuin_config_data_dir(
+    home: &Path,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let config = atuin_config_path(home, env)?;
+    let contents = std::fs::read_to_string(&config).ok()?;
+    let value = toml::from_str::<toml::Value>(&contents).ok()?;
+    let raw = value.get("data_dir").and_then(toml::Value::as_str)?.trim();
+    if raw.is_empty() {
+        return None;
     }
-    None
+    if raw == "~" {
+        return Some(home.to_path_buf());
+    }
+    if let Some(rel) = raw.strip_prefix("~/") {
+        return Some(home.join(rel));
+    }
+    let expanded = if let Some(var) = raw.strip_prefix('$') {
+        let (name, suffix) = if let Some(braced) = var.strip_prefix('{') {
+            let end = braced.find('}')?;
+            (&braced[..end], &braced[end + 1..])
+        } else {
+            let end = var.find('/').unwrap_or(var.len());
+            (&var[..end], &var[end..])
+        };
+        env(name)
+            .and_then(|value| value.into_string().ok())
+            .map(|value| PathBuf::from(value).join(suffix.trim_start_matches('/')))
+    } else {
+        None
+    };
+    let path = expanded.unwrap_or_else(|| PathBuf::from(raw));
+    Some(if path.is_absolute() {
+        path
+    } else {
+        config.parent()?.join(path)
+    })
+}
+
+pub(crate) fn atuin_database_dir(
+    home: &Path,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let raw = if let Some(raw) = env("ATUIN_DB_PATH") {
+        raw.into_string().ok()?
+    } else {
+        let config_path = atuin_config_path(home, env)?;
+        let contents = std::fs::read_to_string(&config_path).ok()?;
+        let config = toml::from_str::<toml::Value>(&contents).ok()?;
+        config.get("db_path")?.as_str()?.to_owned()
+    };
+    let path = PathBuf::from(raw);
+    let path = if path == Path::new("~") {
+        home.to_path_buf()
+    } else if let Ok(relative) = path.strip_prefix("~/") {
+        home.join(relative)
+    } else if path.is_absolute() {
+        path
+    } else {
+        atuin_config_path(home, env)?.parent()?.join(path)
+    };
+    Some(path.parent()?.to_path_buf())
 }
 
 fn approved_atuin_mount(
     path: &Path,
     home: &Path,
+    create_missing: bool,
     omissions: &mut Vec<XdgOmissionEntry>,
 ) -> Option<Mount> {
-    if !path.exists() {
+    if std::fs::symlink_metadata(path).is_err() {
+        if path.is_symlink() {
+            omissions.push(XdgOmissionEntry {
+                path: path.to_path_buf(),
+                reason: XdgOmission::UnresolvableLeaf,
+            });
+            return None;
+        }
+        if !create_missing {
+            return None;
+        }
         let home_canon = home.canonicalize().ok()?;
         let existing_parent = path
             .ancestors()
             .skip(1)
             .find(|ancestor| ancestor.exists())?;
-        if !path.starts_with(home)
-            || !link_free_below_home(existing_parent, home, Some(&home_canon))
-        {
+        let approved_parent = if path.starts_with(home) {
+            link_free_below_home(existing_parent, home, Some(&home_canon))
+        } else {
+            existing_parent.canonicalize().is_ok_and(|canonical| canonical == existing_parent)
+        };
+        if !approved_parent {
             return None;
         }
         if let Err(error) = std::fs::create_dir_all(path) {
@@ -665,10 +692,29 @@ fn approved_atuin_mount(
         });
         return None;
     };
-    let inside_home = home
-        .canonicalize()
-        .is_ok_and(|home_canon| source.starts_with(home_canon));
-    if !inside_home && source.as_path() != path {
+    let Ok(home_canon) = home.canonicalize() else {
+        return None;
+    };
+    let source_inside_home = source.starts_with(&home_canon);
+    let forbidden = [
+        ".config",
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".azure",
+        ".secrets",
+        ".password-store",
+        ".local/state/thegn",
+        ".local/share/thegn",
+        ".local/share/keyrings",
+        ".claude",
+        ".codex",
+    ]
+        .iter()
+        .map(|relative| home_canon.join(relative))
+        .any(|protected| source.starts_with(&protected) || protected.starts_with(&source));
+    let forbidden = forbidden || source == home_canon;
+    if (!source_inside_home && source.as_path() != path) || forbidden {
         omissions.push(XdgOmissionEntry {
             path: path.to_path_buf(),
             reason: XdgOmission::LeafEscapesRoot,
@@ -684,9 +730,8 @@ fn approved_atuin_mount(
     }
     Some(Mount {
         host: source.to_string_lossy().into_owned(),
-        // Bind the resolved leaf over its own in-home target. This keeps an
-        // Atuin data symlink usable without asking bwrap to mount onto a link.
-        dest: source.to_string_lossy().into_owned(),
+        // Preserve the namespace spelling for aliased homes and data symlinks.
+        dest: path.to_string_lossy().into_owned(),
         ro: false,
         cache: false,
     })
@@ -706,16 +751,26 @@ fn sealed_atuin_store_at(state_home: &Path, home: &Path, worktree: &Path) -> Opt
     let store = state_home
         .join("thegn/atuin")
         .join(crate::util::short_hash(worktree_text.as_ref(), 12));
-    if let Err(error) = crate::fsperm::ensure_private_dir(&store) {
-        tracing::warn!(target: "thegn::sandbox", path = %store.display(), %error, "could not prepare private Atuin store");
-        return None;
-    }
-    let config = store.join("config.toml");
-    if let Err(error) = crate::fsperm::write_owner_only_atomic(
-        &config,
+    let state_parent = state_home.parent()?;
+    let state_name = state_home.file_name()?.to_str()?;
+    let _state_dir = crate::fsperm::ensure_private_dir_beneath(state_parent, Path::new(state_name))
+        .map_err(|error| {
+            tracing::warn!(target: "thegn::sandbox", path = %state_home.display(), %error, "could not prepare Atuin state anchor");
+        })
+        .ok()?;
+    let relative = Path::new("thegn/atuin").join(crate::util::short_hash(worktree_text.as_ref(), 12));
+    let private = match crate::fsperm::ensure_private_dir_beneath(state_home, &relative) {
+        Ok(private) => private,
+        Err(error) => {
+            tracing::warn!(target: "thegn::sandbox", path = %store.display(), %error, "could not prepare private Atuin store");
+            return None;
+        }
+    };
+    if let Err(error) = private.write_owner_only_atomic(
+        "config.toml",
         b"auto_sync = false\nupdate_check = false\n",
     ) {
-        tracing::warn!(target: "thegn::sandbox", path = %config.display(), %error, "could not configure private Atuin store");
+        tracing::warn!(target: "thegn::sandbox", path = %store.display(), %error, "could not configure private Atuin store");
         return None;
     }
     Some(Mount {
@@ -989,7 +1044,21 @@ fn default_writable_carveouts_at(
     home: &Path,
     env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Vec<Mount> {
-    let (mounts, _) = xdg_carveout_report_at(profile, home, env);
+    let (mut mounts, mut omissions) = xdg_carveout_report_at(profile, home, env);
+    if !matches!(profile, SandboxProfile::Sealed | SandboxProfile::SealedTunnel)
+        && let Some(path) = atuin_data_dir(home, env)
+        && let Some(mount) = approved_atuin_mount(&path, home, true, &mut omissions)
+        && !mounts.iter().any(|existing| existing.dest == mount.dest)
+    {
+        mounts.push(mount);
+    }
+    if !matches!(profile, SandboxProfile::Sealed | SandboxProfile::SealedTunnel)
+        && let Some(path) = atuin_database_dir(home, env)
+        && let Some(mount) = approved_atuin_mount(&path, home, true, &mut omissions)
+        && !mounts.iter().any(|existing| existing.dest == mount.dest)
+    {
+        mounts.push(mount);
+    }
     mounts
 }
 
@@ -1311,7 +1380,7 @@ fn systemd_protect_home_covers(home: &Path) -> bool {
 }
 
 /// What a *planned* launch under `profile` on `backend` shows of `$HOME` (doctor,
-/// before any spec exists). Mirrors [`home_view`], which answers for a real spec.
+/// before any spec exists). Mirrors `home_view`, which answers for a real spec.
 pub fn planned_home_view(profile: SandboxProfile, backend: Backend) -> HomeView {
     let family = backend.profile().family;
     if profile.hides_home() && backend_can_hide_home(backend) {
@@ -1416,6 +1485,8 @@ const SEALED_HOME_DENY: &[&str] = &[
     ".config/google-chrome",
     ".config/chromium",
     ".mozilla",
+    ".atuin",
+    ".config/atuin",
     ".local/share/keyrings",
     ".local/share/atuin",
     ".local/state/thegn",
@@ -1518,12 +1589,47 @@ fn deny_homes(home: &Path) -> Vec<PathBuf> {
 /// Every deny entry (absolute) for the given home spellings, including thegn's
 /// own state dir wherever `XDG_STATE_HOME` puts it.
 fn deny_entries(homes: &[PathBuf]) -> Vec<PathBuf> {
-    homes
+    let mut entries = homes
         .iter()
         .flat_map(|h| SEALED_HOME_DENY.iter().map(move |d| h.join(d)))
         .chain(SEALED_ABS_DENY.iter().map(PathBuf::from))
         .chain(std::iter::once(crate::util::xdg_state_home().join("thegn")))
-        .collect()
+        .collect::<Vec<_>>();
+    if let Some(home) = homes.first() {
+        let env = |key: &str| std::env::var_os(key);
+        if let Some(data) = atuin_data_dir(home, &env) {
+            for name in ["key", "session", "meta.db", "records.db"] {
+                entries.push(data.join(name));
+            }
+        }
+        for variable in ["ATUIN_KEY_PATH", "ATUIN_DB_PATH"] {
+            if let Some(path) = env(variable).map(PathBuf::from) {
+                entries.push(path);
+            }
+        }
+        if let Some(meta) = env("ATUIN_META__DB_PATH").map(PathBuf::from) {
+            entries.push(meta);
+        }
+        if let Some(config_path) = atuin_config_path(home, &env)
+            && let Ok(contents) = std::fs::read_to_string(config_path)
+            && let Ok(config) = toml::from_str::<toml::Value>(&contents)
+        {
+            for raw in [
+                config.get("key_path").and_then(toml::Value::as_str),
+                config
+                    .get("meta")
+                    .and_then(|meta| meta.get("db_path"))
+                    .and_then(toml::Value::as_str),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let path = PathBuf::from(raw);
+                entries.push(if path.is_absolute() { path } else { home.join(path) });
+            }
+        }
+    }
+    entries
 }
 
 /// The one named exception to the deny list: the MANAGED per-account credential
@@ -1541,23 +1647,14 @@ fn managed_account_exempt(target: &Path) -> bool {
 
 /// The private local-only Atuin store exposed to sealed panes. The per-worktree
 /// leaf is owner-only and contains no host history, credentials, or sync config.
-fn sealed_atuin_store_exempt(target: &Path) -> bool {
-    let root = crate::util::xdg_state_home().join("thegn/atuin");
-    target.starts_with(root) && target != root
-}
-
 /// `target` is, or is under, a deny entry.
 fn deny_inside(target: &Path, entries: &[PathBuf]) -> bool {
-    !managed_account_exempt(target)
-        && !sealed_atuin_store_exempt(target)
-        && entries.iter().any(|d| target.starts_with(d))
+    !managed_account_exempt(target) && entries.iter().any(|d| target.starts_with(d))
 }
 
 /// `target` is, or is an ancestor of, a deny entry (it would drag it in).
 fn deny_covers(target: &Path, entries: &[PathBuf]) -> bool {
-    !managed_account_exempt(target)
-        && !sealed_atuin_store_exempt(target)
-        && entries.iter().any(|d| d.starts_with(target))
+    !managed_account_exempt(target) && entries.iter().any(|d| d.starts_with(target))
 }
 
 fn sealed_deny_hit(target: &Path, homes: &[PathBuf]) -> bool {
@@ -1746,8 +1843,32 @@ pub fn sealed_mount_inside_deny(m: &Mount, home: &Path) -> bool {
 /// A mount whose HOST path is, or is an ancestor of, a deny entry — the whole
 /// tree (secrets included) would be exposed. The gate refuses these launches.
 pub fn sealed_mount_covers_deny(m: &Mount, home: &Path) -> bool {
+    sealed_mount_covers_deny_for(m, home, None)
+}
+
+pub(crate) fn sealed_mount_covers_deny_for(
+    m: &Mount,
+    home: &Path,
+    worktree: Option<&Path>,
+) -> bool {
+    if worktree.is_some_and(|worktree| verified_private_atuin_mount(m, home, worktree)) {
+        return false;
+    }
     let e = deny_entries(&deny_homes(home));
     spellings(&m.host).iter().any(|s| deny_covers(s, &e))
+}
+
+fn verified_private_atuin_mount(m: &Mount, home: &Path, worktree: &Path) -> bool {
+    let expected = crate::util::xdg_state_home()
+        .join("thegn/atuin")
+        .join(crate::util::short_hash(worktree.to_string_lossy().as_ref(), 12));
+    let source = Path::new(&m.host);
+    !m.ro
+        && !m.cache
+        && source == expected
+        && Path::new(&m.dest) == home.join(".atuin")
+        && std::fs::symlink_metadata(source).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+        && source.join("config.toml").is_file()
 }
 
 /// The `[sandbox] mounts` entries a sealed launch drops, as host paths (never
@@ -1765,8 +1886,8 @@ pub fn sealed_dropped_cfg_mounts(cfg_mounts: &[String], home: &Path) -> Vec<Stri
 /// the argv is built, that a mount still resolves outside the deny list, and
 /// that an allowlist-shaped mount (read-only, destined under the sealed `$HOME`)
 /// still resolves into an approved root. Fail-safe (the mount is omitted).
-pub fn sealed_mount_still_ok(m: &Mount, home: &Path) -> bool {
-    if sealed_mount_inside_deny(m, home) {
+pub fn sealed_mount_still_ok(m: &Mount, home: &Path, worktree: &Path) -> bool {
+    if !verified_private_atuin_mount(m, home, worktree) && sealed_mount_inside_deny(m, home) {
         return false;
     }
     // Only mounts that ORIGINATE from `sealed_home_allowlist` (read-only, destined
@@ -2309,10 +2430,26 @@ mod tests {
         std::fs::remove_dir_all(&modern).unwrap();
         symlink(&target, &modern).unwrap();
         let mut omissions = Vec::new();
-        let mount = approved_atuin_mount(&modern, &home, &mut omissions).unwrap();
+        let mount = approved_atuin_mount(&modern, &home, false, &mut omissions).unwrap();
         assert_eq!(mount.host, target.to_string_lossy());
-        assert_eq!(mount.dest, target.to_string_lossy());
+        assert_eq!(mount.dest, modern.to_string_lossy());
         assert!(omissions.is_empty());
+
+        let real_home = base.join("real-home");
+        let home_alias = base.join("home-alias");
+        std::fs::create_dir_all(real_home.join(".atuin/data")).unwrap();
+        symlink(&real_home, &home_alias).unwrap();
+        let alias_path = home_alias.join(".atuin/data");
+        let alias_mount = approved_atuin_mount(&alias_path, &home_alias, false, &mut omissions)
+            .unwrap();
+        assert_eq!(alias_mount.dest, alias_path.to_string_lossy());
+        assert_eq!(alias_mount.host, real_home.join(".atuin/data").to_string_lossy());
+
+        let forbidden = real_home.join(".config");
+        std::fs::create_dir_all(&forbidden).unwrap();
+        let forbidden_leaf = home_alias.join("forbidden-data");
+        symlink(&forbidden, &forbidden_leaf).unwrap();
+        assert!(approved_atuin_mount(&forbidden_leaf, &home_alias, false, &mut omissions).is_none());
 
         let override_root = home.join("atuin-custom");
         std::fs::create_dir_all(override_root.join("data")).unwrap();
@@ -2323,6 +2460,8 @@ mod tests {
             atuin_data_dir(&home, &atuin_home_env),
             Some(override_root.join("data"))
         );
+        let relative_home = |_key: &str| Some("relative".into());
+        assert!(atuin_data_dir(&home, &relative_home).is_some_and(|path| path.is_absolute()));
         let data_override = override_root.join("custom-data");
         let data_env = |key: &str| {
             (key == "ATUIN_DATA_DIR").then(|| data_override.as_os_str().to_owned())
@@ -2337,14 +2476,64 @@ mod tests {
         .unwrap();
         assert_eq!(atuin_data_dir(&home, &no_env), Some(configured.clone()));
 
-        let fresh = home.join(".atuin/fresh-data");
+        let legacy_config = home.join("legacy-config/atuin/config.toml");
+        std::fs::create_dir_all(legacy_config.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_config, "data_dir = \"~/lower-priority\"\n").unwrap();
+        std::fs::write(home.join(".atuin/config.toml"), "update_check = false\n").unwrap();
+        let legacy_config_env = |key: &str| {
+            (key == "XDG_CONFIG_HOME")
+                .then(|| home.join("legacy-config").into_os_string())
+        };
+        assert_eq!(atuin_data_dir(&home, &legacy_config_env), Some(modern.clone()));
+        std::fs::write(
+            home.join(".atuin/config.toml"),
+            "db_path = \"~/separate-history/history.db\"\n",
+        )
+        .unwrap();
+        let database_dir = home.join("separate-history");
+        std::fs::create_dir_all(&database_dir).unwrap();
+        assert_eq!(atuin_database_dir(&home, &no_env), Some(database_dir.clone()));
+        let database_mounts = default_writable_carveouts_at(
+            SandboxProfile::Hardened,
+            &home,
+            &no_env,
+        );
+        assert!(database_mounts.iter().any(|mount| mount.dest == database_dir.to_string_lossy()));
+
+        let xdg_home = base.join("xdg-home");
+        std::fs::create_dir_all(xdg_home.join(".local/share/atuin")).unwrap();
+        let xdg_data = base.join("xdg-data");
+        let xdg_data_env = |key: &str| {
+            (key == "XDG_DATA_HOME").then(|| xdg_data.as_os_str().to_owned())
+        };
+        assert_eq!(atuin_data_dir(&xdg_home, &xdg_data_env), Some(xdg_data.join("atuin")));
+        let xdg_mounts = default_writable_carveouts_at(
+            SandboxProfile::Hardened,
+            &xdg_home,
+            &xdg_data_env,
+        );
+        assert!(xdg_data.join("atuin").is_dir());
+        assert!(xdg_mounts
+            .iter()
+            .any(|mount| mount.dest == xdg_data.join("atuin").to_string_lossy()));
+
+        let fresh_home = base.join("fresh-home");
+        std::fs::create_dir_all(&fresh_home).unwrap();
+        let fresh = fresh_home.join(".atuin/data");
         let mut omissions = Vec::new();
-        let fresh_mount = approved_atuin_mount(&fresh, &home, &mut omissions).unwrap();
+        let fresh_mount = approved_atuin_mount(&fresh, &fresh_home, true, &mut omissions).unwrap();
         assert!(Path::new(&fresh_mount.host).is_dir());
         assert_eq!(fresh_mount.dest, fresh.to_string_lossy());
+        let untouched = home.join("doctor-missing-data");
+        let report_env = |key: &str| {
+            (key == "ATUIN_DATA_DIR").then(|| untouched.as_os_str().to_owned())
+        };
+        let _ = xdg_carveout_report_at(SandboxProfile::Hardened, &home, &report_env);
+        assert!(!untouched.exists(), "reporting must not create selected data paths");
     }
 
     #[test]
+    #[cfg(unix)]
     fn sealed_atuin_store_is_private_per_worktree_and_local_only() {
         let td = private_tempdir();
         let base = td.path().canonicalize().unwrap();
@@ -2359,6 +2548,15 @@ mod tests {
             std::fs::read_to_string(Path::new(&mount.host).join("config.toml")).unwrap(),
             "auto_sync = false\nupdate_check = false\n"
         );
+        assert!(verified_private_atuin_mount(&mount, &home, &worktree));
+        assert!(!verified_private_atuin_mount(&mount, &home, &base.join("repo/other")));
+        let host_store = Mount {
+            host: home.join(".atuin/data").to_string_lossy().into_owned(),
+            dest: home.join(".atuin/data").to_string_lossy().into_owned(),
+            ro: false,
+            cache: false,
+        };
+        assert!(sealed_denies_mount(&host_store, &home));
         let other = sealed_atuin_store_at(&state, &home, &base.join("repo/other")).unwrap();
         assert_ne!(mount.host, other.host);
     }
