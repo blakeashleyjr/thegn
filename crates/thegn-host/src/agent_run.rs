@@ -732,14 +732,19 @@ pub(crate) fn agent_floor_gate(
     floor: thegn_core::config::IsolationFloor,
     on_miss: thegn_core::config::OnFloorMiss,
 ) -> AgentDispatch {
-    agent_floor_gate_with_profile(
-        full,
-        worktree,
-        sandbox_on,
-        floor,
-        on_miss,
-        Some(thegn_core::config::SandboxProfile::Sealed),
-    )
+    if !sandbox_on {
+        return agent_floor_gate_with_profile(
+            full,
+            worktree,
+            false,
+            floor,
+            on_miss,
+            Some(thegn_core::config::SandboxProfile::Sealed),
+        );
+    }
+    let effective = effective_queue_fixer_sandbox(full, worktree)
+        .map(|sandbox| require_sandbox_profile(sandbox, Some(thegn_core::config::SandboxProfile::Sealed)));
+    agent_floor_gate_with_effective_check(full, worktree, floor, on_miss, effective, |_| None)
 }
 
 /// Resolve a queued agent sandbox while requiring a particular profile. Used
@@ -935,6 +940,33 @@ fn effective_agent_sandbox_at(
     }
     crate::handlers::repo_trust::apply_zone(&db, full, &worktree.to_string_lossy(), &mut env);
     Ok(env.sandbox)
+}
+
+/// Resolve the queue fixer's sandbox. The Git write exception is applied only
+/// to this dispatch path; panes and sealed gates retain the configured policy.
+fn effective_queue_fixer_sandbox(
+    full: &thegn_core::config::Config,
+    worktree: &str,
+) -> Result<thegn_core::config::SandboxConfig, String> {
+    let worktree_path = std::path::Path::new(worktree);
+    let repo_root = crate::merge_ops::repo_root_of(worktree_path)
+        .ok_or_else(|| format!("could not resolve the repository root for {worktree}"))?;
+    effective_queue_fixer_sandbox_at(full, &repo_root, worktree_path)
+}
+
+fn effective_queue_fixer_sandbox_at(
+    full: &thegn_core::config::Config,
+    repo_root: &std::path::Path,
+    worktree: &std::path::Path,
+) -> Result<thegn_core::config::SandboxConfig, String> {
+    let mut sandbox = effective_agent_sandbox_at(full, repo_root, worktree)?;
+    // Queue fixers commit the repair on the queued branch themselves. Keep
+    // the repo's sandbox placement, profile, network and other policy, while
+    // allowing this worker to update git metadata (including top-level refs).
+    sandbox.git.mode = thegn_core::config::SandboxGitMode::Full;
+    sandbox.git.credential = thegn_core::config::GitCredential::None;
+    sandbox.git.deploy_key.clear();
+    Ok(sandbox)
 }
 
 #[cfg(test)]
@@ -2207,6 +2239,43 @@ mod tests {
             dispatch,
             AgentDispatch::InfraHold(reason) if reason.contains("requires a sandbox that hides $HOME")
         ));
+    }
+
+    #[test]
+    fn queue_fixer_git_exception_uses_trusted_config_and_keeps_repo_network_policy() {
+        let _state = crate::testenv::IsolatedState::new();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(
+            repo.path().join(".thegn.toml"),
+            "[sandbox]\nnetwork = \"none\"\n",
+        )
+        .unwrap();
+        let full: thegn_core::config::Config = toml::from_str(
+            r#"
+                [sandbox]
+                enabled = true
+                backend = "none"
+                network = "nat"
+                [sandbox.git]
+                mode = "commit-only"
+                credential = "deploy-key"
+                deploy_key = "~/.ssh/id_ed25519"
+            "#,
+        )
+        .unwrap();
+
+        let effective = effective_queue_fixer_sandbox_at(&full, repo.path(), repo.path()).unwrap();
+
+        assert_eq!(effective.network, thegn_core::config::Network::None);
+        assert_eq!(
+            effective.git.mode,
+            thegn_core::config::SandboxGitMode::Full
+        );
+        assert_eq!(
+            effective.git.credential,
+            thegn_core::config::GitCredential::None
+        );
+        assert!(effective.git.deploy_key.is_empty());
     }
 
     #[test]

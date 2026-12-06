@@ -257,21 +257,40 @@ enum Piece {
 fn parse(template: &str) -> Result<Vec<Piece>, TemplateError> {
     let mut out = Vec::new();
     let mut lit = String::new();
-    let mut chars = template.chars().peekable();
-    while let Some(c) = chars.next() {
+    let chars: Vec<char> = template.chars().collect();
+    let mut index = 0;
+    let mut shell_group = false;
+    while index < chars.len() {
+        let c = chars[index];
+        index += 1;
         match c {
-            '{' if chars.peek() == Some(&'{') => {
-                chars.next();
+            '{' if chars.get(index) == Some(&'{') => {
+                index += 1;
                 lit.push('{');
             }
-            '}' if chars.peek() == Some(&'}') => {
-                chars.next();
+            '}' if chars.get(index) == Some(&'}') => {
+                index += 1;
+                lit.push('}');
+            }
+            '{' if !shell_group
+                && chars.get(index).is_some_and(|c| c.is_whitespace())
+                && chars[index..].windows(3).any(|triple| {
+                    triple[0] == ';' && triple[1].is_whitespace() && triple[2] == '}'
+                }) =>
+            {
+                shell_group = true;
+                lit.push('{');
+            }
+            '}' if shell_group => {
+                shell_group = false;
                 lit.push('}');
             }
             '{' => {
                 let mut name = String::new();
                 let mut closed = false;
-                for c in chars.by_ref() {
+                while index < chars.len() {
+                    let c = chars[index];
+                    index += 1;
                     if c == '}' {
                         closed = true;
                         break;
@@ -1716,6 +1735,35 @@ mod tests {
             render_prompt("a {} b", &vars),
             Err(TemplateError::EmptyPlaceholder)
         );
+    }
+
+    #[test]
+    fn shell_brace_group_remains_literal_in_command_templates() {
+        let group = "{ if printf pwned; then echo succeeded; else echo denied; fi; }";
+        assert_eq!(
+            substitute_command(group, "prompt", &TaskVars::new()).unwrap(),
+            group
+        );
+    }
+
+    #[test]
+    fn shell_brace_group_parses_placeholders_in_its_body() {
+        let template = "{ printf '%s' {branch}; }";
+        let vars = TaskVars::new().set("branch", "tg/fix");
+        assert_eq!(
+            substitute_command(template, "prompt", &vars).unwrap(),
+            "{ printf '%s' tg/fix; }"
+        );
+        assert_eq!(template_vars(template).unwrap(), vec!["branch"]);
+        assert!(validate_template(template, &["branch"], true).is_ok());
+    }
+
+    #[test]
+    fn prompt_template_still_rejects_unknown_placeholders() {
+        assert!(matches!(
+            render_prompt("{branch; }", &TaskVars::new()),
+            Err(TemplateError::UnknownVar { name, .. }) if name == "branch;"
+        ));
     }
 
     #[test]

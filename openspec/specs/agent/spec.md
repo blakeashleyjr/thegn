@@ -263,6 +263,14 @@ remains configurable regardless of what thegn knows about it.
 - **WHEN** both a command template and a named agent are configured
 - **THEN** the command template is used verbatim and the named agent is ignored
 
+#### Scenario: A shell brace group remains literal in a command template
+
+- **WHEN** a command template contains a POSIX shell brace group such as
+  `{ printf '%s' {branch}; }`
+- **THEN** the outer braces remain shell syntax, the bare `{branch}` is
+  validated and substituted, and an unknown placeholder inside the group is
+  still reported
+
 #### Scenario: Neither configured means no agent
 
 - **WHEN** neither a command template nor a named agent is configured
