@@ -2841,13 +2841,15 @@ mod tests {
                 ..Config::default()
             };
             // Resolve the conflict, commit in the branch worktree, and probe a
-            // sibling path that is outside the agent's sandbox mounts.
+            // sibling path that is outside the agent's sandbox mounts. A literal
+            // `{`/`}` in an agent command template is written `{{`/`}}`, hence
+            // four braces inside this `format!`.
             let agent = format!(
                 "printf '%s' \"$THEGN_TASK_PROMPT\" > {} && \
                  git reset --hard main -q && echo feat > repair.txt && \
                  git add -A && git commit -q -m resolved && \
-                 {{ if printf pwned > {} 2>/dev/null; then \
-                      echo outside-write:succeeded; else echo outside-write:denied; fi; }}",
+                 {{{{ if printf pwned > {} 2>/dev/null; then \
+                      echo outside-write:succeeded; else echo outside-write:denied; fi; }}}}",
                 util::sh_quote(&prompt_file.to_string_lossy()),
                 util::sh_quote(&outside.to_string_lossy()),
             );
