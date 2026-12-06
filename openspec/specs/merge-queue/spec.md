@@ -265,7 +265,7 @@ merge guard hold. Each agent invocation SHALL be bounded by
 #### Scenario: Sandboxed queue fixer can commit its repair
 
 - **WHEN** an admitted merge-queue fixer resolves a conflict in the queued
-  worktree, including a top-level branch
+  worktree, including a top-level branch or a worktree under the host's `/tmp`
 - **THEN** it can write the commit and branch metadata needed to land the repair
   while writes outside its sandbox mounts remain denied
 

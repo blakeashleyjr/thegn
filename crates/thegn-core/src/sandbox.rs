@@ -4907,9 +4907,6 @@ fn backend_enter_argv_guarded_with_env(
                     "/tmp".into(),
                 ]);
             }
-            if spec.file_access != FileAccess::None {
-                v.extend(["--chdir".into(), wt]);
-            }
             // Sealed: a private tmpfs `$HOME` BEFORE any mount, so the allowlist,
             // worktree and caches (all path-preserving, mostly under `$HOME`)
             // land inside it and nothing else of the host `$HOME` exists.
@@ -5209,6 +5206,12 @@ fn backend_enter_argv_guarded_with_env(
                                 std::path::Path::new(value).starts_with(control_dir)
                             })
                         });
+            }
+            // bwrap applies filesystem setup in argv order. A queue fixture (or
+            // any user worktree) can live under `/tmp`, which was replaced above;
+            // mount the worktree back before changing into its path.
+            if spec.file_access != FileAccess::None {
+                v.extend(["--chdir".into(), wt]);
             }
             v.push("--unshare-pid".into());
             // `--die-with-parent` kills the sandbox (bwrap is PID 1 of the
