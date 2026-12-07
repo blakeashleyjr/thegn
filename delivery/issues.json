@@ -1336,6 +1336,13 @@
       ]
     },
     {
+      "issue": "THE-2965",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "typed-lane-review-verdicts"
+      ]
+    },
+    {
       "issue": "THE-2966",
       "project": "Workspace Product & Observability",
       "changes": [

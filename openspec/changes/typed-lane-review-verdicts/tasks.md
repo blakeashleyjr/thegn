@@ -1,0 +1,7 @@
+- [x] Add core typed verdict and defect structures with strict serde fields.
+- [x] Add a pure fail-closed autoland eligibility policy and tests.
+- [ ] Persist verdicts on lane rows and add the authenticated typed report path.
+- [ ] Run the review stage from the coder start SHA; skip review when no commits exist.
+- [ ] Add tier selection and typed infrastructure fallback policy.
+- [ ] Commit sandboxed agent changes with hooks and expose findings to requeue consumers.
+- [ ] Add CLI help, user documentation, and end-to-end fake-agent coverage.

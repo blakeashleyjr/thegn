@@ -3,6 +3,49 @@
 //! This module has no database, process, or host dependencies. The daemon owns
 //! those effects and uses these decisions to select work safely.
 
+/// Structured outcome submitted by a lane reviewer.
+///
+/// This is deliberately separate from the dispatch's free-form handoff text:
+/// callers must receive this value through the typed report path before a lane
+/// can be considered landable.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaneVerdict {
+    pub verdict: ReviewVerdict,
+    pub defects: Vec<LaneDefect>,
+    pub tests_added: Vec<String>,
+    pub already_done: bool,
+    pub summary: String,
+}
+
+/// Reviewer decision for one lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewVerdict {
+    Ok,
+    Fixed,
+    Rejected,
+}
+
+/// One defect found while reviewing the lane's changes.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaneDefect {
+    pub path: String,
+    pub line: u32,
+    pub text: String,
+}
+
+/// Whether a present reviewer decision permits automatic landing.
+///
+/// A missing verdict and `rejected` both fail closed.
+pub fn verdict_is_autoland_eligible(verdict: Option<&LaneVerdict>) -> bool {
+    matches!(
+        verdict.map(|report| report.verdict),
+        Some(ReviewVerdict::Ok | ReviewVerdict::Fixed)
+    )
+}
+
 /// Persisted lifecycle state for one lane attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaneState {
@@ -83,7 +126,46 @@ pub fn next_queued(rows: &[QueuedLane]) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LaneState, QueuedLane, has_slot, next_queued};
+    use super::{
+        LaneDefect, LaneState, LaneVerdict, QueuedLane, ReviewVerdict, has_slot, next_queued,
+        verdict_is_autoland_eligible,
+    };
+
+    #[test]
+    fn typed_verdict_round_trips_and_unknown_fields_are_rejected() {
+        let verdict = LaneVerdict {
+            verdict: ReviewVerdict::Fixed,
+            defects: vec![LaneDefect {
+                path: "src/lib.rs".to_owned(),
+                line: 12,
+                text: "missing guard".to_owned(),
+            }],
+            tests_added: vec!["review_rejects_missing_guard".to_owned()],
+            already_done: false,
+            summary: "Fixed the missing guard.".to_owned(),
+        };
+        let encoded = serde_json::to_string(&verdict).unwrap();
+        assert_eq!(serde_json::from_str::<LaneVerdict>(&encoded).unwrap(), verdict);
+        assert!(serde_json::from_str::<LaneVerdict>(
+            r#"{"verdict":"ok","defects":[],"tests_added":[],"already_done":true,"summary":"done","extra":true}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn only_ok_and_fixed_verdicts_are_autoland_eligible() {
+        let make = |verdict| LaneVerdict {
+            verdict,
+            defects: Vec::new(),
+            tests_added: Vec::new(),
+            already_done: false,
+            summary: String::new(),
+        };
+        assert!(!verdict_is_autoland_eligible(None));
+        assert!(verdict_is_autoland_eligible(Some(&make(ReviewVerdict::Ok))));
+        assert!(verdict_is_autoland_eligible(Some(&make(ReviewVerdict::Fixed))));
+        assert!(!verdict_is_autoland_eligible(Some(&make(ReviewVerdict::Rejected))));
+    }
 
     #[test]
     fn slot_admission_never_exceeds_resized_capacity() {
