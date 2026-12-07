@@ -34,6 +34,10 @@ is not a provider env and is not listed), and the wizard offers only `local`,
 says "on the dev channel" about provider behaviour, the same behaviour applies
 to Sprites and Vercel environments on the stable channel.
 
+For a Vercel sandbox health probe, name its provider environment explicitly:
+`thegn fleet inspect <sandbox> --env <name> --probe`. Plain `fleet inspect`
+requires a Sprites environment; `--probe` enables the provider-neutral path.
+
 ## Environments
 
 Named `[env.<name>]` execution environments (local, container, or a cloud
@@ -102,8 +106,11 @@ its ledger row remains until the provider confirms destruction, so a failed
 destroy leaves it listed for a later retry.
 A stale or released spare is recycled from its base checkpoint only when the
 provider's checkpoint list confirms that checkpoint exists; if the list cannot
-be read, the spare is destroyed instead. On the dev channel, and for Sprites and
-Vercel environments on stable, after a checkpoint restore, `thegn env restore` and warm-pool recycle verify an
+be read, the spare is destroyed instead. Checkpoint restore and warm-pool
+recycling apply only to providers with checkpoint operations (Sprites and
+machine0); Vercel supports network policy but does not support checkpoints.
+On the dev channel, and for Sprites and Vercel environments on stable, after a
+checkpoint restore, `thegn env restore` and warm-pool recycle verify an
 environment's non-empty network allow/block policy when the provider supports
 egress control. If needed, the policy is re-applied and read back. If
 verification fails, `thegn env restore` fails and reports that the sandbox is
@@ -274,25 +281,23 @@ Sprites is paid, thegn is strict about what it creates and deletes.
   to return as soon as a shell opens and let the installs finish in the
   background.
 - **Ledger before create.** thegn writes a `creating` record to its local
-  ledger before it asks Sprites to create a sprite, and `ready` after. thegn
-  deletes a sprite only when this host recorded it. Sprites that existed
-  before this release, or that were made outside thegn, are never deleted by
-  thegn; remove those with the Sprites CLI or dashboard.
+  ledger before it asks Sprites to create a sprite, and `ready` after. It
+  deletes only sprites recorded by this controller, including sprites you
+  explicitly adopt. Sprites made outside thegn are not deleted unless adopted.
 - **Reuse needs proof.** When a sprite with the wanted name already exists,
-  thegn reuses it only if this instance's ledger holds a record of creating it
-  under its own scope. Without that proof it refuses: `sprites: a sprite named
-X exists in this Sprites account but this thegn instance has no record of
-creating it; refusing to use it (it may belong to another thegn instance or
-another person). If it is yours: thegn env adopt X --env <env>`. Run that
-  `env adopt` line if the sprite is yours. This also applies when a record was
-  lost, and to the dev instance for a sprite the stable instance created for the
-  same worktree path: the two instances do not share records.
+  thegn reuses it with a matching local ledger record or recovers ownership
+  from a valid creation marker. Without either proof it refuses and offers
+  `thegn env adopt X --env <env>`. Stable and dev instances have separate
+  ledgers, but either can recover the other's sprite when the marker names the
+  same sprite and account and the current controller owns its lease or the
+  foreign lease has lapsed. A live foreign lease or missing marker requires
+  explicit adoption.
 - **Automatic recovery across instances.** thegn stamps a creation marker
   (`/workspace/.thegn/sprite-owner`: sprite name, account fingerprint,
   controller id, 30 minute lease) on a sprite it creates or reattaches. When a
   listed sprite has no record here, reattach, `env snapshot` and `env restore`
-  read that marker and record the sprite for you if it names this sprite and
-  account and its lease is ours or has lapsed, so stable can pick up a sprite
+  read that marker and record the sprite for you if its name and account match
+  and its lease is ours or has lapsed, so stable can pick up a sprite
   dev made (and the reverse) without `env adopt`. A live lease held by another
   instance, or a missing marker (sprites made before this release), still
   refuses with the `env adopt` line. The check reads the sprite and, on
@@ -309,9 +314,10 @@ another person). If it is yours: thegn env adopt X --env <env>`. Run that
   `thegn env reap --provider sprites --unrecorded`; a 409 names that verb and
   `env adopt`.
 - **Unrecorded sprites.** `thegn env reap --provider sprites [--apply] [--yes] [--json]`
-  (or `--unrecorded`, below) lists orphans, sprites past `max_lifetime_secs` (age from the API
-  `created_at`) and sprites "not recorded by this host". It is a dry run by
-  default. `--apply` destroys only recorded sprites past their lifetime, and
+  (or `--unrecorded`, below) lists orphans, sprites past `max_lifetime_secs`
+  (age from the later of the provider and ledger creation timestamps) and
+  sprites "not recorded by this host". It is a dry run by default. `--apply`
+  destroys only recorded sprites past their lifetime, and
   removes ledger records whose sprite is gone. It spares records younger than
   60 seconds, skips unrecorded sprites, and refuses on a partial listing. There is
   no background reaper unless you opt in with `lifetime_reap` (below).
@@ -425,7 +431,9 @@ the exit status is non-zero if anything failed. It proves pull with a real commi
 made inside the sprite (not a stub), and prints the `fleet cost` JSON. A pass shows
 those steps worked on that run; it does not verify the paths it does not touch.
 It also checks the fleet `down` and `unrecorded` states and the read-only
-`env reap --unrecorded` listing, so it needs a build with those changes. A paged
+`thegn env reap --provider sprites --unrecorded` listing, so it needs a build
+with those changes. This is the read-only command to inspect unrecorded
+Sprites; `--provider` is required. A paged
 listing test (`SpritesProvider::with_list_page_size`, `max_results=n` on every
 list page, `#[ignore]`d and read-only) compares paged and unpaged results.
 
@@ -573,8 +581,9 @@ provider edge cases remain called out below where they have not been exercised.
   record owned by another controller, account or provider, refuses when
   `max_instances` is reached, and says "already recorded" if the sprite is
   already yours. It never touches the sprite itself. Stable and dev instances
-  keep separate ledgers, so a sprite one made is refused by the other; the
-  refusal names this command, so run it from the instance that needs the sprite.
+  keep separate ledgers. A matching marker with an eligible lease can recover
+  the other instance's sprite automatically; if marker recovery is unavailable
+  or refused, explicitly adopt from the instance that needs it.
 - **Daily loop.** `thegn agent run --wait --pull` runs the agent, pulls the
   commits back and, on a Fly or machine0 env that bills while started,
   stops the machine and prints `stopped <name> (it bills while started)`.
@@ -899,10 +908,13 @@ Latency and throughput are measured and printed, not held to fixed budgets.
 
 ## Sandbox safety on delete, down, deprovision, rm, set, restore, land and reap
 
-Every command that would destroy, recycle or release a provider sandbox first
-pulls its commits home, and refuses when the pull fails or the sandbox holds
-uncommitted or untracked paths (any `git status --porcelain` line). Each command
-documents its explicit loss override.
+Many lifecycle commands pull commits home and refuse when the pull fails or the
+sandbox holds uncommitted or untracked paths (any `git status --porcelain`
+line). Manual reapers are a data-loss boundary: Sprites can destroy an
+unbound, over-lifetime sprite even while running, and Vercel orphan reap deletes
+tag-proven sandboxes and their snapshots. Neither path pulls Git commits or
+checks for dirty worktrees. Inspect the dry run and recover needed work before
+applying either reaper.
 
 | command                         | behaviour                                                                                                                                                                                              | instead                                                                      |
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------- |
@@ -912,6 +924,7 @@ documents its explicit loss override.
 | `env rm`                        | refuses while a registered worktree resolves to that env with a provider sandbox                                                                                                                       | `env down --worktree <wt>`, `wt rm <wt>`, or `env set <env> --worktree <wt>` |
 | `env set`                       | away from a provider env, pulls best-effort and names the sandbox it leaves, for headless worktrees too                                                                                                |                                                                              |
 | `env restore`                   | pulls the sandbox's commits first and says what uncommitted work it discards                                                                                                                           |                                                                              |
+| `env reap`                      | manual Sprites and Vercel reap can delete directly without pulling commits or checking dirty paths; inspect the dry run before `--apply`                                                                 | `thegn env reap --provider sprites` or `thegn env reap --provider vercel`    |
 | `land --release-sandbox`        | re-checks right before releasing; a dirty sandbox is kept (exit 0, `!` line)                                                                                                                           |                                                                              |
 | `merge land`, TUI land          | pull first, as `thegn land` does. A pull that fast-forwards the branch makes the queued candidate stale: refused                                                                                       | re-queue with `thegn merge add`, or `thegn land`                             |
 | `wt prune`                      | never removes a worktree bound to a provider sandbox (keep reason `provider-sandbox`)                                                                                                                  |                                                                              |
@@ -1055,9 +1068,10 @@ VPS and Fly creates also refuse a name that already has a ledger record. If a
 create response was lost, retry only after the reaper reconciles the record or
 you destroy the sandbox; the existing intent prevents a duplicate billable VM.
 On the dev channel, `max_lifetime_secs` is enforced by the Fly and VPS reapers
-(Hetzner and DigitalOcean). Providers without a lifetime reaper, such as
-machine0 and Sprites, do not enforce it; `thegn config validate` warns when it
-is set. Destroy those instances yourself or set the value to `0`.
+(Hetzner and DigitalOcean); Vercel has a background lifetime reaper, and
+Sprites has an opt-in reaper. Providers without a lifetime reaper, such as
+machine0, do not enforce it; `thegn config validate` warns when it is set.
+Destroy those instances yourself or set the value to `0`.
 
 A provider env with no remote transport fails closed: it halts before
 provisioning instead of running the session on the host. Fly sessions run on

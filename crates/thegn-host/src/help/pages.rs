@@ -167,18 +167,15 @@ mod tests {
             "Sprites help page must be registered"
         );
 
-        let page = |id: &str| {
-            SOURCES
-                .iter()
-                .find(|page| page.contains(&format!("\nid: {id}\n")))
-                .unwrap_or_else(|| panic!("{id} page"))
-        };
+        let backlinks = reg.backlinks("sprites");
         assert!(
-            page("index").contains("[[sprites]]"),
+            backlinks.iter().any(|page| page.as_str() == "index"),
             "index must link to Sprites help"
         );
         assert!(
-            page("environments").contains("[[sprites]]"),
+            backlinks
+                .iter()
+                .any(|page| page.as_str() == "environments"),
             "environments must link to Sprites help"
         );
     }
