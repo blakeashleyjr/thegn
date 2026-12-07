@@ -950,8 +950,10 @@ The worker's own `gate:` line is a claim, not evidence. `--force --why` remains
 the recorded override.
 
 `dispatch reap` also offers to fail a plain `waiting_human` row when its session
-is absent from a reachable daemon snapshot. Use `--apply` to release the issue
-for another tracked run. Pipeline rows remain parked for human review.
+is absent from the verified roster of the daemon serving the local dispatch
+ledger. An unavailable or unverified roster leaves the row unchanged. Use
+`--apply` to release the issue for another tracked run. Pipeline rows remain
+parked for human review and do not take slots from the plain-row reap limit.
 
 Merge-queue admission consumes the same trusted gate attestation for the enqueued
 commit.

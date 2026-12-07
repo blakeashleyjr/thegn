@@ -1,6 +1,7 @@
 //! Roster tracking for a plain `session open`.
 
 use anyhow::Result;
+use std::fmt;
 use thegn_core::db::Db;
 use thegn_core::issue::{AgentDispatchStatus, NewDispatch};
 use thegn_core::store::NotificationStore;
@@ -12,6 +13,18 @@ pub(crate) enum IntegrationOutcome {
     Landed,
     RefusedGate,
 }
+
+/// A tracked issue is already occupied by an active dispatch row.
+#[derive(Debug)]
+pub(crate) struct ActiveDispatchDuplicate(String);
+
+impl fmt::Display for ActiveDispatchDuplicate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ActiveDispatchDuplicate {}
 
 /// Build the plain roster row for an already-open daemon session.
 ///
@@ -137,10 +150,11 @@ fn refuse_active_issue(db: &Db, issue_id: &str, limit: usize) -> Result<()> {
         .iter()
         .find(|row| thegn_core::pipeline_identity::same_issue(&row.issue_id, issue_id))
     {
-        anyhow::bail!(
+        return Err(ActiveDispatchDuplicate(format!(
             "issue {issue_id} already has an active dispatch row {}; finish, fail, or abandon it before tracking another plain session",
             row.id
-        );
+        ))
+        .into());
     }
     if truncated {
         anyhow::bail!(
@@ -322,6 +336,21 @@ mod tests {
         super::refuse_duplicate_track(&db, &account_b, path)
             .expect("same key on a different account is distinct");
         assert!(super::refuse_duplicate_track(&db, "linear:THE-1", path).is_err());
+    }
+
+    #[test]
+    fn duplicate_tracking_error_has_a_typed_active_dispatch_cause() {
+        let state = crate::testenv::IsolatedState::new();
+        let (_repo_dir, worktree) = git_repo();
+        let db = db(&state);
+        let path = worktree.to_str().expect("utf8 worktree");
+        insert_and_start(&db, "linear:THE-3069", path, "coder", "session-a")
+            .expect("first tracked run");
+
+        let error = super::refuse_duplicate_track(&db, "linear:THE-3069", path)
+            .expect_err("active tracked run is rejected");
+        assert!(error.downcast_ref::<super::ActiveDispatchDuplicate>().is_some());
+        assert!(format!("{error:#}").contains("already has an active dispatch row"));
     }
 
     #[test]

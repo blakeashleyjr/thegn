@@ -2546,6 +2546,42 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn roster_verification_rejects_foreign_and_unscoped_daemons() {
+        use thegn_svc::control::client::{ControlAddr, ControlClient};
+
+        let state = crate::testenv::IsolatedState::with_runtime_dir();
+        let foreign_socket = state.root().join("foreign-roster.sock");
+        let server = start_connect_test_daemon(
+            foreign_socket.clone(),
+            connect_test_app(Some("v1-foreign".into()), false),
+        );
+        let client = ControlClient::new(ControlAddr::Unix(foreign_socket));
+        let scopes = scope_aliases();
+        assert!(
+            client::verify_local_daemon_for_roster(client, &scopes)
+                .await
+                .is_err(),
+            "a foreign roster cannot prove local session absence"
+        );
+        stop_connect_test_daemon(server).await;
+
+        let legacy_socket = state.root().join("legacy-roster.sock");
+        let server = start_connect_test_daemon(
+            legacy_socket.clone(),
+            connect_test_app(None, true),
+        );
+        let client = ControlClient::new(ControlAddr::Unix(legacy_socket));
+        assert!(
+            client::verify_local_daemon_for_roster(client, &scopes)
+                .await
+                .is_err(),
+            "an unscoped legacy daemon cannot prove local session absence"
+        );
+        stop_connect_test_daemon(server).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn unix_scope_endpoint_matches_and_refuses_foreign_state_directory() {
         use std::os::unix::fs::PermissionsExt as _;
         use thegn_svc::control::client::{ControlAddr, ControlClient};

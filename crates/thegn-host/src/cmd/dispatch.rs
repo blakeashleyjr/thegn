@@ -2528,14 +2528,24 @@ fn reap_plan_limited(
     HashMap<i64, thegn_core::issue::DispatchRunRef>,
     bool,
 )> {
-    let (rows, truncated) = db.reap_dispatches_with_status(
-        &[
-            AgentDispatchStatus::Spawning,
-            AgentDispatchStatus::Running,
-            AgentDispatchStatus::WaitingHuman,
-        ],
-        limit,
-    )?;
+    let (rows, run_refs, attestations, truncated) = reap_snapshot(db, limit)?;
+    Ok((
+        reap_plan_rows(&rows, live_ids, &attestations),
+        run_refs,
+        truncated,
+    ))
+}
+
+fn reap_snapshot(
+    db: &Db,
+    limit: usize,
+) -> Result<(
+    Vec<AgentDispatch>,
+    HashMap<i64, thegn_core::issue::DispatchRunRef>,
+    HashMap<i64, thegn_core::StoredGateAttestation>,
+    bool,
+)> {
+    let (rows, truncated) = db.reap_dispatch_candidates(limit)?;
     let mut run_refs: HashMap<_, _> = db
         .running_dispatch_run_refs()?
         .into_iter()
@@ -2569,11 +2579,16 @@ fn reap_plan_limited(
             }
         }
     }
-    Ok((
-        reap_plan_rows(&rows, live_ids, &attestations),
-        run_refs,
-        truncated,
-    ))
+    Ok((rows, run_refs, attestations, truncated))
+}
+
+fn reap_plan_snapshot(
+    rows: &[AgentDispatch],
+    live_ids: Option<&[String]>,
+    attestations: &HashMap<i64, thegn_core::StoredGateAttestation>,
+    truncated: bool,
+) -> (Vec<pipeline_reap::Reap>, bool) {
+    (reap_plan_rows(rows, live_ids, attestations), truncated)
 }
 
 fn reap_facts(
@@ -2642,11 +2657,20 @@ pub(crate) fn reap_plan_rows(
 }
 
 fn reap(cfg: &Config, apply: bool, json: bool) -> Result<()> {
+    let db = Db::open()?;
+    // Capture candidate run identities before asking the daemon for its roster.
+    // A session launched and parked after this read must appear in the later
+    // roster before absence can prove the candidate exited.
+    let (rows, run_refs, attestations, truncated) = reap_snapshot(&db, CLI_REAP_ROW_LIMIT)?;
     let rt = tokio::runtime::Runtime::new()?;
     let live_ids = rt.block_on(live_session_ids(cfg));
     let daemon_up = live_ids.is_some();
-    let db = Db::open()?;
-    let (plan, run_refs) = reap_plan(&db, live_ids.as_deref())?;
+    let (plan, _) = reap_plan_snapshot(&rows, live_ids.as_deref(), &attestations, truncated);
+    if truncated {
+        thegn_core::msg::warn(&format!(
+            "dispatch reap plan covers only the oldest {CLI_REAP_ROW_LIMIT} active rows; re-run after --apply to continue"
+        ));
+    }
     let summary = pipeline_reap::summarize(&plan);
 
     if json {
@@ -2807,7 +2831,14 @@ async fn live_session_ids(cfg: &Config) -> Option<Vec<String>> {
     const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
     query_live_sessions(
         QUERY_TIMEOUT,
-        || crate::cmd::session::connect(cfg),
+        || async {
+            let client = crate::cmd::session::connect(cfg).await?;
+            crate::daemon::client::verify_local_daemon_for_roster(
+                client,
+                &crate::daemon::scope_aliases(),
+            )
+            .await
+        },
         |client| async move {
             let sessions = client.sessions().await?;
             Ok(sessions
@@ -5890,10 +5921,8 @@ mod tests {
         apply_reap_plan(&db, &plan, &run_refs).unwrap();
         let failed = db.get_dispatch(row.id).unwrap().unwrap();
         assert_eq!(failed.status, AgentDispatchStatus::Failed);
-        assert!(failed
-            .note
-            .as_deref()
-            .is_some_and(|note| note.contains("session is gone")));
+        let notes = db.dispatch_notes(row.id, None, 0).unwrap();
+        assert!(notes.iter().any(|note| note.text.contains("session is gone")));
 
         let unavailable = db
             .put_agent_dispatch(NewDispatch {
@@ -5909,6 +5938,63 @@ mod tests {
             &unknown.verdict,
             pipeline_reap::ReapVerdict::Unknown { .. }
         ));
+    }
+
+    #[test]
+    fn reap_query_filters_staged_waiting_rows_before_the_limit() {
+        let (_dir, db) = db("reap-waiting-plain-before-staged");
+        let staged = db
+            .put_agent_dispatch(NewDispatch {
+                stage: Some("verify"),
+                ..NewDispatch::new("linear:THE-3069-STAGED", "/unused", "worker")
+            })
+            .unwrap();
+        db.update_dispatch_status(staged, AgentDispatchStatus::WaitingHuman)
+            .unwrap();
+        let plain = db
+            .put_agent_dispatch(NewDispatch {
+                session_id: Some("plain-waiting-session"),
+                ..NewDispatch::new("linear:THE-3069-PLAIN", "/unused", "worker")
+            })
+            .unwrap();
+        db.update_dispatch_status(plain, AgentDispatchStatus::WaitingHuman)
+            .unwrap();
+
+        let (rows, truncated) = db.reap_dispatch_candidates(1).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, plain);
+        assert!(!truncated);
+        let (plan, _) = reap_plan(&db, Some(&[])).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].id, plain);
+        assert!(matches!(
+            &plan[0].verdict,
+            pipeline_reap::ReapVerdict::MarkFailed { .. }
+        ));
+    }
+
+    #[test]
+    fn reap_uses_roster_observed_after_candidate_snapshot_to_preserve_new_live_session() {
+        let (_dir, db) = db("reap-roster-after-snapshot");
+        let row = put(
+            &db,
+            NewDispatch {
+                session_id: Some("launched-after-old-roster"),
+                ..NewDispatch::new("linear:THE-3069-GAP", "/unused", "worker")
+            },
+        )
+        .unwrap();
+        db.update_dispatch_status(row.id, AgentDispatchStatus::WaitingHuman)
+            .unwrap();
+
+        let (rows, run_refs, attestations, truncated) = reap_snapshot(&db, 10).unwrap();
+        let live_ids = vec!["launched-after-old-roster".to_owned()];
+        let (plan, _) = reap_plan_snapshot(&rows, Some(&live_ids), &attestations, truncated);
+        assert!(matches!(
+            &plan[0].verdict,
+            pipeline_reap::ReapVerdict::Live
+        ));
+        assert!(run_refs.contains_key(&row.id));
     }
 
     #[test]

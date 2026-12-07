@@ -56,13 +56,15 @@ pub struct ReapFacts {
     pub trusted_gate_ok: bool,
 }
 
-/// What the caller can establish about a worker from the daemon and durable
-/// exit stamp. Missing evidence is unknown, never proof of exit.
+/// What the caller can establish about a worker from the relevant daemon's
+/// verified live roster and durable exit stamp. Missing or unverified roster
+/// evidence is unknown, never proof of exit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerLiveness {
     /// The row's session is present in the daemon's live set.
     Live,
-    /// The row has a durable exit stamp.
+    /// The row has a durable exit stamp, or its session is confirmed absent
+    /// from the relevant daemon's verified live roster.
     Exited,
     /// Neither liveness nor an exit stamp could be established.
     Unknown,

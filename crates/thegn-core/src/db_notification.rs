@@ -948,7 +948,7 @@ impl Db {
         statuses: &[crate::issue::AgentDispatchStatus],
         limit: usize,
     ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
-        self.dispatches_with_status_ordered(statuses, limit, false, false, false)
+        self.dispatches_with_status_ordered(statuses, limit, false, false, false, false)
     }
 
     /// List bounded dispatch status rows without reading report or note bodies.
@@ -959,7 +959,7 @@ impl Db {
         statuses: &[crate::issue::AgentDispatchStatus],
         limit: usize,
     ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
-        self.dispatches_with_status_ordered(statuses, limit, false, true, false)
+        self.dispatches_with_status_ordered(statuses, limit, false, true, false, false)
     }
 
     /// List bounded reaper candidates with the report prefix needed for
@@ -971,7 +971,27 @@ impl Db {
         statuses: &[crate::issue::AgentDispatchStatus],
         limit: usize,
     ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
-        self.dispatches_with_status_ordered(statuses, limit, false, true, true)
+        self.dispatches_with_status_ordered(statuses, limit, false, true, true, false)
+    }
+
+    /// List bounded reaper candidates, excluding staged waiting-human rows
+    /// before the row limit while retaining active spawning and running rows.
+    pub fn reap_dispatch_candidates(
+        &self,
+        limit: usize,
+    ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
+        self.dispatches_with_status_ordered(
+            &[
+                crate::issue::AgentDispatchStatus::Spawning,
+                crate::issue::AgentDispatchStatus::Running,
+                crate::issue::AgentDispatchStatus::WaitingHuman,
+            ],
+            limit,
+            false,
+            true,
+            true,
+            true,
+        )
     }
 
     /// The newest plain (stage-less) dispatch for `worktree` by `agent`, read
@@ -1022,7 +1042,7 @@ impl Db {
         statuses: &[crate::issue::AgentDispatchStatus],
         limit: usize,
     ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
-        self.dispatches_with_status_ordered(statuses, limit, true, false, false)
+        self.dispatches_with_status_ordered(statuses, limit, true, false, false, false)
     }
 
     fn dispatches_with_status_ordered(
@@ -1032,6 +1052,7 @@ impl Db {
         newest_first: bool,
         roster_projection: bool,
         reap_projection: bool,
+        plain_only: bool,
     ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
         if statuses.is_empty() {
             return Ok((Vec::new(), false));
@@ -1071,9 +1092,14 @@ impl Db {
             } else {
                 map_dispatch
             };
+        let plain_clause = if plain_only {
+            " AND (status != 'waiting_human' OR stage IS NULL)"
+        } else {
+            ""
+        };
         let sql = format!(
             "SELECT {columns} FROM agent_dispatches \
-             WHERE status IN ({placeholders}) \
+             WHERE status IN ({placeholders}){plain_clause} \
              ORDER BY {ordering} LIMIT ?{limit_placeholder}"
         );
         let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);

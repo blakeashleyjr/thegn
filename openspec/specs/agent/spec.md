@@ -18,10 +18,13 @@ future AI layer must be strictly additive.
 `thegn agent run --track ... --json` SHALL emit a structured `status: "refused"`
 result when an active dispatch row prevents launch, and SHALL exit non-zero.
 `thegn dispatch reap` SHALL include plain `waiting_human` rows whose worker
-session is absent from a reachable daemon snapshot; applying the reap SHALL
-mark those interrupted rows `failed` with a reason. An unavailable daemon or a
-live session MUST leave a row without durable exit evidence unchanged, and
-pipeline `waiting_human` rows remain parked for human review.
+session is absent from the verified roster of the daemon serving the local
+dispatch ledger; the candidate rows and run identities MUST be captured before
+that roster is queried. Applying the reap SHALL mark those interrupted rows
+`failed` with a reason using a run-fenced update. An unavailable or
+unverified daemon roster or a live session MUST leave a row without durable
+exit evidence unchanged, and pipeline `waiting_human` rows remain parked for
+human review and MUST NOT consume the plain-row candidate limit.
 
 #### Scenario: Duplicate tracked run reports refusal to a driver
 
@@ -32,7 +35,7 @@ pipeline `waiting_human` rows remain parked for human review.
 #### Scenario: Reap releases a plain row after its session disappears
 
 - **WHEN** `dispatch reap --apply` sees a plain `waiting_human` row whose
-  session is absent from a reachable daemon snapshot
+  session is absent from the verified roster of the daemon serving its ledger
 - **THEN** it marks the row `failed` with a durable explanation so the issue can
   be tracked again
 
