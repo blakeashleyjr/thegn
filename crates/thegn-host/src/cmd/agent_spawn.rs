@@ -358,6 +358,37 @@ pub(crate) fn cli_missing_warning(program: &str, sandbox: &str, env: &str, wt: &
     )
 }
 
+fn ssh_cli_preflight_error(
+    program: &str,
+    env: &str,
+    probe: thegn_core::placement::RuntimeProbe,
+) -> Option<String> {
+    (probe == thegn_core::placement::RuntimeProbe::Absent).then(|| {
+        format!(
+            "agent run: {} not found on SSH environment {}; install it on the remote host and retry",
+            sanitize(program),
+            sanitize(env),
+        )
+    })
+}
+
+fn ssh_agent_cli_preflight_blocking(cfg: &Config, wt: &str, agent: &str) -> Option<String> {
+    let program = agent_program(cfg, agent)?;
+    let db = Db::open().ok()?;
+    let repo_root = repo_root_of(&db, wt);
+    let repo = repo_root.to_string_lossy();
+    let selected = db.effective_env_selection(wt, &repo).ok()?;
+    let location = thegn_core::remote::GitLoc::from_db(wt, db.location_for(wt).ok()?.as_deref());
+    let env = cfg.resolve_env(&repo_root, &location, Path::new(wt), &selected);
+    if env.unresolved_selection {
+        return None;
+    }
+    let thegn_core::placement::Placement::Ssh(_) = &env.placement else {
+        return None;
+    };
+    ssh_cli_preflight_error(&program, &env.name, env.placement.probe_runtime(&program))
+}
+
 fn agent_cli_preflight_blocking(cfg: &Config, wt: &str, agent: &str) -> Option<String> {
     let program = agent_program(cfg, agent)?;
     let (env, sandbox) = match crate::provision_gate::provider_target(cfg, wt) {
@@ -753,6 +784,21 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             }
         }
     };
+    let ssh_cli_error = {
+        let (cfg, wt, agent) = (cfg.clone(), wt.clone(), agent.clone());
+        tokio::task::spawn_blocking(move || ssh_agent_cli_preflight_blocking(&cfg, &wt, &agent))
+            .await
+            .unwrap_or(None)
+    };
+    if let Some(message) = ssh_cli_error {
+        if json {
+            crate::cmd::emit_json(&serde_json::json!({
+                "error": "agent_executable_missing",
+                "message": message,
+            }))?;
+        }
+        anyhow::bail!(message);
+    }
     let warn = {
         let (cfg, wt, agent) = (cfg.clone(), wt.clone(), agent.clone());
         tokio::task::spawn_blocking(move || agent_cli_preflight_blocking(&cfg, &wt, &agent))
@@ -1736,8 +1782,8 @@ mod tests {
         cli_check_outcome, cli_missing_warning, close_result, close_tracked_row, env_choice,
         exit_hint, fallback_json, local_fallback_env, model_credentials_required,
         other_live_sessions, output_tail, pin_env_for_run, process_exit_code, progress_line,
-        pull_result, should_stop_after_run, stop_result, strip_ansi, tail_lines,
-        tracked_exit_status,
+        pull_result, should_stop_after_run, ssh_cli_preflight_error, stop_result, strip_ansi,
+        tail_lines, tracked_exit_status,
     };
     use std::time::Duration;
     use thegn_core::config::Config;
@@ -2140,6 +2186,23 @@ mod tests {
         assert_eq!(
             cli_check_outcome(Err(anyhow::anyhow!("bad\nnetwork"))),
             CliCheck::Unknown("badnetwork".into())
+        );
+    }
+
+    #[test]
+    fn missing_ssh_agent_cli_refuses_but_unreachable_host_is_not_called_missing() {
+        use thegn_core::placement::RuntimeProbe;
+
+        let missing = ssh_cli_preflight_error("codex", "devvm-arm", RuntimeProbe::Absent)
+            .expect("an absent remote agent CLI must refuse the launch");
+        assert!(missing.contains("codex not found on SSH environment devvm-arm"));
+        assert_eq!(
+            ssh_cli_preflight_error("codex", "devvm-arm", RuntimeProbe::Present),
+            None
+        );
+        assert_eq!(
+            ssh_cli_preflight_error("codex", "devvm-arm", RuntimeProbe::Unreachable),
+            None
         );
     }
 

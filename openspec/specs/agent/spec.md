@@ -888,3 +888,24 @@ a process exit.
   session
 - THEN the result reports `unknown` with a retryable exit code and does not
   claim that the process exited
+
+### Requirement: SSH headless agent runs refuse a missing remote executable
+
+Before opening a headless agent session on an SSH placement, `agent run` SHALL
+probe the configured executable through the remote login shell. If the host is
+reachable and the executable is absent, the command SHALL refuse with a
+nonzero exit status; `--json` SHALL emit an `agent_executable_missing` error
+object on stdout. An unreachable host SHALL NOT be reported as a missing
+executable.
+
+#### Scenario: SSH host has no configured agent CLI
+
+- WHEN a waited JSON `agent run` targets a reachable SSH environment that
+  does not have the configured agent executable
+- THEN no agent session is opened, the command exits nonzero, and stdout
+  contains an `agent_executable_missing` error object naming the environment
+
+#### Scenario: SSH host cannot be reached during the preflight
+
+- WHEN the SSH executable probe cannot reach the configured host
+- THEN the run does not claim that the agent executable is missing
