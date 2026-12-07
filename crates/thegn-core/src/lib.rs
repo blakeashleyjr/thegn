@@ -11,6 +11,7 @@
 
 pub mod account;
 pub mod activity;
+pub mod agent_worktree;
 // The activity FSM's pure transition; see the module's own docs. Public because
 // it has two observers: the compositor's worktree-keyed `activity::poll` and the
 // pane daemon's session-keyed `session_activity` — one decision function, so the

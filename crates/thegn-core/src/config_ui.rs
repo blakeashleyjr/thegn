@@ -376,6 +376,10 @@ pub struct UiConfig {
     /// Whether the "Other" group starts collapsed. Expanding or collapsing it
     /// is remembered per project.
     pub sidebar_other_group_collapsed: bool,
+    /// Additional harness-owned worktree globs. Each entry is `path:<glob>` or
+    /// `branch:<glob>`; Claude Code's `.claude/worktrees/agent-*` path and
+    /// `worktree-agent-*` branch are always recognized.
+    pub sidebar_harness_worktree_patterns: Vec<String>,
     /// Rows a sidebar group shows before a "show more" affordance (default
     /// 7); `0` = no limit.
     pub sidebar_group_row_limit: usize,
@@ -435,6 +439,7 @@ impl Default for UiConfig {
             sidebar_external_worktrees: ExternalWorktrees::default(),
             sidebar_other_group_label: "Other".to_string(),
             sidebar_other_group_collapsed: true,
+            sidebar_harness_worktree_patterns: Vec::new(),
             sidebar_group_row_limit: 7,
             sidebar_group_row_limits: std::collections::BTreeMap::new(),
             sidebar_batch_group_min: 2,
@@ -810,6 +815,7 @@ mod tests {
         assert_eq!(cfg.sidebar_external_worktrees, ExternalWorktrees::Group);
         assert_eq!(cfg.sidebar_other_group_label, "Other");
         assert!(cfg.sidebar_other_group_collapsed);
+        assert!(cfg.sidebar_harness_worktree_patterns.is_empty());
         assert_eq!(cfg.sidebar_group_row_limit, 7);
         assert!(cfg.sidebar_group_row_limits.is_empty());
         // Defaults survive an empty table.
@@ -834,6 +840,7 @@ mod tests {
 sidebar_external_worktrees = "hide"
 sidebar_other_group_label = "Elsewhere"
 sidebar_other_group_collapsed = false
+sidebar_harness_worktree_patterns = ["path:**/.codex/lanes/worker-*", "branch:agent/pi-*"]
 sidebar_group_row_limit = 0
 
 [sidebar_group_row_limits]
@@ -843,6 +850,7 @@ Other = 5
         let minified = r#"sidebar_external_worktrees="hide"
 sidebar_other_group_label="Elsewhere"
 sidebar_other_group_collapsed=false
+sidebar_harness_worktree_patterns=["path:**/.codex/lanes/worker-*","branch:agent/pi-*"]
 sidebar_group_row_limit=0
 sidebar_group_row_limits={Other=5,"agents wip"=0}"#;
         for src in [pretty, minified] {
@@ -850,6 +858,7 @@ sidebar_group_row_limits={Other=5,"agents wip"=0}"#;
             assert_eq!(cfg.sidebar_external_worktrees, ExternalWorktrees::Hide);
             assert_eq!(cfg.sidebar_other_group_label, "Elsewhere");
             assert!(!cfg.sidebar_other_group_collapsed);
+            assert_eq!(cfg.sidebar_harness_worktree_patterns.len(), 2);
             assert_eq!(cfg.sidebar_group_row_limit, 0);
             assert_eq!(cfg.sidebar_group_row_limits.get("Other"), Some(&5));
             assert_eq!(cfg.sidebar_group_row_limits.get("agents wip"), Some(&0));
