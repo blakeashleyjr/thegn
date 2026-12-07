@@ -1223,6 +1223,15 @@ fn down_ssh(
             )
         }
     }
+    if let Err(error) = crate::worktree_lifecycle::reap_ssh_worktree_sessions_with_program(
+        &crate::ssh_seed::ssh_target(ssh),
+        path,
+        "ssh",
+    ) {
+        msg::warn(&format!(
+            "could not reap remote SSH sessions for {path}: {error}"
+        ));
+    }
     let transport = crate::ssh_seed::SshSeed::new(crate::ssh_seed::ssh_target(ssh));
     let removed = transport.remove_worktree(path)?;
     let db = Db::open().context("open the state DB to clear the removed SSH worktree location")?;
