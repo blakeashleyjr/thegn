@@ -216,6 +216,170 @@ fn row(kind: crate::sidebar::RowKind, label: &str) -> crate::sidebar::SidebarRow
     }
 }
 
+/// Compact committed golden for the sidebar's layout pass. The renderer tests
+/// below pair these placements with draw_sidebar output so geometry and paint
+/// remain covered by the same frame fixture.
+fn sidebar_frame_golden(model: &FrameModel, rect: Rect, scroll: usize) -> String {
+    let frame = build_sidebar(model, rect, scroll);
+    let visible: Vec<_> = model.sidebar_rows.iter().filter(|row| row.visible).collect();
+    frame
+        .rows
+        .iter()
+        .map(|placement| {
+            let row = visible[placement.visible_index];
+            format!(
+                "{}@{}+{}{} {}",
+                placement.visible_index,
+                placement.y,
+                placement.height,
+                if placement.cursor_bar { "*" } else { "" },
+                row.label
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn sidebar_frame_empty() {
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        cols: 20,
+        rows: 4,
+    };
+    let model = FrameModel::default();
+    assert_eq!(sidebar_frame_golden(&model, rect, 0), "");
+
+    let mut surface = Surface::new(rect.cols, rect.rows);
+    draw_sidebar(&mut surface, rect, &model);
+    assert!(surface.screen_chars_to_string().contains("WORKSPACES"));
+}
+
+#[test]
+fn sidebar_folders_collapsed() {
+    use crate::sidebar::RowKind;
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        cols: 28,
+        rows: 8,
+    };
+    let mut folder = row(RowKind::Folder, "Backend");
+    folder.collapsed = true;
+    let mut hidden_child = row(RowKind::Worktree, "feature");
+    hidden_child.depth = 2;
+    hidden_child.visible = false;
+    let mut pinned = row(RowKind::Worktree, "pinned-feature");
+    pinned.depth = 2;
+    let mut ordinary = row(RowKind::Worktree, "ordinary");
+    ordinary.depth = 2;
+    let model = FrameModel {
+        sidebar_rows: vec![
+            row(RowKind::Workspace, "alpha"),
+            folder,
+            hidden_child,
+            row(RowKind::Workspace, "beta"),
+            // build_rows supplies pinned siblings first; the renderer keeps
+            // that committed order while adding the frame geometry.
+            pinned,
+            ordinary,
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        sidebar_frame_golden(&model, rect, 0),
+        "0@2+1 alpha\n1@3+1 Backend\n2@4+1 beta\n3@5+1 pinned-feature\n4@6+1 ordinary"
+    );
+
+    let mut surface = Surface::new(rect.cols, rect.rows);
+    draw_sidebar(&mut surface, rect, &model);
+    let painted = surface.screen_chars_to_string();
+    assert!(painted.contains("Backend"));
+    assert!(!painted.contains("feature"));
+}
+
+#[test]
+fn sidebar_selection_scrolled_into_view() {
+    let rect = overflow_rect();
+    let model = FrameModel {
+        sidebar_rows: many_rows(12),
+        sidebar_selected: 12,
+        sidebar_focused: true,
+        ..Default::default()
+    };
+    let geom = crate::sidebar_view::sidebar_geom(&model, rect);
+    let scroll = scroll_to_reveal(&geom.heights, geom.cursor, geom.list_rows, 0);
+    assert_eq!(
+        sidebar_frame_golden(&model, rect, scroll),
+        "9@2+1 wt8\n10@3+1 wt9\n11@4+1 wt10\n12@5+1* wt11"
+    );
+
+    let mut surface = Surface::new(rect.cols, rect.rows);
+    let mut painted_model = model.clone();
+    painted_model.sidebar_scroll = scroll;
+    draw_sidebar(&mut surface, rect, &painted_model);
+    assert!(surface.screen_chars_to_string().contains("wt11"));
+}
+
+#[test]
+fn sidebar_remote_badge() {
+    use crate::sidebar::{ActivityState, RowKind};
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        cols: 40,
+        rows: 7,
+    };
+    let mut remote = row(RowKind::Worktree, "remote-task");
+    remote.env_name = Some("build-host-1".into());
+    remote.sandbox_backend = Some("ssh".into());
+    remote.activity = ActivityState::Active;
+    let model = FrameModel {
+        sidebar_rows: vec![row(RowKind::Workspace, "repo"), remote],
+        sidebar_selected: 1,
+        sidebar_focused: true,
+        ..Default::default()
+    };
+    let mut surface = Surface::new(rect.cols, rect.rows);
+    draw_sidebar(&mut surface, rect, &model);
+    let painted = surface.screen_chars_to_string();
+    assert!(painted.contains("build-host-1"), "environment badge: {painted:?}");
+    assert!(painted.contains("ssh"), "remote backend badge: {painted:?}");
+    assert!(painted.contains("remote-task"), "activity row: {painted:?}");
+    assert!(
+        painted.contains(crate::caps::active_glyphs().dot_filled),
+        "activity dot: {painted:?}"
+    );
+}
+
+#[test]
+fn sidebar_truncates_wide_glyph_names_without_splitting_cells() {
+    use crate::sidebar::RowKind;
+    let label = "界界界界界界界界";
+    for width in [20, 28, 40] {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: width,
+            rows: 5,
+        };
+        let model = FrameModel {
+            sidebar_rows: vec![row(RowKind::Workspace, label)],
+            ..Default::default()
+        };
+        let mut surface = Surface::new(rect.cols, rect.rows);
+        draw_sidebar(&mut surface, rect, &model);
+        let painted = surface.screen_chars_to_string();
+        assert!(painted.contains('界'), "wide name at width {width}: {painted:?}");
+        assert!(!painted.contains('\u{fffd}'), "no split glyph at width {width}");
+        assert!(
+            painted.lines().all(|line| unicode_width::UnicodeWidthStr::width(line) == width),
+            "every painted line fits {width} cells: {painted:?}"
+        );
+    }
+}
+
 #[test]
 fn redraw_pane_card_restores_a_nibbled_border() {
     use crate::center::CenterTree;
