@@ -168,6 +168,7 @@ pub(crate) trait ReapApi {
 }
 
 /// An account listing with its completeness explicit.
+#[derive(Clone)]
 pub(crate) enum Listing {
     Complete(Vec<SandboxInfo>),
     Partial(String),
@@ -775,8 +776,9 @@ mod tests {
             self.listing
                 .lock()
                 .unwrap()
-                .take()
-                .expect("listed once per account")
+                .as_ref()
+                .cloned()
+                .expect("listed once per account per pass")
         }
         fn destroy(&self, name: &str) -> Result<()> {
             self.destroys.lock().unwrap().push(name.to_string());
@@ -858,6 +860,86 @@ mod tests {
         assert!(registry::read_checked("sx-foreign").unwrap().is_some());
         assert!(registry::read_checked("sx-young").unwrap().is_some());
         assert!(summary.info_line().is_some());
+    }
+
+    #[test]
+    fn reaper_does_not_delete_unledgered_api_sprite_past_grace() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let fake = fake(Listing::Complete(vec![SandboxInfo {
+            created_at_ms: Some(NOW_MS - 3_600_000),
+            ..row("sx-unledgered", Some("cold"))
+        }]));
+
+        let summary = pass(
+            &[reap_env("sx", &fake, true, 60)],
+            &BoundSet::default(),
+            NOW_MS,
+        );
+
+        assert!(fake.destroys.lock().unwrap().is_empty());
+        assert_eq!(summary, Summary::default());
+    }
+
+    #[test]
+    fn reaper_keeps_held_sprite() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        write("sx-held", "ready", NOW_S - 7200, "ctl-a");
+        write("sx-running", "ready", NOW_S - 7200, "ctl-a");
+        let fake = fake(Listing::Complete(vec![
+            row("sx-held", Some("warm")),
+            row("sx-running", Some("running")),
+        ]));
+
+        let summary = pass(
+            &[reap_env("sx", &fake, true, 3600)],
+            &BoundSet::with(&[("sx-held", "/wt/live-session")], &[]),
+            NOW_MS,
+        );
+
+        assert!(fake.destroys.lock().unwrap().is_empty());
+        assert!(summary.destroyed.is_empty());
+        assert_eq!(
+            summary.kept,
+            vec![("sx-held".into(), "/wt/live-session".into())]
+        );
+        assert_eq!(summary.running, vec!["sx-running"]);
+        assert!(registry::read_checked("sx-held").unwrap().is_some());
+        assert!(registry::read_checked("sx-running").unwrap().is_some());
+    }
+
+    #[test]
+    fn reaper_drops_stale_ledger_row() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        write("sx-gone", "ready", NOW_S - 600, "ctl-a");
+        let fake = fake(Listing::Complete(Vec::new()));
+
+        let summary = pass(
+            &[reap_env("sx", &fake, true, 3600)],
+            &BoundSet::default(),
+            NOW_MS,
+        );
+
+        assert!(fake.destroys.lock().unwrap().is_empty());
+        assert_eq!(summary.forgotten, vec!["sx-gone"]);
+        assert!(registry::read_checked("sx-gone").unwrap().is_none());
+    }
+
+    #[test]
+    fn reaper_is_idempotent() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        write("sx-gone", "ready", NOW_S - 600, "ctl-a");
+        write("sx-old", "ready", NOW_S - 7200, "ctl-a");
+        let fake = fake(Listing::Complete(vec![row("sx-old", Some("cold"))]));
+        let envs = [reap_env("sx", &fake, true, 3600)];
+
+        let first = pass(&envs, &BoundSet::default(), NOW_MS);
+        let second = pass(&envs, &BoundSet::default(), NOW_MS);
+
+        assert_eq!(first.destroyed, vec!["sx-old"]);
+        assert_eq!(first.forgotten, vec!["sx-gone"]);
+        assert_eq!(second, Summary::default());
+        assert_eq!(*fake.destroys.lock().unwrap(), vec!["sx-old"]);
+        assert_eq!(fake.lists.load(Ordering::Relaxed), 2);
     }
 
     #[test]
