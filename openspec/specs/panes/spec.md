@@ -535,6 +535,18 @@ the status line and restore the prior status when the pointer leaves.
 - **THEN** the status line shows that tab's full title
 - **AND** leaving the tab strip restores the status that preceded the hover
 
+### Requirement: The tab strip reflects newly focused tabs before redraw
+
+When a saved preset opens a new tab in the active worktree, the masthead tab
+strip SHALL immediately list that tab and mark it as active. The strip SHALL
+derive its labels and active index from the live session after tab creation.
+
+#### Scenario: Opening a saved preset focuses a visible tab
+
+- **WHEN** a saved preset creates and focuses a new tab
+- **THEN** the next frame lists the new tab in the active worktree's strip
+- **AND** highlights the newly focused tab
+
 ### Requirement: A focused pane's split can be rotated
 
 Thegn SHALL provide clockwise and counterclockwise split-rotation actions that

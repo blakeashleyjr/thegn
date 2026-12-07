@@ -3619,6 +3619,34 @@ fn new_tab_stays_within_the_worktree_and_tabbar_scopes_to_it() {
 }
 
 #[test]
+fn preset_tab_creation_updates_the_live_tab_strip_before_redraw() {
+    let mut session = two_worktree_session();
+    let mut model = build_initial_model(&session, None);
+    let mut sb = SidebarState::default();
+
+    for _ in 0..3 {
+        add_preset_tab(&mut session, &mut model, &mut sb);
+    }
+
+    assert_eq!(model.worktree, "app/home");
+    assert_eq!(
+        model.tabs,
+        vec![
+            "1".to_string(),
+            "2".to_string(),
+            "3".to_string(),
+            "4".to_string(),
+        ]
+    );
+    assert_eq!(model.active_tab, 3);
+    assert_eq!(
+        session.active_group().unwrap().active_tab,
+        model.active_tab,
+        "the focused live tab is the highlighted tab"
+    );
+}
+
+#[test]
 fn tab_switch_refreshes_model_without_changing_chrome_layout() {
     let mut session = one_tab_session();
     session.add_group(WorktreeGroup::new(
