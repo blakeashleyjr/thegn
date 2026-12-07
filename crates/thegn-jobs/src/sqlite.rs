@@ -74,7 +74,7 @@ impl Queue {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS job_run(run_id TEXT PRIMARY KEY, submit_key TEXT NOT NULL UNIQUE,
               request_digest TEXT NOT NULL, state TEXT NOT NULL, epoch INTEGER NOT NULL DEFAULT 0,
-              deadline_ms INTEGER NOT NULL);
+              deadline_ms INTEGER NOT NULL, available_ms INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS job_attempt(run_id TEXT NOT NULL REFERENCES job_run(run_id),
               epoch INTEGER NOT NULL, worker_id TEXT NOT NULL, pool_id TEXT NOT NULL, state TEXT NOT NULL,
               expires_ms INTEGER NOT NULL, usage_json TEXT, fingerprint TEXT, receipt TEXT,
@@ -85,6 +85,16 @@ impl Queue {
             CREATE TABLE IF NOT EXISTS job_usage(run_id TEXT NOT NULL, epoch INTEGER NOT NULL,
               usage_json TEXT NOT NULL, PRIMARY KEY(run_id,epoch),
               FOREIGN KEY(run_id,epoch) REFERENCES job_attempt(run_id,epoch));")?;
+        let mut table_info = conn.prepare("PRAGMA table_info(job_run)")?;
+        let columns = table_info
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !columns.iter().any(|column| column == "available_ms") {
+            conn.execute(
+                "ALTER TABLE job_run ADD COLUMN available_ms INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         Ok(Self {
             conn,
             clock: Arc::new(clock),
@@ -137,18 +147,22 @@ impl Queue {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row: Option<(i64, i64, String)> = tx
+        let row: Option<(i64, i64, String, i64)> = tx
             .query_row(
-                "SELECT epoch,deadline_ms,state FROM job_run WHERE run_id=?1",
+                "SELECT epoch,deadline_ms,state,available_ms FROM job_run WHERE run_id=?1",
                 [run],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some((prior, deadline, state)) = row else {
+        let Some((prior, deadline, state, available)) = row else {
             return Err(QueueError::Conflict);
         };
         let prior_epoch = u64::try_from(prior).map_err(|_| QueueError::Invalid)?;
         let deadline_ms = u64::try_from(deadline).map_err(|_| QueueError::Invalid)?;
+        let available_ms = u64::try_from(available).map_err(|_| QueueError::Invalid)?;
+        if now < available_ms {
+            return Err(QueueError::Conflict);
+        }
         if state == "complete" || state == "cancelled" {
             return Err(QueueError::Conflict);
         }
@@ -183,6 +197,53 @@ impl Queue {
             pool_id: pool.into(),
             epoch: lease.token().epoch.get(),
         })
+    }
+
+    /// Fail the current execution and make the run claimable after a bounded delay.
+    pub fn retry(&mut self, attempt: &Attempt, backoff_ms: u64) -> Result<(), QueueError> {
+        let epoch = sql_int(attempt.epoch)?;
+        let now = (self.clock)();
+        let available = sql_int(now.saturating_add(backoff_ms))?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE job_attempt SET state='failed' WHERE run_id=?1 AND epoch=?2
+              AND worker_id=?3 AND pool_id=?4 AND state='leased'
+              AND expires_ms>?5
+              AND EXISTS(SELECT 1 FROM job_run WHERE run_id=?1 AND epoch=?2
+                AND state='leased' AND deadline_ms>?5)",
+            params![attempt.run_id, epoch, attempt.worker_id, attempt.pool_id, sql_int(now)?],
+        )?;
+        if changed != 1 {
+            return Err(QueueError::Fenced);
+        }
+        tx.execute(
+            "UPDATE job_run SET state='queued',available_ms=?2 WHERE run_id=?1",
+            params![attempt.run_id, available],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Cancel a queued or leased run and close its current physical attempt.
+    pub fn cancel(&mut self, run: &str) -> Result<(), QueueError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE job_run SET state='cancelled' WHERE run_id=?1 AND state IN ('queued','leased')",
+            [run],
+        )?;
+        if changed != 1 {
+            return Err(QueueError::Conflict);
+        }
+        tx.execute(
+            "UPDATE job_attempt SET state='cancelled' WHERE run_id=?1 AND state='leased'",
+            [run],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Record measured usage for this physical execution, including a late report

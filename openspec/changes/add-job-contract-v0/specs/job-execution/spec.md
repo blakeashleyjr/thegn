@@ -39,7 +39,7 @@ The authority SHALL require an exact worker, run and epoch match in the committi
 
 ### Requirement: SQLite command authority
 
-The local command authority SHALL admit one logical invocation per submit key, reject a changed request under that key, issue bounded claims with monotonically increasing epochs, and serialize heartbeat, cancellation and publication against the current attempt. It SHALL retain physical attempt rows, commit the receipt and completion outbox event atomically, expose pending work to restart scans, and hold an attempt whose external effect has an unknown outcome.
+The local command authority SHALL admit one logical invocation per submit key, reject a changed request under that key, issue bounded claims with monotonically increasing epochs, and serialize heartbeat, cancellation and publication against the current attempt. A failed attempt MAY be retried only by its current live worker, with the attempt retained and the next claim delayed until its persisted backoff deadline. Cancellation of a queued or leased run SHALL close its active attempt; completed and cancelled runs SHALL remain terminal. The authority SHALL retain physical attempt rows and retry deadlines across reopen, commit the receipt and completion outbox event atomically, expose pending work to restart scans, and hold an attempt whose external effect has an unknown outcome.
 
 #### Scenario: Durable claim and publication
 
@@ -50,6 +50,21 @@ The local command authority SHALL admit one logical invocation per submit key, r
 
 - **WHEN** a physical attempt reports an external side effect with an unknown outcome
 - **THEN** the logical command enters a visible hold and cannot be claimed as fresh work
+
+#### Scenario: Retry after a failed attempt
+
+- **WHEN** the current live worker fails an attempt with a backoff interval
+- **THEN** the attempt count advances on the next claim and the run cannot be claimed before the persisted backoff deadline
+
+#### Scenario: Cancel a running job
+
+- **WHEN** a controller cancels a leased run
+- **THEN** the run and its active attempt become cancelled, and the worker cannot publish or reclaim it
+
+#### Scenario: Terminal state survives reopen
+
+- **WHEN** a run is completed or cancelled and the database is reopened
+- **THEN** it remains terminal and cannot be claimed, retried or cancelled into another state
 
 ### Requirement: Bounded guest framing
 
