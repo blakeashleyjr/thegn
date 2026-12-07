@@ -4188,14 +4188,34 @@ mod tests {
                 [sandbox]
                 default_env = "default-box"
                 [env.default-box]
+                placement = "provider"
+                [env.default-box.provider]
+                provider = "sprites"
                 [env.repo-box]
+                placement = "ssh"
+                [env.repo-box.ssh]
+                host = "repo.example"
                 [env.explicit-box]
+                placement = "ssh"
+                [env.explicit-box.ssh]
+                host = "explicit.example"
             "#,
             "repo-box",
         );
 
         let (env, _) = resolve_fixture(repo.path(), &cfg, Some("explicit-box"));
         assert_eq!(env.name, "explicit-box");
+        let crate::placement::Placement::Ssh(placement) = env.placement else {
+            panic!("explicit env should retain its SSH placement");
+        };
+        assert_eq!(placement.host, "explicit.example");
+
+        let (env, _) = resolve_fixture(repo.path(), &cfg, None);
+        assert_eq!(env.name, "repo-box", "repo hint takes precedence over default_env");
+        let crate::placement::Placement::Ssh(placement) = env.placement else {
+            panic!("repo hint should retain its SSH placement");
+        };
+        assert_eq!(placement.host, "repo.example");
     }
 
     #[test]
@@ -4204,10 +4224,13 @@ mod tests {
             r#"
                 [sandbox]
                 default_env = "provider-box"
+                failover = "auto"
                 [env.provider-box]
                 placement = "provider"
+                failover = "ask"
                 [env.provider-box.provider]
-                provider = "daytona"
+                provider = "sprites"
+                up_command = ["thegn-placement-test-command-that-does-not-exist"]
             "#,
             "provider-box",
         );
@@ -4218,12 +4241,20 @@ mod tests {
         assert!(missing.unresolved_selection);
 
         let (provider, _) = resolve_fixture(repo.path(), &cfg, Some("provider-box"));
-        let refusal = provider
-            .placement
-            .transport_refusal()
-            .expect("provider without a remote exec bridge must refuse to launch");
-        assert!(refusal.contains("daytona"));
-        assert!(refusal.contains("no remote exec transport"));
+        assert_eq!(provider.placement.kind(), "sprites");
+        assert!(provider.placement.transport_refusal().is_none());
+        let failure = provider.placement.ensure().unwrap_err();
+        assert!(
+            failure.contains("thegn-placement-test-command-that-does-not-exist"),
+            "bring-up failure reason should survive: {failure}"
+        );
+        assert_eq!(
+            cfg.env_failover_mode(repo.path(), "provider-box"),
+            crate::config_placement::FailoverMode::Ask
+        );
+        assert!(cfg
+            .env_failover_mode(repo.path(), "provider-box")
+            .blocks());
     }
 
     #[test]

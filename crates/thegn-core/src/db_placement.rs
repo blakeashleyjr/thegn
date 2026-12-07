@@ -934,14 +934,12 @@ mod tests {
             worktree: "/worktrees/feature".into(),
             decision: "packed".into(),
             chosen: "host:build-host-1".into(),
-            trace_json: r#"{"candidates":[{"host":"example-host","reason":"trust_class"}]}"#.into(),
+            trace_json: r#"[{"host":"example-host","outcome":"eligible"}]"#.into(),
         };
 
         db.placement_event_put(&event).unwrap();
 
-        let events = db
-            .placement_events(Some("/worktrees/feature"), 1)
-            .unwrap();
+        let events = db.placement_events(Some("/worktrees/feature"), 1).unwrap();
         assert_eq!(events, vec![event]);
     }
 
