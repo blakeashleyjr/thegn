@@ -27,7 +27,10 @@ The CAS library SHALL encode REAPI Directory objects with entries sorted within 
 
 The CAS library SHALL publish each object only after its full content is written,
 deduplicate concurrent writes of identical bytes, and verify both digest and
-size when reading. Garbage collection SHALL preserve every referenced digest.
+size when reading. Callers SHALL exclude object publication and reference
+changes from taking the live-digest snapshot through completion of garbage
+collection. Garbage collection SHALL preserve every referenced digest in that
+snapshot.
 
 #### Scenario: Concurrent upload of identical content
 

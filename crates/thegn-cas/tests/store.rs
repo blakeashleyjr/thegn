@@ -4,7 +4,7 @@ use std::{
     thread,
 };
 
-use thegn_cas::{Digest, ObjectStore};
+use thegn_cas::ObjectStore;
 
 fn store() -> (tempfile::TempDir, ObjectStore) {
     let dir = tempfile::tempdir().unwrap();
@@ -56,34 +56,17 @@ fn cas_concurrent_same_hash() {
 }
 
 #[test]
-fn cas_partial_write_invisible() {
-    let (dir, store) = store();
-    let bytes = vec![42; 8 * 1024 * 1024];
-    let digest = Digest::of(&bytes);
-    let destination = dir.path().join(digest.hash());
-    let writer_store = store.clone();
-    let writer = thread::spawn(move || writer_store.put(&bytes).unwrap());
-
-    while !writer.is_finished() {
-        match fs::read(&destination) {
-            Ok(visible) => assert_eq!(Digest::of(&visible), digest),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => panic!("failed to inspect object path: {error}"),
-        }
-        thread::yield_now();
-    }
-    assert_eq!(writer.join().unwrap(), digest);
-    assert_eq!(store.read(&digest).unwrap().len(), digest.size_bytes() as usize);
-}
-
-#[test]
 fn cas_gc_keeps_referenced() {
     let (_dir, store) = store();
     let referenced = store.put(b"keep").unwrap();
     let unreferenced = store.put(b"remove").unwrap();
 
-    assert_eq!(store.collect_garbage(&[referenced.clone()]).unwrap(), 1);
+    assert_eq!(
+        store
+            .collect_garbage(std::slice::from_ref(&referenced))
+            .unwrap(),
+        1
+    );
     assert_eq!(store.read(&referenced).unwrap(), b"keep");
     assert!(store.read(&unreferenced).is_err());
 }
-

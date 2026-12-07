@@ -543,3 +543,39 @@ fn executable_mode(_metadata: &fs::Metadata) -> bool {
 fn executable(metadata: &fs::Metadata) -> bool {
     executable_mode(metadata)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::CapturedRoot;
+    use crate::{Digest, Entry, ObjectStore, encode_directory};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn store_into_persists_root_and_file_objects() {
+        let file_bytes = b"captured file".to_vec();
+        let file_digest = Digest::of(&file_bytes);
+        let root_bytes = encode_directory(vec![(
+            "file.txt".to_owned(),
+            Entry::File {
+                digest: file_digest.clone(),
+                executable: false,
+            },
+        )])
+        .unwrap();
+        let root = Digest::of(&root_bytes);
+        let captured = CapturedRoot {
+            root: root.clone(),
+            objects: BTreeMap::from([
+                (file_digest.hash().to_owned(), file_bytes.clone()),
+                (root.hash().to_owned(), root_bytes.clone()),
+            ]),
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let store = ObjectStore::open(directory.path()).unwrap();
+
+        captured.store_into(&store).unwrap();
+
+        assert_eq!(store.read(&file_digest).unwrap(), file_bytes);
+        assert_eq!(store.read(&root).unwrap(), root_bytes);
+    }
+}
