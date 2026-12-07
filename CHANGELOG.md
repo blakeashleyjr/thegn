@@ -7,7 +7,7 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.1.0-alpha.156] — 2026-12-07
+## [0.1.0-alpha.157] — 2026-12-07
 
 Idle thegn is much quieter, remote offload is stable, tabs can be dragged and abbreviate to fit, worktree cleanup commands, and a large sweep of security, reliability and polish fixes from about 250 agent lanes.
 
