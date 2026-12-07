@@ -166,14 +166,11 @@ mod tests {
             reg.page("remote-offload").is_some(),
             "the stable remote-offload page must be registered"
         );
+        let backlinks = reg.backlinks("remote-offload");
         for id in ["index", "environments", "vercel-sandbox", "troubleshooting"] {
-            let source = SOURCES
-                .iter()
-                .find(|page| page.contains(format!("\nid: {id}\n").as_str()))
-                .unwrap_or_else(|| panic!("{id} page"));
             assert!(
-                source.contains("[[remote-offload]]"),
-                "{id} must point to the remote-offload page"
+                backlinks.iter().any(|backlink| backlink.as_str() == id),
+                "{id} must resolve to a backlink from the remote-offload page"
             );
         }
     }
