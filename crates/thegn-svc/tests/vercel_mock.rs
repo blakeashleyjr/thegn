@@ -24,27 +24,27 @@ use thegn_svc::provider::EXEC_EXIT_STATUS_UNKNOWN;
 use thegn_svc::vercel::VercelToken;
 use thegn_svc::vercel::client::{ExtendOutcome, VercelClient};
 
-const TOKEN: &str = "vcp_SENTINEL_token_9f8e7d6c";
-const TEAM: &str = "team_sentinel1";
-const PROJECT: &str = "prj_sentinel1";
+pub(super) const TOKEN: &str = "vcp_SENTINEL_token_9f8e7d6c";
+pub(super) const TEAM: &str = "team_sentinel1";
+pub(super) const PROJECT: &str = "prj_sentinel1";
 
 #[derive(Clone, Debug)]
-struct Recorded {
-    method: String,
+pub(super) struct Recorded {
+    pub(super) method: String,
     /// Request target including the query string.
-    target: String,
-    headers: HashMap<String, String>,
-    body: Vec<u8>,
+    pub(super) target: String,
+    pub(super) headers: HashMap<String, String>,
+    pub(super) body: Vec<u8>,
 }
 
 impl Recorded {
-    fn path(&self) -> &str {
+    pub(super) fn path(&self) -> &str {
         self.target
             .split_once('?')
             .map_or(self.target.as_str(), |(p, _)| p)
     }
 
-    fn query(&self) -> HashMap<String, String> {
+    pub(super) fn query(&self) -> HashMap<String, String> {
         self.target
             .split_once('?')
             .map(|(_, q)| {
@@ -65,7 +65,7 @@ impl Recorded {
 }
 
 /// One canned answer.
-struct Reply {
+pub(super) struct Reply {
     status: &'static str,
     headers: Vec<(&'static str, String)>,
     body: Vec<u8>,
@@ -76,7 +76,7 @@ struct Reply {
 }
 
 impl Reply {
-    fn new(status: &'static str, ctype: &str, body: impl Into<Vec<u8>>) -> Self {
+    pub(super) fn new(status: &'static str, ctype: &str, body: impl Into<Vec<u8>>) -> Self {
         Reply {
             status,
             headers: vec![("Content-Type", ctype.to_string())],
@@ -86,11 +86,11 @@ impl Reply {
         }
     }
 
-    fn json(status: &'static str, v: serde_json::Value) -> Self {
+    pub(super) fn json(status: &'static str, v: serde_json::Value) -> Self {
         Reply::new(status, "application/json", v.to_string())
     }
 
-    fn ndjson(lines: &[serde_json::Value]) -> Self {
+    pub(super) fn ndjson(lines: &[serde_json::Value]) -> Self {
         let mut body = String::new();
         for line in lines {
             body.push_str(&line.to_string());
@@ -102,13 +102,13 @@ impl Reply {
 
 type Router = Arc<dyn Fn(&Recorded) -> Reply + Send + Sync>;
 
-struct Mock {
-    base: String,
+pub(super) struct Mock {
+    pub(super) base: String,
     recorded: Arc<Mutex<Vec<Recorded>>>,
 }
 
 impl Mock {
-    fn start(router: impl Fn(&Recorded) -> Reply + Send + Sync + 'static) -> Mock {
+    pub(super) fn start(router: impl Fn(&Recorded) -> Reply + Send + Sync + 'static) -> Mock {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let recorded = Arc::new(Mutex::new(Vec::new()));
@@ -127,7 +127,7 @@ impl Mock {
         }
     }
 
-    fn client(&self) -> VercelClient {
+    pub(super) fn client(&self) -> VercelClient {
         self.client_with_token(TOKEN)
     }
 
@@ -143,12 +143,12 @@ impl Mock {
         .expect("loopback http base is admitted")
     }
 
-    fn requests(&self) -> Vec<Recorded> {
+    pub(super) fn requests(&self) -> Vec<Recorded> {
         self.recorded.lock().unwrap().clone()
     }
 
     /// The custody property, for every recorded request and every error.
-    fn assert_custody(&self, errors: &[&anyhow::Error]) {
+    pub(super) fn assert_custody(&self, errors: &[&anyhow::Error]) {
         self.assert_custody_of(TOKEN, errors);
     }
 
@@ -296,11 +296,11 @@ fn read_line(reader: &mut TcpStream, out: &mut String) -> Option<()> {
     }
 }
 
-fn rt() -> tokio::runtime::Runtime {
+pub(super) fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Runtime::new().unwrap()
 }
 
-fn sandbox_json(name: &str) -> serde_json::Value {
+pub(super) fn sandbox_json(name: &str) -> serde_json::Value {
     serde_json::json!({
         "sandbox": {
             "name": name,
