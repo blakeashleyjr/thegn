@@ -199,6 +199,68 @@ pub(crate) fn is_transient_io(io: &std::io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::emulator::{AlacrittyEmulator, PaneEmulator};
+    use termwiz::surface::{Position, Surface};
+
+    fn screen(cols: usize, rows: usize, lines: &[(usize, &str)]) -> Surface {
+        let mut surface = Surface::new(cols, rows);
+        for &(row, text) in lines {
+            surface.add_change(Change::CursorPosition {
+                x: Position::Absolute(0),
+                y: Position::Absolute(row),
+            });
+            surface.add_change(Change::Text(text.to_string()));
+        }
+        surface
+    }
+
+    fn assert_incremental_matches_full(frame_a: Surface, mut frame_b: Surface) {
+        let caps =
+            termwiz::caps::Capabilities::new_with_hints(termwiz::caps::ProbeHints::default())
+                .unwrap();
+        let mut incremental_writer = TermwizFrames::with_caps(caps.clone());
+        let (cols_a, rows_a) = frame_a.dimensions();
+        let (cols_b, rows_b) = frame_b.dimensions();
+        let mut incremental = AlacrittyEmulator::new(rows_a as u16, cols_a as u16, 0);
+        let mut front = Surface::new(cols_a, rows_a);
+
+        let first = front.diff_screens(&frame_a);
+        front.add_changes(first.clone());
+        incremental.advance(
+            &incremental_writer
+                .render(&first, cols_a, rows_a)
+                .unwrap(),
+        );
+
+        front.resize(cols_b, rows_b);
+        incremental.resize(rows_b as u16, cols_b as u16);
+        let diff = front.diff_screens(&frame_b);
+        front.add_changes(diff.clone());
+        incremental.advance(
+            &incremental_writer
+                .render(&diff, cols_b, rows_b)
+                .unwrap(),
+        );
+
+        let mut full_writer = TermwizFrames::with_caps(caps);
+        let mut full = AlacrittyEmulator::new(rows_b as u16, cols_b as u16, 0);
+        let full_changes = crate::compositor::full_repaint_changes(&mut frame_b);
+        full.advance(
+            &full_writer
+                .render(&full_changes, cols_b, rows_b)
+                .unwrap(),
+        );
+
+        for row in 0..rows_b as u16 {
+            for col in 0..cols_b as u16 {
+                assert_eq!(
+                    incremental.cell(row, col),
+                    full.cell(row, col),
+                    "incremental screen differs from full render at ({col}, {row})"
+                );
+            }
+        }
+    }
 
     #[cfg(unix)] // raw-errno classification is unix-only
     #[test]
@@ -318,6 +380,79 @@ mod tests {
             .render(&[Change::Text("hello".into())], 80, 24)
             .unwrap();
         assert!(bytes.windows(5).any(|window| window == b"hello"));
+    }
+
+    #[test]
+    fn diff_flush_equals_full_render_after_tab_close() {
+        assert_incremental_matches_full(
+            screen(
+                24,
+                8,
+                &[
+                    (0, "[alpha] [beta]"),
+                    (2, "beta pane output"),
+                    (3, "old tab tail"),
+                ],
+            ),
+            screen(24, 8, &[(0, "[alpha]"), (2, "alpha pane output")]),
+        );
+    }
+
+    #[test]
+    fn diff_flush_equals_full_render_after_overlay_dismiss() {
+        assert_incremental_matches_full(
+            screen(
+                24,
+                8,
+                &[
+                    (0, "workspace background"),
+                    (2, "+------------------+"),
+                    (3, "| overlay contents |"),
+                    (4, "+------------------+"),
+                ],
+            ),
+            screen(
+                24,
+                8,
+                &[(0, "workspace background"), (2, "base content restored")],
+            ),
+        );
+    }
+
+    #[test]
+    fn diff_flush_equals_full_render_after_resize() {
+        assert_incremental_matches_full(
+            screen(
+                24,
+                8,
+                &[
+                    (0, "wide pane content extends"),
+                    (1, "second row of old size"),
+                    (6, "bottom"),
+                ],
+            ),
+            screen(16, 5, &[(0, "narrow pane"), (1, "resized content")]),
+        );
+    }
+
+    #[test]
+    fn diff_flush_equals_full_render_after_sidebar_collapse() {
+        assert_incremental_matches_full(
+            screen(
+                24,
+                8,
+                &[
+                    (0, "WORKSPACES      main view"),
+                    (1, "project alpha   content"),
+                    (2, "project beta    stale text"),
+                ],
+            ),
+            screen(
+                24,
+                8,
+                &[(0, "W main view"), (1, "* content"), (2, "  refreshed")],
+            ),
+        );
     }
 
     #[test]
