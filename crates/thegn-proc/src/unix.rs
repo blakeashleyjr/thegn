@@ -1388,19 +1388,21 @@ mod tests {
         cmd
     }
 
-    fn proc_state_gone_or_zombie(pid: u32) -> bool {
-        if !Path::new("/proc/self/stat").exists() {
-            return true;
-        }
+    fn proc_state_gone_or_zombie(pid: u32) -> io::Result<bool> {
         let stat_path = PathBuf::from(format!("/proc/{pid}/stat"));
         match fs::read_to_string(stat_path) {
-            Ok(stat) => stat.rsplit(')').next().is_none_or(|tail| {
-                tail.trim_start()
-                    .chars()
+            Ok(stat) => {
+                let state = stat
+                    .rsplit(')')
                     .next()
-                    .is_none_or(|state| matches!(state, 'Z' | 'X' | 'x'))
-            }),
-            Err(_error) => true,
+                    .and_then(|tail| tail.trim_start().chars().next())
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "missing /proc state")
+                    })?;
+                Ok(matches!(state, 'Z' | 'X' | 'x'))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error),
         }
     }
 
@@ -1421,12 +1423,13 @@ mod tests {
     fn timeout_kills_group() {
         let dir = Scripts::new();
         let pid_file = dir.path().join("descendant.pid");
-        let script = format!(
-            "sleep 30 & child=$!; echo $child > '{}'; wait\n",
-            pid_file.display()
-        );
+        let script = "trap 'wait \"$child\"; exit 0' TERM\n\
+                      sleep 2 & child=$!\n\
+                      printf '%s\\n' \"$child\" > \"$1\"\n\
+                      wait\n";
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", &script]);
+        cmd.args(["-c", script, "timeout-kills-group"]);
+        cmd.arg(&pid_file);
         let result = run(
             &mut cmd,
             &limits(Duration::from_secs(1)),
@@ -1441,10 +1444,12 @@ mod tests {
             .parse::<u32>()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !proc_state_gone_or_zombie(descendant) && Instant::now() < deadline {
+        while matches!(proc_state_gone_or_zombie(descendant), Ok(false))
+            && Instant::now() < deadline
+        {
             thread::sleep(POLL_INTERVAL);
         }
-        assert!(proc_state_gone_or_zombie(descendant));
+        assert!(proc_state_gone_or_zombie(descendant).unwrap());
     }
 
     #[test]
