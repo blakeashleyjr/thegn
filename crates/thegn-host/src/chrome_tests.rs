@@ -1030,6 +1030,113 @@ fn sidebar_ascii_caps_render_pure_ascii() {
     });
 }
 
+struct RestoreChromePalette(theme::Palette);
+
+impl Drop for RestoreChromePalette {
+    fn drop(&mut self) {
+        set_palette(self.0.clone());
+    }
+}
+
+fn populated_theme_frame(palette: theme::Palette) -> Surface {
+    set_palette(palette);
+    let cols = 160;
+    let rows = 40;
+    let chrome = layout::compute(cols, rows, true, true);
+    let model = FrameModel {
+        worktree: "repo/home".into(),
+        tabs: vec!["1".into(), "2".into()],
+        active_tab: 0,
+        sidebar_rows: vec![
+            row(crate::sidebar::RowKind::Workspace, "repo"),
+            row(crate::sidebar::RowKind::Worktree, "feat"),
+        ],
+        panel: crate::panel::PanelData {
+            branch: "feat".into(),
+            ..Default::default()
+        },
+        status: "ready".into(),
+        ..Default::default()
+    };
+    let mut surface = Surface::new(cols, rows);
+    draw_chrome(
+        &mut surface,
+        &chrome,
+        &model,
+        &crate::panel::PanelUi::default(),
+    );
+    surface
+}
+
+#[test]
+fn ascii_mode_has_no_private_use_glyphs() {
+    let _restore = RestoreChromePalette(palette_snapshot());
+    let palette = theme::preset("prism").expect("built-in theme");
+    let rendered = crate::caps::test_override::with_unicode(
+        thegn_core::termcaps::UnicodeLevel::Ascii,
+        || populated_theme_frame(palette).screen_chars_to_string(),
+    );
+
+    assert!(
+        rendered.contains("feat"),
+        "populated chrome rendered: {rendered:?}"
+    );
+    assert!(
+        !rendered.chars().any(|ch| {
+            matches!(
+                ch as u32,
+                0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+            )
+        }),
+        "ASCII chrome contains a private-use glyph: {rendered:?}"
+    );
+}
+
+#[test]
+fn every_builtin_theme_renders_a_populated_frame() {
+    let _restore = RestoreChromePalette(palette_snapshot());
+    for name in theme::PRESETS {
+        let mut palette = theme::preset(name).expect("listed built-in theme");
+        theme::extend_palette(&mut palette);
+        let rendered = populated_theme_frame(palette).screen_chars_to_string();
+        assert!(
+            rendered.contains("repo/home")
+                && rendered.contains("feat")
+                && rendered.contains("ready"),
+            "{name} should render populated chrome: {rendered:?}"
+        );
+    }
+}
+
+#[test]
+fn light_and_dark_frames_differ_only_in_style() {
+    let _restore = RestoreChromePalette(palette_snapshot());
+    let mut dark = theme::preset("storm").expect("built-in dark theme");
+    theme::extend_palette(&mut dark);
+    let mut light = theme::preset("light").expect("built-in light theme");
+    theme::extend_palette(&mut light);
+
+    let dark_frame = populated_theme_frame(dark);
+    let light_frame = populated_theme_frame(light);
+    assert_eq!(
+        dark_frame.screen_chars_to_string(),
+        light_frame.screen_chars_to_string(),
+        "light and dark frames keep the same glyphs and content"
+    );
+    assert!(
+        dark_frame
+            .screen_cells()
+            .iter()
+            .flatten()
+            .zip(light_frame.screen_cells().iter().flatten())
+            .any(|(dark, light)| {
+                dark.attrs().foreground() != light.attrs().foreground()
+                    || dark.attrs().background() != light.attrs().background()
+            }),
+        "light and dark palettes change rendered styles"
+    );
+}
+
 #[test]
 fn sidebar_rail_keeps_workspace_and_terminal_identity() {
     // Rail regression: workspaces show a bold initial, terminals show
