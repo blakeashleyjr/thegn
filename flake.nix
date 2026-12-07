@@ -384,6 +384,15 @@
         default_stages = ["pre-commit" "pre-merge-commit"];
 
         hooks = {
+          "00-pre-push-notice" = {
+            enable = true;
+            name = "pre-push notice (local checks)";
+            entry = "echo 'thegn pre-push: running local workspace clippy, full tests, and smoke checks; this may take several minutes'";
+            language = "system";
+            pass_filenames = false;
+            stages = ["pre-push"];
+          };
+
           # formatting — delegate ALL formatters to treefmt via treefmt.toml, the
           # single formatter config shared with `nix fmt` (the flake formatter).
           # `fmtPackages` is that shared list, so the hook and `nix fmt` cannot

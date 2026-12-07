@@ -126,6 +126,10 @@ dependencies are missing, and MUST NOT fire on gate names that appear only
 inside quoted strings or heredoc bodies. Actual supported shell `-c` runner
 invocations remain recognized even though their command text is quoted.
 
+The generated pre-push hooks SHALL print a notice before running their local
+workspace checks, including the full test suite, so a push does not appear idle
+while those checks run.
+
 #### Scenario: An iterating agent is redirected
 
 - **WHEN** an agent session runs `nix develop --command just test` mid-iteration
@@ -142,3 +146,9 @@ invocations remain recognized even though their command text is quoted.
 - **WHEN** an agent runs `git commit -m "run just ci before pushing"` or
   `grep -r "just test" docs/`
 - **THEN** the guard does not block the command
+
+#### Scenario: A push announces its local checks
+
+- **WHEN** a push starts the generated pre-push hooks
+- **THEN** the hooks print that workspace clippy, tests, and smoke checks are
+  running locally before starting those checks
