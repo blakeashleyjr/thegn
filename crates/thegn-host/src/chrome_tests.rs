@@ -240,6 +240,12 @@ fn sidebar_frame_golden(model: &FrameModel, rect: Rect, scroll: usize) -> String
         .join("\n")
 }
 
+fn sidebar_paint_golden(model: &FrameModel, rect: Rect) -> String {
+    let mut surface = Surface::new(rect.cols, rect.rows);
+    draw_sidebar(&mut surface, rect, model);
+    surface.screen_chars_to_string()
+}
+
 #[test]
 fn sidebar_frame_empty() {
     let rect = Rect {
@@ -250,10 +256,26 @@ fn sidebar_frame_empty() {
     };
     let model = FrameModel::default();
     assert_eq!(sidebar_frame_golden(&model, rect, 0), "");
-
-    let mut surface = Surface::new(rect.cols, rect.rows);
-    draw_sidebar(&mut surface, rect, &model);
-    assert!(surface.screen_chars_to_string().contains("WORKSPACES"));
+    crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Ascii, || {
+        assert_eq!(
+            sidebar_paint_golden(&model, rect),
+            concat!(
+                "WORKSPACES           \n",
+                "                    \n                    \n                    "
+            )
+        );
+        let one_repo = FrameModel {
+            sidebar_rows: vec![row(crate::sidebar::RowKind::Workspace, "alpha")],
+            ..Default::default()
+        };
+        assert_eq!(
+            sidebar_paint_golden(&one_repo, rect),
+            concat!(
+                "WORKSPACES           \n",
+                "                    \n|   v * alpha       \n                    "
+            )
+        );
+    });
 }
 
 #[test]
@@ -265,38 +287,120 @@ fn sidebar_folders_collapsed() {
         cols: 28,
         rows: 8,
     };
-    let mut folder = row(RowKind::Folder, "Backend");
-    folder.collapsed = true;
-    let mut hidden_child = row(RowKind::Worktree, "feature");
-    hidden_child.depth = 2;
-    hidden_child.visible = false;
-    let mut pinned = row(RowKind::Worktree, "pinned-feature");
-    pinned.depth = 2;
-    let mut ordinary = row(RowKind::Worktree, "ordinary");
-    ordinary.depth = 2;
+    let session = crate::session::Session::default();
+    let workspaces = vec![(
+        "alpha".into(),
+        "alpha".into(),
+        "repo".into(),
+        "/repos/alpha".into(),
+    )];
+    let db_worktrees = ["home", "feature", "later", "pinned"]
+        .into_iter()
+        .map(|branch| crate::sidebar::DbWorktree {
+            slug: "alpha".into(),
+            branch: branch.into(),
+            repo_path: "/repos/alpha".into(),
+            tab_name: format!("alpha/{branch}"),
+            path: format!("/wt/{branch}"),
+            folder_id: (branch == "feature").then_some(1),
+            sandbox_backend: None,
+            env_name: None,
+            sandbox_profile: None,
+            env_degraded: false,
+            external: false,
+            folder_gone: false,
+        })
+        .collect::<Vec<_>>();
+    let folders = vec![thegn_core::models::FolderRow {
+        folder_id: 1,
+        repo_path: "/repos/alpha".into(),
+        name: "Backend".into(),
+        position: 0,
+        created_at: 0,
+    }];
+    let mut view = crate::sidebar::ViewState::default();
+    view.pins = vec!["alpha/pinned".into()];
+    let expanded_rows = crate::sidebar::build_rows(
+        &session,
+        &workspaces,
+        &view,
+        &crate::sidebar::SidebarStatus::default(),
+        &db_worktrees,
+        &folders,
+        &[],
+    );
+    let expanded_model = FrameModel {
+        sidebar_rows: expanded_rows,
+        ..Default::default()
+    };
+    let feature_index = expanded_model
+        .sidebar_rows
+        .iter()
+        .position(|r| r.label == "feature")
+        .unwrap();
+    let folder_index = expanded_model
+        .sidebar_rows
+        .iter()
+        .position(|r| r.kind == RowKind::Folder)
+        .unwrap();
+    assert!(feature_index > folder_index, "filed child remains under its folder");
+    let pinned_index = expanded_model
+        .sidebar_rows
+        .iter()
+        .position(|r| r.label == "pinned")
+        .unwrap();
+    let later_index = expanded_model
+        .sidebar_rows
+        .iter()
+        .position(|r| r.label == "later")
+        .unwrap();
+    assert!(
+        pinned_index < later_index,
+        "view pins reorder later siblings: {:?}",
+        expanded_model
+            .sidebar_rows
+            .iter()
+            .map(|r| &r.label)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        sidebar_frame_golden(&expanded_model, rect, 0),
+        "0@2+1* alpha\n1@3+1 pinned\n2@4+1 Backend\n3@5+1 feature\n4@6+1 home\n5@7+1 later"
+    );
+
+    view.collapsed.insert("alpha/folder:1".into());
+    let collapsed_rows = crate::sidebar::build_rows(
+        &session,
+        &workspaces,
+        &view,
+        &crate::sidebar::SidebarStatus::default(),
+        &db_worktrees,
+        &folders,
+        &[],
+    );
     let model = FrameModel {
-        sidebar_rows: vec![
-            row(RowKind::Workspace, "alpha"),
-            folder,
-            hidden_child,
-            row(RowKind::Workspace, "beta"),
-            // build_rows supplies pinned siblings first; the renderer keeps
-            // that committed order while adding the frame geometry.
-            pinned,
-            ordinary,
-        ],
+        sidebar_rows: collapsed_rows,
         ..Default::default()
     };
     assert_eq!(
         sidebar_frame_golden(&model, rect, 0),
-        "0@2+1 alpha\n1@3+1 Backend\n2@4+1 beta\n3@5+1 pinned-feature\n4@6+1 ordinary"
+        "0@2+1* alpha\n1@3+1 pinned\n2@4+1 Backend\n3@5+1 home\n4@6+1 later"
     );
-
-    let mut surface = Surface::new(rect.cols, rect.rows);
-    draw_sidebar(&mut surface, rect, &model);
-    let painted = surface.screen_chars_to_string();
-    assert!(painted.contains("Backend"));
-    assert!(!painted.contains("feature"));
+    crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Ascii, || {
+        let painted = sidebar_paint_golden(&model, rect);
+        assert!(painted.contains("Backend"));
+        assert!(
+            painted.contains("home") && painted.contains("pinned") && painted.contains("later")
+        );
+        assert!(
+            !painted.contains("feature"),
+            "collapsed folder hides its child: {painted:?}"
+        );
+        assert!(
+            painted.lines().nth(2).unwrap().starts_with("|"),
+            "selection bar: {painted:?}"
+        );
+    });
 }
 
 #[test]
@@ -315,11 +419,14 @@ fn sidebar_selection_scrolled_into_view() {
         "9@2+1 wt8\n10@3+1 wt9\n11@4+1 wt10\n12@5+1* wt11"
     );
 
-    let mut surface = Surface::new(rect.cols, rect.rows);
     let mut painted_model = model.clone();
     painted_model.sidebar_scroll = scroll;
-    draw_sidebar(&mut surface, rect, &painted_model);
-    assert!(surface.screen_chars_to_string().contains("wt11"));
+    let painted = sidebar_paint_golden(&painted_model, rect);
+    let selected_row = painted.lines().nth(5).unwrap();
+    assert!(
+        selected_row.starts_with("▐   └   wt11"),
+        "scrolled selection marker and row: {painted:?}"
+    );
 }
 
 #[test]
@@ -341,16 +448,28 @@ fn sidebar_remote_badge() {
         sidebar_focused: true,
         ..Default::default()
     };
-    let mut surface = Surface::new(rect.cols, rect.rows);
-    draw_sidebar(&mut surface, rect, &model);
-    let painted = surface.screen_chars_to_string();
-    assert!(painted.contains("build-host-1"), "environment badge: {painted:?}");
-    assert!(painted.contains("ssh"), "remote backend badge: {painted:?}");
-    assert!(painted.contains("remote-task"), "activity row: {painted:?}");
-    assert!(
-        painted.contains(crate::caps::active_glyphs().dot_filled),
-        "activity dot: {painted:?}"
-    );
+    crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Ascii, || {
+        let painted = sidebar_paint_golden(&model, rect);
+        assert_eq!(
+            painted.lines().nth(3).unwrap(),
+            "|   + * remote-task                    "
+        );
+        let badge_line = painted.lines().nth(4).unwrap();
+        assert!(
+            badge_line.contains("<build-host-1>"),
+            "environment badge delimiters on the selected worktree's detail row: {painted:?}"
+        );
+        assert!(
+            badge_line.contains("(ssh)"),
+            "remote backend badge delimiters on the selected worktree's detail row: {painted:?}"
+        );
+        let row = painted.lines().nth(3).unwrap();
+        assert!(row.starts_with('|'), "selected row bar is painted: {painted:?}");
+        assert!(
+            row.contains("* remote-task"),
+            "activity dot on worktree row: {painted:?}"
+        );
+    });
 }
 
 #[test]
@@ -368,15 +487,31 @@ fn sidebar_truncates_wide_glyph_names_without_splitting_cells() {
             sidebar_rows: vec![row(RowKind::Workspace, label)],
             ..Default::default()
         };
-        let mut surface = Surface::new(rect.cols, rect.rows);
-        draw_sidebar(&mut surface, rect, &model);
-        let painted = surface.screen_chars_to_string();
-        assert!(painted.contains('界'), "wide name at width {width}: {painted:?}");
-        assert!(!painted.contains('\u{fffd}'), "no split glyph at width {width}");
-        assert!(
-            painted.lines().all(|line| unicode_width::UnicodeWidthStr::width(line) == width),
-            "every painted line fits {width} cells: {painted:?}"
-        );
+        crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Full, || {
+            let painted = sidebar_paint_golden(&model, rect);
+            let name_row = painted.lines().nth(2).unwrap();
+            let expected_row = match width {
+                20 => "▐   ▾ ◆ 界界界界界… ",
+                28 => "▐   ▾ ◆ 界界界界界界界界    ",
+                40 => "▐   ▾ ◆ 界界界界界界界界                ",
+                _ => unreachable!(),
+            };
+            assert!(
+                name_row == expected_row,
+                "expected exact glyph prefix and padding at {width}: {name_row:?}"
+            );
+            assert!(
+                !name_row.contains('\u{fffd}'),
+                "no split glyph at width {width}: {name_row:?}"
+            );
+            assert_eq!(unicode_width::UnicodeWidthStr::width(name_row), width);
+            assert!(
+                painted
+                    .lines()
+                    .all(|line| unicode_width::UnicodeWidthStr::width(line) == width),
+                "paint stays inside {width} cells: {painted:?}"
+            );
+        });
     }
 }
 
