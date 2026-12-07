@@ -129,6 +129,20 @@ mod tests {
     }
 
     #[test]
+    fn identity_drift_detected() {
+        let candidate = row(Some(candidate_drift_detail("candidate tip changed")));
+        assert_eq!(candidate.identity_drift(), Some("candidate tip changed"));
+
+        let checkout = row(Some(worktree_drift_detail("checkout branch changed")));
+        assert_eq!(checkout.identity_drift(), Some("checkout branch changed"));
+
+        assert_eq!(
+            row(Some("candidate unreadable: timeout".into())).identity_drift(),
+            None
+        );
+    }
+
+    #[test]
     fn row_serializes_cleanup_retry_and_hold() {
         let v2 = crate::merge_sweep::CleanupRetry {
             attempts: 2,

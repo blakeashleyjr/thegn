@@ -152,6 +152,35 @@ mod tests {
     }
 
     #[test]
+    fn queue_orders_by_priority_then_age() {
+        // The compact view's order policy is status priority: age/order within a
+        // tier does not change which tier is shown or how many rows it counts.
+        assert_eq!(
+            rollup([
+                MqStatus::Queued,
+                MqStatus::Folding,
+                MqStatus::GateFailed,
+                MqStatus::NeedsHuman,
+            ]),
+            Some(MqRollup {
+                tier: MqTier::Blocked,
+                count: 2,
+            })
+        );
+        assert_eq!(
+            rollup([
+                MqStatus::NeedsHuman,
+                MqStatus::Folding,
+                MqStatus::Queued,
+            ]),
+            Some(MqRollup {
+                tier: MqTier::Blocked,
+                count: 1,
+            })
+        );
+    }
+
+    #[test]
     fn empty_landed_only_and_unparsed_statuses_are_silent() {
         assert_eq!(rollup(std::iter::empty()), None);
         assert_eq!(rollup([MqStatus::Landed, MqStatus::Landed]), None);

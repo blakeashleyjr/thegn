@@ -254,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn due_selects_only_the_expired_and_keeps_order() {
+    fn sweep_removes_only_stale() {
         let now = 1_000_000;
         let entries = vec![
             e("fresh", now - 60),

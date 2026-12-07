@@ -84,6 +84,34 @@ fn a_populated_base_is_a_restructure() {
 }
 
 #[test]
+fn classify_each_failure_kind() {
+    let conflicts = format!("{ADDITIVE_CONFIG}{RESTRUCTURE_PR_VIEW}");
+    let hunks = classify_file(&conflicts);
+    assert_eq!(
+        hunks.iter().map(|hunk| hunk.class).collect::<Vec<_>>(),
+        vec![HunkClass::ConcurrentAdd, HunkClass::Restructure]
+    );
+    assert!(classify_file("no conflict markers here\n").is_empty());
+
+    use crate::attention::MqStatus;
+    use crate::merge_queue_view::{MqRollup, MqTier, rollup};
+    assert_eq!(
+        rollup([MqStatus::GateFailed]),
+        Some(MqRollup {
+            tier: MqTier::Blocked,
+            count: 1,
+        })
+    );
+    assert_eq!(
+        rollup([MqStatus::Ready]),
+        Some(MqRollup {
+            tier: MqTier::Populated,
+            count: 1,
+        })
+    );
+}
+
+#[test]
 fn the_the_32_split_matches_what_was_written_by_hand() {
     // Empty-base additions remain distinct from rewrites, but both need decisions.
     let mixed = format!("{ADDITIVE_CONFIG}\n{RESTRUCTURE_PR_VIEW}");
