@@ -272,9 +272,24 @@ Every bug fix ships with a regression test that fails without the fix. First
 make the test reproduce the reported failure against the old behavior, then
 make the smallest fix that makes it pass. For example, if a parser accepts a
 malformed input, add a test beside that parser which feeds the malformed input
-and asserts it is rejected; confirm the assertion fails before changing the
-parser, then keep it passing with the fix. If an existing test already
-reproduced the bug, use it and name that test in the commit message.
+and asserts it is rejected. In `crates/thegn-core/src/argv_template.rs`, the
+`unbalanced_open_errors` unit test calls `parse_element` with `"x{a"`:
+
+```text
+assert_eq!(parse_element("x{a"), Err(TemplateError::Unbalanced { at: 1 }));
+```
+
+Before a fix for a bug that accepted this input, this assertion would fail
+because `parse_element` returned `Ok`; after the fix it passes with the error.
+Confirm the failure before changing the parser, then keep the test passing with
+the fix. If an existing test already reproduced the bug, use it and name that
+test in the commit message.
+
+When behavior changes intentionally, update the affected expectation and say
+why the expected behavior changed in the change description. Then verify that
+the test asserts the new behavior and that the suite covers that behavior; a
+deliberately changed expectation is not itself evidence that the new behavior
+is covered.
 
 Rust unit tests usually live beside the code in `crates/<crate>/src/`, either
 in a `#[cfg(test)]` module or a sibling `*_tests.rs` file. Crate-level
@@ -284,13 +299,22 @@ through a real PTY, and `test/muse/snapshots/` stores its golden text or styled
 frames. The [Muse guide](docs/testing-with-muse.md) documents its assertions,
 session commands, and how to review intentional baseline changes.
 
-For example, a fix caught by `parser::rejects_malformed_input` can use this
-commit title and body:
+The shared [PTY shell helpers](test/lib/pty.sh) also support shell smoke
+checks. From the repository root, `source test/lib/pty.sh` and then
+`pty_run_to "$log" "printf 'ready\\n'"` captures the PTY typescript in
+`$log`, which the check can inspect with `grep -q ready "$log"`. For an
+in-process Rust example, host overlay tests use
+[`assert_golden`](crates/thegn-host/src/handlers/overlay_tests.rs#L253) to
+render a frame and assert that it contains expected text and excludes unwanted
+text.
+
+For example, a fix caught by `unbalanced_open_errors` can use this commit
+title and body:
 
 ```text
-fix(parser): reject malformed input
+fix(argv-template): reject malformed input
 
-Regression test: parser::rejects_malformed_input
+Regression test: unbalanced_open_errors
 ```
 
 The test name in the body identifies the regression test shipped with the

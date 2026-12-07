@@ -24,7 +24,8 @@ invariants see [the development reference](DEVELOPMENT.md).
 - Every bug fix needs a regression test that fails without the fix. If an
   existing test already caught it, name that test in the commit message. See
   [writing regression tests](DEVELOPMENT.md#regression-tests) for the repo's
-  test locations, an example, and the PTY / frame snapshot workflow.
+  test locations, a worked example, the rule for intentional expectation
+  changes, and the PTY / frame assertion helpers.
 - Contributions are dual-licensed MIT OR Apache-2.0 (see [License](#license)).
 
 ## Prerequisites

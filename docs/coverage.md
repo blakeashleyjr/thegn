@@ -55,6 +55,11 @@ baselines live in `test/muse/snapshots/`. Read the
 [Muse guide](testing-with-muse.md) for the spec assertions, frame snapshots,
 and baseline review workflow. These end-to-end snapshots complement unit
 tests; they are not part of the 95% `thegn-core` line-coverage calculation.
+Shell smoke checks can use the shared
+[PTY helpers](../test/lib/pty.sh), including `pty_run_to` to capture command
+output. For an in-process Rust frame assertion, see
+[`assert_golden`](../crates/thegn-host/src/handlers/overlay_tests.rs#L253),
+which checks that rendered text contains and excludes expected strings.
 
 ## Tiers
 
