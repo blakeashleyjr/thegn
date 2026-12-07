@@ -602,6 +602,13 @@ SHALL remain projections of that same taxonomy.
 - **THEN** its HTTP body includes `code: "no_scope"` without removing the
   existing error message
 
+#### Scenario: HTTP framework rejects malformed or unknown requests
+
+- **WHEN** an HTTP request has malformed JSON, exceeds the body limit, or
+  targets an unknown route
+- **THEN** its response keeps the corresponding 400, 413, or 404 status and
+  includes a stable `bad_request`, `resource_exhausted`, or `not_found` code
+
 ### Requirement: CLI tails the observer feed
 
 `thegn events tail` SHALL stream the observer feed with kind and session

@@ -12,10 +12,11 @@
 use axum::{
     Router,
     extract::{
-        ConnectInfo, FromRequestParts, Path, Query, State, WebSocketUpgrade,
+        ConnectInfo, FromRequestParts, Path, Query, Request, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{HeaderMap as HttpHeaderMap, StatusCode, header, request::Parts},
+    middleware::Next,
     response::{IntoResponse, Response, sse},
 };
 use base64::Engine as _;
@@ -179,11 +180,37 @@ pub fn router(state: ControlState) -> Router {
         .fold(Router::new(), |r, route| {
             r.route(route.path, (route.build)())
         });
+    let router = router.layer(axum::middleware::from_fn(normalize_http_rejection));
     let router = match cors {
         Some(layer) => router.layer(layer),
         None => router,
     };
     router.with_state(state)
+}
+
+/// Give framework-generated client errors the same stable JSON envelope as
+/// handler errors. Axum's extractors and router fallback otherwise return
+/// plain text, which leaves HTTP clients without a machine-readable code.
+async fn normalize_http_rejection(request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    if response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"))
+    {
+        return response;
+    }
+
+    let (code, message) = match response.status() {
+        StatusCode::BAD_REQUEST => (ControlErrorCode::BadRequest, "malformed request"),
+        StatusCode::NOT_FOUND => (ControlErrorCode::NotFound, "unknown route"),
+        StatusCode::PAYLOAD_TOO_LARGE => {
+            (ControlErrorCode::ResourceExhausted, "request body is too large")
+        }
+        _ => return response,
+    };
+    error_json(response.status(), code, message)
 }
 
 /// Build the CORS layer for a `cors_origins` allowlist, or `None` when it is
@@ -2428,6 +2455,12 @@ mod error_tests {
                 "not found: session s1",
             ),
             (
+                ControlError::InvalidArgument("bad shape".into()),
+                StatusCode::BAD_REQUEST,
+                ControlErrorCode::BadRequest,
+                "invalid argument: bad shape",
+            ),
+            (
                 ControlError::NoScope {
                     need: thegn_core::control::Scope::Read,
                 },
@@ -2440,6 +2473,24 @@ mod error_tests {
                 StatusCode::CONFLICT,
                 ControlErrorCode::Conflict,
                 "conflict: session s1",
+            ),
+            (
+                ControlError::FailedPrecondition("daemon is stopping".into()),
+                StatusCode::PRECONDITION_FAILED,
+                ControlErrorCode::FailedPrecondition,
+                "failed precondition: daemon is stopping",
+            ),
+            (
+                ControlError::ResourceExhausted("queue is full".into()),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                ControlErrorCode::ResourceExhausted,
+                "resource exhausted: queue is full",
+            ),
+            (
+                ControlError::Unavailable("provider is offline".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+                ControlErrorCode::Unavailable,
+                "unavailable: provider is offline",
             ),
             (
                 ControlError::Unimplemented("wait"),

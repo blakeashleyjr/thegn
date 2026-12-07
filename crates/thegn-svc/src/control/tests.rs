@@ -926,6 +926,109 @@ fn default_body(path: &str) -> &'static str {
     }
 }
 
+async fn error_code(response: axum::response::Response) -> (StatusCode, super::ControlErrorCode) {
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let error: super::ErrorBody = serde_json::from_slice(&body).unwrap();
+    (status, error.code)
+}
+
+#[tokio::test]
+async fn control_unauthorized_401() {
+    let r = rig(false);
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/sessions")
+        .body(Body::empty())
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+
+    assert_eq!(
+        error_code(response).await,
+        (StatusCode::UNAUTHORIZED, super::ControlErrorCode::Unauthorized)
+    );
+}
+
+#[tokio::test]
+async fn control_scope_forbidden_403() {
+    let r = rig(false);
+    let no_scopes = token(&r, "");
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/fleet")
+        .header("authorization", format!("Bearer {no_scopes}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+
+    assert_eq!(
+        error_code(response).await,
+        (StatusCode::FORBIDDEN, super::ControlErrorCode::NoScope)
+    );
+    assert!(r.api.calls().is_empty());
+}
+
+#[tokio::test]
+async fn control_malformed_json_400_code() {
+    let r = rig(false);
+    let admin = token(&r, "read,write,git,admin");
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/sessions")
+        .header("authorization", format!("Bearer {admin}"))
+        .header("content-type", "application/json")
+        .body(Body::from("not json"))
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+
+    assert_eq!(
+        error_code(response).await,
+        (StatusCode::BAD_REQUEST, super::ControlErrorCode::BadRequest)
+    );
+    assert!(r.api.calls().is_empty());
+}
+
+#[tokio::test]
+async fn control_oversized_body_413() {
+    let r = rig(false);
+    let admin = token(&r, "read,write,git,admin");
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/sessions")
+        .header("authorization", format!("Bearer {admin}"))
+        .header("content-type", "application/json")
+        .body(Body::from(vec![b' '; 3 * 1024 * 1024]))
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+
+    assert_eq!(
+        error_code(response).await,
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            super::ControlErrorCode::ResourceExhausted
+        )
+    );
+    assert!(r.api.calls().is_empty());
+}
+
+#[tokio::test]
+async fn control_unknown_route_404() {
+    let r = rig(false);
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/not-a-route")
+        .body(Body::empty())
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+
+    assert_eq!(
+        error_code(response).await,
+        (StatusCode::NOT_FOUND, super::ControlErrorCode::NotFound)
+    );
+}
+
 #[tokio::test]
 async fn read_scope_covers_exactly_the_read_surface() {
     let r = rig(false);
