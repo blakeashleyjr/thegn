@@ -846,6 +846,22 @@ mod tests {
     }
 
     #[test]
+    fn channel_clamp_note() {
+        let mut config = Config {
+            lead: Some(Default::default()),
+            ..Config::default()
+        };
+        let stable_clamped = config.clamp_to_channel(thegn_core::channel::Channel::Stable);
+        assert_eq!(
+            clamp_notice("lead.agent", &stable_clamped),
+            Some(
+                "configuration for [lead] was disabled by the stable channel; set THEGN_CHANNEL=dev to enable lead"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
     fn config_get_redacts_issue_account_tokens_in_nested_and_direct_values() {
         let mut cfg = Config::default();
         cfg.issues

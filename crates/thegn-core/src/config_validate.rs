@@ -318,7 +318,7 @@ pub fn validate_diagnostics_with_policy(
         .iter()
         .map(|message| ValidationDiagnostic {
             severity: ValidationSeverity::Warning,
-            message: message.clone(),
+            message: locate_compat_diagnostic(body, message.clone()),
         })
         .collect();
     let (errors, ignorable) = split_unknown_keys(validate_normalized(&normalized.body), policy);
@@ -543,6 +543,26 @@ fn locate_diagnostic(body: &str, message: String) -> String {
         Some(offset) => format!("{message} ({})", source_location(body, offset)),
         None => message,
     }
+}
+
+/// Attach a compatibility warning to the original legacy key's value span.
+fn locate_compat_diagnostic(body: &str, message: String) -> String {
+    let Some((_, remainder)) = message.split_once("deprecated config key `") else {
+        return message;
+    };
+    let Some((path, _)) = remainder.split_once('`') else {
+        return message;
+    };
+    let Ok(document) = toml_edit::Document::<&str>::parse(body) else {
+        return message;
+    };
+    let Some(parts) = diagnostic_path_parts(path) else {
+        return message;
+    };
+    let Some(offset) = table_span_at_path(document.as_table(), &parts).map(|span| span.start) else {
+        return message;
+    };
+    format!("{message} ({})", source_location(body, offset))
 }
 
 #[derive(Clone, Copy)]
@@ -2699,6 +2719,22 @@ template = "image:registry.example/dev:1"
                 "config would be rejected on load: invalid value type; sandbox.enabled: expected boolean, got string (line 2, column 11)"
                     .to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn deprecated_key_warning_keeps_legacy_value_location() {
+        let body = "# retained legacy setting\n\nworkspaces_dir = \"/legacy\"\n";
+        assert_eq!(
+            validate_diagnostics(body),
+            vec![ValidationDiagnostic {
+                severity: ValidationSeverity::Warning,
+                message: format!(
+                    "deprecated config key `workspaces_dir`; use `projects_dir` (accepted for {} stable releases; removal: {}) (line 3, column 18)",
+                    crate::config_compat::LEGACY_RELEASE_WINDOW,
+                    crate::config_compat::LEGACY_REMOVAL_RELEASE
+                ),
+            }]
         );
     }
 

@@ -3533,14 +3533,12 @@ fn validate_str_catches_wholesale_type_error() {
     // load_layered would discard the whole file. validate must report it.
     let body = "[sandbox]\nenabled = \"false\"\n";
     let errs = validate_str(body);
-    assert!(
-        !errs.is_empty(),
-        "type mismatch that breaks load must be reported: {errs:?}"
-    );
-    assert!(
-        errs.iter()
-            .any(|error| error.contains("sandbox.enabled: expected boolean, got string")),
-        "type mismatch should identify its dotted key and types: {errs:?}"
+    assert_eq!(
+        errs,
+        vec![
+            "config would be rejected on load: invalid value type; sandbox.enabled: expected boolean, got string (line 2, column 11)"
+                .to_string()
+        ]
     );
 
     // A clean config still validates.
