@@ -7803,7 +7803,7 @@ dependencies = [
 name = "thegn-metrics"
 version = "0.1.0-alpha.157"
 dependencies = [
- "core-foundation 0.9.4",
+ "core-foundation 0.10.1",
  "libc",
  "nix 0.31.3",
  "regex",
