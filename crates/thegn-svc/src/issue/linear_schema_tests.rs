@@ -46,6 +46,21 @@ fn parse_selection(s: &str) -> Vec<(String, Option<String>)> {
                     .1 = Some(inner);
                 i = j + 1;
             }
+            '(' => {
+                if !word.is_empty() {
+                    out.push((std::mem::take(&mut word), None));
+                }
+                let mut depth = 1usize;
+                i += 1;
+                while i < chars.len() && depth > 0 {
+                    match chars[i] {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
             c if c.is_whitespace() => {
                 if !word.is_empty() {
                     out.push((std::mem::take(&mut word), None));
@@ -241,7 +256,10 @@ fn list_pagination_selection_matches_recorded_schema() {
 #[test]
 fn list_page_query_escapes_cursor_and_uses_requested_page_size() {
     let query = build_list_page_query(&IssueFilter::default(), None, Some("cursor\"x"), 17);
-    assert!(query.contains("first: 17"), "{query}");
+    assert!(
+        query.split("nodes {").next().unwrap_or(&query).contains("first: 17"),
+        "{query}"
+    );
     assert!(query.contains(r#"after: "cursor\"x""#), "{query}");
     assert!(braces_balanced(&query), "{query}");
 }
@@ -249,19 +267,23 @@ fn list_page_query_escapes_cursor_and_uses_requested_page_size() {
 #[test]
 fn search_page_query_selects_page_info_and_escapes_cursor() {
     let query = build_search_page_query("hello", Some("cursor\"x"), 17);
-    assert!(query.contains("first: 17"), "{query}");
+    assert!(
+        query.split("nodes {").next().unwrap_or(&query).contains("first: 17"),
+        "{query}"
+    );
     assert!(query.contains(r#"after: "cursor\"x""#), "{query}");
     assert!(query.contains("pageInfo { hasNextPage endCursor }"));
     assert!(braces_balanced(&query), "{query}");
 }
 
 #[test]
-fn create_mutation_selects_the_same_fields_as_issue_fields() {
+fn create_mutation_selects_write_fields_without_blocker_relations() {
     let mutation = build_create_mutation();
     assert!(
-        mutation.contains(ISSUE_FIELDS),
-        "the create mutation must interpolate ISSUE_FIELDS, not duplicate it"
+        mutation.contains(ISSUE_MUTATION_FIELDS),
+        "the create mutation must interpolate the mutation-safe selection"
     );
+    assert!(!mutation.contains("inverseRelations"));
     assert!(!mutation.contains("assignees"));
 }
 
@@ -333,7 +355,7 @@ fn unfiltered_list_query_is_well_formed() {
     assert!(!q.contains(", ,"), "empty argument slot:\n{q}");
     assert!(braces_balanced(&q), "unbalanced braces:\n{q}");
     assert!(
-        q.contains("first: 250"),
+        q.split("nodes {").next().unwrap_or(&q).contains("first: 100"),
         "unfiltered list must ask for a full page:\n{q}"
     );
     // The default list shows open work only (backlog..started), so the one
@@ -394,18 +416,22 @@ fn overlapping_statuses_deduplicate_in_order() {
 fn limit_clamps_to_the_page_maximum() {
     // 0 means "no cap" to the caller, and Linear rejects `first: 0`.
     for (limit, want) in [
-        (0usize, "first: 250"),
+        (0usize, "first: 100"),
         (10, "first: 10"),
-        (9999, "first: 250"),
+        (9999, "first: 100"),
     ] {
         let filter = IssueFilter {
             limit,
             ..Default::default()
         };
         let list = build_list_query(&filter, None);
-        assert!(list.contains(want), "list limit {limit}:\n{list}");
+        let list_outer = list.split("nodes {").next().unwrap_or(&list);
+        assert!(list_outer.contains(want), "list limit {limit}:\n{list}");
+        assert!(list.contains("inverseRelations(first: 10)"), "{list}");
         let search = build_search_query("hello", limit);
-        assert!(search.contains(want), "search limit {limit}:\n{search}");
+        let search_outer = search.split("nodes {").next().unwrap_or(&search);
+        assert!(search_outer.contains(want), "search limit {limit}:\n{search}");
+        assert!(search.contains("inverseRelations(first: 10)"), "{search}");
     }
 }
 
@@ -462,4 +488,15 @@ fn parse_selection_handles_nesting_and_reports_unknown_fields() {
         &mut errors,
     );
     assert_eq!(errors.len(), 2, "every unknown field reported: {errors:?}");
+}
+
+#[test]
+fn parse_selection_skips_arguments_and_keeps_nested_fields() {
+    assert_eq!(
+        parse_selection("inverseRelations(first: 10) { nodes { type issue { identifier } } }"),
+        vec![(
+            "inverseRelations".into(),
+            Some(" nodes { type issue { identifier } } ".into())
+        )]
+    );
 }
