@@ -188,11 +188,38 @@ pub fn router(state: ControlState) -> Router {
     router.with_state(state)
 }
 
+/// Add HTTP rejection normalization around a fully assembled daemon router.
+///
+/// The host adds Tonic routes and may add a browser bundle after `router`,
+/// which replaces the control router's fallback. Wrapping the assembled
+/// router keeps unknown HTTP paths in the control error envelope while
+/// leaving successful Tonic fallback responses and browser assets intact.
+pub fn normalize_assembled_router(router: Router) -> Router {
+    router.layer(axum::middleware::from_fn(normalize_http_rejection))
+}
+
 /// Give framework-generated client errors the same stable JSON envelope as
 /// handler errors. Axum's extractors and router fallback otherwise return
 /// plain text, which leaves HTTP clients without a machine-readable code.
 async fn normalize_http_rejection(request: Request, next: Next) -> Response {
+    let request_is_grpc = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/grpc"));
     let response = next.run(request).await;
+    let response_is_grpc = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/grpc"));
+    if response_is_grpc && !request_is_grpc {
+        return error_json(
+            StatusCode::NOT_FOUND,
+            ControlErrorCode::NotFound,
+            "unknown route",
+        );
+    }
     if response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -202,15 +229,29 @@ async fn normalize_http_rejection(request: Request, next: Next) -> Response {
         return response;
     }
 
-    let (code, message) = match response.status() {
-        StatusCode::BAD_REQUEST => (ControlErrorCode::BadRequest, "malformed request"),
-        StatusCode::NOT_FOUND => (ControlErrorCode::NotFound, "unknown route"),
-        StatusCode::PAYLOAD_TOO_LARGE => {
-            (ControlErrorCode::ResourceExhausted, "request body is too large")
+    let (code, fallback_message) = match response.status() {
+        StatusCode::BAD_REQUEST
+        | StatusCode::UNSUPPORTED_MEDIA_TYPE
+        | StatusCode::UNPROCESSABLE_ENTITY => {
+            (ControlErrorCode::BadRequest, "malformed request")
         }
+        StatusCode::NOT_FOUND => (ControlErrorCode::NotFound, "unknown route"),
+        StatusCode::PAYLOAD_TOO_LARGE => (
+            ControlErrorCode::ResourceExhausted,
+            "request body is too large",
+        ),
         _ => return response,
     };
-    error_json(response.status(), code, message)
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap_or_default();
+    let message = std::str::from_utf8(&body)
+        .ok()
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .unwrap_or(fallback_message);
+    error_json(status, code, message)
 }
 
 /// Build the CORS layer for a `cors_origins` allowlist, or `None` when it is

@@ -609,6 +609,13 @@ SHALL remain projections of that same taxonomy.
 - **THEN** its response keeps the corresponding 400, 413, or 404 status and
   includes a stable `bad_request`, `resource_exhausted`, or `not_found` code
 
+#### Scenario: JSON extractor rejection keeps its diagnostic
+
+- **WHEN** a JSON request is missing its content type or fails schema
+  deserialization
+- **THEN** its response keeps the framework's 415 or 422 status, includes the
+  `bad_request` code, and retains the safe framework diagnostic as its message
+
 ### Requirement: CLI tails the observer feed
 
 `thegn events tail` SHALL stream the observer feed with kind and session
