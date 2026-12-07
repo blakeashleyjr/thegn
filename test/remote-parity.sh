@@ -132,8 +132,9 @@ provider_session_prefix() {
 }
 
 self_test_run() {
-  local test_tmp daemon_pid="" local_session="" remote_session="" status
+  local test_tmp daemon_pid="" local_session="" remote_session="" status TMP
   test_tmp="$(mktemp -d)"
+  TMP="$test_tmp"
   export XDG_STATE_HOME="$test_tmp/state" THEGN_DIR="$test_tmp/thegn"
   unset THEGN_CONFIG_DIR THEGN_CONTROL_ADDR THEGN_CONTROL_TOKEN
   mkdir -p "$XDG_STATE_HOME" "$THEGN_DIR" "$test_tmp/repo"
@@ -166,6 +167,16 @@ FAKE_SSH
     exit 1
   fi
   provider=sprites
+  provider_session_prefix "self-sprite"
+  if [ "${#PROVIDER_PREFIX[@]}" -ne 7 ] ||
+    [ "${PROVIDER_PREFIX[3]}" != "$THEGN_BIN" ] ||
+    [ "${PROVIDER_PREFIX[4]}" != sprite-exec ] ||
+    [ "${PROVIDER_PREFIX[5]}" != self-sprite ] ||
+    [ "${PROVIDER_PREFIX[6]}" != -- ]; then
+    echo "self-test: Sprites bridge did not select sprite-exec with the ledger id" >&2
+    rm -rf "$test_tmp"
+    exit 1
+  fi
 
   self_test_cleanup() {
     local rc="${1:-$?}"
@@ -212,9 +223,15 @@ print(json.dumps({"argv":json.loads(os.environ["SELF_ARGV_JSON"]),"cwd":os.envir
   # shellcheck disable=SC2016 # literal: the session shell expands $HOME, not this script
   export RP_THEGN_BIN="$THEGN_BIN" RP_LOCAL_SESSION="$local_session" RP_REMOTE_SESSION="$remote_session" RP_REPO="$test_tmp/repo" RP_TMP="$test_tmp" RP_PROVIDER="self-test" RP_SAMPLES="$samples" RP_KEEP_GOING=1 RP_IDLE_PROBE=0 RP_LOCAL_OPEN_MS=0 RP_REMOTE_OPEN_MS=0 RP_PROVIDER_QUIRK="" RP_LOCAL_ARGV_JSON="$self_argv_json" RP_REMOTE_ARGV_JSON="$self_argv_json" RP_REMOTE_WORKDIR_EXPR='$HOME/workspace' RP_ENV_NAME="self-test"
   set +e
-  python3 -I test/remote_parity.py
+  python3 -I test/remote_parity.py >"$test_tmp/parity.out" 2>&1
   status=$?
   set -e
+  cat "$test_tmp/parity.out"
+  if ! grep -Fq "RUN SUMMARY" "$test_tmp/parity.out" ||
+    ! grep -Fq "FAILED CASES:" "$test_tmp/parity.out"; then
+    echo "self-test: parity result summary was not printed" >&2
+    status=1
+  fi
   self_test_cleanup "$status"
 }
 
