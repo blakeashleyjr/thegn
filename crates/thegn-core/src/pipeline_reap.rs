@@ -155,6 +155,21 @@ pub fn spawning_is_stale(changed_at_ms: i64, now_ms: i64, stale_ms: i64) -> bool
 /// also what a worker leaves when its sandbox forbade the commit (THE-91), so
 /// it must never read as success.
 pub fn classify(row: &AgentDispatch, facts: &ReapFacts) -> ReapVerdict {
+    // A plain tracked run has no artifact/report handoff to reconcile. It can
+    // be parked in `waiting_human` when its session is interrupted; once the
+    // caller positively establishes that session is gone, release the issue
+    // slot by failing the row. Pipeline rows keep their human decision point.
+    if row.status == crate::issue::AgentDispatchStatus::WaitingHuman && row.stage.is_none() {
+        return match facts.worker {
+            WorkerLiveness::Live => ReapVerdict::Live,
+            WorkerLiveness::Unknown => ReapVerdict::Unknown {
+                why: "plain worker liveness could not be established; retry when the daemon is reachable, or reconcile this row by hand",
+            },
+            WorkerLiveness::Exited => ReapVerdict::MarkFailed {
+                why: "plain worker session is gone; the interrupted run did not record a terminal result",
+            },
+        };
+    }
     if !matches!(
         row.status,
         crate::issue::AgentDispatchStatus::Spawning | crate::issue::AgentDispatchStatus::Running
@@ -369,6 +384,36 @@ mod tests {
                 "{st:?}"
             );
         }
+    }
+
+    #[test]
+    fn exited_plain_waiting_human_row_is_failed_but_live_or_unknown_is_preserved() {
+        let mut plain = row(1, S::WaitingHuman);
+        plain.stage = None;
+        assert!(matches!(
+            classify(&plain, &GONE_COMMITTED_REPORTED),
+            ReapVerdict::MarkFailed { why } if why.contains("plain worker session is gone")
+        ));
+        assert_eq!(
+            classify(
+                &plain,
+                &ReapFacts {
+                    worker: WorkerLiveness::Live,
+                    ..GONE_COMMITTED_REPORTED
+                }
+            ),
+            ReapVerdict::Live
+        );
+        assert!(matches!(
+            classify(
+                &plain,
+                &ReapFacts {
+                    worker: WorkerLiveness::Unknown,
+                    ..GONE_COMMITTED_REPORTED
+                }
+            ),
+            ReapVerdict::Unknown { .. }
+        ));
     }
 
     #[test]

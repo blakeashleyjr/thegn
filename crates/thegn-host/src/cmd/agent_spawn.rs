@@ -658,7 +658,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         .await
         .map_err(|e| anyhow::anyhow!("agent backend selection task failed: {e}"))??
     };
-    crate::cmd::session::open_preflight(
+    if let Err(error) = crate::cmd::session::open_preflight(
         cfg,
         None,
         None,
@@ -666,7 +666,14 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         Some(&worktree),
         &prompt,
         true,
-    )?;
+    ) {
+        if json && track.is_some() {
+            if let Some(refusal) = tracked_run_refusal_json(&error) {
+                crate::cmd::emit_json(&refusal)?;
+            }
+        }
+        return Err(error);
+    }
     // A headless open onto an unprovisioned provider worktree: provision it
     // first, exactly as `session open` does for a prompted open.
     let wt = crate::cmd::resolve_worktree(Some(worktree.clone()))
@@ -1051,6 +1058,21 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         }
     }
     Ok(process_exit_code(status))
+}
+
+fn tracked_run_refusal_json(error: &anyhow::Error) -> Option<serde_json::Value> {
+    let message = error.to_string();
+    message
+        .contains("already has an active dispatch row")
+        .then(|| {
+            serde_json::json!({
+                "status": "refused",
+                "refused": {
+                    "reason": "active_dispatch",
+                    "message": message,
+                },
+            })
+        })
 }
 
 /// What `--pull` did after the agent exited.
@@ -1737,7 +1759,7 @@ mod tests {
         exit_hint, fallback_json, local_fallback_env, model_credentials_required,
         other_live_sessions, output_tail, pin_env_for_run, process_exit_code, progress_line,
         pull_result, should_stop_after_run, stop_result, strip_ansi, tail_lines,
-        tracked_exit_status,
+        tracked_exit_status, tracked_run_refusal_json,
     };
     use std::time::Duration;
     use thegn_core::config::Config;
@@ -1747,6 +1769,18 @@ mod tests {
     use thegn_core::issue::AgentDispatchStatus;
     use thegn_core::store::WorkspaceStore;
     use thegn_core::testenv::IsolatedState;
+
+    #[test]
+    fn duplicate_tracked_run_refusal_has_a_structured_json_reason() {
+        let refusal = tracked_run_refusal_json(&anyhow::anyhow!(
+            "issue linear:THE-1 already has an active dispatch row 7; finish it first"
+        ))
+        .expect("duplicate tracking error is a refusal");
+        assert_eq!(refusal["status"], "refused");
+        assert_eq!(refusal["refused"]["reason"], "active_dispatch");
+        assert!(refusal["refused"]["message"].as_str().unwrap().contains("row 7"));
+        assert!(tracked_run_refusal_json(&anyhow::anyhow!("invalid worktree")).is_none());
+    }
 
     #[test]
     fn agent_run_unset_sprites_credentials_refuse_with_typed_json_error() {

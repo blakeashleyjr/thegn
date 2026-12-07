@@ -2529,10 +2529,14 @@ fn reap_plan_limited(
     bool,
 )> {
     let (rows, truncated) = db.reap_dispatches_with_status(
-        &[AgentDispatchStatus::Spawning, AgentDispatchStatus::Running],
+        &[
+            AgentDispatchStatus::Spawning,
+            AgentDispatchStatus::Running,
+            AgentDispatchStatus::WaitingHuman,
+        ],
         limit,
     )?;
-    let run_refs = db
+    let mut run_refs: HashMap<_, _> = db
         .running_dispatch_run_refs()?
         .into_iter()
         .filter(|run| {
@@ -2544,6 +2548,15 @@ fn reap_plan_limited(
         })
         .map(|run| (run.id, run))
         .collect();
+    for row in rows.iter().filter(|row| {
+        row.status == AgentDispatchStatus::WaitingHuman && row.stage.is_none()
+    }) {
+        if let Some(run) = db.dispatch_run_ref(row.id)?
+            && row.session_id.as_deref().unwrap_or("") == run.session_id
+        {
+            run_refs.insert(row.id, run);
+        }
+    }
     let mut attestations = HashMap::new();
     for row in &rows {
         match db.latest_gate_attestation(row.id) {
@@ -2602,7 +2615,13 @@ pub(crate) fn reap_plan_rows(
             .is_some_and(|s| live_ids.is_some_and(|ids| ids.iter().any(|id| id == s)))
         {
             pipeline_reap::WorkerLiveness::Live
-        } else if r.exit_code.is_some() || r.exited_at_ms.is_some() {
+        } else if r.exit_code.is_some()
+            || r.exited_at_ms.is_some()
+            || (r.status == AgentDispatchStatus::WaitingHuman
+                && r.stage.is_none()
+                && r.session_id.as_deref().is_some_and(|session| !session.is_empty())
+                && live_ids.is_some())
+        {
             pipeline_reap::WorkerLiveness::Exited
         } else {
             pipeline_reap::WorkerLiveness::Unknown
@@ -2732,6 +2751,29 @@ fn apply_reap_plan(
                 }
             }
             pipeline_reap::ReapVerdict::MarkFailed { why } => {
+                if r.observed_status == AgentDispatchStatus::WaitingHuman {
+                    let Some(run) = run_refs.get(&r.id) else {
+                        outln!(
+                            "dispatch {} skipped (run changed; decide by hand)",
+                            r.id
+                        );
+                        continue;
+                    };
+                    if db.compare_and_set_dispatch_status_run(
+                        run,
+                        AgentDispatchStatus::WaitingHuman,
+                        AgentDispatchStatus::Failed,
+                        Some(&format!("reaped: {why}")),
+                    )? {
+                        outln!("dispatch {} → failed", r.id);
+                    } else {
+                        outln!(
+                            "dispatch {} skipped (status changed; decide by hand)",
+                            r.id
+                        );
+                    }
+                    continue;
+                }
                 let Some(run) = run_refs.get(&r.id) else {
                     outln!(
                         "dispatch {} skipped (run changed or spawning; decide by hand)",
@@ -5819,6 +5861,53 @@ mod tests {
         assert!(matches!(
             &plan[0].verdict,
             pipeline_reap::ReapVerdict::MarkFailed { .. }
+        ));
+    }
+
+    #[test]
+    fn reap_fails_a_gone_plain_waiting_human_run_and_leaves_unknown_liveness_alone() {
+        let (_dir, db) = db("reap-plain-waiting-human");
+        let row = put(
+            &db,
+            NewDispatch {
+                session_id: Some("interrupted-plain-session"),
+                ..NewDispatch::new("linear:THE-3069-REAP", "/unused", "worker")
+            },
+        )
+        .unwrap();
+        db.update_dispatch_status(row.id, AgentDispatchStatus::Running)
+            .unwrap();
+        db.update_dispatch_status(row.id, AgentDispatchStatus::WaitingHuman)
+            .unwrap();
+
+        let (plan, run_refs) = reap_plan(&db, Some(&[])).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert!(matches!(
+            &plan[0].verdict,
+            pipeline_reap::ReapVerdict::MarkFailed { why }
+                if why.contains("plain worker session is gone")
+        ));
+        apply_reap_plan(&db, &plan, &run_refs).unwrap();
+        let failed = db.get_dispatch(row.id).unwrap().unwrap();
+        assert_eq!(failed.status, AgentDispatchStatus::Failed);
+        assert!(failed
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("session is gone")));
+
+        let unavailable = db
+            .put_agent_dispatch(NewDispatch {
+                session_id: Some("possibly-live-plain-session"),
+                ..NewDispatch::new("linear:THE-3069-UNKNOWN", "/unused", "worker")
+            })
+            .unwrap();
+        db.update_dispatch_status(unavailable, AgentDispatchStatus::WaitingHuman)
+            .unwrap();
+        let (plan, _) = reap_plan(&db, None).unwrap();
+        let unknown = plan.iter().find(|item| item.id == unavailable).unwrap();
+        assert!(matches!(
+            &unknown.verdict,
+            pipeline_reap::ReapVerdict::Unknown { .. }
         ));
     }
 

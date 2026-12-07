@@ -13,6 +13,29 @@ future AI layer must be strictly additive.
 
 ## Requirements
 
+### Requirement: Tracked agent-run refusals are machine-readable and stale plain rows are reapable
+
+`thegn agent run --track ... --json` SHALL emit a structured `status: "refused"`
+result when an active dispatch row prevents launch, and SHALL exit non-zero.
+`thegn dispatch reap` SHALL include plain `waiting_human` rows whose worker
+session is absent from a reachable daemon snapshot; applying the reap SHALL
+mark those interrupted rows `failed` with a reason. An unavailable daemon or a
+live session MUST leave a row without durable exit evidence unchanged, and
+pipeline `waiting_human` rows remain parked for human review.
+
+#### Scenario: Duplicate tracked run reports refusal to a driver
+
+- **WHEN** `agent run --track ... --json` finds an active row for the issue
+- **THEN** it emits JSON with `status: "refused"` and a structured
+  `refused.reason` of `active_dispatch`, then exits non-zero
+
+#### Scenario: Reap releases a plain row after its session disappears
+
+- **WHEN** `dispatch reap --apply` sees a plain `waiting_human` row whose
+  session is absent from a reachable daemon snapshot
+- **THEN** it marks the row `failed` with a durable explanation so the issue can
+  be tracked again
+
 ### Requirement: Managed coding-agent accounts have a non-empty exact name
 
 The account resolver SHALL reject an empty or whitespace-only account name

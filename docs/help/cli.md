@@ -877,7 +877,9 @@ wait limit is 3600 seconds; `--timeout <SECS>` changes it. A timeout leaves
 the agent session running. `--pull` fetches the agent's commits from a provider
 sandbox after exit, and `--keep-running` leaves Fly or machine0 running after
 the agent exits; both require `--wait`. `--json` emits the run/session result
-as JSON. See [[environments]] for remote sandbox behavior and
+as JSON. If `--track` is refused because the issue already has an active row,
+JSON includes `status: "refused"` and `refused.reason: "active_dispatch"`, and
+the command exits non-zero. See [[environments]] for remote sandbox behavior and
 [[agent-integrations]] for backend selection.
 
 For a run started without `--wait`, inspect it later with exactly one target:
@@ -946,6 +948,10 @@ a satisfied attestation for the row's current HEAD; `dispatch verify` includes
 that same requirement in its completion verdict and shows the attestation state.
 The worker's own `gate:` line is a claim, not evidence. `--force --why` remains
 the recorded override.
+
+`dispatch reap` also offers to fail a plain `waiting_human` row when its session
+is absent from a reachable daemon snapshot. Use `--apply` to release the issue
+for another tracked run. Pipeline rows remain parked for human review.
 
 Merge-queue admission consumes the same trusted gate attestation for the enqueued
 commit.
