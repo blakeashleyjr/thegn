@@ -926,7 +926,7 @@ pub struct AttemptReceipt {
     pub stdout_tail: String,
     pub stderr_tail: String,
     pub log_tail: String,
-    /// Earlier output was discarded by this runner.
+    /// Output was lost to a dropped stream or discarded by a bounded tail.
     pub truncated: bool,
     pub elapsed_ms: u64,
     pub cost_micros: Option<u64>,
@@ -1344,6 +1344,7 @@ impl VercelSelectedRunner {
                         false,
                         (&empty, &empty),
                         None,
+                        false,
                     )
                     .await);
             }
@@ -1364,6 +1365,7 @@ impl VercelSelectedRunner {
                     false,
                     (&empty, &empty),
                     None,
+                    false,
                 )
                 .await);
         }
@@ -1442,6 +1444,7 @@ impl VercelSelectedRunner {
             }
             Err(error) => record.error = Some(format!("cannot follow the logs: {error:#}")),
         }
+        let stream_truncated = exit.is_none();
         // The stream ended without an exit (a dropped connection or an early
         // EOF says nothing about the build): poll the command API until the
         // exit arrives or the deadline passes, tolerating a few transient errors.
@@ -1566,6 +1569,7 @@ impl VercelSelectedRunner {
                 launch_failed,
                 (&stdout, &stderr),
                 guard.as_ref(),
+                stream_truncated,
             )
             .await)
     }
@@ -1768,6 +1772,7 @@ impl VercelSelectedRunner {
         launch_failed: bool,
         (stdout, stderr): (&Tail, &Tail),
         guard: Option<&AttemptRecord>,
+        stream_truncated: bool,
     ) -> AttemptReceipt {
         let proven = matches!(
             completion,
@@ -1856,7 +1861,7 @@ impl VercelSelectedRunner {
             outputs_fenced: record.outputs_fenced,
             files_transferred: transfer.transferred,
             bytes_transferred: transfer.bytes,
-            truncated: stdout.truncated() || stderr_truncated || trimmed,
+            truncated: stream_truncated || stdout.truncated() || stderr_truncated || trimmed,
             log_tail,
             stdout_tail,
             stderr_tail,

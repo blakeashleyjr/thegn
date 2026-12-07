@@ -35,6 +35,19 @@ token, agent home and model credentials MUST NOT enter the sandbox.
 - **THEN** the runner kills the command, stops the session, deletes the sandbox,
   reports `TimedOut` and does not read outputs
 
+#### Scenario: A dropped log stream resumes exit polling and marks output truncated
+
+- **WHEN** the log stream ends before it reports the command's exit
+- **THEN** the runner polls the command until its exit or deadline, kills it if
+  the deadline passes, and marks the receipt's output as truncated
+
+#### Scenario: A failed sandbox create or upload leaves no orphan
+
+- **WHEN** Vercel accepts a sandbox create but returns a server error, or a
+  snapshot upload fails after creation
+- **THEN** the runner reports a not-started refusal and deletes the sandbox;
+  cleanup stays pending for reconciliation if deletion cannot be confirmed
+
 ### Requirement: Recorded attempts are reconciled and cancelled only for the recorded identity
 
 Cancel and reconcile SHALL verify the recorded Vercel team and project against
