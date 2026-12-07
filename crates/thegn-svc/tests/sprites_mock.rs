@@ -21,7 +21,7 @@ use thegn_svc::provider::{
 use thegn_svc::sprites::ledger::OwnerScope;
 
 /// A fixed ownership scope for the mock (never the host's real controller id).
-fn scope() -> OwnerScope {
+pub fn scope() -> OwnerScope {
     OwnerScope {
         owner: "ctl-sprites-mock".into(),
         account: "acct1-sprites-mock".into(),
@@ -31,7 +31,7 @@ fn scope() -> OwnerScope {
 /// A provider that may create and destroy: scoped, with a private ledger
 /// directory (the returned guard keeps it alive) so no test touches the real
 /// state directory.
-fn scoped(base: &str, name: &str) -> (SpritesProvider, tempfile::TempDir) {
+pub fn scoped(base: &str, name: &str) -> (SpritesProvider, tempfile::TempDir) {
     let ledger = tempfile::tempdir().unwrap();
     let provider = SpritesProvider::new(base, "tok", name)
         .with_scope(scope())
@@ -45,20 +45,21 @@ fn scoped(base: &str, name: &str) -> (SpritesProvider, tempfile::TempDir) {
 type FsState = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
 #[derive(Clone, Debug)]
-struct Recorded {
-    method: String,
+pub struct Recorded {
+    pub method: String,
     /// Request target including the query string.
-    path: String,
-    body: Vec<u8>,
-    auth: String,
+    pub path: String,
+    pub body: Vec<u8>,
+    pub auth: String,
 }
 
-struct Mock {
-    base_url: String,
-    recorded: Arc<Mutex<Vec<Recorded>>>,
+pub struct Mock {
+    pub base_url: String,
+    pub recorded: Arc<Mutex<Vec<Recorded>>>,
+    pub inventory: Arc<Mutex<Vec<String>>>,
 }
 
-fn start_mock() -> Mock {
+pub fn start_mock() -> Mock {
     start_mock_with_restore_error(false)
 }
 
@@ -66,18 +67,22 @@ fn start_mock_with_restore_error(restore_error: bool) -> Mock {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let recorded = Arc::new(Mutex::new(Vec::new()));
+    let inventory = Arc::new(Mutex::new(vec!["tgtest1".to_owned()]));
     let fs: FsState = Arc::new(Mutex::new(HashMap::new()));
     let rec = recorded.clone();
+    let sprites = inventory.clone();
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let rec = rec.clone();
+            let sprites = sprites.clone();
             let fs = fs.clone();
-            thread::spawn(move || handle(stream, rec, fs, restore_error));
+            thread::spawn(move || handle(stream, rec, fs, sprites, restore_error));
         }
     });
     Mock {
         base_url: format!("http://127.0.0.1:{port}/v1"),
         recorded,
+        inventory,
     }
 }
 
@@ -88,7 +93,13 @@ fn query_path(target: &str) -> Option<String> {
         .find_map(|(key, value)| (key == "path").then(|| value.into_owned()))
 }
 
-fn handle(stream: TcpStream, rec: Arc<Mutex<Vec<Recorded>>>, fs: FsState, restore_error: bool) {
+fn handle(
+    stream: TcpStream,
+    rec: Arc<Mutex<Vec<Recorded>>>,
+    fs: FsState,
+    inventory: Arc<Mutex<Vec<String>>>,
+    restore_error: bool,
+) {
     // Request line.
     let mut line = String::new();
     let mut stream = stream;
@@ -132,7 +143,7 @@ fn handle(stream: TcpStream, rec: Arc<Mutex<Vec<Recorded>>>, fs: FsState, restor
         body: body.clone(),
         auth,
     });
-    if method == "GET" && path.starts_with("/v1/sprites/tgtest1/exec?") {
+    if method == "GET" && (path.contains("/exec?") || path.contains("/exec/")) {
         handle_exec_websocket(stream, &headers, &path, &fs);
         return;
     }
@@ -163,6 +174,11 @@ fn handle(stream: TcpStream, rec: Arc<Mutex<Vec<Recorded>>>, fs: FsState, restor
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| "tgtest1".to_owned());
+        let mut sprites = inventory.lock().unwrap();
+        if !sprites.contains(&name) {
+            sprites.push(name.clone());
+        }
+        drop(sprites);
         (
             "200 OK",
             "application/json",
@@ -171,8 +187,15 @@ fn handle(stream: TcpStream, rec: Arc<Mutex<Vec<Recorded>>>, fs: FsState, restor
             )
             .into_bytes(),
         )
+    } else if method == "DELETE"
+        && path.starts_with("/v1/sprites/")
+        && !path.trim_start_matches("/v1/sprites/").contains('/')
+    {
+        let name = path.trim_start_matches("/v1/sprites/");
+        inventory.lock().unwrap().retain(|sprite| sprite != name);
+        ("204 No Content", "text/plain", Vec::new())
     } else {
-        route(&method, &path, restore_error)
+        route(&method, &path, restore_error, &inventory)
     };
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -223,6 +246,15 @@ fn handle_exec_websocket(
 
     use tokio_tungstenite::tungstenite::protocol::{Role, WebSocket};
     let mut socket = WebSocket::from_raw_socket(stream, Role::Server, None);
+    if !target.contains("/exec/") {
+        let info = r#"{"type":"session_info","session_id":"1847","tty":false}"#;
+        if socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(info.into()))
+            .is_err()
+        {
+            return;
+        }
+    }
     let args: Vec<String> = target
         .split_once('?')
         .map(|(_, query)| {
@@ -288,9 +320,35 @@ fn handle_exec_websocket(
             }
             None => (1, "missing staging file".to_string()),
         }
+    } else if target.contains("/exec/")
+        || (args.len() == 1 && (args[0] == "true" || args[0] == "/bin/true"))
+    {
+        (0, String::new())
     } else {
         (1, format!("unexpected exec command: {args:?}"))
     };
+    if target.contains("/exec/") {
+        let frame = b"reattached\n".to_vec();
+        if socket
+            .send(tokio_tungstenite::tungstenite::Message::Binary(frame.into()))
+            .is_err()
+        {
+            return;
+        }
+        if socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                r#"{"type":"exit","exit_code":0}"#.into(),
+            ))
+            .is_err()
+        {
+            return;
+        }
+        if socket.close(None).is_err() {
+            return;
+        }
+        socket.flush().unwrap_or_default();
+        return;
+    }
     if !output.is_empty() {
         let mut frame = vec![1];
         frame.extend_from_slice(output.as_bytes());
@@ -317,7 +375,12 @@ fn handle_exec_websocket(
 }
 
 /// The recorded real responses, keyed by (method, path-without-query).
-fn route(method: &str, target: &str, restore_error: bool) -> (&'static str, &'static str, Vec<u8>) {
+fn route(
+    method: &str,
+    target: &str,
+    restore_error: bool,
+    inventory: &Arc<Mutex<Vec<String>>>,
+) -> (&'static str, &'static str, Vec<u8>) {
     let path = target.split('?').next().unwrap_or(target);
     let json = "application/json";
     match (method, path) {
@@ -330,10 +393,19 @@ fn route(method: &str, target: &str, restore_error: bool) -> (&'static str, &'st
         ("GET", "/v1/sprites") => (
             "200 OK",
             json,
-            br#"{"name":"blake-270","sprites":[{"id":"sprite-abc","name":"tgtest1","status":"warm"}],"has_more":false}"#
-                .to_vec(),
+            serde_json::json!({
+                "name": "build-host-1",
+                "sprites": inventory
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|name| serde_json::json!({"id": name, "name": name, "status": "warm"}))
+                    .collect::<Vec<_>>(),
+                "has_more": false
+            })
+            .to_string()
+            .into_bytes(),
         ),
-        ("DELETE", "/v1/sprites/tgtest1") => ("204 No Content", "text/plain", vec![]),
         ("GET", "/v1/sprites/tgtest1/policy/network") => (
             "200 OK",
             json,
@@ -402,7 +474,7 @@ fn route(method: &str, target: &str, restore_error: bool) -> (&'static str, &'st
     }
 }
 
-fn rt() -> tokio::runtime::Runtime {
+pub fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Runtime::new().unwrap()
 }
 
