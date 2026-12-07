@@ -166,10 +166,6 @@ mod tests {
             reg.page("plugin-sandboxing").is_some(),
             "the plugin sandboxing page must be registered"
         );
-        let plugins = SOURCES
-            .iter()
-            .find(|page| page.contains("\nid: plugins\n"))
-            .expect("plugins page");
         let security = SOURCES
             .iter()
             .find(|page| page.contains("\nid: sandbox-security-model\n"))
@@ -178,9 +174,21 @@ mod tests {
             .iter()
             .find(|page| page.contains("\nid: plugin-sandboxing\n"))
             .expect("plugin sandboxing page");
-        assert!(plugins.contains("[[plugin-sandboxing]]"));
-        assert!(security.contains("[[plugin-sandboxing]]"));
-        assert!(plugin_security.contains("[[sandbox-security-model]]"));
+        assert!(
+            reg.backlinks("plugin-sandboxing")
+                .iter()
+                .any(|id| id.as_str() == "plugins")
+        );
+        assert!(
+            reg.backlinks("plugin-sandboxing")
+                .iter()
+                .any(|id| id.as_str() == "sandbox-security-model")
+        );
+        assert!(
+            reg.backlinks("sandbox-security-model")
+                .iter()
+                .any(|id| id.as_str() == "plugin-sandboxing")
+        );
         for term in ["bwrap", "sandbox-exec", "trusted_native", "containment"] {
             assert!(
                 security.contains(term) && plugin_security.contains(term),

@@ -232,6 +232,10 @@ flips the defaults. Until then each class below runs as the W1 column says.
 For plugin capability grants, admission decisions, and inspection commands, see
 [[plugin-sandboxing]].
 
+The plugin process boundary is its containment: bwrap on Linux or a generated
+Seatbelt profile through `sandbox-exec` on macOS. Plugin protocol capabilities
+and scopes separately limit requests made through the host.
+
 These host-trust exceptions run on the host as explicit user-owned trust, by
 design:
 
