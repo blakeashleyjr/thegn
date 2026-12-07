@@ -1054,4 +1054,185 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn all_help_pages_render_within_width_60_and_100() {
+        let (reg, errors) =
+            crate::help::pages::build_registry(&thegn_core::config::Config::default());
+        assert!(errors.is_empty(), "help registry errors: {errors:?}");
+
+        for registered in reg.pages() {
+            let blocks = page_blocks(&reg, &registered.meta.id);
+            let expected_headings: Vec<String> = blocks
+                .iter()
+                .filter_map(|block| match block {
+                    Block::Heading { spans, .. } => Some(markdown::plain(spans)),
+                    _ => None,
+                })
+                .collect();
+            let expected_links = markdown::links(&blocks);
+            let expected_code_lines: usize = blocks
+                .iter()
+                .filter_map(|block| match block {
+                    Block::Code { text, .. } => Some(text.lines().count().max(1)),
+                    _ => None,
+                })
+                .sum();
+
+            for width in [60usize, 100] {
+                let rendered = render_page(&blocks, width, None);
+                assert_eq!(
+                    rendered
+                        .headings
+                        .iter()
+                        .map(|(_, text)| text.clone())
+                        .collect::<Vec<_>>(),
+                    expected_headings,
+                    "headings changed on `{}` at width {width}",
+                    registered.meta.id
+                );
+                for (line, heading) in &rendered.headings {
+                    assert_eq!(
+                        line_text(&rendered.lines[*line]),
+                        crate::seg::take_cols(heading, width),
+                        "heading is missing from `{}` at width {width}",
+                        registered.meta.id
+                    );
+                }
+                for (line_no, line) in rendered.lines.iter().enumerate() {
+                    let text = line_text(line);
+                    assert!(
+                        text.width() <= width,
+                        "page `{}` line {line_no} exceeds width {width}: {text:?}",
+                        registered.meta.id
+                    );
+                }
+                let rendered_code_lines = rendered
+                    .lines
+                    .iter()
+                    .filter(|line| {
+                        matches!(line, Line::Segs(segs) if segs.iter().any(|seg| seg.bg == Some(Tok::Slot(S::Raise)) && seg.fg == Tok::Slot(S::Dim)))
+                    })
+                    .count();
+                assert_eq!(
+                    rendered_code_lines, expected_code_lines,
+                    "code block lines changed on `{}` at width {width}",
+                    registered.meta.id
+                );
+                assert_eq!(
+                    rendered
+                        .links
+                        .iter()
+                        .map(|link| &link.target)
+                        .collect::<Vec<_>>(),
+                    expected_links,
+                    "links lost while rendering `{}` at width {width}",
+                    registered.meta.id
+                );
+                for link in &rendered.links {
+                    if let LinkTarget::Page(id) = &link.target {
+                        assert!(
+                            reg.page(id).is_some(),
+                            "page `{}` rendered an unresolved link to `{id}`",
+                            registered.meta.id
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn assert_heading_golden(id: &str, expected: &[&str]) {
+        let (reg, errors) =
+            crate::help::pages::build_registry(&thegn_core::config::Config::default());
+        assert!(errors.is_empty(), "help registry errors: {errors:?}");
+        let rendered = render_page(&page_blocks(&reg, id), 100, None);
+        let headings: Vec<&str> = rendered
+            .headings
+            .iter()
+            .map(|(_, heading)| heading.as_str())
+            .collect();
+        assert_eq!(headings, expected, "heading golden for `{id}`");
+        for (line, heading) in &rendered.headings {
+            assert_eq!(
+                line_text(&rendered.lines[*line]),
+                crate::seg::take_cols(heading, 100),
+                "rendered heading golden for `{id}`"
+            );
+        }
+    }
+
+    #[test]
+    fn help_golden_index() {
+        assert_heading_golden(
+            "index",
+            &[
+                "thegn",
+                "Start here",
+                "The screen, by region",
+                "Doing things",
+                "Beyond one machine",
+                "Everything else",
+            ],
+        );
+    }
+
+    #[test]
+    fn help_golden_environments() {
+        assert_heading_golden(
+            "environments",
+            &[
+                "Environments",
+                "Environments",
+                "Worktree toolchains",
+                "Nix daemon access in local NixOS panes",
+                "Lifecycle hooks and pane setup",
+                "Sprites",
+                "Interactive output quirk (THE-2450)",
+                "Live script",
+                "Warm claim, agent preflight and progress",
+                "Retry, inspect, drain and provision",
+                "Adopt, the daily loop and release",
+                "Removing and releasing provider sandboxes",
+                "Build and test jobs on a Sprite",
+                "Interactive remote panes",
+                "Terminal identity",
+                "Close versus quit",
+                "Connection liveness",
+                "Local echo",
+                "Size, input batching and pastes",
+                "Background setup (prompt first)",
+                "Agent login sync",
+                "Agent install log",
+                "Parity script",
+                "Sandbox safety on delete, down, deprovision, rm, set, restore, land and reap",
+                "Exec streaming",
+                "Parity run summary",
+                "Unverified",
+                "Remote worktrees",
+            ],
+        );
+    }
+
+    #[test]
+    fn help_golden_troubleshooting() {
+        assert_heading_golden(
+            "troubleshooting",
+            &[
+                "Troubleshooting",
+                "thegn will not start, says “command not found,” or shows a loader error",
+                "The screen shows boxes, wrong glyphs, or wrong colours",
+                "Alt/Option chords type symbols on macOS",
+                "Ctrl-1..9 or Ctrl-Alt-1..9 do nothing",
+                "A key does nothing or a chord does something unexpected",
+                "Panes or sessions were lost after quitting or a crash",
+                "A “database schema vNN was written by a newer thegn” message or DB REFUSED banner appears",
+                "A sandboxed pane or agent launch is refused",
+                "On WSL2, a sandboxed launch is refused or the daemon will not reattach",
+                "A worktree or repository operation is refused by the merge queue",
+                "thegn is slow or the fans spin",
+                "Reporting a problem",
+            ],
+        );
+    }
 }
