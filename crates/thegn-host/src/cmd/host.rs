@@ -29,6 +29,15 @@ pub enum Action {
         /// SSH user for an iroh (dumbpipe) target.
         #[arg(long)]
         user: Option<String>,
+        /// SSH port (overrides a port embedded in the target).
+        #[arg(long)]
+        port: Option<u16>,
+        /// SSH jump host (`ssh -J`).
+        #[arg(long)]
+        jump_host: Option<String>,
+        /// SSH pane transport: `ssh` or `mosh` (default: `mosh`).
+        #[arg(long)]
+        transport: Option<String>,
         /// Runtime-install consent for this host: never | ask | auto.
         #[arg(long, default_value = "ask")]
         install: String,
@@ -108,6 +117,9 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             target,
             name,
             user,
+            port,
+            jump_host,
+            transport,
             install,
             image,
             replace,
@@ -116,6 +128,9 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             &target,
             name.as_deref(),
             user.as_deref(),
+            port,
+            jump_host.as_deref(),
+            transport.as_deref(),
             &install,
             image.as_deref(),
             replace,
@@ -184,12 +199,16 @@ fn add(
     target: &str,
     name: Option<&str>,
     user: Option<&str>,
+    port: Option<u16>,
+    jump_host: Option<&str>,
+    transport: Option<&str>,
     install: &str,
     image: Option<&str>,
     replace: bool,
 ) -> Result<()> {
     use thegn_core::host_config::{InstallConsent, parse_host_target, validate_host_alias};
     let (derived, mut hc) = parse_host_target(target, user).map_err(|e| anyhow::anyhow!(e))?;
+    apply_ssh_options(&mut hc, port, jump_host, transport)?;
     if let Some(name) = name {
         validate_host_alias(name).map_err(anyhow::Error::msg)?;
     }
@@ -239,6 +258,31 @@ fn add(
              `thegn host provision {name}` or just open a worktree on it",
             hc.reach.as_str()
         );
+    }
+    Ok(())
+}
+
+fn apply_ssh_options(
+    config: &mut thegn_core::host_config::HostConfig,
+    port: Option<u16>,
+    jump_host: Option<&str>,
+    transport: Option<&str>,
+) -> Result<()> {
+    if port.is_some() || jump_host.is_some() || transport.is_some() {
+        anyhow::ensure!(
+            config.reach == thegn_core::host_config::HostReach::Ssh,
+            "--port, --jump-host, and --transport apply only to SSH targets"
+        );
+    }
+    if let Some(port) = port {
+        config.ssh.port = port;
+    }
+    if let Some(jump_host) = jump_host {
+        config.ssh.jump_host = jump_host.trim().to_string();
+    }
+    if let Some(transport) = transport {
+        config.ssh.transport = thegn_core::config::RemoteTransport::from_str_validated(transport)
+            .map_err(|error| anyhow::anyhow!("--transport: {error}"))?;
     }
     Ok(())
 }
@@ -786,6 +830,60 @@ mod tests {
     fn add_accepts_replace_flag() {
         let cli = Cli::try_parse_from(["t", "add", "me@box", "--replace"]).unwrap();
         assert!(matches!(cli.action, Action::Add { replace: true, .. }));
+    }
+
+    #[test]
+    fn host_add_ssh_options_round_trip_and_build_proxyjump_argv() {
+        let cli = Cli::try_parse_from([
+            "t",
+            "add",
+            "user@builder.invalid",
+            "--port",
+            "60022",
+            "--jump-host",
+            "user@mac",
+            "--transport",
+            "ssh",
+        ])
+        .unwrap();
+        let Action::Add {
+            target,
+            port,
+            jump_host,
+            transport,
+            ..
+        } = cli.action
+        else {
+            panic!("expected host add");
+        };
+        let (_, mut config) = thegn_core::host_config::parse_host_target(&target, None).unwrap();
+        apply_ssh_options(&mut config, port, jump_host.as_deref(), transport.as_deref()).unwrap();
+
+        let serialized = toml::to_string(&config).unwrap();
+        let round_trip: thegn_core::host_config::HostConfig =
+            toml::from_str(&serialized).unwrap();
+        assert_eq!(round_trip.ssh.host, "user@builder.invalid");
+        assert_eq!(round_trip.ssh.port, 60022);
+        assert_eq!(round_trip.ssh.jump_host, "user@mac");
+        assert_eq!(
+            round_trip.ssh.transport,
+            thegn_core::config::RemoteTransport::Ssh
+        );
+
+        let ssh = thegn_core::remote::SshTarget {
+            host: round_trip.ssh.host,
+            port: round_trip.ssh.port,
+            forward_agent: round_trip.ssh.forward_agent,
+            ssh_config: None,
+            jump_host: Some(round_trip.ssh.jump_host),
+            identity: None,
+            extra_args: Vec::new(),
+        };
+        let argv = ssh.ssh_base(true);
+        assert!(
+            argv.windows(2).any(|pair| pair == ["-J", "user@mac"]),
+            "{argv:?}"
+        );
     }
 
     #[test]

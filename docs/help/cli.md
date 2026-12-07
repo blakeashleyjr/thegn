@@ -633,6 +633,12 @@ Host aliases use lowercase letters, digits, and hyphens, start and end with a
 letter or digit, and are limited to 128 bytes. If a new host's default alias is
 already used by another host, thegn adds a short digest of the host authority.
 
+`thegn host add user@host[:port]` accepts `--port`, `--jump-host user@bastion`,
+and `--transport ssh|mosh`; an explicit `--port` overrides a port in the target.
+For an SSH environment, `thegn env create <name> --provider ssh --ssh-host
+user@host[:port]` accepts the same `--port`, `--jump-host`, and `--transport`
+options. The default pane transport is mosh.
+
 `thegn forward list` and `thegn forward stop` report an error if they cannot
 read recorded state, instead of showing an empty result. `thegn forward stop
 <port>` also says when no forward was recorded for that container port and

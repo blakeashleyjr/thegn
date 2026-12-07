@@ -852,6 +852,14 @@ headlessly.
 - **THEN** the env is written to global config, the token is stored via the
   secret writer, and no secret is printed
 
+#### Scenario: SSH env creation stores a parsed target and connection options
+
+- **WHEN** `thegn env create builder --provider ssh --ssh-host user@builder:60022
+  --jump-host user@mac --transport ssh` runs
+- **THEN** `[env.builder.ssh]` stores `host = "user@builder"`, `port = 60022`,
+  `jump_host = "user@mac"`, and `transport = "ssh"`
+- **AND** `--port` overrides a port embedded in `--ssh-host`
+
 #### Scenario: A repo file cannot define an env
 
 - **WHEN** the write path is asked to define `[env.<name>]` in a repo
@@ -1029,6 +1037,11 @@ location so a later `env up` can seed it again.
   that commit descends from the local tip
 - **THEN** `thegn env pull` fast-forwards the local lane branch to that commit
 
+#### Scenario: SSH seeding preserves remote-home failure diagnostics
+
+- **WHEN** resolving `$HOME` over SSH fails while seeding a local worktree
+- **THEN** the seeding error includes the bounded SSH stderr tail
+
 #### Scenario: SSH teardown preserves a divergent worktree
 
 - **WHEN** the remote SSH worktree has diverged from the local lane branch
@@ -1075,6 +1088,14 @@ of the same name.
 - **WHEN** the user picks "+ add host…" in the wizard and submits `user@box`
 - **THEN** the host is persisted, the wizard re-opens with the new host
   selectable, and provisioning (with the consent flow) starts on selection
+
+#### Scenario: Host add stores SSH routing options
+
+- **WHEN** `thegn host add user@127.0.0.1 --port 60022 --jump-host user@mac
+  --transport ssh` runs
+- **THEN** the saved host stores the separate port, jump host, and SSH pane
+  transport
+- **AND** its SSH command includes `-J user@mac`
 
 #### Scenario: Config shadows a DB-added host
 

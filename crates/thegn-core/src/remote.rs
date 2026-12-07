@@ -300,15 +300,49 @@ pub fn control_path(host: &str, port: u16) -> Option<PathBuf> {
 /// Resolve the remote `$HOME` over ssh, so we can store absolute remote paths
 /// (a `~` would not survive the shell-quoting in the git shim).
 pub fn remote_home(ssh: &SshTarget) -> Option<String> {
+    remote_home_diagnostic(ssh).ok()
+}
+
+/// Resolve the remote `$HOME` over ssh, preserving command diagnostics on failure.
+pub fn remote_home_diagnostic(ssh: &SshTarget) -> Result<String, String> {
     let mut argv = ssh.ssh_base(true);
     argv.push(ssh.host.clone());
     argv.push("printf %s \"$HOME\"".into());
-    let out = Command::new(&argv[0]).args(&argv[1..]).output().ok()?;
+    let out = Command::new(&argv[0])
+        .args(&argv[1..])
+        .output()
+        .map_err(|error| format!("could not start ssh: {error}"))?;
     if !out.status.success() {
-        return None;
+        return Err(remote_home_failure(
+            out.status.code(),
+            &String::from_utf8_lossy(&out.stderr),
+        ));
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!s.is_empty()).then_some(s)
+    if s.is_empty() {
+        Err("ssh returned an empty $HOME".to_string())
+    } else {
+        Ok(s)
+    }
+}
+
+fn remote_home_failure(status: Option<i32>, stderr: &str) -> String {
+    let stderr = stderr.trim();
+    let tail = if stderr.len() > 4096 {
+        let mut start = stderr.len() - 4096;
+        while !stderr.is_char_boundary(start) {
+            start += 1;
+        }
+        &stderr[start..]
+    } else {
+        stderr
+    };
+    match (status, tail.is_empty()) {
+        (Some(code), false) => format!("ssh exited with status {code}: {tail}"),
+        (Some(code), true) => format!("ssh exited with status {code} without stderr"),
+        (None, false) => format!("ssh was terminated: {tail}"),
+        (None, true) => "ssh was terminated without stderr".to_string(),
+    }
 }
 
 /// Serialized form stored in `worktrees.location` for an ssh remote.
@@ -1625,6 +1659,16 @@ mod tests {
 
     fn short_run() -> PathBuf {
         PathBuf::from("/r")
+    }
+
+    #[test]
+    fn remote_home_failure_includes_ssh_stderr_tail() {
+        let error = remote_home_failure(Some(255), "proxyjump failed: connection refused");
+        assert!(error.contains("status 255"), "{error}");
+        assert!(
+            error.contains("proxyjump failed: connection refused"),
+            "{error}"
+        );
     }
 
     #[test]
