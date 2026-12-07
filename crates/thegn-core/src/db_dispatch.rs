@@ -5843,7 +5843,7 @@ mod tests {
     }
 
     #[test]
-    fn checked_set_status_refuses_done_resurrection_without_writing() {
+    fn dispatch_illegal_transition_rejected() {
         let db = Db::open_memory().unwrap();
         let id = put_row(&db, "linear:THE-242", "/wt/done");
         db.update_dispatch_status(id, AgentDispatchStatus::Done)
@@ -6214,6 +6214,41 @@ mod tests {
         assert_eq!(rows[0].status, AgentDispatchStatus::Done);
         assert_eq!(rows[0].note, None);
         assert_eq!(rows[0].report, None);
+    }
+
+    #[test]
+    fn duplicate_issue_dispatch_refused() {
+        let db = Db::open_memory().unwrap();
+        let request = || {
+            crate::issue::NewDispatch::new("linear:THE-2940-DUP", "/wt/duplicate", "claude")
+        };
+        let first = db.claim_dispatch(request(), 2, None).unwrap().unwrap();
+        let duplicate = db.claim_dispatch(request(), 2, None).unwrap().unwrap_err();
+
+        assert!(matches!(
+            duplicate,
+            crate::pipeline_claim::ClaimDecision::DuplicateOf { id, .. } if id == first
+        ));
+        assert_eq!(db.list_dispatches().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stale_row_reclaimed_after_ttl() {
+        let db = Db::open_memory().unwrap();
+        let id = put_row(&db, "linear:THE-2940-STALE", "/wt/stale-terminal");
+        db.update_dispatch_status(id, AgentDispatchStatus::Done)
+            .unwrap();
+        let now_ms = 2_000_000_000_000_i64;
+        let cutoff_ms = now_ms - crate::db_vacuum::DISPATCH_TERMINAL_RETENTION_SECS * 1_000;
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET status_changed_at_ms=?1 WHERE id=?2",
+                rusqlite::params![cutoff_ms - 1, id],
+            )
+            .unwrap();
+
+        assert_eq!(db.prune_terminal_dispatches(now_ms).unwrap(), 1);
+        assert!(db.get_dispatch(id).unwrap().is_none());
     }
 
     #[test]

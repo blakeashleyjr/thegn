@@ -122,6 +122,20 @@ fn capability_expired_and_revoked_are_refused() {
 }
 
 #[test]
+fn capability_expires() {
+    let db = Db::open_memory().unwrap();
+    let id = row(&db, "linear:CAP-2940", "session-a");
+    let secret = [0x50; 32];
+    mint(&db, id, &secret, &REPORT);
+
+    assert!(db
+        .verify_dispatch_capability(&secret, id, Verb::Report, 599)
+        .unwrap()
+        .is_ok());
+    refusal(&db, &secret, id, Verb::Report, 600, Refusal::Expired);
+}
+
+#[test]
 fn capability_ungranted_verb_is_refused() {
     let db = Db::open_memory().unwrap();
     let id = row(&db, "linear:CAP-8", "session-a");
