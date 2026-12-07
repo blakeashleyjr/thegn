@@ -155,6 +155,26 @@ mod tests {
     }
 
     #[test]
+    fn health_persists_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let expected = sample("boot-a");
+
+        {
+            let db = Db::open_at(&path).unwrap();
+            db.put_remote_health("sx/s1", 1234, &expected, Some("running"))
+                .unwrap();
+        }
+
+        let db = Db::open_at(&path).unwrap();
+        let row = db.remote_health("sx/s1").unwrap().unwrap();
+        assert_eq!(row.sampled_at_ms, 1234);
+        assert_eq!(row.sample, Some(expected));
+        assert_eq!(row.prev_sample, None);
+        assert_eq!(row.provider_state.as_deref(), Some("running"));
+    }
+
+    #[test]
     fn the_journal_is_bounded_per_sandbox_and_by_age() {
         let db = Db::open_memory().unwrap();
         let now = 10 * EVENT_MAX_AGE_MS;

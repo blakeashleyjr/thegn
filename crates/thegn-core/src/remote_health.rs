@@ -1006,6 +1006,25 @@ oom [  812.1] Out of memory: Killed process 4242 (rustc) total-vm:5000000kB, ano
     }
 
     #[test]
+    fn recovered_sample_clears_warning_badge_input() {
+        let c = HealthCache::default();
+        c.record(
+            "w",
+            sample_lm(1.0, 95),
+            1_000,
+            Some("memory pressure".into()),
+            None,
+        );
+        assert_eq!(
+            c.badge("w"),
+            Some((HealthLevel::Warn, Some("memory pressure".into())))
+        );
+
+        c.record("w", sample_lm(1.0, 20), 2_000, None, None);
+        assert_eq!(c.badge("w"), Some((HealthLevel::Ok, None)));
+    }
+
+    #[test]
     fn short_lifetime_warns_and_counts_down() {
         let c = HealthCache::default();
         c.record("w", sample_lm(0.1, 10), 1_000, None, Some(3_700));

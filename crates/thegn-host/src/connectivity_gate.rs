@@ -87,6 +87,65 @@ pub(crate) fn should_skip_refresh(kind: &RefreshKind, state: Connectivity) -> bo
 mod tests {
     use super::*;
 
+    #[test]
+    fn health_degrades_after_n_failures() {
+        let mut state = thegn_core::connectivity::ConnState::with_thresholds(3, 1_000);
+        assert!(!should_skip_refresh(&RefreshKind::Pr, state.state()));
+
+        assert_eq!(state.report_failure(10), None);
+        assert_eq!(state.report_failure(20), None);
+        assert!(!should_skip_refresh(&RefreshKind::Pr, state.state()));
+
+        assert_eq!(state.report_failure(30), Some(Connectivity::Offline));
+        assert!(should_skip_refresh(&RefreshKind::Pr, state.state()));
+    }
+
+    #[test]
+    fn health_recovers_on_success() {
+        let mut state = thegn_core::connectivity::ConnState::with_thresholds(3, 1_000);
+        for now_ms in [10, 20, 30] {
+            state.report_failure(now_ms);
+        }
+        assert!(should_skip_refresh(&RefreshKind::Pr, state.state()));
+
+        assert_eq!(state.report_success(40), Some(Connectivity::Online));
+        assert!(!should_skip_refresh(&RefreshKind::Pr, state.state()));
+        assert_eq!(state.consecutive_failures(), 0);
+    }
+
+    #[test]
+    fn flapping_does_not_thrash_state() {
+        let mut state = thegn_core::connectivity::ConnState::with_thresholds(3, 1_000);
+        let mut offline_edges = 0;
+        let mut online_edges = 0;
+
+        for (now_ms, success) in [
+            (10, false),
+            (20, false),
+            (30, true),
+            (40, false),
+            (50, false),
+            (60, false),
+            (70, false),
+        ] {
+            let edge = if success {
+                state.report_success(now_ms)
+            } else {
+                state.report_failure(now_ms)
+            };
+            match edge {
+                Some(Connectivity::Offline) => offline_edges += 1,
+                Some(Connectivity::Online) => online_edges += 1,
+                _ => {}
+            }
+        }
+
+        assert_eq!(state.state(), Connectivity::Offline);
+        assert_eq!(offline_edges, 1);
+        assert_eq!(online_edges, 1);
+        assert!(should_skip_refresh(&RefreshKind::Pr, state.state()));
+    }
+
     fn boxed_ci_detail() -> RefreshKind {
         // A non-network variant that isn't Copy — proves we never gate it.
         RefreshKind::MainRefMoved
