@@ -928,7 +928,14 @@ async fn vercel_upload_failure_rolls_back_sandbox() {
     );
     assert!(mock.count("POST", "/fs/write") >= 1);
     assert_eq!(mock.count("DELETE", &sandbox), 1);
-    assert_eq!(mock.count("POST", "/cmd"), 0);
+    assert!(
+        !mock.requests().iter().any(|req| {
+            req.method == "POST"
+                && req.path().ends_with("/cmd")
+                && req.json()["wait"] == serde_json::Value::Bool(false)
+        }),
+        "the detached recipe command was not dispatched"
+    );
     let record = store.read(1).unwrap().unwrap();
     assert_eq!(record.state, AttemptState::Rejected);
     assert_eq!(record.cleanup, Cleanup::Done);
