@@ -28,28 +28,24 @@ xattr -dr com.apple.quarantine ./thegn
 **Why:** The terminal may not support the glyph or colour mode selected by
 thegn.
 
-**Do this:** Run `thegn doctor` and check **Resolved capabilities**. Set
-`[theme] glyphs = "ascii"` or `[theme] color = "mono"` in your config if
-needed. `NO_COLOR` forces monochrome unless config explicitly sets a colour
-mode; `THEGN_THEME_GLYPHS` and `THEGN_THEME_COLOR` override their settings.
-See [[terminal-compatibility]].
+**Do this:** Check `thegn doctor`; set `[theme] glyphs = "ascii"` or
+`[theme] color = "mono"` if needed. `NO_COLOR` forces monochrome unless
+config sets a colour mode; `THEGN_THEME_GLYPHS` and `THEGN_THEME_COLOR`
+override it. See [[terminal-compatibility]].
 
 ## Alt/Option chords type symbols on macOS
 
 **Why:** macOS terminals may use Option to compose characters instead of
 sending Alt.
 
-**Do this:** Set Option to send Meta/Alt in your terminal. Run `thegn doctor`
-for the setting name; the terminal-specific steps are in
-[[terminal-compatibility]].
+**Do this:** Set Option to send Meta/Alt. `thegn doctor` names the setting;
+see [[terminal-compatibility]] for terminal steps.
 
 ## `Ctrl-1..9` or `Ctrl-Alt-1..9` do nothing
 
-**Why:** These chords need xterm `modifyOtherKeys` level 2, which the terminal
-may not report to thegn.
+**Why:** These chords need xterm `modifyOtherKeys` level 2.
 
-**Do this:** Check the `keyboard` row under **Resolved capabilities** in
-`thegn doctor`. In tmux, enable extended keys:
+**Do this:** Check `keyboard` in `thegn doctor`. In tmux, enable extended keys:
 
 ```tmux
 set -g extended-keys on
@@ -57,31 +53,27 @@ set -g extended-keys on
 set -as terminal-features '*:extkeys'
 ```
 
-You can instead rebind the project or pin actions under `[keybinds]`; for
-example, `summon-project-1 = "Ctrl Alt q"`. `Alt-1..9` work without this
-terminal feature. See [[terminal-compatibility]].
+Or rebind project or pin actions under `[keybinds]`; `Alt-1..9` work without
+this feature. See [[terminal-compatibility]].
 
 ## A key does nothing or a chord does something unexpected
 
-**Why:** The key may not be bound in the current zone, or two bindings may
-conflict.
+**Why:** The key may be unbound in this zone or conflict with another binding.
 
-**Do this:** Run `thegn keys list` (or `thegn keys list --zone sidebar`) to
-inspect bindings, then `thegn keys validate` to check for conflicts. Press
-F1 for help about the focused zone; see [[help]].
+**Do this:** Run `thegn keys list` (or `--zone sidebar`) and `thegn keys
+validate`. Press F1 for focused-zone help; see [[help]].
 
 ## Panes or sessions were lost after quitting or a crash
 
-**Why:** Quit preserves daemon-backed panes, but panes that never used the
-daemon do not survive. A saved pane that cannot reattach opens fresh, without
-its previous process or scrollback.
+**Why:** Quit preserves daemon-backed panes, but in-process panes do not
+survive. A saved pane that cannot reattach opens fresh, without its process or
+scrollback.
 
-**Do this:** Use **Quit and kill** when you intend to end the sessions. To run
-panes in-process for one run, set `THEGN_NO_DAEMON=1`; `[daemon] enabled =
-false` disables it in config. Crash reports are stored under
-`$XDG_STATE_HOME/thegn/crash` and listed by `thegn doctor`. After a crash or
-forced kill, the restored active tab may be one switch stale; see the Known
-limitations help page.
+**Do this:** Choose **Quit and kill** to end sessions. Set
+`THEGN_NO_DAEMON=1` for one in-process run, or `[daemon] enabled = false` in
+config. `thegn doctor` lists crash reports under `$XDG_STATE_HOME/thegn/crash`.
+After a crash, the restored active tab may be one switch stale; see Known
+limitations.
 
 ## A “database schema vNN was written by a newer thegn” message or `DB REFUSED` banner appears
 
@@ -93,27 +85,41 @@ page.
 
 ## A sandboxed pane or agent launch is refused
 
-**Why:** A refusal names its class and gives a one-line remediation. Common
-causes include no backend meeting the default isolation floor, `bwrap` or
-`systemd-run` missing from thegn's own `PATH`, a configured VPN with
-`sealed-tunnel`, or a `sealed` launch that cannot hide `$HOME`. The default
-`standard` profile protects integrity, not credentials: `$HOME` stays
-readable. The opt-in `sealed` profile hides it; [[sandbox-profiles]] explains how to
-choose one per worktree.
+**Why:** Refusals name the class and remediation. Common causes are no backend
+meeting the isolation floor, missing `bwrap` or `systemd-run`, a VPN with
+`sealed-tunnel`, or a `sealed` launch unable to hide `$HOME`. `standard` leaves
+home readable; `sealed` hides it. See [[sandbox-profiles]].
 
 **Do this:** Inspect `thegn doctor` and the refusal remediation. On NixOS, the
 sandboxing page recommends pinning `backend = "bwrap"`. See [[sandboxing]].
 
 ## On WSL2, a sandboxed launch is refused or the daemon will not reattach
 
-**Why:** Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor,
-which stops `bwrap` from starting. thegn then refuses the sandboxed launch. A
-stale pane daemon from an older build can also stop panes reattaching. The
-systemd user manager is not required, but it is needed for the `systemd`
-backend and hard CPU caps.
+**Why:** Ubuntu 24.04 AppArmor can stop `bwrap` user namespaces; an old pane
+daemon can also stop reattachment. The systemd user manager is needed only for
+the `systemd` backend and hard CPU caps.
 
 **Do this:** Follow [[wsl2]]: check `bwrap` and the AppArmor sysctl, run
 `thegn daemon stop`, and restart thegn. Then run `thegn doctor`.
+
+## A remote agent session reports a lost exec stream
+
+**Why:** The remote stream ended before it could be reattached. The launch
+notice says “the remote exec stream was lost and could not be reattached (the
+sandbox may have suspended); thegn session list shows cause:remote-exec-lost”.
+
+**Do this:** Run `thegn session list` to confirm `cause:remote-exec-lost`; that
+remote process did not survive. For a leftover provider sandbox, inspect the
+dry-run list from `thegn env reap --provider sprites` or `--provider vercel`,
+then add `--apply` to remove confirmed orphans. `thegn doctor` reports remote
+readiness and SSH persistence (`dtach` and `mosh-server`); its next step can be
+“install dtach on the remote host”.
+
+SSH pane cleanup on worktree removal terminates matching remote processes and
+removes their dtach socket only from the thegn dtach cache. Provider SSH host
+keys are pinned per instance under `$XDG_STATE_HOME/thegn/vps/known_hosts.d/`;
+the pin is removed when the instance is destroyed. Check a failed host-key
+match before changing SSH trust. See [[environments]].
 
 ## A worktree or repository operation is refused by the merge queue
 
@@ -137,10 +143,7 @@ runtime rollup, or open the LOOP overlay in System → Telemetry. See
 
 ## Reporting a problem
 
-**Why:** A doctor report and a reviewed support archive provide local
-diagnostics without requiring a live daemon query.
+**Why:** Doctor reports local diagnostics without a live daemon query.
 
-**Do this:** Run `thegn doctor` or `thegn doctor --json`. To write a local
-archive, run `thegn doctor bundle --out FILE`; review the manifest and
-extracted files before sharing. Set `THEGN_LOG=info` to record the startup
-waterfall in `$XDG_STATE_HOME/thegn/logs/thegn.log`. See [[debugging]].
+**Do this:** Run `thegn doctor` or `thegn doctor --json`. For archives, run
+`thegn doctor bundle --out FILE` and review it before sharing. `THEGN_LOG=info` records startup logs. See [[debugging]].

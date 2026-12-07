@@ -58,6 +58,17 @@ detail; if the two differ, `KNOWN_ISSUES.md` is newer.
 
 - **After a crash or forced kill, the restored active tab may be one switch
   stale.** A clean quit persists the layout again; see [[daemon-and-sessions]].
+- **A remote exec stream that cannot reattach has lost its process.** Restarting warm-reattaches daemon-backed panes. The agent notice says “the remote exec stream was lost and could not be reattached (the sandbox may have suspended); thegn session list shows cause:remote-exec-lost”.
+- **Provider sandboxes can remain billable after a worktree is gone.** The
+  notice says `sandbox <name> kept (thegn land --release-sandbox, or env reap, removes it)`;
+  a refusal such as `env reap: the ledger is unreadable` also keeps it. Use
+  `thegn doctor` to inspect state, then retry `thegn env reap --provider
+  sprites` or `vercel` after the cause is fixed. Review the dry run before
+  adding `--apply`.
+- **A configured fleet budget can refuse new sandboxes when usage is unknown.**
+  The message starts `cannot verify fleet budget for <provider>` and says a new
+  sandbox is refused while `[placement.fleet_budget.<provider>] max_hourly` is
+  set. Restore provider inventory access or adjust that budget setting.
 
 ## Remote serving
 

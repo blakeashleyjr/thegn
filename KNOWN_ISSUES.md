@@ -67,6 +67,23 @@ reproducible problems that are not listed here.
 - Remote and provider surfaces have a deferred security audit; do not
   treat RDP, VNC, Telnet, SFTP, serial, public sharing, or multi-user parity as
   product promises.
+- **Remote exec sessions can be lost when their stream drops.** The exact
+  notice is “the remote exec stream was lost and could not be reattached (the
+  sandbox may have suspended); thegn session list shows cause:remote-exec-lost”.
+  `thegn session list` shows that cause when the process did not survive.
+- **Orphan provider sandboxes may continue to cost money.** The notice says
+  `sandbox <name> kept (thegn land --release-sandbox, or env reap, removes it)`.
+  `thegn env reap --provider sprites` or `--provider vercel` lists candidates; inspect the dry
+  run before applying. If it says `env reap: the ledger is unreadable`, fix
+  access and retry. `thegn doctor` reports remote inventory and SSH readiness.
+- **Fleet budget checks fail closed when inventory is unavailable.** The
+  refusal starts `cannot verify fleet budget for <provider>`; restore provider
+  access or review `[placement.fleet_budget.<provider>] max_hourly`.
+- **SSH persistence and host-key state can outlive a UI session.** Relaunching
+  warm-reattaches daemon-backed panes; `thegn doctor` checks remote `dtach` and
+  `mosh-server`. Provider host keys are pinned per instance under
+  `$XDG_STATE_HOME/thegn/vps/known_hosts.d/` and removed on confirmed destroy.
+  Worktree cleanup removes matching dtach sockets under the thegn cache.
 
 ## Concurrency
 
