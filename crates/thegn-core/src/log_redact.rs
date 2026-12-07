@@ -511,6 +511,63 @@ mod tests {
     }
 
     #[test]
+    fn redacts_each_token_format() {
+        let cases = [
+            ("GITHUB_TOKEN", "ghp_FAKE0123456789abcdef0123456789abcdef"),
+            ("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCY_FAKE"),
+            ("VERCEL_TOKEN", "vcp_FAKE0123456789abcdef0123456789"),
+            ("OPENAI_API_KEY", "sk-proj-FAKE0123456789abcdef"),
+            ("ANTHROPIC_API_KEY", "sk-ant-FAKE0123456789abcdef"),
+        ];
+
+        for (key, value) in cases {
+            let input = format!("{key}={value}");
+            let output = redact_text_line(&input);
+            assert!(output.contains(&format!("{key}={REDACTED}")), "{output}");
+            assert!(!output.contains(value), "leaked {key}: {output}");
+        }
+
+        let jwt = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJmYWtlIn0.FAKE_SIGNATURE";
+        let output = redact_text_line(&format!("Authorization: Bearer {jwt}"));
+        assert_eq!(output, format!("Authorization: Bearer {REDACTED}"));
+        assert!(!output.contains(jwt), "{output}");
+
+        let private_key = concat!(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+            "FAKE_SSH_PRIVATE_KEY_MATERIAL\n",
+            "-----END OPENSSH PRIVATE KEY-----\n",
+        );
+        let output = redact_text(private_key);
+        assert!(!output.contains("FAKE_SSH_PRIVATE_KEY_MATERIAL"), "{output}");
+        assert!(output.contains(REDACTED), "{output}");
+    }
+
+    #[test]
+    fn leaves_lookalikes() {
+        let input = concat!(
+            "PATH=/usr/bin ",
+            "AWS_ACCESS_KEY_ID=AKIAFAKEEXAMPLE ",
+            "GITHUB_REPOSITORY=example/project ",
+            "OPENAI_MODEL=gpt-test ",
+            "VERCEL_PROJECT=demo"
+        );
+        assert_eq!(redact_text_line(input), input);
+    }
+
+    #[test]
+    fn redaction_idempotent() {
+        let input = concat!(
+            "GITHUB_TOKEN=ghp_FAKE0123456789abcdef0123456789abcdef\n",
+            "Authorization: Bearer eyJhbGciOiJub25lIn0.eyJzdWIiOiJmYWtlIn0.FAKE_SIGNATURE\n",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+            "FAKE_SSH_PRIVATE_KEY_MATERIAL\n",
+            "-----END OPENSSH PRIVATE KEY-----\n",
+        );
+        let once = redact_text(input);
+        assert_eq!(redact_text(&once), once);
+    }
+
+    #[test]
     fn command_summary_is_base_name_and_count() {
         let argv = vec![
             "/usr/local/bin/mytool".to_string(),

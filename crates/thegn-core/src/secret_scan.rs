@@ -321,6 +321,35 @@ token = "env:GITLAB_TOKEN"
     }
 
     #[test]
+    fn scanned_secret_values_are_never_displayed() {
+        let values = [
+            "ghp_FAKE0123456789abcdef0123456789abcdef",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCY_FAKE",
+            "vcp_FAKE0123456789abcdef0123456789",
+            "sk-proj-FAKE0123456789abcdef",
+            "sk-ant-FAKE0123456789abcdef",
+        ];
+        let mut toml = String::new();
+        for (index, value) in values.iter().enumerate() {
+            toml.push_str(&format!(
+                "\n[[issues.issue_accounts]]\nname = \"fake-{index}\"\n\
+                 provider = \"linear\"\ntoken = \"{value}\"\n"
+            ));
+        }
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let refs = secret_refs(&cfg);
+        let issue_refs: Vec<_> = refs
+            .iter()
+            .filter(|reference| reference.path.starts_with("issues.issue_accounts["))
+            .collect();
+        assert_eq!(issue_refs.len(), values.len());
+        let debug = format!("{refs:?}");
+        for value in values {
+            assert!(!debug.contains(value), "secret scan debug leaked {value}");
+        }
+    }
+
+    #[test]
     fn calendar_tokens_are_scanned_for_remote_accounts_only() {
         let cfg: Config = toml::from_str(
             r#"

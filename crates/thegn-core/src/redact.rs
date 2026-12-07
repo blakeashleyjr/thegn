@@ -219,6 +219,22 @@ mod tests {
         assert_eq!(v["api_key"], PLACEHOLDER);
     }
 
+    #[test]
+    fn redaction_idempotent() {
+        let mut value = json!({
+            "github_token": "ghp_FAKE0123456789abcdef0123456789abcdef",
+            "openai_api_key": "sk-proj-FAKE0123456789abcdef",
+            "project_key": "DEMO",
+            "binary_cache_key": "cache.example.test-1:FAKE_PUBLIC_KEY",
+        });
+        redact_json(&mut value);
+        let once = value.clone();
+        redact_json(&mut value);
+        assert_eq!(value, once);
+        assert_eq!(value["project_key"], "DEMO");
+        assert_eq!(value["binary_cache_key"], "cache.example.test-1:FAKE_PUBLIC_KEY");
+    }
+
     fn calendar_sentinels() -> Value {
         json!({"calendar":{"accounts":[{
             "name":"work",

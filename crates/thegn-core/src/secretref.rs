@@ -199,7 +199,7 @@ mod tests {
     /// A distinctive byte sequence that must never appear in any rendering of a
     /// literal ref. If it shows up in a `Debug`, an audit name, or a config
     /// string, redaction has a hole.
-    const SENTINEL: &str = "SENTINEL_sk-live-0xC0FFEE_leak";
+    const SENTINEL: &str = "FAKE_TOKEN_SENTINEL_0xC0FFEE";
 
     #[test]
     fn bare_env_name_stays_env() {
@@ -300,7 +300,7 @@ mod tests {
     /// rendering — not `Debug` of the ref, not `Debug` of the inner secret, not
     /// the audit name, not the config string.
     #[test]
-    fn literal_value_never_appears_in_any_rendering() {
+    fn secretref_never_displays_value() {
         let r = SecretRef::parse(SENTINEL, BareAs::Literal);
 
         let dbg_ref = format!("{r:?}");
