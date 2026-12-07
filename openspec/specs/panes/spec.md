@@ -466,15 +466,17 @@ panel content, and MUST NOT take rows from the Lead footer.
 ### Requirement: Tab chips can use an agent's terminal title
 
 When a tab has its default ordinal title, the tab strip SHALL display the
-focused pane's cleaned terminal title when `[ui] tab_title_from_terminal` is
-true (default). Custom tab titles SHALL take precedence. The cleanup SHALL
-remove spinner prefixes and ignore titles that are only folder paths.
+focused pane's cleaned terminal title prefixed by its tab ordinal when
+`[ui] tab_title_from_terminal` is true (default). Custom tab titles SHALL take
+precedence. The cleanup SHALL remove spinner prefixes and ignore titles that
+are only folder paths.
 
 #### Scenario: A terminal title names a default tab
 
 - **WHEN** a focused pane sets a terminal title for a tab with its default
   ordinal title
-- **THEN** the tab chip shows the cleaned terminal title on the next redraw
+- **THEN** the tab chip shows its ordinal followed by the cleaned terminal
+  title on the next redraw
 
 #### Scenario: Custom and path-only titles are ignored
 
@@ -495,7 +497,12 @@ distinguishable, and SHALL keep the active tab visible. If even minimum-width
 titles do not fit, it SHALL show a contiguous window containing the active tab
 and report the hidden tab counts on either side.
 It SHALL show separate directional counts when both controls fit and a combined
-hidden count when the strip is too narrow for both controls.
+hidden count when the strip is too narrow for both controls. The layout SHALL
+reserve enough cells for the active chip and a hidden-count control whenever
+both can physically fit, even if that requires shortening the active title
+below the normal minimum. When the strip cannot physically fit both, it SHALL
+show the active chip alone. A worktree label SHALL yield space to the active
+chip when the masthead is narrow.
 Overflow chips SHALL be clickable to select a hidden adjacent tab, and the
 strip SHALL route vertical wheel input to adjacent tabs while keeping the
 selected tab visible. Hovering an abbreviated chip SHALL show its full title in
