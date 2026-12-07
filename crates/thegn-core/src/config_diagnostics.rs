@@ -194,6 +194,17 @@ mod tests {
     }
 
     #[test]
+    fn deprecated_key_warning_is_suppressed_once_per_source() {
+        let mut seen = Recent::default();
+        let source = fingerprint(("config.toml", "workspaces_dir = \"/legacy\""));
+        let message = "deprecated config key `workspaces_dir`; use `projects_dir`";
+        let callsite = ("config.rs", 73, message);
+
+        assert!(seen.admit(source, callsite));
+        assert!(!seen.admit(source, callsite));
+    }
+
+    #[test]
     fn memory_is_bounded_and_evicted_diagnostics_can_recur() {
         let mut seen = Recent::default();
         for i in 0..MAX_DIAGNOSTICS + 10 {

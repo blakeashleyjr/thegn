@@ -387,4 +387,15 @@ base_branch = "develop"
             "tracker.workspace_id"
         );
     }
+
+    #[test]
+    fn deprecated_key_warns_once() {
+        let normalized = normalize("workspaces_dir = \"/legacy\"\n").unwrap();
+        assert_eq!(
+            normalized.diagnostics,
+            vec![format!(
+                "deprecated config key `workspaces_dir`; use `projects_dir` (accepted for {LEGACY_RELEASE_WINDOW} stable releases; removal: {LEGACY_REMOVAL_RELEASE})"
+            )]
+        );
+    }
 }

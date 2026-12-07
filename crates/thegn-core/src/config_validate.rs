@@ -2658,14 +2658,14 @@ template = "image:registry.example/dev:1"
     }
 
     #[test]
-    fn unknown_keys_fail_strict_validation_with_a_hint() {
-        let errs = validate_str("[sandbox]\nenabeld = true\n");
-        assert_eq!(errs.len(), 1, "{errs:?}");
-        assert!(
-            errs[0].starts_with("sandbox.enabeld: unknown key"),
-            "{errs:?}"
+    fn unknown_key_suggests_nearest() {
+        assert_eq!(
+            validate_str("[sandbox]\nenabeld = true\n"),
+            vec![
+                "sandbox.enabeld: unknown key (did you mean `enabled`?) (line 2, column 11)"
+                    .to_string()
+            ]
         );
-        assert!(errs[0].contains("did you mean `enabled`"), "{errs:?}");
         // Top level, no close match.
         let errs = validate_str("zzz_not_a_key = 1\n");
         assert_eq!(
@@ -2689,6 +2689,28 @@ template = "image:registry.example/dev:1"
             Some("worktrees_dir")
         );
         assert_eq!(nearest_key("totally", ["worktrees_dir"].into_iter()), None);
+    }
+
+    #[test]
+    fn wrong_type_names_key_and_line() {
+        assert_eq!(
+            validate_str("[sandbox]\nenabled = \"false\"\n"),
+            vec![
+                "config would be rejected on load: invalid value type; sandbox.enabled: expected boolean, got string (line 2, column 11)"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn out_of_range_names_key_and_line() {
+        assert_eq!(
+            validate_str("[activity]\nquiet_grace_secs = 315360001\n"),
+            vec![
+                "activity.quiet_grace_secs: duration must be in 0..=315360000 in the field's documented units (got 315360001) (line 2, column 20)"
+                    .to_string()
+            ]
+        );
     }
 
     #[test]
