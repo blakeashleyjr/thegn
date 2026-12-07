@@ -27,11 +27,11 @@ Noun-verb namespaces mirror the domain model (repo → workspace → worktree):
 
 | Group         | Commands                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Channel                                                                         |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| Workspace     | `wt list\|new\|rm\|diff\|disk\|clean` · `repo list\|recent\|trust\|provenance\|forget` · `program` — Manage programs (multi-repo groups — grouping only, no policy; alias: `project`; `list\|create\|rename\|rm\|assign`) · `open <repo>` · `map` · `land` · `integrate` · `merge` · `release prepare --bump <alpha\|beta\|rc\|patch>` · `search <pattern> [--regex\|--structural] [--replace <tpl> [--apply]]` — workspace find & replace (read/write scoped)                                                                                                                                                                        | stable                                                                          |
+| Workspace     | `wt list\|new\|rm\|folder\|reopen\|prune\|diff\|disk\|clean` · `repo list\|recent\|trust\|provenance\|forget` · `program` — Manage programs (multi-repo groups — grouping only, no policy; alias: `project`; `list\|create\|rename\|rm\|assign`) · `open <repo>` · `info` · `map` · `land` · `integrate` · `merge` · `release prepare --bump <alpha\|beta\|rc\|patch>` · `search <pattern> [--regex\|--structural] [--replace <tpl> [--apply]]` — workspace find & replace (read/write scoped) | stable |
 | Forge         | `pr` · `issue` · `dispatch` · `supervise` · `kaneo` · `ci` · `autopilot` — Opt-in issue-to-PR supervisor; `status` is read-only and never starts work                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | stable                                                                          |
-| Environments  | `env` · `zone` · `host` · `placement` · `fleet` — provider sandbox inventory (`list\|cost\|inspect\|remotes`) and durable agent lane queue (`lanes add\|list\|show`) · `job` · `sandbox` · `debug` · `mcp` · `plugin`                                                                                                                                                                                                                                                                                                                                                                                                      | stable; `host`, `placement` and `fleet` are dev; `sandbox` remote parts are dev |
-| Session       | `session list\|open\|fork\|close\|send\|snapshot\|attach\|wait\|record\|search` · `notify` · `automations` — Inspect trusted automation rules, dry-run an event fixture, or manage stored rules (`list\|test\|add\|rm\|runs\|pause\|resume`) · `lead` — The Lead kill switch (`pause [--keep-sessions]\|resume\|status [--json]\|login [--mcp <server>]`) · `inbox` — The native inbox, mail, Todoist or any command (`list [--account <a>] [--unread] [--json]\|test <account> [--json]\|status [--json]`) · `logs` · `share` · `forward` · `sandbox-argv` · `events` — Stream the daemon's filtered live event feed (`events tail`) | stable                                                                          |
-| Control plane | `serve` · `session` · `attach` · `pair` · `api` · `proxy` — Model proxy: status/stats (read), start/stop (admin) (`status\|stats\|start\|stop`) · `agent`                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | stable                                                                          |
+| Environments  | `env list\|show\|status\|set\|clear\|up\|down\|forward\|provision\|deprovision\|snapshot\|snapshots\|restore\|image-bake\|create\|rm\|test\|pull\|reap\|adopt\|sync-retry\|pool-fill` · `zone` · `host` · `placement` · `fleet` — provider sandbox inventory (`list\|cost\|inspect\|remotes`) and durable agent lane queue (`lanes add\|list\|show`) · `job` · `sandbox` · `debug` · `mcp` · `plugin` | stable |
+| Session       | `session move\|list\|search\|open\|fork\|close\|send\|snapshot\|attach\|wait\|split\|record\|leases` · `notify` · `automations` — Inspect trusted automation rules, dry-run an event fixture, or manage stored rules (`list\|test\|add\|rm\|runs\|pause\|resume`) · `lead` — The Lead kill switch (`pause [--keep-sessions]\|resume\|status [--json]\|login [--mcp <server>]`) · `inbox` — The native inbox, mail, Todoist or any command (`list [--account <a>] [--unread] [--json]\|test <account> [--json]\|status [--json]`) · `logs` · `share` · `forward` · `sandbox-argv` · `events` — Stream the daemon's filtered live event feed (`events tail`) | stable |
+| Control plane | `serve` · `session` · `attach` · `pair` · `api list\|coverage\|schema\|call` · `proxy` — Model proxy: status/stats (read), start/stop (admin) (`status\|stats\|start\|stop`) · `agent list\|backends\|sessions\|run\|result` | stable |
 | Meta          | `instance env` · `instance exec` — Select an installation environment · `voice setup\|status\|model list\|model pull\|model rm` · `config` · `usage` — Per-account AI usage windows as a table or JSON · `secret` — Credential broker: store/remove/list/migrate/audit secrets, rotate SSH keys (`set\|rm\|list\|migrate\|audit\|ssh rotate`) · `keys` — Inspect and check keybindings: `list`, `validate`, `hints` · `theme` · `skills` · `doctor` · `db` — Inspect or reclaim unused state database space (`vacuum`, `tidy`) · `setup` · `completions`                                                                                                                                                              | stable; `voice` is dev                                                          |
 
 The gRPC control service also exposes `AgentSessions`, `SessionsRecord` and
@@ -59,6 +59,12 @@ HTTP setup accepts a full `--endpoint` and optional `--credential` secret refere
 Native capture needs a build with native voice (default on Linux glibc and
 macOS; absent from musl and the Linux release tarball). See [voice help](help/voice.md) and
 [release verification](voice-verification.md).
+
+`thegn api list [--json]` prints the capability catalog, and
+`thegn api coverage [--json]` prints the per-surface coverage ledger.
+`thegn api schema` prints the control wire schema.
+`thegn api call <cap> [--params '<json>']` calls a routed capability over the
+control socket; `--params` is optional when the capability takes no parameters.
 
 `session open --resume-work <row>` resumes an eligible unfinished pipeline row
 through the roster: it refuses an unstamped spawning/running source
@@ -318,6 +324,13 @@ build in the issue handoff, so rebuild cost sits beside the recovered bytes.
 
 ## Environment selection
 
+The environment command family also includes `env list [--json]`, `show`,
+`status [--watch] [--interval SECS] [--json]`, `clear`, `up`, `down`, `forward`,
+`provision`, `deprovision`, `snapshot`, `snapshots`, `restore`, `image-bake`,
+`create`, `rm`, `test`, `pull`, `reap`, `adopt`, `sync-retry`, and `pool-fill`.
+`status --interval` requires `--watch`; it controls the refresh interval in
+seconds. Worktree-scoped verbs accept the shared `--worktree <path>` selector.
+
 `thegn env set <env> [--worktree <path>]` selects an environment for one
 worktree. `thegn env set <env> --workspace [--yes]` selects it for the workspace;
 the command prints the number of registered existing worktrees without their
@@ -370,6 +383,25 @@ it prints a hint to run this verb. See [Environments](help/environments.md).
 state `Failed` whose worktree directory exists. It never destroys a sandbox, and
 exits nonzero while any entry still fails. A failed pull-back on close shows a
 warning that names this verb.
+
+## Headless agent runs
+
+```sh
+thegn agent run --agent <name> --worktree <path> (--prompt <task> | --brief-file <file>)
+```
+
+Choose exactly one of `--prompt` and `--brief-file`. Repeat `--var KEY=VALUE`
+only with `--brief-file`. `--agent` selects a configured agent/tool or a bare
+harness id; `--backend <name>` pins a backend and `--env <name>` selects the
+run's environment. `--track <issue>` records the run in the dispatch roster;
+`--account <name>` qualifies that identity and requires `--track`.
+`--wait` waits for completion (default timeout 3600 seconds); `--timeout <secs>`
+changes that limit. `--pull` fetches provider sandbox commits after exit, and
+`--keep-running` leaves supported machines running; both require `--wait`.
+`--json` emits machine-readable output.
+
+`thegn agent result` reads a run started without `--wait`. Pass exactly one of
+`--row <dispatch-row>` or `--session <session-id>`, with optional `--json`.
 
 ## Listing provider sandboxes (`fleet list`)
 

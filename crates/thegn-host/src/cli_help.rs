@@ -215,6 +215,8 @@ mod doc_drift {
 
     /// docs/cli.md is the public CLI contract (also compiled into the MCP resource).
     const CLI_DOC: &str = include_str!("../../../docs/cli.md");
+    /// The in-app CLI help page is a second public command inventory.
+    const HELP_DOC: &str = include_str!("../../../docs/help/cli.md");
 
     /// True when `doc` names `verb` as a command token: the verb is immediately
     /// preceded by a backtick or by `thegn ` and is not followed by an
@@ -253,15 +255,17 @@ mod doc_drift {
     }
 
     #[test]
-    fn every_visible_top_level_verb_is_documented_in_cli_md() {
-        let missing: Vec<String> = visible_top_level_verbs()
-            .into_iter()
-            .filter(|verb| !documented(CLI_DOC, verb))
-            .collect();
-        assert!(
-            missing.is_empty(),
-            "docs/cli.md does not mention these top-level verbs: {missing:?}; add them to the Grammar table"
-        );
+    fn every_visible_top_level_verb_is_documented_in_both_cli_pages() {
+        for (path, doc) in [("docs/cli.md", CLI_DOC), ("docs/help/cli.md", HELP_DOC)] {
+            let missing: Vec<String> = visible_top_level_verbs()
+                .into_iter()
+                .filter(|verb| !documented(doc, verb))
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "{path} does not mention these top-level verbs: {missing:?}; add them to the Grammar table"
+            );
+        }
     }
 
     #[test]

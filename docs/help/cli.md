@@ -56,14 +56,12 @@ programs grouping repos):
 
 | Group         | Commands                                                                                                                                      |
 | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| Project       | `wt list/new/rm/prune/diff/disk/clean` · `repo list/recent` · `open <repo>` · `map` · `land` · `integrate` · `merge` · `dispatch` · `release` |
-| Program       | `program list/create/rename/rm/assign` · `wt new --program`                                                                                   |
-| Forge         | `pr` · `issue` · `ci` · `kaneo`                                                                                                               |
-| Automation    | `autopilot status [--repo PATH] [--json]`                                                                                                     |
-| Environments  | `env` · `zone` · `host` · `placement` · `fleet` · `job run` · `job route` · `job match` · `debug` · `mcp` · `plugin`                          |
-| Session       | `session list\|open\|snapshot\|attach\|wait\|search` · `notify` · `logs` · `share` · `forward`                                                |
-| Control plane | `serve` · `session` · `events` · `attach` · `pair` · `api`                                                                                    |
-| Meta          | `config` · `keys` · `theme` · `doctor` · `usage [--json] [--tokens]` · `db` · `setup` · `completions`                                         |
+| Project       | `wt list\|new\|rm\|folder\|reopen\|prune\|diff\|disk\|clean` · `repo list\|recent\|trust\|provenance\|forget` · `program list\|create\|rename\|rm\|assign` · `open` · `info` · `map` · `land` · `integrate` · `merge` · `release` · `search` |
+| Forge         | `pr` · `issue` · `dispatch` · `supervise` · `kaneo` · `ci` · `autopilot`                                                                                         |
+| Environments  | `env list\|show\|status\|set\|clear\|up\|down\|forward\|provision\|deprovision\|snapshot\|snapshots\|restore\|image-bake\|create\|rm\|test\|pull\|reap\|adopt\|sync-retry\|pool-fill` · `zone` · `host` · `placement` · `fleet` · `job` · `sandbox` · `debug` · `mcp` · `plugin` |
+| Session       | `session move\|list\|search\|open\|fork\|close\|send\|snapshot\|attach\|wait\|split\|record\|leases` · `notify` · `automations` · `lead` · `inbox` · `logs` · `share` · `forward` · `sandbox-argv` · `events` |
+| Control plane | `serve` · `session` · `attach` · `pair` · `api list\|coverage\|schema\|call` · `proxy` · `agent list\|backends\|sessions\|run\|result` |
+| Meta          | `instance env\|exec` · `voice setup\|status\|model list\|model pull\|model rm` · `config` · `secret` · `keys` · `theme` · `skills` · `doctor` · `usage` · `db` · `setup` · `completions` |
 
 ### Subcommand reference
 
@@ -79,7 +77,11 @@ below do not cover in detail:
 | `kaneo login` · `logout` · `status`                                          | Sign in to a Kaneo instance, forget the token, show what is resolved                              |
 | `kaneo projects` · `board` · `create` · `comment` · `label` · `move`         | Work with Kaneo projects and tasks                                                                |
 | `env test` · `env snapshots` · `env clear`                                   | Check a provider env's token; list its checkpoints; clear a worktree's env selection              |
+| `env status [--watch [--interval SECS]] [--json]`                            | Report live sandbox health; optionally refresh and print restart/OOM events                       |
 | `env forward <local:remote>` · `env image-bake`                              | Forward a port from a k8s env; bake a reusable VPS base image                                     |
+| `env list` · `show` · `status` · `set` · `up` · `down`                       | List and resolve environments; inspect health; select an env; bring it up or down                |
+| `env provision` · `deprovision` · `snapshot` · `restore`                     | Create or destroy managed sandboxes; create and restore checkpoints                              |
+| `env create` · `rm` · `pull` · `reap` · `adopt` · `sync-retry` · `pool-fill` | Configure envs, fetch sandbox commits, reconcile inventory, and retry/fill provider work          |
 | `host status` · `probe` · `provision` · `drain` · `rm-cache`                 | Inspect, re-probe, provision, drain or forget a `[host.<name>]` machine                           |
 | `placement explain` · `events` · `budget`                                    | Why the last spawn landed where it did; recent decisions; spend scopes and caps                   |
 | `zone list` · `rename` · `rm [--force]`                                      | Manage zones                                                                                      |
@@ -89,11 +91,14 @@ below do not cover in detail:
 | `logs count`                                                                 | Count log lines, optionally filtered                                                              |
 | `secret audit` · `secret rm`                                                 | List configured secret refs with their last outcome (never values); remove a stored secret        |
 | `session leases` · `session split` · `session search <query>`                | Show relay leases, open a sibling pane, or search daemon terminal history                         |
+| `session move` · `list` · `open` · `fork` · `close` · `send` · `snapshot` · `attach` · `wait` · `record` | Move session state; inspect, launch, control, record, or wait on daemon sessions |
 | `agent sessions`                                                             | List discovered coding-agent sessions                                                             |
+| `agent list` · `backends` · `run` · `result`                                 | Inspect configured agents, spawn a headless run, or inspect its result                            |
 | `merge conflicts`                                                            | Classify queue conflicts and print a reconcile draft                                              |
 | `supervise validations`                                                      | Show the validation runs recorded for a lane                                                      |
 | `config schema`                                                              | Print the JSON schema for editor autocomplete                                                     |
 | `api coverage`                                                               | Show the capability coverage ledger                                                               |
+| `api list [--json]` · `coverage [--json]` · `schema` · `call <cap> [--params JSON]` | List capabilities, print coverage/schema, or call a routed capability                         |
 
 Global flags everywhere: `--config`, `--log-level`, `--set key=value`
 (repeatable), and `--profile <name>`.
@@ -870,7 +875,8 @@ repeatable `--var KEY=VALUE` bindings. `--agent` accepts an `[[agents]]` or
 `[[tools]]` name, or a bare harness id when no entry has that name. Use
 `--backend <name>` to pin a configured backend, `--env <ENV>` to pin the
 worktree to an environment for this run, and `--track <ISSUE>` to record the
-run in the dispatch roster under an issue id.
+run in the dispatch roster under an issue id. `--account <name>` qualifies the
+tracked identity with a configured tracker account and requires `--track`.
 
 Add `--wait` to block for completion and print the output tail. The default
 wait limit is 3600 seconds; `--timeout <SECS>` changes it. A timeout leaves
