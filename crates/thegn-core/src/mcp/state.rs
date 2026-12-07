@@ -1596,6 +1596,7 @@ pub const MCP_STATE_CAPS: &[&str] = &[
 /// Arguments have already passed [`validate_args`] against the tool's
 /// declared [`ArgSpec`]s by the time this is called.
 pub type FetchFn<'a> = dyn Fn(&str, &Value) -> Result<Value, String> + 'a;
+pub type TypedFetchFn<'a> = dyn Fn(&str, &Value) -> Result<Value, (i32, String)> + 'a;
 
 /// Maximum encoded state payload returned through one MCP tool call.
 pub const MAX_STATE_RESULT_BYTES: usize = 64 * 1024;
@@ -1608,6 +1609,7 @@ pub struct StateRouter<'a> {
     /// tool-specific interlock, e.g. `--allow-session-input`).
     allowed: Vec<&'static str>,
     fetch: Box<FetchFn<'a>>,
+    typed_fetch: Option<Box<TypedFetchFn<'a>>>,
     /// Self-asserted caller label (`THEGN_CALLER`), audit-only: it is logged
     /// on every mutating call and never used for authorization.
     caller: Option<String>,
@@ -1623,6 +1625,21 @@ impl<'a> StateRouter<'a> {
         Self {
             allowed,
             fetch: Box::new(fetch),
+            typed_fetch: None,
+            caller: None,
+            worktree_scope: None,
+        }
+    }
+
+    /// Construct a router whose host fetch can preserve JSON-RPC error codes.
+    pub fn new_with_error_codes(
+        allowed: Vec<&'static str>,
+        fetch: impl Fn(&str, &Value) -> Result<Value, (i32, String)> + 'a,
+    ) -> Self {
+        Self {
+            allowed,
+            fetch: Box::new(|_, _| Err("typed fetch is not installed".to_string())),
+            typed_fetch: Some(Box::new(fetch)),
             caller: None,
             worktree_scope: None,
         }
@@ -1690,7 +1707,11 @@ impl<'a> StateRouter<'a> {
         {
             return Some(Err((-32602, msg)));
         }
-        if spec.cap != "worktrees.list"
+        // The startup worktree is a boundary for observation. Writes such as
+        // `sessions.open` and Lead dispatches remain subject to daemon auth,
+        // which can authorize a different target worktree.
+        let mutating = lookup(spec.cap).is_some_and(|c| scope_of(c) != Scope::Read);
+        if !mutating
             && let (Some(scope), Some(target)) = (
                 self.worktree_scope.as_deref(),
                 args.get("worktree").and_then(Value::as_str),
@@ -1702,7 +1723,8 @@ impl<'a> StateRouter<'a> {
                 format!("tool `{name}` is scoped to worktree `{scope}`"),
             )));
         }
-        if self.worktree_scope.is_some()
+        if !mutating
+            && self.worktree_scope.is_some()
             && spec.cap == "sessions.search"
             && args.get("scope").and_then(Value::as_str) == Some("workspace")
         {
@@ -1711,7 +1733,6 @@ impl<'a> StateRouter<'a> {
                 format!("tool `{name}` is scoped to the server's worktree"),
             )));
         }
-        let mutating = lookup(spec.cap).is_some_and(|c| scope_of(c) != Scope::Read);
         if mutating {
             tracing::info!(
                 target: "thegn::mcp",
@@ -1721,7 +1742,11 @@ impl<'a> StateRouter<'a> {
                 "mcp tool call",
             );
         }
-        let result = (self.fetch)(spec.cap, args);
+        let result = self
+            .typed_fetch
+            .as_ref()
+            .map(|fetch| fetch(spec.cap, args))
+            .unwrap_or_else(|| (self.fetch)(spec.cap, args).map_err(|error| (-32000, error)));
         if mutating {
             match &result {
                 Ok(_) => tracing::info!(
@@ -1734,7 +1759,7 @@ impl<'a> StateRouter<'a> {
                     target: "thegn::mcp",
                     cap = spec.cap,
                     caller = self.caller(),
-                    error = %e,
+                    error = ?e,
                     "mcp tool call failed"
                 ),
             }
@@ -1744,52 +1769,68 @@ impl<'a> StateRouter<'a> {
                 crate::redact::redact_json(&mut v);
                 let encoded = super::docs::pretty(&v);
                 let text = if encoded.len() > MAX_STATE_RESULT_BYTES {
-                    let mut clipped = v;
-                    loop {
-                        let bounded = json!({ "truncated": true, "data": clipped });
-                        let text = super::docs::pretty(&bounded);
-                        if text.len() <= MAX_STATE_RESULT_BYTES {
-                            break text;
-                        }
-                        clipped = bounded["data"].clone();
-                        if !shrink_result(&mut clipped) {
-                            clipped = Value::Null;
-                        }
-                    }
+                    truncate_result(&mut v)
                 } else {
                     encoded
                 };
                 Ok(super::docs::text_result(text))
             }
-            Err(msg) => Err((-32000, msg)),
+            Err(error) => Err(error),
         })
     }
 }
 
 /// Drop part of a large payload while keeping it valid JSON and observable.
+fn truncate_result(value: &mut Value) -> String {
+    if let Value::Object(map) = value {
+        map.insert("truncated".into(), Value::Bool(true));
+    }
+    loop {
+        let text = super::docs::pretty(value);
+        if text.len() <= MAX_STATE_RESULT_BYTES {
+            return text;
+        }
+        if !shrink_result(value) {
+            return super::docs::pretty(&json!({ "truncated": true, "data": null }));
+        }
+    }
+}
+
+/// Remove complete rows in batches so large rosters do not require one full
+/// serialization per row. Strings are shortened only as a fallback.
 fn shrink_result(value: &mut Value) -> bool {
     match value {
         Value::Object(map) => {
-            if let Some((_, child)) = map.iter_mut().next_back()
-                && shrink_result(child)
-            {
-                return true;
+            for child in map.values_mut() {
+                if shrink_result(child) {
+                    return true;
+                }
             }
             if let Some(key) = map.keys().next_back().cloned() {
+                if key == "truncated" {
+                    return false;
+                }
                 map.remove(&key);
                 return true;
             }
             false
         }
         Value::Array(items) => {
-            if let Some(child) = items.last_mut()
-                && shrink_result(child)
-            {
+            if items.len() > 1 {
+                items.truncate(items.len().div_ceil(2));
                 return true;
             }
             items.pop().is_some()
         }
         Value::String(text) if !text.is_empty() => {
+            if text.len() % 4 == 0
+                && text
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+            {
+                text.truncate((text.len() / 2 / 4) * 4);
+                return true;
+            }
             let mut end = text.len() / 2;
             while !text.is_char_boundary(end) {
                 end -= 1;
@@ -3229,6 +3270,13 @@ mod tests {
             .expect("known tool")
             .unwrap_err();
         assert_eq!(denied.0, -32001);
+
+        let write = StateRouter::new(vec!["sessions.open"], |_, args| Ok(args.clone()))
+            .with_worktree_scope(Some("/repo/current".to_string()));
+        assert!(write
+            .call("sessions_open", &json!({ "worktree": "/repo/other" }))
+            .expect("known write tool")
+            .is_ok(), "the server scope is a read boundary and does not veto daemon-authorized writes");
         assert!(denied.1.contains("/repo/current"));
 
         let allowed = router
@@ -3270,16 +3318,37 @@ mod tests {
 
     #[test]
     fn mcp_truncation_flagged() {
-        let router = StateRouter::new(vec!["me"], |_, _| {
-            Ok(json!({ "large": "x".repeat(MAX_STATE_RESULT_BYTES + 1) }))
+        let router = StateRouter::new(vec!["sessions.list"], |_, _| {
+            Ok(json!({
+                "sessions": (0..5000).map(|i| json!({"id": i, "worktree": "/repo/current"})).collect::<Vec<_>>(),
+                "ansi_b64": "YWJj".repeat(20_000),
+            }))
         });
-        let response = router.call("me", &json!({})).unwrap().unwrap();
+        let response = router.call("sessions_list", &json!({})).unwrap().unwrap();
         let text = response["content"][0]["text"].as_str().unwrap();
         let payload: Value =
             serde_json::from_str(text).expect("truncation response remains valid JSON");
         assert_eq!(payload["truncated"], true);
-        assert!(payload["data"]["large"].as_str().unwrap().len() < MAX_STATE_RESULT_BYTES);
+        assert!(payload["sessions"].is_array());
+        assert_eq!(payload["sessions"][0]["id"], 0);
+        assert_eq!(payload["sessions"][0]["worktree"], "/repo/current");
+        assert!(payload.get("data").is_none());
+        assert!(payload["ansi_b64"].is_string());
+        use base64::Engine as _;
+        assert!(base64::engine::general_purpose::STANDARD
+            .decode(payload["ansi_b64"].as_str().unwrap())
+            .is_ok());
         assert!(text.len() <= MAX_STATE_RESULT_BYTES);
+
+        let small = StateRouter::new(vec!["sessions.list"], |_, _| {
+            Ok(json!({ "sessions": [{"id":"s1", "worktree":"/repo/current"}], "ansi_b64":"YWJj" }))
+        });
+        let reply = small.call("sessions_list", &json!({})).unwrap().unwrap();
+        let text = reply["content"][0]["text"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(text).unwrap();
+        assert!(payload.get("truncated").is_none());
+        assert!(payload["sessions"].is_array());
+        assert!(payload["ansi_b64"].is_string());
     }
 
     #[test]
@@ -3290,6 +3359,21 @@ mod tests {
         let (code, msg) = r.call("me", &json!({})).unwrap().unwrap_err();
         assert_eq!(code, -32000);
         assert!(msg.contains("daemon not reachable"), "{msg}");
+    }
+
+    #[test]
+    fn call_preserves_typed_fetch_error_codes() {
+        for (expected, message) in [(-32004, "session missing"), (-32003, "daemon unavailable")] {
+            let router = StateRouter::new_with_error_codes(vec!["sessions.snapshot"], move |_, _| {
+                Err((expected, message.to_string()))
+            });
+            let (code, actual) = router
+                .call("sessions_snapshot", &json!({ "session": "s1" }))
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(code, expected);
+            assert_eq!(actual, message);
+        }
     }
 
     #[test]
