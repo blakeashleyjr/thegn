@@ -998,12 +998,37 @@ pub fn add_checked_with_state(
         // a remote credential helper would otherwise prompt for input.
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
-        .args(["worktree", "add", "--quiet", "-b", branch])
+        // Register the worktree and create its branch under the repository
+        // lock, but defer materializing its files until after releasing it.
+        // Checkout time scales with the repository size and does not mutate
+        // shared refs, so it must not serialize otherwise independent creates.
+        .args(["worktree", "add", "--quiet", "--no-checkout", "-b", branch])
         .arg(path)
         .arg(base)
         .output();
     match out {
-        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) if o.status.success() => {
+            drop(_lock);
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            match crate::git_run::git_run_fenced(
+                path,
+                &["reset", "--hard"],
+                &crate::git_run::GitPolicy::read(worktree_git_deadline()),
+                &cancel,
+            ) {
+                outcome if outcome.is_success() => Ok(()),
+                outcome => Err(AddError {
+                    message: format!(
+                        "git worktree checkout failed (branch={branch} base={base}): {outcome}"
+                    ),
+                    branch_created: !branch_preexisted,
+                    destination_preexisted: false,
+                    lock_unavailable: false,
+                    rename_journal_pending: false,
+                    branch_probe_failed: false,
+                }),
+            }
+        }
         Ok(o) => {
             let stderr = String::from_utf8_lossy(&o.stderr);
             Err(AddError {
@@ -2117,6 +2142,72 @@ mod tests {
         assert!(error.message.contains("timed out"), "{}", error.message);
         assert!(!path.exists());
         assert!(!branch_exists(&repo, "timeout-add"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_releases_the_repository_lock_before_checkout_materialization() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+
+        let marker = scratch.path().join("smudge-started");
+        assert!(util::git_cmd(&repo)
+            .args(["config", "filter.slow.smudge"])
+            .arg(format!("touch {}; sleep 3; cat", marker.display()))
+            .status()
+            .unwrap()
+            .success());
+        assert!(util::git_cmd(&repo)
+            .args(["config", "filter.slow.clean", "cat"])
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(repo.join(".gitattributes"), "slow.txt filter=slow\n").unwrap();
+        std::fs::write(repo.join("slow.txt"), "checkout payload\n").unwrap();
+        assert!(util::git_cmd(&repo)
+            .args(["add", ".gitattributes", "slow.txt"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(util::git_cmd(&repo)
+            .args(["commit", "-q", "-m", "add filtered file"])
+            .status()
+            .unwrap()
+            .success());
+
+        let cfg = scratch_cfg(&repo);
+        let path = repo.join(".wt-materialize-outside-lock");
+        let worker_repo = repo.clone();
+        let worker_path = path.clone();
+        let worker_cfg = cfg.clone();
+        let worker = std::thread::spawn(move || {
+            add_checked_with_state(
+                &worker_repo,
+                "materialize-outside-lock",
+                "main",
+                &worker_path,
+                &worker_cfg,
+            )
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(marker.exists(), "the delayed checkout filter did not start");
+        let lock = util::try_lock_git_mutations_within(&repo, Duration::from_millis(500))
+            .expect("another repository mutation must proceed during checkout materialization");
+        drop(lock);
+        worker
+            .join()
+            .unwrap()
+            .expect("worktree creation must finish after its checkout filter");
+        assert_eq!(
+            std::fs::read_to_string(path.join("slow.txt")).unwrap(),
+            "checkout payload\n"
+        );
     }
 
     #[test]
