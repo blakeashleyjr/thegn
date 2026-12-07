@@ -17,7 +17,8 @@ The full workspace renderer SHALL show a clipped `Terminal too small` message
 when the terminal is narrower than 20 columns or shorter than 5 rows. At or
 above those dimensions, full-frame layout SHALL keep every chrome and pane
 rectangle within the terminal bounds, and text clipping SHALL preserve whole
-wide glyphs.
+wide glyphs. A pane's inset content rectangle SHALL remain within its frame,
+including when pane padding collapses the content to zero width.
 
 #### Scenario: Terminal is below the minimum frame size
 

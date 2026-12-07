@@ -3822,10 +3822,7 @@ pub fn render_tab<'a>(
     let cols = chrome.masthead.cols;
     let rows = chrome.statusbar.y.saturating_add(chrome.statusbar.rows);
     if cols < crate::layout::MIN_TERMINAL_COLS || rows < crate::layout::MIN_TERMINAL_ROWS {
-        clear_frame(surface);
-        let message = "Terminal too small";
-        let y = rows.saturating_sub(1) / 2;
-        draw_text(surface, 0, y, message, col(S::Text), col(S::Bg0), cols);
+        render_too_small_frame(surface, cols, rows);
         return;
     }
     render_panes(
@@ -3839,6 +3836,21 @@ pub fn render_tab<'a>(
         relaunch_of,
     );
     draw_chrome(surface, chrome, model, panel_ui);
+}
+
+/// Clear and draw the clipped minimum-size fallback in the host's shared frame.
+pub(crate) fn render_too_small_frame(surface: &mut Surface, cols: usize, rows: usize) {
+    clear_frame(surface);
+    let y = rows.saturating_sub(1) / 2;
+    draw_text(
+        surface,
+        0,
+        y,
+        "Terminal too small",
+        col(S::Text),
+        col(S::Bg0),
+        cols,
+    );
 }
 
 #[cfg(test)]
