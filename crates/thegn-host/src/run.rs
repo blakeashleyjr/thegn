@@ -20671,8 +20671,11 @@ async fn event_loop<T: Terminal>(
                 }
                 // The help overlay is modal: it owns every key while open.
                 if let Some(h) = help_overlay.as_mut() {
-                    match h.handle_key(&k.key, k.modifiers) {
-                        crate::help::HelpOutcome::Close => help_overlay = None,
+                    let outcome = h.handle_key(&k.key, k.modifiers);
+                    match outcome {
+                        crate::help::HelpOutcome::Close => {
+                            crate::handlers::overlay::dismiss(&mut help_overlay, &mut dirty);
+                        }
                         // `o`: dock the current page into the panel's Help
                         // section (same shape as OpenMergeQueueSection).
                         crate::help::HelpOutcome::OpenInPanel => {
@@ -22314,7 +22317,8 @@ async fn event_loop<T: Terminal>(
                             return Ok(());
                         }
                     }
-                    match m.handle_key(&k.key, k.modifiers) {
+                    let outcome = m.handle_key(&k.key, k.modifiers);
+                    match outcome {
                         menu::MenuOutcome::Pending => {}
                         menu::MenuOutcome::Cancel => {
                             // Dismissing the first-launch keymap picker (item
@@ -22352,7 +22356,7 @@ async fn event_loop<T: Terminal>(
                                 prewarm_failed.remove(&(target.group.clone(), target.tab));
                                 model.status = "Retrying environment bring-up…".into();
                             }
-                            active_menu = None;
+                            crate::handlers::overlay::dismiss(&mut active_menu, &mut dirty);
                             if let Some(v) = pr_view.as_mut() {
                                 v.pending_handoff = None;
                             }
@@ -23618,7 +23622,7 @@ async fn event_loop<T: Terminal>(
                 if let Some(o) = search_replace.as_mut() {
                     match o.handle_key(&k.key, k.modifiers) {
                         crate::search_overlay::Outcome::Close => {
-                            search_replace = None;
+                            crate::handlers::overlay::dismiss(&mut search_replace, &mut dirty);
                         }
                         crate::search_overlay::Outcome::Apply => {
                             if o.is_structural() {
@@ -23686,9 +23690,8 @@ async fn event_loop<T: Terminal>(
                     if drawer_picker {
                         match k.key {
                             KeyCode::Escape => {
-                                palette = None;
+                                crate::handlers::overlay::dismiss(&mut palette, &mut dirty);
                                 drawer_picker = false;
-                                dirty = true;
                                 continue;
                             }
                             KeyCode::Enter => {
@@ -23757,12 +23760,13 @@ async fn event_loop<T: Terminal>(
                         continue;
                     }
                     if session_cancel_key(p, &k.key, k.modifiers) {
-                        palette = None;
-                        dirty = true;
+                        crate::handlers::overlay::dismiss(&mut palette, &mut dirty);
                         continue;
                     }
                     match k.key {
-                        KeyCode::Escape => palette = None,
+                        KeyCode::Escape => {
+                            crate::handlers::overlay::dismiss(&mut palette, &mut dirty);
+                        }
                         KeyCode::Tab => {
                             let (mode, query) = p.cycle_mode();
                             drop(query);
