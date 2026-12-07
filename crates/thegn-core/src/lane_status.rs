@@ -86,14 +86,15 @@ pub fn lane_status(rows: &[LaneRow], now_ms: i64) -> StatusReport {
     let lanes = rows
         .iter()
         .map(|row| {
-            match row.state.as_str() {
-                "queued" => counts.queued += 1,
-                "running" => counts.running += 1,
-                "done" => counts.done += 1,
-                "failed" => counts.failed += 1,
-                "rejected" => counts.rejected += 1,
-                "interrupted" => counts.interrupted += 1,
-                _ => {}
+            if let Some(state) = crate::lanes::LaneState::parse(&row.state) {
+                match state {
+                    crate::lanes::LaneState::Queued => counts.queued += 1,
+                    crate::lanes::LaneState::Running => counts.running += 1,
+                    crate::lanes::LaneState::Done => counts.done += 1,
+                    crate::lanes::LaneState::Failed => counts.failed += 1,
+                    crate::lanes::LaneState::Rejected => counts.rejected += 1,
+                    crate::lanes::LaneState::Interrupted => counts.interrupted += 1,
+                }
             }
             StatusLane {
                 id: row.id,

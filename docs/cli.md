@@ -377,11 +377,15 @@ warning that names this verb.
 and their worktree ownership. Not-running rows are hidden by default; `--all`
 includes them, and the default output reports the number hidden.
 
-`thegn fleet lanes status [--queue <name>] [--json]` reports counts and one row
-per durable lane attempt. JSON uses schema version 1 with `generated_ms`,
-state counts, and lane rows; projections that need a runner, verdict, verifier,
-or builder are omitted when unavailable. Human rows are capped at 120 display
-columns.
+## Fleet lane status
+
+`thegn fleet lanes status [--queue <name>] [--json] [--watch]` reports counts
+and one row per durable lane attempt. `--watch` refreshes the read-only
+snapshot every second and prints when durable rows change. JSON uses schema
+version 1 with the keys `schema`, `generated_ms`, `counts`, and `lanes`; each
+lane has `id`, `queue`, `issue`, `state`, and optional `model`, `reviewer`,
+`commits_ahead`, `verdict`, `verify`, `landed`, and `report_line`. Unavailable
+projections are omitted. Human rows are capped at 120 display columns.
 
 ## Inspecting a sprite (`fleet inspect`)
 

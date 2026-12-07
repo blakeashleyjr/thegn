@@ -1,7 +1,9 @@
 - [x] Aggregate durable lane rows into a schema-versioned core report.
 - [x] Add the `fleet lanes status` human and JSON command.
 - [x] Document the report shape and graceful omission of unavailable fields.
-- [ ] Add read-only control API and MCP projections.
-- [ ] Add job failure log parsing and `job failures` command.
+- [ ] Add read-only `lanes.status` control API and MCP projections.
+- [x] Add the pure bounded job failure log parser and fixtures.
+- [ ] Wire the `job failures ID` command to durable job state (THE-2966).
 - [ ] Add verdict and verification columns to the pipeline board.
-- [ ] Add builder and gate projections, plus watch mode.
+- [x] Add read-only watch mode for durable lane rows.
+- [ ] Add builder and gate projections.
