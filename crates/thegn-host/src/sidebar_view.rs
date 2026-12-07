@@ -3103,6 +3103,63 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_row_at_matches_painted_rows_after_scroll() {
+        use crate::sidebar::SidebarRow;
+
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 24,
+            rows: 5,
+        };
+        let mut model = FrameModel {
+            sidebar_rows: (0..8)
+                .map(|index| {
+                    SidebarRow::base(RowKind::Worktree, 0, format!("item-{index}"), "example")
+                })
+                .collect(),
+            ..FrameModel::default()
+        };
+
+        for scroll in [0, 3] {
+            model.sidebar_scroll = scroll;
+            let mut surface = Surface::new(rect.cols, rect.rows);
+            draw_sidebar(&mut surface, rect, &model);
+            let painted = surface.screen_chars_to_string();
+            let hits = hit_rows(&model, rect);
+            assert!(!hits.is_empty(), "scroll={scroll} paints sidebar rows");
+            for hit in &hits {
+                let label = &model.sidebar_rows[hit.visible_index].label;
+                let painted_row = painted.lines().nth(hit.y).unwrap_or_default();
+                assert!(
+                    painted_row.contains(label),
+                    "hit row {hit:?} should paint {label:?}: {painted_row:?}"
+                );
+                for y in hit.y..hit.y + hit.height {
+                    assert_eq!(
+                        row_at(&hits, y).map(|row| row.visible_index),
+                        Some(hit.visible_index)
+                    );
+                }
+            }
+            assert!(
+                row_at(&hits, rect.y + rect.rows).is_none(),
+                "below the painted rect"
+            );
+        }
+
+        model.sidebar_scroll = 0;
+        let top = hit_rows(&model, rect);
+        model.sidebar_scroll = 3;
+        let scrolled = hit_rows(&model, rect);
+        assert_ne!(
+            top.first().map(|hit| hit.visible_index),
+            scrolled.first().map(|hit| hit.visible_index),
+            "scrolling rebuilds the visible hit rows"
+        );
+    }
+
+    #[test]
     fn row_at_clamped_matches_row_at_inside_the_rows() {
         // Same fixture: row 0 spans y=2..3, row 1 is y=4. Over a painted row the
         // clamp must not perturb the resolution the strict test already gives.

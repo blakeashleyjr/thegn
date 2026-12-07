@@ -1992,6 +1992,94 @@ fn center_tabs_show_worktree_label_and_chips() {
 }
 
 #[test]
+fn tab_strip_click_each_cell_hits_its_tab() {
+    let model = FrameModel {
+        tabs: vec!["editor".into(), "shell".into(), "logs".into()],
+        active_tab: 1,
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 1,
+        cols: 80,
+        rows: 1,
+    };
+    let mut surface = Surface::new(strip.cols, strip.y + strip.rows);
+    draw_center_tabs(&mut surface, strip, &model);
+    let painted = lines(&surface).remove(strip.y);
+    let chips = strip_chip_layout(&model, strip);
+    let spans = strip_chip_spans(&model, strip);
+
+    for chip in chips.iter().filter(|chip| chip.tab_index.is_some()) {
+        let index = chip.tab_index.unwrap();
+        let painted_cells: String = painted
+            .chars()
+            .skip(chip.x)
+            .take(chip.width)
+            .collect();
+        assert_eq!(painted_cells, format!(" {} ", chip.text));
+        for x in chip.x..chip.x + chip.width {
+            assert_eq!(center_tab_hit(&model, strip, x), Some(index), "x={x}");
+            assert_eq!(
+                center_tab_action(&model, strip, x, strip.y),
+                Some(crate::element::ElementAction::SelectTab(index)),
+                "painted tab action at x={x}"
+            );
+        }
+    }
+    assert_eq!(spans.len(), model.tabs.len());
+    assert_eq!(center_tab_hit(&model, strip, 0), None, "worktree label");
+    assert_eq!(center_tab_action(&model, strip, 0, strip.y), None);
+    assert_eq!(center_tab_hit(&model, strip, strip.cols), None, "outside strip");
+    assert_eq!(center_tab_action(&model, strip, strip.cols, strip.y), None);
+}
+
+#[test]
+fn hit_table_rebuilt_after_resize() {
+    let model = FrameModel {
+        tabs: vec!["a-very-long-tab-title".into(), "another-long-tab-title".into()],
+        active_tab: 0,
+        ..Default::default()
+    };
+    let wide = layout::compute(80, 24, false, false);
+    let narrow = layout::compute(20, 24, false, false);
+    assert_ne!(wide.center_tabs.cols, narrow.center_tabs.cols);
+
+    for strip in [wide.center_tabs, narrow.center_tabs] {
+        let mut surface = Surface::new(strip.x + strip.cols, strip.y + strip.rows);
+        draw_center_tabs(&mut surface, strip, &model);
+        let painted = surface.screen_chars_to_string();
+        let chips = strip_chip_layout(&model, strip);
+        let spans = strip_chip_spans(&model, strip);
+        assert_eq!(
+            spans.len(),
+            chips.iter().filter(|chip| chip.tab_index.is_some()).count()
+        );
+        for chip in chips.iter().filter(|chip| chip.tab_index.is_some()) {
+            let index = chip.tab_index.unwrap();
+            for x in chip.x..chip.x + chip.width {
+                assert_eq!(center_tab_hit(&model, strip, x), Some(index), "x={x}");
+                assert_eq!(
+                    center_tab_action(&model, strip, x, strip.y),
+                    Some(crate::element::ElementAction::SelectTab(index)),
+                    "resized tab action at x={x}"
+                );
+            }
+            assert!(
+                painted.lines().nth(strip.y).unwrap_or_default().contains(&chip.text),
+                "resized paint includes {:?}",
+                chip.text
+            );
+        }
+        assert_eq!(
+            center_tab_hit(&model, strip, strip.x + strip.cols),
+            None,
+            "the rebuilt hit geometry excludes cells beyond the resized strip"
+        );
+    }
+}
+
+#[test]
 fn tab_layout_keeps_full_titles_when_everything_fits() {
     let titles = vec!["editor".into(), "shell".into()];
     let chips = layout_tab_chips(&titles, 0, 17);
@@ -5363,17 +5451,19 @@ fn panel_width_chip_click_expands_and_tab_click_stays_a_tab() {
         .iter()
         .find(|c| c.row == 0)
         .expect("the tab row carries the width chip");
-    for x in [chip.cols.start, chip.cols.end - 1] {
+    for x in chip.cols.start..chip.cols.end {
         assert_eq!(
             panel_hit_at(&model, &ui, rect, rect.x + x, rect.y),
             Some(PanelHit::Expand)
         );
         assert_eq!(panel_tab_hit(&model, &ui, rect, rect.x + x, rect.y), None);
     }
-    let (tab_cols, tab) = frame.tab_spans[1].clone();
-    let x = rect.x + tab_cols.start;
-    assert_eq!(panel_hit_at(&model, &ui, rect, x, rect.y), None);
-    assert_eq!(panel_tab_hit(&model, &ui, rect, x, rect.y), Some(tab));
+    for (tab_cols, tab) in &frame.tab_spans {
+        for x in tab_cols.start..tab_cols.end {
+            assert_eq!(panel_hit_at(&model, &ui, rect, rect.x + x, rect.y), None);
+            assert_eq!(panel_tab_hit(&model, &ui, rect, rect.x + x, rect.y), Some(*tab));
+        }
+    }
 }
 
 #[test]

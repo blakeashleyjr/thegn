@@ -2202,7 +2202,7 @@ mod tests {
             )
         };
 
-        for mx in [cx, cx + ccols - 1] {
+        for mx in cx..cx + ccols {
             assert!(
                 matches!(
                     press(&mut model, mx, rect.y),
