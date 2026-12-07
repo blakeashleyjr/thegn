@@ -3819,6 +3819,15 @@ pub fn render_tab<'a>(
     title_of: &dyn Fn(crate::center::PaneId) -> String,
     relaunch_of: &dyn Fn(crate::center::PaneId) -> Option<String>,
 ) {
+    let cols = chrome.masthead.cols;
+    let rows = chrome.statusbar.y.saturating_add(chrome.statusbar.rows);
+    if cols < crate::layout::MIN_TERMINAL_COLS || rows < crate::layout::MIN_TERMINAL_ROWS {
+        clear_frame(surface);
+        let message = "Terminal too small";
+        let y = rows.saturating_sub(1) / 2;
+        draw_text(surface, 0, y, message, col(S::Text), col(S::Bg0), cols);
+        return;
+    }
     render_panes(
         surface,
         chrome,

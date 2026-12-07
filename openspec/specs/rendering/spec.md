@@ -11,6 +11,26 @@ gate.
 
 ## Requirements
 
+### Requirement: Tiny terminal frame feedback
+
+The full workspace renderer SHALL show a clipped `Terminal too small` message
+when the terminal is narrower than 20 columns or shorter than 5 rows. At or
+above those dimensions, full-frame layout SHALL keep every chrome and pane
+rectangle within the terminal bounds, and text clipping SHALL preserve whole
+wide glyphs.
+
+#### Scenario: Terminal is below the minimum frame size
+
+- **WHEN** a full frame is rendered below 20 columns or 5 rows
+- **THEN** the frame shows the clipped minimum-size message without attempting
+  to render the workspace chrome or panes
+
+#### Scenario: Large terminal frame stays within bounds
+
+- **WHEN** a full frame is laid out at a common large terminal size
+- **THEN** every chrome and pane rectangle remains within the terminal and text
+  clipping does not split wide glyphs
+
 ### Requirement: Text cell measurement is shared UI-core data
 
 Text layout used by chrome builders and fitters SHALL measure plain text with

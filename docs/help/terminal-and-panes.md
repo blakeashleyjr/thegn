@@ -67,6 +67,9 @@ actions:
 The center is a real terminal multiplexer: each worktree tab holds a tree
 of PTY panes.
 
+Below 20 columns or 5 rows, the workspace pauses its normal frame and shows a
+`Terminal too small` message until the terminal is resized.
+
 ## Tabs
 
 When a tab still has its default number, its chip shows the focused pane's
