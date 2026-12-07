@@ -150,6 +150,26 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
   `ssh`, and the harness runs its remote commands through that environment's
   configured SSH target without treating it as a provider-ledger sandbox
 
+### Requirement: TUI parity probe reports skipped runs consistently
+
+The remote TUI parity probe SHALL retain JSON status `SKIP` when no known shell
+prompt appears before its deadline or when the prompt appears but the ready
+command does not run. By default, `SKIP` SHALL exit successfully. With
+`--require-prompt`, every `SKIP` SHALL exit nonzero. The JSON status SHALL
+remain `SKIP` in both modes. `PASS` SHALL exit successfully and `FAIL` SHALL
+exit nonzero.
+
+#### Scenario: A no-prompt run is optional by default
+
+- **WHEN** the probe times out before a known shell prompt appears
+- **THEN** its JSON status is `SKIP` and its exit code is zero
+
+#### Scenario: Strict mode rejects every skipped run
+
+- **WHEN** `--require-prompt` is enabled and the probe reports `SKIP`, either
+  because no prompt appeared or because the ready command did not run
+- **THEN** its JSON status remains `SKIP` and its exit code is nonzero
+
 #### Scenario: Chain without host refuses
 
 - **WHEN** no backend is runnable and the configured `backend_chain` does not name `host`

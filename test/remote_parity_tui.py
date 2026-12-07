@@ -583,7 +583,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--require-prompt",
         action="store_true",
-        help="exit nonzero when no shell prompt appears and the probe reports SKIP",
+        help="exit nonzero for every SKIP (no shell prompt or ready command not run)",
     )
     args = parser.parse_args(argv)
 

@@ -52,14 +52,16 @@ class RemoteParityTuiTests(unittest.TestCase):
     def test_first_run_screen_dismissed(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             fixture = Path(directory) / "first-run-tui"
+            started = Path(directory) / "started"
             fixture.write_text(
                 "#!/bin/sh\n"
+                'printf started >"$RP_TUI_TEST_STARTED"\n'
                 'if [ "$THEGN_SKIP_ONBOARDING" = 1 ]; then\n'
                 "  printf 'RPPROBE$ '\n"
                 "  exec /bin/sh -i\n"
                 "fi\n"
                 "printf 'First run wizard\\n'\n"
-                "exec /bin/sleep 5\n",
+                "IFS= read -r _\n",
                 encoding="utf-8",
             )
             fixture.chmod(0o755)
@@ -70,37 +72,55 @@ class RemoteParityTuiTests(unittest.TestCase):
                     "--timeout", "10",
                 ],
                 capture_output=True, text=True, timeout=20, check=False,
-                env={"HOME": directory, "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                env={
+                    "HOME": directory,
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "RP_TUI_TEST_STARTED": str(started),
+                },
             )
             self.assertEqual(completed.returncode, 0, completed.stderr)
             self.assertEqual(json.loads(completed.stdout)["status"], "PASS")
+            self.assertEqual(started.read_text(encoding="utf-8"), "started")
 
-    def _run_without_prompt(self, require_prompt: bool) -> tuple[int, dict[str, object]]:
+    def _run_without_prompt(
+        self, require_prompt: bool
+    ) -> tuple[int, dict[str, object]]:
         with tempfile.TemporaryDirectory() as directory:
             fixture = Path(directory) / "no-prompt-tui"
-            fixture.write_text("#!/bin/sh\nexec /bin/sleep 5\n", encoding="utf-8")
+            started = Path(directory) / "started"
+            fixture.write_text(
+                '#!/bin/sh\nprintf started >"$RP_TUI_TEST_STARTED"\nIFS= read -r _\n',
+                encoding="utf-8",
+            )
             fixture.chmod(0o755)
             command = [
                 sys.executable, "-I", str(SCRIPT), "--bin", str(fixture),
-                "--repo", str(SCRIPT.parent.parent), "--samples", "1", "--timeout", "0.1",
+                "--repo", str(SCRIPT.parent.parent), "--samples", "1", "--timeout", "2",
             ]
             if require_prompt:
                 command.append("--require-prompt")
             completed = subprocess.run(
                 command,
                 capture_output=True, text=True, timeout=10, check=False,
-                env={"HOME": directory, "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                env={
+                    "HOME": directory,
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "RP_TUI_TEST_STARTED": str(started),
+                },
             )
+            self.assertEqual(started.read_text(encoding="utf-8"), "started")
             return completed.returncode, json.loads(completed.stdout)
 
     def test_skip_exits_zero_by_default(self) -> None:
         returncode, payload = self._run_without_prompt(require_prompt=False)
         self.assertEqual(payload["status"], "SKIP")
+        self.assertIn("no shell prompt appeared", payload["note"])
         self.assertEqual(returncode, 0)
 
     def test_require_prompt_exits_nonzero_on_skip(self) -> None:
         returncode, payload = self._run_without_prompt(require_prompt=True)
         self.assertEqual(payload["status"], "SKIP")
+        self.assertIn("no shell prompt appeared", payload["note"])
         self.assertNotEqual(returncode, 0)
 
     def test_self_test_uses_shell_and_reports_latency_json(self) -> None:
@@ -274,40 +294,31 @@ class RemoteParityTuiTests(unittest.TestCase):
                 "#!/bin/sh\nprintf 'RPPROBE$ '\n"
                 'IFS= read -r line\n'
                 'printf "%s\\n" "$line" >"$RP_TUI_TEST_STDIN_DUMP"\n'
-                "sleep 10\n",
+                'IFS= read -r _\n',
                 encoding="utf-8",
             )
             fixture.chmod(0o755)
             environment = os.environ.copy()
             environment["RP_TUI_TEST_STDIN_DUMP"] = str(dump)
-            completed = subprocess.run(
-                [
-                    sys.executable,
-                    "-I",
-                    str(SCRIPT),
-                    "--bin",
-                    str(fixture),
-                    "--repo",
-                    str(SCRIPT.parent.parent),
-                    "--samples",
-                    "1",
-                    "--timeout",
-                    "2",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=20,
-                check=False,
-                env=environment,
-            )
-            self.assertEqual(completed.returncode, 0, completed.stderr)
-            payload = json.loads(completed.stdout)
-            self.assertEqual(payload["status"], "SKIP")
-            self.assertIn("no shell ran the ready command", payload["note"])
-            self.assertEqual(
-                dump.read_text(encoding="utf-8"),
-                load_probe().READY_COMMAND.decode().removesuffix("\r") + "\n",
-            )
+            for strict, expected_code in ((False, 0), (True, 1)):
+                command = [
+                    sys.executable, "-I", str(SCRIPT), "--bin", str(fixture),
+                    "--repo", str(SCRIPT.parent.parent), "--samples", "1", "--timeout", "2",
+                ]
+                if strict:
+                    command.append("--require-prompt")
+                completed = subprocess.run(
+                    command, capture_output=True, text=True, timeout=20,
+                    check=False, env=environment,
+                )
+                self.assertEqual(completed.returncode, expected_code, completed.stderr)
+                payload = json.loads(completed.stdout)
+                self.assertEqual(payload["status"], "SKIP")
+                self.assertIn("no shell ran the ready command", payload["note"])
+                self.assertEqual(
+                    dump.read_text(encoding="utf-8"),
+                    load_probe().READY_COMMAND.decode().removesuffix("\r") + "\n",
+                )
 
     def test_the_isolation_guard_resolves_and_refuses_the_owner_config(self) -> None:
         probe = load_probe()
