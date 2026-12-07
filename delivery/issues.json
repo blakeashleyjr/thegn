@@ -1336,6 +1336,13 @@
       ]
     },
     {
+      "issue": "THE-2964",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "lane-feeder"
+      ]
+    },
+    {
       "issue": "THE-2966",
       "project": "Workspace Product & Observability",
       "changes": [

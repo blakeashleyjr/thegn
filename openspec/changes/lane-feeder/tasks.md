@@ -1,0 +1,5 @@
+- [x] Add pure candidate filtering and ordering in the core crate.
+- [x] Add bounded terminal-safe issue body handling.
+- [ ] Add durable holds and attempt ledger integration.
+- [ ] Add template rendering and `fleet lanes feed --dry-run`.
+- [ ] Add real queue feeding, dependency bases, and follow-up passes.
