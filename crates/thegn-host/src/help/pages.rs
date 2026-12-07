@@ -56,6 +56,7 @@ pub const SOURCES: &[&str] = &[
     include_str!("../../../../docs/help/sandbox-resources.md"),
     include_str!("../../../../docs/help/sandbox-network.md"),
     include_str!("../../../../docs/help/environments.md"),
+    include_str!("../../../../docs/help/remote-offload.md"),
     include_str!("../../../../docs/help/sandbox-profiles.md"),
     include_str!("../../../../docs/help/sandbox-security-model.md"),
     include_str!("../../../../docs/help/vercel-sandbox.md"),
@@ -155,6 +156,26 @@ mod tests {
             index.contains("[[wsl2]]"),
             "index must point Windows users at the WSL2 page"
         );
+    }
+
+    #[test]
+    fn remote_offload_page_is_registered_and_linked_from_related_help() {
+        let (reg, errors) = build_registry(&thegn_core::config::Config::default());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            reg.page("remote-offload").is_some(),
+            "the stable remote-offload page must be registered"
+        );
+        for id in ["index", "environments", "vercel-sandbox", "troubleshooting"] {
+            let source = SOURCES
+                .iter()
+                .find(|page| page.contains(format!("\nid: {id}\n").as_str()))
+                .unwrap_or_else(|| panic!("{id} page"));
+            assert!(
+                source.contains("[[remote-offload]]"),
+                "{id} must point to the remote-offload page"
+            );
+        }
     }
 
     /// treefmt runs prettier over `docs/help/`, which pads pipe tables into
