@@ -5,6 +5,8 @@ use static_cli_support::{Fixture, Output, success};
 use std::fs;
 use std::path::Path;
 use thegn_core::capability::{CATALOG, Surface, scope_of};
+use thegn_core::db::Db;
+use thegn_core::store::WorkspaceStore;
 
 const STATIC: &[&[&str]] = &[
     &["config", "path"],
@@ -374,6 +376,261 @@ fn configured_get_still_loads_file_and_runs_legacy_profile_startup() {
     );
     assert!(!fixture.path("config/superzej").exists());
     assert!(fixture.path("app/profiles/fixture-profile/state").is_dir());
+    fixture.close();
+}
+
+#[test]
+fn wt_list_json_schema() {
+    let mut fixture = Fixture::new();
+    let worktree = fixture.path("worktree");
+    fs::write(&worktree, b"placeholder, not a checkout\n").unwrap();
+
+    // Model a newly registered worktree whose checkout is temporarily absent.
+    // `put_worktree` assigns the same non-zero creation timestamp as `wt new`.
+    let db = Db::open_at(&fixture.path("state/thegn/thegn.db")).unwrap();
+    db.put_worktree(
+        "repo",
+        "",
+        worktree.to_str().unwrap(),
+        "feature",
+        None,
+        None,
+    )
+    .unwrap();
+    drop(db);
+
+    let output = fixture.run(&["wt", "list", "--json"], None, false);
+    success(&output);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&output.stdout).unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = rows[0].as_object().unwrap();
+    let mut keys: Vec<_> = row.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "agent",
+            "ahead",
+            "behind",
+            "branch",
+            "created_at",
+            "dirty",
+            "exists",
+            "folder_gone",
+            "path",
+            "repo",
+            "workspace",
+        ]
+    );
+    for key in ["workspace", "repo", "path", "branch", "agent"] {
+        assert!(row[key].is_string(), "{key} must be a string");
+    }
+    for key in ["dirty", "ahead", "behind", "created_at"] {
+        assert!(row[key].is_i64(), "{key} must be an integer");
+    }
+    assert!(row["created_at"].as_i64().unwrap() > 0);
+    assert!(row["exists"].is_boolean());
+    assert!(row["folder_gone"].is_boolean());
+    fixture.close();
+}
+
+#[test]
+fn env_list_json_schema() {
+    let mut fixture = Fixture::new();
+    let config = fixture.path("envs.toml");
+    fs::write(&config, "[env.dev]\nplacement = \"local\"\n").unwrap();
+
+    let output = fixture.run(&["env", "list", "--json"], Some(&config), false);
+    success(&output);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&output.stdout).unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = rows[0].as_object().unwrap();
+    let mut keys: Vec<_> = row.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["backend", "data", "default", "name", "placement"]);
+    assert!(row["name"].is_string());
+    assert!(row["placement"].is_string());
+    assert!(row["data"].is_string());
+    assert!(row["backend"].is_null() || row["backend"].is_string());
+    assert!(row["default"].is_boolean());
+    fixture.close();
+}
+
+#[test]
+fn doctor_json_schema() {
+    let mut fixture = Fixture::new();
+    let output = fixture.run(&["doctor", "--json"], None, false);
+    success(&output);
+    let report: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+    let report = report.as_object().unwrap();
+
+    let mut keys: Vec<_> = report.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "agents",
+            "batteries",
+            "calendar_diagnostics",
+            "channel",
+            "compiler_cache",
+            "completions",
+            "config",
+            "config_health",
+            "control_surface_coverage",
+            "core_deps",
+            "detected",
+            "devcontainer",
+            "env",
+            "harnesses",
+            "headless_agent_handoff",
+            "host_execution",
+            "identification",
+            "instance",
+            "keyboard",
+            "lead_readiness",
+            "lifecycle_hooks",
+            "local_control",
+            "lsp",
+            "managed_tools",
+            "mcp_serve",
+            "mcp_servers",
+            "merge_gate_quarantines",
+            "merge_guard",
+            "mobile_access",
+            "model_proxy",
+            "monitor_collectors",
+            "network",
+            "network_path",
+            "path_setting_warnings",
+            "plugins",
+            "preview_renderers",
+            "probe",
+            "provider_cache",
+            "providers",
+            "reaper_holds",
+            "remote_control",
+            "remote_live",
+            "remote_sandbox",
+            "replay",
+            "resolved",
+            "resolved_with_probe",
+            "resident_bridge",
+            "runtime_exposure",
+            "sandbox",
+            "share_teardowns",
+            "skills",
+            "sound",
+            "source_control",
+            "ssh_persistence",
+            "stage_worker",
+            "system_metrics",
+            "toolchain",
+            "update",
+            "update_check",
+            "usage_gauge",
+            "vercel",
+            "voice",
+            "warm_pool",
+            "worktree_identity",
+            "worktree_sandbox_pins",
+        ]
+    );
+
+    for key in [
+        "agents",
+        "completions",
+        "harnesses",
+        "managed_tools",
+        "mcp_servers",
+        "merge_gate_quarantines",
+        "path_setting_warnings",
+        "plugins",
+        "providers",
+        "reaper_holds",
+        "remote_live",
+        "worktree_sandbox_pins",
+    ] {
+        assert!(report[key].is_array(), "{key} must be an array");
+    }
+    for key in [
+        "batteries",
+        "calendar_diagnostics",
+        "channel",
+        "compiler_cache",
+        "config",
+        "config_health",
+        "control_surface_coverage",
+        "core_deps",
+        "detected",
+        "devcontainer",
+        "env",
+        "headless_agent_handoff",
+        "host_execution",
+        "identification",
+        "instance",
+        "keyboard",
+        "lead_readiness",
+        "lifecycle_hooks",
+        "local_control",
+        "lsp",
+        "mcp_serve",
+        "merge_guard",
+        "mobile_access",
+        "model_proxy",
+        "monitor_collectors",
+        "network",
+        "network_path",
+        "preview_renderers",
+        "provider_cache",
+        "remote_control",
+        "remote_sandbox",
+        "replay",
+        "resolved",
+        "resolved_with_probe",
+        "resident_bridge",
+        "runtime_exposure",
+        "sandbox",
+        "share_teardowns",
+        "skills",
+        "sound",
+        "source_control",
+        "ssh_persistence",
+        "stage_worker",
+        "system_metrics",
+        "toolchain",
+        "update_check",
+        "usage_gauge",
+        "vercel",
+        "voice",
+        "warm_pool",
+        "worktree_identity",
+    ] {
+        assert!(report[key].is_object(), "{key} must be an object");
+    }
+    assert!(report["update"].is_null() || report["update"].is_object());
+    assert!(report["probe"].is_null() || report["probe"].is_object());
+    fixture.close();
+}
+
+#[test]
+fn json_has_no_ansi_or_color() {
+    let mut fixture = Fixture::new();
+    let env_config = fixture.path("envs.toml");
+    fs::write(&env_config, "[env.dev]\nplacement = \"local\"\n").unwrap();
+
+    for (args, config) in [
+        (&["wt", "list", "--json"][..], None),
+        (&["env", "list", "--json"][..], Some(env_config.as_path())),
+        (&["doctor", "--json"][..], None),
+    ] {
+        let output = fixture.run(args, config, false);
+        success(&output);
+        assert!(
+            !output.stdout.contains('\u{1b}') && !output.stderr.contains('\u{1b}'),
+            "JSON command {args:?} emitted an ANSI escape"
+        );
+    }
     fixture.close();
 }
 
