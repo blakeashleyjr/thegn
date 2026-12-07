@@ -1269,6 +1269,30 @@ fn config_overlay_empty_leaves_base_untouched() {
     assert!(ConfigOverlay::default().sandbox.is_empty());
 }
 
+#[test]
+fn resolve_list_merge_modes() {
+    let mut config: Config = toml::from_str(
+        "[preview]\nports = [5173, 3000]\nfetch_timeout_ms = 500\nmax_body_bytes = 2048\n",
+    )
+    .unwrap();
+
+    Config::apply_toml_overlay(
+        &mut config,
+        "[preview]\nports = [8080]\nfetch_timeout_ms = 750\n",
+    )
+    .unwrap();
+    assert_eq!(config.preview.ports, vec![8080], "lists replace as a unit");
+    assert_eq!(config.preview.fetch_timeout_ms, 750, "scalars replace");
+    assert_eq!(
+        config.preview.max_body_bytes, 2048,
+        "omitted scalar values inherit"
+    );
+
+    Config::apply_toml_overlay(&mut config, "[preview]\nports = []\n").unwrap();
+    assert!(config.preview.ports.is_empty(), "an empty list clears the value");
+    assert_eq!(config.preview.fetch_timeout_ms, 750);
+}
+
 // ---- SandboxOverlay::apply remaining branches + is_empty ----
 
 #[test]

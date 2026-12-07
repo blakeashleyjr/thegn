@@ -3645,6 +3645,40 @@ mod tests {
     }
 
     #[test]
+    fn resolve_provenance_reports_source_layer() {
+        let _state = crate::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, "picker = \"gum\"\n").unwrap();
+
+        let env = crate::config::MapEnv(
+            [
+                ("THEGN_PROFILE".to_string(), "work".to_string()),
+                ("THEGN_PICKER".to_string(), "fzf".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let profile = crate::config::Config::profile_overlay_path(&env).unwrap();
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        std::fs::write(&profile, "picker = \"select\"\n").unwrap();
+
+        let layers = explain_layers(&env, &["picker=auto".to_string()], Some(file)).unwrap();
+        let origin = layers.origin("picker");
+        assert_eq!(origin.origin, TrustLevel::Runtime);
+        assert_eq!(origin.value, serde_json::json!("auto"));
+        assert_eq!(origin.trace[0].1, serde_json::json!("auto"));
+        assert_eq!(origin.trace[1].0, TrustLevel::UserGlobal);
+        assert_eq!(origin.trace[1].1, serde_json::json!("gum"));
+        assert_eq!(origin.trace[2].0, TrustLevel::Profile);
+        assert_eq!(origin.trace[2].1, serde_json::json!("select"));
+        assert_eq!(origin.trace[3].0, TrustLevel::Runtime);
+        assert_eq!(origin.trace[3].1, serde_json::json!("fzf"));
+        assert_eq!(origin.trace[4].0, TrustLevel::Runtime);
+        assert_eq!(origin.trace[4].1, serde_json::json!("auto"));
+    }
+
+    #[test]
     fn file_sets_reads_the_raw_table() {
         let _state = crate::testenv::IsolatedState::new();
         let dir = tempfile::tempdir().unwrap();

@@ -1539,6 +1539,38 @@ fn precedence_default_file_env_flag() {
 }
 
 #[test]
+fn resolve_precedence_matrix() {
+    // Pairwise checks for the four layers used by Config::load_layered:
+    // defaults < file < environment < --set.
+    let cases = [
+        ("default/file", Some("file/"), None, None, "file/"),
+        ("default/env", None, Some("env/"), None, "env/"),
+        ("default/flag", None, None, Some("flag/"), "flag/"),
+        ("file/env", Some("file/"), Some("env/"), None, "env/"),
+        ("file/flag", Some("file/"), None, Some("flag/"), "flag/"),
+        ("env/flag", None, Some("env/"), Some("flag/"), "flag/"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+
+    for (pair, file_value, env_value, flag_value, expected) in cases {
+        let file_body = file_value
+            .map(|value| format!("branch_prefix = {value:?}\n"))
+            .unwrap_or_default();
+        std::fs::write(&file, file_body).unwrap();
+        let env = env_value
+            .map(|value| map_env(&[("THEGN_BRANCH_PREFIX", value)]))
+            .unwrap_or_default();
+        let flags = flag_value
+            .map(|value| vec![format!("branch_prefix={value}")])
+            .unwrap_or_default();
+
+        let config = Config::load_layered(&env, &flags, Some(file.clone()));
+        assert_eq!(config.branch_prefix, expected, "layer pair {pair}");
+    }
+}
+
+#[test]
 fn bad_enum_warns_and_defaults() {
     // A junk picker in the file deserializes to the default, never errors.
     let c: Config = toml::from_str("picker = \"nope\"\n").unwrap();
