@@ -128,10 +128,11 @@ fn capability_expires() {
     let secret = [0x50; 32];
     mint(&db, id, &secret, &REPORT);
 
-    assert!(db
-        .verify_dispatch_capability(&secret, id, Verb::Report, 599)
-        .unwrap()
-        .is_ok());
+    assert!(
+        db.verify_dispatch_capability(&secret, id, Verb::Report, 599)
+            .unwrap()
+            .is_ok()
+    );
     refusal(&db, &secret, id, Verb::Report, 600, Refusal::Expired);
 }
 

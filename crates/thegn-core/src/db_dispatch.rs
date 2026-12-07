@@ -6243,10 +6243,19 @@ mod tests {
         db.conn()
             .execute(
                 "UPDATE agent_dispatches SET status_changed_at_ms=?1 WHERE id=?2",
-                rusqlite::params![cutoff_ms - 1, id],
+                rusqlite::params![cutoff_ms, id],
             )
             .unwrap();
 
+        assert_eq!(db.prune_terminal_dispatches(now_ms).unwrap(), 0);
+        assert!(db.get_dispatch(id).unwrap().is_some());
+
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET status_changed_at_ms=?1 WHERE id=?2",
+                rusqlite::params![cutoff_ms - 1, id],
+            )
+            .unwrap();
         assert_eq!(db.prune_terminal_dispatches(now_ms).unwrap(), 1);
         assert!(db.get_dispatch(id).unwrap().is_none());
     }
