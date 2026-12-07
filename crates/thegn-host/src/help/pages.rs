@@ -56,6 +56,7 @@ pub const SOURCES: &[&str] = &[
     include_str!("../../../../docs/help/sandbox-resources.md"),
     include_str!("../../../../docs/help/sandbox-network.md"),
     include_str!("../../../../docs/help/environments.md"),
+    include_str!("../../../../docs/help/sprites.md"),
     include_str!("../../../../docs/help/sandbox-profiles.md"),
     include_str!("../../../../docs/help/sandbox-security-model.md"),
     include_str!("../../../../docs/help/vercel-sandbox.md"),
@@ -154,6 +155,31 @@ mod tests {
         assert!(
             index.contains("[[wsl2]]"),
             "index must point Windows users at the WSL2 page"
+        );
+    }
+
+    #[test]
+    fn the_sprites_help_page_is_registered_and_cross_linked() {
+        let (reg, errors) = build_registry(&thegn_core::config::Config::default());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            reg.page("sprites").is_some(),
+            "Sprites help page must be registered"
+        );
+
+        let page = |id: &str| {
+            SOURCES
+                .iter()
+                .find(|page| page.contains(&format!("\nid: {id}\n")))
+                .unwrap_or_else(|| panic!("{id} page"))
+        };
+        assert!(
+            page("index").contains("[[sprites]]"),
+            "index must link to Sprites help"
+        );
+        assert!(
+            page("environments").contains("[[sprites]]"),
+            "environments must link to Sprites help"
         );
     }
 

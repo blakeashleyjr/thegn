@@ -16,7 +16,9 @@ Sprites use a static `thegn-musl` resident bridge. Release archives and
 Homebrew ship it next to `thegn`, and the host finds it automatically; set
 `THEGN_BRIDGE_BINARY` to override. The bridge is uploaded on demand into a
 digest-addressed path and checked before it runs, so a fresh sprite needs no
-manual preinstall. Vercel does not install a resident binary: `vercel-exec`
+manual preinstall. See [[sprites]] for setup, token handling, sync, recovery,
+reaping and resource limits. Vercel does not install a resident binary:
+`vercel-exec`
 runs its bridge through Vercel's exec API, so a fresh sandbox also needs no
 manual preinstall.
 
@@ -377,7 +379,9 @@ N`, or `not found`; exit 75 when the session is gone). A detached command has
   does not list; a repeated exit with the same code and a control message of an
   unknown type are accepted.
 - **Instance cap.** `max_instances` applies through the ledger; `0` (the
-  default for sprites) means no cap.
+  default for sprites) means no cap. Creation and adoption both reserve against
+  the cap, and adopted sprites count toward it. The cap covers sprites recorded
+  by this controller/account; it is not a provider-wide spend limit.
 - **Cost.** `thegn fleet cost` also prices Sprites from the account usage
   API (today, month to date, and an `est.` burn from recent usage at the
   published rates, including sprites this host did not record). It shows a Sprites block with CPU hours and

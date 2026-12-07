@@ -40,6 +40,9 @@ size = "2"
   host. `egress = "registries"` allows only package registries and git hosts;
   `egress = "allow-all"` opens it. See [Network egress](#network-egress).
 - `max_instances` defaults to 2; `max_lifetime_secs` defaults to 24 hours.
+- `max_instances` counts managed sandboxes, including stopped ones. Set a
+  higher value in `[env.<name>.provider]` to raise the cap; `0` selects the
+  default of 2. This is an instance limit, not a spend cap.
 
 ## What works
 
@@ -78,8 +81,11 @@ never at idle. Cost shown in thegn is an upper-bound estimate.
 
 ## Teardown and results
 
-At the lifetime ceiling thegn stops the sandbox and deletes it seven days later,
-or at once when its worktree is gone. Pull work back first:
+At the lifetime ceiling, the background Vercel reaper stops the sandbox so
+compute drops to zero, then deletes the sandbox and its snapshots after seven
+days. If the worktree owner is gone, it deletes them at once. The reaper runs
+while a thegn client is active; it does not resume sandboxes. Pull work back
+before deletion:
 
 ```sh
 thegn env pull
@@ -280,13 +286,18 @@ unless the owner overrides.
 ## Reaping orphans
 
 ```sh
-thegn env reap --provider vercel            # dry run: names, ages, tags, estimate
-thegn env reap --provider vercel --apply    # typed yes on a tty, or --yes
+thegn env reap --provider vercel               # dry run: names, ages, tags, estimate
+thegn env reap --provider vercel --apply       # typed yes on a tty
+thegn env reap --provider vercel --apply --yes # skip the prompt
 ```
 
-Only sandboxes tagged for this controller, with no ledger record and passing
-the tag proof, are deleted. A partial or unknown listing refuses `--apply`. It
-never runs on its own.
+This manual command handles orphaned sandboxes that Vercel lists with this
+controller's tag but the local ledger does not record. Each delete rechecks the
+tag; any ledger record keeps that sandbox off the orphan list. A partial or
+unknown listing refuses `--apply`, and a non-terminal run needs `--yes`. This
+orphan cleanup never runs automatically. The separate background lifetime
+reaper handles recorded sandboxes at their configured age. Sprites use a
+different ledger and reaping policy; see [[sprites]].
 
 ## Unpulled results
 
