@@ -169,6 +169,54 @@ fn scan_example(text: &str) -> Documented {
     doc
 }
 
+/// Collect config keys from TOML snippets in the hand-written configuration
+/// help. Keep each fence separate so a table header in one example cannot
+/// accidentally supply the section for a key in another.
+fn scan_toml_fences(text: &str) -> Documented {
+    let mut doc = Documented::default();
+    let mut fence = Vec::new();
+    let mut in_toml = false;
+    for line in text.lines() {
+        if !in_toml {
+            if line.trim_start().starts_with("```toml") {
+                in_toml = true;
+                fence.clear();
+            }
+            continue;
+        }
+        if line.trim_start().starts_with("```") {
+            // Inline-table contents can be arbitrary map keys (for example
+            // `env = { CLAUDE_CONFIG_DIR = "…" }`), not Config field names.
+            // Keep each outer assignment and section header while dropping
+            // values before using the shared textual scanner.
+            let shape: Vec<String> = fence
+                .iter()
+                .map(|line| {
+                    let stripped = line.trim_start_matches([' ', '\t', '#']);
+                    if stripped.starts_with('[') {
+                        return line.to_string();
+                    }
+                    let is_key_char = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+                    let key_end = stripped.find(|c: char| !is_key_char(c)).unwrap_or(0);
+                    if key_end > 0 && stripped[key_end..].trim_start().starts_with('=') {
+                        format!("{} = \"\"", &stripped[..key_end])
+                    } else {
+                        line.to_string()
+                    }
+                })
+                .collect();
+            let section = scan_example(&shape.join("\n"));
+            doc.sections.extend(section.sections);
+            doc.keys.extend(section.keys);
+            doc.keys_anywhere.extend(section.keys_anywhere);
+            in_toml = false;
+        } else {
+            fence.push(line);
+        }
+    }
+    doc
+}
+
 #[test]
 fn example_config_documents_every_section_and_key() {
     let schema = schemars::schema_for!(thegn_core::config::Config);
@@ -238,6 +286,42 @@ fn example_config_documents_every_section_and_key() {
         file!(),
         missing_sections.join("\n  "),
         missing_keys.join("\n  "),
+    );
+}
+
+#[test]
+fn configuration_help_toml_keys_exist_in_config_schema() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/help/configuration.md");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+    let doc = scan_toml_fences(&text);
+    let required = common::required();
+    let missing: Vec<String> = doc
+        .keys
+        .iter()
+        .filter(|(section, key)| {
+            !required.keys.iter().any(|(pattern, required_key)| {
+                key == required_key
+                    && if pattern.is_empty() {
+                        section.is_empty()
+                    } else {
+                        section_matches(pattern, section)
+                    }
+            })
+        })
+        .map(|(section, key)| {
+            if section.is_empty() {
+                key.clone()
+            } else {
+                format!("{section}.{key}")
+            }
+        })
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "configuration help contains keys absent from Config schema:\n  {}",
+        missing.join("\n  ")
     );
 }
 

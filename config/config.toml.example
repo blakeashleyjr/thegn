@@ -9,11 +9,13 @@
 # thegn ships in two channels. The regular (stable) build runs the AI-free
 # workspace shell — git/worktrees/panes/sidebar/panel, the command palette,
 # sessions, sandboxing, and the CLI merge/land/integrate queue. Several
-# subsystems are still experimental and are DISABLED in the stable build even if
-# the keys below are set: remotes ([sandbox.remote]), cloud execution providers
-# ([host.*]), the placement engine ([placement]), and voice mode ([voice]).
-# Observe dashboards ([observe]) and plugin app tabs are available in stable.
-# Issue trackers ([issues]) are stable.
+# Experimental features are inactive in stable even if configured. These
+# include Kubernetes placement, direct-Iroh serving, cloud providers other than
+# Sprites/Vercel, the managed-sprite host pool, the Lead agent, and the new
+# sandbox backends and related confinement, egress, plugin, preset, and
+# escalation features. Placement, Observe dashboards, plugin app tabs, SSH/mosh
+# remote worktrees, Sprites, Vercel Sandbox, issue trackers, and opt-in voice
+# are available in stable. `thegn doctor` lists each feature's channel status.
 # To enable the experimental subsystems, run the dev build (`nix run .#dev`,
 # installed as `thegn-dev`) or set THEGN_CHANNEL=dev for one run. `thegn doctor`
 # prints the resolved channel and which features it allows. There is no config

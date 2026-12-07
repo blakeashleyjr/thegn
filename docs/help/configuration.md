@@ -18,6 +18,14 @@ path but not its parser. A repo-root `.thegn.toml`, `.thegn.yaml`,
 and JSON; if multiple readable candidates exist, thegn warns which path won
 and which paths were ignored.
 
+The stable channel includes the placement engine, SSH/mosh remote worktrees,
+Sprites, Vercel Sandbox, Observe, plugin app tabs, and opt-in voice. Kubernetes
+placement, direct-Iroh serving, other cloud providers and managed-sprite hosts,
+the Lead agent, and the new sandbox backends and related confinement, egress,
+plugin, preset, and escalation features are experimental. Experimental features
+stay inactive in stable even when configured; `thegn doctor` lists each
+feature's channel status.
+
 The repo `[issues]` overlay is restrict-only. A repo may narrow an unpinned
 global scope, including choosing the default destination for user-initiated
 creates, but never widen it: `providers` is intersected with the globally
@@ -697,22 +705,21 @@ not having one.
 
 Unknown keys depend on where they are. In a **security-relevant** table they
 refuse the launch, because "ignored" there can mean a policy you wrote is
-silently not applied: `[sandbox]` (and everything nested under it),
-`[database]`, `[remote]`, `[network]`, `[merge]`, `[merge_queue]`, `[pr_queue]`,
-`[[agents]]`, `[[tools]]`, `[actions]`, `[git_commands]`, `[accounts]`,
-`[identities]`, `[hooks]`, `[lifecycle]`, `[env.*]`, `[host.*]`,
-`[host_discovery]`, `[placement]`, `[plugins]`, `[automations]`,
-`[pipeline]`, `[autopilot]`, `[daemon]`, `[serve]`, `[share]`, `[forward]`,
-`[forges]`, `[git]`, `[editor]`, `[lsp]`, `[metrics]`, `[notifications]`,
-`[clipboard]`, `[apps]`, `[skills]`, `[tasks]`, `[toolchain]`, `[limits]`,
-`[presets]`, `[profiles]`, `[worktree_templates]`, `[watch]`, `[ci]`,
-`[pr]`, `[issues]`, `[jobs]`, `[model_proxy]`, `[mcp]`, `[mcp_proxy]`,
-`[mcp_servers.*]`, `[managed_tools.*]`, `[calendar]`, `[voice]`, `[lead]`, `[pins]`,
-`[secrets]`, `[credentials]`, `[bundle]`, `[zone.*]`, `[observe]`,
-`[weather]`, `[usage]`, `[disk]`, `[drawer]`, `[media]`, `[stats]`, and the
-per-project overlay
-`[project.<slug>]` (also written `[workspace.<slug>]`, which is normalized to
-`[project.<slug>]`) — that subtree holds accounts, hooks, sandbox mounts, the
+silently not applied: `[accounts]`, `[actions]`, `[agents]`, `[apps]`,
+`[automations]`, `[autopilot]`, `[bundle]`, `[calendar]`, `[ci]`,
+`[clipboard]`, `[credentials]`, `[daemon]`, `[database]`, `[disk]`, `[drawer]`,
+`[editor]`, `[env.*]`, `[forges]`, `[forward]`, `[git]`, `[git_commands]`,
+`[hooks]`, `[host.*]`, `[host_discovery]`, `[identities]`, `[inbox]`, `[issues]`,
+`[jobs]`, `[lead]`, `[lifecycle]`, `[limits]`, `[lsp]`, `[managed_tools.*]`,
+`[media]`, `[merge]`, `[merge_queue]`, `[metrics]`, `[mcp]`, `[mcp_proxy]`,
+`[mcp_servers.*]`, `[model_proxy]`, `[network]`, `[notifications]`,
+`[observe]`, `[pins]`, `[pipeline]`, `[placement]`, `[plugins]`, `[pr]`,
+`[pr_queue]`, `[presets]`, `[profiles]`, `[project.<slug>]`, `[remote]`,
+`[sandbox]` (including nested tables), `[secrets]`, `[serve]`, `[share]`, `[skills]`,
+`[stats]`, `[tasks]`, `[tools]`, `[toolchain]`, `[usage]`, `[voice]`, `[watch]`,
+`[weather]`, `[workspace.<slug>]` (the legacy spelling), and
+`[worktree_templates]`. The per-project overlay `[project.<slug>]` — that subtree
+holds accounts, hooks, sandbox mounts, the
 queues, ci, autopilot, the MCP scope ceiling, env bundles, git and editor.
 The two root path keys `worktrees_dir` and `projects_dir` count as well, so a
 typo of them refuses rather than silently relocating every worktree.
