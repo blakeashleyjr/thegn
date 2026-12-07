@@ -69,7 +69,7 @@ impl Queue {
         path: impl AsRef<Path>,
         clock: impl Fn() -> u64 + Send + Sync + 'static,
     ) -> Result<Self, QueueError> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS job_run(run_id TEXT PRIMARY KEY, submit_key TEXT NOT NULL UNIQUE,
@@ -85,15 +85,21 @@ impl Queue {
             CREATE TABLE IF NOT EXISTS job_usage(run_id TEXT NOT NULL, epoch INTEGER NOT NULL,
               usage_json TEXT NOT NULL, PRIMARY KEY(run_id,epoch),
               FOREIGN KEY(run_id,epoch) REFERENCES job_attempt(run_id,epoch));")?;
-        let mut table_info = conn.prepare("PRAGMA table_info(job_run)")?;
-        let columns = table_info
-            .query_map([], |row| row.get::<_, String>(1))?
-            .collect::<Result<Vec<_>, _>>()?;
-        if !columns.iter().any(|column| column == "available_ms") {
-            conn.execute(
-                "ALTER TABLE job_run ADD COLUMN available_ms INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
+        {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let columns = {
+                let mut table_info = tx.prepare("PRAGMA table_info(job_run)")?;
+                table_info
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            if !columns.iter().any(|column| column == "available_ms") {
+                tx.execute(
+                    "ALTER TABLE job_run ADD COLUMN available_ms INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )?;
+            }
+            tx.commit()?;
         }
         Ok(Self {
             conn,
@@ -199,14 +205,15 @@ impl Queue {
         })
     }
 
-    /// Fail the current execution and make the run claimable after a bounded delay.
+    /// Fail the current execution and make the run claimable after the caller-supplied delay.
+    /// The next successful claim advances the epoch.
     pub fn retry(&mut self, attempt: &Attempt, backoff_ms: u64) -> Result<(), QueueError> {
         let epoch = sql_int(attempt.epoch)?;
-        let now = (self.clock)();
-        let available = sql_int(now.saturating_add(backoff_ms))?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = (self.clock)();
+        let available = sql_int(now.saturating_add(backoff_ms))?;
         let changed = tx.execute(
             "UPDATE job_attempt SET state='failed' WHERE run_id=?1 AND epoch=?2
               AND worker_id=?3 AND pool_id=?4 AND state='leased'
