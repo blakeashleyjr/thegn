@@ -314,6 +314,26 @@ mod tests {
     }
 
     #[test]
+    fn retry_stops_at_max() {
+        let budget = zero_budget(2);
+        let mut calls = 0;
+        let err = with_retry(
+            "probe",
+            &budget,
+            &mut |_| {},
+            &mut || {},
+            &mut || -> Result<(), _> {
+                calls += 1;
+                Err(ClassifiedErr::transient("drop"))
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(calls, 2, "max_attempts counts total attempts");
+        assert!(err.msg.contains("after 2 attempts"), "{}", err.msg);
+    }
+
+    #[test]
     fn with_retry_respects_overall_wall_clock() {
         // 100ms backoff but a 1ms overall budget: the first retry would blow
         // the budget, so we give up after one attempt.

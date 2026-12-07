@@ -265,6 +265,43 @@ mod tests {
     }
 
     #[test]
+    fn backoff_never_overflows() {
+        let cfg = BackoffConfig {
+            initial: Duration::MAX,
+            multiplier: f64::MAX,
+            ceiling: Duration::MAX,
+            jitter: 0.0,
+        };
+
+        for failures in [0, 1, 2, 3, u32::MAX] {
+            assert_eq!(backoff_ramp(cfg, failures), Duration::MAX);
+            assert_eq!(
+                backoff_from_config_jittered(cfg, failures, i64::MAX),
+                Duration::MAX
+            );
+        }
+    }
+
+    #[test]
+    fn jitter_within_bounds() {
+        let cfg = BackoffConfig {
+            initial: Duration::from_secs(10),
+            multiplier: 2.0,
+            ceiling: Duration::from_secs(100),
+            jitter: 0.25,
+        };
+        let base = backoff_ramp(cfg, 1);
+        let jitter_max = Duration::from_secs(5);
+
+        for jitter_ns in [i64::MIN, -1, 0, 1, i64::MAX] {
+            let got = backoff_from_config_jittered(cfg, 1, jitter_ns);
+            assert!(got >= base - jitter_max, "{got:?} below lower jitter bound");
+            assert!(got <= base + jitter_max, "{got:?} above upper jitter bound");
+            assert!(got >= SECOND, "{got:?} below minimum backoff");
+        }
+    }
+
+    #[test]
     fn classify_from_reason_string() {
         assert_eq!(
             classify_exhaustion("HTTP 401 (auth)", 0),
