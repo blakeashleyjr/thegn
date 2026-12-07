@@ -8,9 +8,8 @@
 //!
 //! Run: `cargo test -p thegn-svc --test sprites_mock`.
 
-use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -20,7 +19,7 @@ use thegn_svc::provider::{
 };
 use thegn_svc::sprites::ledger::OwnerScope;
 
-#[path = "sprites_mock_support.rs"]
+#[path = "common/sprites_mock_support.rs"]
 mod support;
 use support::*;
 

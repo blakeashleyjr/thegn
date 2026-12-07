@@ -1,6 +1,6 @@
 //! Full Sprites lifecycle through the provider boundary and the shared fake API.
 
-#[path = "sprites_mock_support.rs"]
+#[path = "common/sprites_mock_support.rs"]
 mod sprites_mock_support;
 
 use std::time::Duration;

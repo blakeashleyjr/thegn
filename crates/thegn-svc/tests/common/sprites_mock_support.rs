@@ -8,16 +8,17 @@
 //!
 //! Run: `cargo test -p thegn-svc --test sprites_mock`.
 
+// Each integration test compiles this shared module independently, so helpers
+// and recorded fields used by one test target can be unused in the other.
+#![allow(dead_code)]
+
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
 
-use thegn_svc::provider::{
-    Provider, ProviderCheckpoints, ProviderEgress, ProviderFiles, RemoteProvider, SpritesProvider,
-};
+use thegn_svc::provider::SpritesProvider;
 use thegn_svc::sprites::ledger::OwnerScope;
 
 /// A fixed ownership scope for the mock (never the host's real controller id).
@@ -248,9 +249,7 @@ pub(super) fn handle(
     if stream.write_all(&resp).is_err() {
         return;
     }
-    if stream.flush().is_err() {
-        return;
-    }
+    let _ = stream.flush();
 }
 
 /// Read a single CRLF-terminated line from the reader (byte at a time — the
