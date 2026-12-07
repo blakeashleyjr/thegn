@@ -56,6 +56,11 @@ The local command authority SHALL admit one logical invocation per submit key, r
 - **WHEN** a worker releases its live attempt, or a different worker or stale epoch attempts the release
 - **THEN** the live attempt is returned to the queue only for its current worker and epoch, and other releases are refused
 
+#### Scenario: Lease time is checked after writer-lock acquisition
+
+- **WHEN** a claim, renewal or release waits for SQLite's writer lock while the lease expires
+- **THEN** the authority checks liveness at the time it acquires the lock, and a renewal never shortens the stored expiry
+
 ### Requirement: Bounded guest framing
 
 The guest and host SHALL negotiate the newest common current or previous protocol version and a common spec version, report capability mismatches by field, and use a four-byte big-endian protobuf frame length bounded by both endpoints and their bootstrap limit. The assignment SHALL carry a durable attempt identity and epoch, authenticated independently of the transport connection. Sequenced output, heartbeat, cancellation, file/cache transfer, step execution, input/resize and result commit/acknowledgement messages SHALL carry the attempt identity needed to reject stale work. Repeating an accepted result commit SHALL return its original receipt.
