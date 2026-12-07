@@ -2016,13 +2016,14 @@ mod tests {
     };
 
     #[test]
-    fn dry_run_makes_zero_delete_calls() {
+    fn vercel_orphan_listed_by_env_reap() {
         let _state = thegn_core::testenv::IsolatedState::new();
         let fake = std::sync::Arc::new(FakeReap::new(Listing::Complete(vec![row("tg-orphan")])));
         let report = reap(&envs(&fake), DRY, &mut no_tty, 3_600_000).unwrap();
         assert!(fake.deletes().is_empty());
         assert_eq!(report.orphan_count(), 1);
         assert_eq!(report.accounts[0].orphans[0].age, "1h0m");
+        assert_eq!(report.accounts[0].orphans[0].name, "tg-orphan");
         let text = render(&report);
         assert!(
             text.contains("dry run: nothing deleted; re-run with --apply"),
@@ -2032,16 +2033,6 @@ mod tests {
     }
 
     #[test]
-    fn vercel_orphan_listed_by_env_reap() {
-        let _state = thegn_core::testenv::IsolatedState::new();
-        let fake = std::sync::Arc::new(FakeReap::new(Listing::Complete(vec![row("tg-orphan")])));
-        let report = reap(&envs(&fake), DRY, &mut no_tty, 3_600_000).unwrap();
-
-        assert_eq!(report.orphan_count(), 1);
-        assert_eq!(report.accounts[0].orphans[0].name, "tg-orphan");
-        assert!(fake.deletes().is_empty());
-    }
-
     #[test]
     fn non_tty_apply_without_yes_refuses() {
         let _state = thegn_core::testenv::IsolatedState::new();

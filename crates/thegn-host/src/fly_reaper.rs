@@ -10,9 +10,10 @@
 //!
 //! Ready records use a read-only Machines inventory reconciliation to verify
 //! the exact persisted machine ID, ownership metadata and provider creation time.
-//! Legacy local created_at is never promoted to provider age. Unknown or changed
-//! inventory remains visible in quarantine, with retry on the next pass. A
-//! staged create without authoritative machine identity cannot authorize expiry.
+//! A staged create without its response ID uses the sole managed machine in its
+//! deterministic app, matching its name and controller metadata. Legacy local
+//! created_at is never promoted to provider age. Unknown or changed inventory
+//! remains visible in quarantine, with retry on the next pass.
 //! Records stamped for another provider account, or whose account cannot be
 //! computed, are quarantined before any provider call.
 //!
@@ -138,7 +139,12 @@ fn reap_unambiguous(pc: &EnvProviderConfig, kept: &mut crate::reaper_policy::Kep
         ));
     }
     let now = thegn_core::util::now();
-    for rec in view.records.into_iter().filter(|r| r.provider == "fly") {
+    for rec in view
+        .records
+        .iter()
+        .filter(|r| r.provider == "fly")
+        .cloned()
+    {
         // Legacy created_at is local intent/finalization time, not provider
         // machine age. Never promote it into destructive age evidence.
         if pc.max_lifetime_secs == 0 && rec.state != "creating" {
@@ -182,12 +188,7 @@ fn reap_unambiguous(pc: &EnvProviderConfig, kept: &mut crate::reaper_policy::Kep
                 continue;
             }
         };
-        let decision = thegn_core::time_policy::resource_expiry(
-            now,
-            Some(created),
-            pc.max_lifetime_secs,
-            (rec.state == "creating").then_some(CREATING_STALE_SECS),
-        );
+        let decision = expiry_decision(&rec, now, created, pc.max_lifetime_secs);
         match decision {
             thegn_core::time_policy::ResourceExpiry::Keep => continue,
             thegn_core::time_policy::ResourceExpiry::Quarantine(reason) => {
@@ -251,6 +252,20 @@ fn account_quarantine(record: &registry::VpsRecord, ours: &Result<String>) -> Op
         ),
         Ok(_) => None,
     }
+}
+
+fn expiry_decision(
+    record: &registry::VpsRecord,
+    now: i64,
+    created: i64,
+    max_lifetime_secs: u64,
+) -> thegn_core::time_policy::ResourceExpiry {
+    thegn_core::time_policy::resource_expiry(
+        now,
+        Some(created),
+        max_lifetime_secs,
+        (record.state == "creating").then_some(CREATING_STALE_SECS),
+    )
 }
 
 fn has_fly_work(view: &registry::LedgerView) -> bool {
@@ -428,22 +443,47 @@ mod tests {
     fn fly_orphan_deleted_after_grace() {
         let now = 10_000;
         let grace = CREATING_STALE_SECS;
-        let before_grace = thegn_core::time_policy::resource_expiry(
-            now,
-            Some(now - grace as i64 + 1),
-            0,
-            Some(grace),
-        );
+        let inventory = serde_json::json!([{
+            "id": "machine-1",
+            "name": "tg-sbx",
+            "state": "started",
+            "created_at": "1970-01-01T02:46:40Z",
+            "config": { "metadata": { "managed-by": "thegn", "tg-host": "build-host-1" } }
+        }]);
+        let created = thegn_svc::fly::machines::pending_reaper_creation_time(
+            &inventory,
+            "tg-sbx",
+            "build-host-1",
+        )
+        .unwrap();
+        assert_eq!(created, now);
+        let mut rec = account_record("acct");
+        rec.state = "creating".into();
+        rec.instance_id.clear();
+        let before_grace = expiry_decision(&rec, now + grace as i64 - 1, created, 0);
         assert_eq!(before_grace, thegn_core::time_policy::ResourceExpiry::Keep);
-        let after_grace = thegn_core::time_policy::resource_expiry(
-            now,
-            Some(now - grace as i64),
-            0,
-            Some(grace),
-        );
+        let after_grace = expiry_decision(&rec, now + grace as i64, created, 0);
         assert_eq!(after_grace, thegn_core::time_policy::ResourceExpiry::Expired);
 
         let calls = RefCell::new(Vec::new());
+        complete_reap(
+            before_grace,
+            Some(()),
+            |_| {
+                calls.borrow_mut().push("destroy");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("revoke");
+                Ok(())
+            },
+            |_| {
+                calls.borrow_mut().push("retire");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(calls.borrow().is_empty());
         complete_reap(
             after_grace,
             Some(()),
@@ -462,6 +502,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(calls.into_inner(), ["revoke", "destroy", "retire"]);
+
+        let calls = RefCell::new(Vec::new());
+        let unowned = serde_json::json!([{
+            "id": "machine-1",
+            "name": "tg-sbx",
+            "created_at": "1970-01-01T02:46:40Z",
+            "config": { "metadata": { "managed-by": "thegn", "tg-host": "other-host" } }
+        }]);
+        assert!(thegn_svc::fly::machines::pending_reaper_creation_time(
+            &unowned,
+            "tg-sbx",
+            "build-host-1",
+        )
+        .is_err());
+        let decision =
+            thegn_core::time_policy::ResourceExpiry::Quarantine("ownership unavailable");
+        assert!(complete_reap(
+            decision,
+            Some(()),
+            |_| {
+                calls.borrow_mut().push("destroy");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("revoke");
+                Ok(())
+            },
+            |_| {
+                calls.borrow_mut().push("retire");
+                Ok(())
+            },
+        )
+        .is_err());
+        assert!(calls.borrow().is_empty());
     }
 
     #[test]

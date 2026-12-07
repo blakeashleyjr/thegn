@@ -217,6 +217,11 @@ impl KeptReport {
         self.kept.push((resource.to_string(), message));
     }
 
+    #[cfg(test)]
+    pub(crate) fn entries(&self) -> &[(String, String)] {
+        &self.kept
+    }
+
     /// End of one provider kind's pass.
     pub(crate) fn publish(self, kind: &str) {
         let mut latch = kept_latch()
