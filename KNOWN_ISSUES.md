@@ -71,19 +71,38 @@ reproducible problems that are not listed here.
   notice is “the remote exec stream was lost and could not be reattached (the
   sandbox may have suspended); thegn session list shows cause:remote-exec-lost”.
   `thegn session list` shows that cause when the process did not survive.
+- **A Sprites session may appear stuck while its dropped stream reconnects.**
+  Sprites can retry the same exec; the notice says “exec stream dropped;
+  reattaching in”. Check `thegn session list`, then use
+  `thegn session attach <id>` to observe a live session again.
+- **Relaunch can reattach a live daemon-backed pane** when its daemon and saved
+  session survive. A fallback may say “could not reattach a saved pane session”;
+  it opens a fresh pane without the previous process or scrollback.
 - **Orphan provider sandboxes may continue to cost money.** The notice says
   `sandbox <name> kept (thegn land --release-sandbox, or env reap, removes it)`.
-  `thegn env reap --provider sprites` or `--provider vercel` lists candidates; inspect the dry
-  run before applying. If it says `env reap: the ledger is unreadable`, fix
-  access and retry. `thegn doctor` reports remote inventory and SSH readiness.
+  Sprites dry runs report unrecorded instances but never delete them; owners can
+  remove theirs in the Sprites dashboard. `--apply` destroys only eligible
+  recorded, unbound, over-lifetime instances and clears stale ledger records.
+  Vercel dry runs list controller-tagged instances absent from the ledger;
+  `--apply` reaps them. A post-land `kept` notice alone does not establish
+  eligibility; inspect the dry run before applying. If it says
+  `env reap: the ledger is unreadable`, fix access and retry. Doctor's
+  **Remote live readiness** is a local ledger and readiness report; use the
+  reap dry run for live provider listings.
 - **Fleet budget checks fail closed when inventory is unavailable.** The
   refusal starts `cannot verify fleet budget for <provider>`; restore provider
   access or review `[placement.fleet_budget.<provider>] max_hourly`.
+- **A fleet cap can also refuse creation when the provider's burn is at its max_hourly.** Run
+  `thegn fleet list` to identify a sandbox to stop or destroy, or raise the cap.
 - **SSH persistence and host-key state can outlive a UI session.** Relaunching
   warm-reattaches daemon-backed panes; `thegn doctor` checks remote `dtach` and
-  `mosh-server`. Provider host keys are pinned per instance under
-  `$XDG_STATE_HOME/thegn/vps/known_hosts.d/` and removed on confirmed destroy.
-  Worktree cleanup removes matching dtach sockets under the thegn cache.
+  `mosh-server`. Bounded worktree cleanup may report “could not reap remote SSH
+  sessions for <path>: <error>” and leave processes or sockets behind. After
+  connectivity returns, check the specific worktree on its host and
+  `$HOME/.cache/thegn/dtach/` or `$XDG_RUNTIME_DIR/thegn/dtach/`. OpenSSH may
+  report “Host key verification failed.” for provider connections using the
+  VPS SSH shim; per-instance pins are under
+  `$XDG_STATE_HOME/thegn/vps/known_hosts.d/` and are removed on confirmed destroy.
 
 ## Concurrency
 
