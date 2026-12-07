@@ -166,6 +166,23 @@ fn issue_fields_selection_matches_recorded_schema() {
 }
 
 #[test]
+fn inverse_relation_selection_matches_recorded_schema() {
+    let selection = selection_after(ISSUE_FIELDS, "inverseRelations");
+    let mut errors = Vec::new();
+    check_selection(
+        &selection,
+        "IssueRelationConnection",
+        "Issue.inverseRelations",
+        &mut errors,
+    );
+    assert!(
+        errors.is_empty(),
+        "inverse relation selection drifted:\n{}",
+        errors.join("\n")
+    );
+}
+
+#[test]
 fn recorded_issue_type_has_no_assignees_field() {
     // THE-72: the backend selected `assignees { nodes { name } }` on every read
     // path. Linear's Issue has singular `assignee`, so the whole document was

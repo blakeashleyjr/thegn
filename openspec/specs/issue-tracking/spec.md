@@ -47,3 +47,16 @@ argument error on the HTTP and gRPC control surfaces.
 - **THEN** `issues.list` returns the bounded rows with `complete: false` and a
   partial-list reason
 - **AND** the CLI retains those rows and reports the partial result on stderr
+
+### Requirement: Linear issue reads expose blockers
+
+Linear issue reads SHALL map blocking relations to the shared `blocked_by`
+field. A Linear issue that is blocked by another issue SHALL include the
+blocker's `linear:<identifier>` ID in both list and detail results. Relations
+of other types SHALL NOT appear as blockers.
+
+#### Scenario: List and detail reads include blocking issues
+
+- **WHEN** Linear reports an incoming `blocks` relation for an issue
+- **THEN** both `issues.list` and `issues.get` include its source issue ID in
+  `blocked_by`

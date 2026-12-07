@@ -150,6 +150,8 @@ struct LinearIssue {
     labels: Option<LinearLabelList>,
     #[serde(default)]
     attachments: Option<LinearAttachmentList>,
+    #[serde(default, rename = "inverseRelations")]
+    inverse_relations: Option<LinearIssueRelationList>,
     #[serde(default)]
     branch_name: Option<String>,
     /// Date-only `YYYY-MM-DD` (Linear `dueDate`); absent when unset.
@@ -415,6 +417,18 @@ fn linear_issue_to_domain(li: LinearIssue) -> Result<Issue, IssueError> {
         status: map_state(li.state.as_ref()),
         priority: map_priority(li.priority),
         assignees: li.assignee.map(|u| u.name).into_iter().collect(),
+        blocked_by: li
+            .inverse_relations
+            .unwrap_or_default()
+            .nodes
+            .into_iter()
+            .filter(|relation| relation.relation_type == "blocks")
+            .filter_map(|relation| {
+                relation
+                    .issue
+                    .map(|issue| format!("linear:{}", issue.identifier))
+            })
+            .collect(),
         labels: li
             .labels
             .unwrap_or_default()
@@ -451,6 +465,7 @@ const ISSUE_FIELDS: &str = r#"
     assignee { name }
     labels { nodes { name } }
     attachments { nodes { url } }
+    inverseRelations(first: 250) { nodes { type issue { identifier } } }
     branchName dueDate url updatedAt
 "#;
 
@@ -463,6 +478,24 @@ struct LinearAttachmentList {
 #[derive(Deserialize)]
 struct LinearAttachment {
     url: String,
+}
+
+#[derive(Deserialize, Default)]
+struct LinearIssueRelationList {
+    #[serde(default)]
+    nodes: Vec<LinearIssueRelation>,
+}
+
+#[derive(Deserialize)]
+struct LinearIssueRelation {
+    #[serde(rename = "type")]
+    relation_type: String,
+    issue: Option<LinearRelatedIssue>,
+}
+
+#[derive(Deserialize)]
+struct LinearRelatedIssue {
+    identifier: String,
 }
 
 /// Linear's pagination arguments accept `1..=250`; `first: 0` is rejected.
@@ -1533,6 +1566,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_issue_maps_linear_blockers() {
+        let mut issue = issue_with_label_page();
+        issue["data"]["issue"]["inverseRelations"] = json!({
+            "nodes": [
+                {"type": "blocks", "issue": {"identifier": "THE-2874"}},
+                {"type": "related", "issue": {"identifier": "THE-3000"}},
+                {"type": "blocks", "issue": null}
+            ]
+        });
+        let (result, queries) = run_get(vec![
+            issue,
+            json!({"data": {"issue": {"labels": {
+                "nodes": [],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            }}}}),
+        ])
+        .await;
+        let detail = result.unwrap();
+        assert_eq!(detail.issue.blocked_by, ["linear:THE-2874"]);
+        assert!(queries[0].contains("inverseRelations(first: 250)"));
+        assert!(queries[0].contains("issue { identifier }"));
+    }
+
+    #[tokio::test]
     async fn get_issue_label_page_failure_keeps_first_page() {
         let (result, queries) = run_get(vec![
             issue_with_label_page(),
@@ -1669,6 +1726,28 @@ mod tests {
         assert!(server.await.unwrap_err().is_cancelled());
         let queries = queries.lock().unwrap().clone();
         (result, queries)
+    }
+
+    #[tokio::test]
+    async fn list_issues_maps_linear_blockers() {
+        let mut item = list_item(1);
+        item["inverseRelations"] = json!({"nodes": [
+            {"type": "blocks", "issue": {"identifier": "THE-2874"}},
+            {"type": "related", "issue": {"identifier": "THE-3000"}}
+        ]});
+        let (result, queries) = run_list(
+            1,
+            vec![json!({"data": {"issues": {
+                "nodes": [item],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            }}})],
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        let issues = result.unwrap();
+        assert_eq!(issues[0].blocked_by, ["linear:THE-2874"]);
+        assert!(queries[0].contains("inverseRelations(first: 250)"));
+        assert!(queries[0].contains("issue { identifier }"));
     }
 
     async fn update_with_echoed_issue(issue: serde_json::Value) -> Result<Issue, IssueError> {
