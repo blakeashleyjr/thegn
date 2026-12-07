@@ -10,7 +10,8 @@ actions: []
 These are the default chords. Start at the [[command-palette]] (`Ctrl-Space`)
 for actions, files, file contents, and other searchable sections. [[search]]
 covers terminal search, Search & Replace, and help search. [[keybindings]] is
-generated from your config, including rebinds.
+generated from your config, including rebinds; [[config-reference]] lists
+every shipped config key.
 `Alt-x` means hold Alt and press x; `Alt-X` means Alt+Shift+x.
 
 ## Move around

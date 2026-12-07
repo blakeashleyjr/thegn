@@ -31,6 +31,122 @@ fn panel_keys_ratchet_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test/help-section-keys-ratchet.txt")
 }
 
+fn help_pages_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/help")
+}
+
+fn authored_help_pages() -> Vec<(String, PathBuf, String)> {
+    let dir = help_pages_dir();
+    let mut pages = std::fs::read_dir(&dir)
+        .expect("read docs/help")
+        .map(|entry| {
+            let path = entry.expect("read docs/help entry").path();
+            if path.extension().and_then(std::ffi::OsStr::to_str) != Some("md") {
+                return None;
+            }
+            let source = std::fs::read_to_string(&path).expect("read help page");
+            let frontmatter = source
+                .strip_prefix("---\n")
+                .and_then(|rest| rest.split_once("\n---\n").map(|(frontmatter, _)| frontmatter))
+                .expect("help page frontmatter");
+            let id = frontmatter
+                .lines()
+                .find_map(|line| line.strip_prefix("id: "))
+                .expect("help page id")
+                .to_string();
+            Some((id, path, source))
+        })
+        .flatten()
+        .collect::<Vec<_>>();
+    pages.sort_by(|left, right| left.0.cmp(&right.0));
+    pages
+}
+
+fn wiki_link_targets(source: &str) -> Vec<&str> {
+    source
+        .split("[[")
+        .skip(1)
+        .filter_map(|part| part.split_once("]]"))
+        .map(|(target, _)| target.split(['|', '#']).next().unwrap_or(target).trim())
+        .filter(|target| !target.is_empty())
+        .collect()
+}
+
+fn markdown_link_targets(source: &str) -> Vec<&str> {
+    let mut targets = Vec::new();
+    let mut rest = source;
+    while let Some(open) = rest.find("](") {
+        let target_start = open + 2;
+        let target = &rest[target_start..];
+        let Some(close) = target.find(')') else {
+            break;
+        };
+        let mut url = target[..close].trim();
+        if let Some(angled) = url.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+            url = angled;
+        }
+        targets.push(url);
+        rest = &target[close + 1..];
+    }
+    targets
+}
+
+#[test]
+fn help_pages_are_reachable_and_links_resolve() {
+    let pages = authored_help_pages();
+    let mut ids = BTreeSet::new();
+    for (id, _, _) in &pages {
+        assert!(ids.insert(id.as_str()), "duplicate help page id `{id}`");
+    }
+    assert!(ids.contains("index"), "help index page is missing");
+    assert!(ids.contains("help"), "help instructions page is missing");
+
+    let by_id: std::collections::BTreeMap<&str, &str> = pages
+        .iter()
+        .map(|(id, _, source)| (id.as_str(), source.as_str()))
+        .collect();
+    let mut reachable = BTreeSet::from(["index", "help"]);
+    let mut pending = vec!["index", "help"];
+    while let Some(id) = pending.pop() {
+        if let Some(source) = by_id.get(id) {
+            for target in wiki_link_targets(source) {
+                if ids.contains(target) && reachable.insert(target) {
+                    pending.push(target);
+                }
+            }
+        }
+    }
+    let orphans: Vec<&str> = ids.difference(&reachable).copied().collect();
+    assert!(
+        orphans.is_empty(),
+        "help pages are unreachable from index.md or help.md: {orphans:?}"
+    );
+
+    for (_, path, source) in &pages {
+        for url in markdown_link_targets(source) {
+            if url.is_empty() || url.starts_with('#') || url.starts_with('/')
+                || url.starts_with("//")
+                || url.split_once(':').is_some_and(|(scheme, _)| {
+                    scheme
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+                })
+            {
+                continue;
+            }
+            let relative_path = url.split(['?', '#']).next().unwrap_or(url);
+            if relative_path.is_empty() {
+                continue;
+            }
+            assert!(
+                path.parent().expect("help page parent").join(relative_path).exists(),
+                "broken relative link `{url}` in {}",
+                path.display()
+            );
+        }
+    }
+}
+
 fn known_unadvertised_panel_key(section: crate::panel::Section, chord: char) -> bool {
     matches!(
         (section, chord),

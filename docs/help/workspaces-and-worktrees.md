@@ -119,6 +119,8 @@ At startup, a `cloning` record whose process is gone or was never recorded is
 marked `abandoned`, so `repo provenance` no longer reports it as `interrupted`;
 a live foreign clone is left alone.
 
+For grouping several repos into one feature, see [[projects]].
+
 Lifecycle hooks apply to every creation door, including the wizard, `wt new`,
 issue dispatch, and the daemon's `worktrees.create` request. A blocking
 `pre_create` leaves both git and the database unchanged. The wizard schedules

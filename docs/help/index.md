@@ -27,6 +27,7 @@ the page for whatever has focus.
 
 - [[getting-started]] — the mental model in two minutes
 - [[workspaces-and-worktrees]] — the core objects and their lifecycle
+- [[projects]] — group repos into programs
 - [[keybindings]] — every key, with _your_ rebinds applied
 - [[quick-reference]] — the core keys on one page, and the actions that delete things
 - [[best-practices]] — how thegn wants to be used
@@ -62,6 +63,7 @@ the page for whatever has focus.
 - [[configuration]] — config layers and the [[config-reference]]
 - [[terminal-compatibility]] — colors, glyphs, and `thegn doctor`
 - [[release-channels]] — stable vs dev, and what's gated
+- [[notifications]] — the inbox, badges, sounds, and outbound routes
 - [[debugging]] — diagnose thegn and inspect its debugger limits
 - [[troubleshooting]] — symptom first: what you see and what to do
 - [[known-limitations]] — what does not work yet

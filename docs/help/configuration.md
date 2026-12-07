@@ -30,6 +30,8 @@ CI autofix is only permitted in trusted user configuration:
 `[project.<slug>.ci] mode = "suggest"` or `"auto"`; a repo-authored file
 cannot enable it.
 
+See [[notifications]] for the inbox, notification routes, and sound settings.
+
 `[project.<slug>]` in your own config refines settings for one repo —
 including `[project.<slug>.merge_queue]` and
 `[project.<slug>.pr_queue]`, which is where a repo whose gate,
