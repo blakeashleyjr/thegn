@@ -1506,13 +1506,10 @@ mod remote_session_reaper_tests {
         let arguments = std::fs::read_to_string(log).unwrap();
         assert!(arguments.contains("test-host.invalid\n"), "{arguments}");
         assert!(arguments.contains("/srv/work/feature"), "{arguments}");
-        assert!(arguments.contains("mosh-server"), "{arguments}");
-        assert!(arguments.contains("dtach|mosh-server"), "{arguments}");
+        assert!(arguments.contains("(dtach|mosh-server)"), "{arguments}");
         assert!(arguments.contains("kill -TERM \"$pid\""), "{arguments}");
-        assert!(
-            arguments.contains("$HOME\"/.cache/thegn/dtach/*) rm -f"),
-            "{arguments}"
-        );
+        assert!(arguments.contains(".cache/thegn/dtach/*) rel="), "{arguments}");
+        assert!(arguments.contains("*/*|.|.."), "{arguments}");
     }
 
     #[test]
@@ -1547,11 +1544,11 @@ mod remote_session_reaper_tests {
             assert!(arguments.contains(path), "{arguments}");
         }
         assert_eq!(
-            arguments.matches("dtach|mosh-server").count(),
+            arguments.matches("(dtach|mosh-server)").count(),
             2,
             "{arguments}"
         );
-        assert_eq!(arguments.matches("rm -f --").count(), 2, "{arguments}");
+        assert_eq!(arguments.matches("rm -f --").count(), 4, "{arguments}");
     }
 
     #[test]
@@ -1570,6 +1567,7 @@ mod remote_session_reaper_tests {
         assert!(args.contains("length(worktree)"), "{args}");
         assert!(args.contains("suffix == \"/\""), "{args}");
         assert!(args.contains(".cache/thegn/dtach/*"), "{args}");
+        assert!(args.contains("*/*|.|.."), "{args}");
     }
 }
 

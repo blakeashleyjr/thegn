@@ -6,51 +6,49 @@ use thegn_core::remote::SshTarget;
 /// Build an idempotent remote command that terminates matching worktree
 /// processes, their dtach/mosh masters, and any associated dtach socket.
 fn reap_script(remote_path: &str) -> String {
-    format!(
-        r#"ps -ww -axo pid=,ppid=,command= 2>/dev/null | awk -v worktree={worktree} '
-          {{ pid=$1; parent=$2; $1=$2=""; sub(/^  */, ""); args[pid]=$0; ppid[pid]=parent;
-             if (worktree_command($0) && $0 !~ /awk -v worktree=/ &&
-                 $0 !~ /ps -ww -axo pid=/ && $0 !~ /while read -r pid socket/) matched[pid]=1 }}
-          function worktree_command(command, position, suffix) {{
-            position=index(command, worktree)
-            while (position) {{
-              suffix=substr(command, position + length(worktree), 1)
-              if (suffix == "" || suffix == " " || suffix == "'" ||
-                  suffix == "\"" || suffix == "/" || suffix == ";") return 1
-              command=substr(command, position + length(worktree))
-              position=index(command, worktree)
-            }}
-            return 0
-          }}
-          function socket_for(pid, words, count, i) {{
-            socket=""
-            count=split(args[pid], words, " ")
-            for (i=1; i<count; i++) if (words[i]=="-A") socket=words[i+1]
-            return socket
-          }}
-          END {{
-            for (pid in matched) {{
+    let awk = r#"
+      { pid=$1; parent=$2; $1=$2=""; sub(/^  */, ""); args[pid]=$0; ppid[pid]=parent;
+        if (worktree_command($0) && $0 !~ /awk -v worktree=/ &&
+            $0 !~ /ps -ww -axo pid=/ && $0 !~ /while read -r pid socket/) matched[pid]=1 }
+      function worktree_command(command, position, prefix, suffix) {
+        position=index(command, worktree)
+        while (position) {
+          prefix=(position == 1) ? "" : substr(command, position - 1, 1)
+          suffix=substr(command, position + length(worktree), 1)
+          if ((prefix == "" || prefix == " " || prefix == "=" ||
+               prefix == sprintf("%c", 39) || prefix == "\"") &&
+              (suffix == "" || suffix == " " || suffix == sprintf("%c", 39) ||
+               suffix == "\"" || suffix == "/" || suffix == ";")) return 1
+          command=substr(command, position + length(worktree))
+          position=index(command, worktree)
+        }
+        return 0
+      }
+      function socket_for(pid, words, count, i) {
+        socket=""
+        count=split(args[pid], words, " ")
+        for (i=1; i<count; i++) if (words[i]=="-A") socket=words[i+1]
+        return socket
+      }
+      END {
+        for (pid in matched) {
+          p=pid
+          for (depth=0; depth<64 && p!="" && p!="0"; depth++) {
+            if (args[p] ~ /(^|[ \/])(dtach|mosh-server)( |$)/) {
               socket=""
-              if (args[pid] ~ /(^|[ \/])dtach( |$)/) socket=socket_for(pid)
-              print pid " " socket
-              p=ppid[pid]
-              for (depth=0; depth<64 && p!="" && p!="0"; depth++) {{
-                if (args[p] ~ /(^|[ \/])(dtach|mosh-server)( |$)/) {{
-                  socket=""
-                  if (args[p] ~ /(^|[ \/])dtach( |$)/) socket=socket_for(p)
-                  print p " " socket
-                }}
-                p=ppid[p]
-              }}
-            }}
-          }}' | while read -r pid socket; do
-            kill -TERM "$pid" 2>/dev/null || :
-            case "$socket" in
-              "$HOME"/.cache/thegn/dtach/*) rm -f -- "$socket" ;;
-              "${{XDG_RUNTIME_DIR:-/nonexistent}}"/thegn/dtach/*) rm -f -- "$socket" ;;
-            esac
-          done"#,
-        worktree = thegn_core::util::sh_quote(remote_path),
+              if (args[p] ~ /(^|[ \/])dtach( |$)/) socket=socket_for(p)
+              print p " " socket
+            }
+            p=ppid[p]
+          }
+        }
+      }
+    "#;
+    let quote = thegn_core::util::sh_quote;
+    format!(
+        "tmpdir=$(mktemp -d \"${{TMPDIR:-/tmp}}/thegn-reap.XXXXXX\") || exit\ntrap 'rm -rf -- \"$tmpdir\"' EXIT\nps -ww -axo pid=,ppid=,command= > \"$tmpdir/processes\" 2>/dev/null || exit\nawk -v worktree={} {} \"$tmpdir/processes\" > \"$tmpdir/matches\" || exit\nwhile read -r pid socket; do\n  kill -TERM \"$pid\" 2>/dev/null || :\n  case \"$socket\" in\n    \"$HOME\"/.cache/thegn/dtach/*) rel=\"${{socket#\"$HOME\"/.cache/thegn/dtach/}}\"; case \"$rel\" in ''|*/*|.|..) continue ;; esac; rm -f -- \"$socket\" ;;\n    \"${{XDG_RUNTIME_DIR:-/nonexistent}}\"/thegn/dtach/*) rel=\"${{socket#\"${{XDG_RUNTIME_DIR:-/nonexistent}}\"/thegn/dtach/}}\"; case \"$rel\" in ''|*/*|.|..) continue ;; esac; rm -f -- \"$socket\" ;;\nesac\ndone < \"$tmpdir/matches\"",
+        quote(remote_path),
+        quote(awk),
     )
 }
 
@@ -75,11 +73,20 @@ mod tests {
         let script = reap_script("/srv/work tree/feature");
 
         assert!(
-            script.contains("worktree='/srv/work tree/feature'"),
+            script.contains("-v worktree='/srv/work tree/feature'"),
             "{script}"
         );
-        assert!(script.contains("dtach|mosh-server"), "{script}");
+        assert!(script.contains("(dtach|mosh-server)"), "{script}");
         assert!(script.contains("rm -f -- \"$socket\""), "{script}");
+        assert!(
+            script.contains("awk -v worktree=") && script.contains("sprintf(\"%c\", 39)"),
+            "{script}"
+        );
+        assert!(
+            script.contains("ps -ww -axo pid=,ppid=,command= >") && script.contains("|| exit"),
+            "{script}"
+        );
+        assert!(script.contains("*/*|.|.."), "{script}");
         assert!(script.contains("kill -TERM \"$pid\""), "{script}");
     }
 }
