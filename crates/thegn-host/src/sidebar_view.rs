@@ -3127,25 +3127,27 @@ mod tests {
             draw_sidebar(&mut surface, rect, &model);
             let painted = surface.screen_chars_to_string();
             let hits = hit_rows(&model, rect);
-            assert!(!hits.is_empty(), "scroll={scroll} paints sidebar rows");
-            for hit in &hits {
-                let label = &model.sidebar_rows[hit.visible_index].label;
-                let painted_row = painted.lines().nth(hit.y).unwrap_or_default();
-                assert!(
-                    painted_row.contains(label),
-                    "hit row {hit:?} should paint {label:?}: {painted_row:?}"
+            let expected = if scroll == 0 {
+                [None, None, Some(0), Some(1), Some(2)]
+            } else {
+                [None, None, Some(3), Some(4), Some(5)]
+            };
+            for (screen_y, visible_index) in expected.into_iter().enumerate() {
+                assert_eq!(
+                    row_at(&hits, screen_y).map(|row| row.visible_index),
+                    visible_index,
+                    "screen row {screen_y}, scroll={scroll}"
                 );
-                for y in hit.y..hit.y + hit.height {
-                    assert_eq!(
-                        row_at(&hits, y).map(|row| row.visible_index),
-                        Some(hit.visible_index)
+                if let Some(index) = visible_index {
+                    let label = &model.sidebar_rows[index].label;
+                    let painted_row = painted.lines().nth(screen_y).unwrap_or_default();
+                    assert!(
+                        painted_row.contains(label),
+                        "screen row {screen_y} should paint {label:?}: {painted_row:?}"
                     );
                 }
             }
-            assert!(
-                row_at(&hits, rect.y + rect.rows).is_none(),
-                "below the painted rect"
-            );
+            assert_eq!(hits.len(), 3, "all three painted list rows are hittable");
         }
 
         model.sidebar_scroll = 0;

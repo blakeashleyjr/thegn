@@ -21,9 +21,17 @@ fn panel_key_reference_blocks_render_only_on_help_or_an_empty_panel() {
     };
     assert!(panel_reference_blocks_allowed(&empty));
 
-    let rect = Rect { x: 0, y: 0, cols: 44, rows: 40 };
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        cols: 44,
+        rows: 40,
+    };
     let mut model = layout_hint_model();
-    model.keyhints = vec![("Alt-1".into(), "next tab".into()), ("Alt-n".into(), "next row".into())];
+    model.keyhints = vec![
+        ("Alt-1".into(), "next tab".into()),
+        ("Alt-n".into(), "next row".into()),
+    ];
     model.keyhints.push(("↵".to_string(), "open".to_string()));
     let mut surface = Surface::new(44, 40);
     draw_panel(&mut surface, rect, &model, &content);
@@ -1996,6 +2004,7 @@ fn tab_strip_click_each_cell_hits_its_tab() {
     let model = FrameModel {
         tabs: vec!["editor".into(), "shell".into(), "logs".into()],
         active_tab: 1,
+        worktree: "example-host/feature".into(),
         ..Default::default()
     };
     let strip = Rect {
@@ -2010,34 +2019,87 @@ fn tab_strip_click_each_cell_hits_its_tab() {
     let chips = strip_chip_layout(&model, strip);
     let spans = strip_chip_spans(&model, strip);
 
-    for chip in chips.iter().filter(|chip| chip.tab_index.is_some()) {
-        let index = chip.tab_index.unwrap();
-        let painted_cells: String = painted
-            .chars()
-            .skip(chip.x)
-            .take(chip.width)
-            .collect();
-        assert_eq!(painted_cells, format!(" {} ", chip.text));
-        for x in chip.x..chip.x + chip.width {
-            assert_eq!(center_tab_hit(&model, strip, x), Some(index), "x={x}");
-            assert_eq!(
-                center_tab_action(&model, strip, x, strip.y),
-                Some(crate::element::ElementAction::SelectTab(index)),
-                "painted tab action at x={x}"
-            );
+    for chip in &chips {
+        let painted_cells: String = painted.chars().skip(chip.x).take(chip.width).collect();
+        if let Some(index) = chip.tab_index {
+            assert_eq!(painted_cells, format!(" {} ", chip.text));
+            for x in chip.x..chip.x + chip.width {
+                assert_eq!(center_tab_hit(&model, strip, x), Some(index), "x={x}");
+                assert_eq!(
+                    center_tab_action(&model, strip, x, strip.y),
+                    Some(crate::element::ElementAction::SelectTab(index)),
+                    "painted tab action at x={x}"
+                );
+            }
+        } else {
+            assert_eq!(painted_cells, chip.text);
+            for x in chip.x..chip.x + chip.width {
+                assert_eq!(center_tab_hit(&model, strip, x), None, "overflow x={x}");
+                assert_eq!(
+                    center_tab_action(&model, strip, x, strip.y),
+                    Some(crate::element::ElementAction::TabOverflow(
+                        chip.overflow_target.unwrap_or(model.active_tab)
+                    )),
+                    "painted overflow action at x={x}"
+                );
+            }
         }
     }
     assert_eq!(spans.len(), model.tabs.len());
-    assert_eq!(center_tab_hit(&model, strip, 0), None, "worktree label");
-    assert_eq!(center_tab_action(&model, strip, 0, strip.y), None);
-    assert_eq!(center_tab_hit(&model, strip, strip.cols), None, "outside strip");
+    let tab_actions: Vec<Option<crate::element::ElementAction>> = (0..strip.cols)
+        .map(|x| {
+            chips.iter().find_map(|chip| {
+                (chip.tab_index.is_some() && x >= chip.x && x < chip.x + chip.width)
+                    .then(|| crate::element::ElementAction::SelectTab(chip.tab_index.unwrap()))
+                    .or_else(|| {
+                        (chip.tab_index.is_none() && x >= chip.x && x < chip.x + chip.width).then(
+                            || {
+                                crate::element::ElementAction::TabOverflow(
+                                    chip.overflow_target.unwrap_or(model.active_tab),
+                                )
+                            },
+                        )
+                    })
+            })
+        })
+        .collect();
+    for (x, expected) in tab_actions.iter().enumerate() {
+        assert_eq!(
+            center_tab_action(&model, strip, x, strip.y),
+            expected.clone(),
+            "x={x}"
+        );
+        let expected_hit = chips.iter().find_map(|chip| {
+            chip.tab_index.filter(|_| {
+                x >= chip.x && x < (chip.x + chip.width + 1).min(strip_chip_end(&model, strip))
+            })
+        });
+        assert_eq!(center_tab_hit(&model, strip, x), expected_hit, "x={x}");
+    }
+    for y in [strip.y.saturating_sub(1), strip.y + strip.rows] {
+        for x in 0..strip.cols {
+            assert_eq!(center_tab_action(&model, strip, x, y), None, "x={x}, y={y}");
+        }
+    }
+    // center_tab_hit intentionally widens tab targets by one spacing column;
+    // that column is not part of the exact action span.
+    for (chip, next) in chips.iter().zip(chips.iter().skip(1)) {
+        let gap = chip.x + chip.width;
+        if gap < next.x {
+            assert_eq!(center_tab_hit(&model, strip, gap), chip.tab_index);
+            assert_eq!(center_tab_action(&model, strip, gap, strip.y), None);
+        }
+    }
     assert_eq!(center_tab_action(&model, strip, strip.cols, strip.y), None);
 }
 
 #[test]
 fn hit_table_rebuilt_after_resize() {
     let model = FrameModel {
-        tabs: vec!["a-very-long-tab-title".into(), "another-long-tab-title".into()],
+        tabs: vec![
+            "a-very-long-tab-title".into(),
+            "another-long-tab-title".into(),
+        ],
         active_tab: 0,
         ..Default::default()
     };
@@ -2045,37 +2107,73 @@ fn hit_table_rebuilt_after_resize() {
     let narrow = layout::compute(20, 24, false, false);
     assert_ne!(wide.center_tabs.cols, narrow.center_tabs.cols);
 
+    let mut wide_actions = None;
     for strip in [wide.center_tabs, narrow.center_tabs] {
         let mut surface = Surface::new(strip.x + strip.cols, strip.y + strip.rows);
         draw_center_tabs(&mut surface, strip, &model);
         let painted = surface.screen_chars_to_string();
         let chips = strip_chip_layout(&model, strip);
-        let spans = strip_chip_spans(&model, strip);
-        assert_eq!(
-            spans.len(),
-            chips.iter().filter(|chip| chip.tab_index.is_some()).count()
-        );
-        for chip in chips.iter().filter(|chip| chip.tab_index.is_some()) {
-            let index = chip.tab_index.unwrap();
-            for x in chip.x..chip.x + chip.width {
-                assert_eq!(center_tab_hit(&model, strip, x), Some(index), "x={x}");
-                assert_eq!(
-                    center_tab_action(&model, strip, x, strip.y),
-                    Some(crate::element::ElementAction::SelectTab(index)),
-                    "resized tab action at x={x}"
-                );
-            }
-            assert!(
-                painted.lines().nth(strip.y).unwrap_or_default().contains(&chip.text),
-                "resized paint includes {:?}",
-                chip.text
+        let row: Vec<char> = painted
+            .lines()
+            .nth(strip.y)
+            .unwrap_or_default()
+            .chars()
+            .collect();
+        let mut expected = vec![None; strip.cols];
+        for chip in &chips {
+            let displayed = if chip.tab_index.is_some() {
+                format!(" {} ", chip.text)
+            } else {
+                chip.text.clone()
+            };
+            assert_eq!(
+                row.get(chip.x..chip.x + chip.width)
+                    .map(|cells| cells.iter().collect::<String>())
+                    .as_deref(),
+                Some(displayed.as_str()),
+                "resized paint at {}..{}",
+                chip.x,
+                chip.x + chip.width
+            );
+            let action = chip.tab_index.map_or_else(
+                || {
+                    crate::element::ElementAction::TabOverflow(
+                        chip.overflow_target.unwrap_or(model.active_tab),
+                    )
+                },
+                crate::element::ElementAction::SelectTab,
+            );
+            expected[chip.x - strip.x..chip.x - strip.x + chip.width].fill(Some(action));
+        }
+        if strip.cols == narrow.center_tabs.cols {
+            assert!(chips.iter().any(|chip| chip.overflow_target.is_some()));
+        }
+        for (offset, action) in expected.iter().enumerate() {
+            let x = strip.x + offset;
+            assert_eq!(
+                center_tab_action(&model, strip, x, strip.y),
+                action.clone(),
+                "x={x}"
             );
         }
-        assert_eq!(
-            center_tab_hit(&model, strip, strip.x + strip.cols),
-            None,
-            "the rebuilt hit geometry excludes cells beyond the resized strip"
-        );
+        for y in [strip.y.saturating_sub(1), strip.y + strip.rows] {
+            for x in strip.x..strip.x + strip.cols {
+                assert_eq!(center_tab_action(&model, strip, x, y), None, "x={x}, y={y}");
+            }
+        }
+        if strip.cols == wide.center_tabs.cols {
+            wide_actions = Some((strip.x, expected));
+        } else if let Some((previous_x, previous)) = &wide_actions {
+            let start = strip.x.max(*previous_x);
+            let end = (strip.x + strip.cols).min(*previous_x + previous.len());
+            let changed = (start..end)
+                .find(|x| previous[*x - *previous_x] != expected[*x - strip.x])
+                .expect("resize changes a tab action within the narrow strip");
+            assert_eq!(
+                center_tab_action(&model, strip, changed, strip.y),
+                expected[changed - strip.x]
+            );
+        }
     }
 }
 
@@ -2134,7 +2232,9 @@ fn tab_layout_uses_active_shrink_when_inactive_shortening_collides() {
     let titles = vec!["abcdefghij".into(), "sameXendz".into(), "same…ndz".into()];
     let chips = layout_tab_chips(&titles, 0, 34);
     assert_eq!(chips.len(), 3);
-    assert!(UnicodeWidthStr::width(chips[0].text.as_str()) < UnicodeWidthStr::width(titles[0].as_str()));
+    assert!(
+        UnicodeWidthStr::width(chips[0].text.as_str()) < UnicodeWidthStr::width(titles[0].as_str())
+    );
     assert_eq!(chips[1].text, "sameXendz");
     assert_eq!(chips[2].text, "same…ndz");
 }
@@ -2153,12 +2253,12 @@ fn tab_layout_window_keeps_shortened_titles_distinguishable() {
         .filter(|chip| chip.tab_index.is_some())
         .map(|chip| chip.text.as_str())
         .collect::<Vec<_>>();
-    assert!(visible.iter().enumerate().all(|(index, label)| {
+    assert!(
         visible
             .iter()
-            .skip(index + 1)
-            .all(|other| label != other)
-    }));
+            .enumerate()
+            .all(|(index, label)| { visible.iter().skip(index + 1).all(|other| label != other) })
+    );
     assert!(chips.iter().any(|chip| chip.tab_index == Some(2)));
     assert!(chips.iter().all(|chip| chip.x + chip.width <= 36));
 }
@@ -2202,11 +2302,19 @@ fn tab_layout_reports_hidden_counts_on_both_sides_of_active_window() {
     assert!(chips.iter().any(|chip| chip.tab_index == Some(2)));
     assert!(chips.iter().any(|chip| chip.tab_index == Some(3)));
     assert_eq!(
-        chips.iter().find(|chip| chip.text == "‹2").unwrap().overflow_target,
+        chips
+            .iter()
+            .find(|chip| chip.text == "‹2")
+            .unwrap()
+            .overflow_target,
         Some(1)
     );
     assert_eq!(
-        chips.iter().find(|chip| chip.text == "3›").unwrap().overflow_target,
+        chips
+            .iter()
+            .find(|chip| chip.text == "3›")
+            .unwrap()
+            .overflow_target,
         Some(4)
     );
     let picker_chips = layout_tab_chips(&titles[..5], 2, 27);
@@ -2215,7 +2323,10 @@ fn tab_layout_reports_hidden_counts_on_both_sides_of_active_window() {
     assert_eq!(before.overflow_target, Some(0));
     assert_eq!(after.overflow_target, Some(3));
     assert!(picker_chips.iter().any(|chip| chip.tab_index == Some(2)));
-    assert_eq!(picker_chips.last().unwrap().x + picker_chips.last().unwrap().width, 27);
+    assert_eq!(
+        picker_chips.last().unwrap().x + picker_chips.last().unwrap().width,
+        27
+    );
 }
 
 #[test]
@@ -2260,7 +2371,10 @@ fn tab_layout_counts_every_overflow_gap_and_uses_compact_narrow_fallback() {
     assert!(thirteen.iter().any(|chip| chip.overflow_target.is_some()));
     let combined = thirteen.iter().find(|chip| chip.text == "+2").unwrap();
     assert_eq!(combined.width, 2);
-    let active = thirteen.iter().find(|chip| chip.tab_index == Some(1)).unwrap();
+    let active = thirteen
+        .iter()
+        .find(|chip| chip.tab_index == Some(1))
+        .unwrap();
     assert_ne!(active.text, titles[1]);
     assert!(thirteen.last().unwrap().x + thirteen.last().unwrap().width <= 13);
 
@@ -2437,9 +2551,11 @@ fn tab_paint_hit_testing_and_drag_spans_share_the_abbreviated_layout() {
     let tab_spans = strip_chip_spans(&model, strip);
 
     assert!(chips.iter().any(|chip| chip.text.contains('…')));
-    assert!(chips
-        .last()
-        .is_some_and(|chip| chip.x + chip.width <= strip_chip_end(&model, strip)));
+    assert!(
+        chips
+            .last()
+            .is_some_and(|chip| chip.x + chip.width <= strip_chip_end(&model, strip))
+    );
     assert_eq!(
         tab_spans.len(),
         chips.iter().filter(|chip| chip.tab_index.is_some()).count()
@@ -5446,12 +5562,27 @@ fn panel_width_chip_click_expands_and_tab_click_stays_a_tab() {
     };
     let frame =
         crate::panel::frame::build_panel(&model, &ui, rect.cols, rect.rows, model.panel_focused);
+    let mut surface = Surface::new(rect.x + rect.cols, rect.y + rect.rows);
+    draw_panel(&mut surface, rect, &model, &ui);
+    let painted: Vec<char> = surface
+        .screen_chars_to_string()
+        .lines()
+        .nth(rect.y)
+        .unwrap_or_default()
+        .chars()
+        .collect();
     let chip = frame
         .col_hits
         .iter()
         .find(|c| c.row == 0)
         .expect("the tab row carries the width chip");
     for x in chip.cols.start..chip.cols.end {
+        assert!(
+            painted
+                .get(rect.x + x)
+                .is_some_and(|cell| !cell.is_whitespace()),
+            "painted width chip at column {x}"
+        );
         assert_eq!(
             panel_hit_at(&model, &ui, rect, rect.x + x, rect.y),
             Some(PanelHit::Expand)
@@ -5459,9 +5590,29 @@ fn panel_width_chip_click_expands_and_tab_click_stays_a_tab() {
         assert_eq!(panel_tab_hit(&model, &ui, rect, rect.x + x, rect.y), None);
     }
     for (tab_cols, tab) in &frame.tab_spans {
+        assert!(
+            painted[rect.x + tab_cols.start..rect.x + tab_cols.end]
+                .iter()
+                .all(|cell| !cell.is_whitespace()),
+            "painted panel tab {tab:?}"
+        );
         for x in tab_cols.start..tab_cols.end {
             assert_eq!(panel_hit_at(&model, &ui, rect, rect.x + x, rect.y), None);
-            assert_eq!(panel_tab_hit(&model, &ui, rect, rect.x + x, rect.y), Some(*tab));
+            assert_eq!(
+                panel_tab_hit(&model, &ui, rect, rect.x + x, rect.y),
+                Some(*tab)
+            );
+        }
+    }
+    let covered: Vec<bool> = (0..rect.cols)
+        .map(|x| {
+            frame.tab_spans.iter().any(|(span, _)| span.contains(&x)) || chip.cols.contains(&x)
+        })
+        .collect();
+    for (x, covered) in covered.into_iter().enumerate() {
+        if !covered {
+            assert_eq!(panel_tab_hit(&model, &ui, rect, rect.x + x, rect.y), None);
+            assert_eq!(panel_hit_at(&model, &ui, rect, rect.x + x, rect.y), None);
         }
     }
 }
