@@ -205,6 +205,105 @@ pub fn detect_cap_facts() -> CapFacts {
     })
 }
 
+/// Environment required by the outer `systemd-run --user` client. A scope
+/// wrapper passes these explicitly because some callers deliberately clear
+/// their child environment; the wrapped command removes them again before it
+/// enters the sandbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScopeBusEnv {
+    runtime_dir: Option<String>,
+    bus_address: Option<String>,
+}
+
+fn scope_bus_env(
+    runtime_dir: Option<&std::ffi::OsStr>,
+    bus_address: Option<&std::ffi::OsStr>,
+) -> Option<ScopeBusEnv> {
+    let runtime_dir = match runtime_dir {
+        Some(value) => {
+            let value = value.to_str()?.to_owned();
+            (!value.is_empty()).then_some(value)
+        }
+        None => None,
+    };
+    let bus_address = match bus_address {
+        Some(value) => {
+            let value = value.to_str()?.to_owned();
+            (!value.is_empty()).then_some(value)
+        }
+        None => None,
+    };
+    if !user_manager_reachable(
+        runtime_dir.as_deref().map(std::ffi::OsStr::new),
+        bus_address.as_deref().map(std::ffi::OsStr::new),
+        &|path| path.exists(),
+    ) {
+        return None;
+    }
+    Some(ScopeBusEnv {
+        runtime_dir,
+        bus_address,
+    })
+}
+
+fn current_scope_bus_env() -> Option<ScopeBusEnv> {
+    scope_bus_env(
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        std::env::var_os("DBUS_SESSION_BUS_ADDRESS").as_deref(),
+    )
+}
+
+fn cpu_cap_for_scope_env(facts: CapFacts, bus_env: Option<&ScopeBusEnv>) -> CpuCap {
+    choose_cpu_cap(
+        facts.systemd_run,
+        facts.cgroup_cpu_delegated,
+        bus_env.is_some(),
+        facts.nice,
+    )
+}
+
+fn keep_bus_for_scope_only(argv: Vec<String>, bus_env: &ScopeBusEnv) -> Vec<String> {
+    if argv.first().map(String::as_str) != Some("systemd-run") {
+        return argv;
+    }
+    let Some(separator) = argv.iter().position(|word| word == "--") else {
+        return argv;
+    };
+    let mut wrapped = vec!["env".into()];
+    if let Some(runtime_dir) = &bus_env.runtime_dir {
+        wrapped.push(format!("XDG_RUNTIME_DIR={runtime_dir}"));
+    }
+    if let Some(bus_address) = &bus_env.bus_address {
+        wrapped.push(format!("DBUS_SESSION_BUS_ADDRESS={bus_address}"));
+    }
+    wrapped.extend(argv[..=separator].iter().cloned());
+    wrapped.extend([
+        "env".into(),
+        "-u".into(),
+        "XDG_RUNTIME_DIR".into(),
+        "-u".into(),
+        "DBUS_SESSION_BUS_ADDRESS".into(),
+    ]);
+    wrapped.extend(argv[separator + 1..].iter().cloned());
+    wrapped
+}
+
+fn already_has_scope_bus_wrapper(argv: &[String]) -> bool {
+    argv.first().map(String::as_str) == Some("env")
+        && argv
+            .iter()
+            .position(|word| word == "systemd-run")
+            .is_some_and(|index| {
+                (argv[..index]
+                    .iter()
+                    .any(|word| word.starts_with("XDG_RUNTIME_DIR="))
+                    || argv[..index]
+                        .iter()
+                        .any(|word| word.starts_with("DBUS_SESSION_BUS_ADDRESS=")))
+                    && argv[index..].iter().any(|word| word == "--scope")
+            })
+}
+
 /// The selected mechanism from the cached host facts.
 pub fn detect_cpu_cap() -> CpuCap {
     detect_cap_facts().cap()
@@ -739,15 +838,32 @@ fn wrap_argv_role(spec: &SandboxSpec, argv: Vec<String>, background: bool) -> Ve
         argv
     };
     let argv_original = argv.clone();
+    let bus_env = current_scope_bus_env();
+    let facts = detect_cap_facts();
+    // The scope's explicit environment is the same environment used to decide
+    // whether `systemd-run --user` can reach the user manager. In particular,
+    // do not trust a cached positive probe after a caller has scrubbed env.
+    let mechanism = cpu_cap_for_scope_env(facts, bus_env.as_ref());
     let wrapped = cap_prefix(
         spec.backend,
         spec.placement.is_local(),
         &spec.limits,
         argv,
-        detect_cpu_cap(),
+        mechanism,
         role,
     );
-    pane_wrap_or_plain(wrapped, argv_original, scope_known_unusable())
+    let wrapped = pane_wrap_or_plain(wrapped, argv_original.clone(), scope_known_unusable());
+    let wrapped = if wrapped.first().map(String::as_str) == Some("systemd-run")
+        && argv_original.first().map(String::as_str) != Some("systemd-run")
+    {
+        bus_env
+            .as_ref()
+            .map(|env| keep_bus_for_scope_only(wrapped.clone(), env))
+            .unwrap_or(wrapped)
+    } else {
+        wrapped
+    };
+    wrapped
 }
 
 fn pane_wrap_or_plain(
@@ -896,16 +1012,24 @@ pub fn wrap_uncontained_pane_argv(argv: Vec<String>) -> Vec<String> {
     let Some(limits) = BACKGROUND_LIMITS.get() else {
         return argv;
     };
+    let bus_env = current_scope_bus_env();
+    let mech = cpu_cap_for_scope_env(detect_cap_facts(), bus_env.as_ref());
     let wrapped = cap_prefix(
         Backend::None,
         true,
         limits,
         argv.clone(),
-        detect_cpu_cap(),
+        mech,
         CapRole::Pane,
     );
-    if wrapped.first().map(String::as_str) == Some("systemd-run") && !background_scope_usable() {
-        return argv;
+    if wrapped.first().map(String::as_str) == Some("systemd-run") {
+        let Some(bus_env) = bus_env else {
+            return argv;
+        };
+        if !background_scope_usable_with_env(&bus_env) {
+            return argv;
+        }
+        return keep_bus_for_scope_only(wrapped, &bus_env);
     }
     wrapped
 }
@@ -949,8 +1073,13 @@ pub fn publish_background_limits(limits: SandboxLimits) {
 /// process (memoized) to be sure. Only background callers reach this; the pane
 /// path must never spawn near the event loop.
 fn background_scope_usable() -> bool {
+    current_scope_bus_env().is_some_and(|bus_env| background_scope_usable_with_env(&bus_env))
+}
+
+fn background_scope_usable_with_env(bus_env: &ScopeBusEnv) -> bool {
     *SCOPE_USABLE.get_or_init(|| {
-        std::process::Command::new("systemd-run")
+        let mut command = std::process::Command::new("systemd-run");
+        command
             .args([
                 "--user",
                 "--scope",
@@ -962,7 +1091,14 @@ fn background_scope_usable() -> bool {
             ])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if let Some(runtime_dir) = &bus_env.runtime_dir {
+            command.env("XDG_RUNTIME_DIR", runtime_dir.as_str());
+        }
+        if let Some(bus_address) = &bus_env.bus_address {
+            command.env("DBUS_SESSION_BUS_ADDRESS", bus_address.as_str());
+        }
+        command
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
@@ -1238,7 +1374,9 @@ fn wrap_reporting_inner(
         );
         return (nice_wrapped, background_wrap_outcome(false, true, false, false));
     }
-    let mech = detect_cpu_cap();
+    let bus_env = current_scope_bus_env();
+    let facts = detect_cap_facts();
+    let mech = cpu_cap_for_scope_env(facts, bus_env.as_ref());
     // Only spend a sequence number when the name can actually be used.
     let unit = tag
         .filter(|_| mech == CpuCap::ScopeHard)
@@ -1255,7 +1393,9 @@ fn wrap_reporting_inner(
     // Only the scope path can break the inner command; `nice` cannot.
     let wraps_with_scope = wrapped.first().map(String::as_str) == Some("systemd-run");
     let scope_usable = if wraps_with_scope {
-        background_scope_usable()
+        bus_env
+            .as_ref()
+            .is_some_and(background_scope_usable_with_env)
     } else {
         false
     };
@@ -1263,6 +1403,14 @@ fn wrap_reporting_inner(
     if outcome == BackgroundWrap::ScopeUnusable {
         return (argv, outcome);
     }
+    let wrapped = if wraps_with_scope {
+        bus_env
+            .as_ref()
+            .map(|env| keep_bus_for_scope_only(wrapped.clone(), env))
+            .unwrap_or(wrapped)
+    } else {
+        wrapped
+    };
     (wrapped, outcome)
 }
 
@@ -1369,6 +1517,7 @@ fn cap_prefix_named(
     // deferred (needs a remote cgroup probe).
     if !matches!(backend, Backend::Bwrap | Backend::None)
         || !is_local
+        || already_has_scope_bus_wrapper(&argv)
         || argv.first().map(String::as_str) == Some("systemd-run")
     {
         return argv;
@@ -1450,6 +1599,70 @@ mod tests {
             memory_swap: None,
             memory_swap_total: None,
         }
+    }
+
+    #[test]
+    fn scope_wrapper_gets_bus_environment_but_inner_command_does_not() {
+        let bus_env = ScopeBusEnv {
+            runtime_dir: Some("/runtime/test".into()),
+            bus_address: Some("unix:path=/runtime/test/bus".into()),
+        };
+        let argv = vec![
+            "systemd-run".into(),
+            "--user".into(),
+            "--scope".into(),
+            "--".into(),
+            "bwrap".into(),
+            "--".into(),
+            "agent".into(),
+        ];
+        let wrapped = keep_bus_for_scope_only(argv, &bus_env);
+        assert_eq!(
+            wrapped[..5].iter().map(String::as_str).collect::<Vec<_>>(),
+            vec![
+                "env",
+                "XDG_RUNTIME_DIR=/runtime/test",
+                "DBUS_SESSION_BUS_ADDRESS=unix:path=/runtime/test/bus",
+                "systemd-run",
+                "--user"
+            ]
+        );
+        let separator = wrapped.iter().position(|word| word == "--").unwrap();
+        assert_eq!(
+            wrapped[separator + 1..separator + 6]
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec![
+                "env",
+                "-u",
+                "XDG_RUNTIME_DIR",
+                "-u",
+                "DBUS_SESSION_BUS_ADDRESS"
+            ]
+        );
+        assert_eq!(
+            wrapped[separator + 6..]
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["bwrap", "--", "agent"]
+        );
+    }
+
+    #[test]
+    fn missing_spawn_bus_selects_the_soft_cap() {
+        let bus_env = scope_bus_env(None, None);
+        let facts = CapFacts {
+            systemd_run: true,
+            cgroup_cpu_delegated: true,
+            user_manager: true,
+            nice: true,
+        };
+        assert_eq!(
+            cpu_cap_for_scope_env(facts, bus_env.as_ref()),
+            CpuCap::NiceSoft
+        );
     }
 
     #[test]

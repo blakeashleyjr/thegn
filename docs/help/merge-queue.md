@@ -483,7 +483,9 @@ that can read its visible path can read the prompt while the run is active.
 If a queue agent is refused at sandbox entry, it is not started and its row
 records the refusal class and fix; merge-queue rows stay
 `agent_blocked`, while PR-queue rows need `needs_human`. Autopilot records the
-same refusal hint in its failure state.
+same refusal hint in its failure state. A systemd user-scope wrapper that
+cannot connect to the user bus is also held as infrastructure before an agent
+attempt is spent, with the wrapper diagnostic recorded on the row.
 
 What the agent is _told_ is yours to change. Leave a prompt empty for
 thegn's built-in instructions, or override one per blocker kind:

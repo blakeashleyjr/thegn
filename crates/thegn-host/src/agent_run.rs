@@ -1310,6 +1310,9 @@ pub(crate) fn run_outcome_cancellable(
             "agent run finished"
         ),
     }
+    if let Some(reason) = bounded::scope_bus_failure(&argv, &result.outcome, &result.stderr.bytes) {
+        return AgentRunVerdict::NotStarted(reason);
+    }
     bounded::verdict(&result.outcome, task.sandbox.is_some())
 }
 
@@ -1445,6 +1448,42 @@ pub(crate) mod bounded {
                 AgentRunVerdict::Interrupted(format!("could not reap: {error}"))
             }
         }
+    }
+
+    /// A systemd user-scope bus failure happens before the agent starts, so it
+    /// is an infrastructure hold even though `systemd-run` exits nonzero.
+    pub(crate) fn scope_bus_failure(
+        argv: &[String],
+        outcome: &AgentRunOutcome,
+        stderr: &[u8],
+    ) -> Option<String> {
+        let status = match outcome {
+            AgentRunOutcome::Exited(status) if !status.success() => status,
+            _ => return None,
+        };
+        let wrapper = argv
+            .iter()
+            .position(|word| word == "systemd-run")
+            .is_some_and(|index| {
+                (argv[..index]
+                    .iter()
+                    .any(|word| word.starts_with("XDG_RUNTIME_DIR="))
+                    || argv[..index]
+                        .iter()
+                        .any(|word| word.starts_with("DBUS_SESSION_BUS_ADDRESS=")))
+                    && argv[index..].iter().any(|word| word == "--scope")
+            });
+        let stderr = String::from_utf8_lossy(stderr);
+        if !wrapper || !stderr.contains("Failed to connect to bus") {
+            return None;
+        }
+        Some(format!(
+            "systemd scope could not start the agent (exit {}): {}",
+            status
+                .code()
+                .map_or_else(|| "signal".to_string(), |code| code.to_string()),
+            stderr.trim()
+        ))
     }
 
     #[derive(Debug)]
@@ -1630,6 +1669,43 @@ pub(crate) mod bounded {
                 verdict(&AgentRunOutcome::Spawn(std::io::Error::other("x")), false),
                 super::super::AgentRunVerdict::NotStarted(_)
             ));
+        }
+
+        #[test]
+        fn systemd_bus_bringup_failure_is_infrastructure() {
+            let status = std::process::ExitStatus::from_raw(1 << 8);
+            let outcome = AgentRunOutcome::Exited(status);
+            let argv = [
+                "env",
+                "XDG_RUNTIME_DIR=/runtime/test",
+                "DBUS_SESSION_BUS_ADDRESS=unix:path=/runtime/test/bus",
+                "systemd-run",
+                "--user",
+                "--scope",
+                "--",
+                "env",
+                "-u",
+                "XDG_RUNTIME_DIR",
+                "-u",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "bwrap",
+            ]
+            .map(str::to_owned);
+            let reason = scope_bus_failure(
+                &argv,
+                &outcome,
+                b"Failed to connect to bus: No medium found\n",
+            )
+            .expect("scope bus bring-up failure must be held");
+            assert!(reason.contains("Failed to connect to bus"), "{reason}");
+            assert_eq!(
+                super::super::AgentRunVerdict::NotStarted(reason).not_started(),
+                Some("systemd scope could not start the agent (exit 1): Failed to connect to bus: No medium found")
+            );
+            assert!(
+                scope_bus_failure(&["agent".into()], &outcome, b"Failed to connect to bus")
+                    .is_none()
+            );
         }
 
         const MIB2: usize = 2 << 20;
