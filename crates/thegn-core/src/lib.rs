@@ -441,6 +441,7 @@ pub mod share;
 pub mod shared_layout;
 pub mod shellinv;
 pub mod snapshot_meta;
+pub mod stop;
 pub mod spillover;
 pub mod sprite_hold;
 pub mod ssh_creds;
