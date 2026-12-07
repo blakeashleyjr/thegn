@@ -150,6 +150,8 @@ struct LinearIssue {
     labels: Option<LinearLabelList>,
     #[serde(default)]
     attachments: Option<LinearAttachmentList>,
+    #[serde(default, rename = "inverseRelations")]
+    inverse_relations: Option<LinearIssueRelationList>,
     #[serde(default)]
     branch_name: Option<String>,
     /// Date-only `YYYY-MM-DD` (Linear `dueDate`); absent when unset.
@@ -415,6 +417,18 @@ fn linear_issue_to_domain(li: LinearIssue) -> Result<Issue, IssueError> {
         status: map_state(li.state.as_ref()),
         priority: map_priority(li.priority),
         assignees: li.assignee.map(|u| u.name).into_iter().collect(),
+        blocked_by: li
+            .inverse_relations
+            .unwrap_or_default()
+            .nodes
+            .into_iter()
+            .filter(|relation| relation.relation_type == "blocks")
+            .filter_map(|relation| {
+                relation
+                    .issue
+                    .map(|issue| format!("linear:{}", issue.identifier))
+            })
+            .collect(),
         labels: li
             .labels
             .unwrap_or_default()
@@ -451,6 +465,22 @@ const ISSUE_FIELDS: &str = r#"
     assignee { name }
     labels { nodes { name } }
     attachments { nodes { url } }
+    inverseRelations(first: 10) {
+        nodes { type issue { identifier } }
+        pageInfo { hasNextPage endCursor }
+    }
+    branchName dueDate url updatedAt
+"#;
+
+// Mutations need to echo the fields used to verify writes, not the paged
+// blocker connection selected by list and detail reads.
+const ISSUE_MUTATION_FIELDS: &str = r#"
+    id identifier title description
+    state { type }
+    priority
+    assignee { name }
+    labels { nodes { name } }
+    attachments { nodes { url } }
     branchName dueDate url updatedAt
 "#;
 
@@ -465,8 +495,42 @@ struct LinearAttachment {
     url: String,
 }
 
+#[derive(Deserialize, Default)]
+struct LinearIssueRelationList {
+    #[serde(default)]
+    nodes: Vec<LinearIssueRelation>,
+    #[serde(default, rename = "pageInfo")]
+    page_info: Option<LinearPageInfo>,
+}
+
+#[derive(Deserialize)]
+struct LinearIssueRelation {
+    #[serde(rename = "type")]
+    relation_type: String,
+    issue: Option<LinearRelatedIssue>,
+}
+
+#[derive(Deserialize)]
+struct LinearRelatedIssue {
+    identifier: String,
+}
+
+#[derive(Deserialize)]
+struct LinearIssueRelations {
+    issue: LinearRelationDetail,
+}
+
+#[derive(Deserialize)]
+struct LinearRelationDetail {
+    #[serde(rename = "inverseRelations")]
+    inverse_relations: Option<LinearIssueRelationList>,
+}
+
 /// Linear's pagination arguments accept `1..=250`; `first: 0` is rejected.
 const MAX_PAGE_SIZE: usize = 250;
+/// Keep list/search fan-out within Linear's GraphQL complexity limit when each
+/// issue also selects a bounded first page of blocker relations.
+const MAX_ISSUE_PAGE_SIZE: usize = 100;
 const MAX_LIST_PAGES: usize = 20;
 
 struct PageReasons {
@@ -504,9 +568,9 @@ const SEARCH_REASONS: PageReasons = PageReasons {
 #[cfg(test)]
 fn page_size(limit: usize) -> usize {
     if limit == 0 {
-        MAX_PAGE_SIZE
+        MAX_ISSUE_PAGE_SIZE
     } else {
-        limit.min(MAX_PAGE_SIZE)
+        limit.min(MAX_ISSUE_PAGE_SIZE)
     }
 }
 
@@ -583,7 +647,7 @@ fn build_list_page_query(
     if !conditions.is_empty() {
         args.push(format!("filter: {{ {} }}", conditions.join(", ")));
     }
-    args.push(format!("first: {}", first.clamp(1, MAX_PAGE_SIZE)));
+    args.push(format!("first: {}", first.clamp(1, MAX_ISSUE_PAGE_SIZE)));
     if let Some(cursor) = after {
         args.push(format!(r#"after: "{}""#, escape_graphql_str(cursor)));
     }
@@ -614,7 +678,7 @@ fn build_search_page_query(query: &str, after: Option<&str>, first: usize) -> St
                     pageInfo {{ hasNextPage endCursor }}
                 }}
             }}"#,
-        first.clamp(1, MAX_PAGE_SIZE),
+        first.clamp(1, MAX_ISSUE_PAGE_SIZE),
         after.as_deref().unwrap_or("")
     )
 }
@@ -630,7 +694,7 @@ fn build_create_mutation() -> String {
     format!(
         r#"mutation($title: String!, $priority: Int, $description: String, $teamId: String) {{
             issueCreate(input: {{ title: $title, priority: $priority, description: $description, teamId: $teamId }}) {{
-                issue {{ {ISSUE_FIELDS} }}
+                issue {{ {ISSUE_MUTATION_FIELDS} }}
             }}
         }}"#
     )
@@ -666,6 +730,67 @@ fn build_comments_page_query(identifier: &str, after: &str) -> String {
                 }}
             }} }}"#
     )
+}
+
+fn build_relations_page_query(identifier: &str, after: &str) -> String {
+    let identifier = escape_graphql_str(identifier);
+    let after = escape_graphql_str(after);
+    format!(
+        r#"query {{ issue(id: "{identifier}") {{
+                inverseRelations(first: {MAX_PAGE_SIZE}, after: "{after}") {{
+                    nodes {{ type issue {{ identifier }} }}
+                    pageInfo {{ hasNextPage endCursor }}
+                }}
+            }} }}"#
+    )
+}
+
+/// Read every page of an issue's inverse relations. Returning an error when
+/// Linear omits pagination metadata prevents a partial blocker list from being
+/// treated as a complete issue.
+async fn collect_relation_pages(
+    op: &mut TrackerHttpOperation<'_>,
+    identifier: &str,
+    mut page: LinearIssueRelationList,
+) -> Result<LinearIssueRelationList, IssueError> {
+    #[derive(Serialize)]
+    struct Vars {}
+
+    let mut all = std::mem::take(&mut page.nodes);
+    let mut seen_cursors = std::collections::HashSet::new();
+    for page_number in 0..MAX_LIST_PAGES {
+        let info = page.page_info.ok_or_else(|| {
+            IssueError::Parse("Linear blocker pagination incomplete: missing metadata".into())
+        })?;
+        if !info.has_next_page {
+            return Ok(LinearIssueRelationList {
+                nodes: all,
+                page_info: Some(info),
+            });
+        }
+        let cursor = info.end_cursor.ok_or_else(|| {
+            IssueError::Parse("Linear blocker pagination incomplete: missing end cursor".into())
+        })?;
+        if !seen_cursors.insert(cursor.clone()) {
+            return Err(IssueError::Parse(
+                "Linear blocker pagination incomplete: repeated cursor".into(),
+            ));
+        }
+        if page_number + 1 == MAX_LIST_PAGES {
+            return Err(IssueError::Parse(
+                "Linear blocker pagination incomplete: page cap reached".into(),
+            ));
+        }
+        let query = build_relations_page_query(identifier, &cursor);
+        let data: LinearIssueRelations = LinearBackend::gql(op, &query, Vars {}).await?;
+        page = data.issue.inverse_relations.ok_or_else(|| {
+            IssueError::Parse("Linear blocker page missing inverseRelations".into())
+        })?;
+        all.append(&mut page.nodes);
+    }
+    Err(IssueError::Parse(
+        "Linear blocker pagination incomplete: page cap reached".into(),
+    ))
 }
 
 /// One follow-up page of an issue's labels, after `after` (escaped like the
@@ -768,9 +893,9 @@ where
     let mut seen_ids = std::collections::HashSet::new();
     for page in 0..MAX_LIST_PAGES {
         let first = if limit == 0 {
-            MAX_PAGE_SIZE
+            MAX_ISSUE_PAGE_SIZE
         } else {
-            limit.saturating_sub(all.len()).min(MAX_PAGE_SIZE)
+            limit.saturating_sub(all.len()).min(MAX_ISSUE_PAGE_SIZE)
         };
         if first == 0 {
             return Ok(all);
@@ -795,9 +920,16 @@ where
             Err(error) => return Err(error),
         };
         let page_info = data.issues.page_info;
-        let nodes = data
-            .issues
-            .nodes
+        let mut linear_issues = data.issues.nodes;
+        for issue in &mut linear_issues {
+            let first_relations = issue.inverse_relations.take().ok_or_else(|| {
+                IssueError::Parse("Linear issue omitted inverseRelations".into())
+            })?;
+            issue.inverse_relations = Some(
+                collect_relation_pages(op, &issue.identifier, first_relations).await?,
+            );
+        }
+        let nodes = linear_issues
             .into_iter()
             .map(linear_issue_to_domain)
             .collect::<Result<Vec<_>, _>>()?;
@@ -900,6 +1032,12 @@ impl IssueBackend for LinearBackend {
             let query = build_get_query(identifier);
             let data: LinearIssueWithComments = Self::gql(&mut op, &query, Vars {}).await?;
             let mut li = data.issue;
+            let first_relation_page = li.issue.inverse_relations.take().ok_or_else(|| {
+                IssueError::Parse("Linear issue omitted inverseRelations".into())
+            })?;
+            li.issue.inverse_relations = Some(
+                collect_relation_pages(&mut op, identifier, first_relation_page).await?,
+            );
             let first_label_info = li
                 .issue
                 .labels
@@ -1013,9 +1151,8 @@ impl IssueBackend for LinearBackend {
                 #[serde(rename = "teamId", skip_serializing_if = "Option::is_none")]
                 team_id: Option<&'a str>,
             }
-            // The selection comes from ISSUE_FIELDS — the hand-duplicated copy
-            // that used to live here is how `assignees` survived the shared
-            // constant (THE-72).
+            // The write-specific shared selection avoids duplicating the
+            // fields that used to let `assignees` survive (THE-72).
             let vars = Vars {
                 title: &draft.title,
                 priority: priority_to_int(draft.priority),
@@ -1092,7 +1229,7 @@ impl IssueBackend for LinearBackend {
             let query = format!(
                 r#"mutation {{
                 issueUpdate(id: "{identifier}", input: {{ {fields_str} }}) {{
-                    issue {{ {ISSUE_FIELDS} }}
+                issue {{ {ISSUE_MUTATION_FIELDS} }}
                 }}
             }}"#
             );
@@ -1533,6 +1670,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_issue_maps_linear_blockers() {
+        let mut issue = issue_with_label_page();
+        issue["data"]["issue"]["inverseRelations"] = json!({
+            "nodes": [
+                {"type": "blocks", "issue": {"identifier": "THE-2874"}},
+                {"type": "related", "issue": {"identifier": "THE-3000"}},
+                {"type": "blocks", "issue": null}
+            ],
+            "pageInfo": {"hasNextPage": false, "endCursor": null}
+        });
+        let (result, queries) = run_get(vec![
+            issue,
+            json!({"data": {"issue": {"labels": {
+                "nodes": [],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            }}}}),
+        ])
+        .await;
+        let detail = result.unwrap();
+        assert_eq!(detail.issue.blocked_by, ["linear:THE-2874"]);
+        assert!(queries[0].contains("inverseRelations(first: 10)"));
+        assert!(queries[0].contains("issue { identifier }"));
+    }
+
+    #[tokio::test]
+    async fn get_issue_reads_blocker_on_second_relation_page() {
+        let mut issue = issue_with_label_page();
+        issue["data"]["issue"]["inverseRelations"] = json!({
+            "nodes": [{"type": "related", "issue": {"identifier": "THE-3000"}}],
+            "pageInfo": {"hasNextPage": true, "endCursor": "r-1"}
+        });
+        let (result, queries) = run_get(vec![
+            issue,
+            json!({"data": {"issue": {"inverseRelations": {
+                "nodes": [{"type": "blocks", "issue": {"identifier": "THE-2874"}}],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            }}}}),
+            json!({"data": {"issue": {"labels": {
+                "nodes": [],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            }}}}),
+        ])
+        .await;
+        let detail = result.unwrap();
+        assert_eq!(detail.issue.blocked_by, ["linear:THE-2874"]);
+        assert_eq!(queries.len(), 3);
+        assert!(queries[1].contains(r#"inverseRelations(first: 250, after: "r-1")"#));
+    }
+
+    #[tokio::test]
     async fn get_issue_label_page_failure_keeps_first_page() {
         let (result, queries) = run_get(vec![
             issue_with_label_page(),
@@ -1555,6 +1742,10 @@ mod tests {
             "priority": 2,
             "assignee": null,
             "labels": {"nodes": []},
+            "inverseRelations": {
+                "nodes": [],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            },
             "branchName": null,
             "dueDate": null,
             "url": format!("https://linear.app/acme/issue/ABC-{n}"),
@@ -1669,6 +1860,56 @@ mod tests {
         assert!(server.await.unwrap_err().is_cancelled());
         let queries = queries.lock().unwrap().clone();
         (result, queries)
+    }
+
+    #[tokio::test]
+    async fn list_issues_maps_linear_blockers() {
+        let mut item = list_item(1);
+        item["inverseRelations"] = json!({"nodes": [
+            {"type": "blocks", "issue": {"identifier": "THE-2874"}},
+            {"type": "related", "issue": {"identifier": "THE-3000"}}
+        ], "pageInfo": {"hasNextPage": false, "endCursor": null}});
+        let (result, queries) = run_list(
+            1,
+            vec![json!({"data": {"issues": {
+                "nodes": [item],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            }}})],
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        let issues = result.unwrap();
+        assert_eq!(issues[0].blocked_by, ["linear:THE-2874"]);
+        assert!(queries[0].contains("inverseRelations(first: 10)"));
+        assert!(queries[0].contains("issue { identifier }"));
+    }
+
+    #[tokio::test]
+    async fn list_issues_reads_blocker_on_second_relation_page() {
+        let mut item = list_item(1);
+        item["inverseRelations"] = json!({
+            "nodes": [{"type": "related", "issue": {"identifier": "THE-3000"}}],
+            "pageInfo": {"hasNextPage": true, "endCursor": "r-1"}
+        });
+        let (result, queries) = run_list(
+            1,
+            vec![
+                json!({"data": {"issues": {
+                    "nodes": [item],
+                    "pageInfo": {"hasNextPage": false, "endCursor": null}
+                }}}),
+                json!({"data": {"issue": {"inverseRelations": {
+                    "nodes": [{"type": "blocks", "issue": {"identifier": "THE-2874"}}],
+                    "pageInfo": {"hasNextPage": false, "endCursor": null}
+                }}}}),
+            ],
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        let issues = result.unwrap();
+        assert_eq!(issues[0].blocked_by, ["linear:THE-2874"]);
+        assert_eq!(queries.len(), 2);
+        assert!(queries[1].contains(r#"inverseRelations(first: 250, after: "r-1")"#));
     }
 
     async fn update_with_echoed_issue(issue: serde_json::Value) -> Result<Issue, IssueError> {
@@ -1902,7 +2143,7 @@ mod tests {
         .await;
         assert_eq!(result.unwrap().len(), 1);
         assert_eq!(queries.len(), 1);
-        assert!(queries[0].contains("first: 250"), "{}", queries[0]);
+        assert!(queries[0].contains("first: 100"), "{}", queries[0]);
     }
 
     #[tokio::test]

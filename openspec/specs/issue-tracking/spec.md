@@ -47,3 +47,30 @@ argument error on the HTTP and gRPC control surfaces.
 - **THEN** `issues.list` returns the bounded rows with `complete: false` and a
   partial-list reason
 - **AND** the CLI retains those rows and reports the partial result on stderr
+
+### Requirement: Linear issue reads expose blockers
+
+Linear issue reads SHALL map blocking relations to the shared `blocked_by`
+field. A Linear issue that is blocked by another issue SHALL include the
+blocker's `linear:<identifier>` ID in both list and detail results. Relations
+of other types SHALL NOT appear as blockers. The provider SHALL follow
+relation cursors and SHALL fail a read when it cannot establish that the
+blocker connection is complete.
+
+#### Scenario: List and detail reads include blocking issues
+
+- **WHEN** Linear reports an incoming `blocks` relation for an issue
+- **THEN** both `issues.list` and `issues.get` include its source issue ID in
+  `blocked_by`
+
+#### Scenario: A blocker appears on a later relation page
+
+- **WHEN** a Linear issue has a `blocks` relation after the first relation page
+- **THEN** both list and detail reads include that blocker in `blocked_by`
+
+#### Scenario: Blocker relation pagination is incomplete
+
+- **WHEN** Linear omits relation pagination metadata or a follow-up relation
+  page cannot be read
+- **THEN** the provider returns an error instead of presenting the issue as
+  unblocked
