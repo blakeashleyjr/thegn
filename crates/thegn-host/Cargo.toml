@@ -17,6 +17,13 @@ workspace = true
 name = "thegn"
 path = "src/main.rs"
 
+# Share the production terminal decoder with integration tests without making
+# the binary's full application module tree a library API.
+[lib]
+path = "src/lib.rs"
+test = false
+doctest = false
+
 # Staged for when the workspace crates become publishable (see RELEASING.md):
 # `cargo binstall thegn` will then resolve the release assets the `release`
 # workflow uploads, whose names match this pkg-url. Inert while `publish = false`.

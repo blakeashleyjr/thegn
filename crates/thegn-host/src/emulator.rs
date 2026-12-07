@@ -34,7 +34,7 @@ pub struct GridCell {
 
 /// A borrowing view of a cell — same fields as [`GridCell`] but the glyph is a
 /// `&str` into the emulator's own grid instead of an owned `String`. The render
-/// hot path ([`crate::compositor::compose_pane`]) reads every visible cell every
+/// hot path (`compose_pane`) reads every visible cell every
 /// frame and only ever appends the glyph to a run buffer, so borrowing here
 /// avoids a heap allocation per cell per frame (vt100 stores glyphs inline, so
 /// `Cell::contents()` is already a cheap borrow).
@@ -61,7 +61,7 @@ pub enum CellColor {
 }
 
 /// A `Copy` cell for the reusable-buffer snapshot path: the glyph is a plain
-/// `char`, exactly what [`conv_cell`] reduces alacritty's cell to before
+/// `char`, exactly what `conv_cell` reduces alacritty's cell to before
 /// calling `.to_string()` on it. The `String` per cell was ~10k mallocs per
 /// 200×50 pane per composed frame — pure overhead, since the compositor only
 /// ever appends the glyph to a run buffer.
@@ -320,7 +320,7 @@ impl EventProxy {
 /// versus per-pane bookkeeping.
 static TITLE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The current title generation (see [`TITLE_GEN`]).
+/// The current title generation (see `TITLE_GEN`).
 pub fn title_generation() -> u64 {
     TITLE_GEN.load(Ordering::Relaxed)
 }
@@ -351,7 +351,7 @@ pub struct AlacrittyEmulator {
     /// Shared with the [`EventProxy`] inside `term`; holds the last OSC title.
     title: Arc<Mutex<Option<String>>>,
     /// The cursor read inside the last [`PaneEmulator::grid_snapshot`] lock,
-    /// packed `row << 16 | col` ([`NO_SNAP_CURSOR`] until the first snapshot).
+    /// packed `row << 16 | col` (`NO_SNAP_CURSOR` until the first snapshot).
     /// An atomic because the compositor holds only `&dyn PaneEmulator`, and it
     /// keeps the render hot path lock-free — same pattern as the undercurl
     /// atomic in `seg.rs` and the caps atomics in `caps.rs`.
