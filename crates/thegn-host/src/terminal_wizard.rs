@@ -648,6 +648,57 @@ mod tests {
         cfg
     }
 
+    fn frame(w: &TerminalWizard) -> String {
+        let mut surface = Surface::new(100, 30);
+        w.render(
+            &mut surface,
+            crate::compositor::Rect {
+                x: 0,
+                y: 0,
+                cols: 100,
+                rows: 30,
+            },
+        );
+        surface
+            .screen_cells()
+            .iter()
+            .map(|row| row.iter().map(|cell| cell.str()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn wizard_provider_host_steps_render() {
+        let mut w = TerminalWizard::new(&cfg_with_hosts(), &[]);
+        w.focus = Field::Host;
+        w.host_sel = 1;
+        let registered = frame(&w);
+        assert!(registered.contains("host"));
+        assert!(registered.contains("build-box · ssh"));
+        assert!(!registered.contains("connect"));
+
+        w.host_sel = w.host_rows.len() - 1;
+        w.focus = Field::Connection;
+        let manual = frame(&w);
+        assert!(manual.contains("manual…"));
+        assert!(manual.contains("connect"));
+
+        w.host_sel = 0;
+        w.focus = Field::Sandbox;
+        assert!(frame(&w).contains("sandbox"));
+    }
+
+    #[test]
+    fn wizard_validation_error_frame() {
+        let mut w = wiz();
+        w.name = "lead".into();
+        w.name_edited = true;
+        assert_eq!(w.submit(), Outcome::Pending);
+        let rendered = frame(&w);
+        assert!(rendered.contains(TerminalWizard::RESERVED_NAME_MESSAGE));
+        assert!(rendered.contains("esc cancel"));
+    }
+
     #[test]
     fn local_shell_derives_name_and_carries_sandbox() {
         let mut w = wiz();

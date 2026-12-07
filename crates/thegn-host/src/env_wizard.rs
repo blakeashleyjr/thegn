@@ -596,6 +596,88 @@ mod tests {
         }
     }
 
+    fn frame(w: &EnvWizard) -> String {
+        let mut surface = Surface::new(100, 30);
+        w.render(
+            &mut surface,
+            crate::compositor::Rect {
+                x: 0,
+                y: 0,
+                cols: 100,
+                rows: 30,
+            },
+        );
+        surface
+            .screen_cells()
+            .iter()
+            .map(|row| row.iter().map(|cell| cell.str()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn wizard_step_frames_per_provider() {
+        let sprites = EnvWizard::with_kind_in(&Config::default(), "sprites", Channel::Stable);
+        let sprites_frame = frame(&sprites);
+        assert!(sprites_frame.contains("new environment"));
+        assert!(sprites_frame.contains("kind    "));
+        assert!(sprites_frame.contains("token"));
+        assert!(sprites_frame.contains("region"));
+        assert!(sprites_frame.contains("image"));
+
+        let vercel = EnvWizard::with_kind_in(&Config::default(), "vercel", Channel::Stable);
+        let vercel_frame = frame(&vercel);
+        assert!(vercel_frame.contains("team"));
+        assert!(vercel_frame.contains("project"));
+        assert!(vercel_frame.contains("network"));
+
+        let ssh = EnvWizard::with_kind_in(&Config::default(), "ssh", Channel::Stable);
+        let ssh_frame = frame(&ssh);
+        assert!(ssh_frame.contains("host"));
+        assert!(!ssh_frame.contains("token"));
+    }
+
+    #[test]
+    fn wizard_required_name_prompt_frame() {
+        let w = wiz();
+        assert_eq!(w.submit(), Outcome::Pending);
+        assert!(frame(&w).contains("env name (e.g. fly-dev)"));
+    }
+
+    #[test]
+    fn wizard_cancel_no_state_written() {
+        let _state = crate::testenv::IsolatedState::new();
+        let config_path = Config::path();
+        assert!(!config_path.exists());
+        let mut slot = Some(wiz());
+        let mut model = crate::chrome::FrameModel::default();
+        apply_outcome(Outcome::Cancel, &mut slot, &mut model);
+        assert!(slot.is_none());
+        assert_eq!(model.status, "new environment cancelled");
+        assert!(!config_path.exists());
+    }
+
+    #[test]
+    fn wizard_back_preserves_input() {
+        let mut w = wiz();
+        assert_eq!(
+            w.handle_key(&KeyCode::DownArrow, Modifiers::NONE),
+            Outcome::Pending
+        );
+        typ(&mut w, "keep-me");
+        assert_eq!(
+            w.handle_key(&KeyCode::DownArrow, Modifiers::NONE),
+            Outcome::Pending
+        );
+        assert_eq!(
+            w.handle_key(&KeyCode::UpArrow, Modifiers::NONE),
+            Outcome::Pending
+        );
+        assert_eq!(w.focus, Field::Name);
+        assert_eq!(w.name, "keep-me");
+        assert!(frame(&w).contains("keep-me"));
+    }
+
     #[test]
     fn cloud_kind_fields_and_submit() {
         let mut w = wiz();
