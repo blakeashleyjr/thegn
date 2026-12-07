@@ -36,6 +36,42 @@ pub struct LaneDefect {
     pub text: String,
 }
 
+/// Validate decoded reviewer text with the same limits and terminal-safe
+/// encoding used by dispatch reports. The aggregate cap prevents many small
+/// fields from bypassing the report bound.
+pub fn validate_lane_verdict(mut verdict: LaneVerdict) -> Result<LaneVerdict, String> {
+    fn clean(field: &str, value: &str) -> Result<String, String> {
+        if value.chars().count() > crate::pipeline_report::REPORT_MAX_CHARS {
+            return Err(format!(
+                "{field} exceeds {} characters",
+                crate::pipeline_report::REPORT_MAX_CHARS
+            ));
+        }
+        crate::pipeline_report::report_text(value)
+            .map_err(|error| format!("{field}: {error}"))
+    }
+
+    verdict.summary = clean("summary", &verdict.summary)?;
+    let mut total = verdict.summary.chars().count();
+    for defect in &mut verdict.defects {
+        defect.path = clean("defects[].path", &defect.path)?;
+        defect.text = clean("defects[].text", &defect.text)?;
+        total = total.saturating_add(defect.path.chars().count());
+        total = total.saturating_add(defect.text.chars().count());
+    }
+    for test in &mut verdict.tests_added {
+        *test = clean("tests_added[]", test)?;
+        total = total.saturating_add(test.chars().count());
+    }
+    if total > crate::pipeline_report::REPORT_MAX_CHARS {
+        return Err(format!(
+            "verdict report exceeds {} characters",
+            crate::pipeline_report::REPORT_MAX_CHARS
+        ));
+    }
+    Ok(verdict)
+}
+
 /// Whether a present reviewer decision permits automatic landing.
 ///
 /// A missing verdict and `rejected` both fail closed.
@@ -128,11 +164,11 @@ pub fn next_queued(rows: &[QueuedLane]) -> Option<i64> {
 mod tests {
     use super::{
         LaneDefect, LaneState, LaneVerdict, QueuedLane, ReviewVerdict, has_slot, next_queued,
-        verdict_is_autoland_eligible,
+        validate_lane_verdict, verdict_is_autoland_eligible,
     };
 
     #[test]
-    fn typed_verdict_round_trips_and_unknown_fields_are_rejected() {
+    fn typed_verdict_uses_lowercase_wire_values_and_rejects_unknown_fields() {
         let verdict = LaneVerdict {
             verdict: ReviewVerdict::Fixed,
             defects: vec![LaneDefect {
@@ -145,11 +181,99 @@ mod tests {
             summary: "Fixed the missing guard.".to_owned(),
         };
         let encoded = serde_json::to_string(&verdict).unwrap();
+        assert!(encoded.contains(r#""verdict":"fixed""#));
         assert_eq!(serde_json::from_str::<LaneVerdict>(&encoded).unwrap(), verdict);
         assert!(serde_json::from_str::<LaneVerdict>(
             r#"{"verdict":"ok","defects":[],"tests_added":[],"already_done":true,"summary":"done","extra":true}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn verdict_validation_rejects_oversized_fields_and_aggregate_reports() {
+        let oversized = "x".repeat(crate::pipeline_report::REPORT_MAX_CHARS + 1);
+        let verdict = LaneVerdict {
+            verdict: ReviewVerdict::Ok,
+            defects: vec![LaneDefect {
+                path: "src/lib.rs".to_owned(),
+                line: 1,
+                text: "existing defect".to_owned(),
+            }],
+            tests_added: Vec::new(),
+            already_done: false,
+            summary: "valid summary".to_owned(),
+        };
+        for (field, verdict) in [
+            (
+                "summary",
+                LaneVerdict {
+                    summary: oversized.clone(),
+                    ..verdict.clone()
+                },
+            ),
+            (
+                "defects[].path",
+                LaneVerdict {
+                    defects: vec![LaneDefect {
+                        path: oversized.clone(),
+                        ..verdict.defects[0].clone()
+                    }],
+                    ..verdict.clone()
+                },
+            ),
+            (
+                "defects[].text",
+                LaneVerdict {
+                    defects: vec![LaneDefect {
+                        text: oversized.clone(),
+                        ..verdict.defects[0].clone()
+                    }],
+                    ..verdict.clone()
+                },
+            ),
+            (
+                "tests_added[]",
+                LaneVerdict {
+                    tests_added: vec![oversized.clone()],
+                    ..verdict.clone()
+                },
+            ),
+        ] {
+            let error = validate_lane_verdict(verdict).unwrap_err();
+            assert!(error.contains(field), "{error}");
+        }
+
+        let verdict = LaneVerdict {
+            verdict: ReviewVerdict::Ok,
+            defects: Vec::new(),
+            tests_added: vec!["x".repeat(9_000), "y".repeat(8_000)],
+            already_done: false,
+            summary: "valid summary".to_owned(),
+        };
+        assert!(validate_lane_verdict(verdict)
+            .unwrap_err()
+            .contains("verdict report"));
+    }
+
+    #[test]
+    fn verdict_validation_encodes_nested_control_and_format_characters() {
+        let encoded = serde_json::json!({
+            "verdict": "fixed",
+            "defects": [{
+                "path": "src/\u{1b}lib.rs",
+                "line": 1,
+                "text": "bad\u{202e} text",
+            }],
+            "tests_added": ["test\u{200b}name"],
+            "already_done": false,
+            "summary": "fixed\u{2028}issue",
+        });
+        let verdict: LaneVerdict = serde_json::from_str(&encoded.to_string()).unwrap();
+        let validated = validate_lane_verdict(verdict).unwrap();
+        assert_eq!(validated.defects[0].path, "src/\u{fffd}lib.rs");
+        assert_eq!(validated.defects[0].text, "bad\u{fffd} text");
+        assert_eq!(validated.tests_added[0], "test\u{fffd}name");
+        assert_eq!(validated.summary, "fixed\u{fffd}issue");
     }
 
     #[test]

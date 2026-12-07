@@ -1,28 +1,27 @@
 Verdict: partial
 
-## Changed files
+## Changes
 
-- `crates/thegn-core/src/lanes.rs`: Added strict serde types for review verdicts and defects, plus a pure fail-closed autoland eligibility policy.
-- `openspec/changes/typed-lane-review-verdicts/proposal.md`: Recorded the verdict contract, scope, and dependency on the THE-2963 runner.
-- `openspec/changes/typed-lane-review-verdicts/tasks.md`: Marked the implemented core policy and listed remaining integration work.
-- `delivery/index.json`: Added the active OpenSpec change entry.
-- `delivery/issues.json`: Mapped THE-2965 to the new change.
+- `crates/thegn-core/src/lanes.rs`: Added `validate_lane_verdict`, applying the dispatch report character limit and terminal-safe text encoding to the summary, defect paths and text, and added tests for over-limit single fields, aggregate reports, and decoded escaped control/format characters. The serde test now asserts the literal lowercase `fixed` wire value.
+- `openspec/changes/typed-lane-review-verdicts/specs/lanes/spec.md`: Added strict OpenSpec requirements and scenarios for typed verdict persistence, reviewer-only reporting, fail-closed eligibility, coder-start review ranges, sandboxed commits, and bounded infrastructure fallback.
+- `openspec/changes/typed-lane-review-verdicts/tasks.md`: Recorded the validation and spec work as complete; runner-dependent tasks remain open.
+- `.lane/commit-msg.txt`: Added the fix-pass Conventional Commit message.
 
 ## Tests added
 
-- `typed_verdict_round_trips_and_unknown_fields_are_rejected`: proves valid typed verdict data round-trips through JSON and unknown fields fail parsing.
-- `only_ok_and_fixed_verdicts_are_autoland_eligible`: proves missing and rejected verdicts are ineligible, while `ok` and `fixed` are eligible.
+- `typed_verdict_uses_lowercase_wire_values_and_rejects_unknown_fields`: asserts the serialized decision is literally `fixed` and that unknown fields are rejected.
+- `verdict_validation_rejects_oversized_fields_and_aggregate_reports`: checks the shared cap on each text field and on the combined report.
+- `verdict_validation_encodes_nested_control_and_format_characters`: decodes escaped hostile characters through serde and proves validation encodes them as U+FFFD in every nested text field.
 
-Tests were not run, per the lane instruction forbidding build and test commands on this machine.
+Tests were not run, as required by the lane brief. The prescribed ratchet script printed no `ERROR` lines, and `git diff --check` passed.
 
-## Verification and uncertainties
+## Uncertainties
 
-- Required ratchet script completed and emitted no `ERROR` lines.
-- `git diff --check` passed.
-- `python3 scripts/delivery_state.py validate` reports 15 existing archive-reconciliation errors in unrelated entries; the new delivery entry is sorted and does not add a validation error.
-- I could not verify compilation or test behavior because Cargo and test commands are prohibited here. Specifically, `LaneVerdict` serde derives in `crates/thegn-core/src/lanes.rs` were not compiler-checked.
-- No help page was added because this partial slice exposes no CLI or user-facing command.
+- `crates/thegn-core/src/lanes.rs`: compilation and test behavior are unverified because build and test commands are prohibited. The validator calls `pipeline_report::report_text` and its public `REPORT_MAX_CHARS`; those definitions were inspected and are public with matching signatures.
+- `openspec/changes/typed-lane-review-verdicts/specs/lanes/spec.md`: strict OpenSpec validation was not run, so schema acceptance is unverified.
 
 ## Deliberately incomplete
 
-The active THE-2963 OpenSpec tasks show that the lane runner is not implemented yet. This change therefore does not persist verdicts on lane rows, add the authenticated typed report command, run reviewer agents, resolve reviewer tiers or backend fallback, commit sandboxed agent work, or connect verdicts to autoland. Those parts are required for the remaining THE-2965 acceptance criteria and depend on the runner/report channel.
+- The THE-2963 lane worker/runner is absent in this branch: the lane API persists queue rows, but no runner claims rows or creates the coder and reviewer dispatch/run identities. Therefore this pass does not add the run-fenced schema and CLI/MCP writes, reviewer-only capability binding, lane JSON/pipeline-board persistence, or the two-pass runner and its regressions. A typed write without those identities could not enforce the requested reviewer authorization.
+- The same missing runner prevents wiring start-SHA capture, pending sandboxed commits, zero-commit review skipping, and typed infrastructure outcomes into fallback attempts. `AgentRunOutcome` currently has no quota/backend-unavailable variants. The corresponding config resolution, config-reference ratchets, user help/CLI documentation, and fake-agent end-to-end tests are left for the runner integration; documenting a command that does not exist would misstate the current UX.
+- No delivery entries were changed: this OpenSpec change already has active delivery entries, as the reviewer noted.

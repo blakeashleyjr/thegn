@@ -1,5 +1,6 @@
 - [x] Add core typed verdict and defect structures with strict serde fields.
 - [x] Add a pure fail-closed autoland eligibility policy and tests.
+- [x] Define the lane report contract and validate decoded verdict text with shared size and terminal-safety rules.
 - [ ] Persist verdicts on lane rows and add the authenticated typed report path.
 - [ ] Run the review stage from the coder start SHA; skip review when no commits exist.
 - [ ] Add tier selection and typed infrastructure fallback policy.
