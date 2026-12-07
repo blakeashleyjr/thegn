@@ -3819,6 +3819,28 @@ fn clamp_keeps_k8s_envs_in_stable() {
 }
 
 #[test]
+fn placement_channel_clamp() {
+    use crate::channel::{Channel, Feature};
+
+    let mut stable: Config = toml::from_str(
+        "[placement]\nenabled = true\nmode = \"packed\"\n[env.cloud]\nplacement = \"provider\"\n",
+    )
+    .unwrap();
+    assert!(stable.clamp_to_channel(Channel::Stable).is_empty());
+    assert!(stable.placement.enabled);
+    assert!(stable.env.contains_key("cloud"));
+    assert!(Feature::Placement.allowed_in(Channel::Stable));
+
+    let mut dev: Config = toml::from_str(
+        "[placement]\nenabled = true\nmode = \"packed\"\n[env.cloud]\nplacement = \"provider\"\n",
+    )
+    .unwrap();
+    assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
+    assert!(dev.placement.enabled);
+    assert!(dev.env.contains_key("cloud"));
+}
+
+#[test]
 fn stable_clamp_keeps_every_provider_env_now_that_providers_are_stable() {
     use crate::channel::{Channel, Feature};
     use crate::config::EnvProviderKind;

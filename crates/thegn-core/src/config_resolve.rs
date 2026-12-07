@@ -4182,6 +4182,51 @@ mod tests {
     }
 
     #[test]
+    fn placement_explicit_env_wins() {
+        let (repo, cfg) = repo_env_fixture(
+            r#"
+                [sandbox]
+                default_env = "default-box"
+                [env.default-box]
+                [env.repo-box]
+                [env.explicit-box]
+            "#,
+            "repo-box",
+        );
+
+        let (env, _) = resolve_fixture(repo.path(), &cfg, Some("explicit-box"));
+        assert_eq!(env.name, "explicit-box");
+    }
+
+    #[test]
+    fn placement_unavailable_provider_falls_back_or_refuses() {
+        let (repo, cfg) = repo_env_fixture(
+            r#"
+                [sandbox]
+                default_env = "provider-box"
+                [env.provider-box]
+                placement = "provider"
+                [env.provider-box.provider]
+                provider = "daytona"
+            "#,
+            "provider-box",
+        );
+
+        let (missing, _) = resolve_fixture(repo.path(), &cfg, Some("missing-box"));
+        assert_eq!(missing.name, "missing-box");
+        assert!(missing.placement.is_local());
+        assert!(missing.unresolved_selection);
+
+        let (provider, _) = resolve_fixture(repo.path(), &cfg, Some("provider-box"));
+        let refusal = provider
+            .placement
+            .transport_refusal()
+            .expect("provider without a remote exec bridge must refuse to launch");
+        assert!(refusal.contains("daytona"));
+        assert!(refusal.contains("no remote exec transport"));
+    }
+
+    #[test]
     fn repo_env_hint_cannot_weaken_sealed_global() {
         let config = r#"
             [sandbox]
