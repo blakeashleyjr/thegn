@@ -90,7 +90,7 @@ fn panel_error_keeps_its_last_visible_line_above_the_retry_hint() {
     assert!(painted[4].contains("retry"));
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PanelGoldenState {
     Empty,
     Populated,
@@ -99,6 +99,7 @@ enum PanelGoldenState {
 
 fn panel_golden(tab: crate::panel::PanelTab, state: PanelGoldenState) {
     use crate::panel::{PanelTab, PanelUi, Section};
+    use std::sync::Arc;
 
     let section = match tab {
         PanelTab::Git => Section::Changes,
@@ -113,11 +114,60 @@ fn panel_golden(tab: crate::panel::PanelTab, state: PanelGoldenState) {
             cols,
             rows: 18,
         };
+        let mut ui = PanelUi {
+            tab,
+            open: section,
+            scroll: 0,
+            ..Default::default()
+        };
         let model = match state {
             PanelGoldenState::Empty => FrameModel::default(),
             PanelGoldenState::Populated => {
                 let mut model = panel_model();
                 model.panel.branch = format!("golden-{}", tab.label());
+                match tab {
+                    PanelTab::Git => {
+                        model.panel.changes = (0..6)
+                            .map(|index| crate::panel::ChangeRow {
+                                status: "M".into(),
+                                dir: "src/".into(),
+                                name: format!("change-{index}.rs"),
+                                path: format!("src/change-{index}.rs"),
+                                added: 3,
+                                deleted: 1,
+                                ..Default::default()
+                            })
+                            .collect();
+                    }
+                    PanelTab::Work => {
+                        model.panel.pr = Some(crate::panel::PrSummary {
+                            number: 2925,
+                            title: "Golden pull request".into(),
+                            state: "OPEN".into(),
+                            url: "https://example.test/pr/2925".into(),
+                            is_draft: false,
+                            review_decision: None,
+                        });
+                    }
+                    PanelTab::System => {
+                        model.panel.notifications = vec![thegn_core::notification::Notification {
+                            id: 1,
+                            kind: thegn_core::notification::NotificationKind::AgentFailed,
+                            source_ref: "golden".into(),
+                            message: "Golden note".into(),
+                            created_at_ms: thegn_core::util::now(),
+                            read: false,
+                            worktree_path: String::new(),
+                        }];
+                    }
+                    PanelTab::Help => {
+                        let source = "---\nid: index\ntitle: Golden help\norder: 0\n---\n\n# Golden heading\n\nGolden help row zero.\n\nGolden help row one.\n\nGolden help row two.\n\nGolden help row three.\n";
+                        let (registry, errors) = thegn_core::help::HelpRegistry::build(&[source], &[]);
+                        assert!(errors.is_empty(), "fixture help page must parse: {errors:?}");
+                        ui.help.reg = Some(Arc::new(registry));
+                        ui.scroll = 5;
+                    }
+                }
                 model
             }
             PanelGoldenState::Error => FrameModel {
@@ -125,35 +175,47 @@ fn panel_golden(tab: crate::panel::PanelTab, state: PanelGoldenState) {
                 ..FrameModel::default()
             },
         };
-        let ui = PanelUi {
-            tab,
-            open: section,
-            scroll: 2,
-            ..Default::default()
-        };
         let mut surface = Surface::new(rect.cols, rect.rows);
         draw_panel(&mut surface, rect, &model, &ui);
-        let rendered = surface.screen_chars_to_string();
+        let painted = lines(&surface);
+        let rendered = painted.join("\n");
 
         match state {
             PanelGoldenState::Empty => {
-                assert!(rendered.contains(tab.label()), "{tab:?} / {cols}: {rendered:?}");
+                let expected = match tab {
+                    PanelTab::Git => "working tree clean",
+                    PanelTab::Work => "no pr",
+                    PanelTab::System => "inbox zero",
+                    PanelTab::Help => "help registry not loaded",
+                };
+                assert!(
+                    painted.iter().any(|row| row.trim() == expected),
+                    "{tab:?} / {cols}: expected body row {expected:?}, got {rendered:?}"
+                );
             }
             PanelGoldenState::Populated => {
+                let expected = match tab {
+                    PanelTab::Git => "change-0.rs",
+                    PanelTab::Work => "#2925",
+                    PanelTab::System => "Golden note",
+                    PanelTab::Help => "Golden help row one.",
+                };
                 assert!(
-                    rendered.contains(&format!("golden-{}", tab.label())),
-                    "{tab:?} / {cols}: {rendered:?}"
+                    painted.iter().any(|row| row.trim().contains(expected)),
+                    "{tab:?} / {cols}: expected first body row {expected:?}, got {rendered:?}"
                 );
+                if tab == PanelTab::Help {
+                    assert!(
+                        !rendered.contains("Golden help row zero."),
+                        "scroll 5 must start at the selected Help body row: {rendered:?}"
+                    );
+                }
             }
             PanelGoldenState::Error => {
-                assert!(
-                    rendered.contains("golden panel failure"),
-                    "{tab:?} / {cols}: {rendered:?}"
-                );
-                assert!(
-                    rendered.contains("Switch to retry"),
-                    "{tab:?} / {cols}: {rendered:?}"
-                );
+                let error_row = format!("  {:<width$}", "golden panel failure", width = cols - 2);
+                let retry_row = format!("  {:<width$}", "Switch to retry", width = cols - 2);
+                assert_eq!(painted[1], error_row, "{tab:?} / {cols}: {rendered:?}");
+                assert_eq!(painted[2], retry_row, "{tab:?} / {cols}: {rendered:?}");
             }
         }
     }
@@ -161,6 +223,9 @@ fn panel_golden(tab: crate::panel::PanelTab, state: PanelGoldenState) {
 
 macro_rules! panel_golden_cases {
     ($($name:ident: $tab:ident, $state:ident;)*) => {
+        const REGISTERED_PANEL_GOLDEN_CASES: &[(crate::panel::PanelTab, PanelGoldenState)] = &[
+            $((crate::panel::PanelTab::$tab, PanelGoldenState::$state),)*
+        ];
         $(
             #[test]
             fn $name() {
@@ -192,14 +257,23 @@ panel_golden_cases! {
 fn panel_golden_cases_cover_the_panel_tab_cycle() {
     use crate::panel::PanelTab;
 
-    let expected = [PanelTab::Git, PanelTab::Work, PanelTab::System, PanelTab::Help];
-    let mut actual = vec![PanelTab::Git];
+    let mut tabs = vec![PanelTab::Git];
     let mut tab = PanelTab::Git.next();
     while tab != PanelTab::Git {
-        actual.push(tab);
+        tabs.push(tab);
         tab = tab.next();
     }
-    assert_eq!(actual, expected);
+    let mut expected = Vec::new();
+    for tab in tabs {
+        for state in [
+            PanelGoldenState::Empty,
+            PanelGoldenState::Populated,
+            PanelGoldenState::Error,
+        ] {
+            expected.push((tab, state));
+        }
+    }
+    assert_eq!(REGISTERED_PANEL_GOLDEN_CASES, expected.as_slice());
 }
 
 #[test]
