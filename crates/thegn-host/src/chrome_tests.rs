@@ -90,6 +90,151 @@ fn panel_error_keeps_its_last_visible_line_above_the_retry_hint() {
     assert!(painted[4].contains("retry"));
 }
 
+#[derive(Clone, Copy)]
+enum PanelGoldenState {
+    Empty,
+    Populated,
+    Error,
+}
+
+fn panel_golden(tab: crate::panel::PanelTab, state: PanelGoldenState) {
+    use crate::panel::{PanelTab, PanelUi, Section};
+
+    let section = match tab {
+        PanelTab::Git => Section::Changes,
+        PanelTab::Work => Section::Pr,
+        PanelTab::System => Section::Notifications,
+        PanelTab::Help => Section::Help,
+    };
+    for cols in [32, 44] {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols,
+            rows: 18,
+        };
+        let model = match state {
+            PanelGoldenState::Empty => FrameModel::default(),
+            PanelGoldenState::Populated => {
+                let mut model = panel_model();
+                model.panel.branch = format!("golden-{}", tab.label());
+                model
+            }
+            PanelGoldenState::Error => FrameModel {
+                panel_error: Some("golden panel failure".into()),
+                ..FrameModel::default()
+            },
+        };
+        let ui = PanelUi {
+            tab,
+            open: section,
+            scroll: 2,
+            ..Default::default()
+        };
+        let mut surface = Surface::new(rect.cols, rect.rows);
+        draw_panel(&mut surface, rect, &model, &ui);
+        let rendered = surface.screen_chars_to_string();
+
+        match state {
+            PanelGoldenState::Empty => {
+                assert!(rendered.contains(tab.label()), "{tab:?} / {cols}: {rendered:?}");
+            }
+            PanelGoldenState::Populated => {
+                assert!(
+                    rendered.contains(&format!("golden-{}", tab.label())),
+                    "{tab:?} / {cols}: {rendered:?}"
+                );
+            }
+            PanelGoldenState::Error => {
+                assert!(
+                    rendered.contains("golden panel failure"),
+                    "{tab:?} / {cols}: {rendered:?}"
+                );
+                assert!(
+                    rendered.contains("Switch to retry"),
+                    "{tab:?} / {cols}: {rendered:?}"
+                );
+            }
+        }
+    }
+}
+
+macro_rules! panel_golden_cases {
+    ($($name:ident: $tab:ident, $state:ident;)*) => {
+        $(
+            #[test]
+            fn $name() {
+                panel_golden(
+                    crate::panel::PanelTab::$tab,
+                    PanelGoldenState::$state,
+                );
+            }
+        )*
+    };
+}
+
+panel_golden_cases! {
+    panel_git_empty: Git, Empty;
+    panel_git_populated: Git, Populated;
+    panel_git_error: Git, Error;
+    panel_work_empty: Work, Empty;
+    panel_work_populated: Work, Populated;
+    panel_work_error: Work, Error;
+    panel_system_empty: System, Empty;
+    panel_system_populated: System, Populated;
+    panel_system_error: System, Error;
+    panel_help_empty: Help, Empty;
+    panel_help_populated: Help, Populated;
+    panel_help_error: Help, Error;
+}
+
+#[test]
+fn panel_golden_cases_cover_the_panel_tab_cycle() {
+    use crate::panel::PanelTab;
+
+    let expected = [PanelTab::Git, PanelTab::Work, PanelTab::System, PanelTab::Help];
+    let mut actual = vec![PanelTab::Git];
+    let mut tab = PanelTab::Git.next();
+    while tab != PanelTab::Git {
+        actual.push(tab);
+        tab = tab.next();
+    }
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn panel_help_populated_golden_keeps_a_nonzero_scroll_position() {
+    use crate::panel::{PanelTab, PanelUi, Section};
+    use std::sync::Arc;
+
+    let model = panel_model();
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        cols: 44,
+        rows: 24,
+    };
+    let render = |scroll| {
+        let ui = PanelUi {
+            tab: PanelTab::Help,
+            open: Section::Help,
+            width: crate::layout::PanelWidth::Full,
+            scroll,
+            help: crate::panel::HelpPanelState {
+                reg: Some(Arc::new(crate::help::pages::registry_logged(
+                    &thegn_core::config::Config::default(),
+                ))),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut surface = Surface::new(rect.cols, rect.rows);
+        draw_panel(&mut surface, rect, &model, &ui);
+        surface.screen_chars_to_string()
+    };
+    assert_ne!(render(0), render(2), "scroll offset must move the Help body");
+}
+
 fn has_bidi_control(text: &str) -> bool {
     text.chars().any(|ch| {
         matches!(
