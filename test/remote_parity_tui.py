@@ -580,6 +580,11 @@ def main(argv: list[str] | None = None) -> int:
         "read-only from the owner's config and the pane is checked to be remote",
     )
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument(
+        "--require-prompt",
+        action="store_true",
+        help="exit nonzero when no shell prompt appears and the probe reports SKIP",
+    )
     args = parser.parse_args(argv)
 
     if not args.self_test and (args.bin is None or args.repo is None):
@@ -604,7 +609,11 @@ def main(argv: list[str] | None = None) -> int:
         print("remote_parity_tui: self-test produced a non-compact result", file=sys.stderr)
         return 1
     print(json.dumps(payload, separators=(",", ":")), flush=True)
-    return 0 if payload["status"] in ("PASS", "SKIP") else 1
+    if payload["status"] == "PASS":
+        return 0
+    if payload["status"] == "SKIP" and not args.require_prompt:
+        return 0
+    return 1
 
 
 if __name__ == "__main__":

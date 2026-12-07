@@ -35,6 +35,74 @@ def read_env_dump(path: Path) -> dict[str, str]:
 
 
 class RemoteParityTuiTests(unittest.TestCase):
+    def test_prompt_detected(self) -> None:
+        probe = load_probe()
+        self.assertEqual(
+            probe.shell_prompt(b"\x1b[2J\x1b[Hbuilding\n\x1b[4;1HRPPROBE$ "),
+            "RPPROBE$",
+        )
+
+    def test_samples_summary_percentiles(self) -> None:
+        probe = load_probe()
+        self.assertEqual(
+            probe.timing_summary([0, 10, 20, 30]),
+            {"n": 4, "min": 0, "p50": 15.0, "p95": 28.5, "max": 30},
+        )
+
+    def test_first_run_screen_dismissed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory) / "first-run-tui"
+            fixture.write_text(
+                "#!/bin/sh\n"
+                'if [ "$THEGN_SKIP_ONBOARDING" = 1 ]; then\n'
+                "  printf 'RPPROBE$ '\n"
+                "  exec /bin/sh -i\n"
+                "fi\n"
+                "printf 'First run wizard\\n'\n"
+                "exec /bin/sleep 5\n",
+                encoding="utf-8",
+            )
+            fixture.chmod(0o755)
+            completed = subprocess.run(
+                [
+                    sys.executable, "-I", str(SCRIPT), "--bin", str(fixture),
+                    "--repo", str(SCRIPT.parent.parent), "--samples", "1",
+                    "--timeout", "10",
+                ],
+                capture_output=True, text=True, timeout=20, check=False,
+                env={"HOME": directory, "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual(json.loads(completed.stdout)["status"], "PASS")
+
+    def _run_without_prompt(self, require_prompt: bool) -> tuple[int, dict[str, object]]:
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory) / "no-prompt-tui"
+            fixture.write_text("#!/bin/sh\nexec /bin/sleep 5\n", encoding="utf-8")
+            fixture.chmod(0o755)
+            command = [
+                sys.executable, "-I", str(SCRIPT), "--bin", str(fixture),
+                "--repo", str(SCRIPT.parent.parent), "--samples", "1", "--timeout", "0.1",
+            ]
+            if require_prompt:
+                command.append("--require-prompt")
+            completed = subprocess.run(
+                command,
+                capture_output=True, text=True, timeout=10, check=False,
+                env={"HOME": directory, "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+            )
+            return completed.returncode, json.loads(completed.stdout)
+
+    def test_skip_exits_zero_by_default(self) -> None:
+        returncode, payload = self._run_without_prompt(require_prompt=False)
+        self.assertEqual(payload["status"], "SKIP")
+        self.assertEqual(returncode, 0)
+
+    def test_require_prompt_exits_nonzero_on_skip(self) -> None:
+        returncode, payload = self._run_without_prompt(require_prompt=True)
+        self.assertEqual(payload["status"], "SKIP")
+        self.assertNotEqual(returncode, 0)
+
     def test_self_test_uses_shell_and_reports_latency_json(self) -> None:
         completed = subprocess.run(
             [
