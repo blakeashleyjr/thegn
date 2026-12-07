@@ -454,7 +454,7 @@ pub(crate) fn sealed_argv(
     let (inner, env_file) = thegn_core::sandbox::enter_argv_guarded_background(&spec, command)
         .map_err(|error| format!("the sealed merge gate cannot start: {error}"))?
         .into_parts();
-    let argv = thegn_core::sandbox_cpucap::wrap_background_argv_tagged(
+    let argv = thegn_core::sandbox_cpucap::wrap_background_argv_tagged_scrubbed(
         inner,
         &thegn_core::sandbox_cpucap::ScopeTag {
             kind: thegn_core::sandbox_cpucap::ScopeKind::Gate,
