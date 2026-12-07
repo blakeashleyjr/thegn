@@ -13,7 +13,7 @@ printf 'thegn %s\n' "$*" >>"$STUB_LOG"
 case "$*" in
 "doctor --json")
   case "${DOCTOR_MODE:-ssh}" in
-  missing) printf '%s\n' '{"remote_live":[]}' ;;
+  missing) printf '%s\n' '{"remote_live":[{"env":"other-box","token_resolves":true,"provider":"ssh"}]}' ;;
   unsupported) printf '%s\n' '{"remote_live":[{"env":"box","token_resolves":true,"provider":"vercel"}]}' ;;
   *) printf '%s\n' '{"remote_live":[{"env":"box","token_resolves":true,"provider":"ssh"}]}' ;;
   esac
@@ -90,7 +90,7 @@ ssh_calls="$TMP/ssh-calls.log"
 : >"$ssh_calls"
 set +e
 THEGN_BIN="$TMP/bin/thegn" STUB_LOG="$ssh_calls" PATH="$TMP/bin:$PATH" \
-  THEGN_CHANNEL=stable bash "$SCRIPT" --env box --i-accept-spend \
+  DOCTOR_MODE=ssh THEGN_CHANNEL=stable bash "$SCRIPT" --env box --i-accept-spend \
   >"$TMP/ssh.out" 2>&1
 rc=$?
 set -e
