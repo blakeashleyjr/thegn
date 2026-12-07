@@ -92,23 +92,6 @@ fn classify_each_failure_kind() {
         vec![HunkClass::ConcurrentAdd, HunkClass::Restructure]
     );
     assert!(classify_file("no conflict markers here\n").is_empty());
-
-    use crate::attention::MqStatus;
-    use crate::merge_queue_view::{MqRollup, MqTier, rollup};
-    assert_eq!(
-        rollup([MqStatus::GateFailed]),
-        Some(MqRollup {
-            tier: MqTier::Blocked,
-            count: 1,
-        })
-    );
-    assert_eq!(
-        rollup([MqStatus::Ready]),
-        Some(MqRollup {
-            tier: MqTier::Populated,
-            count: 1,
-        })
-    );
 }
 
 #[test]

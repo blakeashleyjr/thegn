@@ -129,7 +129,7 @@ mod tests {
     }
 
     #[test]
-    fn identity_drift_detected() {
+    fn identity_drift_decodes_recorded_hold() {
         let candidate = row(Some(candidate_drift_detail("candidate tip changed")));
         assert_eq!(candidate.identity_drift(), Some("candidate tip changed"));
 
