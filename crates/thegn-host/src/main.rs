@@ -1125,6 +1125,12 @@ fn is_terminal_hangup(error: &anyhow::Error) -> bool {
 /// Keep implementation details from an error chain out of the terminal while
 /// preserving only refusals identified by fixed contexts or typed causes.
 fn user_error_message(error: &anyhow::Error) -> String {
+    if let Some(diagnostic) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::ssh_seed::SshHomeDiagnostic>())
+    {
+        return format!("SSH setup failed: {diagnostic}");
+    }
     let chain = error.chain().map(ToString::to_string).collect::<Vec<_>>();
     if chain.iter().any(|cause| cause == "thegn-refusal:browser-bundle-open") {
         return concat!(
@@ -1244,6 +1250,34 @@ mod user_error_tests {
         assert!(message.contains("Check the command options"));
         assert!(!message.contains("unknown configured agent"));
         assert!(!message.contains("/private/worktree"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_seed_home_probe_stderr_survives_cli_error_rendering() {
+        use std::os::unix::fs::PermissionsExt;
+        let ssh_dir = tempfile::tempdir().unwrap();
+        let fake_ssh = ssh_dir.path().join("ssh");
+        std::fs::write(
+            &fake_ssh,
+            "#!/bin/sh\nprintf '%s\\n' 'proxyjump connection refused' >&2\nexit 255\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&fake_ssh).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&fake_ssh, permissions).unwrap();
+        let path = ssh_dir.path().to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvVarGuard::set(&[("PATH", &path)]);
+        let mut target = thegn_core::remote::SshTarget::plain(
+            "user@build-host-1".into(),
+            22,
+            false,
+        );
+        target.jump_host = Some("user@mac".into());
+        let error = crate::ssh_seed::remote_home_for_seed(&target).unwrap_err();
+        let message = user_error_message(&error);
+        assert!(message.contains("proxyjump connection refused"), "{message}");
+        assert!(message.contains("build-host-1"), "{message}");
     }
 }
 

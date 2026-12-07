@@ -88,7 +88,11 @@ impl SshTarget {
     /// [`crate::placement::SshPlacement::ssh_base`], so a placement and a target
     /// built from the same host produce the same command.
     pub fn ssh_base(&self, batch: bool) -> Vec<String> {
-        let mux = control_mux(&self.host, self.port);
+        let mux = if self.jump_host.is_some() {
+            ControlMux::Off(MuxOffReason::JumpHost)
+        } else {
+            control_mux(&self.host, self.port)
+        };
         let mut v = ssh_base_with(self.port, self.forward_agent, batch, &mux);
         if let Some(cfg) = &self.ssh_config {
             v.extend(["-F".to_string(), cfg.clone()]);
@@ -128,6 +132,8 @@ pub enum MuxOffReason {
     PathTooLong,
     /// The caller knows no host (the bare [`ssh_base`] wrapper).
     NoHost,
+    /// A jump route is not part of the destination-keyed ControlPath.
+    JumpHost,
 }
 
 impl MuxOffReason {
@@ -137,6 +143,7 @@ impl MuxOffReason {
             MuxOffReason::WindowsOpenSsh => "Win32-OpenSSH has no ControlMaster",
             MuxOffReason::PathTooLong => "control socket path too long",
             MuxOffReason::NoHost => "no host",
+            MuxOffReason::JumpHost => "explicit jump host",
         }
     }
 }
@@ -1669,6 +1676,15 @@ mod tests {
             error.contains("proxyjump failed: connection refused"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn jump_host_disables_destination_only_control_socket() {
+        let mut target = SshTarget::plain("user@127.0.0.1".into(), 60022, false);
+        target.jump_host = Some("user@mac".into());
+        let args = target.ssh_base(true).join(" ");
+        assert!(args.contains("ControlPath=none"), "{args}");
+        assert!(args.contains("-J user@mac"), "{args}");
     }
 
     #[test]

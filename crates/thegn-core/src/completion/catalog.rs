@@ -332,6 +332,12 @@ pub const CATALOG: &[Slot] = &[
     slot("land", "worktree_pos", SourceKind::Worktree),
     slot("map", "worktree", SourceKind::Worktree),
     slot("merge add", "worktrees", SourceKind::Worktree),
+    slot("env create", "port", SourceKind::Reserved(Reserved::Freeform)),
+    slot("env create", "jump_host", SourceKind::Reserved(Reserved::Freeform)),
+    slot("env create", "transport", SourceKind::Reserved(Reserved::Freeform)),
+    slot("host add", "port", SourceKind::Reserved(Reserved::Freeform)),
+    slot("host add", "jump_host", SourceKind::Reserved(Reserved::Freeform)),
+    slot("host add", "transport", SourceKind::Reserved(Reserved::Freeform)),
     slot(
         "env create",
         "egress",

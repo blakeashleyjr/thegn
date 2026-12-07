@@ -860,6 +860,11 @@ headlessly.
   `jump_host = "user@mac"`, and `transport = "ssh"`
 - **AND** `--port` overrides a port embedded in `--ssh-host`
 
+#### Scenario: SSH seeding surfaces a bounded remote-home diagnostic
+
+- **WHEN** resolving `$HOME` over SSH fails while seeding a local worktree
+- **THEN** the CLI error includes the bounded, sanitized SSH stderr tail
+
 #### Scenario: A repo file cannot define an env
 
 - **WHEN** the write path is asked to define `[env.<name>]` in a repo
@@ -1036,11 +1041,6 @@ location so a later `env up` can seed it again.
 - **WHEN** an SSH worktree has a commit absent from its local lane branch and
   that commit descends from the local tip
 - **THEN** `thegn env pull` fast-forwards the local lane branch to that commit
-
-#### Scenario: SSH seeding preserves remote-home failure diagnostics
-
-- **WHEN** resolving `$HOME` over SSH fails while seeding a local worktree
-- **THEN** the seeding error includes the bounded SSH stderr tail
 
 #### Scenario: SSH teardown preserves a divergent worktree
 

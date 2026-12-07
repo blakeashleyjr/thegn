@@ -401,6 +401,15 @@ pub(crate) fn create_env(a: CreateArgs) -> Result<()> {
         ),
     };
 
+    anyhow::ensure!(
+        placement == "ssh"
+            || (a.ssh_host.is_none()
+                && a.port.is_none()
+                && a.jump_host.is_none()
+                && a.transport.is_none()),
+        "--ssh-host, --port, --jump-host, and --transport apply only to --provider ssh"
+    );
+
     let egress = match a.egress.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
         Some(_) if kind != "vercel" => anyhow::bail!("--egress applies only to --provider vercel"),
@@ -445,20 +454,13 @@ pub(crate) fn create_env(a: CreateArgs) -> Result<()> {
         (
             parsed.as_ref().map(|ssh| ssh.host.clone()),
             a.port.or_else(|| {
-                parsed
-                    .as_ref()
-                    .map(|ssh| ssh.port)
-                    .filter(|port| *port != 22)
+                a.ssh_host
+                    .as_deref()
+                    .filter(|target| thegn_core::host_config::ssh_target_has_explicit_port(target))
+                    .and_then(|_| parsed.as_ref().map(|ssh| ssh.port))
             }),
         )
     } else {
-        anyhow::ensure!(
-            a.ssh_host.is_none()
-                && a.port.is_none()
-                && a.jump_host.is_none()
-                && a.transport.is_none(),
-            "--ssh-host, --port, --jump-host, and --transport apply only to --provider ssh"
-        );
         (None, None)
     };
     let ssh_transport = a
@@ -2988,6 +2990,61 @@ mod ssh_create_tests {
         assert_eq!(ssh.port, 60022, "{text}");
         assert_eq!(ssh.jump_host, "user@mac", "{text}");
         assert_eq!(ssh.transport, thegn_core::config::RemoteTransport::Ssh);
+    }
+
+    #[test]
+    fn create_ssh_explicit_default_port_replaces_saved_port_and_override_wins() {
+        let _state = crate::testenv::IsolatedState::new();
+        std::fs::write(
+            Config::path(),
+            r#"[env.builder]
+placement = "ssh"
+[env.builder.ssh]
+host = "user@builder.invalid"
+port = 60022
+"#,
+        )
+        .unwrap();
+        create_env(CreateArgs {
+            name: "builder".into(),
+            provider: "ssh".into(),
+            ssh_host: Some("user@builder.invalid:22".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let config: Config =
+            toml::from_str(&std::fs::read_to_string(Config::path()).unwrap()).unwrap();
+        assert_eq!(config.env["builder"].ssh.port, 22);
+
+        create_env(CreateArgs {
+            name: "builder".into(),
+            provider: "ssh".into(),
+            ssh_host: Some("user@builder.invalid:60022".into()),
+            port: Some(2222),
+            ..Default::default()
+        })
+        .unwrap();
+        let config: Config =
+            toml::from_str(&std::fs::read_to_string(Config::path()).unwrap()).unwrap();
+        assert_eq!(config.env["builder"].ssh.port, 2222);
+    }
+
+    #[test]
+    fn rejected_provider_ssh_options_do_not_replace_existing_credential() {
+        let _state = crate::testenv::IsolatedState::new();
+        crate::secret::store("rejected-provider-options", "old-token").unwrap();
+        let result = create_env(CreateArgs {
+            name: "rejected-provider-options".into(),
+            provider: "fly".into(),
+            port: Some(60022),
+            token: Some("new-token".into()),
+            ..Default::default()
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            crate::secret::resolve("keyring:rejected-provider-options").as_deref(),
+            Some("old-token")
+        );
     }
 }
 

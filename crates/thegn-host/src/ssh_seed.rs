@@ -224,8 +224,36 @@ fn seed_ok(out: &str) -> bool {
         .any(|line| line.starts_with("TG-SEED-OK"))
 }
 
+#[derive(Debug)]
+pub(crate) struct SshHomeDiagnostic(String);
+
+impl std::fmt::Display for SshHomeDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SshHomeDiagnostic {}
+
 fn home_read_error(host: &str, detail: &str) -> anyhow::Error {
-    anyhow::anyhow!("cannot read $HOME on {host}: {detail}")
+    let sanitize = |text: &str, limit: usize| -> String {
+        text.chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+            .take(limit)
+            .collect()
+    };
+    anyhow::Error::new(SshHomeDiagnostic(format!(
+        "cannot read $HOME on {}: {}",
+        sanitize(host, 256),
+        sanitize(detail, 4096)
+    )))
+}
+
+pub(crate) fn remote_home_for_seed(
+    target: &thegn_core::remote::SshTarget,
+) -> anyhow::Result<String> {
+    thegn_core::remote::remote_home_diagnostic(target)
+        .map_err(|detail| home_read_error(&target.host, &detail))
 }
 
 /// Whether a worktree needs seeding onto its ssh host: an ssh placement whose
@@ -353,8 +381,7 @@ pub(crate) fn seed_if_needed(cfg: &Config, worktree: &str) -> anyhow::Result<boo
         return Ok(false);
     };
     let target = ssh_target(ssh);
-    let home = thegn_core::remote::remote_home_diagnostic(&target)
-        .map_err(|detail| home_read_error(&target.host, &detail))?;
+    let home = remote_home_for_seed(&target)?;
     let workdir = remote_workdir(&home, &repo_root, Path::new(worktree))?;
     let branch = thegn_core::util::git_out_result(
         Path::new(worktree),
@@ -404,7 +431,7 @@ pub(crate) fn seed_if_needed(cfg: &Config, worktree: &str) -> anyhow::Result<boo
 #[cfg(test)]
 mod tests {
     use super::{
-        home_read_error, remote_workdir, sanitize_component, seed_if_needed, seed_needed, seed_ok,
+        remote_workdir, sanitize_component, seed_if_needed, seed_needed, seed_ok,
     };
     use crate::provider_git::{SeedTransport, seed_from_bundle_with};
     use std::cell::RefCell;
@@ -422,23 +449,6 @@ mod tests {
     }
 
     const SSH_ROW: &str = r#"{"host":"box.example","port":22,"forward_agent":false,"path":"/home/u/thegn-worktrees/r/w"}"#;
-
-    #[test]
-    fn seed_home_failure_message_includes_ssh_stderr() {
-        let error = home_read_error(
-            "build-host-1",
-            "ssh exited with status 255: jump host connection refused",
-        );
-        let message = format!("{error:#}");
-        assert!(
-            message.contains("cannot read $HOME on build-host-1"),
-            "{message}"
-        );
-        assert!(
-            message.contains("jump host connection refused"),
-            "{message}"
-        );
-    }
 
     #[test]
     fn seed_needed_only_for_a_local_ssh_in_env_row() {

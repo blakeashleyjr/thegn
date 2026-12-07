@@ -126,14 +126,16 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
         } => add(
             cfg,
             &target,
-            name.as_deref(),
-            user.as_deref(),
-            port,
-            jump_host.as_deref(),
-            transport.as_deref(),
-            &install,
-            image.as_deref(),
-            replace,
+            AddOptions {
+                name,
+                user,
+                port,
+                jump_host,
+                transport,
+                install,
+                image,
+                replace,
+            },
         ),
         Action::Rm { name, force } => rm(cfg, &name, force),
         Action::Drain { name } => drain(cfg, &name),
@@ -194,40 +196,54 @@ fn now() -> i64 {
         .unwrap_or(0)
 }
 
-fn add(
-    cfg: &Config,
-    target: &str,
-    name: Option<&str>,
-    user: Option<&str>,
+struct AddOptions {
+    name: Option<String>,
+    user: Option<String>,
     port: Option<u16>,
-    jump_host: Option<&str>,
-    transport: Option<&str>,
-    install: &str,
-    image: Option<&str>,
+    jump_host: Option<String>,
+    transport: Option<String>,
+    install: String,
+    image: Option<String>,
     replace: bool,
-) -> Result<()> {
+}
+
+fn add(cfg: &Config, target: &str, options: AddOptions) -> Result<()> {
     use thegn_core::host_config::{InstallConsent, parse_host_target, validate_host_alias};
-    let (derived, mut hc) = parse_host_target(target, user).map_err(|e| anyhow::anyhow!(e))?;
-    apply_ssh_options(&mut hc, port, jump_host, transport)?;
-    if let Some(name) = name {
+    let (derived, mut hc) = parse_host_target(target, options.user.as_deref())
+        .map_err(|e| anyhow::anyhow!(e))?;
+    apply_ssh_options(
+        &mut hc,
+        options.port,
+        options.jump_host.as_deref(),
+        options.transport.as_deref(),
+    )?;
+    if let Some(name) = options.name.as_deref() {
         validate_host_alias(name).map_err(anyhow::Error::msg)?;
     }
     let db = Db::open()?;
     let db_defs = db.host_defs()?;
-    let name = resolve_add_name(name, &derived, &hc, replace, &db_defs, &|candidate| {
-        cfg.host.contains_key(candidate) && !db_defs.iter().any(|(stored, _)| stored == candidate)
-    })?;
+    let name = resolve_add_name(
+        options.name.as_deref(),
+        &derived,
+        &hc,
+        options.replace,
+        &db_defs,
+        &|candidate| {
+            cfg.host.contains_key(candidate)
+                && !db_defs.iter().any(|(stored, _)| stored == candidate)
+        },
+    )?;
     if cfg.host.contains_key(&name) && !db_defs.iter().any(|(stored, _)| stored == &name) {
         anyhow::bail!(
             "[host.{name}] is defined in config.toml — edit it there (config shadows DB hosts)"
         );
     }
     hc.install_runtime =
-        InstallConsent::from_str_validated(install).map_err(|e| anyhow::anyhow!(e))?;
-    if let Some(img) = image {
+        InstallConsent::from_str_validated(&options.install).map_err(|e| anyhow::anyhow!(e))?;
+    if let Some(img) = options.image {
         hc.image = img.to_string();
     }
-    if replace {
+    if options.replace {
         use thegn_core::store::PlacementStore;
         // This short guard can race with a placement admitted before the
         // replace transaction starts; the transaction still clears atomically.
@@ -834,6 +850,7 @@ mod tests {
 
     #[test]
     fn host_add_ssh_options_round_trip_and_build_proxyjump_argv() {
+        let _state = crate::testenv::IsolatedState::new();
         let cli = Cli::try_parse_from([
             "t",
             "add",
@@ -848,38 +865,54 @@ mod tests {
         .unwrap();
         let Action::Add {
             target,
+            name,
+            user,
             port,
             jump_host,
             transport,
-            ..
+            install,
+            image,
+            replace,
         } = cli.action
         else {
             panic!("expected host add");
         };
-        let (_, mut config) = thegn_core::host_config::parse_host_target(&target, None).unwrap();
-        apply_ssh_options(&mut config, port, jump_host.as_deref(), transport.as_deref()).unwrap();
-
-        let serialized = toml::to_string(&config).unwrap();
-        let round_trip: thegn_core::host_config::HostConfig =
-            toml::from_str(&serialized).unwrap();
-        assert_eq!(round_trip.ssh.host, "user@builder.invalid");
-        assert_eq!(round_trip.ssh.port, 60022);
-        assert_eq!(round_trip.ssh.jump_host, "user@mac");
+        add(
+            &Config::default(),
+            &target,
+            AddOptions {
+                name,
+                user,
+                port,
+                jump_host,
+                transport,
+                install,
+                image,
+                replace,
+            },
+        )
+        .unwrap();
+        let db = Db::open().unwrap();
+        let definitions = db.host_defs().unwrap();
+        let saved = &definitions[0].1;
+        assert_eq!(saved.ssh.host, "user@builder.invalid");
+        assert_eq!(saved.ssh.port, 60022);
+        assert_eq!(saved.ssh.jump_host, "user@mac");
         assert_eq!(
-            round_trip.ssh.transport,
+            saved.ssh.transport,
             thegn_core::config::RemoteTransport::Ssh
         );
-
-        let ssh = thegn_core::remote::SshTarget {
-            host: round_trip.ssh.host,
-            port: round_trip.ssh.port,
-            forward_agent: round_trip.ssh.forward_agent,
-            ssh_config: None,
-            jump_host: Some(round_trip.ssh.jump_host),
-            identity: None,
-            extra_args: Vec::new(),
+        let mut config = Config::default();
+        thegn_core::host_config::merge_host_defs(&mut config, &definitions);
+        let binding = config.host_binding("builder-invalid").unwrap();
+        let thegn_core::host::Reach::Ssh(placement) = binding.reach else {
+            panic!("expected SSH placement");
         };
-        let argv = ssh.ssh_base(true);
+        let argv = placement.ssh_base(true);
+        assert!(
+            argv.windows(2).any(|pair| pair == ["-p", "60022"]),
+            "{argv:?}"
+        );
         assert!(
             argv.windows(2).any(|pair| pair == ["-J", "user@mac"]),
             "{argv:?}"
