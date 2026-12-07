@@ -60,6 +60,7 @@ pub const SOURCES: &[&str] = &[
     include_str!("../../../../docs/help/sandbox-security-model.md"),
     include_str!("../../../../docs/help/vercel-sandbox.md"),
     include_str!("../../../../docs/help/plugins.md"),
+    include_str!("../../../../docs/help/plugin-sandboxing.md"),
     include_str!("../../../../docs/help/configuration.md"),
     include_str!("../../../../docs/help/skills.md"),
     include_str!("../../../../docs/help/agent-integrations.md"),
@@ -155,6 +156,37 @@ mod tests {
             index.contains("[[wsl2]]"),
             "index must point Windows users at the WSL2 page"
         );
+    }
+
+    #[test]
+    fn plugin_sandboxing_page_is_registered_linked_and_uses_security_model_terms() {
+        let (reg, errors) = build_registry(&thegn_core::config::Config::default());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            reg.page("plugin-sandboxing").is_some(),
+            "the plugin sandboxing page must be registered"
+        );
+        let plugins = SOURCES
+            .iter()
+            .find(|page| page.contains("\nid: plugins\n"))
+            .expect("plugins page");
+        let security = SOURCES
+            .iter()
+            .find(|page| page.contains("\nid: sandbox-security-model\n"))
+            .expect("sandbox security model page");
+        let plugin_security = SOURCES
+            .iter()
+            .find(|page| page.contains("\nid: plugin-sandboxing\n"))
+            .expect("plugin sandboxing page");
+        assert!(plugins.contains("[[plugin-sandboxing]]"));
+        assert!(security.contains("[[plugin-sandboxing]]"));
+        assert!(plugin_security.contains("[[sandbox-security-model]]"));
+        for term in ["bwrap", "sandbox-exec", "trusted_native", "containment"] {
+            assert!(
+                security.contains(term) && plugin_security.contains(term),
+                "plugin and shared security pages should use the same {term} terminology"
+            );
+        }
     }
 
     /// treefmt runs prettier over `docs/help/`, which pads pipe tables into

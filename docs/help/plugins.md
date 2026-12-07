@@ -290,6 +290,9 @@ undelivered. Dispatcher pressure is warned once per plugin per drain.
 
 ## The plugin sandbox
 
+For how plugin grants are admitted, what they do and do not authorize, and
+where to inspect the decision, see [[plugin-sandboxing]].
+
 Every plugin without `trusted_native = true` runs sandboxed: under
 bubblewrap (`bwrap`), the same sandbox the Lead agent uses, on Linux, and
 under a Seatbelt profile thegn generates for that plugin and runs through

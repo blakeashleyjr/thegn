@@ -229,6 +229,9 @@ flips the defaults. Until then each class below runs as the W1 column says.
 | `ProviderExec` (headless provider exec)               | ⚠ Runs outside the sandbox policy.                                                                                               | Sealed, private copy, private home, `offline`.      |
 | `Plugin` (untrusted plugins)                          | Sandboxed: bwrap on Linux, generated `sandbox-exec` profile on macOS. Refused if it cannot be enforced, unless `trusted_native`. | Sealed, private copy, private home, `offline`.      |
 
+For plugin capability grants, admission decisions, and inspection commands, see
+[[plugin-sandboxing]].
+
 These host-trust exceptions run on the host as explicit user-owned trust, by
 design:
 
