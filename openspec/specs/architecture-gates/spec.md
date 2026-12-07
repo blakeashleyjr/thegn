@@ -126,10 +126,6 @@ dependencies are missing, and MUST NOT fire on gate names that appear only
 inside quoted strings or heredoc bodies. Actual supported shell `-c` runner
 invocations remain recognized even though their command text is quoted.
 
-The generated pre-push hooks SHALL print a notice before running their local
-workspace checks, including the full test suite, so a push does not appear idle
-while those checks run.
-
 #### Scenario: An iterating agent is redirected
 
 - **WHEN** an agent session runs `nix develop --command just test` mid-iteration
@@ -147,8 +143,15 @@ while those checks run.
   `grep -r "just test" docs/`
 - **THEN** the guard does not block the command
 
+### Requirement: Pre-push workspace checks are announced before execution
+
+The generated pre-push hook path SHALL expose a notice before starting local
+workspace checks, including the full test suite, so a push does not appear idle
+while those checks run. If a push targets a non-protected remote, the hook path
+MAY skip those checks instead.
+
 #### Scenario: A push announces its local checks
 
-- **WHEN** a push starts the generated pre-push hooks
-- **THEN** the hooks print that workspace clippy, tests, and smoke checks are
-  running locally before starting those checks
+- **WHEN** a push starts the generated pre-push hooks for a protected remote
+- **THEN** the user can see that workspace clippy, tests, and smoke checks are
+  running locally before the first check starts

@@ -33,8 +33,9 @@ The dev shell installs only the generated pre-commit/pre-merge/pre-push gates.
 It does not install a `post-checkout` hook, seed `.pre-commit-config.yaml`, or
 run a healer after checkout/worktree creation. Git checkout and `git worktree
 add` therefore do not execute files selected by the branch being entered.
-The pre-push hook prints a notice before running its local workspace clippy,
-test, and smoke checks; these checks run for any Git remote.
+The pre-push hook runs local workspace clippy, tests, and smoke checks for any
+Git remote. Its successful notice hook may have its output suppressed by prek,
+so the notice is not guaranteed to appear before those checks begin.
 
 `PREK_ALLOW_NO_CONFIG=1` remains an optional local-development compatibility
 setting for a missing generated config; it is not a test waiver or a security
