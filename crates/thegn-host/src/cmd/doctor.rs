@@ -3594,6 +3594,7 @@ fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
             "ctrl_digits_reportable": probe.as_ref().and_then(|p| p.ctrl_digit_reportable()),
         },
         "sandbox": sandbox_json(cfg),
+        "execution_placement": super::doctor_placement::json(),
         "replay": {
             "enabled": cfg.replay.enabled,
             "max_bytes_per_pane": cfg.replay.max_bytes_per_pane,
@@ -6752,6 +6753,7 @@ fn sandbox_report(cfg: &Config) {
     );
     agent_exec_config_report();
     cpu_cap_report(cfg);
+    super::doctor_placement::report();
     if all_weak {
         outln!("  note          even the strongest preset here shares the host kernel; for a");
         outln!("                stronger boundary on agent code set [sandbox] oci_runtime to");

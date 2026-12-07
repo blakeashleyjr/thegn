@@ -490,3 +490,36 @@ cleanup holds. Any surviving Git worktree registration and its branch remain.
 
 - **WHEN** `--wip --stale-days N --apply` prunes an old dirty worktree
 - **THEN** its uncommitted changes are committed before the folder is removed
+
+### Requirement: Worktree pruning protects active fleet rows and owns metadata dirt
+
+`thegn wt prune --merged` SHALL keep a worktree referenced by a queued or running
+fleet lane or by any merge-queue row. It MAY treat changes below the worktree's
+`.thegn/` directory as disposable metadata. Before removing such a worktree,
+apply mode SHALL verify that the canonical `.thegn/` path is inside the
+worktree, remove that directory, and invoke Git worktree removal without force.
+`--merged-into A,B` SHALL treat a branch as merged when its tip is an ancestor
+of either selected base, and SHALL protect each selected base branch from removal.
+When `--delete-branch` is enabled, prune SHALL request Git's merged-only branch
+deletion and leave a branch intact when Git cannot prove it is merged.
+
+#### Scenario: Active fleet lane holds its worktree
+
+- **WHEN** a queued or running lane refers to a candidate worktree
+- **THEN** prune keeps that worktree with reason `queued-lane`
+
+#### Scenario: Merge-queue row holds its worktree
+
+- **WHEN** any merge-queue row refers to a candidate worktree
+- **THEN** prune keeps that worktree with reason `merge-queue-row`
+
+#### Scenario: Only thegn metadata is dirty
+
+- **WHEN** all reported changed paths are under `.thegn/`
+- **THEN** dry run treats those paths as disposable metadata, and apply removes
+  the metadata directory only after checking its canonical containment
+
+#### Scenario: Branch is merged into either selected base
+
+- **WHEN** a branch tip is an ancestor of one of two `--merged-into` bases
+- **THEN** prune treats the branch as merged and keeps both selected base branches

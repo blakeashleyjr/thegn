@@ -438,6 +438,11 @@ pub fn delete_branch(root: &Path, branch: &str) -> Result<(), String> {
     git_destructive(root, &["branch", "-D", branch]).map_err(|error| error.to_string())
 }
 
+/// Delete a local branch only when Git proves it is fully merged.
+pub fn delete_branch_if_merged(root: &Path, branch: &str) -> Result<(), String> {
+    git_destructive(root, &["branch", "-d", branch]).map_err(|error| error.to_string())
+}
+
 /// Every branch name a new branch must avoid: local heads plus branches
 /// checked out in any worktree. Loaded with two git subprocesses total so
 /// collision checks are pure lookups (the old per-candidate probing ran two

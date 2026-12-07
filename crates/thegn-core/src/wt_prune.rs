@@ -15,10 +15,13 @@
 //!    enabled patch-equivalent or empty branch (or Git could not say).
 //! 6. [`KeepReason::NoWork`] — the branch tip equals the target tip and the
 //!    cherry-aware mode is disabled.
-//! 7. [`KeepReason::Dirty`] — uncommitted or untracked files.
-//! 8. [`KeepReason::LiveProcess`] — a process has its cwd inside the worktree.
-//! 9. [`KeepReason::LiveSession`] — held by a live session, active dispatch, or
-//!    explicitly pinned lane.
+//! 7. [`KeepReason::Dirty`] — uncommitted or untracked files other than
+//!    disposable `.thegn/` metadata.
+//! 8. [`KeepReason::QueuedLane`] — a queued or running fleet lane uses it.
+//! 9. [`KeepReason::MergeQueueRow`] — it has a merge-queue row.
+//! 10. [`KeepReason::LiveProcess`] — a process has its cwd inside the worktree.
+//! 11. [`KeepReason::LiveSession`] — held by a live session, active dispatch,
+//!     or explicitly pinned lane.
 
 /// Facts about one worktree, gathered by the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +35,8 @@ pub struct PruneFacts {
     pub is_target_branch: bool,
     /// The branch is an ancestor of the target (unknown counts as `false`).
     pub ancestor_of_target: bool,
+    /// The branch is an ancestor of at least one explicitly selected base.
+    pub merged_into_any: bool,
     /// Every unique commit has an equivalent patch in the target.
     pub patch_equivalent: bool,
     /// The branch has no commits beyond the target.
@@ -40,22 +45,27 @@ pub struct PruneFacts {
     pub cherry_enabled: bool,
     /// The branch tip is the very commit the target points at.
     pub tip_equals_target: bool,
-    /// No user changes remain after ignoring untracked root `.thegn/` files.
+    /// No user changes remain after ignoring `.thegn/` metadata.
     pub tree_clean: bool,
+    /// The only remaining dirt is inside the worktree's `.thegn/` metadata.
+    pub only_thegn_dirty: bool,
     /// First path reported as dirty, for explaining a refusal.
     pub dirty_path: Option<String>,
     /// Pids whose cwd lies inside the worktree.
     pub live_cwd_pids: Vec<u32>,
     /// Held by a running session or an active queue row.
     pub held_by_session: bool,
+    /// A queued or running fleet lane refers to this worktree.
+    pub queued_or_running_lane: bool,
+    /// A merge-queue row refers to this worktree, regardless of status.
+    pub merge_queue_row: bool,
     /// Bound to a provider sandbox, which prune never destroys.
     pub provider_sandbox: bool,
 }
 
 /// Return the first status path that should keep a worktree from pruning.
-/// Untracked files inside thegn's root metadata directory are disposable state;
-/// every other porcelain entry, including tracked changes under `.thegn/`, is
-/// still dirty.
+/// Files inside thegn's root metadata directory are disposable state; every
+/// other porcelain entry remains dirty.
 pub fn status_dirty_path(status: &str) -> Option<String> {
     status.lines().find_map(|line| {
         if line.is_empty() {
@@ -67,12 +77,31 @@ pub fn status_dirty_path(status: &str) -> Option<String> {
         let Some(path) = path.strip_prefix(' ') else {
             return Some(line.to_string());
         };
-        if code == "??" && path.starts_with(".thegn/") {
+        if path.starts_with(".thegn/") {
             None
         } else {
             Some(path.to_string())
         }
     })
+}
+
+/// Whether the status output contains dirt and every changed path is under
+/// the worktree's own `.thegn/` metadata directory.
+pub fn only_thegn_dirt(status: &str) -> bool {
+    let mut saw_change = false;
+    for line in status.lines().filter(|line| !line.is_empty()) {
+        let Some((_, rest)) = line.split_at_checked(2) else {
+            return false;
+        };
+        let Some(path) = rest.strip_prefix(' ') else {
+            return false;
+        };
+        if !path.starts_with(".thegn/") {
+            return false;
+        }
+        saw_change = true;
+    }
+    saw_change
 }
 
 /// Why a worktree is kept.
@@ -84,6 +113,8 @@ pub enum KeepReason {
     NotMerged,
     NoWork,
     Dirty,
+    QueuedLane,
+    MergeQueueRow,
     LiveProcess,
     LiveSession,
     ProviderSandbox,
@@ -99,6 +130,8 @@ impl KeepReason {
             Self::NotMerged => "not-merged",
             Self::NoWork => "no-work",
             Self::Dirty => "dirty",
+            Self::QueuedLane => "queued-lane",
+            Self::MergeQueueRow => "merge-queue-row",
             Self::LiveProcess => "live-process",
             Self::LiveSession => "live-session",
             Self::ProviderSandbox => "provider-sandbox",
@@ -114,6 +147,8 @@ impl KeepReason {
             Self::NotMerged => "not merged into the target",
             Self::NoWork => "branch tip equals the target (no work on it yet)",
             Self::Dirty => "uncommitted or untracked changes",
+            Self::QueuedLane => "used by a queued or running lane",
+            Self::MergeQueueRow => "has a merge-queue row",
             Self::LiveProcess => "a process is running inside it",
             Self::LiveSession => "held by a live session or pinned dispatch",
             Self::ProviderSandbox => {
@@ -148,14 +183,23 @@ pub fn decide(f: &PruneFacts) -> PruneDecision {
     if f.branch.as_deref().is_none_or(str::is_empty) {
         return PruneDecision::Keep(DetachedHead);
     }
-    if !f.ancestor_of_target && !(f.cherry_enabled && (f.patch_equivalent || f.empty)) {
+    if !f.ancestor_of_target
+        && !f.merged_into_any
+        && !(f.cherry_enabled && (f.patch_equivalent || f.empty))
+    {
         return PruneDecision::Keep(NotMerged);
     }
-    if f.tip_equals_target && !(f.cherry_enabled && f.empty) {
+    if f.tip_equals_target && !f.merged_into_any && !(f.cherry_enabled && f.empty) {
         return PruneDecision::Keep(NoWork);
     }
-    if !f.tree_clean {
+    if !f.tree_clean && !f.only_thegn_dirty {
         return PruneDecision::Keep(Dirty);
+    }
+    if f.queued_or_running_lane {
+        return PruneDecision::Keep(QueuedLane);
+    }
+    if f.merge_queue_row {
+        return PruneDecision::Keep(MergeQueueRow);
     }
     if !f.live_cwd_pids.is_empty() {
         return PruneDecision::Keep(LiveProcess);
@@ -211,14 +255,18 @@ mod tests {
             is_primary: false,
             is_target_branch: false,
             ancestor_of_target: true,
+            merged_into_any: false,
             patch_equivalent: false,
             empty: false,
             cherry_enabled: false,
             tip_equals_target: false,
             tree_clean: true,
+            only_thegn_dirty: false,
             dirty_path: None,
             live_cwd_pids: vec![],
             held_by_session: false,
+            queued_or_running_lane: false,
+            merge_queue_row: false,
             provider_sandbox: false,
         }
     }
@@ -231,6 +279,14 @@ mod tests {
                 delete_branch: true
             }
         );
+    }
+
+    #[test]
+    fn merged_into_any_selected_base_is_removable() {
+        let mut facts = removable();
+        facts.ancestor_of_target = false;
+        facts.merged_into_any = true;
+        assert!(matches!(decide(&facts), PruneDecision::Remove { .. }));
     }
 
     #[test]
@@ -251,10 +307,8 @@ mod tests {
     fn plan_keeps_worktree_with_other_untracked_file_and_names_it() {
         let dirty_path = status_dirty_path("?? user-data.txt");
         assert_eq!(dirty_path.as_deref(), Some("user-data.txt"));
-        assert_eq!(
-            status_dirty_path(" M .thegn/state.json").as_deref(),
-            Some(".thegn/state.json")
-        );
+        assert_eq!(status_dirty_path(" M .thegn/state.json"), None);
+        assert!(only_thegn_dirt(" M .thegn/state.json"));
         let mut facts = removable();
         facts.tree_clean = dirty_path.is_none();
         facts.dirty_path = dirty_path;
@@ -263,6 +317,19 @@ mod tests {
             plan(vec![facts])[0].1,
             PruneDecision::Keep(KeepReason::Dirty)
         );
+    }
+
+    #[test]
+    fn tracked_and_untracked_metadata_dirt_is_separately_identified() {
+        assert!(only_thegn_dirt(
+            " M .thegn/state.json\n?? .thegn/cache/item"
+        ));
+        assert!(!only_thegn_dirt(" M .thegn/state.json\n?? user-data.txt"));
+        assert!(!only_thegn_dirt(""));
+        let mut facts = removable();
+        facts.tree_clean = false;
+        facts.only_thegn_dirty = true;
+        assert!(matches!(decide(&facts), PruneDecision::Remove { .. }));
     }
 
     /// Test-only closure that mutates a baseline fact set to trigger one reason.
@@ -290,6 +357,14 @@ mod tests {
             ),
             (Box::new(|f| f.tip_equals_target = true), KeepReason::NoWork),
             (Box::new(|f| f.tree_clean = false), KeepReason::Dirty),
+            (
+                Box::new(|f| f.queued_or_running_lane = true),
+                KeepReason::QueuedLane,
+            ),
+            (
+                Box::new(|f| f.merge_queue_row = true),
+                KeepReason::MergeQueueRow,
+            ),
             (
                 Box::new(|f| f.live_cwd_pids = vec![7]),
                 KeepReason::LiveProcess,
@@ -320,6 +395,8 @@ mod tests {
         f.ancestor_of_target = false;
         f.tip_equals_target = true;
         f.tree_clean = false;
+        f.queued_or_running_lane = true;
+        f.merge_queue_row = true;
         f.live_cwd_pids = vec![1];
         f.held_by_session = true;
         let order = [
@@ -330,6 +407,8 @@ mod tests {
             KeepReason::NotMerged,
             KeepReason::NoWork,
             KeepReason::Dirty,
+            KeepReason::QueuedLane,
+            KeepReason::MergeQueueRow,
             KeepReason::LiveProcess,
             KeepReason::LiveSession,
         ];
@@ -343,6 +422,8 @@ mod tests {
                 KeepReason::NotMerged => f.ancestor_of_target = true,
                 KeepReason::NoWork => f.tip_equals_target = false,
                 KeepReason::Dirty => f.tree_clean = true,
+                KeepReason::QueuedLane => f.queued_or_running_lane = false,
+                KeepReason::MergeQueueRow => f.merge_queue_row = false,
                 KeepReason::LiveProcess => f.live_cwd_pids.clear(),
                 KeepReason::LiveSession => f.held_by_session = false,
             }
@@ -389,6 +470,8 @@ mod tests {
             KeepReason::NotMerged,
             KeepReason::NoWork,
             KeepReason::Dirty,
+            KeepReason::QueuedLane,
+            KeepReason::MergeQueueRow,
             KeepReason::LiveProcess,
             KeepReason::LiveSession,
         ];

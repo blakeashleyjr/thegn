@@ -111,6 +111,7 @@ pub mod control_audit;
 pub mod control_error;
 pub mod control_wire;
 pub mod cpu_attrib;
+pub mod cgroup_placement;
 pub mod custom_cmd;
 pub mod db;
 mod db_account;

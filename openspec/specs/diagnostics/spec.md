@@ -106,3 +106,27 @@ redaction before they are written.
   header, URL userinfo, or PEM private key
 - **THEN** the state DB SHALL omit each sentinel secret while retaining
   surrounding safe text
+
+### Requirement: Doctor reports execution cgroup placement
+
+`thegn doctor` and `thegn doctor --json` SHALL report the current process's
+execution placement. On Linux the report SHALL parse the unified entry in
+`/proc/self/cgroup` and report the cgroup path, v2 CPU delegation, `cpu.max`,
+`cpu.weight`, and throttling counters when readable. A v1-only hierarchy SHALL
+be reported without claiming v2 delegation. On macOS the report SHALL show the
+process nice level.
+
+#### Scenario: Linux process uses delegated cgroup v2
+
+- **WHEN** the unified cgroup path has the `cpu` controller
+- **THEN** doctor reports that path, the CPU settings, and throttling counters
+
+#### Scenario: Linux process uses a v1-only hierarchy
+
+- **WHEN** `/proc/self/cgroup` has no unified entry
+- **THEN** doctor does not claim delegated v2 CPU control
+
+#### Scenario: Doctor runs on macOS
+
+- **WHEN** doctor runs on macOS
+- **THEN** it reports the current process nice level without cgroup values

@@ -291,7 +291,10 @@ Add `--cherry` to also allow
 patch-equivalent branches (all branch-only commits have equivalent patches in
 the target) and empty branches (the branch tip equals the target). Cherry
 classification is limited to 256 branch-only commits; branches without a merge
-base or above that limit are `unknown`. `--apply` performs removals; without it
+base or above that limit are `unknown`. `--merged-into A,B` selects multiple
+protected bases and treats a branch as merged when either base contains its tip.
+When supplied, the list replaces the default base; `--target` still selects the
+classification target. `--apply` performs removals; without it
 the command is a dry run. `--target <branch>` overrides the target (default:
 the repo's merge target). `--json` emits one JSON object with each worktree's
 class. A bare `wt prune` is refused.
@@ -300,10 +303,14 @@ A worktree is kept when it is the primary checkout, holds the target branch,
 has a detached HEAD, has patch-equivalent, unique, or unknown commits without
 `--cherry`, has unique or unknown commits with `--cherry`, has a branch tip
 equal to the target without `--cherry`, has uncommitted or untracked files, or
-has a process running inside it (Linux only). Live sessions and merge-queue
-rows are not checked. Each worktree is re-checked just before its removal and
-skipped if it changed meanwhile. A removal that fails is reported and the rest
-continue; the exit status is non-zero if any failed.
+has a process running inside it (Linux only), is held by a live session or
+dispatch, or is referenced by a queued or running fleet lane or a merge-queue
+row. Changes under the worktree's
+`.thegn/` metadata directory are treated as disposable; on apply, that directory
+is removed only after its canonical path is confirmed inside the worktree, then
+Git removes the clean worktree without force. Each worktree is re-checked just
+before removal and skipped if it changed meanwhile. A removal that fails is
+reported and the rest continue; the exit status is non-zero if any failed.
 Git-registered worktrees whose directories are already gone are skipped with
 reason `missing` and do not stop the command.
 

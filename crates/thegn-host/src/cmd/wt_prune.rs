@@ -19,6 +19,7 @@ use thegn_core::git_run::{GitOutcome, GitTextError};
 use thegn_core::remote::GitLoc;
 use thegn_core::store::NotificationStore;
 use thegn_core::store::WorkspaceStore;
+use thegn_core::store::WorktreeAuxStore;
 use thegn_core::wt_prune::{self, PruneDecision, PruneFacts};
 use thegn_core::{outln, util};
 
@@ -51,6 +52,10 @@ pub struct PruneArgs {
     /// target, `[merge_queue] target_branch`, else its default branch).
     #[arg(long)]
     pub target: Option<String>,
+    /// Also treat branches merged into any of these comma-separated bases as
+    /// merged. When present, this list replaces the default base.
+    #[arg(long, value_delimiter = ',')]
+    pub merged_into: Option<Vec<String>>,
     /// Actually remove them. Without this the command is a dry run that lists
     /// what would be removed and why each other worktree is kept. Active
     /// dispatches and `keep` dispositions also hold their worktrees.
@@ -62,6 +67,61 @@ pub struct PruneArgs {
 }
 
 const MAX_CHERRY_COMMITS: usize = 256;
+
+fn add_live_holds(db: &Db, path: &str, facts: &mut PruneFacts) -> Result<()> {
+    facts.queued_or_running_lane = db.lanes(None)?.into_iter().any(|lane| {
+        lane.worktree
+            .as_deref()
+            .is_some_and(|lane_path| same_worktree_path(lane_path, path))
+            && matches!(
+                thegn_core::lanes::LaneState::parse(&lane.state),
+                Some(thegn_core::lanes::LaneState::Queued | thegn_core::lanes::LaneState::Running)
+            )
+    });
+    facts.merge_queue_row = db
+        .list_merge_queue()?
+        .iter()
+        .any(|row| same_worktree_path(&row.worktree, path));
+    Ok(())
+}
+
+fn same_worktree_path(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    Path::new(left)
+        .canonicalize()
+        .ok()
+        .zip(Path::new(right).canonicalize().ok())
+        .is_some_and(|(left, right)| left == right)
+}
+
+fn remove_thegn_metadata(worktree: &str) -> Result<()> {
+    let root = Path::new(worktree).canonicalize()?;
+    let metadata = root.join(".thegn");
+    let metadata_kind = match std::fs::symlink_metadata(&metadata) {
+        Ok(metadata_kind) => metadata_kind,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(
+        !metadata_kind.file_type().is_symlink(),
+        "refusing to remove a symlink at the .thegn metadata path"
+    );
+    let canonical_metadata = metadata.canonicalize()?;
+    anyhow::ensure!(
+        canonical_metadata.starts_with(&root) && canonical_metadata != root,
+        "refusing to remove .thegn metadata outside the worktree"
+    );
+    std::fs::remove_dir_all(canonical_metadata)
+        .with_context(|| format!("removing thegn metadata under {}", root.display()))
+}
+
+fn merged_into_any(dir: &Path, branch: &str, targets: &[String]) -> bool {
+    targets
+        .iter()
+        .any(|target| util::git_is_ancestor(dir, branch, target) == Some(true))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MergeClass {
@@ -304,6 +364,7 @@ fn facts_for_classified(
     let status = GitLoc::Local(dir.to_path_buf())
         .git_text(&["status", "--porcelain=v1", "--untracked-files=all"])
         .map_err(|error| anyhow!("git status --porcelain: {error}"))?;
+    let only_thegn_dirty = wt_prune::only_thegn_dirt(&status);
     let dirty_path = wt_prune::status_dirty_path(&status);
     let tree_clean = dirty_path.is_none();
     let target_tip = GitLoc::Local(dir.to_path_buf())
@@ -320,14 +381,18 @@ fn facts_for_classified(
         is_target_branch: branch == target,
         branch: branch_opt,
         ancestor_of_target,
+        merged_into_any: false,
         patch_equivalent: merge_class == MergeClass::PatchEquivalent,
         empty: merge_class == MergeClass::Empty,
         cherry_enabled,
         tip_equals_target,
         tree_clean,
+        only_thegn_dirty,
         dirty_path,
         live_cwd_pids: crate::platform::proc::pids_with_cwd_under(dir),
         held_by_session: false,
+        queued_or_running_lane: false,
+        merge_queue_row: false,
         provider_sandbox,
     })
 }
@@ -350,7 +415,7 @@ fn gather_candidate<T>(
 }
 
 pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
-    if !args.merged && !args.missing {
+    if !args.merged && args.merged_into.is_none() && !args.missing {
         anyhow::bail!(
             "wt prune needs a mode: pass --merged or --missing (remove stale rows whose folders are gone)"
         );
@@ -359,9 +424,12 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
     let Some(root) = thegn_core::repo::main_worktree(&start) else {
         anyhow::bail!("not a git repo: {}", start.display());
     };
+    let merged_into_names = args.merged_into.clone().unwrap_or_default();
     let target_name = match args.target.clone() {
         Some(t) => t,
-        None => crate::integrate::resolve_target(&cfg.repo_merge_queue(&root), &root),
+        None => merged_into_names.first().cloned().unwrap_or_else(|| {
+            crate::integrate::resolve_target(&cfg.repo_merge_queue(&root), &root)
+        }),
     };
     let target = match GitLoc::Local(root.clone()).git_text(&[
         "rev-parse",
@@ -372,6 +440,21 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
         Ok(oid) => oid,
         Err(error) => anyhow::bail!("could not resolve prune target {target_name}: {error}"),
     };
+    let mut merged_into_targets = Vec::with_capacity(merged_into_names.len());
+    for name in &merged_into_names {
+        let oid = GitLoc::Local(root.clone()).git_text(&[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{name}^{{commit}}"),
+        ]);
+        match oid {
+            Ok(oid) => merged_into_targets.push(oid),
+            Err(error) => anyhow::bail!("could not resolve prune base {name}: {error}"),
+        }
+    }
+    let mut protected_branches = vec![target_name.clone()];
+    protected_branches.extend(merged_into_names.iter().cloned());
     let root_s = root.to_string_lossy().into_owned();
     let db = Db::open()?;
     let mut branches: Vec<(String, String, Option<String>)> = Vec::new();
@@ -408,7 +491,7 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
             }
             continue;
         }
-        if !args.merged {
+        if !args.merged && args.merged_into.is_none() {
             continue;
         }
         let gathered = gather_candidate(Path::new(&worktree.path), || {
@@ -443,6 +526,26 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
                 args.contained,
                 class,
             )?;
+            facts.merged_into_any = merged_into_any(
+                Path::new(&worktree.path),
+                &worktree.branch,
+                &merged_into_targets,
+            );
+            if args.merged_into.is_some() {
+                facts.ancestor_of_target = false;
+                facts.patch_equivalent = false;
+                facts.empty = false;
+                if !facts.merged_into_any {
+                    class = MergeClass::Unique;
+                }
+            }
+            facts.is_target_branch |= protected_branches
+                .iter()
+                .any(|protected| protected == &worktree.branch);
+            if facts.merged_into_any {
+                class = MergeClass::Ancestor;
+            }
+            add_live_holds(&db, &worktree.path, &mut facts)?;
             facts.held_by_session = held_by_session;
             let old_dirty = args.wip
                 && args.stale_days.is_some_and(|days| {
@@ -493,6 +596,11 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
                 .map(|path| (fact.path.clone(), path.clone()))
         })
         .collect();
+    let metadata_only_paths: std::collections::HashSet<String> = facts
+        .iter()
+        .filter(|facts| facts.only_thegn_dirty)
+        .map(|facts| facts.path.clone())
+        .collect();
     let plan = wt_prune::plan(facts);
     let (mut removable, kept) = wt_prune::counts(&plan);
     removable += missing_rows.len();
@@ -521,6 +629,9 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
             args.wip,
             &stale_wip,
             args.delete_branch,
+            args.merged_into.is_some(),
+            &merged_into_targets,
+            &protected_branches,
             &mut |path, del| {
                 let git = GitLoc::Local(Path::new(path).to_path_buf());
                 let status =
@@ -529,7 +640,16 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
                     wt_prune::status_dirty_path(&status).is_none(),
                     "user changes appeared immediately before worktree teardown"
                 );
-                super::wt::rm_with(cfg, path, del, true, true, true, !args.json)
+                if metadata_only_paths.contains(path) {
+                    remove_thegn_metadata(path)?;
+                }
+                super::wt::rm_with(cfg, path, false, true, false, false, !args.json)?;
+                if del {
+                    let branch = branch_of.get(path).copied().unwrap_or_default();
+                    thegn_core::worktree::delete_branch_if_merged(&root, branch)
+                        .map_err(|error| anyhow!("git branch -d {branch}: {error}"))?;
+                }
+                Ok(())
             },
         );
         removed = out.removed;
@@ -820,6 +940,9 @@ fn apply_plan(
         false,
         &HashMap::new(),
         false,
+        false,
+        &[],
+        &[],
         remove,
     )
 }
@@ -838,6 +961,9 @@ fn apply_plan_with_options(
     wip_enabled: bool,
     stale_wip: &HashMap<String, bool>,
     delete_branch_enabled: bool,
+    merged_into_only: bool,
+    merged_into_targets: &[String],
+    protected_branches: &[String],
     remove: &mut dyn FnMut(&str, bool) -> Result<()>,
 ) -> Applied {
     let mut out = Applied::default();
@@ -962,6 +1088,22 @@ fn apply_plan_with_options(
                 continue;
             }
         };
+        if let Err(error) = add_live_holds(db, path, &mut fresh) {
+            out.skipped.push((
+                path.clone(),
+                format!("could not recheck lane and queue holds: {error:#}"),
+            ));
+            continue;
+        }
+        fresh.merged_into_any = merged_into_any(Path::new(path), branch, merged_into_targets);
+        fresh.is_target_branch |= protected_branches
+            .iter()
+            .any(|protected| protected == branch);
+        if merged_into_only {
+            fresh.ancestor_of_target = false;
+            fresh.patch_equivalent = false;
+            fresh.empty = false;
+        }
         if preserving_wip {
             fresh.tree_clean = true;
         }
@@ -1135,6 +1277,80 @@ mod tests {
         git(p, &["config", "user.name", "t"]);
         git(p, &["commit", "--allow-empty", "-q", "-m", "init"]);
         dir
+    }
+
+    #[test]
+    fn metadata_cleanup_removes_only_the_worktree_local_thegn_directory() {
+        let repo = repo();
+        let metadata = repo.path().join(".thegn/state.json");
+        std::fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+        std::fs::write(&metadata, "local handoff\n").unwrap();
+        let status = GitLoc::Local(repo.path().to_path_buf())
+            .git_text(&["status", "--porcelain=v1", "--untracked-files=all"])
+            .unwrap();
+        assert!(wt_prune::only_thegn_dirt(&status));
+        assert_eq!(wt_prune::status_dirty_path(&status), None);
+
+        remove_thegn_metadata(repo.path().to_str().unwrap()).unwrap();
+
+        assert!(!repo.path().join(".thegn").exists());
+        assert!(util::git_ok(repo.path(), &["status", "--porcelain"]));
+    }
+
+    #[test]
+    fn merged_into_any_checks_every_selected_base() {
+        let repo = repo();
+        git(repo.path(), &["switch", "-c", "topic"]);
+        std::fs::write(repo.path().join("topic.txt"), "topic\n").unwrap();
+        git(repo.path(), &["add", "topic.txt"]);
+        git(repo.path(), &["commit", "-q", "-m", "topic"]);
+        git(repo.path(), &["branch", "tg/polish"]);
+        git(repo.path(), &["switch", "main"]);
+
+        assert!(merged_into_any(
+            repo.path(),
+            "topic",
+            &["main".to_string(), "tg/polish".to_string()]
+        ));
+        assert!(!merged_into_any(
+            repo.path(),
+            "topic",
+            &["main".to_string()]
+        ));
+    }
+
+    #[test]
+    fn prune_branch_deletion_uses_git_merged_check() {
+        let repo = repo();
+        git(repo.path(), &["switch", "-c", "merged"]);
+        std::fs::write(repo.path().join("merged.txt"), "merged\n").unwrap();
+        git(repo.path(), &["add", "merged.txt"]);
+        git(repo.path(), &["commit", "-q", "-m", "merged"]);
+        git(repo.path(), &["switch", "main"]);
+        git(repo.path(), &["merge", "--ff-only", "merged"]);
+        thegn_core::worktree::delete_branch_if_merged(repo.path(), "merged").unwrap();
+        assert!(!util::git_ok(
+            repo.path(),
+            &["show-ref", "--verify", "refs/heads/merged"]
+        ));
+
+        git(repo.path(), &["switch", "-c", "unmerged"]);
+        std::fs::write(repo.path().join("unmerged.txt"), "unmerged\n").unwrap();
+        git(repo.path(), &["add", "unmerged.txt"]);
+        git(repo.path(), &["commit", "-q", "-m", "unmerged"]);
+        git(repo.path(), &["switch", "main"]);
+        assert!(thegn_core::worktree::delete_branch_if_merged(repo.path(), "unmerged").is_err());
+        assert!(util::git_ok(
+            repo.path(),
+            &["show-ref", "--verify", "refs/heads/unmerged"]
+        ));
+    }
+
+    #[test]
+    fn prune_source_never_uses_force_branch_delete() {
+        let source = include_str!("wt_prune.rs");
+        let force_delete = format!("{}{}", "-", "D");
+        assert!(!source.contains(&force_delete));
     }
 
     #[test]
@@ -1692,6 +1908,9 @@ mod tests {
             true,
             &stale_wip,
             true,
+            false,
+            &[],
+            &[],
             &mut |path, delete_branch| {
                 deleted_branch = delete_branch;
                 git(main.path(), &["worktree", "remove", "--force", path]);
@@ -2045,6 +2264,7 @@ mod tests {
             wip: false,
             delete_branch: false,
             target: None,
+            merged_into: None,
             apply: false,
             json: false,
         };

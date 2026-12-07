@@ -3147,6 +3147,18 @@
       "delivered_at": "2026-11-30"
     },
     {
+      "change": "the-2972-host-hygiene",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2972",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Local prune safeguards, multi-base merge checks, merged-only branch deletion and execution-placement doctor reporting are implemented; builder disk reclaim remains open."
+    },
+    {
       "change": "the-2991-remote-launch-persistence",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
