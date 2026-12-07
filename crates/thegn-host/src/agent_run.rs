@@ -1431,6 +1431,7 @@ pub(crate) mod bounded {
 
         /// Not a verdict on the agent's work: the run was cut short, or could
         /// not be supervised. Callers must re-check the world, not blame code.
+        #[cfg(test)]
         pub(crate) fn is_infrastructure(&self) -> bool {
             !matches!(self, Self::Exited(_))
         }

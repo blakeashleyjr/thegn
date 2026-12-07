@@ -68,7 +68,7 @@ fn replacement_refs_never_change_gate_materialization_or_inherited_git_view() {
     }
     let workspace = f.prepare(&f.first);
     for command in ["printf setup", "printf gate"] {
-        let (command, _, _) = workspace.command_for(command).unwrap();
+        let (command, _, _, _) = workspace.command_for(command).unwrap();
         assert_explicit_no_replace(&command);
     }
 }
@@ -2067,7 +2067,7 @@ fn host_mode_gate_command_is_unchanged() {
     }
     let workspace = f.prepare(&f.first);
     assert!(matches!(workspace.exec, GateExec::Host));
-    let (command, exec_confirmed, env_file) = workspace.command_for("printf gate").unwrap();
+    let (command, exec_confirmed, env_file, _) = workspace.command_for("printf gate").unwrap();
     assert!(env_file.is_none());
     let (expected, wrap) = thegn_core::sandbox_cpucap::wrap_background_argv_tagged_reporting(
         thegn_core::shellinv::direct_argv("printf gate").unwrap(),
