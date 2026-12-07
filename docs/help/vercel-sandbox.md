@@ -38,7 +38,7 @@ size = "2"
   Only the host is written, never the URL query or the ticket.
 - Network egress is **denied by default**: a new sandbox cannot reach any
   host. `egress = "registries"` allows only package registries and git hosts;
-  `egress = "allow-all"` opens it. See [Network egress](#network-egress).
+  `egress = "allow-all"` opens it. See **Network egress** below.
 - `max_instances` defaults to 2; `max_lifetime_secs` defaults to 24 hours.
 
 ## What works

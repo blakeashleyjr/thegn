@@ -56,7 +56,7 @@ target update runs in the background: `warm pool: updating target…` appears
 while it is queued, followed by the result, and raising the target stops at
 eight spares for the workspace's environment.
 To fill the pool by hand, run `thegn env pool-fill` (see
-[the CLI reference](../cli.md)). A short-lived process (a CLI command or the
+[[cli|the CLI reference]]). A short-lived process (a CLI command or the
 daemon) never refills the pool after a claim: it prints `warm pool for <worktree>
 is one spare short; the thegn TUI refills it, or run: thegn env pool-fill
 --worktree <worktree>`. Only the TUI refills in the background. `thegn doctor`

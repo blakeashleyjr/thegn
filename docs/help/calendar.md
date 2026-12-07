@@ -147,8 +147,8 @@ The block is never a placeholder. Past `stale_after_secs` the heading gains an
 age note (`3h ago`) so you know what you're looking at, and past
 `hard_expiry_secs` the block — and the `weather` bar widget with it —
 disappears rather than show a stale sky. Readings are cached, so the popup has
-one the moment it opens after a restart, and the block and the
-[`weather` widget](bars.md) always show the same reading.
+one the moment it opens after a restart, and both it and the
+[[bars|weather widget]] always show the same reading.
 
 ## Events
 
@@ -417,7 +417,7 @@ the plugin process group is killed too.
 
 ## Related
 
-- [Masthead & status bar](bars.md) — the `date`, `clock` and `weather` widgets
+- [[bars|Masthead & status bar]] — the `date`, `clock` and `weather` widgets
   themselves, and their format strings.
-- [Configuration](configuration.md) — the full `[calendar]` and `[weather]`
+- [[configuration|Configuration]] — the full `[calendar]` and `[weather]`
   reference.

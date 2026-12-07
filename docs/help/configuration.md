@@ -325,7 +325,7 @@ How many rows a round may _examine_ (a few `stat`s each, no walk) adapts to the
 registry size, so the lanes reach an idle state. A file-watch event refreshes
 the active worktree; a switch or create kick includes that worktree plus
 never-counted ones. The tokei pool is at most 2 threads. See the cost table on
-[the bars page](bars.md).
+[[bars|the bars page]].
 
 ### State database maintenance
 
