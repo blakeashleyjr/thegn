@@ -401,6 +401,21 @@ mod tests {
     }
 
     #[test]
+    fn pane_zoom_toggle_frame() {
+        let split = three_panes();
+        let mut zoom = None;
+        let mut grow = Grow::Tiled;
+        let status = cycle_or_zoom(&mut zoom, &mut grow, &focus(Zone::Center));
+        assert!(status.contains("Maximized"));
+        let rendered_tree = grown_tree(grow, 2, &split);
+        assert!(matches!(
+            &rendered_tree,
+            CenterTree::Stack { active: 1, .. }
+        ));
+        assert!(rendered_tree.layout(center_rect()).iter().any(|(id, _)| *id == 2));
+    }
+
+    #[test]
     fn grown_hit_geometry_is_the_drawn_geometry() {
         // The mouse regression: while grown, the focused pane's framed rect is
         // the whole center minus the bars — NOT its tiled split rect.

@@ -2009,6 +2009,17 @@ mod tests {
     }
 
     #[test]
+    fn panel_tab_switch_updates_render_state() {
+        let mut ui = PanelUi::default();
+        ui.switch_tab(ui.tab.next());
+        assert_eq!(ui.tab, PanelTab::Work);
+        assert_eq!(ui.open.tab(), ui.tab, "the rendered section follows the tab");
+        ui.switch_tab(ui.tab.prev());
+        assert_eq!(ui.tab, PanelTab::Git);
+        assert_eq!(ui.open.tab(), ui.tab);
+    }
+
+    #[test]
     fn default_change_row_count_is_exact_zero() {
         assert_eq!(
             ChangeRow::default().count,

@@ -2413,6 +2413,15 @@ mod tests {
     }
 
     #[test]
+    fn unbound_key_changes_nothing() {
+        let mut map = default_keymap();
+        let before = map.dispatch(Mode::Normal, Key::modified(KeyCode::Char('§'), Modifiers::NONE));
+        assert!(matches!(before, MatchResult::None));
+        let after = map.dispatch(Mode::Normal, Key::modified(KeyCode::Char('§'), Modifiers::NONE));
+        assert!(matches!(after, MatchResult::None));
+    }
+
+    #[test]
     fn action_keys_match_palette_item_keys() {
         // The palette and keymap must agree on dispatch keys.
         assert_eq!(Action::NewWorktree.key(), "new-worktree");

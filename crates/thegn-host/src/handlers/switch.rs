@@ -281,6 +281,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tab_keys_switch_and_frame_updates() {
+        let mut session = Session {
+            id: "/tmp/app".into(),
+            worktrees: vec![WorktreeGroup::new("app/home", GroupKind::Home, "/tmp/app")],
+            active: 0,
+        };
+        session.active_group_mut().unwrap().add_tab();
+        let (mut model, mut sb) = built(&session, crate::sidebar::SortMode::Manual, &[]);
+
+        session.next_tab();
+        refresh_tab_model_switch(&mut model, &session, &mut sb);
+        assert_eq!(model.tabs.len(), 2);
+        assert_eq!(model.active_tab, 1, "next selects the second rendered chip");
+
+        session.prev_tab();
+        refresh_tab_model_switch(&mut model, &session, &mut sb);
+        assert_eq!(model.active_tab, 0, "previous selects the first rendered chip");
+
+        let crate::session::CloseResult::Tab(_) = session.close_active_tab() else {
+            panic!("closing the non-final tab should update the frame");
+        };
+        refresh_tab_model(&mut model, &session, &mut sb);
+        assert_eq!(model.tabs.len(), 1);
+        assert_eq!(model.active_tab, 0);
+    }
+
     /// Baseline (model, sb) pair whose rows were built by the FULL path for
     /// `session`, under `sort` (+ optional attention ranks).
     fn built(

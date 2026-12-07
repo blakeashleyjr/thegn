@@ -2413,6 +2413,33 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_keys_collapse_updates_frame() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (session, mut model, mut sb) = batch_fixture();
+        sb.handle_key(&KeyCode::DownArrow, Modifiers::NONE, &mut model, &session);
+        assert_eq!(sb.cursor, 1, "down moves to the next rendered row");
+        sb.handle_key(&KeyCode::UpArrow, Modifiers::NONE, &mut model, &session);
+        assert_eq!(sb.cursor, 0, "up returns to the previous rendered row");
+        let batch = batch_idx(&model);
+        sb.cursor = batch;
+        sb.handle_key(&KeyCode::Enter, Modifiers::NONE, &mut model, &session);
+        let open_frame = crate::sidebar_view::build_sidebar(
+            &model,
+            crate::compositor::Rect { x: 0, y: 0, cols: 36, rows: 20 },
+            0,
+        );
+        assert!(open_frame.rows.len() > 1, "expanded rows appear in the frame");
+
+        sb.handle_key(&KeyCode::Enter, Modifiers::NONE, &mut model, &session);
+        let collapsed_frame = crate::sidebar_view::build_sidebar(
+            &model,
+            crate::compositor::Rect { x: 0, y: 0, cols: 36, rows: 20 },
+            0,
+        );
+        assert_eq!(collapsed_frame.rows.len(), 1, "collapsed batch is one frame row");
+    }
+
+    #[test]
     fn left_on_a_member_collapses_its_batch_and_lands_on_it() {
         let _state = crate::testenv::IsolatedState::new();
         let (session, mut model, mut sb) = batch_fixture();
