@@ -339,6 +339,7 @@ fn serve(
         cfg.mcp.terminal_search,
     );
     let allowed = without_local_orchestration(allowed_caps, token_addressed);
+    let worktree_scope = Some(super::resolve_worktree(None).to_string_lossy().into_owned());
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -355,7 +356,9 @@ fn serve(
         explain,
     )
     .with_state(
-        StateRouter::new(allowed, fetch).with_caller(thegn_core::mcp::caller::caller_from_env()),
+        StateRouter::new(allowed, fetch)
+            .with_caller(thegn_core::mcp::caller::caller_from_env())
+            .with_worktree_scope(worktree_scope),
     );
 
     let stdin = io::stdin();
@@ -884,12 +887,13 @@ async fn fetch_state(
         "sessions.list" => {
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let sessions = c.sessions().await.map_err(|e| e.to_string())?;
-            Ok(json!({ "sessions": sessions }))
+            let worktree = super::resolve_worktree(None).to_string_lossy().into_owned();
+            Ok(json!({ "sessions": sessions_for_worktree(sessions, &worktree) }))
         }
         "sessions.search" => {
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let query = str_arg(args, "query").ok_or("missing `query`")?;
-            let scope = str_arg(args, "scope").unwrap_or("workspace");
+            let scope = "worktree";
             let worktree = (scope == "worktree")
                 .then(|| super::resolve_worktree(None).to_string_lossy().into_owned());
             let regex = args
@@ -1339,6 +1343,16 @@ async fn fetch_state(
     }
 }
 
+fn sessions_for_worktree(
+    sessions: Vec<thegn_svc::control::SessionInfo>,
+    worktree: &str,
+) -> Vec<thegn_svc::control::SessionInfo> {
+    sessions
+        .into_iter()
+        .filter(|session| session.worktree.as_deref() == Some(worktree))
+        .collect()
+}
+
 /// A tool call's string argument by name (the JSON-RPC `arguments` object,
 /// already validated against the tool's schema — this just extracts).
 fn str_arg<'a>(args: &'a serde_json::Value, key: &str) -> Option<&'a str> {
@@ -1614,6 +1628,7 @@ mod tests {
     use super::input_payload;
     use super::issue_write_call;
     use super::routed_params;
+    use super::sessions_for_worktree;
     use super::with_terminal_search_opt_in;
     use thegn_core::control::ScopeSet;
 
@@ -1654,6 +1669,22 @@ mod tests {
         // b163.
         "producers.status",
     ];
+
+    #[test]
+    fn mcp_state_tool_scoped_to_worktree() {
+        let current = thegn_svc::control::SessionInfo {
+            worktree: Some("/repo/current".to_string()),
+            ..Default::default()
+        };
+        let other = thegn_svc::control::SessionInfo {
+            worktree: Some("/repo/other".to_string()),
+            ..Default::default()
+        };
+        let unbound = thegn_svc::control::SessionInfo::default();
+        let sessions = sessions_for_worktree(vec![current, other, unbound], "/repo/current");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].worktree.as_deref(), Some("/repo/current"));
+    }
 
     /// The Lead's write-scoped MCP tools (THE-2172).
     const LEAD_WRITE_CAPS: &[&str] = &[

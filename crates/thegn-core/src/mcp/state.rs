@@ -141,7 +141,7 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
                 name: "scope",
                 kind: ArgKind::String,
                 required: false,
-                description: "`worktree` or `workspace` (default)",
+                description: "`worktree` for the server's worktree; workspace-wide search is unavailable",
             },
             ArgSpec {
                 name: "regex",
@@ -1597,6 +1597,9 @@ pub const MCP_STATE_CAPS: &[&str] = &[
 /// declared [`ArgSpec`]s by the time this is called.
 pub type FetchFn<'a> = dyn Fn(&str, &Value) -> Result<Value, String> + 'a;
 
+/// Maximum encoded state payload returned through one MCP tool call.
+pub const MAX_STATE_RESULT_BYTES: usize = 64 * 1024;
+
 /// Routes `tools/list` entries and `tools/call`s for the state tools.
 /// Composed into [`super::docs::DocsRouter`] via `with_state`, so one MCP
 /// endpoint serves docs + state in a single `tools/list` reply.
@@ -1608,6 +1611,8 @@ pub struct StateRouter<'a> {
     /// Self-asserted caller label (`THEGN_CALLER`), audit-only: it is logged
     /// on every mutating call and never used for authorization.
     caller: Option<String>,
+    /// Worktree-bound tools may only target the server's own worktree.
+    worktree_scope: Option<String>,
 }
 
 impl<'a> StateRouter<'a> {
@@ -1619,6 +1624,7 @@ impl<'a> StateRouter<'a> {
             allowed,
             fetch: Box::new(fetch),
             caller: None,
+            worktree_scope: None,
         }
     }
 
@@ -1627,6 +1633,13 @@ impl<'a> StateRouter<'a> {
     #[must_use]
     pub fn with_caller(mut self, caller: Option<String>) -> Self {
         self.caller = caller;
+        self
+    }
+
+    /// Restrict arguments that name a worktree to this server's worktree.
+    #[must_use]
+    pub fn with_worktree_scope(mut self, worktree: Option<String>) -> Self {
+        self.worktree_scope = worktree;
         self
     }
 
@@ -1677,6 +1690,27 @@ impl<'a> StateRouter<'a> {
         {
             return Some(Err((-32602, msg)));
         }
+        if spec.cap != "worktrees.list"
+            && let (Some(scope), Some(target)) = (
+                self.worktree_scope.as_deref(),
+                args.get("worktree").and_then(Value::as_str),
+            )
+            && target != scope
+        {
+            return Some(Err((
+                -32001,
+                format!("tool `{name}` is scoped to worktree `{scope}`"),
+            )));
+        }
+        if self.worktree_scope.is_some()
+            && spec.cap == "sessions.search"
+            && args.get("scope").and_then(Value::as_str) == Some("workspace")
+        {
+            return Some(Err((
+                -32001,
+                format!("tool `{name}` is scoped to the server's worktree"),
+            )));
+        }
         let mutating = lookup(spec.cap).is_some_and(|c| scope_of(c) != Scope::Read);
         if mutating {
             tracing::info!(
@@ -1706,9 +1740,64 @@ impl<'a> StateRouter<'a> {
             }
         }
         Some(match result {
-            Ok(v) => Ok(super::docs::text_result(super::docs::pretty(&v))),
+            Ok(mut v) => {
+                crate::redact::redact_json(&mut v);
+                let encoded = super::docs::pretty(&v);
+                let text = if encoded.len() > MAX_STATE_RESULT_BYTES {
+                    let mut clipped = v;
+                    loop {
+                        let bounded = json!({ "truncated": true, "data": clipped });
+                        let text = super::docs::pretty(&bounded);
+                        if text.len() <= MAX_STATE_RESULT_BYTES {
+                            break text;
+                        }
+                        clipped = bounded["data"].clone();
+                        if !shrink_result(&mut clipped) {
+                            clipped = Value::Null;
+                        }
+                    }
+                } else {
+                    encoded
+                };
+                Ok(super::docs::text_result(text))
+            }
             Err(msg) => Err((-32000, msg)),
         })
+    }
+}
+
+/// Drop part of a large payload while keeping it valid JSON and observable.
+fn shrink_result(value: &mut Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            if let Some((_, child)) = map.iter_mut().next_back()
+                && shrink_result(child)
+            {
+                return true;
+            }
+            if let Some(key) = map.keys().next_back().cloned() {
+                map.remove(&key);
+                return true;
+            }
+            false
+        }
+        Value::Array(items) => {
+            if let Some(child) = items.last_mut()
+                && shrink_result(child)
+            {
+                return true;
+            }
+            items.pop().is_some()
+        }
+        Value::String(text) if !text.is_empty() => {
+            let mut end = text.len() / 2;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -3129,6 +3218,68 @@ mod tests {
         let res = r.call("sessions_list", &json!({})).unwrap().unwrap();
         let text = res["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("sessions.list"), "{text}");
+    }
+
+    #[test]
+    fn state_router_rejects_cross_worktree_argument() {
+        let router = StateRouter::new(vec!["git.status"], |_, args| Ok(args.clone()))
+            .with_worktree_scope(Some("/repo/current".to_string()));
+        let denied = router
+            .call("git_status", &json!({ "worktree": "/repo/other" }))
+            .expect("known tool")
+            .unwrap_err();
+        assert_eq!(denied.0, -32001);
+        assert!(denied.1.contains("/repo/current"));
+
+        let allowed = router
+            .call("git_status", &json!({ "worktree": "/repo/current" }))
+            .expect("known tool")
+            .expect("matching worktree");
+        let payload: Value = serde_json::from_str(
+            allowed["content"][0]["text"].as_str().unwrap(),
+        )
+        .expect("JSON payload");
+        assert_eq!(payload["worktree"], "/repo/current");
+
+        let search = StateRouter::new(vec!["sessions.search"], |_, _| {
+            panic!("workspace search must not reach fetch")
+        })
+        .with_worktree_scope(Some("/repo/current".to_string()));
+        let denied = search
+            .call(
+                "sessions_search",
+                &json!({ "query": "needle", "scope": "workspace" }),
+            )
+            .expect("known tool")
+            .unwrap_err();
+        assert_eq!(denied.0, -32001);
+    }
+
+    #[test]
+    fn mcp_state_tool_redacts_secrets() {
+        let router = StateRouter::new(vec!["me"], |_, _| {
+            Ok(json!({ "api_token": "mcp-secret-sentinel", "name": "account" }))
+        });
+        let response = router.call("me", &json!({})).unwrap().unwrap();
+        let text = response["content"][0]["text"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(text).expect("JSON payload");
+        assert_eq!(payload["api_token"], crate::redact::PLACEHOLDER);
+        assert_eq!(payload["name"], "account");
+        assert!(!text.contains("mcp-secret-sentinel"));
+    }
+
+    #[test]
+    fn mcp_truncation_flagged() {
+        let router = StateRouter::new(vec!["me"], |_, _| {
+            Ok(json!({ "large": "x".repeat(MAX_STATE_RESULT_BYTES + 1) }))
+        });
+        let response = router.call("me", &json!({})).unwrap().unwrap();
+        let text = response["content"][0]["text"].as_str().unwrap();
+        let payload: Value =
+            serde_json::from_str(text).expect("truncation response remains valid JSON");
+        assert_eq!(payload["truncated"], true);
+        assert!(payload["data"]["large"].as_str().unwrap().len() < MAX_STATE_RESULT_BYTES);
+        assert!(text.len() <= MAX_STATE_RESULT_BYTES);
     }
 
     #[test]

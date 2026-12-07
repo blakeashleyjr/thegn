@@ -32,7 +32,11 @@ writes two entries into the MCP settings of every agent you configured in
   Searching pane output is disabled by default because it can contain private
   text. Enable `[mcp] terminal_search = true` to expose `sessions_search`;
   calls still require `read` scope, and matching lines pass through the log
-  redactor and the daemon's result limits.
+  redactor and the daemon's result limits. State tools that accept a worktree
+  are limited to the worktree where `thegn mcp serve` starts; other targets
+  are denied. Session listings and searches show only that worktree's
+  sessions. State results also use the standard MCP text response, mask
+  secret fields, and flag payloads over the response limit.
 - `thegn` runs `thegn mcp proxy`, the hub for the third-party servers you opt
   in under `[mcp_servers.<name>.proxy]`. See [[cli]].
 
