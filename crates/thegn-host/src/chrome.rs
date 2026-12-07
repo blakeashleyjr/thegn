@@ -1173,6 +1173,29 @@ fn layout_tab_chips(titles: &[String], active: usize, available: usize) -> Vec<T
     }
 
     let Some((start, end, combined_count, full_active)) = best else {
+        let hidden = titles.len().saturating_sub(1);
+        let overflow_text = format!("+{hidden}");
+        let overflow_width = UnicodeWidthStr::width(overflow_text.as_str());
+        // Keep a compact active chip and an aggregate count when both can
+        // physically fit. The title may go below the normal multi-tab minimum
+        // to preserve the count in very narrow strips.
+        if hidden > 0 && available >= overflow_width + 4 {
+            let title_width = available - overflow_width - 3;
+            let text = middle_ellipsis_parts(&clusters[active], full_widths[active], title_width);
+            let width = UnicodeWidthStr::width(text.as_str());
+            let overflow_target = if active > 0 {
+                active - 1
+            } else {
+                1.min(titles.len() - 1)
+            };
+            return position_tab_chips(
+                vec![text, overflow_text],
+                vec![width, overflow_width],
+                vec![Some(active), None],
+                vec![None, Some(overflow_target)],
+                0,
+            );
+        }
         let padded = available >= 3;
         let title_width = if padded { available - 2 } else { available };
         let text = middle_ellipsis_parts(&clusters[active], full_widths[active], title_width);
@@ -1373,7 +1396,9 @@ fn strip_chip_layout(model: &FrameModel, strip: Rect) -> Vec<TabStripChip> {
     }
     let end = strip_chip_end(model, strip);
     let mut x = strip.x + 1;
-    if let Some((ws, leaf)) = worktree_parts(model) {
+    if worktree_label_fits_tab_reservation(model, strip, end)
+        && let Some((ws, leaf)) = worktree_parts(model)
+    {
         if !ws.is_empty() {
             x += UnicodeWidthStr::width(ws.as_str()) + 3; // "WS ▸ "
         }
@@ -1392,6 +1417,26 @@ fn strip_chip_layout(model: &FrameModel, strip: Rect) -> Vec<TabStripChip> {
         .collect()
 }
 
+/// Leave enough room for a minimal active chip before painting the worktree
+/// label. At widths below that, the active chip is still laid out by the
+/// narrow-strip fallback when any cells remain.
+fn worktree_label_fits_tab_reservation(model: &FrameModel, strip: Rect, end: usize) -> bool {
+    let Some((ws, leaf)) = worktree_parts(model) else {
+        return true;
+    };
+    let mut label_width = if ws.is_empty() {
+        0
+    } else {
+        UnicodeWidthStr::width(ws.as_str()) + 3
+    };
+    label_width += UnicodeWidthStr::width(leaf.as_str()) + 2;
+    if let Some(badge) = issue_badge(model) {
+        label_width += UnicodeWidthStr::width(badge.as_str());
+    }
+    let available = end.saturating_sub(strip.x + 1);
+    label_width.saturating_add(3) <= available
+}
+
 fn build_tab_chip_row(model: &FrameModel, strip: Rect) -> crate::element::ChipRow {
     use crate::element::{ChipRow, ElementAction};
     use crate::seg::{Tok, seg};
@@ -1399,7 +1444,9 @@ fn build_tab_chip_row(model: &FrameModel, strip: Rect) -> crate::element::ChipRo
     let chips = strip_chip_layout(model, strip);
     let start = chips.first().map(|chip| chip.x).unwrap_or_else(|| {
         let mut x = strip.x + 1;
-        if let Some((ws, leaf)) = worktree_parts(model) {
+        if worktree_label_fits_tab_reservation(model, strip, strip_chip_end(model, strip))
+            && let Some((ws, leaf)) = worktree_parts(model)
+        {
             if !ws.is_empty() {
                 x += UnicodeWidthStr::width(ws.as_str()) + 3;
             }
@@ -1906,7 +1953,9 @@ fn draw_center_tabs(surface: &mut Surface, strip: Rect, model: &FrameModel) {
     let chips_end = crate::tabbar_env::draw_env_chips(surface, strip, pins_start, model);
 
     let mut x = strip.x + 1;
-    if let Some((ws, leaf)) = worktree_parts(model) {
+    if worktree_label_fits_tab_reservation(model, strip, chips_end)
+        && let Some((ws, leaf)) = worktree_parts(model)
+    {
         if !ws.is_empty() {
             draw_text(
                 surface,

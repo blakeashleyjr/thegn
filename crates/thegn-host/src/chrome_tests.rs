@@ -2177,13 +2177,90 @@ fn tab_layout_counts_every_overflow_gap_and_uses_compact_narrow_fallback() {
     assert!(thirteen.last().unwrap().x + thirteen.last().unwrap().width <= 13);
 
     let twelve = layout_tab_chips(&titles, 1, 12);
-    assert!(twelve.iter().all(|chip| chip.overflow_target.is_none()));
+    assert!(twelve.iter().any(|chip| chip.tab_index == Some(1)));
+    assert!(twelve.iter().any(|chip| chip.text == "+2"));
+    let active = twelve.iter().find(|chip| chip.tab_index == Some(1)).unwrap();
+    assert_eq!(UnicodeWidthStr::width(active.text.as_str()), 7);
     assert!(twelve.last().unwrap().x + twelve.last().unwrap().width <= 12);
 
     let one = layout_tab_chips(&titles, 1, 1);
     assert_eq!(one.len(), 1);
     assert_eq!(one[0].width, 1);
     assert!(!one[0].padded);
+}
+
+#[test]
+fn tab_strip_keeps_long_agent_titles_and_active_chip_visible() {
+    let model = FrameModel {
+        tabs: vec![
+            "1 Amazon Abbott settlement claim form · home".into(),
+            "2 Large scanning batch monitoring".into(),
+        ],
+        active_tab: 1,
+        ..FrameModel::default()
+    };
+    let wide = Rect {
+        x: 0,
+        y: 0,
+        cols: 100,
+        rows: 1,
+    };
+    let wide_chips = strip_chip_layout(&model, wide);
+    assert_eq!(
+        wide_chips
+            .iter()
+            .filter_map(|chip| chip.tab_index)
+            .collect::<Vec<_>>(),
+        vec![0, 1],
+        "all registered tabs render at a wide width"
+    );
+
+    let narrow = Rect {
+        x: 0,
+        y: 0,
+        cols: 18,
+        rows: 1,
+    };
+    let mut surface = Surface::new(narrow.cols, narrow.rows);
+    draw_center_tabs(&mut surface, narrow, &model);
+    let chips = strip_chip_layout(&model, narrow);
+    assert!(chips
+        .iter()
+        .any(|chip| chip.text == "+1" && chip.overflow_target == Some(0)));
+    let active = chips
+        .iter()
+        .find(|chip| chip.tab_index == Some(model.active_tab))
+        .unwrap();
+    assert!(lines(&surface)[0].contains(active.text.as_str()));
+}
+
+#[test]
+fn a_long_worktree_label_yields_cells_to_the_active_tab() {
+    let model = FrameModel {
+        worktree: format!(
+            "{}/{}",
+            "long-workspace-name".repeat(4),
+            "long-worktree-name".repeat(4)
+        ),
+        tabs: vec!["1 agent task".into()],
+        active_tab: 0,
+        ..FrameModel::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 24,
+        rows: 1,
+    };
+    let chips = strip_chip_layout(&model, strip);
+    assert!(chips.iter().any(|chip| chip.tab_index == Some(0)));
+    assert!(
+        chips.last().unwrap().x + chips.last().unwrap().width
+            <= strip_chip_end(&model, strip)
+    );
+    let mut surface = Surface::new(strip.cols, strip.rows);
+    draw_center_tabs(&mut surface, strip, &model);
+    assert!(lines(&surface)[0].contains("1 agent task"));
 }
 
 #[test]

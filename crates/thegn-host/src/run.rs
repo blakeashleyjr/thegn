@@ -6877,6 +6877,19 @@ fn apply_layout_to_active_tab(
     Some(focus)
 }
 
+/// Add and focus the tab used by a saved preset, then keep the masthead model
+/// in sync with the live session before the next frame is drawn.
+fn add_preset_tab(
+    session: &mut crate::session::Session,
+    model: &mut crate::chrome::FrameModel,
+    sb: &mut SidebarState,
+) {
+    if let Some(active) = session.active_group_mut() {
+        active.add_tab();
+    }
+    refresh_tab_model(model, session, sb);
+}
+
 /// Dispatch a preset launch into the active worktree. Saved layouts are read
 /// on the DB writer and applied by the pending DB drain; command launches
 /// resolve off the loop and are delivered to the `launch_rx` drain.
@@ -12005,9 +12018,7 @@ async fn event_loop<T: Terminal>(
                             dirty = true;
                         }
                         run_pending_db::PresetDrainPlan::Apply(spec) => {
-                            if let Some(active) = session.active_group_mut() {
-                                active.add_tab();
-                            }
+                            add_preset_tab(&mut session, &mut model, &mut sb);
                             let outcome = run_pending_db::plan_preset_apply(
                                 apply_layout_to_active_tab(
                                     &spec,
