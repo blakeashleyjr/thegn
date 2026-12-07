@@ -222,17 +222,30 @@ mod tests {
     #[test]
     fn redaction_idempotent() {
         let mut value = json!({
-            "github_token": "ghp_FAKE0123456789abcdef0123456789abcdef",
-            "openai_api_key": "sk-proj-FAKE0123456789abcdef",
             "project_key": "DEMO",
             "binary_cache_key": "cache.example.test-1:FAKE_PUBLIC_KEY",
         });
+        for credential in crate::secret_test_corpus::CREDENTIALS {
+            value[credential.key] = json!(credential.value);
+        }
         redact_json(&mut value);
         let once = value.clone();
+        let once_text = once.to_string();
+        for credential in crate::secret_test_corpus::CREDENTIALS {
+            assert_eq!(once[credential.key], PLACEHOLDER, "{}", credential.name);
+            assert!(
+                !once_text.contains(credential.value),
+                "{}",
+                credential.name
+            );
+        }
+        assert_eq!(once["project_key"], "DEMO");
+        assert_eq!(
+            once["binary_cache_key"],
+            "cache.example.test-1:FAKE_PUBLIC_KEY"
+        );
         redact_json(&mut value);
         assert_eq!(value, once);
-        assert_eq!(value["project_key"], "DEMO");
-        assert_eq!(value["binary_cache_key"], "cache.example.test-1:FAKE_PUBLIC_KEY");
     }
 
     fn calendar_sentinels() -> Value {

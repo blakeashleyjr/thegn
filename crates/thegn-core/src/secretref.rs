@@ -196,11 +196,6 @@ impl SecretRef {
 mod tests {
     use super::*;
 
-    /// A distinctive byte sequence that must never appear in any rendering of a
-    /// literal ref. If it shows up in a `Debug`, an audit name, or a config
-    /// string, redaction has a hole.
-    const SENTINEL: &str = "FAKE_TOKEN_SENTINEL_0xC0FFEE";
-
     #[test]
     fn bare_env_name_stays_env() {
         let r = SecretRef::parse("FLY_API_TOKEN", BareAs::EnvName);
@@ -301,34 +296,42 @@ mod tests {
     /// the audit name, not the config string.
     #[test]
     fn secretref_never_displays_value() {
-        let r = SecretRef::parse(SENTINEL, BareAs::Literal);
+        for credential in crate::secret_test_corpus::CREDENTIALS {
+            let r = SecretRef::parse(credential.value, BareAs::Literal);
 
-        let dbg_ref = format!("{r:?}");
-        assert!(
-            !dbg_ref.contains(SENTINEL),
-            "leaked via SecretRef Debug: {dbg_ref}"
-        );
-        assert!(
-            dbg_ref.contains(PLACEHOLDER),
-            "Debug should show placeholder: {dbg_ref}"
-        );
+            let dbg_ref = format!("{r:?}");
+            assert!(
+                !dbg_ref.contains(credential.value),
+                "{} leaked via SecretRef Debug: {dbg_ref}",
+                credential.name
+            );
+            assert!(
+                dbg_ref.contains(PLACEHOLDER),
+                "{} Debug should show placeholder: {dbg_ref}",
+                credential.name
+            );
 
-        let inner = LiteralSecret::new(SENTINEL);
-        let dbg_inner = format!("{inner:?}");
-        assert!(
-            !dbg_inner.contains(SENTINEL),
-            "leaked via LiteralSecret Debug: {dbg_inner}"
-        );
+            let inner = LiteralSecret::new(credential.value);
+            let dbg_inner = format!("{inner:?}");
+            assert!(
+                !dbg_inner.contains(credential.value),
+                "{} leaked via LiteralSecret Debug: {dbg_inner}",
+                credential.name
+            );
 
-        let audit = r.audit_name();
-        assert!(!audit.contains(SENTINEL), "leaked via audit_name: {audit}");
+            let audit = r.audit_name();
+            assert!(
+                !audit.contains(credential.value),
+                "{} leaked via audit_name: {audit}",
+                credential.name
+            );
+            assert_eq!(r.to_config_string(), None, "{}", credential.name);
+            assert_eq!(r.expose_literal(), Some(credential.value));
+        }
 
         // A non-literal ref's operand is a name/path, not a secret, so it *is*
         // allowed to appear — assert the audit name is faithful there.
         let kr = SecretRef::parse("keyring:work-linear", BareAs::Literal);
         assert_eq!(kr.audit_name(), "keyring:work-linear");
-
-        // The only sanctioned exposure returns the value verbatim.
-        assert_eq!(r.expose_literal(), Some(SENTINEL));
     }
 }

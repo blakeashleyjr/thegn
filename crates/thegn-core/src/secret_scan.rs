@@ -322,18 +322,12 @@ token = "env:GITLAB_TOKEN"
 
     #[test]
     fn scanned_secret_values_are_never_displayed() {
-        let values = [
-            "ghp_FAKE0123456789abcdef0123456789abcdef",
-            "wJalrXUtnFEMI/K7MDENG/bPxRfiCY_FAKE",
-            "vcp_FAKE0123456789abcdef0123456789",
-            "sk-proj-FAKE0123456789abcdef",
-            "sk-ant-FAKE0123456789abcdef",
-        ];
         let mut toml = String::new();
-        for (index, value) in values.iter().enumerate() {
+        for (index, credential) in crate::secret_test_corpus::CREDENTIALS.iter().enumerate() {
             toml.push_str(&format!(
                 "\n[[issues.issue_accounts]]\nname = \"fake-{index}\"\n\
-                 provider = \"linear\"\ntoken = \"{value}\"\n"
+                 provider = \"linear\"\ntoken = {:?}\n",
+                credential.value
             ));
         }
         let cfg: Config = toml::from_str(&toml).unwrap();
@@ -342,10 +336,28 @@ token = "env:GITLAB_TOKEN"
             .iter()
             .filter(|reference| reference.path.starts_with("issues.issue_accounts["))
             .collect();
-        assert_eq!(issue_refs.len(), values.len());
+        assert_eq!(issue_refs.len(), crate::secret_test_corpus::CREDENTIALS.len());
+        for (index, credential) in crate::secret_test_corpus::CREDENTIALS.iter().enumerate() {
+            let path = format!("issues.issue_accounts[fake-{index}].token");
+            let reference = issue_refs.iter().find(|reference| reference.path == path);
+            let Some(reference) = reference else {
+                panic!("missing literal ref for {} at {path}", credential.name);
+            };
+            assert!(reference.reference.is_literal(), "{}", credential.name);
+            assert_eq!(
+                reference.reference.expose_literal(),
+                Some(credential.value),
+                "{}",
+                credential.name
+            );
+        }
         let debug = format!("{refs:?}");
-        for value in values {
-            assert!(!debug.contains(value), "secret scan debug leaked {value}");
+        for credential in crate::secret_test_corpus::CREDENTIALS {
+            assert!(
+                !debug.contains(credential.value),
+                "secret scan debug leaked {}",
+                credential.name
+            );
         }
     }
 

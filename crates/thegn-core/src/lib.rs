@@ -429,6 +429,8 @@ pub mod secret_store;
 // The typed secret-reference vocabulary (keyring/env/file/literal), parsed once
 // at config load; redacted Debug, no Display/Serialize of a literal value.
 pub mod secretref;
+#[cfg(test)]
+mod secret_test_corpus;
 pub mod semantic;
 pub mod semantic_graph;
 pub mod series;
