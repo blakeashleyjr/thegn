@@ -19,16 +19,19 @@ Every `docs/help/*.md` page SHALL be embedded via `help::pages::SOURCES` and eve
 
 Every registered help page, including generated pages, SHALL render at 60 and
 100 columns without a panic or a line wider than the requested width. Rendering
-MUST preserve the page's heading outline and code-block line count, and every
-rendered internal link MUST resolve to a registered page. Representative
-index, environments and troubleshooting heading outlines SHALL have golden
-coverage.
+MUST preserve every complete heading and the ordered contents and boundaries
+of code blocks, wrapping long text rather than clipping it. Width checks MUST
+measure the rendered segment runs and repeated fill glyphs. Every rendered
+internal link MUST resolve to a registered page. Representative index,
+environments and troubleshooting rendered body rows SHALL have golden coverage
+alongside their heading outlines.
 
 #### Scenario: Render the registered corpus
 
 - **WHEN** the renderer is given every page from the help registry at 60 or
   100 columns
-- **THEN** every rendered line fits, headings and code lines remain present,
+- **THEN** every rendered line fits, full headings and ordered code-block
+  contents remain visible, representative body layouts match their goldens,
   and internal links point to registered pages
 
 ### Requirement: Actions, zones and panel contexts are documented

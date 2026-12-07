@@ -45,6 +45,21 @@ fn seg_like(base: &Seg, text: &str) -> Seg {
     s
 }
 
+/// Split text into display-width-bounded rows without dropping any characters.
+fn wrap_cols(text: &str, width: usize) -> Vec<&str> {
+    if text.is_empty() {
+        return vec![""];
+    }
+    let mut rows = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let row = crate::seg::take_cols(rest, width);
+        rows.push(row);
+        rest = &rest[row.len()..];
+    }
+    rows
+}
+
 /// Split plain text into alternating space / word atoms with `base`'s style.
 fn split_runs(text: &str, base: &Seg, out: &mut Vec<Atom>) {
     let mut rest = text;
@@ -435,15 +450,14 @@ pub fn render_page(blocks: &[Block], width: usize, selected_link: Option<usize>)
                 f.blank();
                 let text = markdown::plain(spans);
                 f.headings.push((f.lines.len(), text.clone()));
-                // Headings never wrap; clip to the width (draw_line would
-                // truncate anyway — this keeps the invariant testable).
-                let text = crate::seg::take_cols(&text, width).to_string();
-                let styled = match level {
-                    1 => seg(Tok::Slot(S::Text), text).bold(),
-                    2 => seg(Tok::Slot(S::Accent), text).bold(),
-                    _ => seg(Tok::Slot(S::Ghost2), text).bold(),
-                };
-                f.lines.push(Line::segs(vec![styled]));
+                for row in wrap_cols(&text, width) {
+                    let styled = match level {
+                        1 => seg(Tok::Slot(S::Text), row).bold(),
+                        2 => seg(Tok::Slot(S::Accent), row).bold(),
+                        _ => seg(Tok::Slot(S::Ghost2), row).bold(),
+                    };
+                    f.lines.push(Line::segs(vec![styled]));
+                }
                 if *level == 1 {
                     f.lines.push(Line::Fill {
                         ch: g.box_h.chars().next().unwrap_or('-'),
@@ -473,21 +487,10 @@ pub fn render_page(blocks: &[Block], width: usize, selected_link: Option<usize>)
                 };
                 for line in lines {
                     let code_width = width.saturating_sub(2);
-                    if line.width() > code_width && code_width > 0 {
-                        let clipped = crate::seg::take_cols(line, code_width - 1);
-                        let pad = width.saturating_sub(clipped.width() + 2);
+                    for row in wrap_cols(line, code_width) {
+                        let pad = width.saturating_sub(row.width() + 1);
                         f.lines.push(Line::segs(vec![
-                            seg(
-                                Tok::Slot(S::Dim),
-                                format!(" {clipped}{}{ellipsis}", " ".repeat(pad), ellipsis = "…"),
-                            )
-                            .bg(Tok::Slot(S::Raise)),
-                        ]));
-                    } else {
-                        let clipped = crate::seg::take_cols(line, code_width);
-                        let pad = width.saturating_sub(clipped.width() + 1);
-                        f.lines.push(Line::segs(vec![
-                            seg(Tok::Slot(S::Dim), format!(" {clipped}{}", " ".repeat(pad)))
+                            seg(Tok::Slot(S::Dim), format!(" {row}{}", " ".repeat(pad)))
                                 .bg(Tok::Slot(S::Raise)),
                         ]));
                     }
@@ -676,6 +679,82 @@ mod tests {
         }
     }
 
+    fn line_width(l: &Line, width: usize) -> usize {
+        match l {
+            Line::Blank => 0,
+            Line::Segs(segs) => crate::seg::seg_width(segs),
+            Line::Split { l, r } | Line::SplitMinLeft { l, r, .. } => {
+                crate::seg::seg_width(l) + crate::seg::seg_width(r)
+            }
+            Line::Fill { ch, .. } => UnicodeWidthStr::width(ch.to_string().as_str()) * width,
+        }
+    }
+
+    fn is_code_line(line: &Line) -> bool {
+        matches!(line, Line::Segs(segs) if segs.iter().any(|seg| seg.bg == Some(Tok::Slot(S::Raise)) && seg.fg == Tok::Slot(S::Dim)))
+    }
+
+    fn rendered_code_blocks(lines: &[Line]) -> Vec<Vec<String>> {
+        let mut blocks = Vec::new();
+        let mut current = Vec::new();
+        for line in lines {
+            if is_code_line(line) {
+                let text = line_text(line);
+                current.push(
+                    text.strip_prefix(' ')
+                        .unwrap_or(&text)
+                        .trim_end()
+                        .to_string(),
+                );
+            } else if !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+        }
+        if !current.is_empty() {
+            blocks.push(current);
+        }
+        blocks
+    }
+
+    fn expected_code_blocks(blocks: &[Block], width: usize) -> Vec<Vec<String>> {
+        blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Code { text, .. } => {
+                    let source_lines: Vec<&str> = if text.is_empty() {
+                        vec![""]
+                    } else {
+                        text.lines().collect()
+                    };
+                    Some(
+                        source_lines
+                            .into_iter()
+                            .flat_map(|line| wrap_cols(line, width.saturating_sub(2)))
+                            .map(str::to_string)
+                            .collect(),
+                    )
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn width_uses_segment_runs_and_repeated_fill_glyphs() {
+        let styled = Line::segs(vec![
+            seg(Tok::Slot(S::Text), "👩‍"),
+            seg(Tok::Slot(S::Text), "💻"),
+        ]);
+        assert_eq!(line_text(&styled).width(), 2, "joined emoji sequence");
+        assert_eq!(line_width(&styled, 10), 4, "separate styled segments");
+
+        let fill = Line::Fill {
+            ch: '界',
+            fg: Tok::Slot(S::Text),
+        };
+        assert_eq!(line_width(&fill, 3), 6, "three repeated wide glyphs");
+    }
+
     #[test]
     fn paragraph_wraps_at_width() {
         let page = render_page(&parse("alpha beta gamma delta epsilon\n"), 12, None);
@@ -776,13 +855,22 @@ mod tests {
     }
 
     #[test]
-    fn clipped_code_line_ends_with_ellipsis() {
+    fn long_code_line_wraps_without_loss() {
         let page = render_page(&parse("```\n012345678901234567890123\n```\n"), 12, None);
-        let code = page.lines.iter().find(|line| {
-            matches!(line, Line::Segs(segs) if segs.iter().any(|seg| seg.bg == Some(Tok::Slot(S::Raise))))
-        }).unwrap();
-        assert!(line_text(code).ends_with('…'));
-        assert_eq!(line_text(code).width(), 12);
+        let code: Vec<&Line> = page.lines.iter().filter(|line| is_code_line(line)).collect();
+        let contents: String = code
+            .iter()
+            .map(|line| {
+                line_text(line)
+                    .strip_prefix(' ')
+                    .unwrap_or("")
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
+        assert!(code.len() > 1, "long source line wraps into rows");
+        assert_eq!(contents, "012345678901234567890123");
+        assert!(code.iter().all(|line| line_width(line, 12) <= 12));
     }
 
     #[test]
@@ -1049,7 +1137,7 @@ mod tests {
             for w in [20, 40, 80, 120] {
                 let page = render_page(&blocks, w, None);
                 for l in &page.lines {
-                    assert!(line_text(l).width() <= w, "overflow at width {w}");
+                    assert!(line_width(l, w) <= w, "overflow at width {w}");
                 }
             }
         }
@@ -1071,30 +1159,25 @@ mod tests {
                 })
                 .collect();
             let expected_links = markdown::links(&blocks);
-            let expected_code_lines: usize = blocks
-                .iter()
-                .filter_map(|block| match block {
-                    Block::Code { text, .. } => Some(text.lines().count().max(1)),
-                    _ => None,
-                })
-                .sum();
-
             for width in [60usize, 100] {
                 let rendered = render_page(&blocks, width, None);
                 assert_eq!(
                     rendered
                         .headings
                         .iter()
-                        .map(|(_, text)| text.clone())
+                        .map(|(_, text)| text.as_str())
                         .collect::<Vec<_>>(),
-                    expected_headings,
+                    expected_headings.iter().map(String::as_str).collect::<Vec<_>>(),
                     "headings changed on `{}` at width {width}",
                     registered.meta.id
                 );
                 for (line, heading) in &rendered.headings {
                     assert_eq!(
-                        line_text(&rendered.lines[*line]),
-                        crate::seg::take_cols(heading, width),
+                        rendered.lines[*line..*line + wrap_cols(heading, width).len()]
+                            .iter()
+                            .map(line_text)
+                            .collect::<String>(),
+                        heading.as_str(),
                         "heading is missing from `{}` at width {width}",
                         registered.meta.id
                     );
@@ -1102,21 +1185,16 @@ mod tests {
                 for (line_no, line) in rendered.lines.iter().enumerate() {
                     let text = line_text(line);
                     assert!(
-                        text.width() <= width,
+                        line_width(line, width) <= width,
                         "page `{}` line {line_no} exceeds width {width}: {text:?}",
                         registered.meta.id
                     );
                 }
-                let rendered_code_lines = rendered
-                    .lines
-                    .iter()
-                    .filter(|line| {
-                        matches!(line, Line::Segs(segs) if segs.iter().any(|seg| seg.bg == Some(Tok::Slot(S::Raise)) && seg.fg == Tok::Slot(S::Dim)))
-                    })
-                    .count();
+                let actual_code = rendered_code_blocks(&rendered.lines);
+                let expected_code = expected_code_blocks(&blocks, width);
                 assert_eq!(
-                    rendered_code_lines, expected_code_lines,
-                    "code block lines changed on `{}` at width {width}",
+                    actual_code, expected_code,
+                    "code block contents or order changed on `{}` at width {width}",
                     registered.meta.id
                 );
                 assert_eq!(
@@ -1142,7 +1220,7 @@ mod tests {
         }
     }
 
-    fn assert_heading_golden(id: &str, expected: &[&str]) {
+    fn assert_page_golden(id: &str, expected_headings: &[&str], expected_rows: &[&str]) {
         let (reg, errors) =
             crate::help::pages::build_registry(&thegn_core::config::Config::default());
         assert!(errors.is_empty(), "help registry errors: {errors:?}");
@@ -1152,19 +1230,69 @@ mod tests {
             .iter()
             .map(|(_, heading)| heading.as_str())
             .collect();
-        assert_eq!(headings, expected, "heading golden for `{id}`");
+        assert_eq!(headings, expected_headings, "heading golden for `{id}`");
+        let rows: Vec<String> = rendered
+            .lines
+            .iter()
+            .map(|line| {
+                line_text(line)
+                    .replace('\u{a0}', " ")
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
+        let list_marker = format!("{} ", crate::caps::active_glyphs().middot);
+        assert!(
+            rows.windows(expected_rows.len())
+                .any(|window| {
+                    window
+                        .iter()
+                        .map(|row| row.strip_prefix(&list_marker).unwrap_or(row))
+                        .eq(expected_rows.iter().copied())
+                }),
+            "rendered body rows {expected_rows:?} missing or out of order in `{id}`"
+        );
         for (line, heading) in &rendered.headings {
+            let rows = wrap_cols(heading, 100);
             assert_eq!(
-                line_text(&rendered.lines[*line]),
-                crate::seg::take_cols(heading, 100),
+                rendered.lines[*line..*line + rows.len()]
+                    .iter()
+                    .map(line_text)
+                    .collect::<String>(),
+                heading.as_str(),
                 "rendered heading golden for `{id}`"
             );
         }
     }
 
+    fn assert_code_context_golden(id: &str, code: &str, context: &str) {
+        let (reg, errors) =
+            crate::help::pages::build_registry(&thegn_core::config::Config::default());
+        assert!(errors.is_empty(), "help registry errors: {errors:?}");
+        let rendered = render_page(&page_blocks(&reg, id), 100, None);
+        let code_line = rendered
+            .lines
+            .iter()
+            .position(|line| {
+                is_code_line(line)
+                    && line_text(line)
+                        .strip_prefix(' ')
+                        .unwrap_or("")
+                        .trim_end()
+                        == code
+            })
+            .unwrap_or_else(|| panic!("code golden {code:?} missing from `{id}`"));
+        assert!(code_line >= 2, "code sample has its preceding paragraph");
+        assert!(matches!(rendered.lines[code_line - 1], Line::Blank));
+        assert!(
+            line_text(&rendered.lines[code_line - 2]).contains(context),
+            "code sample context {context:?} changed in `{id}`"
+        );
+    }
+
     #[test]
     fn help_golden_index() {
-        assert_heading_golden(
+        assert_page_golden(
             "index",
             &[
                 "thegn",
@@ -1174,12 +1302,17 @@ mod tests {
                 "Beyond one machine",
                 "Everything else",
             ],
+            &[
+                "Getting started — the mental model in two minutes",
+                "Projects & worktrees — the core objects and their lifecycle",
+                "Keybindings — every key, with your rebinds applied",
+            ],
         );
     }
 
     #[test]
     fn help_golden_environments() {
-        assert_heading_golden(
+        assert_page_golden(
             "environments",
             &[
                 "Environments",
@@ -1211,12 +1344,15 @@ mod tests {
                 "Unverified",
                 "Remote worktrees",
             ],
+            &[
+                "Not confirmed against a live provider:",
+            ],
         );
     }
 
     #[test]
     fn help_golden_troubleshooting() {
-        assert_heading_golden(
+        assert_page_golden(
             "troubleshooting",
             &[
                 "Troubleshooting",
@@ -1233,6 +1369,14 @@ mod tests {
                 "thegn is slow or the fans spin",
                 "Reporting a problem",
             ],
+            &[
+                " xattr -dr com.apple.quarantine ./thegn",
+            ],
+        );
+        assert_code_context_golden(
+            "troubleshooting",
+            "xattr -dr com.apple.quarantine ./thegn",
+            "clear quarantine from a browser-downloaded archive with:",
         );
     }
 }
