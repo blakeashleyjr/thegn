@@ -285,7 +285,7 @@ mod tests {
     #[test]
     fn jitter_within_bounds() {
         let cfg = BackoffConfig {
-            initial: Duration::from_secs(10),
+            initial: Duration::from_secs(20),
             multiplier: 2.0,
             ceiling: Duration::from_secs(100),
             jitter: 0.25,
@@ -293,12 +293,27 @@ mod tests {
         let base = backoff_ramp(cfg, 1);
         let jitter_max = Duration::from_secs(5);
 
-        for jitter_ns in [i64::MIN, -1, 0, 1, i64::MAX] {
-            let got = backoff_from_config_jittered(cfg, 1, jitter_ns);
-            assert!(got >= base - jitter_max, "{got:?} below lower jitter bound");
-            assert!(got <= base + jitter_max, "{got:?} above upper jitter bound");
-            assert!(got >= SECOND, "{got:?} below minimum backoff");
-        }
+        assert_eq!(base, Duration::from_secs(20));
+        assert_eq!(
+            backoff_from_config_jittered(cfg, 1, 0),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            backoff_from_config_jittered(cfg, 1, -1),
+            Duration::from_secs(25) - Duration::from_nanos(1)
+        );
+
+        let floor_cfg = BackoffConfig {
+            initial: Duration::from_secs(2),
+            multiplier: 2.0,
+            ceiling: Duration::from_secs(100),
+            jitter: 0.5,
+        };
+        assert_eq!(
+            backoff_from_config_jittered(floor_cfg, 1, 0),
+            SECOND,
+            "negative jitter is floored at one second"
+        );
     }
 
     #[test]

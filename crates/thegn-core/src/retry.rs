@@ -334,6 +334,20 @@ mod tests {
     }
 
     #[test]
+    fn backoff_saturates_at_u64_millisecond_limit() {
+        let policy = ReconnectPolicy {
+            max_attempts: u32::MAX,
+            base_delay_ms: u64::MAX,
+            max_delay_ms: u64::MAX,
+        };
+
+        assert_eq!(
+            policy.backoff(u32::MAX),
+            Some(Duration::from_millis(u64::MAX))
+        );
+    }
+
+    #[test]
     fn with_retry_respects_overall_wall_clock() {
         // 100ms backoff but a 1ms overall budget: the first retry would blow
         // the budget, so we give up after one attempt.
