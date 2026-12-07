@@ -112,6 +112,7 @@ fn draw_text_neutralizes_bidi_controls_before_clipping() {
 fn draw_text_replaces_controls_like_seg() {
     let mut s = Surface::new(8, 2);
     draw_text(&mut s, 0, 0, "ab\ncd", col(S::Text), col(S::Bg1), 8);
+    crate::testkit::frame::assert_frame(&s, "chrome/draw-text-controls.txt");
     let rendered = lines(&s);
     assert!(rendered[0].contains("ab\u{FFFD}cd"), "{rendered:?}");
     assert_eq!(rendered[1], "        ");

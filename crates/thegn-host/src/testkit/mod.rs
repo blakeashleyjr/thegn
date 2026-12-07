@@ -11,6 +11,8 @@ pub mod json;
 pub mod model;
 pub mod report;
 pub mod tap;
+#[cfg(test)]
+pub mod frame;
 
 #[cfg(test)]
 mod golden;
