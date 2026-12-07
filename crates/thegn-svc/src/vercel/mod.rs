@@ -907,7 +907,7 @@ impl VercelProvider {
     }
 
     /// The env map that may enter this provider's sandboxes: `env` through
-    /// [`env_allowlisted`] with this provider's token ref name.
+    /// `env_allowlisted` with this provider's token ref name.
     pub(crate) fn sandbox_env(&self, env: &[(String, String)]) -> Vec<(String, String)> {
         env_allowlisted(env, &self.spec.credential_ref)
     }
@@ -1188,7 +1188,7 @@ impl VercelProvider {
             .await
     }
 
-    /// [`create_named`](Self::create_named) with an explicit egress allow list
+    /// `create_named` with an explicit egress allow list
     /// (a selected Job widens the env's list for its toolchain hosts).
     pub(crate) async fn create_named_with_egress(
         &self,

@@ -1,7 +1,7 @@
 //! `thegn env reap --provider vercel|sprites [--apply] [--yes] [--json]`.
 //!
 //! Vercel: find sandboxes this host's controller created (tag proof) that the
-//! local ledger no longer records. Sprites: see [`sprites`] (ledger proof;
+//! local ledger no longer records. Sprites: see `sprites` (ledger proof;
 //! unrecorded sprites are reported, never deleted). Dry-run unless `--apply`;
 //! never runs automatically.
 //!
@@ -2029,6 +2029,17 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("tg-orphan"), "{text}");
+    }
+
+    #[test]
+    fn vercel_orphan_listed_by_env_reap() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let fake = std::sync::Arc::new(FakeReap::new(Listing::Complete(vec![row("tg-orphan")])));
+        let report = reap(&envs(&fake), DRY, &mut no_tty, 3_600_000).unwrap();
+
+        assert_eq!(report.orphan_count(), 1);
+        assert_eq!(report.accounts[0].orphans[0].name, "tg-orphan");
+        assert!(fake.deletes().is_empty());
     }
 
     #[test]

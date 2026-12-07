@@ -6,7 +6,7 @@
 //!
 //! - Every remote read is `VercelProvider::reaper_view` (a GET that never
 //!   resumes), so a pass never buys compute.
-//! - A `creating` record older than [`CREATING_STALE_SECS`] is a crashed create:
+//! - A `creating` record older than `CREATING_STALE_SECS` is a crashed create:
 //!   best-effort delete of whatever landed, then drop the record.
 //! - Records stamped for another provider account (or whose account cannot be
 //!   computed) are quarantined before any provider call.
@@ -14,7 +14,7 @@
 //! - Every failure keeps the ledger record; "done" means the remote is stopped
 //!   or deleted (THE-2019).
 //! - Orphans (listed by Vercel, absent from the ledger) are reported in the
-//!   [`KeptReport`](crate::reaper_policy::KeptReport) and never deleted here.
+//!   `KeptReport` and never deleted here.
 //!
 //! No subprocess anywhere: the soak exec ceiling for this path is 0.
 
@@ -515,7 +515,7 @@ fn reconcile_record(
     }
 }
 
-/// A crashed create (`creating` past [`CREATING_STALE_SECS`] by the local
+/// A crashed create (`creating` past `CREATING_STALE_SECS` by the local
 /// intent clock): delete whatever landed, then drop the record. A sandbox that
 /// is confirmed absent is dropped without a delete.
 fn reconcile_creating(
@@ -1008,6 +1008,21 @@ mod tests {
         let fake = Fake::new(Ok(Some(sandbox(SessionStatus::Running, ms(600)))));
         assert_eq!(run(&record("ready", ""), &fake, true), Outcome::Stopped);
         assert_eq!(fake.calls(), ["view", "stop", "mark_expired"]);
+    }
+
+    #[test]
+    fn live_session_under_lifetime_is_kept() {
+        let fake = Fake::new(Ok(Some(sandbox(SessionStatus::Running, ms(60)))));
+        assert_eq!(run(&record("ready", ""), &fake, true), Outcome::Idle);
+        assert_eq!(fake.calls(), ["view"]);
+    }
+
+    #[test]
+    fn vercel_orphan_with_live_session_kept() {
+        let live = sandbox(SessionStatus::Running, ms(60));
+        let known = HashSet::new();
+        assert_eq!(orphans(&[live.name.clone()], &known), [live.name]);
+        assert!(orphan_message("tg-vx").contains("not deleted automatically"));
     }
 
     #[test]

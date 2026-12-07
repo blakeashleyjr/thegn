@@ -13,7 +13,7 @@ pub(crate) const STALL_WARN_AFTER: Duration = Duration::from_secs(15 * 60);
 
 /// Admission gate for the in-process lifetime of one provider reaper pass.
 ///
-/// The process-shared [`ReaperLease`] below protects provider-kind ownership
+/// The process-shared `ReaperLease` below protects provider-kind ownership
 /// across processes; this gate keeps a slow provider call from allowing the
 /// hydration ticker to pile up passes in this process.
 pub(crate) struct ReaperGate {

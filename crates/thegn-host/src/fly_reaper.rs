@@ -1,11 +1,11 @@
 //! Fly leak-reaper — the flip side of the Fly ledger's intent-before-create
 //! record (`crate::fly` writes it to `vps::registry` with `provider = "fly"`).
-//! Fly is NOT a `VpsKind`, so [`crate::vps_reaper`] doesn't cover it; on the
+//! Fly is NOT a `VpsKind`, so the VPS reaper does not cover it; on the
 //! hydration cadence this reconciles the Fly ledger against Fly:
 //!
 //! - a record past the env's `max_lifetime_secs` ⇒ destroy the app (the hard
 //!   spend ceiling — a running machine bills);
-//! - a `creating` record older than [`CREATING_STALE_SECS`] ⇒ the create crashed
+//! - a `creating` record older than `CREATING_STALE_SECS` ⇒ the create crashed
 //!   between the intent write and finalize: best-effort destroy + drop it.
 //!
 //! Ready records use a read-only Machines inventory reconciliation to verify
@@ -16,7 +16,7 @@
 //! Records stamped for another provider account, or whose account cannot be
 //! computed, are quarantined before any provider call.
 //!
-//! Runs from the hydration thread ([`tick`] self-throttles to [`TICK_INTERVAL`]);
+//! Runs from the hydration thread (`tick` self-throttles to `TICK_INTERVAL`);
 //! network work runs on its own spawned thread. A pass is single-flight across
 //! processes per provider kind.
 
@@ -422,6 +422,46 @@ mod tests {
             assert!(result.is_err());
             assert_eq!(calls.get(), 0);
         }
+    }
+
+    #[test]
+    fn fly_orphan_deleted_after_grace() {
+        let now = 10_000;
+        let grace = CREATING_STALE_SECS;
+        let before_grace = thegn_core::time_policy::resource_expiry(
+            now,
+            Some(now - grace as i64 + 1),
+            0,
+            Some(grace),
+        );
+        assert_eq!(before_grace, thegn_core::time_policy::ResourceExpiry::Keep);
+        let after_grace = thegn_core::time_policy::resource_expiry(
+            now,
+            Some(now - grace as i64),
+            0,
+            Some(grace),
+        );
+        assert_eq!(after_grace, thegn_core::time_policy::ResourceExpiry::Expired);
+
+        let calls = RefCell::new(Vec::new());
+        complete_reap(
+            after_grace,
+            Some(()),
+            |_| {
+                calls.borrow_mut().push("destroy");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("revoke");
+                Ok(())
+            },
+            |_| {
+                calls.borrow_mut().push("retire");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(calls.into_inner(), ["revoke", "destroy", "retire"]);
     }
 
     #[test]
