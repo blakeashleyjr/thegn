@@ -94,6 +94,7 @@ fn classify_command(command: &Command) -> CommandIntent<'_> {
         | Command::Issue { .. }
         | Command::Kaneo { .. }
         | Command::Dispatch { .. }
+        | Command::Stop { .. }
         | Command::Supervise { .. }
         | Command::Autopilot { .. }
         | Command::Ci { .. }

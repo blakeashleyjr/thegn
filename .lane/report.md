@@ -1,31 +1,86 @@
 Verdict: partial
 
-## Changed
+## Changes
 
-- `crates/thegn-core/src/stop.rs`: added pure stop-plan data types and a planner. It selects records by worktree/project boundary, verifies pid start time and process group, and refuses pid 1, group 0, the caller group, and caller or ancestor pids. The process snapshot has no cwd or argv field, so neither can establish ownership.
-- `crates/thegn-core/src/lib.rs`: exported the new `stop` module.
-- `openspec/changes/stop-owned-work/`: specified the planner contract, recorded the initial delivery scope, and left remaining work unchecked.
-- `delivery/index.json` and `delivery/issues.json`: registered the active change and THE-2975.
-- `crates/thegn-svc/tests/common/sprites_mock_support.rs`: changed an ignored mock-server flush result into an explicit error check after the required lint ratchet flagged it.
+- `crates/thegn-core/src/stop.rs`: Project planning now uses explicit
+  project-to-worktree registrations, refuses a group containing PID 1, the
+  caller, or an ancestor, and checks protected membership across an owned
+  scope. A departed leader is retained as a scope stop entry only when a
+  process snapshot verifies a surviving member in that scope.
+- `crates/thegn-core/src/lib.rs`: Placed `stop` in module order.
+- `crates/thegn-host/src/cmd/stop.rs`: Added a dry-run-only `stop` command
+  that lists dispatch and lane owners, resolving projects through their
+  registered slug and worktree associations. It refuses rows without a
+  verified process identity and never signals.
+- `crates/thegn-host/src/main.rs`, `cmd/mod.rs`, `command_intent.rs`, and
+  `command_discoverability.rs`: Registered the CLI command and its configured
+  command classification/help inventory.
+- `crates/thegn-host/src/command_intent_tests.rs`: Added parser coverage for
+  project and worktree dry-run forms.
+- `crates/thegn-svc/tests/common/sprites_mock_support.rs`: Removed the
+  redundant `TcpStream::flush` and its trailing return branch.
+- `docs/cli.md`, `docs/help/index.md`, and `docs/help/stop-owned-work.md`:
+  Documented the dry-run command and its current legacy-identity refusal.
+- `openspec/changes/stop-owned-work/specs/stop-owned-work/spec.md`: Replaced
+  the non-delta heading with `## ADDED Requirements` and recorded the accepted
+  ownership, safety, provider, untracked, and control requirements.
+- `openspec/changes/stop-owned-work/tasks.md`: Expanded the ledger and left
+  unfinished process identity, apply, provider, untracked, and control work
+  unchecked.
+- `delivery/index.json`: Kept the change active and updated its summary.
+- `.lane/commit-msg.txt` and `.lane/report.md`: Wrote the fix-pass commit
+  message and report.
 
 ## Tests added
 
-- `plan_includes_only_matching_recorded_processes_in_target`: proves a target plan includes only a live, matching recorded identity in the selected project, excluding a record from another project and an unrecorded process snapshot entry.
-- `recycled_pid_is_refused_by_start_time`: proves a pid with a changed start time is refused.
-- `caller_group_and_ancestor_pids_are_refused`: proves the caller group and an ancestor pid do not become plan entries.
-- `pid_one_is_refused_even_when_a_record_matches`: proves pid 1 remains refused despite a matching ownership record and process snapshot.
+- `project_uses_registered_worktree_membership_not_path_prefixes` proves an
+  external linked worktree registered to the target project is included while
+  a nested checkout registered to another project is excluded.
+- `protected_member_refuses_group_even_when_owner_is_not_protected` proves a
+  group is refused when an owned member is safe but another member is the
+  caller/ancestor.
+- `scope_stop_refuses_ancestor_in_another_process_group` proves protected
+  membership is checked across the recorded scope, not only the process group.
+- `departed_leader_retains_owned_scope_for_surviving_group` proves a departed
+  leader can retain a stop entry only when its recorded scope has a live
+  snapshot member.
+- `departed_leader_without_verifiable_scope_is_reported_gone` proves an
+  unverifiable surviving process does not authorize scope termination.
+- `stop_dry_run_parses_project_and_worktree_targets` proves both dry-run target
+  forms parse as the new CLI command. It does not prove live process survival.
+- `stop_command_source_has_no_process_name_lookup_tools` guards the command
+  module against process-name lookup tools.
 
-Tests were not run. The lane brief prohibits all build and test commands on this machine.
+No Rust tests or builds were run, as required by the lane brief. `rustfmt` ran
+on `crates/thegn-core/src/stop.rs` and `crates/thegn-host/src/cmd/stop.rs`.
+`git diff --check` passed. The requested lint
+ratchets completed with no `ERROR` lines (`ratchets-done`).
 
-## Verification and uncertainty
+## Uncertainty and remaining work
 
-- The required lint ratchets completed with no `ERROR` lines after fixing the ignored flush in `sprites_mock_support.rs`.
-- `git diff --check` passed.
-- `python3 scripts/delivery_state.py validate` still reports 15 existing archive reconciliation failures: `add-network-allowlist-fail-closed`, `agent-account-failover`, `agent-integrations-out-of-box`, `harden-nix-copy-proxy-lifecycle`, `ignore-thegn-metadata-when-pruning`, `lead-in-app-setup`, `poll-open-pr-feed-once-per-repo-ttl`, `preserve-last-good-usage`, `quiet-agent-readonly-sandbox-noise`, `recover-sprites-across-instances`, `redact-tailnet-identity-in-doctor`, `share-issue-feed-across-repo-worktrees`, `sidebar-finished-pipelines-age-out`, `strengthen-hibernation-generation-identity`, and `worktree-delete-stops-programs`.
-- Compilation is unverified because compilation was forbidden. At `crates/thegn-core/src/stop.rs:117-139`, the guarded match arms and returned `StopEntry` were reviewed manually but not type-checked. At `crates/thegn-core/src/stop.rs:205-208` and `:240-243`, the `Vec<StopRefusal>` versus one-element array comparisons were not compiler-checked.
+- `crates/thegn-host/src/cmd/stop.rs`: The DB and store method signatures were
+  checked at their definitions, but the command was not compiled or exercised
+  against a state database. In particular, project slug lookup behavior for
+  older registrations is not runtime-verified.
+- `crates/thegn-core/src/stop.rs`: `ProcessSnapshot.scope` is modeled and
+  covered by pure tests, but no host process-table collector supplies that
+  cgroup identity yet. The scope-survivor decision is therefore not wired to
+  live process discovery.
+- Durable owner records still do not store PID, process group, start time,
+  scope, or a boot identifier. Start-time identity alone would also be
+  insufficient across reboots without the boot identity requested by review.
+- No CLI regression proves a spawned owned process remains alive after
+  `--dry-run`; the current parser test only verifies CLI syntax. The command
+  currently has no signal path.
 
 ## Deliberately not implemented
 
-- The CLI command, project slug discovery, help page, and `docs/cli.md` entry are not implemented. Existing `AgentDispatch` rows have worktree paths but no pid/start time, and `LaneRow` has a pgid but no pid/start time. Pane ownership records and a source for collecting all required process records were not present in the inspected checkout. Without those inputs, a real CLI plan cannot be built from recorded ownership safely.
-- Applying plans, TERM/grace/KILL behavior, scope shutdown, remote provider cancellation, untracked process listing, and control API methods remain out of scope for this partial slice. The active OpenSpec tasks list these follow-ups.
-- The code-level test forbidding `pkill` or `pgrep` references is not added because there is not yet a CLI stop execution path to guard.
+- TERM/grace/KILL supervision, systemd scope stopping, identity revalidation,
+  survivor exit status, and the live process-table integration remain open
+  because the durable launch records lack verifiable process identities.
+- `--lanes` apply, remote job and sandbox provider cancellation, advisory
+  untracked discovery and `--yes-untracked`, and lead-confined `stop.plan` /
+  `stop.apply` remain open. The OpenSpec task ledger records these explicitly.
+- The issue's full decoy, TERM-ignore, provider, unreachable-provider,
+  untracked-confirmation, and command-boundary tests were not added because the
+  corresponding apply and provider paths are not implemented in this pass.

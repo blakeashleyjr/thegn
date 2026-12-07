@@ -2945,7 +2945,7 @@
           "project": "Host Lifecycle & Reliability"
         }
       ],
-      "summary": "Ownership-based stop planning is specified; durable process identity, CLI dry-run discovery and bounded termination remain open."
+      "summary": "Ownership planning now uses registered project worktree membership and the CLI reports legacy rows as refused; durable process identities, bounded termination and provider/control workflows remain open."
     },
     {
       "change": "strengthen-hibernation-generation-identity",

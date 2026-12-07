@@ -37,6 +37,18 @@ fn instance_commands_are_static_and_exec_preserves_literal_argv() {
 }
 
 #[test]
+fn stop_dry_run_parses_project_and_worktree_targets() {
+    assert!(matches!(
+        parse(&["stop", "--project", "alpha", "--dry-run", "--json"]).command,
+        Some(Command::Stop { .. })
+    ));
+    assert!(matches!(
+        parse(&["stop", "--worktree", "/projects/alpha/wt", "--dry-run"]).command,
+        Some(Command::Stop { .. })
+    ));
+}
+
+#[test]
 fn every_configured_top_level_variant_parses_without_static_authority() {
     macro_rules! case {
         ($pattern:pat, [$($arg:literal),*]) => {{

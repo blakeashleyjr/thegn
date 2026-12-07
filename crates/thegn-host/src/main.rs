@@ -470,6 +470,11 @@ pub enum Command {
         #[command(subcommand)]
         action: cmd::dispatch::Action,
     },
+    /// Plan a stop for work owned by a registered project or worktree.
+    Stop {
+        #[command(flatten)]
+        args: cmd::stop::Args,
+    },
     /// Pipeline supervisor: the mechanical half of a `[[pipeline.stages]]` chart
     /// — what it would validate, advance or land, and why. Read-only.
     Supervise {
@@ -1810,6 +1815,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Issue { action } => cmd::issue::run(&cfg, action, &config_path),
         Command::Kaneo { action } => cmd::kaneo::run(&cfg, action),
         Command::Dispatch { action } => cmd::dispatch::run(&cfg, action),
+        Command::Stop { args } => cmd::stop::run(&cfg, args),
         Command::Supervise { action } => cmd::supervise::run(&cfg, action),
         Command::Autopilot { action } => cmd::autopilot::run(&cfg, action),
         Command::Ci { action } => cmd::ci::run(&cfg, action),
