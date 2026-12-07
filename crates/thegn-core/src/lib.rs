@@ -172,6 +172,7 @@ pub mod db_workspace_forget;
 mod db_worktree_identity;
 mod db_zones;
 pub mod debug;
+pub mod delivery_registry;
 pub mod devcontainer;
 pub mod devcontainer_features;
 pub mod devcontainer_inventory;
@@ -179,7 +180,6 @@ pub mod devcontainer_overlay;
 pub mod devcontainer_privilege;
 pub mod devcontainer_select;
 pub mod devenv;
-pub mod delivery_registry;
 pub mod diff_highlight;
 pub mod diff_sbs;
 pub mod difft;
@@ -304,13 +304,13 @@ pub mod push_approval;
 pub mod push_inbox;
 // `OSC 9` / `OSC 777` attention signalling: how a process says "I need you"
 // instead of thegn guessing from CPU and silence.
+pub mod lane_feeder;
 pub mod osc_attention;
 pub mod out;
 pub mod output_match;
 pub mod outward_gate;
 // Pure lane attempt transitions and queue scheduling policy.
 pub mod lanes;
-pub mod lane_feeder;
 pub mod overview;
 pub mod pane_memwatch;
 pub mod paste_drop;

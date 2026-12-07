@@ -1,35 +1,36 @@
-# THE-2964 lane feeder
-
 Verdict: partial
 
 ## Changes
 
-- `crates/thegn-core/src/lane_feeder.rs`: Added pure issue candidate selection with status, blocker, prefix, label, hold, attempt, existing branch, and active dispatch filters. Candidates are ordered by launch label, priority, and update time. Added bounded issue-body sanitization that removes terminal controls while retaining tabs and newlines.
-- `crates/thegn-core/src/lib.rs`: Exported the new `lane_feeder` core module.
-- `openspec/changes/lane-feeder/`: Added the active change proposal, lane requirements, and staged task list.
-- `delivery/index.json` and `delivery/issues.json`: Registered the active THE-2964 change.
+- `crates/thegn-core/src/lane_feeder.rs`: Added configured status and title-regex filters, restricted prefix matching to the issue key, treated blockers as resolved only when their identities are supplied as terminal, applied configured sort keys, used `IssuePriority`'s derived ordering, and changed default recency to descending issue number. Existing body sanitization is unchanged.
+- `crates/thegn-core/src/lib.rs`: Moved `lane_feeder` before `lanes` in rustfmt order while keeping the `lanes` comment attached to `lanes`.
+- `openspec/changes/lane-feeder/proposal.md`: Updated scope and design goals to reflect the complete feeder outcome and current incomplete state.
+- `openspec/changes/lane-feeder/specs/lanes/spec.md`: Updated candidate and default ordering requirements and added requirements for durable feeds, single-pass rendering, dependencies, follow-ups, and bounded refill.
+- `openspec/changes/lane-feeder/tasks.md`: Marked the implemented pure policy work and tracked the remaining provider, persistence, CLI, refill, control API/MCP, docs, and regression work.
+- `.lane/commit-msg.txt`: Wrote the fix-up Conventional Commit message for this pass. This path is excluded from Git by the repository's `.git/info/exclude`.
 
 ## Tests added
 
-- `candidates_sort_launch_then_priority_then_newest`: Proves the configured launch-label, priority, and recency ordering.
-- `held_attempted_branched_blocked_and_dispatched_issues_are_skipped`: Proves those candidates are excluded, including issues with blockers.
-- `candidate_filters_apply_prefix_labels_status_and_limit`: Proves prefix and label filtering and the candidate cap.
-- `issue_body_strips_terminal_controls_and_caps_characters`: Proves controls are stripped, newline/tab content survives, and the body is capped at 12,000 characters.
+- `only_terminal_blocker_identities_allow_a_candidate`: proves open blocker identities exclude a candidate while a known terminal blocker identity permits it.
+- `candidate_filters_apply_prefix_labels_status_and_limit`: proves key prefix filtering cannot be bypassed by an opaque ID suffix, label rules apply independently, status filtering applies, and the cap is applied after selecting from multiple eligible candidates.
+- `configured_order_uses_issue_number_and_accepts_nondefault_order`: proves priority is honored within a launch group, default recency follows issue number despite conflicting update timestamps, and a nondefault order is accepted.
 
-Tests were added but not run. Builds and tests were prohibited by the lane instructions. `rustfmt` was run on the new Rust module, `git diff --check` passed, and the required ratchet script completed with no `ERROR` lines. `python3 scripts/delivery_state.py validate` still reports existing archive-window errors for unrelated changes; its delivery-index sort error was corrected.
+Existing test `candidates_sort_launch_then_priority_then_newest_issue_number` now covers launch label and priority behavior with issue-number recency. Existing body sanitizer coverage remains in `issue_body_strips_terminal_controls_and_caps_characters`.
+
+Tests and builds were not run, as required by the lane brief. `rustfmt` ran on the changed Rust files, `git diff --check` passed, and the requested ratchet script printed `ratchets-done` with no `ERROR` lines.
 
 ## Compile and correctness uncertainty
 
-- `crates/thegn-core/src/lane_feeder.rs:32-84`: The selector and comparator have not been compiled or executed. They use existing `Issue` fields and `IssueStatus::is_active`; `Option::is_none_or` already appears in core code, but compile and test confirmation remains necessary.
-- `crates/thegn-core/src/lane_feeder.rs:89-94`: The character cap and terminal-control filtering have not been executed in the new unit test.
-- `crates/thegn-core/src/lane_feeder.rs:145-224`: All four regression tests were added but have not been compiled or run.
-- `crates/thegn-core/src/lib.rs:313`: The new public module export has not been checked by a build.
-- Candidate identity sets are matched exactly against issue IDs or numbers. Callers must pass normalized identities; provider-specific alias normalization is not implemented here.
+- `crates/thegn-core/src/lane_feeder.rs:44-67`: The new `Regex::new(...).transpose()` path and `Option::is_none_or` filter have not been compiled. Invalid title regexes currently yield no candidates as a fail-closed policy.
+- `crates/thegn-core/src/lane_feeder.rs:104-149`: The sort-key parser is intentionally small and has not been compiled or run. Unknown keys compare equal and fall through to the issue-key tie breaker; configuration validation for supported order keys is not wired here.
+- `crates/thegn-core/src/lane_feeder.rs:38-47`: Callers must supply the set of terminal blocker identities. The host/provider path that fetches and resolves those identities is not implemented in this pass.
+- `crates/thegn-core/src/lane_feeder.rs:261-279`: The blocker regression exercises core policy only; it does not establish that the current Linear adapter retrieves blocker relations.
 
 ## Deliberately not implemented
 
-- The durable lane hold and feeder attempt tables, real branch detection, and the `fleet lanes hold|release|holds` commands remain for the next slice. The existing lane table is THE-2963's attempt queue, but does not provide feeder holds or multi-pass ledger semantics.
-- Brief template rendering and `fleet lanes feed --dry-run` remain for the next slice. The current change provides only the pure candidate and body-sanitization foundation.
-- Real queue feeding, dependency bases, rejected-lane findings, follow-up passes, automatic refill, control API, and MCP tools remain unimplemented. The existing branch has the lane queue CLI but not the lane runner needed for automatic refill.
-- The help page and `docs/cli.md` update are deferred because no user-facing feed or hold command was added in this partial slice.
-- No behavior was changed in the tracker service. Its current code already contains provider pagination and issue `blocked_by` data, so the stale issue notes about those bugs were not used to introduce overlapping tracker changes.
+- Durable `lane_attempts` and `lane_holds` tables, transactional queue coordination, branch discovery, and `fleet lanes hold|release|holds` are not implemented.
+- Template rendering, the built-in/default brief, configured guard loading, `fleet lanes feed --dry-run`, real feeding, and dry-run no-mutation coverage are not implemented.
+- Repo-bound paged issue fetching and the THE-2896 Linear relation pagination fix are not included. The checked-out `crates/thegn-svc/src/issue/linear.rs` currently omits blocker relation fields; the referenced `3f893d6cc2` implementation is not applied in this worktree.
+- Team/key configuration integration, dependency lane bases, rejected-lane findings, follow-up passes, bounded runner refill, Lead control API, and MCP tools are not implemented.
+- Help and CLI documentation for feed/hold commands are not added because those commands do not exist in this partial pass.
+- The requested 450-issue fake-provider pagination regression and persistence/feed/follow-up tests are not added because their host/service integration paths are absent.
