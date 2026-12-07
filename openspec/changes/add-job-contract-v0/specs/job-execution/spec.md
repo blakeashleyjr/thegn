@@ -39,7 +39,7 @@ The authority SHALL require an exact worker, run and epoch match in the committi
 
 ### Requirement: SQLite command authority
 
-The local command authority SHALL admit one logical invocation per submit key, reject a changed request under that key, issue bounded claims with monotonically increasing epochs, and serialize heartbeat, cancellation and publication against the current attempt. It SHALL retain physical attempt rows, commit the receipt and completion outbox event atomically, expose pending work to restart scans, and hold an attempt whose external effect has an unknown outcome.
+The local command authority SHALL admit one logical invocation per submit key, reject a changed request under that key, issue bounded claims with monotonically increasing epochs, and serialize heartbeat, release, cancellation and publication against the current attempt. Only the current unexpired worker and epoch may release an attempt; a successful release makes the logical command eligible for another claim. It SHALL retain physical attempt rows, commit the receipt and completion outbox event atomically, expose pending work to restart scans, and hold an attempt whose external effect has an unknown outcome.
 
 #### Scenario: Durable claim and publication
 
@@ -50,6 +50,11 @@ The local command authority SHALL admit one logical invocation per submit key, r
 
 - **WHEN** a physical attempt reports an external side effect with an unknown outcome
 - **THEN** the logical command enters a visible hold and cannot be claimed as fresh work
+
+#### Scenario: Release is fenced to the current worker
+
+- **WHEN** a worker releases its live attempt, or a different worker or stale epoch attempts the release
+- **THEN** the live attempt is returned to the queue only for its current worker and epoch, and other releases are refused
 
 ### Requirement: Bounded guest framing
 

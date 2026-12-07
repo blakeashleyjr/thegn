@@ -234,6 +234,40 @@ impl CommandQueue {
         Ok(expires)
     }
 
+    /// Return a live attempt to the queue. Only its current worker and epoch
+    /// may release it; an expired or superseded attempt is fenced.
+    pub fn release(&mut self, attempt: &QueuedAttempt) -> Result<(), QueueError> {
+        let now_sql = sqlite_integer((self.clock)())?;
+        let epoch = sqlite_integer(attempt.epoch)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE command_attempt SET state='released',failure='released'
+             WHERE run_id=?1 AND epoch=?2 AND worker_id=?3 AND state='leased'
+               AND expires_ms>?4
+               AND EXISTS (SELECT 1 FROM command_queue q
+                 WHERE q.run_id=command_attempt.run_id
+                   AND q.epoch=command_attempt.epoch AND q.state='leased'
+                   AND q.deadline_ms>?4)",
+            params![attempt.run_id, epoch, attempt.worker_id, now_sql],
+        )?;
+        if changed != 1 {
+            return Err(QueueError::Fenced);
+        }
+        tx.execute(
+            "UPDATE command_queue SET state='queued'
+             WHERE run_id=?1 AND epoch=?2 AND state='leased'",
+            params![attempt.run_id, epoch],
+        )?;
+        tx.execute(
+            "INSERT INTO command_outbox(run_id,kind,payload) VALUES(?1,'released','{}')",
+            [&attempt.run_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Publish atomically with its event. Receipt lookup precedes current-lease
     /// checks so an accepted identical commit survives expiry and lost replies.
     pub fn commit(
@@ -484,6 +518,120 @@ mod tests {
             store.admit("too-late", "late", "body", u64::MAX),
             Err(QueueError::Invalid)
         ));
+    }
+
+    #[test]
+    fn lease_expires() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(1));
+        let mut store = queue(&path, now.clone());
+        store.admit("run", "key", "body", 100).unwrap();
+        let attempt = store.claim("worker", 1, 10).unwrap().remove(0);
+
+        now.store(11, Ordering::SeqCst);
+        assert_eq!(store.reap_expired().unwrap(), 1);
+        assert_eq!(store.state("run").unwrap().as_deref(), Some("queued"));
+        assert!(matches!(
+            store.heartbeat(&attempt, 10),
+            Err(QueueError::Fenced)
+        ));
+    }
+
+    #[test]
+    fn lease_renew_extends() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(1));
+        let mut store = queue(&path, now.clone());
+        store.admit("run", "key", "body", 100).unwrap();
+        let attempt = store.claim("worker", 1, 10).unwrap().remove(0);
+
+        now.store(5, Ordering::SeqCst);
+        assert_eq!(store.heartbeat(&attempt, 20).unwrap(), 25);
+        now.store(11, Ordering::SeqCst);
+        assert_eq!(store.reap_expired().unwrap(), 0);
+        assert_eq!(store.heartbeat(&attempt, 20).unwrap(), 31);
+    }
+
+    #[test]
+    fn fencing_token_monotonic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(1));
+        let mut store = queue(&path, now.clone());
+        store.admit("run", "key", "body", 100).unwrap();
+        let first = store.claim("worker-a", 1, 10).unwrap().remove(0);
+        assert_eq!(first.epoch, 1);
+
+        now.store(11, Ordering::SeqCst);
+        let second = store.claim("worker-b", 1, 10).unwrap().remove(0);
+        assert_eq!(second.epoch, 2);
+        assert!(matches!(
+            store.heartbeat(&first, 10),
+            Err(QueueError::Fenced)
+        ));
+        now.store(21, Ordering::SeqCst);
+        let third = store.claim("worker-c", 1, 10).unwrap().remove(0);
+        assert_eq!(third.epoch, 3);
+        assert!(matches!(
+            store.heartbeat(&second, 10),
+            Err(QueueError::Fenced)
+        ));
+    }
+
+    #[test]
+    fn steal_only_after_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(1));
+        let mut store = queue(&path, now.clone());
+        store.admit("run", "key", "body", 100).unwrap();
+        let first = store.claim("worker-a", 1, 10).unwrap().remove(0);
+        assert!(store.claim("worker-b", 1, 10).unwrap().is_empty());
+
+        now.store(first.expires_at_ms, Ordering::SeqCst);
+        let second = store.claim("worker-b", 1, 10).unwrap().remove(0);
+        assert_eq!(second.epoch, first.epoch + 1);
+    }
+
+    #[test]
+    fn release_by_non_owner_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(1));
+        let mut store = queue(&path, now);
+        store.admit("run", "key", "body", 100).unwrap();
+        let attempt = store.claim("worker-a", 1, 10).unwrap().remove(0);
+        let mut other_worker = attempt.clone();
+        other_worker.worker_id = "worker-b".to_owned();
+
+        assert!(matches!(
+            store.release(&other_worker),
+            Err(QueueError::Fenced)
+        ));
+        assert_eq!(store.state("run").unwrap().as_deref(), Some("leased"));
+        assert!(store.claim("worker-b", 1, 10).unwrap().is_empty());
+        store.release(&attempt).unwrap();
+        assert_eq!(store.state("run").unwrap().as_deref(), Some("queued"));
+    }
+
+    #[test]
+    fn sqlite_store_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(1));
+        let mut store = queue(&path, now.clone());
+        store.admit("run", "key", "body", 100).unwrap();
+        let first = store.claim("worker-a", 1, 10).unwrap().remove(0);
+        drop(store);
+
+        let mut reopened = queue(&path, now.clone());
+        assert_eq!(reopened.state("run").unwrap().as_deref(), Some("leased"));
+        assert!(reopened.claim("worker-b", 1, 10).unwrap().is_empty());
+        now.store(11, Ordering::SeqCst);
+        let second = reopened.claim("worker-b", 1, 10).unwrap().remove(0);
+        assert_eq!(second.epoch, first.epoch + 1);
     }
 
     #[test]
