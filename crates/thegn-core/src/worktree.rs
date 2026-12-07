@@ -1138,6 +1138,22 @@ pub fn remove_detailed(
     branch: &str,
     delete_branch: bool,
 ) -> Result<(), String> {
+    remove_detailed_inner(root, path, branch, delete_branch, true)
+}
+
+/// Remove a registered worktree without retrying a refused removal with force.
+/// Automatic cleanup uses this after revalidating identity and cleanliness.
+pub fn remove_detailed_no_force(root: &Path, path: &Path) -> Result<(), String> {
+    remove_detailed_inner(root, path, "", false, false)
+}
+
+fn remove_detailed_inner(
+    root: &Path,
+    path: &Path,
+    branch: &str,
+    delete_branch: bool,
+    force_retry: bool,
+) -> Result<(), String> {
     let _lock = acquire_mutation_lock(root).map_err(|error| {
         format!(
             "refusing to remove worktree at {}: could not take the repository mutation lock at {}: {error}; retry",
@@ -1151,15 +1167,21 @@ pub fn remove_detailed(
     if let Err(first) = git_destructive(root, &["worktree", "remove", &path_s]) {
         match first {
             DestructiveError::Refused(first) => {
-                match git_destructive(root, &["worktree", "remove", "--force", &path_s]) {
-                    Ok(()) => {}
-                    Err(forced) => {
-                        removed = false;
-                        failure = Some(if forced.to_string().is_empty() {
-                            first
-                        } else {
-                            forced.to_string()
-                        });
+                if !force_retry {
+                    removed = false;
+                    failure = Some(first);
+                    // Keep the ordinary refusal and never retry this automatic removal.
+                } else {
+                    match git_destructive(root, &["worktree", "remove", "--force", &path_s]) {
+                        Ok(()) => {}
+                        Err(forced) => {
+                            removed = false;
+                            failure = Some(if forced.to_string().is_empty() {
+                                first
+                            } else {
+                                forced.to_string()
+                            });
+                        }
                     }
                 }
             }

@@ -438,6 +438,18 @@ fn write_merge_status_claimed(
 }
 
 impl Db {
+    /// Read merge queue rows for one exact worktree path.
+    pub fn merge_queue_for_worktree(&self, worktree: &str) -> Result<Vec<MergeQueueRow>> {
+        let mut statement = self.conn().prepare(
+            r#"SELECT worktree,branch,target_branch,status,queued_at,updated_at,
+                      result_oid,conflict_paths,error_detail,location,agent_attempts,isolated
+               FROM merge_queue WHERE worktree=?1 ORDER BY queued_at"#,
+        )?;
+        let rows = statement.query_map([worktree], merge_queue_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
     fn admit_merge_claim_tx(
         &self,
         request: &MergeClaimRequest,

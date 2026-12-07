@@ -205,7 +205,7 @@ groups, so a removed worktree is never resurrected at the next launch.
 ### `wt prune`
 
 ```sh
-thegn wt prune [--merged [--cherry] [--contained]] [--merged-into BRANCH[,BRANCH...]] [--missing] [--target BRANCH] [--apply] [--delete-branch] [--wip --stale-days N] [--json]
+thegn wt prune [--merged [--cherry] [--contained]] [--merged-into BRANCH[,BRANCH...]] [--ignore-thegn-metadata] [--missing] [--target BRANCH] [--apply] [--delete-branch] [--wip --stale-days N] [--json]
 ```
 
 The command classifies each candidate branch as `ancestor`,
@@ -216,7 +216,7 @@ allows patch-equivalent branches and branches whose tip equals the target.
 local branch already merged into it, and reports the containing ref. These
 modes combine: `--cherry` and `--contained` add eligible classes to `--merged`.
 `--merged-into A,B` selects multiple protected bases; a branch is eligible when
-its tip is an ancestor of any listed base. When supplied, the list replaces the
+its exact tip is an ancestor of any listed base. When supplied, the list replaces the
 default base; `--target` still selects the classification target.
 Patch classification is limited to 256 branch-only commits; a branch without
 a merge base or above the limit is `unknown`. Without `--apply`, the command
@@ -226,7 +226,11 @@ and branch untouched. Provider and remote rows are kept. `--delete-branch` opts
 into branch deletion. With `--wip --stale-days N`, a dirty worktree at least N
 days old is committed as `wip: preserved before prune`; its branch is kept even
 when `--delete-branch` is also given so the commit remains reachable. Each
-removal rechecks identity, classification, branch tip, and safety guards.
+`--ignore-thegn-metadata` opts into treating changes under the checkout's root
+`.thegn/` directory as disposable metadata; tracked changes beneath `.thegn/`
+remain dirty. Prune removes only verified metadata
+and invokes Git worktree removal without force. Apply rechecks identity, base
+tips, cleanliness, Git locks, and ownership holds under teardown admission.
 Queued or running fleet lanes, merge-queue rows, live sessions and dispatches
 keep their worktrees. Only `.thegn/` metadata dirt is disposable: apply removes that
 directory after checking its canonical path is inside the worktree, then removes

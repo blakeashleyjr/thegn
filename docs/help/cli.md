@@ -361,7 +361,7 @@ those facts or read the live branch; a detached HEAD also refuses.
 
 `thegn wt new <name> --exact-branch` uses `<name>` verbatim as the branch (no
 configured prefix or numbering); it conflicts with `--from-issue` and
-`--program`. `thegn wt prune [--merged [--cherry] [--contained]] [--missing] [--target <branch>] [--apply] [--delete-branch] [--wip --stale-days N] [--json]`
+`--program`. `thegn wt prune [--merged [--cherry] [--contained]] [--merged-into <branch,...>] [--ignore-thegn-metadata] [--missing] [--target <branch>] [--apply] [--delete-branch] [--wip --stale-days N] [--json]`
 inventories lane branches as `ancestor`, `patch-equivalent`, `empty`, `unique`,
 or `unknown`; `--contained` reports branches whose trees are already included
 in a containing ref. By default, `--apply` removes only ancestors and leaves

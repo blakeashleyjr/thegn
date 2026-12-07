@@ -3156,7 +3156,7 @@
           "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "Local prune safeguards, multi-base merge checks, merged-only branch deletion and execution-placement doctor reporting are implemented; builder disk reclaim remains open."
+      "summary": "Prune apply now uses checked teardown admission, exact candidate tips, targeted holds, read-only dry-run DB access and explicit metadata opt-in; workload cgroup collection and full CLI regression coverage remain open."
     },
     {
       "change": "the-2991-remote-launch-persistence",

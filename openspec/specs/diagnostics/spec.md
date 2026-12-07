@@ -130,3 +130,17 @@ process nice level.
 
 - **WHEN** doctor runs on macOS
 - **THEN** it reports the current process nice level without cgroup values
+
+### Requirement: Doctor reports observable workload cgroups
+
+On Linux, Doctor SHALL report observable cgroup placement for the current
+process and the fleet, verifier, and pane workload cgroups, together with their
+governing `thegn.slice`. It SHALL resolve controller paths through the cgroup
+mount root and identify unavailable observations as unavailable.
+
+#### Scenario: Workload cgroup has a governing slice
+
+- **WHEN** the mounted cgroup v2 hierarchy exposes a workload leaf beneath
+  `thegn.slice`
+- **THEN** Doctor reports the leaf and parent slice with available CPU limits
+  and throttling counters

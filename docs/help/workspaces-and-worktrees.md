@@ -292,9 +292,13 @@ patch-equivalent branches (all branch-only commits have equivalent patches in
 the target) and empty branches (the branch tip equals the target). Cherry
 classification is limited to 256 branch-only commits; branches without a merge
 base or above that limit are `unknown`. `--merged-into A,B` selects multiple
-protected bases and treats a branch as merged when either base contains its tip.
+protected bases and treats a branch as merged when either resolved base
+contains its exact tip.
 When supplied, the list replaces the default base; `--target` still selects the
-classification target. `--apply` performs removals; without it
+classification target. `--ignore-thegn-metadata` opts into pruning untracked
+files beneath its root `.thegn/` directory. Tracked changes remain dirty. Prune rechecks
+checkout identity, dirt, holds, locks and base tips under teardown admission,
+then asks Git to remove the worktree without force. `--apply` performs removals; without it
 the command is a dry run. `--target <branch>` overrides the target (default:
 the repo's merge target). `--json` emits one JSON object with each worktree's
 class. A bare `wt prune` is refused.

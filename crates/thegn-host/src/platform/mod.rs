@@ -50,9 +50,7 @@ pub(crate) fn terminal_input_error_is_lost(error: &std::io::Error) -> bool {
     }
 }
 
-pub(crate) fn create_private_file_new(
-    path: &std::path::Path,
-) -> std::io::Result<std::fs::File> {
+pub(crate) fn create_private_file_new(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         unix::create_private_file_new(path)
@@ -531,16 +529,12 @@ pub(crate) fn contains_live_state_alias(
 ) -> anyhow::Result<bool> {
     #[cfg(unix)]
     {
-        fn visit(
-            path: &std::path::Path,
-            live: &[std::fs::Metadata],
-        ) -> anyhow::Result<bool> {
+        fn visit(path: &std::path::Path, live: &[std::fs::Metadata]) -> anyhow::Result<bool> {
             use std::os::unix::fs::MetadataExt;
             let metadata = std::fs::symlink_metadata(path)?;
-            if live
-                .iter()
-                .any(|candidate| candidate.dev() == metadata.dev() && candidate.ino() == metadata.ino())
-            {
+            if live.iter().any(|candidate| {
+                candidate.dev() == metadata.dev() && candidate.ino() == metadata.ino()
+            }) {
                 return Ok(true);
             }
             if metadata.is_dir() {
@@ -694,7 +688,8 @@ mod signal_identity;
 pub use signal_identity::{ProcStart, SignalError, process_start_ticks, signal_identity};
 mod priority;
 pub(crate) use priority::{
-    IONICE_SUPPORTED, IoClass, PriorityError, get_ioprio, get_nice, set_ioprio, set_nice,
+    IONICE_SUPPORTED, IoClass, PriorityError, current_nice, get_ioprio, get_nice, set_ioprio,
+    set_nice,
 };
 
 /// Bounded, self-process thread attribution for the opt-in perf rollup.

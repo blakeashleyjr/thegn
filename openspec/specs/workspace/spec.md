@@ -493,13 +493,16 @@ cleanup holds. Any surviving Git worktree registration and its branch remain.
 
 ### Requirement: Worktree pruning protects active fleet rows and owns metadata dirt
 
-`thegn wt prune --merged` SHALL keep a worktree referenced by a queued or running
-fleet lane or by any merge-queue row. It MAY treat changes below the worktree's
-`.thegn/` directory as disposable metadata. Before removing such a worktree,
-apply mode SHALL verify that the canonical `.thegn/` path is inside the
-worktree, remove that directory, and invoke Git worktree removal without force.
-`--merged-into A,B` SHALL treat a branch as merged when its tip is an ancestor
-of either selected base, and SHALL protect each selected base branch from removal.
+`thegn wt prune --merged` SHALL keep a Git-locked worktree, a worktree referenced
+by a queued or running fleet lane, or a worktree referenced by any merge-queue
+row. It SHALL ignore untracked `.thegn/` files only when
+`--ignore-thegn-metadata` is supplied; tracked metadata changes SHALL remain
+dirty. Before removing such metadata, apply mode SHALL verify its path remains
+inside the worktree and SHALL invoke Git worktree removal without force.
+`--merged-into A,B` SHALL compare exact candidate tips with the resolved base
+tips and treat a branch as merged when its tip is an ancestor of either selected
+base. Apply mode SHALL re-resolve selected bases and recheck checkout identity,
+cleanliness, locks and holds under teardown admission.
 When `--delete-branch` is enabled, prune SHALL request Git's merged-only branch
 deletion and leave a branch intact when Git cannot prove it is merged.
 
@@ -513,11 +516,17 @@ deletion and leave a branch intact when Git cannot prove it is merged.
 - **WHEN** any merge-queue row refers to a candidate worktree
 - **THEN** prune keeps that worktree with reason `merge-queue-row`
 
-#### Scenario: Only thegn metadata is dirty
+#### Scenario: Only explicitly ignored thegn metadata is dirty
 
-- **WHEN** all reported changed paths are under `.thegn/`
+- **WHEN** `--ignore-thegn-metadata` is supplied and all reported changed paths
+  are under `.thegn/`
 - **THEN** dry run treats those paths as disposable metadata, and apply removes
   the metadata directory only after checking its canonical containment
+
+#### Scenario: Git has locked the worktree
+
+- **WHEN** prune encounters a Git-locked linked worktree
+- **THEN** it keeps the worktree and its metadata intact
 
 #### Scenario: Branch is merged into either selected base
 

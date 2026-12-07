@@ -29,15 +29,7 @@ fn nice_level() -> Option<i32> {
     if host() != PlacementHost::MacOs {
         return None;
     }
-    let pid = std::process::id().to_string();
-    let output = std::process::Command::new("ps")
-        .args(["-o", "ni=", "-p", pid.as_str()])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+    crate::platform::current_nice()
 }
 
 fn placement() -> thegn_core::cgroup_placement::CgroupPlacement {
