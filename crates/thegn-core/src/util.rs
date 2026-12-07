@@ -1498,7 +1498,14 @@ pub fn git_common_dir(worktree: &Path) -> PathBuf {
                 gitdir.join(cd)
             };
         }
-        // Fallback: `<gitdir>/../..` is `<canonical>/.git`.
+        // A submodule's gitdir lives directly under `<superproject>/.git/modules`
+        // and is itself the common directory. Its linked worktrees point back
+        // here with `commondir`, but the checkout has no `commondir` file.
+        if gitdir.join("objects").is_dir() {
+            return gitdir;
+        }
+        // Fallback for linked worktrees without a `commondir` file:
+        // `<gitdir>/../..` is `<canonical>/.git`.
         if let Some(parent2) = gitdir.parent().and_then(Path::parent) {
             return parent2.to_path_buf();
         }
