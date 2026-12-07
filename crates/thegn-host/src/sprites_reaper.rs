@@ -936,7 +936,9 @@ mod tests {
             }
             if case.listed {
                 let mut inventory_row = row(case.name, Some(case.status));
-                inventory_row.created_at_ms = Some(NOW_MS - 3_600_000);
+                // The reaper keeps a sprite at exactly the lifetime boundary;
+                // make this fixture one second older so it is a destroy case.
+                inventory_row.created_at_ms = Some(NOW_MS - 3_601_000);
                 rows.push(inventory_row);
             }
         }
