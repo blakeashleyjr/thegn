@@ -1420,6 +1420,13 @@
       ]
     },
     {
+      "issue": "THE-3035",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "group-harness-worktrees"
+      ]
+    },
+    {
       "issue": "THE-3038",
       "project": "Agent & Workflow Platform",
       "changes": [

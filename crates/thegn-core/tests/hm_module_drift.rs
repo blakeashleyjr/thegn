@@ -37,6 +37,14 @@ const OMITTED: &[(&str, &str)] = &[
     ("presets", "launch presets are not exposed"),
     ("git_commands", "custom git commands are not exposed"),
     ("plugins", "plugin configuration is not exposed"),
+    (
+        "sidebar.harness_worktrees",
+        "sidebar presentation policy remains a local UI preference",
+    ),
+    (
+        "ui.sidebar_harness_worktree_patterns",
+        "machine-specific harness checkout paths are not exposed",
+    ),
     ("forges", "forge connections are not exposed"),
     ("editor", "editor integration is not exposed"),
     (

@@ -2357,7 +2357,8 @@ pub struct GitCommand {
 // UI/presentation (`[ui]`) settings live in the `config_ui` sibling module;
 // re-exported so `config::UiConfig` keeps working.
 pub use crate::config_ui::{
-    DetailEntry, DetailField, DetailWhen, FocusDetail, TerminalsSection, UiConfig, WorkspaceSort,
+    DetailEntry, DetailField, DetailWhen, FocusDetail, HarnessWorktrees, SidebarConfig,
+    TerminalsSection, UiConfig, WorkspaceSort,
 };
 /// Git behavior knobs for the panel's write operations (`[git]`).
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
@@ -5566,6 +5567,8 @@ pub struct Config {
     // --- sub-tables ---
     #[serde(default)]
     pub ui: UiConfig,
+    /// Harness-owned worktree presentation (`[sidebar]`).
+    pub sidebar: SidebarConfig,
     pub git: GitConfig,
     pub editor: EditorConfig,
     pub theme: ThemeConfig,
@@ -5823,6 +5826,7 @@ impl Default for Config {
             repo_roots: Vec::new(),
             repo_scan_depth: 5,
             ui: UiConfig::default(),
+            sidebar: SidebarConfig::default(),
             agents: Vec::new(),
             tools: Vec::new(),
             accounts: Vec::new(),

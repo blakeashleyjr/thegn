@@ -1,8 +1,8 @@
 //! Pure recognition of worktrees created by coding-agent harnesses.
 
-/// Default path and branch patterns for Claude Code's isolated worktrees.
+/// Default branch pattern for Claude Code's isolated worktrees. Its path
+/// rule is checked separately because the wildcard must not cross a directory.
 pub const DEFAULT_PATTERNS: &[&str] = &[
-    "path:**/.claude/worktrees/agent-*",
     "branch:worktree-agent-*",
 ];
 
@@ -12,7 +12,10 @@ pub const DEFAULT_PATTERNS: &[&str] = &[
 /// sequence and `?` matches one character. Configured patterns supplement the
 /// built-in Claude Code patterns.
 pub fn matches(path: &str, branch: &str, configured: &[String]) -> bool {
-    DEFAULT_PATTERNS
+    (path
+        .rsplit_once("/.claude/worktrees/")
+        .is_some_and(|(_, child)| child.starts_with("agent-") && !child.contains('/')))
+        || DEFAULT_PATTERNS
         .iter()
         .copied()
         .chain(configured.iter().map(String::as_str))
@@ -44,9 +47,7 @@ fn glob_matches(pattern: &str, value: &str) -> bool {
                 }
             }
             '?' => {
-                for index in 1..=value.len() {
-                    next[index] = previous[index - 1];
-                }
+                next[1..].copy_from_slice(&previous[..value.len()]);
             }
             literal => {
                 for index in 1..=value.len() {
@@ -65,8 +66,14 @@ mod tests {
 
     #[test]
     fn recognizes_claude_code_path_and_branch_patterns() {
+        assert!(matches("/repo/.claude/worktrees/agent-a8d6f", "feature", &[]));
+        assert!(!matches(
+            "/repo/.claude/worktrees/agent-a/ordinary",
+            "feature",
+            &[]
+        ));
         assert!(matches(
-            "/repo/.claude/worktrees/agent-a8d6f",
+            "/repo/ordinary",
             "worktree-agent-a8d6f",
             &[]
         ));

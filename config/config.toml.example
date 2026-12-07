@@ -239,6 +239,11 @@ sidebar_batch_group_min = 2
 # The worktree is never deleted (`wt prune` does that).
 sidebar_finished_pipeline_days = 7
 
+[sidebar]
+# Detected harness-owned worktrees: group them under one collapsed row,
+# hide them, or show them inline. Group is the default.
+harness_worktrees = "group"
+
 # Visual tuning. The focus accent recolors every thegn surface (plugins,
 # pickers, dashboard). `focus_border` frames whatever owns focus — the focused
 # pane's border ring, the active tab chip, the active worktree row, and the

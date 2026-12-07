@@ -9,6 +9,29 @@ use crate::config::{config_enum, config_warn};
 use serde::{Deserialize, Serialize};
 
 config_enum! {
+    /// Placement of detected harness-owned worktrees in the sidebar.
+    pub enum HarnessWorktrees: "harness worktrees" {
+        Group = "group", Hide = "hide", Show = "show",
+    } default = Group;
+}
+
+/// Settings for the top-level `[sidebar]` section.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct SidebarConfig {
+    /// Group detected harness worktrees, hide them, or show them inline.
+    pub harness_worktrees: HarnessWorktrees,
+}
+
+impl Default for SidebarConfig {
+    fn default() -> Self {
+        Self {
+            harness_worktrees: HarnessWorktrees::default(),
+        }
+    }
+}
+
+config_enum! {
     /// How workspaces (repos) order in the sidebar. "manual" preserves the
     /// user's persisted order (`workspaces.position`, Ctrl+Alt+↑/↓);
     /// "attention" bubbles the workspace whose worktrees are most urgent to
@@ -866,6 +889,22 @@ sidebar_group_row_limits={Other=5,"agents wip"=0}"#;
         // Unknown enum value degrades to the default with a warning.
         let cfg: UiConfig = toml::from_str("sidebar_external_worktrees = \"zzz\"").unwrap();
         assert_eq!(cfg.sidebar_external_worktrees, ExternalWorktrees::Group);
+    }
+
+    #[test]
+    fn sidebar_harness_worktrees_defaults_and_loads_each_mode() {
+        use crate::config::{Config, HarnessWorktrees};
+
+        assert_eq!(Config::default().sidebar.harness_worktrees, HarnessWorktrees::Group);
+        for (raw, expected) in [
+            ("group", HarnessWorktrees::Group),
+            ("hide", HarnessWorktrees::Hide),
+            ("show", HarnessWorktrees::Show),
+        ] {
+            let source = format!("[sidebar]\nharness_worktrees = {raw:?}\n");
+            let cfg: Config = toml::from_str(&source).unwrap();
+            assert_eq!(cfg.sidebar.harness_worktrees, expected);
+        }
     }
 
     /// An `[ui]` table serialized before `sidebar_batch_group_min` existed keeps
