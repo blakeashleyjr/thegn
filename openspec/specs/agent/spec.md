@@ -891,12 +891,21 @@ a process exit.
 
 ### Requirement: SSH headless agent runs refuse a missing remote executable
 
-Before opening a headless agent session on an SSH placement, `agent run` SHALL
-probe the configured executable through the remote login shell. If the host is
-reachable and the executable is absent, the command SHALL refuse with a
-nonzero exit status; `--json` SHALL emit an `agent_executable_missing` error
-object on stdout. An unreachable host SHALL NOT be reported as a missing
-executable.
+Before opening a headless agent session that executes on an SSH placement,
+`agent run` SHALL probe the effective launch executable through the remote
+login shell, including a selected backend or a bare harness ID. A worktree
+projected to a local mountpoint (`data = "sshfs"` or `"sync"`) executes locally
+and SHALL NOT be refused because the storage host lacks the executable. If the
+execution host is reachable and the executable is absent, the command SHALL
+refuse with a nonzero exit status; text mode SHALL show the sanitized
+diagnostic, and `--json` SHALL emit exactly one
+`agent_executable_missing` error object on stdout. An unreachable host SHALL
+NOT be reported as a missing executable.
+
+A waited JSON `agent run` SHALL emit exactly one JSON object on command
+failure, including failures while pinning the environment, opening a retry, or
+observing a session. These failures SHALL use a nonzero exit status and SHALL
+preserve a more specific refusal object when one has already been selected.
 
 #### Scenario: SSH host has no configured agent CLI
 
@@ -909,3 +918,15 @@ executable.
 
 - WHEN the SSH executable probe cannot reach the configured host
 - THEN the run does not claim that the agent executable is missing
+
+#### Scenario: SSH storage host with locally projected worktree
+
+- WHEN a waited JSON run uses an SSH environment with `data = "sshfs"` or
+  `"sync"` and the executable exists on the local host but not the storage host
+- THEN the run does not probe or refuse based on the storage host executable
+
+#### Scenario: Waited JSON observer failure
+
+- WHEN a waited JSON run opens a session but cannot attach or recover its exit
+- THEN stdout contains exactly one `agent_run_failed` object and the command
+  exits nonzero

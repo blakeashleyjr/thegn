@@ -56,6 +56,20 @@ struct ModelCredentialsRequired {
     env: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SshAgentExecutableMissing {
+    pub(crate) program: String,
+    pub(crate) env: String,
+}
+
+impl std::fmt::Display for SshAgentExecutableMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "agent run: {} not found on SSH environment {}; install it on the remote host and retry", self.program, self.env)
+    }
+}
+
+impl std::error::Error for SshAgentExecutableMissing {}
+
 impl std::fmt::Display for ModelCredentialsRequired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -362,18 +376,34 @@ fn ssh_cli_preflight_error(
     program: &str,
     env: &str,
     probe: thegn_core::placement::RuntimeProbe,
-) -> Option<String> {
-    (probe == thegn_core::placement::RuntimeProbe::Absent).then(|| {
-        format!(
-            "agent run: {} not found on SSH environment {}; install it on the remote host and retry",
-            sanitize(program),
-            sanitize(env),
-        )
+) -> Option<SshAgentExecutableMissing> {
+    (probe == thegn_core::placement::RuntimeProbe::Absent).then(|| SshAgentExecutableMissing {
+        program: sanitize(program),
+        env: sanitize(env),
     })
 }
 
-fn ssh_agent_cli_preflight_blocking(cfg: &Config, wt: &str, agent: &str) -> Option<String> {
-    let program = agent_program(cfg, agent)?;
+fn effective_agent_program(cfg: &Config, agent: &str, backend: Option<&str>) -> Option<String> {
+    let command = if let Some(backend_name) = backend {
+        let role = cfg.agents.iter().find(|role| role.name == agent)?;
+        let backend = role.backends.iter().find(|item| item.name == backend_name)?;
+        thegn_core::harness::harness(&backend.harness)?
+            .interactive_command()
+            .to_string()
+    } else {
+        thegn_core::agent_task::effective_agent(cfg, agent, None).ok()?.command
+    };
+    let program = crate::pane::agent_program_name(&command, agent);
+    safe_bare_word(&program).then_some(program)
+}
+
+fn ssh_agent_cli_preflight_blocking(
+    cfg: &Config,
+    wt: &str,
+    agent: &str,
+    backend: Option<&str>,
+) -> Option<SshAgentExecutableMissing> {
+    let program = effective_agent_program(cfg, agent, backend)?;
     let db = Db::open().ok()?;
     let repo_root = repo_root_of(&db, wt);
     let repo = repo_root.to_string_lossy();
@@ -386,7 +416,26 @@ fn ssh_agent_cli_preflight_blocking(cfg: &Config, wt: &str, agent: &str) -> Opti
     let thegn_core::placement::Placement::Ssh(_) = &env.placement else {
         return None;
     };
+    if thegn_core::projection::for_environment(&env).is_some() {
+        return None;
+    }
     ssh_cli_preflight_error(&program, &env.name, env.placement.probe_runtime(&program))
+}
+
+fn emit_wait_failure(json: bool, error: &anyhow::Error) -> Result<i32> {
+    if json {
+        crate::cmd::emit_json(&wait_failure_json(error))?;
+        Ok(crate::cmd::EXIT_ERROR)
+    } else {
+        Err(anyhow::anyhow!("{}", sanitize(&format!("{error:#}"))))
+    }
+}
+
+fn wait_failure_json(error: &anyhow::Error) -> serde_json::Value {
+    serde_json::json!({
+        "error": "agent_run_failed",
+        "message": sanitize(&format!("{error:#}")),
+    })
 }
 
 fn agent_cli_preflight_blocking(cfg: &Config, wt: &str, agent: &str) -> Option<String> {
@@ -705,12 +754,18 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         .into_owned();
     // Pin the env before provisioning, so provisioning and the open both see
     // it. Off the runtime: the stable-daemon probe blocks on its own runtime.
-    let mut pinned = {
+    let pin_result = {
         let cfg = cfg.clone();
         let wt = wt.clone();
         tokio::task::spawn_blocking(move || pin_env_blocking(&cfg, &wt, env.as_deref()))
             .await
-            .map_err(|e| anyhow::anyhow!("agent run env pin task failed: {e}"))??
+            .map_err(|e| anyhow::anyhow!("agent run env pin task failed: {e}"))
+            .and_then(|result| result)
+    };
+    let mut pinned = match pin_result {
+        Ok(pinned) => pinned,
+        Err(error) if json => return emit_wait_failure(true, &error),
+        Err(error) => return Err(error),
     };
     let target = crate::provision_gate::provider_target(cfg, &wt)?;
     if let Some((env_name, _)) = target
@@ -733,7 +788,10 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     };
     let selected_env = match pinned.clone() {
         Some(env) => env,
-        None => resolved_env_for_run(cfg, &wt).await?,
+        None => match resolved_env_for_run(cfg, &wt).await {
+            Ok(env) => env,
+            Err(error) => return emit_wait_failure(json, &error),
+        },
     };
     let mut fallback_notice: Option<(String, String, String)> = None;
     let provision = match crate::cmd::env::provision_for_headless_open(cfg, wt.clone()).await {
@@ -786,18 +844,23 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     };
     let ssh_cli_error = {
         let (cfg, wt, agent) = (cfg.clone(), wt.clone(), agent.clone());
-        tokio::task::spawn_blocking(move || ssh_agent_cli_preflight_blocking(&cfg, &wt, &agent))
-            .await
-            .unwrap_or(None)
+        let backend = backend.clone();
+        tokio::task::spawn_blocking(move || {
+            ssh_agent_cli_preflight_blocking(&cfg, &wt, &agent, backend.as_deref())
+        })
+        .await
+        .unwrap_or(None)
     };
-    if let Some(message) = ssh_cli_error {
+    if let Some(error) = ssh_cli_error {
+        let message = error.to_string();
         if json {
             crate::cmd::emit_json(&serde_json::json!({
                 "error": "agent_executable_missing",
                 "message": message,
             }))?;
+            return Ok(crate::cmd::EXIT_ERROR);
         }
-        anyhow::bail!(message);
+        return Err(error.into());
     }
     let warn = {
         let (cfg, wt, agent) = (cfg.clone(), wt.clone(), agent.clone());
@@ -881,13 +944,16 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         return Ok(crate::cmd::EXIT_OK);
     }
     let tracked_session = info.id.clone();
-    let mut observed = observe_until_exit(
+    let mut observed = match observe_until_exit(
         &client,
         &info.id,
         Duration::from_secs(timeout_secs),
         std::io::IsTerminal::is_terminal(&std::io::stderr()),
     )
-    .await?;
+    .await {
+        Ok(observed) => observed,
+        Err(error) => return emit_wait_failure(json, &error),
+    };
     // A quota response is the only failure that triggers an automatic retry.
     // Retry at most once and only on a distinct backend with known headroom;
     // operator pins are authoritative and never silently switched.
@@ -937,7 +1003,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                 thegn_core::msg::info(&format!(
                     "agent run: quota limit on backend {current}; retrying once on {next_backend}"
                 ));
-                let (retry_info, _) = crate::cmd::session::open_plain(
+                let retry_open = crate::cmd::session::open_plain(
                     cfg,
                     &client,
                     crate::cmd::session::PlainOpen {
@@ -954,16 +1020,23 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                         widen_permissions: false,
                     },
                 )
-                .await?;
+                .await;
+                let (retry_info, _) = match retry_open {
+                    Ok(opened) => opened,
+                    Err(error) => return emit_wait_failure(json, &error),
+                };
                 info = retry_info;
                 backend = Some(next_backend);
-                observed = observe_until_exit(
+                observed = match observe_until_exit(
                     &client,
                     &info.id,
                     Duration::from_secs(timeout_secs),
                     std::io::IsTerminal::is_terminal(&std::io::stderr()),
                 )
-                .await?;
+                .await {
+                    Ok(observed) => observed,
+                    Err(error) => return emit_wait_failure(json, &error),
+                };
             }
         }
     }
@@ -1780,7 +1853,8 @@ mod tests {
         CliCheck, DEFAULT_TIMEOUT_SECS, EnvChoice, PIPELINE_ENV, PROGRESS_EVERY, TAIL_BYTES,
         TAIL_LINES, TailRing, TrackedClose, WaitStatus, agent_program, cli_check_argv,
         cli_check_outcome, cli_missing_warning, close_result, close_tracked_row, env_choice,
-        exit_hint, fallback_json, local_fallback_env, model_credentials_required,
+        effective_agent_program, emit_wait_failure, exit_hint, fallback_json, local_fallback_env,
+        model_credentials_required, wait_failure_json,
         other_live_sessions, output_tail, pin_env_for_run, process_exit_code, progress_line,
         pull_result, should_stop_after_run, ssh_cli_preflight_error, stop_result, strip_ansi,
         tail_lines, tracked_exit_status,
@@ -2195,7 +2269,11 @@ mod tests {
 
         let missing = ssh_cli_preflight_error("codex", "devvm-arm", RuntimeProbe::Absent)
             .expect("an absent remote agent CLI must refuse the launch");
-        assert!(missing.contains("codex not found on SSH environment devvm-arm"));
+        assert!(
+            missing
+                .to_string()
+                .contains("codex not found on SSH environment devvm-arm")
+        );
         assert_eq!(
             ssh_cli_preflight_error("codex", "devvm-arm", RuntimeProbe::Present),
             None
@@ -2203,6 +2281,39 @@ mod tests {
         assert_eq!(
             ssh_cli_preflight_error("codex", "devvm-arm", RuntimeProbe::Unreachable),
             None
+        );
+    }
+
+    #[test]
+    fn ssh_preflight_uses_selected_backend_and_bare_harness_command() {
+        let cfg: Config = toml::from_str(
+            "[[agents]]\nname = 'worker'\ncommand = 'codex'\n\
+             [[agents.backends]]\nname = 'claude-seat'\nharness = 'claude'\n",
+        )
+        .expect("config parses");
+        assert_eq!(
+            effective_agent_program(&cfg, "worker", None).as_deref(),
+            Some("codex")
+        );
+        assert_eq!(
+            effective_agent_program(&cfg, "worker", Some("claude-seat")).as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            effective_agent_program(&Config::default(), "codex", None).as_deref(),
+            Some("codex")
+        );
+    }
+
+    #[test]
+    fn waited_json_command_failures_have_one_result_error_object() {
+        let error = anyhow::anyhow!("attach stream failed");
+        let value = wait_failure_json(&error);
+        assert_eq!(value["error"], "agent_run_failed");
+        assert_eq!(value["message"], "attach stream failed");
+        assert_eq!(
+            emit_wait_failure(false, &error).unwrap_err().to_string(),
+            "attach stream failed"
         );
     }
 

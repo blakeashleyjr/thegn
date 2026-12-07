@@ -880,10 +880,15 @@ the agent exits; both require `--wait`. `--json` emits the run/session result
 as JSON. See [[environments]] for remote sandbox behavior and
 [[agent-integrations]] for backend selection.
 
-For an SSH environment, `agent run` checks the configured agent executable on
-the remote host before opening a session. If the host is reachable but the
-executable is missing, the run fails with a nonzero status; `--json` returns an
-`agent_executable_missing` error object.
+For an SSH environment where the agent executes remotely, `agent run` checks
+the effective launch executable on the remote host before opening a session.
+The check follows a selected backend and supports bare harness IDs. A reachable
+host without that executable produces a sanitized diagnostic and a nonzero
+status; `--json` returns one `agent_executable_missing` error object. When
+`data = "sshfs"` or `"sync"` projects the worktree to a local mountpoint, the
+agent executes locally and the storage host is not checked for the executable.
+An unreachable SSH host is not reported as a missing executable. A waited JSON
+run also emits one `agent_run_failed` object if session observation fails.
 
 For a run started without `--wait`, inspect it later with exactly one target:
 

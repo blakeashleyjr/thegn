@@ -1152,6 +1152,9 @@ fn user_error_message(error: &anyhow::Error) -> String {
     if error.downcast_ref::<crate::merge_ops::ClearKeptClaimed>().is_some() {
         return "The merge queue kept rows claimed by an active drain. Clear again after the drain finishes.".to_string();
     }
+    if let Some(error) = error.downcast_ref::<crate::cmd::agent_spawn::SshAgentExecutableMissing>() {
+        return error.to_string();
+    }
     "The command could not complete. Check the command options and current daemon state, then retry."
         .to_string()
 }
@@ -1244,6 +1247,17 @@ mod user_error_tests {
         assert!(message.contains("Check the command options"));
         assert!(!message.contains("unknown configured agent"));
         assert!(!message.contains("/private/worktree"));
+    }
+
+    #[test]
+    fn missing_ssh_agent_executable_keeps_its_sanitized_text_diagnostic() {
+        let error = crate::cmd::agent_spawn::SshAgentExecutableMissing {
+            program: "codex".into(),
+            env: "devvm-arm".into(),
+        };
+        let message = user_error_message(&anyhow::Error::new(error));
+        assert!(message.contains("codex not found on SSH environment devvm-arm"));
+        assert!(message.contains("install it on the remote host"));
     }
 }
 
