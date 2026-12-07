@@ -447,6 +447,8 @@ Board overlay. The board SHALL group records by configured pipeline stage and
 SHALL retain unconfigured and unstaged records. At wide widths it SHALL present
 stage columns; at narrow widths it SHALL present an equivalent stacked layout.
 Configured stages with no current record SHALL remain visible.
+Adjacent stage labels SHALL be separated by at least one cell or a separator
+glyph; labels that do not fit SHALL be truncated with an ellipsis.
 
 Rows SHALL expose the dispatch identity and bounded operational facts available
 from the roster and configuration, including status, stalled state, agent,
@@ -472,6 +474,13 @@ MUST NOT advance a stage or enforce a concurrency policy.
 
 - **WHEN** a configured stage has no current dispatch
 - **THEN** the stage remains represented with an empty-state treatment
+
+#### Scenario: Stage labels remain distinct at every column width
+
+- **WHEN** stage columns are rendered with labels longer than their available
+  width
+- **THEN** each label is separated from its neighbor and truncates with an
+  ellipsis instead of colliding
 
 ### Requirement: Board activation uses the shared worktree path
 

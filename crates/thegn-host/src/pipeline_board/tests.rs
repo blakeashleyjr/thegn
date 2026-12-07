@@ -158,6 +158,44 @@ fn the_rail_the_body_and_the_legend_are_all_drawn() {
 }
 
 #[test]
+fn stage_rail_golden_frames_separate_long_labels_at_narrow_and_wide_widths() {
+    let mut cfg = config();
+    cfg.pipeline.stages = vec![
+        stage("architectural-design", Some("implementation-coding")),
+        stage("implementation-coding", Some("independent-review")),
+        stage("independent-review", None),
+    ];
+    let r = roster(vec![]);
+    let h = hist();
+    let gl = crate::caps::active_glyphs();
+
+    // The 80-column frame leaves each stage 24 cells: long labels must end in
+    // an ellipsis, with the separator still present after the load.
+    let narrow_screen = Rect::full(80, 24);
+    let narrow = PipelineBoard::open(&r, &cfg, &ctx_at(&h, narrow_screen));
+    let narrow_frame = render_text(&narrow, 80, 24);
+    assert!(narrow_frame.contains(gl.ellipsis), "no truncation: {narrow_frame}");
+    assert!(
+        narrow_frame.contains(&format!("0/2{}", gl.box_v)),
+        "stage boundary is not marked after its load: {narrow_frame}"
+    );
+    for prefix in ["architectural", "implementation", "independent"] {
+        assert!(narrow_frame.contains(prefix), "{prefix} missing: {narrow_frame}");
+    }
+
+    // At a wide width the labels fit in full, and each neighboring pair has
+    // an explicit separator in the actual rendered frame.
+    let wide_screen = Rect::full(160, 40);
+    let wide = PipelineBoard::open(&r, &cfg, &ctx_at(&h, wide_screen));
+    let wide_frame = render_text(&wide, 160, 40);
+    let rail = format!(
+        "architectural-design 0/2{}implementation-coding 0/2{}independent-review 0/2",
+        gl.box_v, gl.box_v,
+    );
+    assert!(wide_frame.contains(&rail), "unexpected stage rail: {wide_frame}");
+}
+
+#[test]
 fn a_configured_but_empty_stage_is_still_a_visible_column() {
     let (b, _h) = open_on(Rect::full(140, 40), &roster(vec![]));
     assert_eq!(b.board.columns.len(), 3);
