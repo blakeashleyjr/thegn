@@ -1377,8 +1377,8 @@ impl VercelSelectedRunner {
         let mut timed_out = false;
         let mut cancelled = false;
         let mut fenced = false;
-        match self.provider.api().logs(&session, &command).await {
-            Ok(mut logs) => {
+        match tokio::time::timeout_at(until, self.provider.api().logs(&session, &command)).await {
+            Ok(Ok(mut logs)) => {
                 let mut beat = tokio::time::interval_at(
                     tokio::time::Instant::now() + self.options.lease_heartbeat,
                     self.options.lease_heartbeat,
@@ -1442,7 +1442,10 @@ impl VercelSelectedRunner {
                     }
                 }
             }
-            Err(error) => record.error = Some(format!("cannot follow the logs: {error:#}")),
+            Ok(Err(error)) => {
+                record.error = Some(format!("cannot follow the logs: {error:#}"));
+            }
+            Err(_) => timed_out = true,
         }
         let stream_truncated = exit.is_none();
         // The stream ended without an exit (a dropped connection or an early

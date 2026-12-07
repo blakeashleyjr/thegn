@@ -38,8 +38,10 @@ token, agent home and model credentials MUST NOT enter the sandbox.
 #### Scenario: A dropped log stream resumes exit polling and marks output truncated
 
 - **WHEN** the log stream ends before it reports the command's exit
-- **THEN** the runner polls the command until its exit or deadline, kills it if
-  the deadline passes, and marks the receipt's output as truncated
+- **THEN** the runner polls the command until its exit or deadline, tolerates up
+  to two consecutive exit-poll failures, and reports an indeterminate outcome
+  after the third consecutive failure; it kills the command if the deadline
+  passes and marks the receipt's output as truncated
 
 #### Scenario: A failed sandbox create or upload leaves no orphan
 

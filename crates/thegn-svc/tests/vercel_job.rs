@@ -807,6 +807,51 @@ async fn vercel_exec_timeout_kills_command() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vercel_exec_log_open_timeout_kills_command() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let fs = Arc::new(Mutex::new(State::default()));
+    let base = router(fs, script(Vec::new()), b"built");
+    let mock = Mock::start(move |req| {
+        if req.method == "GET" && req.path().ends_with("/cmd/cmd_1/logs") {
+            // Withhold the response headers past the attempt deadline.
+            thread::sleep(Duration::from_secs(8));
+        }
+        base(req)
+    });
+    let (_dir, store) = store();
+    let runner = runner(&mock, store.clone());
+    let content = content();
+
+    let receipt = tokio::time::timeout(
+        Duration::from_secs(5),
+        runner.run(
+            Recipe::CargoBuild,
+            &content.digest().unwrap(),
+            &content,
+            Duration::from_secs(1),
+        ),
+    )
+    .await
+    .expect("opening the log stream must respect the attempt deadline")
+    .unwrap();
+
+    assert_eq!(receipt.completion, SelectedCompletion::TimedOut);
+    assert_eq!(receipt.cleanup, Cleanup::Done);
+    let kill = mock
+        .requests()
+        .into_iter()
+        .find(|req| req.method == "POST" && req.path().ends_with("/cmd/cmd_1/kill"))
+        .expect("the command was killed");
+    assert_eq!(kill.json()["signal"], serde_json::json!(9));
+    assert_eq!(mock.count("DELETE", &receipt.sandbox), 1);
+    let record = store.read(1).unwrap().unwrap();
+    assert_eq!(record.state, AttemptState::TimedOut);
+    assert_eq!(record.cleanup, Cleanup::Done);
+    assert!(record.sandbox_deleted);
+    mock.assert_custody();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vercel_create_5xx_no_orphan() {
     let _state = thegn_core::testenv::IsolatedState::new();
     let (mock, fs) = start(Script {
@@ -828,8 +873,17 @@ async fn vercel_create_5xx_no_orphan() {
         .unwrap_err();
 
     assert!(matches!(refusal, RunnerRefusal::NotStarted(_)));
+    let sandbox = mock
+        .requests()
+        .into_iter()
+        .find(|req| req.method == "POST" && req.path() == "/v3/sandboxes")
+        .expect("sandbox creation was attempted")
+        .json()["name"]
+        .as_str()
+        .expect("the create request names its sandbox")
+        .to_owned();
     assert!(fs.lock().unwrap().deleted, "the ambiguous create was deleted");
-    assert_eq!(mock.count("DELETE", ""), 1);
+    assert_eq!(mock.count("DELETE", &sandbox), 1);
     assert_eq!(mock.count("POST", "/cmd"), 0);
     let record = store.read(1).unwrap().unwrap();
     assert_eq!(record.state, AttemptState::Rejected);
@@ -859,12 +913,21 @@ async fn vercel_upload_failure_rolls_back_sandbox() {
         .unwrap_err();
 
     assert!(matches!(refusal, RunnerRefusal::NotStarted(_)));
+    let sandbox = mock
+        .requests()
+        .into_iter()
+        .find(|req| req.method == "POST" && req.path() == "/v3/sandboxes")
+        .expect("sandbox creation was attempted")
+        .json()["name"]
+        .as_str()
+        .expect("the create request names its sandbox")
+        .to_owned();
     assert!(
         fs.lock().unwrap().deleted,
         "the partially provisioned sandbox was deleted"
     );
     assert!(mock.count("POST", "/fs/write") >= 1);
-    assert_eq!(mock.count("DELETE", ""), 1);
+    assert_eq!(mock.count("DELETE", &sandbox), 1);
     assert_eq!(mock.count("POST", "/cmd"), 0);
     let record = store.read(1).unwrap().unwrap();
     assert_eq!(record.state, AttemptState::Rejected);
@@ -921,6 +984,8 @@ async fn vercel_exec_stream_drop_reports_truncation() {
     assert_eq!(mock.count("POST", "/cmd/cmd_1/kill"), 0);
     let record = store.read(1).unwrap().unwrap();
     assert_eq!(record.state, AttemptState::Finished);
+    assert_eq!(record.cleanup, Cleanup::Done);
+    assert_eq!(mock.count("DELETE", &receipt.sandbox), 1);
     mock.assert_custody();
 }
 
