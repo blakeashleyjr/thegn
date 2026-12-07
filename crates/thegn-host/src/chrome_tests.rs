@@ -2224,7 +2224,9 @@ fn tab_strip_keeps_long_agent_titles_and_active_chip_visible() {
     let mut surface = Surface::new(narrow.cols, narrow.rows);
     draw_center_tabs(&mut surface, narrow, &model);
     let chips = strip_chip_layout(&model, narrow);
-    assert!(chips.iter().any(|chip| chip.text == "‹1" || chip.text == "1›"));
+    assert!(chips
+        .iter()
+        .any(|chip| chip.text == "+1" && chip.overflow_target == Some(0)));
     let active = chips
         .iter()
         .find(|chip| chip.tab_index == Some(model.active_tab))
