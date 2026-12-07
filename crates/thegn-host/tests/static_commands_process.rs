@@ -5,7 +5,6 @@ use static_cli_support::{Fixture, Output, success};
 use std::fs;
 use std::path::Path;
 use thegn_core::capability::{CATALOG, Surface, scope_of};
-use thegn_core::db::Db;
 use thegn_core::store::WorkspaceStore;
 
 const STATIC: &[&[&str]] = &[
@@ -382,32 +381,90 @@ fn configured_get_still_loads_file_and_runs_legacy_profile_startup() {
 #[test]
 fn wt_list_json_schema() {
     let mut fixture = Fixture::new();
-    let worktree = fixture.path("worktree");
-    fs::write(&worktree, b"placeholder, not a checkout\n").unwrap();
+    let repo = fixture.path("repo");
+    fs::create_dir(&repo).unwrap();
+    let init = thegn_core::util::git_cmd(&repo)
+        .args(["init", "--quiet"])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "git init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    fs::write(repo.join("README"), "fixture\n").unwrap();
+    let commit = thegn_core::util::git_cmd(&repo)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "add",
+            "README",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        commit.status.success(),
+        "git add failed: {}",
+        String::from_utf8_lossy(&commit.stderr)
+    );
+    let commit = thegn_core::util::git_cmd(&repo)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "fixture",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        commit.status.success(),
+        "git commit failed: {}",
+        String::from_utf8_lossy(&commit.stderr)
+    );
+    let config = fixture.path("wt.toml");
+    fs::write(&config, "[update]\ncheck = false\n").unwrap();
 
-    // Model a newly registered worktree whose checkout is temporarily absent.
-    // `put_worktree` assigns the same non-zero creation timestamp as `wt new`.
-    let db = Db::open_at(&fixture.path("state/thegn/thegn.db")).unwrap();
-    db.put_worktree(
-        "repo",
-        "",
-        worktree.to_str().unwrap(),
-        "feature",
-        None,
-        None,
-    )
-    .unwrap();
-    drop(db);
+    let git_path = thegn_core::util::which_path("git").expect("git on test PATH");
+    let git_dir = Path::new(&git_path).parent().unwrap();
+    let mut create = fixture.command(
+        &fixture.binary(),
+        &["wt", "new", "schema-probe", "--repo"],
+        Some(&config),
+        false,
+    );
+    create.arg(&repo).env("PATH", git_dir);
+    let created = fixture.run_command(create);
+    success(&created);
+    let checkout = Path::new(created.stdout.trim());
+    assert!(
+        checkout.join(".git").exists(),
+        "wt new must create a live checkout"
+    );
 
-    let output = fixture.run(&["wt", "list", "--json"], None, false);
+    let mut list = fixture.command(
+        &fixture.binary(),
+        &["wt", "list", "--json"],
+        Some(&config),
+        false,
+    );
+    list.env("PATH", git_dir);
+    let output = fixture.run_command(list);
     success(&output);
     let rows: Vec<serde_json::Value> = serde_json::from_str(&output.stdout).unwrap();
-    assert_eq!(rows.len(), 1);
-    let row = rows[0].as_object().unwrap();
-    let mut keys: Vec<_> = row.keys().map(String::as_str).collect();
-    keys.sort_unstable();
+    let row = rows
+        .iter()
+        .find(|row| row["path"] == checkout.to_string_lossy().as_ref())
+        .expect("new checkout must appear in wt list --json")
+        .as_object()
+        .unwrap();
     assert_eq!(
-        keys,
+        row.keys().map(String::as_str).collect::<Vec<_>>(),
         [
             "agent",
             "ahead",
@@ -459,7 +516,9 @@ fn env_list_json_schema() {
 #[test]
 fn doctor_json_schema() {
     let mut fixture = Fixture::new();
-    let output = fixture.run(&["doctor", "--json"], None, false);
+    let config = fixture.path("doctor.toml");
+    fs::write(&config, "[update]\ncheck = false\n").unwrap();
+    let output = fixture.run(&["doctor", "--json"], Some(&config), false);
     success(&output);
     let report: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
     let report = report.as_object().unwrap();
@@ -513,9 +572,9 @@ fn doctor_json_schema() {
             "remote_live",
             "remote_sandbox",
             "replay",
+            "resident_bridge",
             "resolved",
             "resolved_with_probe",
-            "resident_bridge",
             "runtime_exposure",
             "sandbox",
             "share_teardowns",
@@ -610,6 +669,27 @@ fn doctor_json_schema() {
     }
     assert!(report["update"].is_null() || report["update"].is_object());
     assert!(report["probe"].is_null() || report["probe"].is_object());
+    assert_eq!(report["replay"]["enabled"].is_boolean(), true);
+    assert_eq!(report["replay"]["max_bytes_per_pane"].is_number(), true);
+    assert_eq!(report["replay"]["max_duration_secs"].is_number(), true);
+    assert_eq!(report["replay"]["persist"].is_boolean(), true);
+    for caps in [
+        &report["detected"],
+        &report["resolved"],
+        &report["resolved_with_probe"],
+    ] {
+        for key in ["color", "glyphs", "undercurl"] {
+            assert!(caps[key].is_string(), "{key} must be a string");
+        }
+    }
+    assert!(report["agents"].as_array().unwrap().iter().all(|row| {
+        row["name"].is_string()
+            && (row["error"].is_string()
+                || (row["harness"].is_string()
+                    && row["model"].is_string()
+                    && row["env_keys"].is_array()
+                    && row["permissions"].is_array()))
+    }));
     fixture.close();
 }
 
@@ -617,12 +697,16 @@ fn doctor_json_schema() {
 fn json_has_no_ansi_or_color() {
     let mut fixture = Fixture::new();
     let env_config = fixture.path("envs.toml");
-    fs::write(&env_config, "[env.dev]\nplacement = \"local\"\n").unwrap();
+    fs::write(
+        &env_config,
+        "[update]\ncheck = false\n\n[env.dev]\nplacement = \"local\"\n",
+    )
+    .unwrap();
 
     for (args, config) in [
         (&["wt", "list", "--json"][..], None),
         (&["env", "list", "--json"][..], Some(env_config.as_path())),
-        (&["doctor", "--json"][..], None),
+        (&["doctor", "--json"][..], Some(env_config.as_path())),
     ] {
         let output = fixture.run(args, config, false);
         success(&output);
