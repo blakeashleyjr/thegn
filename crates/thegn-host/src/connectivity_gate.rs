@@ -119,31 +119,41 @@ mod tests {
         let mut offline_edges = 0;
         let mut online_edges = 0;
 
-        for (now_ms, success) in [
-            (10, false),
-            (20, false),
-            (30, true),
-            (40, false),
-            (50, false),
-            (60, false),
-            (70, false),
-        ] {
-            let edge = if success {
-                state.report_success(now_ms)
-            } else {
-                state.report_failure(now_ms)
-            };
-            match edge {
-                Some(Connectivity::Offline) => offline_edges += 1,
-                Some(Connectivity::Online) => online_edges += 1,
-                _ => {}
-            }
-        }
+        assert_eq!(state.report_failure(10), None);
+        assert_eq!(state.state(), Connectivity::Unknown);
+        assert!(!should_skip_refresh(&RefreshKind::Pr, state.state()));
+
+        assert_eq!(state.report_failure(20), None);
+        assert_eq!(state.state(), Connectivity::Unknown);
+        assert!(!should_skip_refresh(&RefreshKind::Pr, state.state()));
+
+        let edge = state.report_success(30);
+        assert_eq!(edge, Some(Connectivity::Online));
+        online_edges += 1;
+        assert_eq!(state.state(), Connectivity::Online);
+        assert!(!should_skip_refresh(&RefreshKind::Pr, state.state()));
+
+        assert_eq!(state.report_failure(40), None);
+        assert_eq!(state.state(), Connectivity::Online);
+        assert!(!should_skip_refresh(&RefreshKind::Pr, state.state()));
+
+        assert_eq!(state.report_failure(50), None);
+        assert_eq!(state.state(), Connectivity::Online);
+        assert!(!should_skip_refresh(&RefreshKind::Pr, state.state()));
+
+        let edge = state.report_failure(60);
+        assert_eq!(edge, Some(Connectivity::Offline));
+        offline_edges += 1;
+        assert_eq!(state.state(), Connectivity::Offline);
+        assert!(should_skip_refresh(&RefreshKind::Pr, state.state()));
+
+        assert_eq!(state.report_failure(70), None);
+        assert_eq!(state.state(), Connectivity::Offline);
+        assert!(should_skip_refresh(&RefreshKind::Pr, state.state()));
 
         assert_eq!(state.state(), Connectivity::Offline);
         assert_eq!(offline_edges, 1);
         assert_eq!(online_edges, 1);
-        assert!(should_skip_refresh(&RefreshKind::Pr, state.state()));
     }
 
     fn boxed_ci_detail() -> RefreshKind {

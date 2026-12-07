@@ -159,9 +159,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");
         let expected = sample("boot-a");
+        let previous = sample("boot-previous");
 
         {
             let db = Db::open_at(&path).unwrap();
+            db.put_remote_health("sx/s1", 1200, &previous, Some("running"))
+                .unwrap();
             db.put_remote_health("sx/s1", 1234, &expected, Some("running"))
                 .unwrap();
         }
@@ -170,7 +173,7 @@ mod tests {
         let row = db.remote_health("sx/s1").unwrap().unwrap();
         assert_eq!(row.sampled_at_ms, 1234);
         assert_eq!(row.sample, Some(expected));
-        assert_eq!(row.prev_sample, None);
+        assert_eq!(row.prev_sample, Some(previous));
         assert_eq!(row.provider_state.as_deref(), Some("running"));
     }
 

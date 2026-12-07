@@ -630,6 +630,8 @@ impl HealthCache {
         let entry = map.entry(key.to_string()).or_default();
         entry.sample = None;
         entry.taken_ms = taken_ms;
+        entry.warning = None;
+        entry.lifetime_left_secs = None;
         entry.error = Some(error);
     }
 
