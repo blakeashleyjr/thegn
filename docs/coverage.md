@@ -39,6 +39,23 @@ instrumentation).
 To widen the gate, drop a module out of `cov_ignore` and bring its unit tests up
 to 95% first.
 
+## Where regression tests live
+
+Put a bug regression next to the affected behavior: Rust unit tests are in
+`crates/<crate>/src/` (inline or in sibling `*_tests.rs` files), and crate
+integration tests are in `crates/<crate>/tests/`. Repo-level shell and Python
+checks live in `test/`. Every bug fix needs a test that fails without the fix;
+when an existing test exposed it, name that test in the commit message. See
+the [development reference](../DEVELOPMENT.md#regression-tests) for a worked
+example.
+
+For UI behavior, Muse supplies the PTY harness: specs in `test/muse/specs/`
+drive the app and can assert stable screen text, while the golden frame
+baselines live in `test/muse/snapshots/`. Read the
+[Muse guide](testing-with-muse.md) for the spec assertions, frame snapshots,
+and baseline review workflow. These end-to-end snapshots complement unit
+tests; they are not part of the 95% `thegn-core` line-coverage calculation.
+
 ## Tiers
 
 | Stage          | What runs                                                                               | Where            |

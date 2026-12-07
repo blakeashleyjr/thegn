@@ -266,6 +266,37 @@ while iterating:
 - `just test`, `just coverage`, `just ci` are **pre-push / pre-PR gates, not
   per-edit commands.** Let the pre-push hook be the thing that runs them.
 
+### Regression tests
+
+Every bug fix ships with a regression test that fails without the fix. First
+make the test reproduce the reported failure against the old behavior, then
+make the smallest fix that makes it pass. For example, if a parser accepts a
+malformed input, add a test beside that parser which feeds the malformed input
+and asserts it is rejected; confirm the assertion fails before changing the
+parser, then keep it passing with the fix. If an existing test already
+reproduced the bug, use it and name that test in the commit message.
+
+Rust unit tests usually live beside the code in `crates/<crate>/src/`, either
+in a `#[cfg(test)]` module or a sibling `*_tests.rs` file. Crate-level
+integration tests live in `crates/<crate>/tests/`; shell and Python harnesses
+live in `test/`. For rendered UI behavior, `test/muse/specs/` drives the app
+through a real PTY, and `test/muse/snapshots/` stores its golden text or styled
+frames. The [Muse guide](docs/testing-with-muse.md) documents its assertions,
+session commands, and how to review intentional baseline changes.
+
+For example, a fix caught by `parser::rejects_malformed_input` can use this
+commit title and body:
+
+```text
+fix(parser): reject malformed input
+
+Regression test: parser::rejects_malformed_input
+```
+
+The test name in the body identifies the regression test shipped with the
+fix. Keep the test near the behavior it protects and run the narrow crate/test
+filter described above when the machine permits.
+
 The dev shell also **caps `CARGO_BUILD_JOBS`** (leaves ~2 cores free) and wires
 **sccache** (`RUSTC_WRAPPER`, `CARGO_INCREMENTAL=0`) so cold worktrees / branch
 switches reuse compiled crates instead of rebuilding from scratch.
