@@ -1540,8 +1540,10 @@ fn precedence_default_file_env_flag() {
 
 #[test]
 fn resolve_precedence_matrix() {
-    // Pairwise checks for the four layers used by Config::load_layered:
-    // defaults < file < environment < --set.
+    // Pairwise checks for the preference cascade handled by Config::load_layered:
+    // defaults < file < environment < --set. Repo hints, worktree selection,
+    // and named-environment sandbox overlays have separate execution-resolver
+    // coverage below.
     let cases = [
         ("default/file", Some("file/"), None, None, "file/"),
         ("default/env", None, Some("env/"), None, "env/"),
@@ -1568,6 +1570,61 @@ fn resolve_precedence_matrix() {
         let config = Config::load_layered(&env, &flags, Some(file.clone()));
         assert_eq!(config.branch_prefix, expected, "layer pair {pair}");
     }
+}
+
+#[test]
+fn resolve_execution_env_repo_hint_worktree_pin_and_named_overlay() {
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(repo.path().join(".thegn.toml"), "env = \"repo\"\n").unwrap();
+    let config: Config = toml::from_str(
+        r#"
+        [sandbox]
+        network = "host"
+        default_env = "global"
+
+        [env.global.sandbox]
+        profile = "standard"
+
+        [env.repo.sandbox]
+        network = "none"
+
+        [env.worktree.sandbox]
+        network = "host"
+        profile = "sealed"
+        "#,
+    )
+    .unwrap();
+    let loc = crate::remote::GitLoc::Local(repo.path().to_path_buf());
+    let approvals = crate::config_resolve::Approvals::deny_all();
+
+    let (repo_selected, _) = config.resolve_env_with(
+        repo.path(),
+        &loc,
+        repo.path(),
+        &crate::sandbox_pin::EnvSelection::none(),
+        &approvals,
+    );
+    assert_eq!(
+        repo_selected.name, "repo",
+        "repo hint overrides global default"
+    );
+    assert_eq!(repo_selected.sandbox.network, Network::None);
+
+    let worktree_pin = crate::sandbox_pin::EnvSelection::named("worktree");
+    let (worktree_selected, _) =
+        config.resolve_env_with(repo.path(), &loc, repo.path(), &worktree_pin, &approvals);
+    assert_eq!(
+        worktree_selected.name, "worktree",
+        "worktree pin overrides repo hint"
+    );
+    assert_eq!(worktree_selected.sandbox.network, Network::Host);
+    assert_eq!(worktree_selected.sandbox.profile, SandboxProfile::Sealed);
+
+    let pinned_profile = worktree_pin.with_profile(SandboxProfile::Open);
+    let (profile_selected, _) =
+        config.resolve_env_with(repo.path(), &loc, repo.path(), &pinned_profile, &approvals);
+    assert_eq!(profile_selected.sandbox.profile, SandboxProfile::Open);
+    assert_eq!(profile_selected.sandbox.network, Network::Host);
 }
 
 #[test]
