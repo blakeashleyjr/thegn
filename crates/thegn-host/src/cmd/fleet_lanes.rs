@@ -4,7 +4,9 @@ use anyhow::{Context, Result};
 use std::path::PathBuf;
 use thegn_core::db::{Db, LaneRow, NewLane};
 use thegn_core::outln;
+use thegn_core::lane_status::{StatusLane, StatusReport, lane_status};
 use thegn_core::pipeline_report::display_cell;
+use unicode_width::UnicodeWidthStr;
 
 #[derive(clap::Subcommand, Clone)]
 pub enum Action {
@@ -34,6 +36,14 @@ pub enum Action {
     /// Show one durable lane attempt.
     Show {
         id: i64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Summarize durable lane state and available projections.
+    Status {
+        /// Restrict the report to one queue.
+        #[arg(long)]
+        queue: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -77,6 +87,7 @@ pub fn run(action: Action) -> Result<()> {
         ),
         Action::List { queue, json } => list(queue.as_deref(), json),
         Action::Show { id, json } => show(id, json),
+        Action::Status { queue, json } => status(queue.as_deref(), json),
     }
 }
 
@@ -155,6 +166,82 @@ fn show(id: i64, json: bool) -> Result<()> {
     Ok(())
 }
 
+fn status(queue: Option<&str>, json: bool) -> Result<()> {
+    let rows = Db::open()?.lanes(queue)?;
+    let report = lane_status(&rows, thegn_core::util::now_ms());
+    if json {
+        return super::emit_json(&report);
+    }
+    outln!("{}", render_status(&report));
+    Ok(())
+}
+
+fn render_status(report: &StatusReport) -> String {
+    let mut lines = vec![format!(
+        "Lanes: queued {} | running {} | done {} | failed {} | rejected {} | interrupted {}",
+        report.counts.queued,
+        report.counts.running,
+        report.counts.done,
+        report.counts.failed,
+        report.counts.rejected,
+        report.counts.interrupted
+    )];
+    lines.push(
+        "ID     STATE      ISSUE                  MODEL>REVIEWER          AHEAD VERDICT    VERIFY     LANDED REPORT"
+            .into(),
+    );
+    lines.extend(report.lanes.iter().map(render_status_lane));
+    lines
+        .into_iter()
+        .map(|line| fit_status_line(&line, 120))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn render_status_lane(lane: &StatusLane) -> String {
+    let model = lane.model.as_deref().unwrap_or("-");
+    let reviewer = lane.reviewer.as_deref().unwrap_or("-");
+    let optional = |value: Option<&str>| value.map(display_cell).unwrap_or_else(|| "-".into());
+    let landed = lane
+        .landed
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "-".into());
+    format!(
+        "#{:<5} {:<10} {:<22} {:<23} {:<5} {:<10} {:<10} {:<6} {}",
+        lane.id,
+        display_cell(&lane.state),
+        display_cell(&lane.issue),
+        format!("{}>{}", display_cell(model), display_cell(reviewer)),
+        lane.commits_ahead
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "-".into()),
+        optional(lane.verdict.as_deref()),
+        optional(lane.verify.as_deref()),
+        landed,
+        optional(lane.report_line.as_deref())
+    )
+}
+
+fn fit_status_line(line: &str, width: usize) -> String {
+    if UnicodeWidthStr::width(line) <= width {
+        return line.to_owned();
+    }
+    let suffix = "…";
+    let limit = width.saturating_sub(UnicodeWidthStr::width(suffix));
+    let mut fitted = String::new();
+    let mut columns = 0;
+    for character in line.chars() {
+        let character_width = UnicodeWidthStr::width(character.to_string().as_str());
+        if columns + character_width > limit {
+            break;
+        }
+        fitted.push(character);
+        columns += character_width;
+    }
+    fitted.push_str(suffix);
+    fitted
+}
+
 fn render_row(row: &LaneRow) {
     outln!("{}", render_row_text(row));
 }
@@ -184,9 +271,11 @@ fn render_row_text(row: &LaneRow) -> String {
 #[cfg(test)]
 mod tests {
     use super::{enqueue, resolve_brief_file};
-    use super::{parse_spec, render_row_text};
+    use super::{fit_status_line, parse_spec, render_row_text, render_status};
     use clap::Parser;
     use thegn_core::db::{Db, LaneRow};
+    use thegn_core::lane_status::lane_status;
+    use unicode_width::UnicodeWidthStr;
 
     #[test]
     fn parses_lane_issue_and_optional_model_reviewer_base() {
@@ -226,6 +315,7 @@ mod tests {
             vec!["thegn", "fleet", "lanes", "add", "THE-123:coder"],
             vec!["thegn", "fleet", "lanes", "list", "--json"],
             vec!["thegn", "fleet", "lanes", "show", "17", "--json"],
+            vec!["thegn", "fleet", "lanes", "status", "--queue", "default"],
         ] {
             crate::Cli::try_parse_from(args).expect("lane CLI form parses");
         }
@@ -280,5 +370,34 @@ mod tests {
     fn a_directory_is_not_a_valid_brief_file() {
         let temp = tempfile::tempdir().unwrap();
         assert!(resolve_brief_file(temp.path()).is_err());
+    }
+
+    #[test]
+    fn human_status_lines_stay_within_120_columns_for_long_ids_and_notes() {
+        let row = LaneRow {
+            id: i64::MAX,
+            queue: "default".into(),
+            issue: "THE-2973".into(),
+            model: Some("coder".into()),
+            reviewer: Some("reviewer".into()),
+            base: None,
+            worktree: None,
+            branch: None,
+            state: "running".into(),
+            dispatch_id: None,
+            pgid: None,
+            started_ms: None,
+            ended_ms: None,
+            attempt: 0,
+            brief_path: None,
+            priority: 0,
+            created_ms: 1,
+        };
+        let mut report = lane_status(&[row], 1);
+        report.lanes[0].issue = "issue-name-that-is-far-too-long-to-fit-in-a-terminal-column".into();
+        report.lanes[0].report_line = Some("long report note ".repeat(30));
+        let output = render_status(&report);
+        assert!(output.lines().all(|line| UnicodeWidthStr::width(line) <= 120));
+        assert!(UnicodeWidthStr::width(&fit_status_line(&"界".repeat(200), 120)) <= 120);
     }
 }

@@ -1606,6 +1606,18 @@
       "summary": "WS06 ladder scaffold: the D5 order, the evidence tags, the claim register and the verified() rule; later WS06 items attach their deltas here."
     },
     {
+      "change": "fleet-lane-status",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2973",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Aggregate durable lane state into a versioned status report; runner, job, verification and gate projections remain staged."
+    },
+    {
       "change": "fold-autopilot-into-rules",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

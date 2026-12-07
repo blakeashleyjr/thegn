@@ -674,6 +674,9 @@ idempotent for its first attempt. `fleet lanes list [--queue NAME] [--json]`
 lists queued and completed attempts, and `fleet lanes show ID [--json]` reads
 one row. Lane queue commands manage agent work and are separate from provider
 sandbox inventory.
+`thegn fleet lanes status [--queue NAME] [--json]` summarizes lane counts and
+rows. JSON is versioned with `schema: 1`; runner, verdict, verification, and
+builder details are omitted when they are not configured.
 `thegn fleet inspect <sprite> --env <S> [--policy] [--probe] [--json]` reads one sprite;
 `--probe` adds its live health (see [Environments](environments.md)); it also
 works for a non-Sprites env, naming the sandbox by its `fleet list` id.
