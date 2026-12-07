@@ -34,6 +34,15 @@ static PALETTE: std::sync::LazyLock<std::sync::RwLock<theme::Palette>> =
 static RESOLVED: std::sync::LazyLock<std::sync::RwLock<[ColorAttribute; S::COUNT]>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(resolve_slots(&theme::Palette::default())));
 
+#[cfg(test)]
+thread_local! {
+    /// A renderer-test palette isolated to the current thread. Unlike
+    /// `set_palette`, this cannot affect parallel tests or live readers.
+    static TEST_PALETTE: std::cell::RefCell<
+        Option<(theme::Palette, [ColorAttribute; S::COUNT])>
+    > = const { std::cell::RefCell::new(None) };
+}
+
 /// The shipped network icon is the sentinel for automatic medium selection.
 /// Resolve it once so rendering the network widget does not build a full
 /// `StatsConfig` on every frame.
@@ -58,6 +67,12 @@ pub fn set_palette(p: theme::Palette) {
 
 /// Snapshot the palette currently used by chrome.
 pub fn palette_snapshot() -> theme::Palette {
+    #[cfg(test)]
+    if let Some(palette) = TEST_PALETTE.with(|slot| {
+        slot.borrow().as_ref().map(|(palette, _)| palette.clone())
+    }) {
+        return palette;
+    }
     PALETTE.read().expect("palette lock").clone()
 }
 
@@ -80,7 +95,31 @@ pub fn slot_rgb(p: &theme::Palette, s: S) -> &str {
 /// Resolve a palette slot to a termwiz color — an array index into the
 /// pre-resolved cache (rebuilt by [`set_palette`]), not a string parse.
 pub fn col(s: S) -> ColorAttribute {
+    #[cfg(test)]
+    if let Some(color) = TEST_PALETTE.with(|slot| {
+        slot.borrow().as_ref().map(|(_, resolved)| resolved[s as usize])
+    }) {
+        return color;
+    }
     RESOLVED.read().expect("palette lock")[s as usize]
+}
+
+/// Run a renderer test against a palette scoped to this thread.
+#[cfg(test)]
+pub(crate) fn with_test_palette<R>(palette: theme::Palette, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<(theme::Palette, [ColorAttribute; S::COUNT])>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_PALETTE.with(|slot| {
+                slot.replace(self.0.take());
+            });
+        }
+    }
+
+    let resolved = resolve_slots(&palette);
+    let previous = TEST_PALETTE.with(|slot| slot.replace(Some((palette, resolved))));
+    let _restore = Restore(previous);
+    f()
 }
 
 /// A palette slot as an sRGB triple, for the callers that must *compute* with
@@ -103,17 +142,36 @@ pub fn col_rgb(s: S) -> (u8, u8, u8) {
 /// Run `f` with the live palette borrowed (one lock acquisition for a whole
 /// line/frame of seg resolution).
 pub fn with_palette<R>(f: impl FnOnce(&theme::Palette) -> R) -> R {
+    #[cfg(test)]
+    if TEST_PALETTE.with(|slot| slot.borrow().is_some()) {
+        return TEST_PALETTE.with(|slot| {
+            let palette = slot.borrow();
+            f(&palette.as_ref().expect("test palette checked").0)
+        });
+    }
     let p = PALETTE.read().expect("palette lock");
     f(&p)
 }
 
 /// The focus color's "R;G;B" fragment (for `theme::blend` tints).
 pub fn focus_rgb() -> String {
+    #[cfg(test)]
+    if let Some(value) = TEST_PALETTE.with(|slot| {
+        slot.borrow().as_ref().map(|(palette, _)| palette.focus.clone())
+    }) {
+        return value;
+    }
     PALETTE.read().expect("palette lock").focus.clone()
 }
 
 /// The panel surface's "R;G;B" fragment (the base for tints on chrome zones).
 pub fn panel_rgb() -> String {
+    #[cfg(test)]
+    if let Some(value) = TEST_PALETTE.with(|slot| {
+        slot.borrow().as_ref().map(|(palette, _)| palette.panel.clone())
+    }) {
+        return value;
+    }
     PALETTE.read().expect("palette lock").panel.clone()
 }
 
