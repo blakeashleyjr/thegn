@@ -639,12 +639,15 @@ impl SearchOverlay {
         let engine = &self.engine;
         let matches = engine.matches();
 
-        let max_rows = (screen.rows * 2 / 3).saturating_sub(4);
-        let shown = matches.len().min(max_rows).max(3);
-        let width = screen.cols.saturating_sub(4).clamp(40, 120);
         let preview_reserve = self.preview.len().min(PREVIEW_MAX_ROWS);
-        // rows: prompt(1) + rule(1) + results(shown) + preview + rule(1) + footer(1)
-        let content_rows = 4 + shown.max(1) + preview_reserve;
+        let same_pane = matches
+            .first()
+            .is_some_and(|first| matches.iter().all(|m| m.pane_id == first.pane_id));
+        let group_header = usize::from(same_pane);
+        // Use almost all of the terminal for this reading surface. open_layer
+        // clamps these desired dimensions on terminals below the sensible size.
+        let width = screen.cols.saturating_sub(8).max(40);
+        let content_rows = screen.rows.saturating_sub(5).max(8);
 
         let mut scope_pill = format!(" {} ▾", engine.scope().label());
         let options = engine.options();
@@ -669,7 +672,7 @@ impl SearchOverlay {
             badge: Some(scope_pill),
             cols: width,
             rows: content_rows,
-            anchor: Anchor::TopThird,
+            anchor: Anchor::Center,
             dim: true,
             shadow: true,
             ..LayerSpec::default()
@@ -713,15 +716,28 @@ impl SearchOverlay {
 
         // ── Result rows ───────────────────────────────────────────────────────
         let selected_idx = engine.selected_idx();
-        let preview_rows = preview_reserve.min(inner.rows.saturating_sub(4));
-        let result_rows = inner.rows.saturating_sub(4 + preview_rows); // prompt + 2 rules + preview + footer
+        let preview_rows = preview_reserve.min(inner.rows.saturating_sub(7 + group_header));
+        let result_rows = inner
+            .rows
+            .saturating_sub(4 + preview_rows + group_header); // prompt + rules + preview + footer
         let first = selected_idx.saturating_sub(result_rows.saturating_sub(1));
-        // The capture-age column costs five extra cells; on a narrow panel the
-        // matched text is worth more than the age, so it drops first.
         let show_age = inner.cols >= 60;
-        let label_cols = if show_age { 26 } else { 22 };
-        // bullet(2) + label + [space + age(4)] + gap(2)
-        let prefix_cols = 2 + label_cols + if show_age { 7 } else { 2 };
+        let label_cols = if same_pane { 0 } else { 20.min(inner.cols / 3) };
+        let prefix_cols = 4 + label_cols + if show_age { 5 } else { 0 };
+        if same_pane && inner.rows > 2 {
+            let label = matches[0].pane_label.as_str();
+            seg::draw_line(
+                surface,
+                inner.x,
+                inner.y + 2,
+                inner.cols,
+                &Line::segs(vec![
+                    sp(2),
+                    seg(Tok::Slot(S::Ghost2), seg::clip_end(label, inner.cols.saturating_sub(4))),
+                ]),
+                panel,
+            );
+        }
         let age_now = crate::e2e_freeze::clock();
         for (row, (i, m)) in matches
             .iter()
@@ -733,17 +749,10 @@ impl SearchOverlay {
             let selected = i == selected_idx;
             let bg = if selected { Tok::SelAccent } else { panel };
 
-            // Label column: "● label age" or "  label age"
-            let (bullet, label_tok) = if selected {
-                (
-                    seg(Tok::Slot(S::Accent), "● ").bold(),
-                    seg(Tok::Slot(S::Text), fit_label(&m.pane_label, label_cols)).bold(),
-                )
+            let bullet = if selected {
+                seg(Tok::Slot(S::Accent), "● ").bold()
             } else {
-                (
-                    seg(Tok::Slot(S::Ghost3), "  "),
-                    seg(Tok::Slot(S::Ghost2), fit_label(&m.pane_label, label_cols)),
-                )
+                seg(Tok::Slot(S::Ghost3), "  ")
             };
 
             // Content column: the matched line, windowed around the hit.
@@ -751,10 +760,7 @@ impl SearchOverlay {
             let suffix_width = repeat_suffix
                 .as_deref()
                 .map_or(0, unicode_width::UnicodeWidthStr::width);
-            let line_avail = inner
-                .cols
-                .saturating_sub(prefix_cols)
-                .saturating_sub(suffix_width);
+            let line_avail = inner.cols.saturating_sub(prefix_cols).saturating_sub(suffix_width);
             let (lcut, pre, hit, post, rcut) =
                 window_around(&m.line, m.span.unwrap_or((0, 0)), line_avail);
             let text_tok = if selected {
@@ -762,7 +768,16 @@ impl SearchOverlay {
             } else {
                 Tok::Slot(S::Dim)
             };
-            let mut segs = vec![bullet, label_tok];
+            let mut segs = vec![bullet];
+            if !same_pane {
+                let label_tok = if selected {
+                    Tok::Slot(S::Text)
+                } else {
+                    Tok::Slot(S::Ghost2)
+                };
+                segs.push(seg(label_tok, fit_label(&m.pane_label, label_cols)));
+                segs.push(sp(2));
+            }
             if show_age {
                 // How old the line was when captured: "now", "5m", "3h", "2d".
                 segs.push(sp(1));
@@ -784,7 +799,7 @@ impl SearchOverlay {
             seg::draw_line(
                 surface,
                 inner.x,
-                inner.y + 2 + row,
+                inner.y + 2 + group_header + row,
                 inner.cols,
                 &Line::segs(segs),
                 bg,
@@ -870,7 +885,15 @@ impl SearchOverlay {
             } else {
                 count_str
             };
-            let mode_hint = "Alt+c Aa  Alt+w ab  Alt+r .*  Alt+f fuzzy  Alt+e errors  Alt+a agents";
+            let mode_hint = [
+                "Alt+c Aa", "  ", "Alt+w ab", "  ", "Alt+r .*", "  ",
+                "Alt+f fuzzy", "  ", "Alt+e errors", "  ", "Alt+a agents",
+            ]
+            .into_iter()
+            .map(|part| seg(Tok::Slot(S::Ghost2), part))
+            .collect::<Vec<_>>();
+            let mut right = vec![seg(Tok::Slot(S::Ghost3), count_str), sp(2)];
+            right.extend(mode_hint);
             // The navigation legend keeps its full width; the right cluster
             // (count, then the toggle hint) truncates from its tail instead.
             let footer = Line::SplitMinLeft {
@@ -885,11 +908,7 @@ impl SearchOverlay {
                     seg(Tok::Slot(S::Ghost2), "esc"),
                     seg(Tok::Slot(S::Ghost), " dismiss"),
                 ],
-                r: vec![
-                    seg(Tok::Slot(S::Ghost3), count_str),
-                    sp(2),
-                    seg(Tok::Slot(S::Ghost2), mode_hint),
-                ],
+                r: right,
             };
             seg::draw_line(surface, inner.x, fy + 1, inner.cols, &footer, panel);
         }
@@ -1247,6 +1266,53 @@ mod tests {
 
         let out = draw(&ov, 100, 30);
         assert!(out.contains("repeat ×2"), "{out}");
+    }
+
+    #[test]
+    fn rendered_matches_preserve_spaces_in_history_lines() {
+        let buf = buf_from(&["that configured package is already recorded"]);
+        let srcs = sources(1, &buf);
+        let mut ov = overlay(1);
+        typed(&mut ov, "configured", &srcs);
+
+        let out = draw(&ov, 100, 30);
+        assert!(out.contains("that configured package"), "{out}");
+    }
+
+    #[test]
+    fn history_overlay_frames_at_common_terminal_sizes() {
+        let buf = buf_from(&[
+            "before context",
+            "that configured package is already recorded",
+            "after context",
+        ]);
+        let srcs: Vec<SearchSource<'_>> = vec![
+            (1, "build-host-1 · tab 1 · thunderbird-mail-bridge", &buf),
+        ];
+        let mut ov = overlay(1);
+        typed(&mut ov, "configured", &srcs);
+
+        for (cols, rows) in [(100, 30), (160, 45)] {
+            let frame = draw(&ov, cols, rows);
+            assert!(frame.contains("thunderbird-mail-bridge"), "{cols}x{rows}: {frame}");
+            assert_eq!(
+                frame.matches("thunderbird-mail-bridge").count(),
+                1,
+                "the shared pane label is a single group header at {cols}x{rows}: {frame}"
+            );
+            let rows_text: Vec<_> = frame.lines().map(str::trim_end).collect();
+            assert!(
+                rows_text.contains(&"●   now  that configured package is already recorded"),
+                "the centered result row matches its golden at {cols}x{rows}: {frame}"
+            );
+            assert!(rows_text.contains(&"  before context"), "{cols}x{rows}: {frame}");
+            assert!(
+                rows_text.contains(&"  that configured package is already recorded"),
+                "the selected preview row matches its golden at {cols}x{rows}: {frame}"
+            );
+            assert!(rows_text.contains(&"  after context"), "{cols}x{rows}: {frame}");
+            assert!(frame.contains("Alt+c Aa"), "{cols}x{rows}: {frame}");
+        }
     }
 
     #[test]

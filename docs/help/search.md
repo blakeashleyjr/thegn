@@ -88,6 +88,11 @@ big scrollback, lower it if searching feels heavy. When the cap is reached
 the footer shows `N of M+ · too many results` — the count is a lower bound, so
 narrow the query or scope. See [[configuration]].
 
+History results keep the spaces in each matched line. When the visible hits
+share a pane, its label appears once above the results; the selected hit also
+shows several surrounding lines in the preview. The overlay grows to use most
+of the terminal, while narrow terminals retain complete key names in the footer.
+
 ## File search
 
 The [[command-palette]] handles files. `/` greps **contents** in the
