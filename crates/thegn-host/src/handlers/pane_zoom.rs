@@ -213,6 +213,21 @@ pub(crate) fn active_grow(session: &crate::session::Session) -> Grow {
     session.active_tab().map(|t| t.grow).unwrap_or_default()
 }
 
+/// Apply the center/zone zoom action to the active tab, including the no-tab
+/// fallback used before a session has materialized its first tab.
+pub(crate) fn toggle_active_tab(
+    zoom: &mut Option<Zone>,
+    session: &mut crate::session::Session,
+    focus: &FocusState,
+) -> String {
+    let mut no_tab = Grow::Tiled;
+    let grow = match session.active_tab_mut() {
+        Some(tab) => &mut tab.grow,
+        None => &mut no_tab,
+    };
+    cycle_or_zoom(zoom, grow, focus)
+}
+
 /// The center tree to lay out and render. A grown tab (maximized or
 /// fullscreen) becomes a stack of all its panes with the focused one expanded
 /// and the rest collapsed to title bars; a tiled tab is its real split tree.
@@ -273,6 +288,7 @@ pub(crate) fn activate_stack_member(
 mod tests {
     use super::*;
     use crate::center::{Branch, Dir};
+    use termwiz::input::{KeyCode, Modifiers};
 
     fn focus(zone: Zone) -> FocusState {
         FocusState {
@@ -403,16 +419,56 @@ mod tests {
     #[test]
     fn pane_zoom_toggle_frame() {
         let split = three_panes();
+        let mut tab = crate::session::Tab::new("zoom-test");
+        tab.center = split.clone();
+        tab.focused_pane = 2;
+        let mut session = crate::session::Session {
+            id: "/tmp/app".into(),
+            worktrees: vec![crate::session::WorktreeGroup::new(
+                "app/home",
+                crate::session::GroupKind::Home,
+                "/tmp/app",
+            )],
+            active: 0,
+        };
+        session.active_group_mut().unwrap().tabs[0] = tab;
+        let mut keymap = crate::keymap::default_keymap();
+        keymap
+            .insert(
+                crate::keymap::Mode::Normal,
+                "Ctrl+Alt z",
+                crate::keymap::Action::ToggleZoom,
+            )
+            .unwrap();
+        let dispatch = keymap.dispatch(
+            crate::keymap::Mode::Normal,
+            crate::sequence::Key::modified(KeyCode::Char('z'), Modifiers::CTRL | Modifiers::ALT),
+        );
+        assert_eq!(
+            dispatch,
+            crate::sequence::MatchResult::Matched(crate::keymap::Action::ToggleZoom)
+        );
         let mut zoom = None;
-        let mut grow = Grow::Tiled;
-        let status = cycle_or_zoom(&mut zoom, &mut grow, &focus(Zone::Center));
+        let status = toggle_active_tab(&mut zoom, &mut session, &focus(Zone::Center));
         assert!(status.contains("Maximized"));
-        let rendered_tree = grown_tree(grow, 2, &split);
+        let rendered_tree = displayed_tree(&session);
         assert!(matches!(
             &rendered_tree,
             CenterTree::Stack { active: 1, .. }
         ));
-        assert!(rendered_tree.layout(center_rect()).iter().any(|(id, _)| *id == 2));
+        let expanded = rendered_tree.layout(center_rect());
+        assert_eq!(expanded.len(), 1, "the focused pane fills the grown frame");
+        assert_eq!(expanded[0].0, 2);
+        assert_ne!(expanded[0].1, split.layout(center_rect())[1].1);
+
+        toggle_active_tab(&mut zoom, &mut session, &focus(Zone::Center));
+        toggle_active_tab(&mut zoom, &mut session, &focus(Zone::Center));
+        let restored = displayed_tree(&session).layout(center_rect());
+        assert_eq!(
+            restored,
+            split.layout(center_rect()),
+            "cycling back restores the tiled split"
+        );
     }
 
     #[test]

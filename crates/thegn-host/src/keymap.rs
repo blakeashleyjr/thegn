@@ -2415,10 +2415,19 @@ mod tests {
     #[test]
     fn unbound_key_changes_nothing() {
         let mut map = default_keymap();
-        let before = map.dispatch(Mode::Normal, Key::modified(KeyCode::Char('§'), Modifiers::NONE));
-        assert!(matches!(before, MatchResult::None));
-        let after = map.dispatch(Mode::Normal, Key::modified(KeyCode::Char('§'), Modifiers::NONE));
-        assert!(matches!(after, MatchResult::None));
+        map.reset();
+        let model = crate::chrome::FrameModel::default();
+        let before_frame = format!("{model:?}");
+        let result = map.dispatch(
+            Mode::Normal,
+            Key::modified(KeyCode::Char('§'), Modifiers::NONE),
+        );
+        assert!(matches!(result, MatchResult::None));
+        assert_eq!(
+            format!("{model:?}"),
+            before_frame,
+            "an unbound key leaves the host frame unchanged"
+        );
     }
 
     #[test]

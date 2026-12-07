@@ -1670,6 +1670,33 @@ impl PanelUi {
     }
 }
 
+/// Apply the panel's Tab / Shift+Tab keyboard path. Returns true when the key
+/// was consumed, so the event loop can persist and redraw the changed panel.
+pub(crate) fn handle_tab_key(
+    ui: &mut PanelUi,
+    key: &KeyCode,
+    mods: Modifiers,
+    repo: RepoPresence,
+) -> bool {
+    let tab = if *key == KeyCode::Tab && mods.is_empty() {
+        if repo == RepoPresence::NotARepo {
+            ui.tab.next_without_git()
+        } else {
+            ui.tab.next()
+        }
+    } else if *key == KeyCode::Tab && mods == Modifiers::SHIFT {
+        if repo == RepoPresence::NotARepo {
+            ui.tab.prev_without_git()
+        } else {
+            ui.tab.prev()
+        }
+    } else {
+        return false;
+    };
+    ui.switch_tab(tab);
+    true
+}
+
 /// Join porcelain status with the diffstat into display-ordered change rows:
 /// staged → unstaged → conflicts → untracked, path-ordered within a group.
 pub fn build_change_rows(
@@ -2011,12 +2038,44 @@ mod tests {
     #[test]
     fn panel_tab_switch_updates_render_state() {
         let mut ui = PanelUi::default();
-        ui.switch_tab(ui.tab.next());
+        let model = crate::chrome::FrameModel::default();
+        assert!(handle_tab_key(
+            &mut ui,
+            &KeyCode::Tab,
+            Modifiers::NONE,
+            RepoPresence::Repository,
+        ));
         assert_eq!(ui.tab, PanelTab::Work);
-        assert_eq!(ui.open.tab(), ui.tab, "the rendered section follows the tab");
-        ui.switch_tab(ui.tab.prev());
+        assert_eq!(
+            ui.open.tab(),
+            ui.tab,
+            "the rendered section follows the tab"
+        );
+        let work_frame = frame::build_panel(&model, &ui, 80, 24, true);
+        assert!(work_frame.tab_spans.iter().any(|(_, tab)| *tab == ui.tab));
+        assert!(
+            work_frame
+                .rows
+                .iter()
+                .any(|row| row.hit == Some(PanelHit::OpenSection(ui.open)))
+        );
+
+        assert!(handle_tab_key(
+            &mut ui,
+            &KeyCode::Tab,
+            Modifiers::SHIFT,
+            RepoPresence::Repository,
+        ));
         assert_eq!(ui.tab, PanelTab::Git);
         assert_eq!(ui.open.tab(), ui.tab);
+        let git_frame = frame::build_panel(&model, &ui, 80, 24, true);
+        assert!(git_frame.tab_spans.iter().any(|(_, tab)| *tab == ui.tab));
+        assert!(
+            git_frame
+                .rows
+                .iter()
+                .any(|row| row.hit == Some(PanelHit::OpenSection(ui.open)))
+        );
     }
 
     #[test]

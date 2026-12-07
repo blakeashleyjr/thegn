@@ -24634,17 +24634,13 @@ async fn event_loop<T: Terminal>(
                 // Panel zone: Tab/Shift+Tab cycle panel tabs (Git → Work → System).
                 if forced_palette_action.is_none()
                     && focus.panel()
-                    && k.modifiers.is_empty()
-                    && k.key == KeyCode::Tab
+                    && crate::panel::handle_tab_key(
+                        &mut panel_ui,
+                        &k.key,
+                        k.modifiers,
+                        model.panel.repo_presence,
+                    )
                 {
-                    let next_tab = if model.panel.repo_presence
-                        == crate::panel::RepoPresence::NotARepo
-                    {
-                        panel_ui.tab.next_without_git()
-                    } else {
-                        panel_ui.tab.next()
-                    };
-                    panel_ui.switch_tab(next_tab);
                     persist_panel_state(&panel_ui);
                     dirty = true;
                     continue;
@@ -24825,23 +24821,6 @@ async fn event_loop<T: Terminal>(
                         dirty = true;
                         continue;
                     }
-                }
-                if forced_palette_action.is_none()
-                    && focus.panel()
-                    && k.modifiers == Modifiers::SHIFT
-                    && k.key == KeyCode::Tab
-                {
-                    let previous_tab = if model.panel.repo_presence
-                        == crate::panel::RepoPresence::NotARepo
-                    {
-                        panel_ui.tab.prev_without_git()
-                    } else {
-                        panel_ui.tab.prev()
-                    };
-                    panel_ui.switch_tab(previous_tab);
-                    persist_panel_state(&panel_ui);
-                    dirty = true;
-                    continue;
                 }
                 let paging_key = matches!(
                     k.key,
@@ -29982,13 +29961,10 @@ async fn event_loop<T: Terminal>(
                                 // → full-window fullscreen → tiled; on the
                                 // sidebar/panel, the older zone-zoom toggle. The
                                 // center level lives on the active tab.
-                                let mut no_tab = crate::center::Grow::Tiled;
-                                let grow = match session.active_tab_mut() {
-                                    Some(t) => &mut t.grow,
-                                    None => &mut no_tab,
-                                };
-                                model.status = crate::handlers::pane_zoom::cycle_or_zoom(
-                                    &mut zoom, grow, &focus,
+                                model.status = crate::handlers::pane_zoom::toggle_active_tab(
+                                    &mut zoom,
+                                    &mut session,
+                                    &focus,
                                 );
                                 eff_zoom = crate::handlers::pane_zoom::effective_zoom(
                                     zoom,
