@@ -262,6 +262,13 @@ merge guard hold. Each agent invocation SHALL be bounded by
 - **THEN** the row is held as `agent_blocked`, no agent starts, and no attempt is
   spent
 
+#### Scenario: The systemd scope cannot connect to the user bus
+
+- **WHEN** the outer systemd scope wrapper cannot connect to the user bus before
+  the queued agent starts
+- **THEN** the row is held as `agent_blocked` with the wrapper diagnostic, and
+  no fixer attempt is spent
+
 #### Scenario: Sandboxed queue fixer can commit its repair
 
 - **WHEN** an admitted merge-queue fixer resolves a conflict in the queued

@@ -434,6 +434,10 @@ impl AgentRunVerdict {
             Self::Exited(_) | Self::Interrupted(_) => None,
         }
     }
+
+    fn is_infrastructure(&self) -> bool {
+        matches!(self, Self::Interrupted(_) | Self::NotStarted(_))
+    }
 }
 
 /// Give each queue agent a thegn-owned OCI name derived from its full worktree
@@ -1187,9 +1191,12 @@ pub(crate) fn run_outcome_cancellable(
     // one thing on the box with no ceiling. When the queue opted into the sandbox
     // (floor already cleared by `agent_floor_gate`), run the command INSIDE the
     // resolved sandbox first, then join the slice on top.
-    let (inner_argv, _secret_env_file) = match &task.sandbox {
+    let (inner_argv, _secret_env_file, scrubbed_bus) = match &task.sandbox {
         Some(spec) => match thegn_core::sandbox::enter_argv_guarded_background(spec, &command) {
-            Ok(guarded) => guarded.into_parts(),
+            Ok(guarded) => {
+                let (argv, env_file) = guarded.into_parts();
+                (argv, env_file, true)
+            }
             Err(error) => {
                 let reason = format!(
                     "{}; refusing queued agent sandbox launch ({error})",
@@ -1206,16 +1213,19 @@ pub(crate) fn run_outcome_cancellable(
         None => (
             vec![util::shell(), "-lc".to_string(), command.clone()],
             None,
+            false,
         ),
     };
     // Keep a secret env-file until the bounded runner has waited for the child.
-    let argv = thegn_core::sandbox_cpucap::wrap_background_argv_tagged(
-        inner_argv,
-        &thegn_core::sandbox_cpucap::ScopeTag {
-            kind: thegn_core::sandbox_cpucap::ScopeKind::Agent,
-            worktree: task.worktree.to_string(),
-        },
-    );
+    let tag = thegn_core::sandbox_cpucap::ScopeTag {
+        kind: thegn_core::sandbox_cpucap::ScopeKind::Agent,
+        worktree: task.worktree.to_string(),
+    };
+    let argv = if scrubbed_bus {
+        thegn_core::sandbox_cpucap::wrap_background_argv_tagged_scrubbed(inner_argv, &tag)
+    } else {
+        thegn_core::sandbox_cpucap::wrap_background_argv_tagged(inner_argv, &tag)
+    };
 
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
@@ -1279,6 +1289,12 @@ pub(crate) fn run_outcome_cancellable(
         }
         _ => None,
     };
+    let verdict = bounded::verdict_for_run(
+        &argv,
+        outcome,
+        &result.stderr.bytes,
+        task.sandbox.is_some(),
+    );
     match outcome {
         bounded::AgentRunOutcome::TimedOut
         | bounded::AgentRunOutcome::Unsettled
@@ -1288,7 +1304,7 @@ pub(crate) fn run_outcome_cancellable(
             kind = %task.kind,
             outcome = ?outcome,
             error = error.as_deref().unwrap_or(""),
-            infrastructure = outcome.is_infrastructure(),
+            infrastructure = verdict.is_infrastructure(),
             stdout_bytes = result.stdout.total,
             stdout_truncated = result.stdout.truncated,
             stderr_bytes = result.stderr.total,
@@ -1301,7 +1317,7 @@ pub(crate) fn run_outcome_cancellable(
             kind = %task.kind,
             outcome = ?outcome,
             error = error.as_deref().unwrap_or(""),
-            infrastructure = outcome.is_infrastructure(),
+            infrastructure = verdict.is_infrastructure(),
             stdout_bytes = result.stdout.total,
             stdout_truncated = result.stdout.truncated,
             stderr_bytes = result.stderr.total,
@@ -1310,7 +1326,7 @@ pub(crate) fn run_outcome_cancellable(
             "agent run finished"
         ),
     }
-    bounded::verdict(&result.outcome, task.sandbox.is_some())
+    verdict
 }
 
 /// Run the agent to completion and preserve whether it started, exited, or was interrupted.
@@ -1445,6 +1461,60 @@ pub(crate) mod bounded {
                 AgentRunVerdict::Interrupted(format!("could not reap: {error}"))
             }
         }
+    }
+
+    /// A systemd user-scope bus failure happens before the agent starts, so it
+    /// is an infrastructure hold even though `systemd-run` exits nonzero.
+    pub(crate) fn scope_bus_failure(
+        argv: &[String],
+        outcome: &AgentRunOutcome,
+        stderr: &[u8],
+    ) -> Option<String> {
+        let status = match outcome {
+            AgentRunOutcome::Exited(status) if !status.success() => status,
+            _ => return None,
+        };
+        let wrapper = argv
+            .iter()
+            .position(|word| word == "systemd-run")
+            .is_some_and(|index| {
+                (argv[..index]
+                    .iter()
+                    .any(|word| word.starts_with("XDG_RUNTIME_DIR="))
+                    || argv[..index]
+                        .iter()
+                        .any(|word| word.starts_with("DBUS_SESSION_BUS_ADDRESS=")))
+                    && argv[index..].iter().any(|word| word == "--scope")
+            });
+        let stderr = String::from_utf8_lossy(stderr);
+        let wrapper_error = [
+            "Failed to connect to bus:",
+            "Failed to start transient scope unit:",
+            "Failed to start scope:",
+        ]
+        .iter()
+        .any(|diagnostic| stderr.contains(diagnostic));
+        if !wrapper || !wrapper_error {
+            return None;
+        }
+        Some(format!(
+            "systemd scope could not start the agent (exit {}): {}",
+            status
+                .code()
+                .map_or_else(|| "signal".to_string(), |code| code.to_string()),
+            stderr.trim()
+        ))
+    }
+
+    pub(crate) fn verdict_for_run(
+        argv: &[String],
+        outcome: &AgentRunOutcome,
+        stderr: &[u8],
+        sandboxed: bool,
+    ) -> super::AgentRunVerdict {
+        scope_bus_failure(argv, outcome, stderr)
+            .map(super::AgentRunVerdict::NotStarted)
+            .unwrap_or_else(|| verdict(outcome, sandboxed))
     }
 
     #[derive(Debug)]
@@ -1630,6 +1700,60 @@ pub(crate) mod bounded {
                 verdict(&AgentRunOutcome::Spawn(std::io::Error::other("x")), false),
                 super::super::AgentRunVerdict::NotStarted(_)
             ));
+        }
+
+        #[test]
+        fn systemd_bus_bringup_failure_is_infrastructure() {
+            let status = std::process::ExitStatus::from_raw(1 << 8);
+            let outcome = AgentRunOutcome::Exited(status);
+            let argv = [
+                "env",
+                "XDG_RUNTIME_DIR=/runtime/test",
+                "DBUS_SESSION_BUS_ADDRESS=unix:path=/runtime/test/bus",
+                "systemd-run",
+                "--user",
+                "--scope",
+                "--",
+                "env",
+                "-u",
+                "XDG_RUNTIME_DIR",
+                "-u",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "bwrap",
+            ]
+            .map(str::to_owned);
+            let verdict = verdict_for_run(
+                &argv,
+                &outcome,
+                b"Failed to connect to bus: No medium found\n",
+                true,
+            );
+            let reason = verdict.not_started().expect("scope setup failure is held");
+            assert!(reason.contains("Failed to connect to bus"), "{reason}");
+            assert_eq!(
+                verdict.not_started(),
+                Some("systemd scope could not start the agent (exit 1): Failed to connect to bus: No medium found")
+            );
+            let refused = verdict_for_run(
+                &argv,
+                &outcome,
+                b"Failed to start transient scope unit: unit refused\n",
+                true,
+            );
+            assert!(refused.not_started().is_some_and(|why| why.contains("unit refused")));
+            assert!(matches!(
+                verdict_for_run(
+                    &["agent".into()],
+                    &outcome,
+                    b"Failed to connect to bus: No medium found\n",
+                    true,
+                ),
+                super::super::AgentRunVerdict::Exited(Some(1))
+            ));
+            assert!(
+                scope_bus_failure(&["agent".into()], &outcome, b"Failed to connect to bus")
+                    .is_none()
+            );
         }
 
         const MIB2: usize = 2 << 20;
