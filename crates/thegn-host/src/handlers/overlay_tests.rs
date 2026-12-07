@@ -158,17 +158,17 @@ const SCREEN: Rect = Rect {
     rows: 24,
 };
 
-fn paint_base(surface: &mut termwiz::surface::Surface) {
+fn paint_base(surface: &mut termwiz::surface::Surface, screen: Rect) {
     crate::caret::begin_frame();
     crate::chrome::clear_frame(surface);
     let bg = crate::seg::Tok::Slot(crate::chrome::S::Bg0);
     let fg = crate::seg::Tok::Attr(termwiz::color::ColorAttribute::PaletteIndex(10));
-    for row in 0..SCREEN.rows {
+    for row in screen.y..screen.y + screen.rows {
         crate::seg::draw_line(
             surface,
-            0,
+            screen.x,
             row,
-            30,
+            30.min(screen.cols),
             &crate::seg::Line::segs(vec![
                 crate::seg::seg(fg, format!("pane {row:02} output ($ prompt)")).bold(),
             ]),
@@ -176,9 +176,9 @@ fn paint_base(surface: &mut termwiz::surface::Surface) {
         );
         crate::seg::draw_line(
             surface,
-            SCREEN.cols - 4,
+            screen.x + screen.cols.saturating_sub(4),
             row,
-            4,
+            4.min(screen.cols),
             &crate::seg::Line::segs(vec![crate::seg::seg(fg, "tail")]),
             bg,
         );
@@ -194,7 +194,7 @@ fn assert_restored<T>(
 ) {
     use termwiz::surface::{CursorShape, CursorVisibility, Surface};
     let mut original = Surface::new(SCREEN.cols, SCREEN.rows);
-    paint_base(&mut original);
+    paint_base(&mut original, SCREEN);
     let pane_caret = Some((SCREEN.cols / 2, 10));
     original.add_changes(crate::wire::cursor_changes(
         pane_caret,
@@ -222,7 +222,7 @@ fn assert_restored<T>(
     assert_ne!(visible_caret(&front), pane_caret, "{name}");
 
     let closed = dismisses(&mut overlay, key);
-    paint_base(&mut scratch);
+    paint_base(&mut scratch, SCREEN);
     if !closed {
         render(&mut overlay, &mut scratch, SCREEN);
     }
@@ -258,6 +258,15 @@ fn assert_golden(
     excludes: &[&str],
 ) {
     let mut surface = termwiz::surface::Surface::new(width, height);
+    paint_base(
+        &mut surface,
+        Rect {
+            x: 0,
+            y: 0,
+            cols: width,
+            rows: height,
+        },
+    );
     session.render(
         &mut surface,
         crate::compositor::Rect {
@@ -278,6 +287,41 @@ fn assert_golden(
         assert!(
             !rendered.contains(text),
             "unexpected {text:?} in frame:\n{rendered}"
+        );
+    }
+}
+
+fn assert_frame_contains(
+    name: &str,
+    width: usize,
+    height: usize,
+    render: impl FnOnce(&mut termwiz::surface::Surface, Rect),
+    contains: &[&str],
+) {
+    let mut surface = termwiz::surface::Surface::new(width, height);
+    paint_base(
+        &mut surface,
+        Rect {
+            x: 0,
+            y: 0,
+            cols: width,
+            rows: height,
+        },
+    );
+    render(
+        &mut surface,
+        Rect {
+            x: 0,
+            y: 0,
+            cols: width,
+            rows: height,
+        },
+    );
+    let rendered = surface.screen_chars_to_string();
+    for text in contains {
+        assert!(
+            rendered.contains(text),
+            "{name}: expected {text:?} in frame:\n{rendered}"
         );
     }
 }
@@ -370,7 +414,7 @@ fn palette_help_prefix_golden_frame_has_help_only() {
 }
 
 #[test]
-fn palette_no_results_golden_frame() {
+fn palette_empty_results_frame() {
     let session = palette_fixture(
         vec![crate::palette::PaletteItem::new("new-pane", "New pane")],
         "unmatched query",
@@ -394,7 +438,9 @@ fn palette_narrow_width_golden_frame() {
 }
 
 #[test]
-fn palette_escape_dismiss_restores_base_frame_byte_for_byte() {
+fn overlay_dismiss_restores_base_frame() {
+    use termwiz::input::Modifiers;
+
     for bytes in [b"\x1b".as_slice(), b"\x1b[27u".as_slice()] {
         let events = termwiz::input::InputParser::new().parse_as_vec(bytes, false);
         let [termwiz::input::InputEvent::Key(key)] = events.as_slice() else {
@@ -411,6 +457,97 @@ fn palette_escape_dismiss_restores_base_frame_byte_for_byte() {
             |_palette, key| crate::input::is_escape_key(&key.key),
         );
     }
+
+    let events = termwiz::input::InputParser::new().parse_as_vec(b"\x1b", false);
+    let [termwiz::input::InputEvent::Key(key)] = events.as_slice() else {
+        panic!("expected one Escape key event, got {events:?}");
+    };
+    let search = crate::search_overlay::SearchReplaceOverlay::new("needle", true, false, 10, false);
+    assert_frame_contains(
+        "search & replace",
+        120,
+        40,
+        |frame, screen| search.render(frame, screen),
+        &["search & replace", "needle", "replace"],
+    );
+    assert_restored(
+        "search & replace",
+        search,
+        key,
+        |overlay, frame, screen| overlay.render(frame, screen),
+        |overlay, key| {
+            overlay.handle_key(&key.key, Modifiers::NONE)
+                == crate::search_overlay::Outcome::Close
+        },
+    );
+
+    let (registry, errors) =
+        crate::help::pages::build_registry(&thegn_core::config::Config::default());
+    assert!(errors.is_empty(), "{errors:?}");
+    let help = crate::help::HelpOverlay::new(
+        std::sync::Arc::new(registry),
+        "index".into(),
+        "F1".into(),
+    );
+    assert_restored(
+        "help",
+        help,
+        key,
+        |overlay, frame, screen| overlay.render(frame, screen),
+        |overlay, key| {
+            overlay.handle_key(&key.key, Modifiers::NONE) == crate::help::HelpOutcome::Close
+        },
+    );
+
+    let quit = crate::handlers::quit_confirm::menu(
+        crate::handlers::quit_confirm::QuitKind::Detach,
+        2,
+        1,
+    );
+    assert_restored(
+        "quit confirm",
+        quit,
+        key,
+        |overlay, frame, screen| overlay.render(frame, screen),
+        |overlay, key| {
+            overlay.handle_key(&key.key, Modifiers::NONE) == crate::menu::MenuOutcome::Cancel
+        },
+    );
+}
+
+#[test]
+fn help_overlay_frame() {
+    let (registry, errors) =
+        crate::help::pages::build_registry(&thegn_core::config::Config::default());
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut overlay = crate::help::HelpOverlay::new(
+        std::sync::Arc::new(registry),
+        "index".into(),
+        "F1".into(),
+    );
+    assert_frame_contains(
+        "help",
+        120,
+        40,
+        |frame, screen| overlay.render(frame, screen),
+        &["help", "Welcome", "thegn"],
+    );
+}
+
+#[test]
+fn quit_confirm_frame() {
+    let mut overlay = crate::handlers::quit_confirm::menu(
+        crate::handlers::quit_confirm::QuitKind::Detach,
+        2,
+        0,
+    );
+    assert_frame_contains(
+        "quit confirm",
+        120,
+        40,
+        |frame, screen| overlay.render(frame, screen),
+        &["Quit thegn?", "2 pane(s) keep running"],
+    );
 }
 
 #[test]
