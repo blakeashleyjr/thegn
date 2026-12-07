@@ -23,6 +23,27 @@ The CAS library SHALL encode REAPI Directory objects with entries sorted within 
 - **WHEN** two encoders receive the same files, executable bits, child directory references and symlinks in different orders
 - **THEN** they produce identical bytes and the same root digest
 
+### Requirement: Verified CAS object storage
+
+The CAS library SHALL publish each object only after its full content is written,
+deduplicate concurrent writes of identical bytes, and verify both digest and
+size when reading. Garbage collection SHALL preserve every referenced digest.
+
+#### Scenario: Concurrent upload of identical content
+
+- **WHEN** multiple writers add the same bytes at once
+- **THEN** they receive the same digest and one complete object is readable
+
+#### Scenario: Corruption and interrupted publication
+
+- **WHEN** a stored object's bytes change or a writer has not finished publishing
+- **THEN** reads reject corrupted content and no partial object is visible
+
+#### Scenario: Collection with a live reference
+
+- **WHEN** garbage collection receives a set of referenced digests
+- **THEN** referenced objects remain readable and unreferenced objects are removed
+
 ### Requirement: Fenced publication
 
 The authority SHALL require an exact worker, run and epoch match in the committing phase of a live lease for first publication. The authoritative store SHALL serialize a shard claim, renewal, revocation or publication against competing transitions. It SHALL return the receipt of a previously accepted identical publication on replay.

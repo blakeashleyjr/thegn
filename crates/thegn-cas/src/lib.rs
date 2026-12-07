@@ -9,6 +9,15 @@ use prost::Message;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use std::{
+    collections::BTreeSet,
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "WireDigest", deny_unknown_fields, rename_all = "camelCase")]
@@ -34,6 +43,101 @@ impl Digest {
     pub fn size_bytes(&self) -> i64 {
         self.size_bytes
     }
+}
+
+/// A filesystem-backed store of immutable, SHA-256-addressed objects.
+#[derive(Debug, Clone)]
+pub struct ObjectStore {
+    root: PathBuf,
+}
+
+impl ObjectStore {
+    /// Opens a store, creating its directory when needed.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        fs::create_dir_all(path.as_ref())?;
+        Ok(Self {
+            root: path.as_ref().to_path_buf(),
+        })
+    }
+
+    /// Adds an object, deduplicating an existing object with the same digest.
+    pub fn put(&self, bytes: &[u8]) -> Result<Digest> {
+        let digest = Digest::of(bytes);
+        let destination = self.root.join(digest.hash());
+        let (temporary, mut file) = loop {
+            let serial = NEXT_TEMP_FILE.fetch_add(1, Ordering::Relaxed);
+            let path = self.root.join(format!(".tmp-{}-{serial}", std::process::id()));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => break (path, file),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            drop(fs::remove_file(&temporary));
+            return Err(error.into());
+        }
+        drop(file);
+
+        let linked = match fs::hard_link(&temporary, &destination) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                self.read(&digest).and_then(|existing| {
+                    ensure!(existing == bytes, "existing object differs from its digest");
+                    Ok(())
+                })
+            }
+            Err(error) => Err(error.into()),
+        };
+        let cleanup = fs::remove_file(temporary);
+        linked?;
+        cleanup?;
+        Ok(digest)
+    }
+
+    /// Reads an object and rejects content that no longer matches its digest.
+    pub fn read(&self, digest: &Digest) -> Result<Vec<u8>> {
+        let bytes = fs::read(self.root.join(digest.hash()))?;
+        ensure!(
+            Digest::of(&bytes) == *digest,
+            "stored object failed digest verification: {}",
+            digest.hash()
+        );
+        Ok(bytes)
+    }
+
+    /// Removes stored objects not named by `referenced` and returns the count.
+    pub fn collect_garbage(&self, referenced: &[Digest]) -> Result<usize> {
+        let referenced = referenced
+            .iter()
+            .map(Digest::hash)
+            .collect::<BTreeSet<_>>();
+        let mut removed = 0;
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(hash) = name.to_str() else {
+                continue;
+            };
+            if !is_digest_hash(hash)
+                || referenced.contains(hash)
+                || !entry.file_type()?.is_file()
+            {
+                continue;
+            }
+            fs::remove_file(entry.path())?;
+            removed += 1;
+        }
+        Ok(removed)
+    }
+}
+
+fn is_digest_hash(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 // Protobuf field numbers follow build.bazel.remote.execution.v2.

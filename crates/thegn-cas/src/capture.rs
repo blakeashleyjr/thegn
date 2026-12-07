@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::{Digest, Entry, encode_directory};
+use crate::{Digest, Entry, ObjectStore, encode_directory};
 
 /// Additional workspace-relative paths omitted from a capture.
 #[derive(Debug, Clone, Default)]
@@ -32,6 +32,15 @@ impl CapturedRoot {
 
     pub fn objects(&self) -> &BTreeMap<String, Vec<u8>> {
         &self.objects
+    }
+
+    /// Writes every verified object in this capture into a content-addressed store.
+    pub fn store_into(&self, store: &ObjectStore) -> Result<()> {
+        self.verify()?;
+        for bytes in self.objects.values() {
+            store.put(bytes)?;
+        }
+        Ok(())
     }
 
     /// Rehash every object and ensure the root object is present and valid.
