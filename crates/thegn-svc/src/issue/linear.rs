@@ -2143,7 +2143,7 @@ mod tests {
         .await;
         assert_eq!(result.unwrap().len(), 1);
         assert_eq!(queries.len(), 1);
-        assert!(queries[0].contains("first: 250"), "{}", queries[0]);
+        assert!(queries[0].contains("first: 100"), "{}", queries[0]);
     }
 
     #[tokio::test]
