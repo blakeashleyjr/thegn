@@ -155,7 +155,7 @@ impl Mock {
     }
 
     /// The custody assertion for a client built with `token`.
-    fn assert_custody_of(&self, token: &str, errors: &[&anyhow::Error]) {
+    pub(crate) fn assert_custody_of(&self, token: &str, errors: &[&anyhow::Error]) {
         for r in self.requests() {
             assert!(!r.target.contains(token), "token in target: {}", r.target);
             assert!(

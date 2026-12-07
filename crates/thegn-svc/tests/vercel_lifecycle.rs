@@ -183,8 +183,8 @@ fn lifecycle_mock() -> (Mock, Arc<Mutex<State>>) {
                 }
             }
             ("POST", "/v2/sandboxes/sessions/sess_abc123/fs/read") => {
-                let path = request
-                    .json()
+                let body = request.json();
+                let path = body
                     .get("path")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
