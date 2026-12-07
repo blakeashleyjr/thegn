@@ -16,5 +16,5 @@ prost.workspace = true
 sha2 = "0.10"
 
 [build-dependencies]
-prost-build = "0.13"
+prost-build = "0.14"
 protox.workspace = true
