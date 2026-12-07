@@ -877,6 +877,33 @@ fn revision_changes_for_sources_and_host_snapshot_without_exposing_secret_values
 }
 
 #[test]
+fn admission_channel_clamp() {
+    let env = TestEnv::default();
+    let overrides = Vec::new();
+    let host_snapshot = hosts();
+    let admitted = admit(AdmissionInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes(
+            "base",
+            false,
+            b"[[agents]]\nname = \"agent\"\ncommand = \"claude\"\n\n[lead]\nagent = \"agent\"\n",
+        ),
+        profile: None,
+        env: &env,
+        overrides: &overrides,
+        hosts: &host_snapshot,
+        paths: &path_context(),
+    })
+    .expect("config with Lead enabled should admit");
+
+    let mut config = admitted.config().clone();
+    let clamped = config.clamp_to_channel(crate::channel::Channel::Stable);
+
+    assert_eq!(clamped, [crate::channel::Feature::Lead]);
+    assert!(config.lead.is_none());
+}
+
+#[test]
 fn failed_admission_never_constructs_an_admitted_config() {
     let env = TestEnv::default();
     let overrides = Vec::new();
