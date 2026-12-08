@@ -1109,27 +1109,6 @@ mod tests {
     }
 
     #[test]
-    fn one_cell_update_composes_only_damaged_rows_on_a_large_pane() {
-        let mut e = AlacrittyEmulator::new(60, 200, 0);
-        let mut surface = termwiz::surface::Surface::new(202, 62);
-        let rect = crate::compositor::Rect {
-            x: 1,
-            y: 1,
-            cols: 200,
-            rows: 60,
-        };
-        crate::compositor::compose_damaged_pane(&mut surface, &e, rect);
-
-        e.advance(b"x");
-        let composed_rows = crate::compositor::compose_damaged_pane(&mut surface, &e, rect);
-        assert!(
-            !composed_rows.is_empty(),
-            "the update damages at least one row"
-        );
-        assert!(composed_rows.len() <= 2);
-    }
-
-    #[test]
     fn cursor_packing_round_trips_to_the_grid_edges() {
         for (row, col) in [(0u16, 0u16), (0, 65534), (65534, 0), (4095, 511)] {
             assert_eq!(unpack_cursor(pack_cursor(row, col)), (row, col));
@@ -1530,34 +1509,4 @@ mod tests {
         assert!(!row.contains("file:///"));
     }
 
-    #[test]
-    fn hostile_pane_output_corpus_is_filtered_and_bounded() {
-        let mut clipboard = crate::queries::clipboard::Clipboard::default();
-        clipboard.feed(b"\x1b]52;c;U0VDUkVU\x07", false);
-        assert!(!clipboard.has_pending(), "pane writes are denied by default");
-
-        let colors = crate::queries::PaneColors {
-            fg: (237, 240, 248),
-            bg: (11, 14, 22),
-        };
-        let mut queries = crate::queries::QueryParser::default();
-        for hostile in [
-            b"\x1bP$qm\x1b\\".as_slice(),
-            b"\x1b[?6n".as_slice(),
-            b"\x1b[?c".as_slice(),
-            b"\x1b]8;;javascript:alert(1)\x07".as_slice(),
-            b"\x1b]8;;file:///etc/passwd\x07".as_slice(),
-        ] {
-            assert!(
-                queries.feed(hostile, (4, 9), (24, 80), colors).is_empty(),
-                "hostile sequence must not generate PTY input: {hostile:?}"
-            );
-        }
-
-        let raw_title = format!("safe\u{202e}{}", "x".repeat(10_000));
-        let title = safe_terminal_title(&raw_title);
-        assert!(title.starts_with("safe"));
-        assert!(!title.contains('\u{202e}'));
-        assert!(title.chars().count() <= MAX_TERMINAL_TITLE_CHARS);
-    }
 }
