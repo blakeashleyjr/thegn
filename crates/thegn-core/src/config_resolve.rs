@@ -3645,6 +3645,50 @@ mod tests {
     }
 
     #[test]
+    fn resolve_provenance_reports_source_layer() {
+        let _state = crate::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, "picker = \"gum\"\nbranch_prefix = \"global/\"\n").unwrap();
+
+        let env = crate::config::MapEnv(
+            [("THEGN_PROFILE".to_string(), "work".to_string())]
+                .into_iter()
+                .collect(),
+        );
+        let profile = crate::config::Config::profile_overlay_path(&env).unwrap();
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        std::fs::write(&profile, "picker = \"select\"\n").unwrap();
+
+        let layers =
+            explain_layers(&env, &["preview.enabled=true".to_string()], Some(file)).unwrap();
+        let origin = layers.origin("picker");
+        assert_eq!(origin.origin, TrustLevel::Profile);
+        assert_eq!(origin.value, serde_json::json!("select"));
+        assert_eq!(origin.trace[0].1, serde_json::json!("auto"));
+        assert_eq!(origin.trace[1].0, TrustLevel::UserGlobal);
+        assert_eq!(origin.trace[1].1, serde_json::json!("gum"));
+        assert_eq!(origin.trace[2].0, TrustLevel::Profile);
+        assert_eq!(origin.trace[2].1, serde_json::json!("select"));
+        assert_eq!(origin.trace[3].0, TrustLevel::Runtime);
+        assert_eq!(origin.trace[4].0, TrustLevel::Runtime);
+        assert_eq!(origin.trace[4].1, serde_json::json!("select"));
+
+        let global_origin = layers.origin("branch_prefix");
+        assert_eq!(global_origin.origin, TrustLevel::UserGlobal);
+        assert_eq!(global_origin.value, serde_json::json!("global/"));
+        assert_eq!(global_origin.trace[0].1, serde_json::json!("tg/"));
+        assert_eq!(global_origin.trace[1].1, serde_json::json!("global/"));
+        assert!(
+            global_origin
+                .trace
+                .iter()
+                .skip(1)
+                .all(|(_, value)| value == &serde_json::json!("global/"))
+        );
+    }
+
+    #[test]
     fn file_sets_reads_the_raw_table() {
         let _state = crate::testenv::IsolatedState::new();
         let dir = tempfile::tempdir().unwrap();
