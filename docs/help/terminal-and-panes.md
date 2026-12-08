@@ -99,8 +99,9 @@ you want a direct key.
   also **drag a tab chip** along the strip; the lifted chip and insertion marker
   show the drop position, including before the first or after the last tab.
   Release outside the strip or press `Esc` to cancel. A click switches tabs
-  when released without moving. Tab order is saved with the layout, so it
-  survives detach and restart.
+  when released without moving. A drag cancels if its press is interrupted, the
+  tab layout changes, or left-button motion stops for three seconds. Tab order
+  is saved with the layout, so it survives detach and restart.
 - `Ctrl-Alt-Shift-b` (`break-pane-to-tab`) — move the focused pane into its own
   new tab, placed right after the current one. Nothing happens when it is the
   tab's only pane.
