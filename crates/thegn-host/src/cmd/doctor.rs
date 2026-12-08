@@ -3541,6 +3541,7 @@ fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
         .update
         .check_enabled(crate::channel_state::current() == thegn_core::channel::Channel::Dev);
     let update_notice = crate::update_notice::cached_notice(update_enabled);
+    let update_check_result = crate::update_notice::cached_check_result(update_enabled);
     serde_json::json!({
         "instance": instance_json(cfg),
         "runtime_exposure": super::doctor_exposure::json(cfg),
@@ -3554,6 +3555,11 @@ fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
         "update_check": {
             "enabled": update_enabled,
             "available": update_notice.is_some(),
+            "result": if update_enabled {
+                update_check_result.unwrap_or("not checked")
+            } else {
+                "disabled"
+            },
         },
         "completions": completions_json(),
         "core_deps": core_deps_json(),
@@ -4177,17 +4183,16 @@ pub fn run(
         .update
         .check_enabled(crate::channel_state::current() == thegn_core::channel::Channel::Dev);
     let update_notice = crate::update_notice::cached_notice(update_enabled);
+    let update_check_result = crate::update_notice::cached_check_result(update_enabled);
     outln!("Update check");
     outln!("  enabled       {}", yn(update_enabled));
     outln!(
-        "  cached result {}",
-        if update_notice.is_some() {
-            "update available"
-        } else if update_enabled {
-            "no available update cached"
+        "  last result   {}",
+        if update_enabled {
+            update_check_result.unwrap_or("not checked")
         } else {
             "disabled"
-        }
+        },
     );
     if let Some(notice) = update_notice {
         outln!("thegn {} is available", notice.version);
