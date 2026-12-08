@@ -118,32 +118,29 @@ fn spawn_unix_accept(
     proxy: bool,
     control_target: Option<String>,
 ) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
+    thegn_core::thread_name::spawn_named("thegn-l-accept", move || {
+        // QoS: background; accepts and dispatches bounded local IPC clients.
         let active = Arc::new(AtomicUsize::new(0));
-        loop {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
-                        active.fetch_sub(1, Ordering::AcqRel);
-                        continue;
-                    }
-                    let active = active.clone();
-                    let target = control_target.clone();
-                    thread::spawn(move || {
-                        if proxy {
-                            if let Err(error) = serve_proxy(stream) {
-                                tracing::debug!(%error, "Lead proxy connection ended with an error");
-                            }
-                        } else if let Some(target) = target {
-                            if let Err(error) = relay_control(stream, &target) {
-                                tracing::debug!(%error, "Lead control relay ended with an error");
-                            }
-                        }
-                        active.fetch_sub(1, Ordering::AcqRel);
-                    });
-                }
-                Err(_) => break,
+        while let Ok((stream, _)) = listener.accept() {
+            if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+                active.fetch_sub(1, Ordering::AcqRel);
+                continue;
             }
+            let active = active.clone();
+            let target = control_target.clone();
+            thegn_core::thread_name::spawn_named("thegn-l-client", move || {
+                // QoS: background; each client performs blocking socket relay I/O.
+                if proxy {
+                    if let Err(error) = serve_proxy(stream) {
+                        tracing::debug!(%error, "Lead proxy connection ended with an error");
+                    }
+                } else if let Some(target) = target
+                    && let Err(error) = relay_control(stream, &target)
+                {
+                    tracing::debug!(%error, "Lead control relay ended with an error");
+                }
+                active.fetch_sub(1, Ordering::AcqRel);
+            });
         }
     })
 }
@@ -223,11 +220,17 @@ struct Request {
 fn read_header(reader: &mut impl Read) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(1024);
     let mut byte = [0u8; 1];
-    while bytes.len() < HEADER_LIMIT {
+    while bytes.len() <= HEADER_LIMIT {
         if reader.read(&mut byte)? == 0 {
             break;
         }
         bytes.push(byte[0]);
+        if bytes.len() > HEADER_LIMIT {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP proxy header too large",
+            ));
+        }
         if bytes.ends_with(b"\r\n\r\n") {
             return Ok(bytes);
         }
@@ -349,7 +352,10 @@ where
 {
     let mut a_read = a.try_clone_stream()?;
     let mut b_write = b.try_clone_stream()?;
-    let forward = thread::spawn(move || std::io::copy(&mut a_read, &mut b_write));
+    let forward = thegn_core::thread_name::spawn_named("thegn-l-copy", move || {
+        // QoS: background; copies bytes for an active socket relay.
+        std::io::copy(&mut a_read, &mut b_write)
+    });
     let reverse = std::io::copy(&mut b, &mut a);
     forward
         .join()
@@ -406,7 +412,8 @@ fn spawn_tcp_accept(
 ) -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
     let alive = Arc::new(AtomicBool::new(true));
     let worker_alive = alive.clone();
-    let task = thread::spawn(move || {
+    let task = thegn_core::thread_name::spawn_named("thegn-l-accept", move || {
+        // QoS: background; polls a nonblocking listener and dispatches local clients.
         let active = Arc::new(AtomicUsize::new(0));
         while worker_alive.load(Ordering::Acquire) {
             match listener.accept() {
@@ -427,7 +434,8 @@ fn spawn_tcp_accept(
                     }
                     let active = active.clone();
                     let path = path.clone();
-                    thread::spawn(move || {
+                    thegn_core::thread_name::spawn_named("thegn-l-client", move || {
+                        // QoS: background; performs blocking socket relay I/O.
                         if let Ok(unix) = UnixStream::connect(path) {
                             if proxy {
                                 if let Err(error) = serve_tcp_proxy(stream, unix) {
@@ -478,9 +486,9 @@ impl SignalHandlers {
         SIGNAL.store(0, Ordering::Release);
         unsafe {
             Self {
-                term: libc::signal(libc::SIGTERM, capture as libc::sighandler_t),
-                interrupt: libc::signal(libc::SIGINT, capture as libc::sighandler_t),
-                hangup: libc::signal(libc::SIGHUP, capture as libc::sighandler_t),
+                term: libc::signal(libc::SIGTERM, capture as *const () as libc::sighandler_t),
+                interrupt: libc::signal(libc::SIGINT, capture as *const () as libc::sighandler_t),
+                hangup: libc::signal(libc::SIGHUP, capture as *const () as libc::sighandler_t),
             }
         }
     }

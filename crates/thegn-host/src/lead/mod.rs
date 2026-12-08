@@ -8,8 +8,6 @@ pub(crate) mod group;
 pub(crate) mod launch;
 pub(crate) mod login;
 pub(crate) mod mcp;
-#[cfg(target_os = "linux")]
-pub(crate) mod netbridge;
 pub(crate) mod setup;
 pub(crate) mod skill;
 pub(crate) mod status;
