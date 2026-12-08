@@ -5576,13 +5576,26 @@ fn panel_width_chip_click_expands_and_tab_click_stays_a_tab() {
         .iter()
         .find(|c| c.row == 0)
         .expect("the tab row carries the width chip");
+    let rendered_row = match &frame.rows[0].line {
+        crate::seg::Line::Segs(segs) => segs
+            .iter()
+            .map(|seg| seg.text.as_str())
+            .collect::<Vec<_>>()
+            .concat(),
+        line => panic!("expected tab row segments, got {line:?}"),
+    };
+    let expected_chip: Vec<char> = rendered_row
+        .chars()
+        .skip(chip.cols.start)
+        .take(chip.cols.end - chip.cols.start)
+        .collect();
+    assert_eq!(
+        painted.get(rect.x + chip.cols.start..rect.x + chip.cols.end),
+        Some(expected_chip.as_slice()),
+        "painted width chip at columns {:?}",
+        chip.cols
+    );
     for x in chip.cols.start..chip.cols.end {
-        assert!(
-            painted
-                .get(rect.x + x)
-                .is_some_and(|cell| !cell.is_whitespace()),
-            "painted width chip at column {x}"
-        );
         assert_eq!(
             panel_hit_at(&model, &ui, rect, rect.x + x, rect.y),
             Some(PanelHit::Expand)
