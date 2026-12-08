@@ -25,10 +25,12 @@ precedence over environment `true`. Dev-channel builds SHALL skip by default
 unless config, environment or CLI explicitly enables checking. The TUI SHALL
 apply config changes after restart. `thegn doctor` SHALL synchronously refresh
 the same cache when checking is enabled. The client SHALL make exactly one
-direct GET to the documented endpoint: redirects, retries and system proxies
+direct GET to `https://api.github.com/repos/blakeashleyjr/thegn/releases?per_page=10`: redirects, retries and system proxies
 SHALL be disabled. The request SHALL have no body and SHALL send exactly
-`Host`, `Accept: */*` and `User-Agent: thegn/<version>`; no account credentials,
-cookies, proxy authorization or other application data SHALL be sent. Invalid
+`Host`, `Accept: */*`, `User-Agent: thegn/<version>`, and `If-None-Match` when
+a cached ETag is available; `304 Not Modified` SHALL reuse the cached selection
+and refresh its check time. No account credentials, cookies, proxy authorization
+or other application data SHALL be sent. Invalid
 response bodies or release tags SHALL be ignored without replacing a previous
 valid release. When a release is newer than the running version, the statusbar
 SHALL show a dismissible notice and `thegn doctor` SHALL report the version and
