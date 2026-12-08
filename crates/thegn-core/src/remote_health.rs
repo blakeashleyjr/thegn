@@ -630,6 +630,8 @@ impl HealthCache {
         let entry = map.entry(key.to_string()).or_default();
         entry.sample = None;
         entry.taken_ms = taken_ms;
+        entry.warning = None;
+        entry.lifetime_left_secs = None;
         entry.error = Some(error);
     }
 
@@ -1003,6 +1005,25 @@ oom [  812.1] Out of memory: Killed process 4242 (rustc) total-vm:5000000kB, ano
         );
         assert_eq!(c.badge("w").unwrap().0, HealthLevel::Warn);
         assert_eq!(c.badge("w").unwrap().1.as_deref(), Some("sprite restarted"));
+    }
+
+    #[test]
+    fn recovered_sample_clears_warning_badge_input() {
+        let c = HealthCache::default();
+        c.record(
+            "w",
+            sample_lm(1.0, 95),
+            1_000,
+            Some("memory pressure".into()),
+            None,
+        );
+        assert_eq!(
+            c.badge("w"),
+            Some((HealthLevel::Warn, Some("memory pressure".into())))
+        );
+
+        c.record("w", sample_lm(1.0, 20), 2_000, None, None);
+        assert_eq!(c.badge("w"), Some((HealthLevel::Ok, None)));
     }
 
     #[test]

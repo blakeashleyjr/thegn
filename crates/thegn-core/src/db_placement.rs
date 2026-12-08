@@ -927,6 +927,23 @@ mod tests {
     }
 
     #[test]
+    fn placement_persists_choice() {
+        let db = db();
+        let event = PlacementEventRow {
+            ts: 42,
+            worktree: "/worktrees/feature".into(),
+            decision: "packed".into(),
+            chosen: "host:build-host-1".into(),
+            trace_json: r#"[{"host":"example-host","outcome":"eligible"}]"#.into(),
+        };
+
+        db.placement_event_put(&event).unwrap();
+
+        let events = db.placement_events(Some("/worktrees/feature"), 1).unwrap();
+        assert_eq!(events, vec![event]);
+    }
+
+    #[test]
     fn migration_is_idempotent() {
         let db = db();
         migrate_v34(db.conn()).unwrap();

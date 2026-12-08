@@ -3645,6 +3645,50 @@ mod tests {
     }
 
     #[test]
+    fn resolve_provenance_reports_source_layer() {
+        let _state = crate::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, "picker = \"gum\"\nbranch_prefix = \"global/\"\n").unwrap();
+
+        let env = crate::config::MapEnv(
+            [("THEGN_PROFILE".to_string(), "work".to_string())]
+                .into_iter()
+                .collect(),
+        );
+        let profile = crate::config::Config::profile_overlay_path(&env).unwrap();
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        std::fs::write(&profile, "picker = \"select\"\n").unwrap();
+
+        let layers =
+            explain_layers(&env, &["preview.enabled=true".to_string()], Some(file)).unwrap();
+        let origin = layers.origin("picker");
+        assert_eq!(origin.origin, TrustLevel::Profile);
+        assert_eq!(origin.value, serde_json::json!("select"));
+        assert_eq!(origin.trace[0].1, serde_json::json!("auto"));
+        assert_eq!(origin.trace[1].0, TrustLevel::UserGlobal);
+        assert_eq!(origin.trace[1].1, serde_json::json!("gum"));
+        assert_eq!(origin.trace[2].0, TrustLevel::Profile);
+        assert_eq!(origin.trace[2].1, serde_json::json!("select"));
+        assert_eq!(origin.trace[3].0, TrustLevel::Runtime);
+        assert_eq!(origin.trace[4].0, TrustLevel::Runtime);
+        assert_eq!(origin.trace[4].1, serde_json::json!("select"));
+
+        let global_origin = layers.origin("branch_prefix");
+        assert_eq!(global_origin.origin, TrustLevel::UserGlobal);
+        assert_eq!(global_origin.value, serde_json::json!("global/"));
+        assert_eq!(global_origin.trace[0].1, serde_json::json!("tg/"));
+        assert_eq!(global_origin.trace[1].1, serde_json::json!("global/"));
+        assert!(
+            global_origin
+                .trace
+                .iter()
+                .skip(1)
+                .all(|(_, value)| value == &serde_json::json!("global/"))
+        );
+    }
+
+    #[test]
     fn file_sets_reads_the_raw_table() {
         let _state = crate::testenv::IsolatedState::new();
         let dir = tempfile::tempdir().unwrap();
@@ -4179,6 +4223,88 @@ mod tests {
             crate::sandbox_pin::EnvSelection::named,
         );
         resolve_environment(cfg, repo, &loc, repo, &selection, &Approvals::deny_all())
+    }
+
+    #[test]
+    fn placement_explicit_env_wins() {
+        let (repo, cfg) = repo_env_fixture(
+            r#"
+                [sandbox]
+                default_env = "default-box"
+                [env.default-box]
+                placement = "provider"
+                [env.default-box.provider]
+                provider = "sprites"
+                [env.repo-box]
+                placement = "ssh"
+                [env.repo-box.ssh]
+                host = "repo.example"
+                [env.explicit-box]
+                placement = "ssh"
+                [env.explicit-box.ssh]
+                host = "explicit.example"
+            "#,
+            "repo-box",
+        );
+
+        let (env, _) = resolve_fixture(repo.path(), &cfg, Some("explicit-box"));
+        assert_eq!(env.name, "explicit-box");
+        let crate::placement::Placement::Ssh(placement) = env.placement else {
+            panic!("explicit env should retain its SSH placement");
+        };
+        assert_eq!(placement.host, "explicit.example");
+
+        let (env, resolved) = resolve_fixture(repo.path(), &cfg, None);
+        assert_eq!(
+            env.name, "default-box",
+            "repo hints cannot select a non-local placement"
+        );
+        assert_eq!(env.placement.kind(), "sprites");
+        let clamp = resolved
+            .events
+            .iter()
+            .find(|event| event.key == "env")
+            .expect("rejected remote repo hint should record a clamp event");
+        assert!(clamp.reason.contains("placement"), "{}", clamp.reason);
+    }
+
+    #[test]
+    fn placement_unavailable_provider_falls_back_or_refuses() {
+        let (repo, cfg) = repo_env_fixture(
+            r#"
+                [sandbox]
+                default_env = "provider-box"
+                failover = "auto"
+                [env.provider-box]
+                placement = "provider"
+                failover = "ask"
+                [env.provider-box.provider]
+                provider = "sprites"
+                up_command = ["thegn-placement-test-command-that-does-not-exist"]
+            "#,
+            "provider-box",
+        );
+
+        let (missing, _) = resolve_fixture(repo.path(), &cfg, Some("missing-box"));
+        assert_eq!(missing.name, "missing-box");
+        assert!(missing.placement.is_local());
+        assert!(missing.unresolved_selection);
+
+        let (provider, _) = resolve_fixture(repo.path(), &cfg, Some("provider-box"));
+        assert_eq!(provider.placement.kind(), "sprites");
+        assert!(provider.placement.transport_refusal().is_none());
+        let failure = provider.placement.ensure().unwrap_err();
+        assert!(
+            failure.contains("thegn-placement-test-command-that-does-not-exist"),
+            "bring-up failure reason should survive: {failure}"
+        );
+        assert_eq!(
+            cfg.env_failover_mode(repo.path(), "provider-box"),
+            crate::config_placement::FailoverMode::Ask
+        );
+        assert!(cfg
+            .env_failover_mode(repo.path(), "provider-box")
+            .blocks());
     }
 
     #[test]

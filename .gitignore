@@ -98,3 +98,6 @@ node_modules/
 
 # Agent-pipeline handoff notes are local working state, not project history.
 /.thegn/pipeline/
+
+# Lane scratch (briefs, reports, reviews) written by agent lanes; never committed.
+/.lane/

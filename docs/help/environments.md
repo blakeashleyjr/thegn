@@ -890,6 +890,9 @@ default for experimental providers.
   only after the pane shows the probe's known shell prompt. It fails when the
   pane reports this machine's hostname (a silent local fallback) and refuses
   to drive a TUI if any config or state path escapes the throwaway directory.
+  A probe `SKIP` exits successfully by default; `--require-prompt` makes every
+  `SKIP` exit nonzero, including when the ready command does not run after a
+  prompt appears. The JSON status remains `SKIP` in either mode.
 
 Latency and throughput are measured and printed, not held to fixed budgets.
 

@@ -131,6 +131,20 @@ clobbering uncommitted work.
 - **THEN** the target ref is not advanced and the row is marked `ready` for a
   later explicit land
 
+### Requirement: Queue views prioritize actionable rows
+
+Thegn SHALL order merge-queue view rows by status priority, then by enqueue
+time oldest first within a priority. Blocked rows precede working rows, which
+precede queued or ready rows; landed and unrecognized statuses follow those
+active rows. This view ordering does not change the drain's oldest-queued-first
+processing order.
+
+#### Scenario: Higher-priority rows precede older lower-priority rows
+
+- **WHEN** a queue view contains a newer blocked row and an older ready row
+- **THEN** the blocked row is shown first, with rows of the same priority ordered
+  oldest enqueue time first
+
 ### Requirement: Host-run merge gate results are labeled untrusted
 
 When a merge gate runs without an isolated runner, user-facing gate results

@@ -58,6 +58,10 @@ bitflags! {
         /// if set then the wheel movement was in the positive
         /// direction, else the negative direction
         const WHEEL_POSITIVE = 1<<6;
+        /// The report begins a button gesture.
+        const PRESS = 1<<0;
+        /// The left button was explicitly released.
+        const LEFT_RELEASE = 1<<7;
     }
 }
 
@@ -649,6 +653,9 @@ pub struct InputParser {
     hold_partial_csi: bool,
     /// Set by `flush_pending` to let a held partial CSI resolve once.
     force_flush: bool,
+    /// Last console mouse button state, used to distinguish presses/releases
+    /// from pointer motion in Windows input records.
+    last_mouse_buttons: MouseButtons,
 }
 
 #[cfg(windows)]
@@ -812,7 +819,7 @@ mod windows {
         }
 
         fn decode_mouse_record<F: FnMut(InputEvent)>(
-            &self,
+            &mut self,
             event: &MOUSE_EVENT_RECORD,
             callback: &mut F,
         ) {
@@ -828,6 +835,18 @@ mod windows {
             if (event.dwButtonState & FROM_LEFT_2ND_BUTTON_PRESSED) != 0 {
                 buttons |= MouseButtons::MIDDLE;
             }
+
+            if buttons.contains(MouseButtons::LEFT)
+                && !self.last_mouse_buttons.contains(MouseButtons::LEFT)
+            {
+                buttons |= MouseButtons::PRESS;
+            } else if !buttons.contains(MouseButtons::LEFT)
+                && self.last_mouse_buttons.contains(MouseButtons::LEFT)
+            {
+                buttons |= MouseButtons::LEFT_RELEASE;
+            }
+            self.last_mouse_buttons = buttons
+                & (MouseButtons::LEFT | MouseButtons::RIGHT | MouseButtons::MIDDLE);
 
             let modifiers = modifiers_from_ctrl_key_state(event.dwControlKeyState);
 
@@ -906,6 +925,7 @@ impl InputParser {
             state: InputState::Normal,
             hold_partial_csi: false,
             force_flush: false,
+            last_mouse_buttons: MouseButtons::NONE,
         }
     }
 
@@ -1936,6 +1956,33 @@ mod test {
                 })
             ],
             res
+        );
+    }
+
+    #[test]
+    fn sgr_mouse_preserves_left_press_drag_release_and_other_reports() {
+        let mut parser = InputParser::new();
+        let events = parser.parse_as_vec(
+            b"\x1b[<0;1;1M\x1b[<32;2;1M\x1b[<0;3;1m\x1b[<35;4;1M\x1b[<2;5;1M",
+            MAYBE_MORE,
+        );
+        let buttons: Vec<MouseButtons> = events
+            .into_iter()
+            .map(|event| match event {
+                InputEvent::Mouse(mouse) => mouse.mouse_buttons,
+                other => panic!("expected mouse input, got {other:?}"),
+            })
+            .collect();
+
+        assert_eq!(
+            buttons,
+            [
+                MouseButtons::LEFT | MouseButtons::PRESS,
+                MouseButtons::LEFT,
+                MouseButtons::LEFT_RELEASE,
+                MouseButtons::NONE,
+                MouseButtons::RIGHT | MouseButtons::PRESS,
+            ]
         );
     }
 

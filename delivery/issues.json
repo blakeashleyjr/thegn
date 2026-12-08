@@ -1329,6 +1329,13 @@
       ]
     },
     {
+      "issue": "THE-2945",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-job-contract-v0"
+      ]
+    },
+    {
       "issue": "THE-2963",
       "project": "Agent & Workflow Platform",
       "changes": [

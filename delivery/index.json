@@ -276,8 +276,12 @@
       "change": "add-job-contract-v0",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
-      "owners": [],
-      "untracked_rationale": "The 18 November architecture handoff and roadmap BC 764 own this increment. No Linear issue was supplied for the Jobs contract.",
+      "owners": [
+        {
+          "issue": "THE-2945",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
       "summary": "Shared input, result, directory, lease and handshake fixtures land first. Durable queue and executor conformance remain open."
     },
     {
@@ -3274,7 +3278,7 @@
           "project": "Distribution & Release Readiness"
         }
       ],
-      "summary": "Check stable GitHub releases daily and show a dismissible, install-specific upgrade notice."
+      "summary": "Check the ten-release GitHub list daily, select the newest applicable semantic version by build policy, retain both selections and ETag state, and report release found, no release found, or request error in doctor."
     },
     {
       "change": "usage-overlay-actions",

@@ -1217,6 +1217,29 @@ mod tests {
     }
 
     #[test]
+    fn scrolled_view_stays_on_the_same_lines_when_output_arrives() {
+        let mut e = AlacrittyEmulator::new(3, 20, 100);
+        for i in 1..=8 {
+            e.advance(format!("line{i}\r\n").as_bytes());
+        }
+
+        e.scroll_up(1);
+        let pinned: Vec<String> = (0..3)
+            .map(|r| e.row_text(r).unwrap_or_default())
+            .collect();
+        assert!(e.scrollback() > 0, "one row enters scrollback");
+
+        for i in 9..=12 {
+            e.advance(format!("line{i}\r\n").as_bytes());
+        }
+
+        let after_output: Vec<String> = (0..3)
+            .map(|r| e.row_text(r).unwrap_or_default())
+            .collect();
+        assert_eq!(after_output, pinned, "new output must not move the view");
+    }
+
+    #[test]
     fn scrollback_text_returns_history_and_live_screen() {
         let mut e = AlacrittyEmulator::new(10, 80, 100);
         for i in 1..=30 {

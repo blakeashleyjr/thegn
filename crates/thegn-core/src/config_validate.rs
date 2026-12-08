@@ -318,7 +318,7 @@ pub fn validate_diagnostics_with_policy(
         .iter()
         .map(|message| ValidationDiagnostic {
             severity: ValidationSeverity::Warning,
-            message: message.clone(),
+            message: locate_compat_diagnostic(body, message.clone()),
         })
         .collect();
     let (errors, ignorable) = split_unknown_keys(validate_normalized(&normalized.body), policy);
@@ -543,6 +543,26 @@ fn locate_diagnostic(body: &str, message: String) -> String {
         Some(offset) => format!("{message} ({})", source_location(body, offset)),
         None => message,
     }
+}
+
+/// Attach a compatibility warning to the original legacy key's value span.
+fn locate_compat_diagnostic(body: &str, message: String) -> String {
+    let Some((_, remainder)) = message.split_once("deprecated config key `") else {
+        return message;
+    };
+    let Some((path, _)) = remainder.split_once('`') else {
+        return message;
+    };
+    let Ok(document) = toml_edit::Document::<&str>::parse(body) else {
+        return message;
+    };
+    let Some(parts) = diagnostic_path_parts(path) else {
+        return message;
+    };
+    let Some(offset) = table_span_at_path(document.as_table(), &parts).map(|span| span.start) else {
+        return message;
+    };
+    format!("{message} ({})", source_location(body, offset))
 }
 
 #[derive(Clone, Copy)]
@@ -2658,14 +2678,14 @@ template = "image:registry.example/dev:1"
     }
 
     #[test]
-    fn unknown_keys_fail_strict_validation_with_a_hint() {
-        let errs = validate_str("[sandbox]\nenabeld = true\n");
-        assert_eq!(errs.len(), 1, "{errs:?}");
-        assert!(
-            errs[0].starts_with("sandbox.enabeld: unknown key"),
-            "{errs:?}"
+    fn unknown_key_suggests_nearest() {
+        assert_eq!(
+            validate_str("[sandbox]\nenabeld = true\n"),
+            vec![
+                "sandbox.enabeld: unknown key (did you mean `enabled`?) (line 2, column 11)"
+                    .to_string()
+            ]
         );
-        assert!(errs[0].contains("did you mean `enabled`"), "{errs:?}");
         // Top level, no close match.
         let errs = validate_str("zzz_not_a_key = 1\n");
         assert_eq!(
@@ -2689,6 +2709,44 @@ template = "image:registry.example/dev:1"
             Some("worktrees_dir")
         );
         assert_eq!(nearest_key("totally", ["worktrees_dir"].into_iter()), None);
+    }
+
+    #[test]
+    fn wrong_type_names_key_and_line() {
+        assert_eq!(
+            validate_str("[sandbox]\nenabled = \"false\"\n"),
+            vec![
+                "config would be rejected on load: invalid value type; sandbox.enabled: expected boolean, got string (line 2, column 11)"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn deprecated_key_warning_keeps_legacy_value_location() {
+        let body = "# retained legacy setting\n\nworkspaces_dir = \"/legacy\"\n";
+        assert_eq!(
+            validate_diagnostics(body),
+            vec![ValidationDiagnostic {
+                severity: ValidationSeverity::Warning,
+                message: format!(
+                    "deprecated config key `workspaces_dir`; use `projects_dir` (accepted for {} stable releases; removal: {}) (line 3, column 18)",
+                    crate::config_compat::LEGACY_RELEASE_WINDOW,
+                    crate::config_compat::LEGACY_REMOVAL_RELEASE
+                ),
+            }]
+        );
+    }
+
+    #[test]
+    fn out_of_range_names_key_and_line() {
+        assert_eq!(
+            validate_str("[activity]\nquiet_grace_secs = 315360001\n"),
+            vec![
+                "activity.quiet_grace_secs: duration must be in 0..=315360000 in the field's documented units (got 315360001) (line 2, column 20)"
+                    .to_string()
+            ]
+        );
     }
 
     #[test]

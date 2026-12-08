@@ -23,6 +23,30 @@ The CAS library SHALL encode REAPI Directory objects with entries sorted within 
 - **WHEN** two encoders receive the same files, executable bits, child directory references and symlinks in different orders
 - **THEN** they produce identical bytes and the same root digest
 
+### Requirement: Verified CAS object storage
+
+The CAS library SHALL publish each object only after its full content is written,
+deduplicate concurrent writes of identical bytes, and verify both digest and
+size when reading. Callers SHALL exclude object publication and reference
+changes from taking the live-digest snapshot through completion of garbage
+collection. Garbage collection SHALL preserve every referenced digest in that
+snapshot.
+
+#### Scenario: Concurrent upload of identical content
+
+- **WHEN** multiple writers add the same bytes at once
+- **THEN** they receive the same digest and one complete object is readable
+
+#### Scenario: Corruption and interrupted publication
+
+- **WHEN** a stored object's bytes change or a writer has not finished publishing
+- **THEN** reads reject corrupted content and no partial object is visible
+
+#### Scenario: Collection with a live reference
+
+- **WHEN** garbage collection receives a set of referenced digests
+- **THEN** referenced objects remain readable and unreferenced objects are removed
+
 ### Requirement: Fenced publication
 
 The authority SHALL require an exact worker, run and epoch match in the committing phase of a live lease for first publication. The authoritative store SHALL serialize a shard claim, renewal, revocation or publication against competing transitions. It SHALL return the receipt of a previously accepted identical publication on replay.
@@ -39,7 +63,7 @@ The authority SHALL require an exact worker, run and epoch match in the committi
 
 ### Requirement: SQLite command authority
 
-The local command authority SHALL admit one logical invocation per submit key, reject a changed request under that key, issue bounded claims with monotonically increasing epochs, and serialize heartbeat, cancellation and publication against the current attempt. A failed attempt MAY be retried only by its current live worker, with the attempt retained and the next claim delayed until its persisted backoff deadline. Cancellation of a queued or leased run SHALL close its active attempt; completed and cancelled runs SHALL remain terminal. The authority SHALL retain physical attempt rows and retry deadlines across reopen, commit the receipt and completion outbox event atomically, expose pending work to restart scans, and hold an attempt whose external effect has an unknown outcome.
+The local command authority SHALL admit one logical invocation per submit key, reject a changed request under that key, issue bounded claims with monotonically increasing epochs, and serialize heartbeat, release, cancellation and publication against the current attempt. Only the current unexpired worker and epoch may release an attempt; a successful release makes the logical command eligible for another claim. A failed attempt MAY be retried only by its current live worker, with the attempt retained and the next claim delayed until its persisted backoff deadline. Cancellation of a queued or leased run SHALL close its active attempt; completed and cancelled runs SHALL remain terminal. The authority SHALL retain physical attempt rows and retry deadlines across reopen, commit the receipt and completion outbox event atomically, expose pending work to restart scans, and hold an attempt whose external effect has an unknown outcome.
 
 #### Scenario: Durable claim and publication
 
@@ -65,6 +89,16 @@ The local command authority SHALL admit one logical invocation per submit key, r
 
 - **WHEN** a run is completed or cancelled and the database is reopened
 - **THEN** it remains terminal and cannot be claimed, retried or cancelled into another state
+
+#### Scenario: Release is fenced to the current worker
+
+- **WHEN** a worker releases its live attempt, or a different worker or stale epoch attempts the release
+- **THEN** the live attempt is returned to the queue only for its current worker and epoch, and other releases are refused
+
+#### Scenario: Lease time is checked after writer-lock acquisition
+
+- **WHEN** a claim, renewal or release waits for SQLite's writer lock while the lease expires
+- **THEN** the authority checks liveness at the time it acquires the lock, and a renewal never shortens the stored expiry
 
 ### Requirement: Bounded guest framing
 

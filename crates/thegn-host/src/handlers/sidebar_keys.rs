@@ -2413,6 +2413,118 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_keys_collapse_updates_frame() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (session, mut model, mut sb) = batch_fixture();
+        let rect = crate::compositor::Rect {
+            x: 0,
+            y: 0,
+            cols: 36,
+            rows: 20,
+        };
+        sb.handle_key(&KeyCode::DownArrow, Modifiers::NONE, &mut model, &session);
+        assert_eq!(sb.cursor, 1, "down moves to the next rendered row");
+        let down_frame = crate::sidebar_view::build_sidebar(&model, rect, 0);
+        assert_eq!(
+            model.sidebar_selected, sb.cursor,
+            "down syncs selection to the frame model"
+        );
+        assert!(
+            down_frame
+                .rows
+                .iter()
+                .any(|row| row.cursor_bar && row.visible_index == model.sidebar_selected)
+        );
+        sb.handle_key(&KeyCode::UpArrow, Modifiers::NONE, &mut model, &session);
+        assert_eq!(sb.cursor, 0, "up returns to the previous rendered row");
+        let up_frame = crate::sidebar_view::build_sidebar(&model, rect, 0);
+        assert_eq!(
+            model.sidebar_selected, sb.cursor,
+            "up syncs selection to the frame model"
+        );
+        assert!(
+            up_frame
+                .rows
+                .iter()
+                .any(|row| row.cursor_bar && row.visible_index == model.sidebar_selected)
+        );
+        let batch = batch_idx(&model);
+        let member_keys: Vec<String> = model
+            .sidebar_rows
+            .iter()
+            .filter(|row| {
+                row.kind == crate::sidebar::RowKind::Worktree
+                    && row
+                        .branch
+                        .as_deref()
+                        .is_some_and(|branch| branch.starts_with("b158-"))
+            })
+            .map(|row| row.pin_key.clone())
+            .collect();
+        sb.cursor = batch;
+        sb.handle_key(&KeyCode::Enter, Modifiers::NONE, &mut model, &session);
+        let open_frame = crate::sidebar_view::build_sidebar(&model, rect, 0);
+        let open_member_indices: Vec<usize> = model
+            .sidebar_rows
+            .iter()
+            .filter(|row| row.visible && member_keys.contains(&row.pin_key))
+            .enumerate()
+            .map(|(index, _)| index)
+            .collect();
+        assert!(
+            !open_member_indices.is_empty(),
+            "the fixture has rendered batch members"
+        );
+        assert!(
+            open_member_indices.iter().all(|index| open_frame
+                .rows
+                .iter()
+                .any(|row| row.visible_index == *index)),
+            "expanded batch members appear in the rendered frame"
+        );
+        assert_eq!(
+            model.sidebar_selected, sb.cursor,
+            "expanding syncs selection to the frame model"
+        );
+        assert!(
+            open_frame
+                .rows
+                .iter()
+                .any(|row| row.cursor_bar && row.visible_index == model.sidebar_selected),
+            "the rendered cursor remains on the expanded batch header"
+        );
+
+        sb.handle_key(&KeyCode::Enter, Modifiers::NONE, &mut model, &session);
+        let collapsed_frame = crate::sidebar_view::build_sidebar(&model, rect, 0);
+        let collapsed_member_indices: Vec<usize> = model
+            .sidebar_rows
+            .iter()
+            .filter(|row| row.visible && member_keys.contains(&row.pin_key))
+            .enumerate()
+            .map(|(index, _)| index)
+            .collect();
+        assert!(
+            collapsed_member_indices.is_empty(),
+            "collapsed members are hidden in the model"
+        );
+        assert_eq!(
+            collapsed_frame.rows.len(),
+            model.sidebar_rows.iter().filter(|row| row.visible).count()
+        );
+        assert_eq!(
+            model.sidebar_selected, sb.cursor,
+            "collapsing syncs selection to the frame model"
+        );
+        assert!(
+            collapsed_frame
+                .rows
+                .iter()
+                .any(|row| row.cursor_bar && row.visible_index == model.sidebar_selected),
+            "the rendered cursor remains on the collapsed batch header"
+        );
+    }
+
+    #[test]
     fn left_on_a_member_collapses_its_batch_and_lands_on_it() {
         let _state = crate::testenv::IsolatedState::new();
         let (session, mut model, mut sb) = batch_fixture();

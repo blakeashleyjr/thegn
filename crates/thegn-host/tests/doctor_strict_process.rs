@@ -67,16 +67,24 @@ impl Fixture {
         output
     }
 
-    fn cache_update_notice(&self) {
+    fn cache_update_result(&self, result: &str) {
         let path = self.root.join("state/thegn/update-check.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let checked_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
+        let include_prereleases = env!("CARGO_PKG_VERSION").contains('-');
+        let latest = if result != "release_found" {
+            "null"
+        } else if include_prereleases {
+            "\"9999999.0.0-alpha.1\""
+        } else {
+            "\"9999999.0.0\""
+        };
         std::fs::write(
             path,
-            format!(r#"{{"checked_at":{checked_at},"latest":"9999999.0.0"}}"#),
+            format!(r#"{{"checked_at":{checked_at},"latest":{latest},"stable_latest":{latest},"prerelease_latest":{latest},"include_prereleases":{include_prereleases},"last_check":"{result}"}}"#),
         )
         .unwrap();
     }
@@ -97,7 +105,7 @@ fn doctor_strict_process_exit_codes_follow_production_text_and_json_paths() {
         "update-enabled.toml",
         "[update]\ncheck = true\n\n[sandbox]\nenabled = false\n",
     );
-    fixture.cache_update_notice();
+    fixture.cache_update_result("release_found");
 
     for (config, json, strict, expected, snapshot) in [
         (&healthy, false, true, 0, None),
@@ -128,9 +136,34 @@ fn doctor_strict_process_exit_codes_follow_production_text_and_json_paths() {
             );
             if config == &update_enabled {
                 assert_eq!(report["update_check"]["enabled"], true);
-                assert_eq!(report["update"]["version"], "9999999.0.0");
+                assert!(
+                    report["update"]["version"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("9999999.0.0")
+                );
             }
         }
+    }
+}
+
+#[test]
+fn doctor_process_reports_empty_and_failed_update_checks_in_text_and_json() {
+    let fixture = Fixture::new();
+    let config = fixture.config(
+        "update-enabled.toml",
+        "[update]\ncheck = true\n\n[sandbox]\nenabled = false\n",
+    );
+    for (result, phrase) in [
+        ("no_release_found", "no release found"),
+        ("request_error", "request error"),
+    ] {
+        fixture.cache_update_result(result);
+        let text = fixture.run(&config, &["doctor"]);
+        assert!(String::from_utf8_lossy(&text.stdout).contains(phrase));
+        let json = fixture.run(&config, &["doctor", "--json"]);
+        let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        assert_eq!(report["update_check"]["result"], phrase);
     }
 }
 
