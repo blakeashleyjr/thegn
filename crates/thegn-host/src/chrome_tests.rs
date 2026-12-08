@@ -260,8 +260,8 @@ fn sidebar_frame_empty() {
         assert_eq!(
             sidebar_paint_golden(&model, rect),
             concat!(
-                "WORKSPACES           \n",
-                "                    \n                    \n                    "
+                " WORKSPACES  manual \n",
+                "                    \n                    \n                    \n"
             )
         );
         let one_repo = FrameModel {
@@ -271,8 +271,8 @@ fn sidebar_frame_empty() {
         assert_eq!(
             sidebar_paint_golden(&one_repo, rect),
             concat!(
-                "WORKSPACES           \n",
-                "                    \n|   v * alpha       \n                    "
+                " WORKSPACES  manual \n",
+                "                    \n|   v * alpha       \n                    \n"
             )
         );
     });
@@ -318,8 +318,10 @@ fn sidebar_folders_collapsed() {
         position: 0,
         created_at: 0,
     }];
-    let mut view = crate::sidebar::ViewState::default();
-    view.pins = vec!["alpha/pinned".into()];
+    let mut view = crate::sidebar::ViewState {
+        pins: vec!["alpha/pinned".into()],
+        ..Default::default()
+    };
     let expanded_rows = crate::sidebar::build_rows(
         &session,
         &workspaces,
@@ -365,7 +367,7 @@ fn sidebar_folders_collapsed() {
     );
     assert_eq!(
         sidebar_frame_golden(&expanded_model, rect, 0),
-        "0@2+1* alpha\n1@3+1 pinned\n2@4+1 Backend\n3@5+1 feature\n4@6+1 home\n5@7+1 later"
+        "0@2+1* alpha\n1@3+1 pinned\n2@4+1 home\n3@5+1 later\n4@6+1 Backend\n5@7+1 feature"
     );
 
     view.collapsed.insert("alpha/folder:1".into());
@@ -384,7 +386,7 @@ fn sidebar_folders_collapsed() {
     };
     assert_eq!(
         sidebar_frame_golden(&model, rect, 0),
-        "0@2+1* alpha\n1@3+1 pinned\n2@4+1 Backend\n3@5+1 home\n4@6+1 later"
+        "0@2+1* alpha\n1@3+1 pinned\n2@4+1 home\n3@5+1 later\n4@6+1 Backend"
     );
     crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Ascii, || {
         let painted = sidebar_paint_golden(&model, rect);
@@ -452,7 +454,7 @@ fn sidebar_remote_badge() {
         let painted = sidebar_paint_golden(&model, rect);
         assert_eq!(
             painted.lines().nth(3).unwrap(),
-            "|   + * remote-task                    "
+            "|   + * remote-task                     "
         );
         let badge_line = painted.lines().nth(4).unwrap();
         assert!(
