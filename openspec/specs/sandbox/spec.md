@@ -793,6 +793,10 @@ whose create crashed between the intent write and finalize.
 - **WHEN** a Fly `creating` ledger record is older than the stale-creating grace
   age (the create crashed before finalize)
 - **THEN** the Fly reaper best-effort destroys the app and drops the record
+- **AND** when the create response ID was not persisted, the reaper verifies a
+  sole managed Machine with the expected sandbox name, controller metadata,
+  and provider creation time before cleanup; missing or ambiguous evidence is
+  quarantined without lifecycle calls
 
 ### Requirement: Provider secrets resolve through a layered store
 
