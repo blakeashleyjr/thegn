@@ -424,10 +424,11 @@ mod tests {
     use super::*;
     use std::{
         sync::{
+            mpsc,
             Arc,
             atomic::{AtomicU64, Ordering},
         },
-        mpsc, thread,
+        thread,
     };
 
     fn queue(path: &Path, now: Arc<AtomicU64>) -> CommandQueue {
