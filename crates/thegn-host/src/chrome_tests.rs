@@ -231,19 +231,24 @@ fn huge_terminal_layout_invariants() {
         assert!(within(chrome.center_tabs));
         assert!(within(chrome.center));
         assert!(
-            chrome.sidebar.is_some_and(|rect| within(rect)),
+            chrome.sidebar.is_some_and(&within),
             "sidebar missing at {cols}x{rows}"
         );
-        assert!(
-            chrome.panel.is_some_and(|rect| within(rect)),
-            "panel missing at {cols}x{rows}"
+        assert_eq!(
+            chrome.panel.is_some_and(&within),
+            cols >= layout::PANEL_MIN_COLS,
+            "unexpected panel visibility at {cols}x{rows}"
         );
         assert!(
-            chrome.strip.is_some_and(|rect| within(rect)),
+            chrome.strip.is_some_and(&within),
             "strip missing at {cols}x{rows}"
         );
         assert!(chrome.sep_left.is_some_and(|x| x < cols));
-        assert!(chrome.sep_right.is_some_and(|x| x < cols));
+        assert_eq!(
+            chrome.sep_right.is_some_and(|x| x < cols),
+            cols >= layout::PANEL_MIN_COLS,
+            "unexpected right separator visibility at {cols}x{rows}"
+        );
 
         let frames = center.layout_framed(chrome.center);
         assert!(!frames.is_empty(), "no pane frame at {cols}x{rows}");
