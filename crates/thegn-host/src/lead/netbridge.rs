@@ -148,10 +148,10 @@ fn spawn_unix_accept(
     })
 }
 
-fn relay_control(mut unix: UnixStream, target: &str) -> std::io::Result<()> {
+fn relay_control(unix: UnixStream, target: &str) -> std::io::Result<()> {
     unix.set_read_timeout(Some(IDLE))?;
     unix.set_write_timeout(Some(IDLE))?;
-    let mut tcp = TcpStream::connect(target)?;
+    let tcp = TcpStream::connect(target)?;
     tcp.set_read_timeout(Some(IDLE))?;
     tcp.set_write_timeout(Some(IDLE))?;
     relay_bidirectional(unix, tcp)
@@ -167,16 +167,16 @@ fn serve_proxy_with(
 ) -> std::io::Result<()> {
     client.set_read_timeout(Some(IDLE))?;
     client.set_write_timeout(Some(IDLE))?;
-    let header = match read_header(&mut client) {
+    let header = match read_header(client) {
         Ok(header) => header,
         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
-            return response(&mut client, "431 Request Header Fields Too Large");
+            return response(client, "431 Request Header Fields Too Large");
         }
         Err(error) => return Err(error),
     };
     let request = match parse_request(&header) {
         Ok(request) => request,
-        Err(status) => return response(&mut client, status),
+        Err(status) => return response(client, status),
     };
     let addresses = match (request.host.as_str(), request.port).to_socket_addrs() {
         Ok(addresses) => addresses.collect::<Vec<_>>(),
