@@ -1,10 +1,10 @@
-//! Daily, best-effort check for a newer stable GitHub release.
+//! Daily, best-effort check for a newer GitHub release.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-const RELEASE_URL: &str = "https://api.github.com/repos/blakeashleyjr/thegn/releases/latest";
+const RELEASE_URL: &str = "https://api.github.com/repos/blakeashleyjr/thegn/releases?per_page=10";
 const CACHE_TTL_SECS: u64 = 24 * 60 * 60;
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -12,7 +12,23 @@ struct Cache {
     checked_at: i64,
     latest: Option<String>,
     #[serde(default)]
+    stable_latest: Option<String>,
+    #[serde(default)]
+    prerelease_latest: Option<String>,
+    #[serde(default)]
     etag: Option<String>,
+    #[serde(default)]
+    include_prereleases: bool,
+    #[serde(default)]
+    last_check: Option<CheckResult>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CheckResult {
+    ReleaseFound,
+    NoReleaseFound,
+    RequestError,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,19 +49,27 @@ fn state() -> &'static Mutex<NoticeState> {
 }
 
 trait ReleaseSource {
-    fn latest(&self, etag: Option<&str>) -> Result<ReleaseResult, ()>;
+    fn latest(&self, etag: Option<&str>, include_prereleases: bool) -> Result<ReleaseResult, ()>;
 }
 
 struct ReleaseResult {
     latest: Option<String>,
+    stable_latest: Option<String>,
+    prerelease_latest: Option<String>,
     etag: Option<String>,
+    check: CheckResult,
 }
 
 struct GithubRelease;
 
 impl ReleaseSource for GithubRelease {
-    fn latest(&self, etag: Option<&str>) -> Result<ReleaseResult, ()> {
-        fetch_latest_with_etag(RELEASE_URL, Duration::from_secs(5), etag)
+    fn latest(&self, etag: Option<&str>, include_prereleases: bool) -> Result<ReleaseResult, ()> {
+        fetch_latest_with_etag(
+            RELEASE_URL,
+            Duration::from_secs(5),
+            etag,
+            include_prereleases,
+        )
     }
 }
 
@@ -56,7 +80,7 @@ fn fetch_latest(url: &str) -> Result<String, ()> {
 
 #[cfg(test)]
 fn fetch_latest_with_timeout(url: &str, timeout: Duration) -> Result<String, ()> {
-    let result = fetch_latest_with_etag(url, timeout, None)?;
+    let result = fetch_latest_with_etag(url, timeout, None, true)?;
     result.latest.ok_or(())
 }
 
@@ -64,6 +88,7 @@ fn fetch_latest_with_etag(
     url: &str,
     timeout: Duration,
     etag: Option<&str>,
+    include_prereleases: bool,
 ) -> Result<ReleaseResult, ()> {
     let client = reqwest::blocking::Client::builder()
         .timeout(timeout)
@@ -84,12 +109,15 @@ fn fetch_latest_with_etag(
     if response.status() == reqwest::StatusCode::NOT_MODIFIED {
         return Ok(ReleaseResult {
             latest: None,
+            stable_latest: None,
+            prerelease_latest: None,
             etag: response
                 .headers()
                 .get(reqwest::header::ETAG)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned)
                 .or_else(|| etag.map(str::to_owned)),
+            check: CheckResult::ReleaseFound,
         });
     }
     if !response.status().is_success() {
@@ -103,11 +131,53 @@ fn fetch_latest_with_etag(
     #[derive(serde::Deserialize)]
     struct Release {
         tag_name: String,
+        draft: bool,
+        prerelease: bool,
     }
-    let release: Release = response.json().map_err(|_| ())?;
+    let releases: Vec<Release> = response.json().map_err(|_| ())?;
+    let mut malformed_eligible_tag = false;
+    let versions = releases
+        .into_iter()
+        .filter(|release| !release.draft)
+        .filter_map(|release| {
+            let tag = release.tag_name.trim_start_matches('v').to_owned();
+            if let Some(version) = parse_version(&tag) {
+                Some((version, tag, release.prerelease))
+            } else {
+                malformed_eligible_tag |= include_prereleases || !release.prerelease;
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    let select = |stable_only: bool| {
+        versions
+            .iter()
+            .filter(|(version, _, marked_pre)| {
+                !stable_only || (version.3 == u64::MAX && !*marked_pre)
+            })
+            .max_by_key(|(version, _, _)| *version)
+            .map(|(_, tag, _)| tag.clone())
+    };
+    let stable_latest = select(true);
+    let prerelease_latest = select(false);
+    let latest = if include_prereleases {
+        prerelease_latest.clone()
+    } else {
+        stable_latest.clone()
+    };
+    let check = if latest.is_some() {
+        CheckResult::ReleaseFound
+    } else if malformed_eligible_tag {
+        CheckResult::RequestError
+    } else {
+        CheckResult::NoReleaseFound
+    };
     Ok(ReleaseResult {
-        latest: Some(release.tag_name.trim_start_matches('v').to_owned()),
+        latest,
+        stable_latest,
+        prerelease_latest,
         etag: response_etag,
+        check,
     })
 }
 
@@ -155,22 +225,55 @@ fn cache_fresh(cache: &Cache, now: i64) -> bool {
     now >= cache.checked_at && now.saturating_sub(cache.checked_at) < CACHE_TTL_SECS as i64
 }
 
-fn latest_version<S: ReleaseSource>(source: &S, path: &Path, now: i64) -> Option<String> {
+fn latest_version<S: ReleaseSource>(
+    source: &S,
+    path: &Path,
+    now: i64,
+    include_prereleases: bool,
+) -> Option<String> {
     let _lock = cache_lock(path)?;
     let cached = read_cache(path);
-    if let Some(cache) = cached.as_ref().filter(|cache| cache_fresh(cache, now)) {
-        return cache.latest.clone();
+    if let Some(cache) = cached
+        .as_ref()
+        .filter(|cache| cache_fresh(cache, now) && cache.last_check.is_some())
+    {
+        return selection(cache, include_prereleases);
     }
-    let cached_etag = cached.as_ref().and_then(|cache| cache.etag.clone());
-    match source.latest(cached_etag.as_deref()) {
+    let cached_etag = cached
+        .as_ref()
+        .filter(|c| c.stable_latest.is_some() || c.prerelease_latest.is_some())
+        .and_then(|cache| cache.etag.clone());
+    match source.latest(cached_etag.as_deref(), include_prereleases) {
         Ok(result) if result.latest.is_none() => {
-            let previous = cached.and_then(|cache| cache.latest);
+            let previous = if result.check != CheckResult::NoReleaseFound {
+                cached
+                    .as_ref()
+                    .and_then(|cache| selection(cache, include_prereleases))
+            } else {
+                None
+            };
             write_cache(
                 path,
                 &Cache {
                     checked_at: now,
                     latest: previous.clone(),
+                    stable_latest: if result.check == CheckResult::NoReleaseFound {
+                        None
+                    } else {
+                        cached.as_ref().and_then(|c| c.stable_latest.clone())
+                    },
+                    prerelease_latest: if result.check == CheckResult::NoReleaseFound {
+                        None
+                    } else {
+                        cached.as_ref().and_then(|c| c.prerelease_latest.clone())
+                    },
                     etag: result.etag,
+                    include_prereleases,
+                    last_check: Some(match (result.check, previous.is_some()) {
+                        (CheckResult::ReleaseFound, true) => CheckResult::ReleaseFound,
+                        (CheckResult::ReleaseFound, false) => CheckResult::NoReleaseFound,
+                        (check, _) => check,
+                    }),
                 },
             );
             previous
@@ -183,6 +286,7 @@ fn latest_version<S: ReleaseSource>(source: &S, path: &Path, now: i64) -> Option
         {
             let latest = result
                 .latest
+                .clone()
                 .unwrap_or_default()
                 .trim_start_matches('v')
                 .to_owned();
@@ -191,19 +295,29 @@ fn latest_version<S: ReleaseSource>(source: &S, path: &Path, now: i64) -> Option
                 &Cache {
                     checked_at: now,
                     latest: Some(latest.clone()),
+                    stable_latest: result.stable_latest,
+                    prerelease_latest: result.prerelease_latest,
                     etag: result.etag,
+                    include_prereleases,
+                    last_check: Some(result.check),
                 },
             );
             Some(latest)
         }
-        Ok(_) => {
-            let previous = cached.and_then(|cache| cache.latest);
+        Ok(result) => {
+            let previous = cached
+                .as_ref()
+                .and_then(|cache| selection(cache, include_prereleases));
             write_cache(
                 path,
                 &Cache {
                     checked_at: now,
                     latest: previous.clone(),
+                    stable_latest: cached.as_ref().and_then(|c| c.stable_latest.clone()),
+                    prerelease_latest: cached.as_ref().and_then(|c| c.prerelease_latest.clone()),
                     etag: cached_etag.clone(),
+                    include_prereleases,
+                    last_check: Some(result.check),
                 },
             );
             previous
@@ -211,13 +325,19 @@ fn latest_version<S: ReleaseSource>(source: &S, path: &Path, now: i64) -> Option
         Err(()) => {
             // Record failed attempts too, so an offline launch does not retry
             // on every subsequent startup. Preserve the last known release.
-            let previous = cached.and_then(|cache| cache.latest);
+            let previous = cached
+                .as_ref()
+                .and_then(|cache| selection(cache, include_prereleases));
             write_cache(
                 path,
                 &Cache {
                     checked_at: now,
                     latest: previous.clone(),
+                    stable_latest: cached.as_ref().and_then(|c| c.stable_latest.clone()),
+                    prerelease_latest: cached.as_ref().and_then(|c| c.prerelease_latest.clone()),
                     etag: cached_etag,
+                    include_prereleases,
+                    last_check: Some(CheckResult::RequestError),
                 },
             );
             previous
@@ -241,7 +361,7 @@ fn cache_lock(path: &Path) -> Option<std::fs::File> {
     Some(file)
 }
 
-/// Compare numeric stable / alpha versions in the form used by thegn releases.
+/// Compare numeric stable / alpha / beta / release-candidate versions.
 fn is_newer(latest: &str, running: &str) -> bool {
     match (parse_version(latest), parse_version(running)) {
         (Some(a), Some(b)) => a > b,
@@ -249,7 +369,7 @@ fn is_newer(latest: &str, running: &str) -> bool {
     }
 }
 
-fn parse_version(value: &str) -> Option<(u64, u64, u64, u64)> {
+fn parse_version(value: &str) -> Option<(u64, u64, u64, u64, u64)> {
     let (base, pre) = value
         .split_once('-')
         .map_or((value, None), |(a, b)| (a, Some(b)));
@@ -261,11 +381,29 @@ fn parse_version(value: &str) -> Option<(u64, u64, u64, u64)> {
         return None;
     }
     // A stable release outranks every prerelease of the same version.
-    let alpha = match pre {
-        None => u64::MAX,
-        Some(label) => label.strip_prefix("alpha.")?.parse().ok()?,
+    let (rank, number) = match pre {
+        None => (u64::MAX, 0),
+        Some(label) => {
+            let (rank, number) = label
+                .strip_prefix("alpha.")
+                .map(|n| (0, n))
+                .or_else(|| label.strip_prefix("beta.").map(|n| (1, n)))
+                .or_else(|| label.strip_prefix("rc.").map(|n| (2, n)))?;
+            (rank, number.parse().ok()?)
+        }
     };
-    Some((major, minor, patch, alpha))
+    Some((major, minor, patch, rank, number))
+}
+
+fn selection(cache: &Cache, include_prereleases: bool) -> Option<String> {
+    if include_prereleases {
+        cache
+            .prerelease_latest
+            .clone()
+            .or_else(|| cache.latest.clone())
+    } else {
+        cache.stable_latest.clone().or_else(|| cache.latest.clone())
+    }
 }
 
 pub(crate) fn install_command(executable: &Path) -> String {
@@ -291,7 +429,7 @@ fn update_from<S: ReleaseSource>(
     running: &str,
     now: i64,
 ) -> Option<Notice> {
-    let latest = latest_version(source, path, now)?;
+    let latest = latest_version(source, path, now, running.contains('-'))?;
     is_newer(&latest, running).then(|| Notice {
         version: latest,
         command: std::env::current_exe()
@@ -316,13 +454,31 @@ pub(crate) fn cached_notice(enabled: bool) -> Option<Notice> {
         return None;
     }
     let cache = read_cache(&cache_path())?;
-    let latest = cache.latest?;
+    let latest = selection(&cache, env!("CARGO_PKG_VERSION").contains('-'))?;
     is_newer(&latest, env!("CARGO_PKG_VERSION")).then(|| Notice {
         version: latest,
         command: std::env::current_exe()
             .ok()
             .map(|path| install_command(&path))
             .unwrap_or_else(|| "download from the release page".into()),
+    })
+}
+
+pub(crate) fn cached_check_result(enabled: bool) -> Option<&'static str> {
+    if !enabled {
+        return None;
+    }
+    let cache = read_cache(&cache_path())?;
+    let pre = env!("CARGO_PKG_VERSION").contains('-');
+    let policy_result = if selection(&cache, pre).is_some() {
+        CheckResult::ReleaseFound
+    } else {
+        cache.last_check?
+    };
+    Some(match policy_result {
+        CheckResult::ReleaseFound => "release found",
+        CheckResult::NoReleaseFound => "no release found",
+        CheckResult::RequestError => "request error",
     })
 }
 
@@ -393,16 +549,23 @@ mod tests {
             stream.write_all(response.as_bytes()).unwrap();
             String::from_utf8(request).unwrap()
         });
-        (format!("http://{address}/latest"), server)
+        (format!("http://{address}/releases?per_page=10"), server)
     }
 
     struct Fake(AtomicUsize, Result<String, ()>);
     impl ReleaseSource for Fake {
-        fn latest(&self, _etag: Option<&str>) -> Result<ReleaseResult, ()> {
+        fn latest(
+            &self,
+            _etag: Option<&str>,
+            _include_prereleases: bool,
+        ) -> Result<ReleaseResult, ()> {
             self.0.fetch_add(1, Ordering::SeqCst);
             self.1.clone().map(|latest| ReleaseResult {
-                latest: Some(latest),
+                latest: Some(latest.clone()),
+                stable_latest: Some(latest.clone()),
+                prerelease_latest: Some(latest),
                 etag: None,
+                check: CheckResult::ReleaseFound,
             })
         }
     }
@@ -413,6 +576,42 @@ mod tests {
         assert!(!is_newer("0.1.0-alpha.9", "0.1.0-alpha.10"));
         assert!(is_newer("0.1.0", "0.1.0-alpha.99"));
         assert!(!is_newer("0.1.0-alpha.2", "0.1.0"));
+        assert!(is_newer("0.1.0-beta.2", "0.1.0-beta.1"));
+        assert!(is_newer("0.1.0-rc.1", "0.1.0-beta.99"));
+    }
+
+    #[test]
+    fn release_list_uses_semver_order_across_out_of_order_prereleases() {
+        let (url, server) = serve_once(
+            r#"[
+                {"tag_name":"v0.3.0-rc.2","draft":false,"prerelease":true},
+                {"tag_name":"v0.3.0-beta.10","draft":false,"prerelease":true},
+                {"tag_name":"v0.3.0-beta.9","draft":false,"prerelease":true}
+            ]"#,
+        );
+        let result = fetch_latest_with_etag(&url, Duration::from_secs(5), None, true).unwrap();
+        assert_eq!(result.latest.as_deref(), Some("0.3.0-rc.2"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stable_prerelease_stable_reuses_one_ttl_and_both_selections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update.json");
+        let source = Fake(AtomicUsize::new(0), Ok("9.9.9".into()));
+        assert_eq!(
+            latest_version(&source, &path, 100, false).as_deref(),
+            Some("9.9.9")
+        );
+        assert_eq!(
+            latest_version(&source, &path, 101, true).as_deref(),
+            Some("9.9.9")
+        );
+        assert_eq!(
+            latest_version(&source, &path, 102, false).as_deref(),
+            Some("9.9.9")
+        );
+        assert_eq!(source.0.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -424,17 +623,21 @@ mod tests {
             &Cache {
                 checked_at: 100,
                 latest: Some("1.2.3".into()),
+                stable_latest: Some("1.2.3".into()),
+                prerelease_latest: Some("1.2.3".into()),
                 etag: None,
+                include_prereleases: false,
+                last_check: Some(CheckResult::ReleaseFound),
             },
         );
         let source = Fake(AtomicUsize::new(0), Ok("9.9.9".into()));
         assert_eq!(
-            latest_version(&source, &path, 100 + CACHE_TTL_SECS as i64 - 1).as_deref(),
+            latest_version(&source, &path, 100 + CACHE_TTL_SECS as i64 - 1, false).as_deref(),
             Some("1.2.3")
         );
         assert_eq!(source.0.load(Ordering::SeqCst), 0);
         assert_eq!(
-            latest_version(&source, &path, 100 + CACHE_TTL_SECS as i64).as_deref(),
+            latest_version(&source, &path, 100 + CACHE_TTL_SECS as i64, false).as_deref(),
             Some("9.9.9")
         );
         assert_eq!(source.0.load(Ordering::SeqCst), 1);
@@ -449,21 +652,29 @@ mod tests {
             &Cache {
                 checked_at: 100,
                 latest: Some("1.2.3".into()),
+                stable_latest: Some("1.2.3".into()),
+                prerelease_latest: Some("1.2.3".into()),
                 etag: None,
+                include_prereleases: false,
+                last_check: None,
             },
         );
         let source = Fake(AtomicUsize::new(0), Err(()));
         assert_eq!(
-            latest_version(&source, &path, 100 + CACHE_TTL_SECS as i64).as_deref(),
+            latest_version(&source, &path, 100 + CACHE_TTL_SECS as i64, false).as_deref(),
             Some("1.2.3")
         );
         assert_eq!(source.0.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            read_cache(&path).unwrap().last_check,
+            Some(CheckResult::RequestError)
+        );
         assert!(cache_fresh(
             &read_cache(&path).unwrap(),
             100 + CACHE_TTL_SECS as i64 + 1
         ));
         assert_eq!(
-            latest_version(&source, &path, 100 + CACHE_TTL_SECS as i64 + 1).as_deref(),
+            latest_version(&source, &path, 100 + CACHE_TTL_SECS as i64 + 1, false).as_deref(),
             Some("1.2.3")
         );
         assert_eq!(source.0.load(Ordering::SeqCst), 1);
@@ -486,7 +697,10 @@ mod tests {
             let mut chunk = [0; 512];
             while request.len() < 8192 && !request.windows(4).any(|window| window == b"\r\n\r\n") {
                 let read = socket.read(&mut chunk).unwrap();
-                assert!(read > 0, "redirect fixture received the HTTP request headers");
+                assert!(
+                    read > 0,
+                    "redirect fixture received the HTTP request headers"
+                );
                 request.extend_from_slice(&chunk[..read]);
             }
             assert!(
@@ -529,16 +743,25 @@ mod tests {
 
     #[test]
     fn release_request_sends_one_get_with_the_pinned_headers() {
-        let (url, server) = serve_once(r#"{"tag_name":"v9.8.7"}"#);
+        let (url, server) =
+            serve_once(r#"[{"tag_name":"v9.8.7","draft":false,"prerelease":false}]"#);
         assert_eq!(fetch_latest(&url), Ok("9.8.7".to_string()));
         let request = server.join().unwrap();
         let (headers, body) = request.split_once("\r\n\r\n").unwrap();
         assert!(body.is_empty());
-        let mut normalized = headers.lines().map(str::to_ascii_lowercase).collect::<Vec<_>>();
+        let mut normalized = headers
+            .lines()
+            .map(str::to_ascii_lowercase)
+            .collect::<Vec<_>>();
         normalized.sort();
-        let host = url.strip_prefix("http://").unwrap().split('/').next().unwrap();
+        let host = url
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
         let mut expected = vec![
-            "get /latest http/1.1".to_string(),
+            "get /releases?per_page=10 http/1.1".to_string(),
             format!("host: {host}"),
             "accept: */*".to_string(),
             format!("user-agent: thegn/{}", env!("CARGO_PKG_VERSION")),
@@ -548,11 +771,78 @@ mod tests {
     }
 
     #[test]
+    fn prerelease_build_gets_notice_from_prerelease_only_release_list() {
+        struct Local(String);
+        impl ReleaseSource for Local {
+            fn latest(
+                &self,
+                etag: Option<&str>,
+                include_prereleases: bool,
+            ) -> Result<ReleaseResult, ()> {
+                fetch_latest_with_etag(&self.0, Duration::from_secs(5), etag, include_prereleases)
+            }
+        }
+
+        let (url, server) = serve_once(
+            r#"[
+                {"tag_name":"v0.2.0-alpha.3","draft":false,"prerelease":true}
+            ]"#,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let notice = update_from(
+            &Local(url),
+            &dir.path().join("update.json"),
+            "0.2.0-alpha.2",
+            100,
+        );
+        assert_eq!(
+            notice.map(|notice| notice.version),
+            Some("0.2.0-alpha.3".into())
+        );
+        assert!(
+            server
+                .join()
+                .unwrap()
+                .starts_with("GET /releases?per_page=10 HTTP/1.1\r\n")
+        );
+    }
+
+    #[test]
+    fn draft_release_is_ignored_when_selecting_the_latest_release() {
+        let (url, server) = serve_once(
+            r#"[
+                {"tag_name":"v9.9.9","draft":true,"prerelease":false},
+                {"tag_name":"v1.2.3","draft":false,"prerelease":false}
+            ]"#,
+        );
+        let result = fetch_latest_with_etag(&url, Duration::from_secs(5), None, false).unwrap();
+        assert_eq!(result.latest.as_deref(), Some("1.2.3"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stable_build_ignores_prereleases() {
+        let (url, server) = serve_once(
+            r#"[
+                {"tag_name":"v9.9.9-alpha.1","draft":false,"prerelease":true}
+            ]"#,
+        );
+        let result = fetch_latest_with_etag(&url, Duration::from_secs(5), None, false).unwrap();
+        assert_eq!(result.latest, None);
+        assert_eq!(result.check, CheckResult::NoReleaseFound);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn release_not_modified_reuses_cached_version_and_validator() {
         struct Local(String);
         impl ReleaseSource for Local {
-            fn latest(&self, etag: Option<&str>) -> Result<ReleaseResult, ()> {
-                fetch_latest_with_etag(&self.0, Duration::from_secs(5), etag)
+            fn latest(
+                &self,
+                etag: Option<&str>,
+                include_prereleases: bool,
+            ) -> Result<ReleaseResult, ()> {
+                fetch_latest_with_etag(&self.0, Duration::from_secs(5), etag, include_prereleases)
             }
         }
 
@@ -578,7 +868,11 @@ mod tests {
             &Cache {
                 checked_at: 100,
                 latest: Some("1.2.3".into()),
+                stable_latest: Some("1.2.3".into()),
+                prerelease_latest: Some("1.2.3".into()),
                 etag: Some("\"release-123\"".into()),
+                include_prereleases: false,
+                last_check: None,
             },
         );
 
@@ -587,8 +881,9 @@ mod tests {
                 &Local(format!("http://{address}/latest")),
                 &path,
                 100 + CACHE_TTL_SECS as i64,
+                false,
             )
-                .as_deref(),
+            .as_deref(),
             Some("1.2.3")
         );
         let request = server.join().unwrap();
@@ -663,11 +958,13 @@ mod tests {
             }
         });
         let started = std::time::Instant::now();
-        assert!(fetch_latest_with_timeout(
-            &format!("http://{address}/latest"),
-            Duration::from_millis(250)
-        )
-        .is_err());
+        assert!(
+            fetch_latest_with_timeout(
+                &format!("http://{address}/latest"),
+                Duration::from_millis(250)
+            )
+            .is_err()
+        );
         assert!(started.elapsed() < Duration::from_millis(310));
         server.join().unwrap();
     }
@@ -680,7 +977,7 @@ mod tests {
             server
                 .join()
                 .unwrap()
-                .starts_with("GET /latest HTTP/1.1\r\n")
+                .starts_with("GET /releases?per_page=10 HTTP/1.1\r\n")
         );
     }
 
@@ -688,27 +985,44 @@ mod tests {
     fn invalid_tag_preserves_stale_valid_release_in_cache() {
         struct Local(String);
         impl ReleaseSource for Local {
-            fn latest(&self, etag: Option<&str>) -> Result<ReleaseResult, ()> {
-                fetch_latest_with_etag(&self.0, Duration::from_secs(5), etag)
+            fn latest(
+                &self,
+                etag: Option<&str>,
+                include_prereleases: bool,
+            ) -> Result<ReleaseResult, ()> {
+                fetch_latest_with_etag(&self.0, Duration::from_secs(5), etag, include_prereleases)
             }
         }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("update.json");
-        let (url, server) = serve_once(r#"{"tag_name":"garbage"}"#);
+        let (url, server) = serve_once(
+            r#"[
+                {"tag_name":"garbage","draft":false,"prerelease":false}
+            ]"#,
+        );
         write_cache(
             &path,
             &Cache {
                 checked_at: 100,
                 latest: Some("1.2.3".into()),
+                stable_latest: Some("1.2.3".into()),
+                prerelease_latest: Some("1.2.3".into()),
                 etag: None,
+                include_prereleases: false,
+                last_check: None,
             },
         );
         let source = Local(url);
         assert_eq!(
-            latest_version(&source, &path, 100 + CACHE_TTL_SECS as i64).as_deref(),
+            latest_version(&source, &path, 100 + CACHE_TTL_SECS as i64, false).as_deref(),
             Some("1.2.3")
         );
-        assert!(server.join().unwrap().starts_with("GET /latest HTTP/1.1\r\n"));
+        assert!(
+            server
+                .join()
+                .unwrap()
+                .starts_with("GET /releases?per_page=10 HTTP/1.1\r\n")
+        );
         assert_eq!(read_cache(&path).unwrap().latest.as_deref(), Some("1.2.3"));
     }
 
@@ -716,12 +1030,19 @@ mod tests {
     fn overlapping_stale_cache_checks_fetch_once() {
         struct Slow(AtomicUsize, std::sync::Barrier);
         impl ReleaseSource for Slow {
-            fn latest(&self, _etag: Option<&str>) -> Result<ReleaseResult, ()> {
+            fn latest(
+                &self,
+                _etag: Option<&str>,
+                _include_prereleases: bool,
+            ) -> Result<ReleaseResult, ()> {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(100));
                 Ok(ReleaseResult {
                     latest: Some("9.8.7".into()),
+                    stable_latest: Some("9.8.7".into()),
+                    prerelease_latest: Some("9.8.7".into()),
                     etag: None,
+                    check: CheckResult::ReleaseFound,
                 })
             }
         }
@@ -734,7 +1055,7 @@ mod tests {
             let path = path.clone();
             joins.push(std::thread::spawn(move || {
                 source.1.wait();
-                latest_version(source.as_ref(), &path, 100)
+                latest_version(source.as_ref(), &path, 100, false)
             }));
         }
         source.1.wait();
@@ -769,7 +1090,7 @@ mod tests {
             while !request.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
                 request.push(byte[0]);
             }
-            let body = b"{\"tag_name\":\"9.8.7\"}";
+            let body = b"[{\"tag_name\":\"9.8.7\",\"draft\":false,\"prerelease\":false}]";
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -792,7 +1113,12 @@ mod tests {
             fetch_latest(&format!("http://{address}/latest")),
             Ok("9.8.7".into())
         );
-        assert!(server.join().unwrap().starts_with("GET /latest HTTP/1.1\r\n"));
+        assert!(
+            server
+                .join()
+                .unwrap()
+                .starts_with("GET /latest HTTP/1.1\r\n")
+        );
     }
 
     #[test]
@@ -820,7 +1146,9 @@ mod tests {
                 return false;
             };
             connected_tx.send(()).unwrap();
-            let frame_ready = frame_ready_rx.recv_timeout(Duration::from_millis(500)).is_ok();
+            let frame_ready = frame_ready_rx
+                .recv_timeout(Duration::from_millis(500))
+                .is_ok();
             std::thread::sleep(Duration::from_millis(200));
             drop(stream);
             frame_ready
@@ -832,7 +1160,11 @@ mod tests {
         });
         assert!(started.elapsed() < Duration::from_millis(100));
         frame_ready_tx.send(()).unwrap();
-        assert!(connected_rx.recv_timeout(Duration::from_millis(500)).is_ok());
+        assert!(
+            connected_rx
+                .recv_timeout(Duration::from_millis(500))
+                .is_ok()
+        );
         assert!(server.join().unwrap());
     }
 }

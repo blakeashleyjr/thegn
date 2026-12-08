@@ -430,7 +430,10 @@ shows the lifted tab and an insertion marker, then moves the pressed tab to the
 insertion slot under the pointer. The insertion slot includes the positions
 before the first and after the last tab. A click switches tabs only on release
 without pointer movement, and Esc cancels an armed drag. Releasing outside the
-tab strip cancels. thegn SHALL provide
+tab strip cancels. A tab drag SHALL cancel if the group's tab order or
+membership changes before release, if the release is not part of the held left
+button gesture, or if left-button motion has been idle for three seconds.
+thegn SHALL provide
 `break-pane-to-tab` (default `Ctrl+Alt+Shift+b`) that moves the focused pane
 into a new tab right after the active one, and `move-pane-to-prev-tab` /
 `move-pane-to-next-tab` (default `Ctrl+Alt+Shift+←/→`) that move the focused
@@ -452,6 +455,17 @@ alive, and the resulting tab order and membership persist with the layout.
 
 - **WHEN** a tab chip is dragged and Esc is pressed before release
 - **THEN** the tab order remains unchanged and mouse capture ends
+
+#### Scenario: Cancelling a tab drag after the tab layout changes
+
+- **WHEN** a tab is lifted and another tab is added, removed, or reordered
+- **THEN** releasing the pointer leaves the current tab order unchanged
+
+#### Scenario: Cancelling an interrupted or idle tab drag
+
+- **WHEN** a tab lift receives a release without its original left-button press
+  or has had no left-button motion for three seconds
+- **THEN** the tab order remains unchanged
 
 #### Scenario: Reordering a tab with the keyboard
 

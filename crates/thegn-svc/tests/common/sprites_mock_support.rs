@@ -246,9 +246,7 @@ pub(super) fn handle(
     if stream.write_all(head.as_bytes()).is_err() {
         return;
     }
-    if stream.write_all(&resp).is_err() {
-        return;
-    }
+    let _ = stream.write_all(&resp);
 }
 
 /// Read a single CRLF-terminated line from the reader (byte at a time — the

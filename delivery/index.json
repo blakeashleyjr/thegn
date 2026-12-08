@@ -3274,7 +3274,7 @@
           "project": "Distribution & Release Readiness"
         }
       ],
-      "summary": "Check stable GitHub releases daily and show a dismissible, install-specific upgrade notice."
+      "summary": "Check the ten-release GitHub list daily, select the newest applicable semantic version by build policy, retain both selections and ETag state, and report release found, no release found, or request error in doctor."
     },
     {
       "change": "usage-overlay-actions",

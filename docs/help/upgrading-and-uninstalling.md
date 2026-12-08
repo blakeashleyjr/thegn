@@ -44,6 +44,12 @@ Windows has no published binary. On Windows, install the Linux archive inside
 WSL2 instead; [[wsl2]] has the steps. Run `thegn doctor` after installing to
 check your setup.
 
+`thegn doctor` also shows the last update check result: whether an applicable
+release was found, no applicable release was found, or the request failed. When
+that release is newer than the running version, doctor reports the available
+upgrade separately. Startup checks run in the background and are disabled with
+`[update] check = false`.
+
 ## Before you start
 
 Quit thegn, then run:

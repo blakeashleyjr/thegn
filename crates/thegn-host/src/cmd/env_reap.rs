@@ -1,7 +1,7 @@
 //! `thegn env reap --provider vercel|sprites [--apply] [--yes] [--json]`.
 //!
 //! Vercel: find sandboxes this host's controller created (tag proof) that the
-//! local ledger no longer records. Sprites: see [`sprites`] (ledger proof;
+//! local ledger no longer records. Sprites: see `sprites` (ledger proof;
 //! unrecorded sprites are reported, never deleted). Dry-run unless `--apply`;
 //! never runs automatically.
 //!
@@ -32,6 +32,7 @@ use thegn_svc::vps::registry;
 const KIND: &str = "vercel";
 
 /// One account's listing, as the reap logic sees it.
+#[derive(Clone)]
 enum Listing {
     Complete(Vec<SandboxInfo>),
     Partial {
@@ -1352,7 +1353,7 @@ mod sprites {
                 self.listing
                     .lock()
                     .unwrap()
-                    .take()
+                    .clone()
                     .expect("listed once per account")
             }
             fn usage_30d(
@@ -1476,7 +1477,7 @@ mod sprites {
 
         #[test]
         fn sprites_reap_classifies_and_dry_run_deletes_nothing() {
-            let _state = thegn_core::testenv::IsolatedState::new();
+            let _state = crate::testenv::IsolatedState::new();
             let fake = seed();
             let report = reap(
                 &envs(&fake, 3600),
@@ -1487,6 +1488,11 @@ mod sprites {
             )
             .unwrap();
             assert!(fake.destroys.lock().unwrap().is_empty(), "dry run");
+            let inventory = fake.listing.lock().unwrap().clone().unwrap();
+            match inventory {
+                Listing::Complete(rows) => assert!(rows.iter().any(|row| row.id == "sx-old")),
+                Listing::Partial { .. } | Listing::Unknown(_) => panic!("complete fixture"),
+            }
             assert_eq!(
                 classes(&report),
                 [
@@ -1499,6 +1505,9 @@ mod sprites {
             // Nothing was removed from the ledger on a dry run.
             assert!(registry::read_checked("sx-gone").unwrap().is_some());
             assert!(registry::read_checked("sx-stale").unwrap().is_some());
+            assert!(registry::read_checked("sx-old").unwrap().is_some());
+            assert!(registry::read_checked("sx-fresh").unwrap().is_some());
+            assert!(registry::read_checked("sx-young").unwrap().is_some());
             let text = render(&report);
             assert!(text.contains("dry run: nothing deleted"), "{text}");
             assert!(text.contains("never deleted by thegn"), "{text}");
@@ -1507,7 +1516,7 @@ mod sprites {
 
         #[test]
         fn sprites_reap_over_lifetime_ages_from_the_later_created_at() {
-            let _state = thegn_core::testenv::IsolatedState::new();
+            let _state = crate::testenv::IsolatedState::new();
             let now_s = NOW_MS / 1000;
             // An old sprite adopted recently: the API says 5 h old, the record
             // (written at adoption) says 10 s → lifetime counts from adoption,
@@ -1562,7 +1571,7 @@ mod sprites {
 
         #[test]
         fn sprites_reap_apply_never_deletes_unrecorded() {
-            let _state = thegn_core::testenv::IsolatedState::new();
+            let _state = crate::testenv::IsolatedState::new();
             let fake = seed();
             let report = reap(
                 &envs(&fake, 3600),
@@ -1584,7 +1593,7 @@ mod sprites {
 
         #[test]
         fn sprites_reap_apply_keeps_a_bound_over_lifetime_sprite() {
-            let _state = thegn_core::testenv::IsolatedState::new();
+            let _state = crate::testenv::IsolatedState::new();
             let fake = seed();
             let bound = crate::sprites_reaper::BoundSet::with(&[("sx-old", "/wt/sx")], &[]);
             let report = reap(&envs(&fake, 3600), APPLY_YES, &mut no_tty, &bound, NOW_MS).unwrap();
@@ -1606,7 +1615,7 @@ mod sprites {
 
         #[test]
         fn sprites_reap_spares_a_ready_record_committed_after_the_listing() {
-            let _state = thegn_core::testenv::IsolatedState::new();
+            let _state = crate::testenv::IsolatedState::new();
             write("sx-just-made", "ready", NOW_MS / 1000, "ctl-a");
             let fake = fake(Listing::Complete(Vec::new()));
             let report = reap(
@@ -1624,7 +1633,7 @@ mod sprites {
 
         #[test]
         fn sprites_reap_partial_listing_refuses_apply() {
-            let _state = thegn_core::testenv::IsolatedState::new();
+            let _state = crate::testenv::IsolatedState::new();
             let now_s = NOW_MS / 1000;
             write("sx-gone", "ready", now_s - 100, "ctl-a");
             write("sx-old", "ready", now_s - 5 * 3600, "ctl-a");
@@ -1656,7 +1665,7 @@ mod sprites {
 
         #[test]
         fn sprites_reap_without_a_scope_refuses_apply() {
-            let _state = thegn_core::testenv::IsolatedState::new();
+            let _state = crate::testenv::IsolatedState::new();
             let unscoped = Arc::new(Fake {
                 scope: None,
                 listing: Mutex::new(None),
@@ -1679,7 +1688,7 @@ mod sprites {
 
         #[test]
         fn sprites_reap_pre_ledger_and_foreign_sprites_are_never_deleted() {
-            let _state = thegn_core::testenv::IsolatedState::new();
+            let _state = crate::testenv::IsolatedState::new();
             let now_s = NOW_MS / 1000;
             // Another controller's record: never ours, never deleted.
             write("sx-theirs", "ready", now_s - 5 * 3600, "ctl-b");
@@ -1725,7 +1734,7 @@ mod sprites {
 
         #[test]
         fn sprites_reap_ignores_other_providers_records() {
-            let _state = thegn_core::testenv::IsolatedState::new();
+            let _state = crate::testenv::IsolatedState::new();
             registry::write(&VpsRecord {
                 name: "vx-a".into(),
                 provider: "vercel".into(),
@@ -1753,7 +1762,7 @@ mod sprites {
 
         #[test]
         fn sprites_reap_apply_needs_confirmation_without_yes() {
-            let _state = thegn_core::testenv::IsolatedState::new();
+            let _state = crate::testenv::IsolatedState::new();
             let fake = seed();
             let opts = Opts {
                 apply: true,
@@ -1774,7 +1783,7 @@ mod sprites {
 
         #[test]
         fn sprites_reap_json_shape() {
-            let _state = thegn_core::testenv::IsolatedState::new();
+            let _state = crate::testenv::IsolatedState::new();
             let fake = seed();
             let report = reap(
                 &envs(&fake, 3600),
@@ -1794,7 +1803,7 @@ mod sprites {
 
         #[test]
         fn unrecorded_mode_lists_only_unrecorded_oldest_first() {
-            let _state = thegn_core::testenv::IsolatedState::new();
+            let _state = crate::testenv::IsolatedState::new();
             write("sx-recorded", "ready", NOW_MS / 1000 - 100, "ctl-a");
             let fake = fake(Listing::Complete(vec![
                 row("sx-young", Some(NOW_MS - HOUR_MS)),
@@ -1822,7 +1831,7 @@ mod sprites {
 
         #[test]
         fn unrecorded_mode_never_destroys_or_removes_records() {
-            let _state = thegn_core::testenv::IsolatedState::new();
+            let _state = crate::testenv::IsolatedState::new();
             write("sx-recorded", "ready", NOW_MS / 1000 - 100, "ctl-a");
             let fake = fake(Listing::Complete(vec![
                 row("sx-recorded", Some(NOW_MS - HOUR_MS)),
@@ -1846,7 +1855,7 @@ mod sprites {
 
         #[test]
         fn unrecorded_render_prints_adopt_lines_only_for_safe_names() {
-            let _state = thegn_core::testenv::IsolatedState::new();
+            let _state = crate::testenv::IsolatedState::new();
             let fake = fake(Listing::Complete(vec![
                 row("safe-name-1", Some(NOW_MS - HOUR_MS)),
                 row("Unsafe/name", Some(NOW_MS - 2 * HOUR_MS)),
@@ -1875,7 +1884,7 @@ mod sprites {
 
         #[test]
         fn usage_error_is_a_note_not_a_failure() {
-            let _state = thegn_core::testenv::IsolatedState::new();
+            let _state = crate::testenv::IsolatedState::new();
             let fake = fake(Listing::Complete(vec![row(
                 "sx-unrecorded",
                 Some(NOW_MS - HOUR_MS),
@@ -1902,7 +1911,7 @@ mod sprites {
 
         #[test]
         fn usage_reads_capped_at_50() {
-            let _state = thegn_core::testenv::IsolatedState::new();
+            let _state = crate::testenv::IsolatedState::new();
             let rows = (0..51)
                 .map(|index| {
                     row(
@@ -2016,8 +2025,25 @@ mod tests {
     };
 
     #[test]
+    fn vercel_orphan_listed_by_env_reap() {
+        let _state = crate::testenv::IsolatedState::new();
+        let fake = std::sync::Arc::new(FakeReap::new(Listing::Complete(vec![row("tg-orphan")])));
+        let report = reap(&envs(&fake), DRY, &mut no_tty, 3_600_000).unwrap();
+        assert!(fake.deletes().is_empty());
+        assert_eq!(report.orphan_count(), 1);
+        assert_eq!(report.accounts[0].orphans[0].age, "1h0m");
+        assert_eq!(report.accounts[0].orphans[0].name, "tg-orphan");
+        let text = render(&report);
+        assert!(
+            text.contains("dry run: nothing deleted; re-run with --apply"),
+            "{text}"
+        );
+        assert!(text.contains("tg-orphan"), "{text}");
+    }
+
+    #[test]
     fn dry_run_makes_zero_delete_calls() {
-        let _state = thegn_core::testenv::IsolatedState::new();
+        let _state = crate::testenv::IsolatedState::new();
         let fake = std::sync::Arc::new(FakeReap::new(Listing::Complete(vec![row("tg-orphan")])));
         let report = reap(&envs(&fake), DRY, &mut no_tty, 3_600_000).unwrap();
         assert!(fake.deletes().is_empty());
@@ -2033,7 +2059,7 @@ mod tests {
 
     #[test]
     fn non_tty_apply_without_yes_refuses() {
-        let _state = thegn_core::testenv::IsolatedState::new();
+        let _state = crate::testenv::IsolatedState::new();
         let fake = std::sync::Arc::new(FakeReap::new(Listing::Complete(vec![row("tg-orphan")])));
         let opts = Opts {
             apply: true,
@@ -2048,7 +2074,7 @@ mod tests {
 
     #[test]
     fn tty_apply_needs_a_typed_yes() {
-        let _state = thegn_core::testenv::IsolatedState::new();
+        let _state = crate::testenv::IsolatedState::new();
         let opts = Opts {
             apply: true,
             yes: false,
@@ -2073,7 +2099,7 @@ mod tests {
 
     #[test]
     fn partial_listing_refuses_apply() {
-        let _state = thegn_core::testenv::IsolatedState::new();
+        let _state = crate::testenv::IsolatedState::new();
         let fake = std::sync::Arc::new(FakeReap::new(Listing::Partial {
             rows: vec![row("tg-orphan")],
             reason: "inventory exceeds the page cap".into(),
@@ -2092,7 +2118,7 @@ mod tests {
 
     #[test]
     fn unavailable_env_refuses_apply_for_every_account() {
-        let _state = thegn_core::testenv::IsolatedState::new();
+        let _state = crate::testenv::IsolatedState::new();
         let fake = std::sync::Arc::new(FakeReap::new(Listing::Complete(vec![row("tg-orphan")])));
         let mut list = envs(&fake);
         list.push(("broken".into(), None));
@@ -2109,7 +2135,7 @@ mod tests {
 
     #[test]
     fn untagged_sandbox_refusal_surfaces_and_fails_the_run() {
-        let _state = thegn_core::testenv::IsolatedState::new();
+        let _state = crate::testenv::IsolatedState::new();
         let mut fake = FakeReap::new(Listing::Complete(vec![row("tg-a"), row("tg-untagged")]));
         fake.refuse.insert("tg-untagged".into());
         let fake = std::sync::Arc::new(fake);
@@ -2135,7 +2161,7 @@ mod tests {
 
     #[test]
     fn ledger_names_are_never_orphans() {
-        let _state = thegn_core::testenv::IsolatedState::new();
+        let _state = crate::testenv::IsolatedState::new();
         registry::write(&record("tg-recorded")).unwrap();
         let fake = std::sync::Arc::new(FakeReap::new(Listing::Complete(vec![
             row("tg-recorded"),
@@ -2153,7 +2179,7 @@ mod tests {
 
     #[test]
     fn envs_sharing_an_account_are_listed_once() {
-        let _state = thegn_core::testenv::IsolatedState::new();
+        let _state = crate::testenv::IsolatedState::new();
         let fake = std::sync::Arc::new(FakeReap::new(Listing::Complete(vec![row("tg-orphan")])));
         let mut list = envs(&fake);
         list.push((
@@ -2169,7 +2195,7 @@ mod tests {
 
     #[test]
     fn json_report_shape() {
-        let _state = thegn_core::testenv::IsolatedState::new();
+        let _state = crate::testenv::IsolatedState::new();
         let fake = std::sync::Arc::new(FakeReap::new(Listing::Complete(vec![row("tg-orphan")])));
         let report = reap(&envs(&fake), DRY, &mut no_tty, 0).unwrap();
         let json = serde_json::to_value(&report).unwrap();

@@ -1947,9 +1947,10 @@ pub(super) fn rm_with(
         // Without a TTY there's no way to answer the prompt — refuse (non-zero)
         // rather than silently no-op on a piped/scripted invocation that forgot
         // --yes; an interactive decline is a clean abort.
-        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            anyhow::bail!("{prompt} refusing without a TTY — pass --yes to confirm");
-        }
+        require_rm_confirmation_tty(
+            std::io::IsTerminal::is_terminal(&std::io::stdin()),
+            &prompt,
+        )?;
         if !super::confirm(&prompt) {
             outln!("aborted");
             return Ok(());
@@ -2011,6 +2012,13 @@ pub(super) fn rm_with(
 
     if announce {
         outln!("{}", rm_success_line(&path, &message));
+    }
+    Ok(())
+}
+
+fn require_rm_confirmation_tty(has_tty: bool, prompt: &str) -> Result<()> {
+    if !has_tty {
+        anyhow::bail!("{prompt} refusing without a TTY — pass --yes to confirm");
     }
     Ok(())
 }
@@ -2135,6 +2143,14 @@ mod rm_tests {
         assert_eq!(rm_action_policy(true, true, false), (true, true, true));
         assert_eq!(rm_action_policy(false, false, true), (true, true, true));
         assert!(rm_force_warning().contains("--yes --discard-sandbox"));
+    }
+
+    #[test]
+    fn wt_rm_no_tty_no_force_exits_nonzero() {
+        let error = require_rm_confirmation_tty(false, "remove worktree /srv/work/feature?")
+            .expect_err("wt rm without --force must refuse without a TTY");
+        assert!(error.to_string().contains("refusing without a TTY"));
+        assert!(error.to_string().contains("pass --yes to confirm"));
     }
 
     #[test]
