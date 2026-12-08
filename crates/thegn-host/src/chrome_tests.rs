@@ -1476,6 +1476,188 @@ fn sidebar_ascii_caps_render_pure_ascii() {
     });
 }
 
+fn populated_theme_frame(
+    palette: theme::Palette,
+    stats_icons: thegn_core::config::StatsConfig,
+) -> Surface {
+    let cols = 160;
+    let rows = 40;
+    let chrome = layout::compute(cols, rows, true, true);
+    let accent = palette.accent.clone();
+    let model = FrameModel {
+        worktree: "repo/home".into(),
+        tabs: vec!["1".into(), "2".into()],
+        active_tab: 0,
+        sidebar_rows: vec![
+            row(crate::sidebar::RowKind::Workspace, "repo"),
+            row(crate::sidebar::RowKind::Worktree, "feat"),
+        ],
+        panel: crate::panel::PanelData {
+            branch: "feat".into(),
+            ..Default::default()
+        },
+        stats: thegn_metrics::StatsSnapshot {
+            net_bps: Some((1024, 512)),
+            net_medium: thegn_metrics::NetMedium::Wifi,
+            ..Default::default()
+        },
+        bars: thegn_core::config::BarsConfig {
+            top_right: vec!["net".into()],
+            ..Default::default()
+        },
+        stats_icons,
+        accent,
+        status: "ready".into(),
+        ..Default::default()
+    };
+    let mut surface = Surface::new(cols, rows);
+    crate::chrome::with_test_palette(palette, || {
+        draw_chrome(
+            &mut surface,
+            &chrome,
+            &model,
+            &crate::panel::PanelUi::default(),
+        );
+    });
+    surface
+}
+
+fn assert_rendered_pair_meets(
+    surface: &mut Surface,
+    fg: &str,
+    bg: &str,
+    floor: f32,
+) {
+    let expected_fg = theme_color(fg);
+    let expected_bg = theme_color(bg);
+    let present = surface
+        .screen_cells()
+        .into_iter()
+        .flatten()
+        .any(|cell| {
+            cell.attrs().foreground() == expected_fg && cell.attrs().background() == expected_bg
+        });
+    assert!(present, "frame did not render {fg} on {bg}");
+    let ratio = theme::contrast_ratio(fg, bg);
+    assert!(
+        ratio >= floor,
+        "rendered {fg} on {bg} = {ratio:.2}:1, want >= {floor}:1"
+    );
+}
+
+#[test]
+fn ascii_mode_has_no_private_use_glyphs() {
+    let palette = theme::preset("prism").expect("built-in theme");
+    let rendered = crate::caps::test_override::with_unicode(
+        thegn_core::termcaps::UnicodeLevel::Ascii,
+        || {
+            populated_theme_frame(palette, thegn_core::config::StatsConfig::default())
+                .screen_chars_to_string()
+        },
+    );
+
+    assert!(
+        rendered.contains("feat"),
+        "populated chrome rendered: {rendered:?}"
+    );
+    assert!(
+        !rendered.chars().any(|ch| {
+            matches!(
+                ch as u32,
+                0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+            )
+        }),
+        "ASCII chrome contains a private-use glyph: {rendered:?}"
+    );
+    assert!(
+        rendered.contains("w v") && rendered.contains("1K") && rendered.contains("512B"),
+        "ASCII network widget uses its text fallback and shows both rates: {rendered:?}"
+    );
+}
+
+#[test]
+fn every_builtin_theme_renders_a_populated_frame() {
+    for name in theme::PRESETS {
+        let mut palette = theme::preset(name).expect("listed built-in theme");
+        theme::extend_palette(&mut palette);
+        let mut frame = populated_theme_frame(
+            palette.clone(),
+            thegn_core::config::StatsConfig::default(),
+        );
+        let rendered = frame.screen_chars_to_string();
+        assert!(
+            rendered.contains("REPO \u{25b8} home")
+                && rendered.contains("feat")
+                && rendered.contains("ready"),
+            "{name} should render populated chrome: {rendered:?}"
+        );
+        assert!(
+        rendered.contains("\u{f1eb} ↓")
+            && rendered.contains("1K")
+            && rendered.contains("512B"),
+            "{name} paints the Full network icon and both rates"
+        );
+        let text_floor = if *name == "prism" { 7.0 } else { 4.5 };
+        assert_rendered_pair_meets(&mut frame, &palette.text, &palette.panel, text_floor);
+        assert_rendered_pair_meets(&mut frame, &palette.accent, &palette.bg0, 3.0);
+    }
+}
+
+#[test]
+fn basic_unicode_without_nerd_font_uses_plain_text_stats_icons() {
+    let mut palette = theme::preset("prism").expect("built-in theme");
+    theme::extend_palette(&mut palette);
+    let icons = thegn_core::config::StatsConfig {
+        net_icon: "NET".into(),
+        ..Default::default()
+    };
+    let rendered = crate::caps::test_override::with_unicode(
+        thegn_core::termcaps::UnicodeLevel::Basic,
+        || populated_theme_frame(palette, icons).screen_chars_to_string(),
+    );
+    assert!(
+        rendered.contains("NET ↓") && rendered.contains("1K") && rendered.contains("512B"),
+        "plain-text network icon and both rates are visible: {rendered:?}"
+    );
+    assert!(
+        !rendered.chars().any(|ch| {
+            matches!(
+                ch as u32,
+                0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+            )
+        }),
+        "Basic UTF-8 frame without Nerd Font icons contains a private-use glyph: {rendered:?}"
+    );
+}
+
+#[test]
+fn light_and_dark_frames_differ_only_in_style() {
+    let mut dark = theme::preset("storm").expect("built-in dark theme");
+    theme::extend_palette(&mut dark);
+    let mut light = theme::preset("light").expect("built-in light theme");
+    theme::extend_palette(&mut light);
+
+    let mut dark_frame = populated_theme_frame(dark, thegn_core::config::StatsConfig::default());
+    let mut light_frame = populated_theme_frame(light, thegn_core::config::StatsConfig::default());
+    assert_eq!(
+        dark_frame.screen_chars_to_string(),
+        light_frame.screen_chars_to_string(),
+        "light and dark frames keep the same glyphs and content"
+    );
+    assert!(
+        dark_frame
+            .screen_cells()
+            .into_iter()
+            .flatten()
+            .zip(light_frame.screen_cells().into_iter().flatten())
+            .any(|(dark, light)| {
+                dark.attrs().foreground() != light.attrs().foreground()
+                    || dark.attrs().background() != light.attrs().background()
+            }),
+        "light and dark palettes change rendered styles"
+    );
+}
+
 #[test]
 fn sidebar_rail_keeps_workspace_and_terminal_identity() {
     // Rail regression: workspaces show a bold initial, terminals show
