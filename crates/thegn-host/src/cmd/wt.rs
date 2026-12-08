@@ -2925,17 +2925,9 @@ mod folder_tests {
             )
             .unwrap()
         };
-        let create_started_at = thegn_core::util::now();
         let (first_path, filing_error) = create(&first_repo, "tg/default-one", None);
         assert!(filing_error.is_none());
         let first_record = db.worktree_record(&first_path).unwrap().unwrap();
-        let checked_at = thegn_core::util::now();
-        assert!(first_record.created_at > 0, "created_at should be recorded");
-        assert!(
-            first_record.created_at >= create_started_at && first_record.created_at <= checked_at,
-            "created_at should fall within create: {} (started {create_started_at}, checked {checked_at})",
-            first_record.created_at,
-        );
         let first_folder_id = first_record.folder_id.expect("configured default applied");
 
         let (repeat_path, filing_error) = create(&first_repo, "tg/default-two", None);
@@ -2993,6 +2985,48 @@ mod folder_tests {
                 .unwrap()
                 .folder_id,
             None
+        );
+
+        let _ = std::fs::remove_dir_all(scratch); // best-effort: test tmp cleanup
+    }
+
+    #[test]
+    fn wt_create_records_created_at() {
+        let scratch =
+            std::env::temp_dir().join(format!("tg-wt-created-at-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch); // best-effort: test tmp cleanup
+        std::fs::create_dir_all(&scratch).unwrap();
+        let repo = temp_repo(&scratch, "repo");
+        let db = db();
+        db.put_workspace(&repo.to_string_lossy(), "repo", "repo")
+            .unwrap();
+        let cfg = Config {
+            worktrees_dir: scratch.join("checkouts").to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+
+        let create_started_at = thegn_core::util::now();
+        let (path, filing_error) = create_and_register(
+            &cfg,
+            &repo,
+            "tg/created-at",
+            "main",
+            WorktreeCreateOptions {
+                env: None,
+                profile: None,
+                folder: None,
+            },
+            &db,
+        )
+        .unwrap();
+        let checked_at = thegn_core::util::now();
+        assert!(filing_error.is_none(), "{filing_error:?}");
+        let record = db.worktree_record(&path).unwrap().unwrap();
+        assert!(record.created_at > 0, "created_at should be recorded");
+        assert!(
+            record.created_at >= create_started_at && record.created_at <= checked_at,
+            "created_at should fall within create: {} (started {create_started_at}, checked {checked_at})",
+            record.created_at,
         );
 
         let _ = std::fs::remove_dir_all(scratch); // best-effort: test tmp cleanup
