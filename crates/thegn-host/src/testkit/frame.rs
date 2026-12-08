@@ -25,7 +25,7 @@ fn check_frame(root: &Path, name: &str, rendered: &str, bless: bool) -> Result<(
             .ok_or_else(|| format!("frame path has no parent: {}", path.display()))?;
         fs::create_dir_all(parent)
             .map_err(|error| format!("create frame directory {}: {error}", parent.display()))?;
-        return fs::write(&path, format!("{rendered}\n"))
+        return fs::write(&path, format!("{}\n", rendered.join("\n")))
             .map_err(|error| format!("write frame golden {}: {error}", path.display()));
     }
 
