@@ -20670,54 +20670,55 @@ async fn event_loop<T: Terminal>(
                     }
                     // Release: auto-copy a non-empty selection (zellij-style).
                     mouse_selecting = false;
-                    match mouse_sel.as_ref() {
-                        Some((id, sel)) if sel.anchor == sel.cursor => {
-                            mouse_sel = None; // a plain click — nothing to copy
-                            // A click must not leave the one-row drag pin in
-                            // place. Preserve a viewport that was already
-                            // scrolled before the press.
-                            if mouse_selection_start_offset == Some(0)
-                                && let Some(pane) = panes.table.get_mut(id)
-                            {
-                                pane.scroll_reset();
-                            }
+                    // Copy the pane ID out of the borrowed selection before
+                    // clearing it; the click path then mutates `mouse_sel`.
+                    let click_pane = mouse_sel
+                        .as_ref()
+                        .and_then(|(id, sel)| (sel.anchor == sel.cursor).then_some(*id));
+                    if let Some(id) = click_pane {
+                        mouse_sel = None; // a plain click — nothing to copy
+                        // A click must not leave the one-row drag pin in
+                        // place. Preserve a viewport that was already
+                        // scrolled before the press.
+                        if mouse_selection_start_offset == Some(0)
+                            && let Some(pane) = panes.table.get_mut(&id)
+                        {
+                            pane.scroll_reset();
                         }
-                        Some((id, sel)) => {
-                            if let Some(p) = panes.table.get(id) {
-                                let text = crate::copymode::extract(p.emulator(), sel);
-                                if !text.trim().is_empty() {
-                                    // OSC52 reaches the outer terminal (and over
-                                    // SSH); the native tool hits the local
-                                    // clipboard directly for terminals that
-                                    // ignore OSC52. Belt and braces.
-                                    pending_clipboard_oob
-                                        .offer(crate::copymode::osc52(&text), |bytes| {
-                                            writer.try_submit_host_clipboard(bytes)
-                                        });
-                                    let copy_result = crate::clipboard::copy(&text);
-                                    // Also land in the default register (persisted),
-                                    // so `PasteRegister "` recalls it across restarts.
-                                    store_yank(
-                                        &mut registers,
-                                        thegn_core::registers::DEFAULT,
-                                        text.clone(),
-                                        keymap.config().clipboard.persist_registers,
-                                    );
-                                    match copy_result {
-                                        Ok(()) => toasts.info(
-                                            "Copying text to clipboard…",
-                                            std::time::Instant::now(),
-                                        ),
-                                        Err(error) => toasts.info_ttl(
-                                            format!("Clipboard copy failed: {error}"),
-                                            std::time::Instant::now(),
-                                            std::time::Duration::from_secs(5),
-                                        ),
-                                    }
+                    } else if let Some((id, sel)) = mouse_sel.as_ref() {
+                        if let Some(p) = panes.table.get(id) {
+                            let text = crate::copymode::extract(p.emulator(), sel);
+                            if !text.trim().is_empty() {
+                                // OSC52 reaches the outer terminal (and over
+                                // SSH); the native tool hits the local
+                                // clipboard directly for terminals that
+                                // ignore OSC52. Belt and braces.
+                                pending_clipboard_oob
+                                    .offer(crate::copymode::osc52(&text), |bytes| {
+                                        writer.try_submit_host_clipboard(bytes)
+                                    });
+                                let copy_result = crate::clipboard::copy(&text);
+                                // Also land in the default register (persisted),
+                                // so `PasteRegister "` recalls it across restarts.
+                                store_yank(
+                                    &mut registers,
+                                    thegn_core::registers::DEFAULT,
+                                    text.clone(),
+                                    keymap.config().clipboard.persist_registers,
+                                );
+                                match copy_result {
+                                    Ok(()) => toasts.info(
+                                        "Copying text to clipboard…",
+                                        std::time::Instant::now(),
+                                    ),
+                                    Err(error) => toasts.info_ttl(
+                                        format!("Clipboard copy failed: {error}"),
+                                        std::time::Instant::now(),
+                                        std::time::Duration::from_secs(5),
+                                    ),
                                 }
                             }
                         }
-                        None => {}
                     }
                     mouse_selection_start_offset = None;
                     dirty = true;
