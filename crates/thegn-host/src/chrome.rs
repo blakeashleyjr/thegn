@@ -1673,6 +1673,51 @@ pub(crate) fn tab_lift_is_stale(lift: TabLift, now: std::time::Instant) -> bool 
         .is_some_and(|idle| idle >= TAB_LIFT_STALE_AFTER)
 }
 
+pub(crate) fn tab_lift_deadline(lift: TabLift) -> Option<std::time::Instant> {
+    lift.last_motion_at.checked_add(TAB_LIFT_STALE_AFTER)
+}
+
+pub(crate) fn cancel_tab_lift_on_transition(
+    lift: &mut Option<TabLift>,
+    status: &mut String,
+) -> bool {
+    let canceled = lift.take().is_some();
+    clear_tab_drag_hint(status);
+    canceled
+}
+
+pub(crate) fn record_tab_lift_motion(
+    lift: &mut TabLift,
+    x: usize,
+    y: usize,
+    now: std::time::Instant,
+) -> bool {
+    if (x, y) == (lift.last_x, lift.last_y) {
+        return false;
+    }
+    lift.last_x = x;
+    lift.last_y = y;
+    lift.last_motion_at = now;
+    true
+}
+
+pub(crate) fn expire_tab_lift(
+    lift: &mut Option<TabLift>,
+    discard_until_release: &mut bool,
+    mouse_left_down: &mut bool,
+    status: &mut String,
+    now: std::time::Instant,
+) -> bool {
+    if !lift.is_some_and(|lift| tab_lift_is_stale(lift, now)) {
+        return false;
+    }
+    *lift = None;
+    *discard_until_release = false;
+    *mouse_left_down = false;
+    clear_tab_drag_hint(status);
+    true
+}
+
 pub(crate) fn clear_tab_drag_hint(status: &mut String) {
     if status == TAB_DRAG_STATUS_HINT {
         status.clear();
@@ -1724,6 +1769,26 @@ pub(crate) fn begin_tab_lift(
         last_motion_at: std::time::Instant::now(),
         mouse_left_down,
     })
+}
+
+pub(crate) fn begin_tab_lift_from_mouse_report(
+    session: &crate::session::Session,
+    model: &FrameModel,
+    strip: Rect,
+    x: usize,
+    y: usize,
+    buttons: &termwiz::input::MouseButtons,
+) -> Option<TabLift> {
+    use termwiz::input::MouseButtons;
+
+    if !buttons.contains(MouseButtons::LEFT | MouseButtons::PRESS) {
+        return None;
+    }
+    begin_tab_lift(session, model, strip, x, y, true)
+}
+
+pub(crate) fn is_tab_lift_release_report(buttons: &termwiz::input::MouseButtons) -> bool {
+    buttons.contains(termwiz::input::MouseButtons::LEFT_RELEASE)
 }
 
 /// Apply a tab gesture release. Both clicks and drops pass through this helper

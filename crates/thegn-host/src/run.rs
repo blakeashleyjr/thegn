@@ -10318,6 +10318,10 @@ async fn event_loop<T: Terminal>(
         // switch was invisible here and the env chips stayed stale.
         let current_key = crate::hydrate::active_slice_key(&session);
         if last_active_worktree.as_deref() != Some(current_key.as_path()) {
+            if crate::chrome::cancel_tab_lift_on_transition(&mut tab_lift, &mut model.status) {
+                tab_lift_discard_until_release = mouse_left_down;
+                dirty = true;
+            }
             // On-loop CPU of the whole worktree-change block (bridge connect,
             // test-cache sync, cache fill, prefetch fan-out, watcher retarget):
             // `Subsys::Switch` only times `refresh_tab_model`, so without this
@@ -18648,6 +18652,11 @@ async fn event_loop<T: Terminal>(
             toasts.next_expiry(),
             std::time::Instant::now(),
         );
+        let timeout = crate::idle_poll::fold_deadline(
+            timeout,
+            tab_lift.and_then(crate::chrome::tab_lift_deadline),
+            std::time::Instant::now(),
+        );
         let mut polled = match pending_input.pop_front() {
             Some(ev) => Ok(Some(ev)),
             None => {
@@ -18668,6 +18677,15 @@ async fn event_loop<T: Terminal>(
         };
         let residue_expired =
             residue_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline);
+        if crate::chrome::expire_tab_lift(
+            &mut tab_lift,
+            &mut tab_lift_discard_until_release,
+            &mut mouse_left_down,
+            &mut model.status,
+            std::time::Instant::now(),
+        ) {
+            dirty = true;
+        }
         if residue_expired {
             residue_deadline = None;
             if residue.has_pending_introducer()
@@ -18940,12 +18958,12 @@ async fn event_loop<T: Terminal>(
                             continue;
                         }
                         lift.moved |= (mx, my) != (lift.press_x, lift.press_y);
-                        let pointer_moved = (mx, my) != (lift.last_x, lift.last_y);
-                        if pointer_moved {
-                            lift.last_motion_at = std::time::Instant::now();
-                            lift.last_x = mx;
-                            lift.last_y = my;
-                        }
+                        crate::chrome::record_tab_lift_motion(
+                            &mut lift,
+                            mx,
+                            my,
+                            std::time::Instant::now(),
+                        );
                         lift.insertion = if chrome.center_tabs.contains(mx, my) {
                             crate::chrome::center_tab_insertion_index(
                                 &model,
@@ -18960,7 +18978,7 @@ async fn event_loop<T: Terminal>(
                             model.status = "release to move tab · Esc cancels".into();
                         }
                         dirty = true;
-                    } else {
+                    } else if crate::chrome::is_tab_lift_release_report(&m.mouse_buttons) {
                         tab_lift = None;
                         let moved = lift.moved || (mx, my) != (lift.press_x, lift.press_y);
                         lift.moved = moved;
@@ -18997,6 +19015,10 @@ async fn event_loop<T: Terminal>(
                         mouse_left_down = false;
                         crate::chrome::clear_tab_drag_hint(&mut model.status);
                         dirty = true;
+                    } else {
+                        // Bare motion and other-button reports are not the
+                        // release for this left-button gesture.
+                        tab_lift = Some(lift);
                     }
                     continue;
                 }
@@ -19952,15 +19974,16 @@ async fn event_loop<T: Terminal>(
                         }
                         // Arm a tab lift without switching: chip widths stay
                         // fixed until release confirms a click or drag.
-                        if let Some(lift) = crate::chrome::begin_tab_lift(
+                        if let Some(lift) = crate::chrome::begin_tab_lift_from_mouse_report(
                             &session,
                             &model,
                             chrome.center_tabs,
                             mx,
                             my,
-                            left && mouse_left_down,
+                            &m.mouse_buttons,
                         ) {
                             tab_lift = Some(lift);
+                            mouse_left_down = true;
                             focus.zone = crate::focus::Zone::Center;
                         } else if let Some(pin_index) =
                             crate::chrome::pin_chip_hit(&model, chrome.center_tabs, mx)
@@ -30990,7 +31013,7 @@ async fn event_loop<T: Terminal>(
                                 );
                             }
                             Action::CloseTab => {
-                                if crate::handlers::close::close_tab(
+                                let close_blocked = crate::handlers::close::close_tab(
                                     &mut crate::handlers::close::CloseCtx {
                                         session: &mut session,
                                         panes: &mut panes,
@@ -31015,9 +31038,14 @@ async fn event_loop<T: Terminal>(
                                         shell_watchdog_fired: &mut shell_watchdog_fired,
                                         shell_watchdog_extended: &mut shell_watchdog_extended,
                                     },
-                                ) {
-                                    tab_lift = None;
-                                    crate::chrome::clear_tab_drag_hint(&mut model.status);
+                                );
+                                if !close_blocked {
+                                    crate::chrome::cancel_tab_lift_on_transition(
+                                        &mut tab_lift,
+                                        &mut model.status,
+                                    );
+                                    dirty = true;
+                                } else {
                                     dirty = true;
                                     continue;
                                 }
@@ -31025,7 +31053,7 @@ async fn event_loop<T: Terminal>(
                             Action::Close => {
                                 // Smart "close this": pane if the tab is split,
                                 // else the tab. Shift escalates to CloseWorktree.
-                                if crate::handlers::close::close_smart(
+                                let close_blocked = crate::handlers::close::close_smart(
                                     &mut crate::handlers::close::CloseCtx {
                                         session: &mut session,
                                         panes: &mut panes,
@@ -31050,9 +31078,14 @@ async fn event_loop<T: Terminal>(
                                         shell_watchdog_fired: &mut shell_watchdog_fired,
                                         shell_watchdog_extended: &mut shell_watchdog_extended,
                                     },
-                                ) {
-                                    tab_lift = None;
-                                    crate::chrome::clear_tab_drag_hint(&mut model.status);
+                                );
+                                if !close_blocked {
+                                    crate::chrome::cancel_tab_lift_on_transition(
+                                        &mut tab_lift,
+                                        &mut model.status,
+                                    );
+                                    dirty = true;
+                                } else {
                                     dirty = true;
                                     continue;
                                 }
