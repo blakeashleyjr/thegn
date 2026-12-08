@@ -8,6 +8,8 @@ pub(crate) mod group;
 pub(crate) mod launch;
 pub(crate) mod login;
 pub(crate) mod mcp;
+#[cfg(target_os = "linux")]
+pub(crate) mod netbridge;
 pub(crate) mod setup;
 pub(crate) mod skill;
 pub(crate) mod status;
@@ -37,4 +39,13 @@ pub(crate) fn disabled_reason(cfg: &thegn_core::config::Config) -> Option<String
         return None;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sidebar_readiness_does_not_require_an_external_network_tool() {
+        let reason = super::disabled_reason(&thegn_core::config::Config::default());
+        assert!(reason.is_none_or(|text| !text.contains("pasta") && !text.contains("passt")));
+    }
 }

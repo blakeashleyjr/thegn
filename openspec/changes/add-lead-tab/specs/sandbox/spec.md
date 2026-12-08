@@ -21,14 +21,32 @@ NOT fall back to a host shell.
 ### Requirement: The admitted Lead cannot reach host-local services
 
 The Lead SHALL run in an isolated network namespace. The launch MUST forward
-only the scoped Lead listener to the host loopback, and MUST refuse the legacy
-shared-host network setting.
+only its scoped control listener through a loopback relay. Outbound HTTP and
+HTTPS MUST use the host proxy, which resolves names on the host and refuses
+port zero and any resolved loopback, unspecified, link-local, RFC1918,
+carrier-grade NAT, or IPv6 unique-local address. It MUST dial only an address
+from the checked DNS answer set. The Lead runtime directory SHALL be mounted
+read-only at `/run/thegn-lead`; its control relay SHALL target only
+`127.0.0.1:<listener_port>`. The launch MUST refuse the legacy shared-host
+network setting.
 
 #### Scenario: Isolated network admits only the broker path
 
 - **WHEN** a Lead is admitted with the isolated network policy
 - **THEN** host loopback services and abstract unix sockets are unreachable
-- **AND** the scoped Lead listener remains reachable
+- **AND** allowed HTTP(S) requests pass through the host's restricted proxy
+- **AND** the scoped Lead listener remains reachable through its relay
+- **AND** other host-local services are unreachable
+
+#### Scenario: Proxy DNS answers include a restricted address
+
+- **WHEN** any address resolved for an HTTP(S) proxy destination is restricted
+- **THEN** the proxy refuses the request with 403 and closes the connection
+
+#### Scenario: Control relay target is scoped
+
+- **WHEN** the sandbox connects to its control loopback port
+- **THEN** the host relay connects only to `127.0.0.1:<listener_port>`
 
 #### Scenario: Shared host network is configured
 

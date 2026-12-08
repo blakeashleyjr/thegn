@@ -243,8 +243,8 @@ pub(super) fn handle(
     if stream.write_all(head.as_bytes()).is_err() {
         return;
     }
-    if stream.write_all(&resp).is_err() {
-        return;
+    if let Err(error) = stream.write_all(&resp) {
+        tracing::debug!(%error, "Sprites mock response write failed");
     }
 }
 

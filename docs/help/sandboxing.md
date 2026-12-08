@@ -448,7 +448,10 @@ The Lead (`[lead]`, experimental) runs its agent under bubblewrap. Its
   `automations.runs` and `approvals.list`.
 - **Network (`[lead] network = "isolated"`, the default):** bwrap gives the
   Lead its own network namespace. Outbound HTTP and HTTPS go through a host
-  proxy that refuses private, local, link-local and unspecified destinations.
+  proxy that resolves names on the host and refuses a destination when any
+  resolved address is loopback, unspecified, link-local, RFC1918, carrier-grade
+  NAT or IPv6 unique-local. It connects to one of the checked addresses, so a
+  second DNS lookup cannot change the destination.
   Host loopback services and abstract unix sockets, including X11, are not
   reachable. A scoped control bridge connects the Lead's loopback control
   address to the daemon listener. DNS resolution happens on the host.

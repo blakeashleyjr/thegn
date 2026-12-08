@@ -127,6 +127,19 @@ pub(crate) fn check_bwrap(available: bool) -> Check {
     )
 }
 
+pub(crate) fn check_network(network: thegn_core::config_lead::LeadNetwork) -> Check {
+    if network == thegn_core::config_lead::LeadNetwork::Host {
+        check(
+            "network",
+            Level::Fail,
+            "[lead] network = \"host\" exposes host loopback services and is refused",
+            Some("set [lead] network = \"isolated\""),
+        )
+    } else {
+        check("network", Level::Ok, "Lead network is isolated", None)
+    }
+}
+
 pub(crate) struct DaemonFacts {
     pub enabled: bool,
     pub answers: bool,
@@ -621,6 +634,7 @@ pub(crate) fn inspect(cfg: &Config) -> LeadReadiness {
             lead.account.as_deref().filter(|a| !a.trim().is_empty()),
         ));
         checks.push(check_bwrap(thegn_core::lead_sandbox::bwrap_available()));
+        checks.push(check_network(lead.network));
         let probe = if cfg.daemon.enabled {
             super::doctor::probe_daemon_channel(cfg)
         } else {
@@ -964,6 +978,18 @@ mod tests {
     }
 
     #[test]
+    fn legacy_host_network_remains_a_readiness_failure() {
+        assert_eq!(
+            check_network(thegn_core::config_lead::LeadNetwork::Host).level,
+            Level::Fail
+        );
+        assert_eq!(
+            check_network(thegn_core::config_lead::LeadNetwork::Isolated).level,
+            Level::Ok
+        );
+    }
+
+    #[test]
     fn daemon_ok_and_miss() {
         assert_eq!(
             lv(&check_daemon(&DaemonFacts {
@@ -1280,5 +1306,7 @@ mod tests {
         assert_eq!(c["level"], "fail");
         assert_eq!(c["fix"], "install bubblewrap");
         assert!(c["text"].is_string());
+        let output = lines(&r).join("\n");
+        assert!(!output.contains("pasta") && !output.contains("passt"));
     }
 }

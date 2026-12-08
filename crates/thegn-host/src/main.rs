@@ -1249,6 +1249,12 @@ mod user_error_tests {
 
 fn run_main() -> anyhow::Result<()> {
     run::mark_process_start();
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__lead-netbridge")) {
+        let args = std::env::args().skip(2).collect::<Vec<_>>();
+        let code = lead::netbridge::run_from_args(&args)?;
+        std::process::exit(code.clamp(0, 255) as i32);
+    }
     // Private worker bypasses normal config/channel/UI startup. Only an
     // explicit parent launch can feed the bounded request on stdin.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--voice-worker")) {

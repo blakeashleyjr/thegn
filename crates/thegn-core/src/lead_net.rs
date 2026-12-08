@@ -22,9 +22,10 @@ pub enum Decision {
     Refuse(Refusal),
 }
 
-/// Refuse destinations that could reach local or private network services.
-/// Every resolved address must be public, preventing mixed DNS answers from
-/// bypassing the boundary.
+/// Refuse loopback, unspecified, link-local, private, unique-local, and
+/// carrier-grade NAT destinations. Every resolved address must pass, so a
+/// mixed public/private DNS answer cannot bypass the boundary. This explicit
+/// denylist does not prove that an allowed address is globally routable.
 pub fn decide(_host: &str, resolved_addrs: &[IpAddr], port: u16) -> Decision {
     if port == 0 {
         return Decision::Refuse(Refusal::PortZero);

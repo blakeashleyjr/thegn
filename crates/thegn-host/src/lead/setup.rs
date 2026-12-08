@@ -1202,6 +1202,7 @@ mod tests {
 
     #[test]
     fn missing_bwrap_blocks_with_an_install_hint() {
+        assert!(!BWRAP_HINT.contains("pasta") && !BWRAP_HINT.contains("passt"));
         let f = Facts {
             agents: vec![claude()],
             ..Facts::default()

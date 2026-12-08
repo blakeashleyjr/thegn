@@ -417,12 +417,6 @@ pub(crate) fn account_home() -> Option<std::path::PathBuf> {
     None
 }
 
-/// The real `(uid, gid)` of this process. `None` where unavailable.
-#[cfg(unix)]
-pub(crate) fn current_ids() -> Option<(u32, u32)> {
-    unix::current_ids()
-}
-
 /// Stable account identity for local audit records.
 #[cfg(unix)]
 pub(crate) fn current_actor_identity() -> Option<String> {
@@ -437,11 +431,6 @@ pub(crate) fn current_actor_identity() -> Option<String> {
 
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn current_actor_identity() -> Option<String> {
-    None
-}
-
-#[cfg(not(unix))]
-pub(crate) fn current_ids() -> Option<(u32, u32)> {
     None
 }
 

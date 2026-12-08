@@ -6,7 +6,7 @@
 //! control-socket candidate, `$XDG_RUNTIME_DIR`) masked: the daemon's unix
 //! socket grants implicit admin to any same-uid peer, so it must be
 //! unreachable from the Lead's shell. The Lead reaches thegn only through its
-//! scoped loopback token (`lead::mcp`).
+//! scoped loopback token (`lead::mcp`) and the localhost-only control relay.
 //!
 //! b155: thegn's state/data/cache dirs and every harness home are masked as
 //! well (THE-2221; only the notes dir, the private harness home and the MCP
@@ -288,9 +288,10 @@ fn launch_spec_with(
         .split_whitespace()
         .next()
         .and_then(|word| (host.agent_program)(word));
+    let current_exe = (host.current_exe)();
     for (what, path) in [
         ("agent binary", program),
-        ("thegn executable", (host.current_exe)()),
+        ("thegn executable", current_exe.clone()),
     ] {
         let Some(path) = path else { continue };
         if let Some((path, mask)) = hidden_binary(&path, &masks, &reexposed) {
@@ -344,19 +345,40 @@ fn launch_spec_with(
     }
     readable.extend(kept);
 
-    // The network (THE-2220).
-    let _listener_port = match network {
+    // The network (THE-2220, THE-3086). The bridge owns the host listeners
+    // for exactly as long as it owns the bwrap child.
+    let listener_port = match network {
         LeadNetwork::Isolated => {
             let addr = mcp.control_addr.context(
                 "the Lead's isolated network needs the daemon's Lead listener address; \
                  restart the daemon",
             )?;
-            Some(addr.port())
+            if addr.ip() != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
+                bail!("the Lead control listener must use 127.0.0.1");
+            }
+            addr.port()
         }
         // Refused at the top of admission, before any filesystem state;
         // kept as an error (never a panic) so the arm stays exhaustive.
         LeadNetwork::Host => bail!(HOST_NETWORK_REFUSED),
     };
+    let exe = current_exe.context("resolving thegn for the Lead network bridge")?;
+    let runtime_dir = lead_runtime_dir(&host.state_home)?;
+    let control_addr = format!("127.0.0.1:{listener_port}");
+    let mut set_env = [
+        ("HTTP_PROXY", "http://127.0.0.1:3128"),
+        ("HTTPS_PROXY", "http://127.0.0.1:3128"),
+        ("ALL_PROXY", "http://127.0.0.1:3128"),
+        ("http_proxy", "http://127.0.0.1:3128"),
+        ("https_proxy", "http://127.0.0.1:3128"),
+        ("all_proxy", "http://127.0.0.1:3128"),
+        ("NO_PROXY", "127.0.0.1,localhost"),
+        ("no_proxy", "127.0.0.1,localhost"),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_string(), value.to_string()))
+    .collect::<Vec<_>>();
+    set_env.push(("THEGN_CONTROL_ADDR".to_string(), control_addr.clone()));
 
     let plan = LeadMountPlan {
         writable,
@@ -364,27 +386,48 @@ fn launch_spec_with(
         state_masked,
         masked_files,
         readable,
-        file_binds,
+        file_binds: {
+            let mut binds = file_binds;
+            binds.push((runtime_dir.clone(), PathBuf::from("/run/thegn-lead")));
+            binds
+        },
         chdir: notes.clone(),
         // A headless turn is a plain child of the blocking thread that waits
         // on it for the whole run: it always dies with its parent.
         die_with_parent: matches!(mode, LeadMode::Headless { .. }) || !host.daemon_owned,
         sandbox_ids: None,
         unset_env,
+        set_env,
         isolate_net: network == LeadNetwork::Isolated,
         new_session: false,
     };
-    lead_sandbox::validate(&plan, &guarded)
-        .map_err(|why| anyhow::anyhow!("the Lead sandbox was refused: {why}"))?;
-
-    let sandboxed = lead_sandbox::bwrap_argv(&plan, &inner);
+    if let Err(why) = lead_sandbox::validate(&plan, &guarded) {
+        if let Err(error) = std::fs::remove_dir(&runtime_dir) {
+            tracing::debug!(path = %runtime_dir.display(), %error, "could not clean refused Lead network runtime directory");
+        }
+        bail!("the Lead sandbox was refused: {why}");
+    }
+    let relay = vec![
+        exe.to_string_lossy().into_owned(),
+        "__lead-netbridge".to_string(),
+        "--proxy-port".to_string(),
+        "3128".to_string(),
+        "--control-port".to_string(),
+        listener_port.to_string(),
+        "--dir".to_string(),
+        "/run/thegn-lead".to_string(),
+        "--".to_string(),
+    ];
+    let mut sandbox_inner = relay;
+    sandbox_inner.extend(inner);
+    let sandboxed = lead_sandbox::bwrap_argv(&plan, &sandbox_inner);
     tracing::debug!(
         target: "thegn::lead",
         backend = "bwrap",
         network = network.as_str(),
         "the Lead sandbox is ready"
     );
-    let argv = match mode {
+    let sandboxed = match mode {
         LeadMode::Interactive { .. } => {
             thegn_core::sandbox_cpucap::wrap_uncontained_pane_argv(sandboxed)
         }
@@ -396,6 +439,30 @@ fn launch_spec_with(
             },
         ),
     };
+    let mut argv = vec![
+        exe.to_string_lossy().into_owned(),
+        "__lead-netbridge".to_string(),
+        "--host".to_string(),
+        "--dir".to_string(),
+        runtime_dir.to_string_lossy().into_owned(),
+        "--control-target".to_string(),
+        format!("127.0.0.1:{listener_port}"),
+        "--".to_string(),
+    ];
+    argv.extend(sandboxed);
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        env.push((key.to_string(), "http://127.0.0.1:3128".to_string()));
+    }
+    env.push(("NO_PROXY".to_string(), "127.0.0.1,localhost".to_string()));
+    env.push(("no_proxy".to_string(), "127.0.0.1,localhost".to_string()));
+    env.push(("THEGN_CONTROL_ADDR".to_string(), control_addr.clone()));
     Ok(LeadLaunch {
         spec: crate::agent::LaunchSpec {
             argv,
@@ -408,6 +475,28 @@ fn launch_spec_with(
         },
         prompt_file,
     })
+}
+
+fn lead_runtime_dir(state_home: &Path) -> anyhow::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let root = state_home.join("thegn/lead-net");
+    std::fs::create_dir_all(&root)
+        .with_context(|| format!("creating Lead network runtime root {}", root.display()))?;
+    thegn_core::fsperm::ensure_private_dir(&root)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let path = root.join(format!(
+        "{}-{nanos}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    // The host bridge creates this leaf immediately before launching bwrap.
+    // Keeping it absent until then means a failed exec cannot leak a per-Lead
+    // runtime directory.
+    Ok(path)
 }
 
 /// The notes-dir subdirectory holding headless prompt files.
@@ -1030,6 +1119,7 @@ mod tests {
             .tempdir_in(env!("CARGO_MANIFEST_DIR"))
             .unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let exe = root.join("thegn-fixture");
         std::fs::create_dir_all(root.join("state")).unwrap();
         std::fs::create_dir_all(root.join("home")).unwrap();
         let cfg = Config {
@@ -1049,7 +1139,7 @@ mod tests {
             cfg,
             listener: Some("127.0.0.1:4242".parse().unwrap()),
             program: None,
-            exe: None,
+            exe: Some(exe),
         }
     }
 
@@ -1182,11 +1272,23 @@ mod tests {
             let b = argv.iter().position(|a| a == "bwrap").unwrap();
             // bwrap's command separator.
             let sep = b + argv[b..].iter().position(|a| a == "--").unwrap();
-            argv[b + 1..sep]
-                .iter()
-                .filter(|a| *a != "--die-with-parent")
-                .cloned()
-                .collect()
+            let mut out = Vec::new();
+            let mut index = b + 1;
+            while index < sep {
+                if argv[index] == "--die-with-parent" {
+                    index += 1;
+                } else if argv[index] == "--ro-bind"
+                    && argv
+                        .get(index + 2)
+                        .is_some_and(|path| path == "/run/thegn-lead")
+                {
+                    index += 3;
+                } else {
+                    out.push(argv[index].clone());
+                    index += 1;
+                }
+            }
+            out
         };
         assert_eq!(mounts(&tab.argv), mounts(&wake.argv));
         assert!(
@@ -1322,6 +1424,59 @@ mod tests {
         assert!(has(&spec.argv, &["--tmpfs", &run_s]));
         assert!(has(&spec.argv, &["--chdir", &notes_s]));
         assert!(
+            spec.argv
+                .windows(3)
+                .any(|args| args[0] == "--ro-bind" && args[2] == "/run/thegn-lead")
+        );
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            assert!(has(&spec.argv, &["--setenv", key, "http://127.0.0.1:3128"]));
+        }
+        for key in ["NO_PROXY", "no_proxy"] {
+            assert!(has(&spec.argv, &["--setenv", key, "127.0.0.1,localhost"]));
+        }
+        assert!(has(&spec.argv, &["--control-target", "127.0.0.1:4242"]));
+        assert!(
+            spec.env
+                .iter()
+                .any(|(key, value)| { key == "THEGN_CONTROL_ADDR" && value == "127.0.0.1:4242" })
+        );
+        assert!(
+            spec.argv
+                .iter()
+                .position(|arg| arg == "bwrap")
+                .is_some_and(|bwrap| {
+                    spec.argv[bwrap..]
+                        .windows(3)
+                        .any(|args| args[0] == "--" && args[2] == "__lead-netbridge")
+                })
+        );
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            assert!(
+                spec.env
+                    .iter()
+                    .any(|(name, value)| name == key && value == "http://127.0.0.1:3128")
+            );
+        }
+        assert!(
+            spec.env
+                .iter()
+                .any(|(name, value)| name == "NO_PROXY" && value == "127.0.0.1,localhost")
+        );
+        assert!(
             !spec.argv.iter().any(|a| a == "--die-with-parent"),
             "a daemon-owned pane drops --die-with-parent like the terminal path"
         );
@@ -1419,7 +1574,7 @@ mod tests {
     }
 
     #[test]
-    fn isolated_launch_does_not_require_an_external_network_tool() {
+    fn isolated_launch_uses_the_native_network_bridge_without_an_external_tool() {
         let mut fx = fixture();
         isolated(&mut fx);
         let spec = run(&fx, true, vec![], vec![]).unwrap();
@@ -1442,7 +1597,13 @@ mod tests {
         let spec = run(&fx, true, vec![], vec![]).unwrap();
         let bwrap = spec.argv.iter().position(|a| a == "bwrap").expect("bwrap");
         assert!(spec.argv.iter().any(|arg| arg == "--unshare-net"));
-        assert_eq!(spec.argv[bwrap - 1], "--");
+        let separator = spec.argv[bwrap..]
+            .iter()
+            .position(|arg| arg == "--")
+            .map(|offset| bwrap + offset)
+            .expect("bwrap command separator");
+        assert!(bwrap < separator);
+        assert_eq!(spec.argv[separator + 2], "__lead-netbridge");
         assert!(!spec.argv.iter().any(|arg| arg == "pasta"));
         assert!(!spec.argv.iter().any(|a| a == "--map-host-loopback"));
         assert_eq!(spec.backend, "bwrap");
@@ -1451,6 +1612,12 @@ mod tests {
         let wake = headless(&fx, "go", true).unwrap().spec;
         assert!(wake.argv.iter().any(|arg| arg == "--unshare-net"));
         assert!(!wake.argv.iter().any(|arg| arg == "pasta"));
+        assert!(wake.argv.iter().any(|arg| arg == "__lead-netbridge"));
+        assert!(
+            wake.env
+                .iter()
+                .any(|(key, value)| { key == "https_proxy" && value == "http://127.0.0.1:3128" })
+        );
     }
 
     #[test]

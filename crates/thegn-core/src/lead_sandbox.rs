@@ -8,8 +8,8 @@
 //! harness home are masked too ([`state_masks`]); only the notes dir and the
 //! Lead's private harness home are re-exposed beneath them (writable), plus
 //! the MCP plan's files (read-only). The Lead reads thegn state through its
-//! tools, never from disk. b155 (THE-2220): `file_binds` carries the
-//! isolated network's generated `resolv.conf`.
+//! tools, never from disk. The isolated network's socket directory is bound
+//! read-only at `/run/thegn-lead`.
 //!
 //! Everything here is pure and platform-neutral; the host side
 //! (`thegn-host` `lead::launch`) resolves the paths and probes bwrap.
@@ -39,8 +39,8 @@ pub struct LeadMountPlan {
     /// Regular files under a masked directory that the Lead must still read
     /// (the MCP plan's token file); re-bound read-only after the masks.
     pub readable: Vec<PathBuf>,
-    /// `(host file, target)` pairs bound read-only after the masks (the
-    /// isolated network's generated `resolv.conf` over `/etc/resolv.conf`).
+    /// `(host path, target)` pairs bound read-only after the masks (including
+    /// the isolated network runtime directory).
     pub file_binds: Vec<(PathBuf, PathBuf)>,
     /// The working directory inside the sandbox (the notes dir).
     pub chdir: PathBuf,
@@ -54,9 +54,11 @@ pub struct LeadMountPlan {
     /// Extra env vars unset after [`UNSET_ENV`] (the push and inbox secrets'
     /// `env:` references).
     pub unset_env: Vec<String>,
+    /// Environment values explicitly set inside the sandbox.
+    pub set_env: Vec<(String, String)>,
     /// Drop `--share-net`, so `--unshare-all` leaves the sandbox a private
-    /// network namespace with only its own loopback. The Lead keeps `false`;
-    /// plugins without a `network:any` capability (THE-536C) set it.
+    /// network namespace with only its own loopback. The Lead sets this and
+    /// reaches approved external destinations through its host proxy.
     pub isolate_net: bool,
     /// Add `--new-session`, so the sandbox cannot reach the caller's
     /// controlling terminal (TIOCSTI). The Lead keeps `false` (a TUI needs its
@@ -245,7 +247,7 @@ pub fn validate_in(
     for (src, dst) in &plan.file_binds {
         if !lexically_clean(src) || !lexically_clean(dst) || dst == Path::new("/") {
             return Err(format!(
-                "the Lead sandbox cannot bind {} over {}: both must be absolute files",
+                "the Lead sandbox cannot bind {} over {}: both paths must be absolute",
                 src.display(),
                 dst.display()
             ));
@@ -346,13 +348,13 @@ pub fn normalize_masks(masked: &[PathBuf]) -> Vec<PathBuf> {
 /// 3. dir masks (`--tmpfs` per `masked` and `state_masked` dir, parents
 ///    first);
 /// 4. read-only re-binds of `readable` files;
-/// 5. read-only `file_binds` (host file over its target);
+/// 5. read-only `file_binds` (host path over its target);
 /// 5. (continued) `/dev/null` over each masked file, after the re-binds, so a
 ///    masked file inside a re-exposed path stays hidden;
 /// 6. writable binds (after the masks; `validate` keeps them disjoint from
 ///    every control mask and allows only the re-exposures beneath a state
 ///    mask; bwrap creates their mount points inside the tmpfs);
-/// 7. env unsets, `--chdir`, `--`, then `inner`.
+/// 7. env unsets and sets, `--chdir`, `--`, then `inner`.
 ///
 /// bwrap binds each source from the original root, so a source beneath a
 /// mask (the notes dir, the harness home, the token file) still binds.
@@ -424,6 +426,9 @@ pub fn bwrap_argv(plan: &LeadMountPlan, inner: &[String]) -> Vec<String> {
     for k in &plan.unset_env {
         v.extend(["--unsetenv".into(), k.clone()]);
     }
+    for (key, value) in &plan.set_env {
+        v.extend(["--setenv".into(), key.clone(), value.clone()]);
+    }
     v.extend(["--chdir".into(), s(&plan.chdir), "--".into()]);
     v.extend(inner.iter().cloned());
     v
@@ -468,6 +473,7 @@ mod tests {
             die_with_parent: false,
             sandbox_ids: None,
             unset_env: vec![],
+            set_env: vec![],
             isolate_net: false,
             new_session: false,
         }
@@ -492,13 +498,14 @@ mod tests {
             masked_files: vec![p("/home/u/.claude.json")],
             readable: vec![p("/home/u/.local/state/thegn/lead-control/mcp-lead.json")],
             file_binds: vec![(
-                p("/home/u/.local/state/thegn/lead-net/resolv.conf"),
-                p("/etc/resolv.conf"),
+                p("/home/u/.local/state/thegn/lead-net/run-1"),
+                p("/run/thegn-lead"),
             )],
             chdir: p("/home/u/.local/state/thegn/lead"),
             die_with_parent: false,
             sandbox_ids: None,
             unset_env: vec![],
+            set_env: vec![],
             isolate_net: false,
             new_session: false,
         }
@@ -857,16 +864,16 @@ mod tests {
     }
 
     #[test]
-    fn validate_refuses_relative_file_binds() {
+    fn validate_refuses_relative_resource_binds() {
         let mut pl = state_plan();
-        pl.file_binds = vec![(p("resolv.conf"), p("/etc/resolv.conf"))];
+        pl.file_binds = vec![(p("run"), p("/run/thegn-lead"))];
         assert!(check(&pl, &[]).is_err());
-        pl.file_binds = vec![(p("/x/resolv.conf"), p("/"))];
+        pl.file_binds = vec![(p("/x/run"), p("/"))];
         assert!(check(&pl, &[]).is_err());
     }
 
     #[test]
-    fn bwrap_argv_binds_files_and_reexposures_after_the_state_masks() {
+    fn bwrap_argv_binds_resources_and_reexposures_after_the_state_masks() {
         let v = bwrap_argv(&state_plan(), &["claude".to_string()]);
         let mask_state = pos(&v, &["--tmpfs", "/home/u/.local/state/thegn"]);
         let mask_claude = pos(&v, &["--tmpfs", "/home/u/.claude"]);
@@ -884,12 +891,12 @@ mod tests {
                 "/home/u/.local/state/thegn/lead-control/mcp-lead.json",
             ],
         );
-        let resolv = pos(
+        let runtime = pos(
             &v,
             &[
                 "--ro-bind",
-                "/home/u/.local/state/thegn/lead-net/resolv.conf",
-                "/etc/resolv.conf",
+                "/home/u/.local/state/thegn/lead-net/run-1",
+                "/run/thegn-lead",
             ],
         );
         let notes = pos(
@@ -913,8 +920,8 @@ mod tests {
         let first_tmpfs = v.iter().position(|a| a == "--tmpfs").unwrap();
         assert!(cap_drop < first_tmpfs, "caps are dropped before any mask");
         assert!(mask_state < token && mask_claude < token);
-        assert!(token < resolv, "file binds after the dir masks");
-        assert!(resolv < mask_file, "masked files after every re-bind");
+        assert!(token < runtime, "runtime binds after the dir masks");
+        assert!(runtime < mask_file, "masked files after every re-bind");
         assert!(mask_file < notes && notes < harness && harness < sep);
     }
 
@@ -970,6 +977,18 @@ mod tests {
         let inbox = pos(&v, &["--unsetenv", "THEGN_INBOX_SECRET"]);
         let ntfy = pos(&v, &["--unsetenv", "NTFY_TOKEN"]);
         assert!(last_fixed < inbox && inbox < ntfy && ntfy < pos(&v, &["--chdir"]));
+    }
+
+    #[test]
+    fn bwrap_argv_sets_the_plan_env_inside_the_sandbox() {
+        let mut pl = plan();
+        pl.set_env = vec![("HTTPS_PROXY".into(), "http://127.0.0.1:3128".into())];
+        let argv = bwrap_argv(&pl, &[]);
+        assert!(argv.windows(3).any(|args| {
+            args.iter()
+                .map(String::as_str)
+                .eq(["--setenv", "HTTPS_PROXY", "http://127.0.0.1:3128"])
+        }));
     }
 
     #[test]
