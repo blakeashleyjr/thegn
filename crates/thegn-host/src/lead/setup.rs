@@ -31,9 +31,6 @@ pub(crate) const TAG: &str = "lead-setup";
 const BWRAP_HINT: &str = "Install bubblewrap: apt install bubblewrap (Debian/Ubuntu), \
      dnf install bubblewrap (Fedora), pacman -S bubblewrap (Arch), or add \
      pkgs.bubblewrap on Nix. The Lead needs Linux.";
-/// Install hint for pasta (the `passt` package).
-const PASTA_HINT: &str = "Install pasta: apt install passt (Debian/Ubuntu), dnf install passt \
-     (Fedora), pacman -S passt (Arch), or add pkgs.passt on Nix.";
 
 /// One agent the flow can offer for the Lead.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,8 +71,6 @@ pub(crate) struct Facts {
     pub daemon_enabled: bool,
     /// Whether `bwrap` is installed.
     pub bwrap: bool,
-    /// Whether `pasta` is installed.
-    pub pasta: bool,
     /// Whether the daemon's Lead control listener has announced itself.
     pub listener_up: bool,
     /// Whether the Lead's private home holds credentials.
@@ -137,8 +132,6 @@ pub(crate) enum Step {
     ChooseAgent,
     /// bubblewrap is missing: nothing can proceed.
     NeedBwrap,
-    /// pasta is missing: nothing can proceed until it is installed.
-    NeedNetwork,
     /// Write `[lead]` and `[daemon] enabled` (with a preview).
     WriteConfig,
     /// Stop the daemon so it restarts with the Lead's listener.
@@ -156,9 +149,6 @@ pub(crate) fn next_step(f: &Facts, plan: &Plan) -> Step {
     }
     if !f.bwrap {
         return Step::NeedBwrap;
-    }
-    if !f.pasta {
-        return Step::NeedNetwork;
     }
     let written = f.file_agent.as_deref() == Some(plan.agent.as_str())
         && !f.file_host_network
@@ -310,22 +300,6 @@ pub(crate) fn step_menu(f: &Facts, plan: &Plan) -> MenuOverlay {
             TAG,
             vec![row('r', "check again", arg("go", plan, "")), cancel()],
         ),
-        Step::NeedNetwork => choice_menu(
-            "Lead: pasta is missing",
-            format!(
-                "The Lead's sandbox gets an isolated network through pasta, which is not \
-                 installed and the Lead refuses to open without it. {PASTA_HINT}"
-            ),
-            TAG,
-            vec![
-                row(
-                    'r',
-                    "check again (after installing pasta)",
-                    arg("go", plan, ""),
-                ),
-                cancel(),
-            ],
-        ),
         Step::WriteConfig => choice_menu(
             "Write the Lead config?",
             format!(
@@ -415,12 +389,11 @@ fn review_menu(f: &Facts, plan: &Plan) -> MenuOverlay {
 /// The last step; `checks` is the Lead checks report once they have run.
 fn review_menu_with(f: &Facts, plan: &Plan, checks: Option<&[String]>) -> MenuOverlay {
     let mut body = format!(
-        "{} agent {}\n{} bubblewrap\n{} pasta (isolated network)\n{} daemon enabled, Lead listener \
+        "{} agent {}\n{} bubblewrap\n{} daemon enabled, Lead listener \
          up\n{} agent login",
         mark(true),
         plan.agent,
         mark(f.bwrap),
-        mark(f.pasta),
         mark(f.daemon_enabled && f.listener_up),
         mark(f.logged_in),
     );
@@ -772,7 +745,6 @@ impl Host for RealHost<'_> {
             file_host_network,
             daemon_enabled,
             bwrap: thegn_core::lead_sandbox::bwrap_available(),
-            pasta: thegn_core::lead_net::pasta_available(),
             listener_up: state
                 .join(crate::lead::mcp::CONTROL_DIR_REL)
                 .join(crate::lead::mcp::CONTROL_ADDR_FILE)
@@ -887,7 +859,6 @@ mod tests {
             file_host_network: false,
             daemon_enabled: true,
             bwrap: true,
-            pasta: true,
             listener_up: true,
             logged_in: true,
             mcp_servers: vec!["todoist".into()],
@@ -934,8 +905,6 @@ mod tests {
         p.agent = "claude".into();
         assert_eq!(next_step(&f, &p), Step::NeedBwrap);
         f.bwrap = true;
-        assert_eq!(next_step(&f, &p), Step::NeedNetwork);
-        f.pasta = true;
         assert_eq!(next_step(&f, &p), Step::WriteConfig);
         f.file_agent = Some("claude".into());
         f.daemon_enabled = true;
@@ -947,7 +916,7 @@ mod tests {
     }
 
     #[test]
-    fn pasta_present_skips_the_network_step() {
+    fn setup_steps_follow_remaining_prerequisites() {
         let mut f = ready();
         f.file_agent = None;
         f.daemon_enabled = false;
@@ -1150,7 +1119,6 @@ mod tests {
             facts: Facts {
                 dev_channel: true,
                 bwrap: true,
-                pasta: true,
                 agents: vec![claude()],
                 ..Facts::default()
             },
@@ -1214,8 +1182,8 @@ mod tests {
     }
 
     #[test]
-    fn missing_pasta_blocks_without_a_host_network_option() {
-        let mut host = Fake {
+    fn setup_proceeds_after_bwrap_check() {
+        let host = Fake {
             facts: Facts {
                 dev_channel: true,
                 bwrap: true,
@@ -1229,17 +1197,7 @@ mod tests {
             ..Plan::default()
         };
         let m = step_menu(&host.facts, &p);
-        assert_eq!(m.title, "Lead: pasta is missing");
-        assert_eq!(args(&m).len(), 2, "check again and cancel only");
-        let retry = args(&m).into_iter().flatten().next().unwrap();
-        let out = apply(&mut host, &retry);
-        assert_eq!(
-            out.menu.expect("still blocked").title,
-            "Lead: pasta is missing"
-        );
-        host.facts.pasta = true;
-        let out = apply(&mut host, &retry);
-        assert_eq!(out.menu.expect("write").title, "Write the Lead config?");
+        assert_eq!(m.title, "Write the Lead config?");
     }
 
     #[test]

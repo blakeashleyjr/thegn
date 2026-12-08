@@ -446,19 +446,15 @@ The Lead (`[lead]`, experimental) runs its agent under bubblewrap. Its
 - **Reading state:** the Lead sees thegn's state only through its tools:
   `overview.get`, `notifications.list`, `sessions.snapshot`,
   `automations.runs` and `approvals.list`.
-- **Network (`[lead] network = "isolated"`, the default):** the Lead runs in
-  its own network namespace through `pasta` (from the passt package). It has
-  outbound internet, so the model API and remote MCP servers work. Host
-  loopback services are out of reach, and so are abstract unix sockets,
-  including the X11 display socket, because they belong to the host's
-  namespace. Only the Lead listener port is forwarded, at the same
-  `127.0.0.1:<port>`, so the Lead still reaches the daemon with its own scoped
-  token. A generated `resolv.conf` replaces `/etc/resolv.conf` inside the
-  sandbox and names pasta's DNS forwarder (`169.254.1.1`), which relays to
-  your host resolver. Your host's LAN address stays reachable.
+- **Network (`[lead] network = "isolated"`, the default):** bwrap gives the
+  Lead its own network namespace. Outbound HTTP and HTTPS go through a host
+  proxy that refuses private, local, link-local and unspecified destinations.
+  Host loopback services and abstract unix sockets, including X11, are not
+  reachable. A scoped control bridge connects the Lead's loopback control
+  address to the daemon listener. DNS resolution happens on the host.
 - **Network (`[lead] network = "host"`):** this legacy value is refused. It
   would let the Lead reach every loopback service and abstract unix socket,
-  including an X11 display. Set `network = "isolated"` and install `pasta`.
+  including an X11 display. Set `network = "isolated"`.
 
 The daemon's unix socket, which grants admin to any process of your user, is
 out of reach in the admitted isolated sandbox.
@@ -467,9 +463,6 @@ thegn refuses to open the Lead when:
 
 - bwrap is missing. The error is "the Lead needs bwrap (Linux); not available
   here". It never falls back to a host shell.
-- The network is `isolated` and pasta is missing. The error is "the Lead's
-  isolated network needs pasta (passt); install it before launching the Lead".
-  It never falls back to the host network on its own.
 - The network is `host`. The Lead refuses to launch because that setting
   exposes host loopback services and abstract unix sockets.
 - `[lead] notes_dir` or an agent state dir is inside a registered repo or

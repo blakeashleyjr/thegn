@@ -48,9 +48,8 @@ pub struct LeadMountPlan {
     /// it for daemon-owned panes (the guard is keyed to the transient forking
     /// thread and would reap the session); the Lead follows the same rule.
     pub die_with_parent: bool,
-    /// `(uid, gid)` the Lead runs as inside bwrap (`--uid`/`--gid`). Set in
-    /// the isolated network, where pasta starts bwrap as uid 0 of its own
-    /// user namespace; `None` keeps the caller's ids.
+    /// `(uid, gid)` the Lead runs as inside bwrap (`--uid`/`--gid`). `None`
+    /// keeps the caller's ids.
     pub sandbox_ids: Option<(u32, u32)>,
     /// Extra env vars unset after [`UNSET_ENV`] (the push and inbox secrets'
     /// `env:` references).
@@ -369,9 +368,10 @@ pub fn bwrap_argv(plan: &LeadMountPlan, inner: &[String]) -> Vec<String> {
     v.push("--unshare-all".into());
     if !plan.isolate_net {
         v.push("--share-net".into());
+    } else {
+        v.push("--unshare-net".into());
     }
-    // Under pasta bwrap starts as uid 0 of pasta's user namespace and would
-    // keep CAP_SYS_ADMIN (umount the masks, remount `/` rw).
+    // Drop every capability so the sandbox cannot undo its mount masks.
     v.extend(["--cap-drop".into(), "ALL".into()]);
     if let Some((uid, gid)) = plan.sandbox_ids {
         v.extend([

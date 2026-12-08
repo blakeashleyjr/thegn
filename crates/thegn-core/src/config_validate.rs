@@ -2261,7 +2261,7 @@ mod tests {
         // (ExternalWorktrees) — group/show/hide for worktrees thegn did not
         // create.
         // 106 → 107 (THE-2220): `[lead] network` (LeadNetwork) — the Lead
-        // sandbox's network namespace (isolated via pasta, or host).
+        // sandbox's network namespace (isolated, or a refused legacy host mode).
         // 107 → 108 (THE-2233): `[env.<name>.provider] model_credentials`
         // (ModelCredentials) — the Vercel credential mode.
         // 108 → 109 (THE-2200): `[merge_queue] gate_sandbox` (GateSandbox) —

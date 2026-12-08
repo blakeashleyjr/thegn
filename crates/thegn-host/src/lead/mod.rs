@@ -33,9 +33,6 @@ pub(crate) fn disabled_reason(cfg: &thegn_core::config::Config) -> Option<String
     if !thegn_core::lead_sandbox::bwrap_available() {
         return Some("disabled: install bubblewrap, then press Alt i".into());
     }
-    if !thegn_core::lead_net::pasta_available() {
-        return Some("disabled: install pasta, then press Alt i".into());
-    }
     if !enabled(cfg) {
         return None;
     }

@@ -33,8 +33,8 @@ agents chapter (`l`) open the same flow.
 2. **Agent.** Choose the Lead's agent from the detected agents. Only claude is
    supported today; others are listed as not offered.
 3. **Prerequisites.** bubblewrap is required (the flow shows install hints and
-   a "check again" row). `pasta` is required too: if it is missing the flow
-   shows install hints and a "check again" row, with no host-network option.
+   a "check again" row). Network isolation is provided by bwrap and does not
+   require a separately installed networking tool.
 4. **Config.** A preview shows the exact `[lead]` (including `preview = true`)
    and `[daemon] enabled = true` lines; confirming writes them to your config
    file, keeping the rest of it.
@@ -70,7 +70,7 @@ the Lead's agent. Without `[lead]` there is no Lead section in the sidebar and
 On stable, `[lead]` is clamped off unless it carries `preview = true`. Not yet
 verified live.
 
-1. Install bubblewrap and `pasta`; the Lead refuses to launch without both.
+1. Install bubblewrap; the Lead refuses to launch without it.
 2. Set `[daemon] enabled = true`, `[lead] agent = "claude"` and, on stable,
    `[lead] preview = true`.
 3. Run `thegn daemon stop`, then open thegn. Lead tabs end when the daemon
@@ -230,6 +230,6 @@ lead pause` also stops daemon-driven PR queue work.
 The Lead runs in a bubblewrap sandbox: approved repositories are read-only;
 the active thegn state and the separate dev instance state and home are masked.
 Only the Lead's own notes, private agent home and MCP files are re-exposed under
-those masks. Config and credentials are masked, and the Lead uses an isolated
-network through `pasta`. It refuses to open without bwrap, or without pasta
-when the network is `isolated`. See [[sandboxing]] for the full list.
+those masks. Config and credentials are masked, and the Lead uses an isolated network namespace.
+Outbound proxy and control traffic use per-Lead bridges. It refuses to open
+without bwrap. See [[sandboxing]] for the full list.

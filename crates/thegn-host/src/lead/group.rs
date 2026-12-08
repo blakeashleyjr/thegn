@@ -87,7 +87,6 @@ fn plan_with_facts(
     if !super::enabled(cfg)
         || (!facts.dev_channel && !facts.file_preview)
         || !facts.bwrap
-        || !facts.pasta
     {
         return JumpPlan::Disabled;
     }
@@ -224,7 +223,6 @@ mod tests {
         super::super::setup::Facts {
             dev_channel: true,
             bwrap: true,
-            pasta: true,
             logged_in: true,
             listener_up: true,
             ..Default::default()
@@ -298,7 +296,6 @@ mod tests {
             file_host_network: false,
             daemon_enabled: true,
             bwrap: true,
-            pasta: true,
             listener_up: false,
             logged_in: true,
             mcp_servers: vec![],
@@ -328,7 +325,6 @@ mod tests {
             file_host_network: false,
             daemon_enabled: true,
             bwrap: true,
-            pasta: true,
             listener_up: false,
             logged_in: true,
             mcp_servers: vec![],

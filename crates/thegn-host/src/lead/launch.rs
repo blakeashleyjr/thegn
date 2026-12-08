@@ -11,12 +11,10 @@
 //! b155: thegn's state/data/cache dirs and every harness home are masked as
 //! well (THE-2221; only the notes dir, the private harness home and the MCP
 //! files are re-exposed), and with `[lead] network = "isolated"` (the
-//! default) the bwrap argv runs inside `pasta`'s own network namespace with
-//! only the Lead listener port forwarded (THE-2220).
+//! default) bwrap gives the Lead a private network namespace (THE-2220).
 //!
-//! The sandbox fails closed: no bwrap means no Lead, never a host shell; an
-//! isolated Lead without pasta refuses too, never falling back to the shared
-//! network. This runs off the event loop, inside `handlers::materialize`.
+//! The sandbox fails closed: no bwrap means no Lead, never a host shell. This
+//! runs off the event loop, inside `handlers::materialize`.
 
 use std::path::{Path, PathBuf};
 
@@ -27,28 +25,18 @@ use thegn_core::lead_sandbox::{self, HOST_SOCKETS, LeadMountPlan};
 
 /// The refusal when bwrap is missing. Fixed text: the docs and tests cite it.
 const NO_BWRAP: &str = "the Lead needs bwrap (Linux); not available here";
-/// The refusal when the isolated network has no pasta. Fixed text: the docs
-/// and tests cite it.
-const NO_PASTA: &str = "the Lead's isolated network needs pasta (passt); install it before \
-                        launching the Lead";
 /// Shared-host networking defeats the Lead's loopback and abstract-socket
 /// boundary, so legacy configs are diagnosed but never admitted.
 const HOST_NETWORK_REFUSED: &str = concat!(
     "[lead] network = \"host\" is refused because it exposes host loopback services and ",
     "abstract unix sockets; use \"isolated\""
 );
-/// Where the isolated network's generated `resolv.conf` lives, relative to
-/// `$XDG_STATE_HOME`.
-const NET_DIR_REL: &str = "thegn/lead-net";
-const RESOLV_CONF_FILE: &str = "resolv.conf";
 
 /// The impure inputs of a Lead launch, injected so tests stay hermetic and can
 /// force the fail-closed branches.
 struct LeadHost<'a> {
     /// Whether bwrap can run here.
     bwrap_available: &'a dyn Fn() -> bool,
-    /// Whether pasta (passt) is installed, for `[lead] network = "isolated"`.
-    pasta_available: &'a dyn Fn() -> bool,
     /// Every registered repo root and local worktree path.
     repo_roots: &'a dyn Fn() -> anyhow::Result<Vec<PathBuf>>,
     /// The control-socket directories to hide behind a tmpfs.
@@ -141,7 +129,6 @@ fn real_host(cfg: &Config) -> LeadHost<'static> {
 fn host_paths() -> LeadHost<'static> {
     LeadHost {
         bwrap_available: &lead_sandbox::bwrap_available,
-        pasta_available: &thegn_core::lead_net::pasta_available,
         repo_roots: &registered_repo_roots,
         control_dirs: &control_dirs,
         mcp: &crate::lead::mcp::prepare,
@@ -195,9 +182,6 @@ fn launch_spec_with(
     let network = lead.network;
     if network == LeadNetwork::Host {
         bail!(HOST_NETWORK_REFUSED);
-    }
-    if !(host.pasta_available)() {
-        bail!(NO_PASTA);
     }
     if lead
         .account
@@ -319,24 +303,6 @@ fn launch_spec_with(
         }
     }
 
-    // The isolated network's resolv.conf, written before the mint so a
-    // failed write never leaves a live token behind.
-    let resolv_conf = if network == LeadNetwork::Isolated {
-        let dir = thegn_core::fsperm::ensure_private_dir_beneath(
-            &host.state_home,
-            Path::new(NET_DIR_REL),
-        )
-        .context("creating the Lead's network dir")?;
-        let file = dir
-            .write_owner_only_atomic(
-                RESOLV_CONF_FILE,
-                thegn_core::lead_net::resolv_conf().as_bytes(),
-            )
-            .context("writing the Lead's resolv.conf")?;
-        Some(std::fs::canonicalize(&file).unwrap_or(file))
-    } else {
-        None
-    };
     // Mint last among the fallible steps that need no mount plan, so a
     // refused render never leaves a live token behind.
     let mcp = (host.mcp)(cfg, &notes, &caller)?;
@@ -379,15 +345,12 @@ fn launch_spec_with(
     readable.extend(kept);
 
     // The network (THE-2220).
-    let listener_port = match network {
+    let _listener_port = match network {
         LeadNetwork::Isolated => {
             let addr = mcp.control_addr.context(
                 "the Lead's isolated network needs the daemon's Lead listener address; \
                  restart the daemon",
             )?;
-            if let Some(file) = resolv_conf {
-                file_binds.push((file, PathBuf::from("/etc/resolv.conf")));
-            }
             Some(addr.port())
         }
         // Refused at the top of admission, before any filesystem state;
@@ -406,25 +369,15 @@ fn launch_spec_with(
         // A headless turn is a plain child of the blocking thread that waits
         // on it for the whole run: it always dies with its parent.
         die_with_parent: matches!(mode, LeadMode::Headless { .. }) || !host.daemon_owned,
-        // pasta starts bwrap as uid 0 of its user namespace: map back to the
-        // caller's ids (claude refuses to skip permissions as root, and host
-        // files would read as root-owned). Host mode is refused above.
-        sandbox_ids: match network {
-            LeadNetwork::Isolated => crate::platform::current_ids(),
-            LeadNetwork::Host => None,
-        },
+        sandbox_ids: None,
         unset_env,
-        isolate_net: false,
+        isolate_net: network == LeadNetwork::Isolated,
         new_session: false,
     };
     lead_sandbox::validate(&plan, &guarded)
         .map_err(|why| anyhow::anyhow!("the Lead sandbox was refused: {why}"))?;
 
     let sandboxed = lead_sandbox::bwrap_argv(&plan, &inner);
-    let sandboxed = match listener_port {
-        Some(port) => thegn_core::lead_net::pasta_argv(port, &sandboxed),
-        None => sandboxed,
-    };
     tracing::debug!(
         target: "thegn::lead",
         backend = "bwrap",
@@ -1063,8 +1016,6 @@ mod tests {
         _tmp: tempfile::TempDir,
         root: PathBuf,
         cfg: Config,
-        /// What the injected pasta probe answers.
-        pasta: bool,
         /// The Lead listener address the injected MCP plan reports.
         listener: Option<std::net::SocketAddr>,
         /// What the injected `PATH` lookup and `current_exe` answer.
@@ -1096,7 +1047,6 @@ mod tests {
             _tmp: tmp,
             root,
             cfg,
-            pasta: true,
             listener: Some("127.0.0.1:4242".parse().unwrap()),
             program: None,
             exe: None,
@@ -1137,8 +1087,6 @@ mod tests {
         control: Vec<PathBuf>,
     ) -> anyhow::Result<LeadLaunch> {
         let available = move || bwrap;
-        let pasta = fx.pasta;
-        let pasta_available = move || pasta;
         let roots = move || -> anyhow::Result<Vec<PathBuf>> { Ok(repos.clone()) };
         let dirs = move |_: &Config| control.clone();
         let listener = fx.listener;
@@ -1158,7 +1106,6 @@ mod tests {
             mode,
             &LeadHost {
                 bwrap_available: &available,
-                pasta_available: &pasta_available,
                 repo_roots: &roots,
                 control_dirs: &dirs,
                 mcp: &mcp,
@@ -1233,7 +1180,7 @@ mod tests {
         // Every mount, mask and unset of the tab is present in the wake argv.
         let mounts = |argv: &[String]| -> Vec<String> {
             let b = argv.iter().position(|a| a == "bwrap").unwrap();
-            // bwrap's own `--`, not pasta's (which precedes bwrap).
+            // bwrap's command separator.
             let sep = b + argv[b..].iter().position(|a| a == "--").unwrap();
             argv[b + 1..sep]
                 .iter()
@@ -1472,18 +1419,12 @@ mod tests {
     }
 
     #[test]
-    fn isolated_without_pasta_bails_and_never_returns_a_host_argv() {
+    fn isolated_launch_does_not_require_an_external_network_tool() {
         let mut fx = fixture();
         isolated(&mut fx);
-        fx.pasta = false;
-        let err = run(&fx, true, vec![], vec![]).unwrap_err();
-        assert_eq!(err.to_string(), NO_PASTA);
-        assert!(
-            !fx.root.join("notes").exists(),
-            "a refused launch creates nothing"
-        );
-        let err = headless(&fx, "hi", true).err().expect("refused");
-        assert_eq!(err.to_string(), NO_PASTA);
+        let spec = run(&fx, true, vec![], vec![]).unwrap();
+        assert!(spec.argv.iter().any(|arg| arg == "--unshare-net"));
+        assert!(!spec.argv.iter().any(|arg| arg == "pasta"));
     }
 
     #[test]
@@ -1495,44 +1436,21 @@ mod tests {
     }
 
     #[test]
-    fn isolated_runs_bwrap_inside_pasta_forwarding_only_the_listener() {
+    fn isolated_runs_bwrap_in_a_private_network_namespace() {
         let mut fx = fixture();
         isolated(&mut fx);
         let spec = run(&fx, true, vec![], vec![]).unwrap();
-        let pasta = spec.argv.iter().position(|a| a == "pasta").expect("pasta");
         let bwrap = spec.argv.iter().position(|a| a == "bwrap").expect("bwrap");
-        assert!(pasta < bwrap, "{:?}", spec.argv);
-        assert!(has(&spec.argv, &["-T", "4242"]));
-        assert_eq!(
-            spec.argv[bwrap - 1],
-            "--",
-            "pasta's `--` immediately precedes bwrap"
-        );
+        assert!(spec.argv.iter().any(|arg| arg == "--unshare-net"));
+        assert_eq!(spec.argv[bwrap - 1], "--");
+        assert!(!spec.argv.iter().any(|arg| arg == "pasta"));
         assert!(!spec.argv.iter().any(|a| a == "--map-host-loopback"));
         assert_eq!(spec.backend, "bwrap");
         assert!(has(&spec.argv, &["--cap-drop", "ALL"]), "{:?}", spec.argv);
-        if let Some((uid, gid)) = crate::platform::current_ids() {
-            assert!(has(
-                &spec.argv,
-                &["--uid", &uid.to_string(), "--gid", &gid.to_string()]
-            ));
-        }
-        // The generated resolv.conf is bound over the host's.
-        let resolv = fx.root.join("state/thegn/lead-net/resolv.conf");
-        assert_eq!(
-            std::fs::read_to_string(&resolv).unwrap(),
-            thegn_core::lead_net::resolv_conf()
-        );
-        let resolv_s = resolv.display().to_string();
-        assert!(has(
-            &spec.argv,
-            &["--ro-bind", &resolv_s, "/etc/resolv.conf"]
-        ));
         // The headless spec follows the same path.
         let wake = headless(&fx, "go", true).unwrap().spec;
-        let p = wake.argv.iter().position(|a| a == "pasta").expect("pasta");
-        let b = wake.argv.iter().position(|a| a == "bwrap").expect("bwrap");
-        assert!(p < b && has(&wake.argv, &["-T", "4242"]));
+        assert!(wake.argv.iter().any(|arg| arg == "--unshare-net"));
+        assert!(!wake.argv.iter().any(|arg| arg == "pasta"));
     }
 
     #[test]
@@ -1826,7 +1744,6 @@ mod tests {
         mask_set(
             &LeadHost {
                 bwrap_available: &no,
-                pasta_available: &no,
                 repo_roots: &roots,
                 control_dirs: &dirs,
                 mcp: &mcp,
