@@ -966,7 +966,12 @@ mod tests {
                 Listing::Complete(rows) => rows.iter().any(|row| row.id == case.name),
                 Listing::Partial(_) | Listing::Unknown(_) => unreachable!(),
             };
-            assert_eq!(remains_in_inventory, !case.expected_destroyed, "{}", case.name);
+            assert_eq!(
+                remains_in_inventory,
+                case.listed && !case.expected_destroyed,
+                "{}",
+                case.name
+            );
             assert_eq!(
                 registry::read_checked(case.name).unwrap().is_some(),
                 case.expected_record_after,
