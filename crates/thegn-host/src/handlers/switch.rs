@@ -282,8 +282,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tab_keys_switch_and_frame_updates() {
+    #[tokio::test]
+    async fn tab_keys_switch_and_frame_updates() {
         let _state = crate::testenv::IsolatedState::new();
         let mut session = Session {
             id: "/tmp/app".into(),

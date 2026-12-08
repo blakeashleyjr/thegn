@@ -436,7 +436,7 @@ mod tests {
         keymap
             .insert(
                 crate::keymap::Mode::Normal,
-                "Ctrl+Alt z",
+                "Ctrl Alt z",
                 crate::keymap::Action::ToggleZoom,
             )
             .unwrap();
