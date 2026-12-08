@@ -1151,7 +1151,7 @@ fn every_builtin_theme_renders_a_populated_frame() {
             && rendered.contains("512B"),
             "{name} paints the Full network icon and both rates"
         );
-        let text_floor = if name == "prism" { 7.0 } else { 4.5 };
+        let text_floor = if *name == "prism" { 7.0 } else { 4.5 };
         assert_rendered_pair_meets(&mut frame, &palette.text, &palette.panel, text_floor);
         assert_rendered_pair_meets(&mut frame, &palette.accent, &palette.bg0, 3.0);
     }
