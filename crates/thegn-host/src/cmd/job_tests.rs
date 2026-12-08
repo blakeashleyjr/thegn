@@ -150,7 +150,7 @@ fn the_receipt_says_when_cost_and_log_are_missing_or_cut() {
         "ci",
         "vercel-demo",
         30,
-        &result(SelectedCompletion::TimedOut, "", false),
+        &result(SelectedCompletion::TimedOut, "", true),
         Some(unreported),
     );
     assert!(
@@ -162,7 +162,12 @@ fn the_receipt_says_when_cost_and_log_are_missing_or_cut() {
         text.contains("not reported (up to $0.060000 reserved)"),
         "{text}"
     );
-    assert!(text.ends_with("log: (empty)"), "{text}");
+    assert!(
+        text.ends_with(
+            "log (incomplete; earlier output was dropped or the stream ended early):\n(empty)"
+        ),
+        "{text}"
+    );
 
     let text = render_receipt(
         "ci",
@@ -172,7 +177,12 @@ fn the_receipt_says_when_cost_and_log_are_missing_or_cut() {
         None,
     );
     assert!(text.contains("cost: unknown (no ledger row)"), "{text}");
-    assert!(text.contains("earlier output was dropped"), "{text}");
+    assert!(
+        text.ends_with(
+            "log (incomplete; earlier output was dropped or the stream ended early):\ntail"
+        ),
+        "{text}"
+    );
 }
 
 #[test]

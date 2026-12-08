@@ -1173,6 +1173,29 @@ fn layout_tab_chips(titles: &[String], active: usize, available: usize) -> Vec<T
     }
 
     let Some((start, end, combined_count, full_active)) = best else {
+        let hidden = titles.len().saturating_sub(1);
+        let overflow_text = format!("+{hidden}");
+        let overflow_width = UnicodeWidthStr::width(overflow_text.as_str());
+        // Keep a compact active chip and an aggregate count when both can
+        // physically fit. The title may go below the normal multi-tab minimum
+        // to preserve the count in very narrow strips.
+        if hidden > 0 && available >= overflow_width + 4 {
+            let title_width = available - overflow_width - 3;
+            let text = middle_ellipsis_parts(&clusters[active], full_widths[active], title_width);
+            let width = UnicodeWidthStr::width(text.as_str());
+            let overflow_target = if active > 0 {
+                active - 1
+            } else {
+                1.min(titles.len() - 1)
+            };
+            return position_tab_chips(
+                vec![text, overflow_text],
+                vec![width, overflow_width],
+                vec![Some(active), None],
+                vec![None, Some(overflow_target)],
+                0,
+            );
+        }
         let padded = available >= 3;
         let title_width = if padded { available - 2 } else { available };
         let text = middle_ellipsis_parts(&clusters[active], full_widths[active], title_width);
@@ -1373,7 +1396,9 @@ fn strip_chip_layout(model: &FrameModel, strip: Rect) -> Vec<TabStripChip> {
     }
     let end = strip_chip_end(model, strip);
     let mut x = strip.x + 1;
-    if let Some((ws, leaf)) = worktree_parts(model) {
+    if worktree_label_fits_tab_reservation(model, strip, end)
+        && let Some((ws, leaf)) = worktree_parts(model)
+    {
         if !ws.is_empty() {
             x += UnicodeWidthStr::width(ws.as_str()) + 3; // "WS ▸ "
         }
@@ -1392,6 +1417,26 @@ fn strip_chip_layout(model: &FrameModel, strip: Rect) -> Vec<TabStripChip> {
         .collect()
 }
 
+/// Leave enough room for a minimal active chip before painting the worktree
+/// label. At widths below that, the active chip is still laid out by the
+/// narrow-strip fallback when any cells remain.
+fn worktree_label_fits_tab_reservation(model: &FrameModel, strip: Rect, end: usize) -> bool {
+    let Some((ws, leaf)) = worktree_parts(model) else {
+        return true;
+    };
+    let mut label_width = if ws.is_empty() {
+        0
+    } else {
+        UnicodeWidthStr::width(ws.as_str()) + 3
+    };
+    label_width += UnicodeWidthStr::width(leaf.as_str()) + 2;
+    if let Some(badge) = issue_badge(model) {
+        label_width += UnicodeWidthStr::width(badge.as_str());
+    }
+    let available = end.saturating_sub(strip.x + 1);
+    label_width.saturating_add(3) <= available
+}
+
 fn build_tab_chip_row(model: &FrameModel, strip: Rect) -> crate::element::ChipRow {
     use crate::element::{ChipRow, ElementAction};
     use crate::seg::{Tok, seg};
@@ -1399,7 +1444,9 @@ fn build_tab_chip_row(model: &FrameModel, strip: Rect) -> crate::element::ChipRo
     let chips = strip_chip_layout(model, strip);
     let start = chips.first().map(|chip| chip.x).unwrap_or_else(|| {
         let mut x = strip.x + 1;
-        if let Some((ws, leaf)) = worktree_parts(model) {
+        if worktree_label_fits_tab_reservation(model, strip, strip_chip_end(model, strip))
+            && let Some((ws, leaf)) = worktree_parts(model)
+        {
             if !ws.is_empty() {
                 x += UnicodeWidthStr::width(ws.as_str()) + 3;
             }
@@ -1581,8 +1628,8 @@ pub fn center_tab_insertion_index(model: &FrameModel, strip: Rect, x: usize) -> 
     })
 }
 
-/// State captured when a tab chip is pressed. The group epoch and focused pane
-/// identify the source tab even if keyboard navigation changes the active group.
+/// State captured when a tab chip is pressed. The group epoch, tab layout, and
+/// focused pane identify its source and invalidate it after tab-set changes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TabLift {
     pub(crate) from: usize,
@@ -1590,8 +1637,13 @@ pub(crate) struct TabLift {
     pub(crate) press_y: usize,
     pub(crate) moved: bool,
     pub(crate) insertion: Option<usize>,
+    pub(crate) last_x: usize,
+    pub(crate) last_y: usize,
     group_epoch: u64,
     tab_pane: u32,
+    tab_layout: u64,
+    pub(crate) last_motion_at: std::time::Instant,
+    mouse_left_down: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1602,6 +1654,69 @@ pub(crate) enum TabLiftRelease {
 }
 
 const TAB_DRAG_STATUS_HINT: &str = "release to move tab · Esc cancels";
+const TAB_LIFT_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn tab_layout_fingerprint(group: &crate::session::WorktreeGroup) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for tab in &group.tabs {
+        tab.title.hash(&mut hasher);
+        tab.focused_pane.hash(&mut hasher);
+        tab.center.pane_ids().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+pub(crate) fn tab_lift_is_stale(lift: TabLift, now: std::time::Instant) -> bool {
+    now.checked_duration_since(lift.last_motion_at)
+        .is_some_and(|idle| idle >= TAB_LIFT_STALE_AFTER)
+}
+
+pub(crate) fn tab_lift_deadline(lift: TabLift) -> Option<std::time::Instant> {
+    lift.last_motion_at.checked_add(TAB_LIFT_STALE_AFTER)
+}
+
+pub(crate) fn cancel_tab_lift_on_transition(
+    lift: &mut Option<TabLift>,
+    status: &mut String,
+) -> bool {
+    let canceled = lift.take().is_some();
+    clear_tab_drag_hint(status);
+    canceled
+}
+
+pub(crate) fn record_tab_lift_motion(
+    lift: &mut TabLift,
+    x: usize,
+    y: usize,
+    now: std::time::Instant,
+) -> bool {
+    if (x, y) == (lift.last_x, lift.last_y) {
+        return false;
+    }
+    lift.last_x = x;
+    lift.last_y = y;
+    lift.last_motion_at = now;
+    true
+}
+
+pub(crate) fn expire_tab_lift(
+    lift: &mut Option<TabLift>,
+    discard_until_release: &mut bool,
+    mouse_left_down: &mut bool,
+    status: &mut String,
+    now: std::time::Instant,
+) -> bool {
+    if !lift.is_some_and(|lift| tab_lift_is_stale(lift, now)) {
+        return false;
+    }
+    *lift = None;
+    *discard_until_release = false;
+    *mouse_left_down = false;
+    clear_tab_drag_hint(status);
+    true
+}
 
 pub(crate) fn clear_tab_drag_hint(status: &mut String) {
     if status == TAB_DRAG_STATUS_HINT {
@@ -1632,7 +1747,11 @@ pub(crate) fn begin_tab_lift(
     strip: Rect,
     x: usize,
     y: usize,
+    mouse_left_down: bool,
 ) -> Option<TabLift> {
+    if !mouse_left_down {
+        return None;
+    }
     let from = center_tab_hit(model, strip, x)?;
     let group = session.active_group()?;
     let tab = group.tabs.get(from)?;
@@ -1642,9 +1761,34 @@ pub(crate) fn begin_tab_lift(
         press_y: y,
         moved: false,
         insertion: center_tab_insertion_index(model, strip, x),
+        last_x: x,
+        last_y: y,
         group_epoch: group.epoch,
         tab_pane: tab.focused_pane,
+        tab_layout: tab_layout_fingerprint(group),
+        last_motion_at: std::time::Instant::now(),
+        mouse_left_down,
     })
+}
+
+pub(crate) fn begin_tab_lift_from_mouse_report(
+    session: &crate::session::Session,
+    model: &FrameModel,
+    strip: Rect,
+    x: usize,
+    y: usize,
+    buttons: &termwiz::input::MouseButtons,
+) -> Option<TabLift> {
+    use termwiz::input::MouseButtons;
+
+    if !buttons.contains(MouseButtons::LEFT | MouseButtons::PRESS) {
+        return None;
+    }
+    begin_tab_lift(session, model, strip, x, y, true)
+}
+
+pub(crate) fn is_tab_lift_release_report(buttons: &termwiz::input::MouseButtons) -> bool {
+    buttons.contains(termwiz::input::MouseButtons::LEFT_RELEASE)
 }
 
 /// Apply a tab gesture release. Both clicks and drops pass through this helper
@@ -1656,12 +1800,17 @@ pub(crate) fn release_tab_lift(
     lift: TabLift,
     x: usize,
     y: usize,
+    mouse_left_down: bool,
 ) -> TabLiftRelease {
     let Some(group) = session.active_group() else {
         return TabLiftRelease::Cancelled;
     };
     if group.epoch != lift.group_epoch
+        || tab_layout_fingerprint(group) != lift.tab_layout
         || group.tabs.get(lift.from).map(|tab| tab.focused_pane) != Some(lift.tab_pane)
+        || !lift.mouse_left_down
+        || !mouse_left_down
+        || tab_lift_is_stale(lift, std::time::Instant::now())
     {
         return TabLiftRelease::Cancelled;
     }
@@ -1906,7 +2055,9 @@ fn draw_center_tabs(surface: &mut Surface, strip: Rect, model: &FrameModel) {
     let chips_end = crate::tabbar_env::draw_env_chips(surface, strip, pins_start, model);
 
     let mut x = strip.x + 1;
-    if let Some((ws, leaf)) = worktree_parts(model) {
+    if worktree_label_fits_tab_reservation(model, strip, chips_end)
+        && let Some((ws, leaf)) = worktree_parts(model)
+    {
         if !ws.is_empty() {
             draw_text(
                 surface,
