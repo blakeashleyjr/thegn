@@ -19983,7 +19983,6 @@ async fn event_loop<T: Terminal>(
                             &m.mouse_buttons,
                         ) {
                             tab_lift = Some(lift);
-                            mouse_left_down = true;
                             focus.zone = crate::focus::Zone::Center;
                         } else if let Some(pin_index) =
                             crate::chrome::pin_chip_hit(&model, chrome.center_tabs, mx)
@@ -31039,16 +31038,14 @@ async fn event_loop<T: Terminal>(
                                         shell_watchdog_extended: &mut shell_watchdog_extended,
                                     },
                                 );
-                                if !close_blocked {
-                                    crate::chrome::cancel_tab_lift_on_transition(
-                                        &mut tab_lift,
-                                        &mut model.status,
-                                    );
-                                    dirty = true;
-                                } else {
+                                if close_blocked {
                                     dirty = true;
                                     continue;
                                 }
+                                crate::chrome::cancel_tab_lift_on_transition(
+                                    &mut tab_lift,
+                                    &mut model.status,
+                                );
                             }
                             Action::Close => {
                                 // Smart "close this": pane if the tab is split,
@@ -31079,16 +31076,14 @@ async fn event_loop<T: Terminal>(
                                         shell_watchdog_extended: &mut shell_watchdog_extended,
                                     },
                                 );
-                                if !close_blocked {
-                                    crate::chrome::cancel_tab_lift_on_transition(
-                                        &mut tab_lift,
-                                        &mut model.status,
-                                    );
-                                    dirty = true;
-                                } else {
+                                if close_blocked {
                                     dirty = true;
                                     continue;
                                 }
+                                crate::chrome::cancel_tab_lift_on_transition(
+                                    &mut tab_lift,
+                                    &mut model.status,
+                                );
                             }
                             Action::CloseWorktree => {
                                 // Remove a worktree group via the shared

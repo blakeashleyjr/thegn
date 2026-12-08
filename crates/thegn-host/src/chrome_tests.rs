@@ -2832,7 +2832,6 @@ fn tab_drag_cancels_when_the_tab_layout_changes() {
         rows: 1,
     };
     let spans = strip_chip_spans(&model, strip);
-    let after_last = spans[2].0 + spans[2].1 + 1;
     let mut group = WorktreeGroup::new("app/home", GroupKind::Home, "/repo");
     group.tabs = vec![10, 20, 30]
         .into_iter()
