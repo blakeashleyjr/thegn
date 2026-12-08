@@ -309,6 +309,35 @@ gestures MUST use the same rects the renderer drew.
 - **WHEN** the user drag-selects inside a zoomed pane
 - **THEN** the selection starts at the cell under the pointer in that pane
 
+### Requirement: Host-side drag selection pins a normal pane's viewport
+
+When a host-side text selection starts in a normal-screen pane at the live
+tail, thegn SHALL pin the viewport before anchoring the selection. If the pane
+is already scrolled, the existing viewport SHALL be preserved. The selection
+anchor and cursor SHALL remain attached to the same text as output arrives, and
+release-to-copy SHALL extract those same cells. A plain click SHALL discard its
+temporary pin. New output SHALL continue to enter the emulator while the
+viewport remains on the same content.
+
+After a non-empty selection is released, the pane SHALL remain paused until the
+user reaches the live tail, types in the pane, or the short pause timeout
+expires. While paused, the pane SHALL show `paused · N new lines` and a control
+that jumps directly to the live tail. `Alt-Shift-s` SHALL toggle following for
+reading or keyboard selection. `PageDown` and `Shift-PageDown` scroll toward
+the live tail.
+
+For an alternate-screen pane, a host-side drag SHALL freeze the painted frame
+through release and copy from that frame while PTY output continues to be
+recorded. When frame freezing is unavailable, the user-facing guidance SHALL
+point to `Alt-r` replay.
+
+#### Scenario: Streaming output arrives during a selection drag
+
+- **WHEN** the user starts a host-side drag selection in a normal-screen pane
+  and the pane continues to print
+- **THEN** both selection endpoints and release-to-copy remain attached to the
+  same text until the pane resumes following
+
 ### Requirement: Native touch snapshots reduce to stable terminal gestures
 
 The frontend-neutral input boundary SHALL reduce timestamped contact snapshots

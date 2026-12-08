@@ -1134,6 +1134,10 @@ impl PtyPane {
     pub fn scroll_down(&mut self, n: usize) {
         self.emulator.scroll_down(n);
     }
+    /// Return this pane's viewport to the live tail.
+    pub fn scroll_reset(&mut self) {
+        self.emulator.scroll_reset();
+    }
 }
 
 /// The `Stream` pane's relay task (runs on the host runtime): open or reattach the
