@@ -700,12 +700,7 @@ mod tests {
         for line in lines {
             if is_code_line(line) {
                 let text = line_text(line);
-                current.push(
-                    text.strip_prefix(' ')
-                        .unwrap_or(&text)
-                        .trim_end()
-                        .to_string(),
-                );
+                current.push(text.strip_prefix(' ').unwrap_or(&text).to_string());
             } else if !current.is_empty() {
                 blocks.push(std::mem::take(&mut current));
             }
@@ -737,6 +732,21 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn code_blocks_match(actual: &[Vec<String>], expected: &[Vec<String>]) -> bool {
+        actual.len() == expected.len()
+            && actual.iter().zip(expected).all(|(actual_block, expected_block)| {
+                actual_block.len() == expected_block.len()
+                    && actual_block
+                        .iter()
+                        .zip(expected_block)
+                        .all(|(actual_row, expected_row)| {
+                            actual_row.strip_prefix(expected_row).is_some_and(|padding| {
+                                padding.chars().all(|ch| ch == ' ')
+                            })
+                        })
+            })
     }
 
     #[test]
@@ -1192,8 +1202,8 @@ mod tests {
                 }
                 let actual_code = rendered_code_blocks(&rendered.lines);
                 let expected_code = expected_code_blocks(&blocks, width);
-                assert_eq!(
-                    actual_code, expected_code,
+                assert!(
+                    code_blocks_match(&actual_code, &expected_code),
                     "code block contents or order changed on `{}` at width {width}",
                     registered.meta.id
                 );
