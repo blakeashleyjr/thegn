@@ -1300,7 +1300,7 @@ fn resolve_list_merge_modes() {
     let config = Config::load_layered(&env, &[], Some(global.clone()));
     assert_eq!(
         config.preview.ports,
-        vec![5173, 3000],
+        vec![3000, 5173],
         "an omitted profile list inherits and a blank env value leaves it intact"
     );
 

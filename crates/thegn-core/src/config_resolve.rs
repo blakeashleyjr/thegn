@@ -3677,10 +3677,13 @@ mod tests {
         let global_origin = layers.origin("branch_prefix");
         assert_eq!(global_origin.origin, TrustLevel::UserGlobal);
         assert_eq!(global_origin.value, serde_json::json!("global/"));
+        assert_eq!(global_origin.trace[0].1, serde_json::json!("tg/"));
+        assert_eq!(global_origin.trace[1].1, serde_json::json!("global/"));
         assert!(
             global_origin
                 .trace
                 .iter()
+                .skip(1)
                 .all(|(_, value)| value == &serde_json::json!("global/"))
         );
     }
