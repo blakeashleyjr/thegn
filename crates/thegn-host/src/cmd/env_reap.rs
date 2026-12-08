@@ -2033,7 +2033,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn non_tty_apply_without_yes_refuses() {
         let _state = thegn_core::testenv::IsolatedState::new();
         let fake = std::sync::Arc::new(FakeReap::new(Listing::Complete(vec![row("tg-orphan")])));
