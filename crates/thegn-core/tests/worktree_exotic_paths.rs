@@ -199,7 +199,7 @@ fn wt_prune_merged_only() {
         .expect("read target head");
     let facts = PruneFacts {
         path: merged_path.to_string_lossy().into_owned(),
-        branch: merged_branch,
+        branch: merged_branch.clone(),
         is_primary: false,
         is_target_branch: false,
         ancestor_of_target: git_cmd(&repo)
