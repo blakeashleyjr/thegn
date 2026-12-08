@@ -539,8 +539,10 @@ mod tests {
 
     #[test]
     fn diff_flush_equals_full_render_after_tab_close() {
-        let mut model = crate::chrome::FrameModel::default();
-        model.tabs = vec!["alpha".into(), "beta".into()];
+        let model = crate::chrome::FrameModel {
+            tabs: vec!["alpha".into(), "beta".into()],
+            ..Default::default()
+        };
         assert_incremental_matches_full(
             Replay {
                 model,
@@ -561,8 +563,10 @@ mod tests {
 
     #[test]
     fn diff_flush_equals_full_render_after_overlay_dismiss() {
-        let mut model = crate::chrome::FrameModel::default();
-        model.tabs = vec!["alpha".into()];
+        let model = crate::chrome::FrameModel {
+            tabs: vec!["alpha".into()],
+            ..Default::default()
+        };
         assert_incremental_matches_full(
             Replay {
                 model,
@@ -583,8 +587,10 @@ mod tests {
 
     #[test]
     fn diff_flush_equals_full_render_after_resize() {
-        let mut model = crate::chrome::FrameModel::default();
-        model.tabs = vec!["alpha".into()];
+        let model = crate::chrome::FrameModel {
+            tabs: vec!["alpha".into()],
+            ..Default::default()
+        };
         assert_incremental_matches_full(
             Replay {
                 model,
@@ -605,8 +611,10 @@ mod tests {
 
     #[test]
     fn diff_flush_equals_full_render_after_sidebar_collapse() {
-        let mut model = crate::chrome::FrameModel::default();
-        model.sidebar_rail = false;
+        let model = crate::chrome::FrameModel {
+            sidebar_rail: false,
+            ..Default::default()
+        };
         assert_incremental_matches_full(
             Replay {
                 model,
