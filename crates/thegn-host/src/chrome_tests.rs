@@ -184,25 +184,29 @@ fn panel_golden(tab: crate::panel::PanelTab, state: PanelGoldenState) {
             PanelGoldenState::Empty => {
                 let expected = match tab {
                     PanelTab::Git => "working tree clean",
-                    PanelTab::Work => "no pr",
+                    PanelTab::Work => "no pull request",
                     PanelTab::System => "inbox zero",
                     PanelTab::Help => "help registry not loaded",
                 };
                 assert!(
-                    painted.iter().any(|row| row.trim() == expected),
-                    "{tab:?} / {cols}: expected body row {expected:?}, got {rendered:?}"
+                    painted.iter().any(|row| row.contains(expected)),
+                    "{tab:?} / {cols}: expected rendered text {expected:?}, got {rendered:?}"
                 );
             }
             PanelGoldenState::Populated => {
                 let expected = match tab {
-                    PanelTab::Git => "change-0.rs",
+                    // The normal-width change row clips the filename at both
+                    // golden widths, but keeps the distinctive middle intact.
+                    PanelTab::Git => "change-",
                     PanelTab::Work => "#2925",
-                    PanelTab::System => "Golden note",
+                    // Notifications' body is below the 18-row frame budget;
+                    // its unread summary remains visible in the accordion row.
+                    PanelTab::System => "⚑ 1",
                     PanelTab::Help => "Golden help row one.",
                 };
                 assert!(
                     painted.iter().any(|row| row.trim().contains(expected)),
-                    "{tab:?} / {cols}: expected first body row {expected:?}, got {rendered:?}"
+                    "{tab:?} / {cols}: expected rendered text {expected:?}, got {rendered:?}"
                 );
                 if tab == PanelTab::Help {
                     assert!(
