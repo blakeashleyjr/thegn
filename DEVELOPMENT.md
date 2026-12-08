@@ -468,6 +468,9 @@ part of the shipped `thegn` binary.
   section digits + Enter, the 3-state sidebar toggle, chip overflow, ESC
   spacing) that otherwise cost a run each; `extensions/skills/tui-check/`
   is the agent recipe.
+- Renderer tests can use `crate::testkit::frame::assert_frame` to compare a
+  `Surface` with a committed golden under `crates/thegn-host/testdata/frames/`.
+  Set `THEGN_BLESS=1` when running the focused test to create or update its golden.
 - **Help ratchet (`crates/thegn-host/src/help/ratchet_tests.rs`, runs in
   `just test`).** Every `ACTION_SPECS` action id must be claimed by a
   `docs/help/` page's `actions:` frontmatter (F1 opens the in-app help;
