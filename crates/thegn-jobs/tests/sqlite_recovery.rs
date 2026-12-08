@@ -108,11 +108,11 @@ fn job_claim_exclusive() {
         let result = queue.claim("run", "pool-b", "worker-b", 100);
         (result, queue)
     });
-    let (result_a, mut queue_a) = claim_a.join().unwrap();
-    let (result_b, mut queue_b) = claim_b.join().unwrap();
+    let (result_a, queue_a) = claim_a.join().unwrap();
+    let (result_b, queue_b) = claim_b.join().unwrap();
 
     assert_ne!(result_a.is_ok(), result_b.is_ok());
-    assert!(matches!(&result_a, Ok(_)) || matches!(&result_b, Ok(_)));
+    assert!(result_a.is_ok() || result_b.is_ok());
     assert!(
         matches!(&result_a, Err(QueueError::Conflict))
             || matches!(&result_b, Err(QueueError::Conflict))
@@ -230,7 +230,7 @@ fn retry_rechecks_expiry_after_waiting_for_write_lock() {
     let clock_called_while_locked = clock_rx.recv_timeout(Duration::from_millis(50)).is_ok();
     now.store(31, Ordering::SeqCst);
     lock.commit().unwrap();
-    let (result, mut recovered) = retry.join().unwrap();
+    let (result, recovered) = retry.join().unwrap();
 
     assert!(!clock_called_while_locked);
     assert!(matches!(result, Err(QueueError::Fenced)));

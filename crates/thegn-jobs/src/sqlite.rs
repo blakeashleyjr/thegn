@@ -1,8 +1,17 @@
 //! Durable local authority for shard attempts. All methods perform blocking I/O;
 //! callers must run them on a bounded worker, not an event loop.
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::{num::NonZeroU64, path::Path, sync::Arc, time::SystemTime};
+use std::{
+    num::NonZeroU64,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::SystemTime,
+};
 use thegn_lease::{AttemptLease, Error as LeaseError};
+
+// SQLite's journal-mode switch is outside a transaction. Serialize local
+// openers so they cannot race while enabling WAL and initializing the schema.
+static SCHEMA_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug)]
 pub enum QueueError {
@@ -69,24 +78,29 @@ impl Queue {
         path: impl AsRef<Path>,
         clock: impl Fn() -> u64 + Send + Sync + 'static,
     ) -> Result<Self, QueueError> {
+        let _schema_init_guard = SCHEMA_INIT_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
-            CREATE TABLE IF NOT EXISTS job_run(run_id TEXT PRIMARY KEY, submit_key TEXT NOT NULL UNIQUE,
-              request_digest TEXT NOT NULL, state TEXT NOT NULL, epoch INTEGER NOT NULL DEFAULT 0,
-              deadline_ms INTEGER NOT NULL, available_ms INTEGER NOT NULL DEFAULT 0);
-            CREATE TABLE IF NOT EXISTS job_attempt(run_id TEXT NOT NULL REFERENCES job_run(run_id),
-              epoch INTEGER NOT NULL, worker_id TEXT NOT NULL, pool_id TEXT NOT NULL, state TEXT NOT NULL,
-              expires_ms INTEGER NOT NULL, usage_json TEXT, fingerprint TEXT, receipt TEXT,
-              PRIMARY KEY(run_id,epoch));
-            CREATE TABLE IF NOT EXISTS job_artifact(run_id TEXT NOT NULL, epoch INTEGER NOT NULL,
-              name TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(run_id,name),
-              FOREIGN KEY(run_id,epoch) REFERENCES job_attempt(run_id,epoch));
-            CREATE TABLE IF NOT EXISTS job_usage(run_id TEXT NOT NULL, epoch INTEGER NOT NULL,
-              usage_json TEXT NOT NULL, PRIMARY KEY(run_id,epoch),
-              FOREIGN KEY(run_id,epoch) REFERENCES job_attempt(run_id,epoch));")?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS job_run(run_id TEXT PRIMARY KEY, submit_key TEXT NOT NULL UNIQUE,
+                  request_digest TEXT NOT NULL, state TEXT NOT NULL, epoch INTEGER NOT NULL DEFAULT 0,
+                  deadline_ms INTEGER NOT NULL, available_ms INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS job_attempt(run_id TEXT NOT NULL REFERENCES job_run(run_id),
+                  epoch INTEGER NOT NULL, worker_id TEXT NOT NULL, pool_id TEXT NOT NULL, state TEXT NOT NULL,
+                  expires_ms INTEGER NOT NULL, usage_json TEXT, fingerprint TEXT, receipt TEXT,
+                  PRIMARY KEY(run_id,epoch));
+                CREATE TABLE IF NOT EXISTS job_artifact(run_id TEXT NOT NULL, epoch INTEGER NOT NULL,
+                  name TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(run_id,name),
+                  FOREIGN KEY(run_id,epoch) REFERENCES job_attempt(run_id,epoch));
+                CREATE TABLE IF NOT EXISTS job_usage(run_id TEXT NOT NULL, epoch INTEGER NOT NULL,
+                  usage_json TEXT NOT NULL, PRIMARY KEY(run_id,epoch),
+                  FOREIGN KEY(run_id,epoch) REFERENCES job_attempt(run_id,epoch));",
+            )?;
             let columns = {
                 let mut table_info = tx.prepare("PRAGMA table_info(job_run)")?;
                 table_info
