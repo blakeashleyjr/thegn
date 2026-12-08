@@ -19669,6 +19669,16 @@ async fn event_loop<T: Terminal>(
                             let op = crate::session::SessionOp::FocusPane { pane: id };
                             let _ = tab.apply_op(&op);
                         }
+                        // Pin the normal-screen viewport before recording the
+                        // selection anchor. Alacritty keeps a non-bottom display
+                        // offset stable as new output arrives, so one row is
+                        // enough to stop the live tail from moving under a drag.
+                        // The alternate screen has no scrollback to pin.
+                        if let Some(pane) = panes.table.get_mut(&id)
+                            && !pane.emulator().alt_screen()
+                        {
+                            pane.scroll_up(1);
+                        }
                         // Anchor in absolute grid lines (screen row - viewport
                         // offset) so the selection stays glued to its content as
                         // the pane scrolls during/after the drag.

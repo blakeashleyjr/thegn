@@ -309,6 +309,20 @@ gestures MUST use the same rects the renderer drew.
 - **WHEN** the user drag-selects inside a zoomed pane
 - **THEN** the selection starts at the cell under the pointer in that pane
 
+### Requirement: Host-side drag selection pins a normal pane's viewport
+
+When a host-side text selection starts in a normal-screen pane, thegn SHALL
+move its viewport one row into scrollback before anchoring the selection. New
+output SHALL continue to enter the emulator while the non-bottom viewport
+remains on the same content.
+
+#### Scenario: Streaming output arrives during a selection drag
+
+- **WHEN** the user starts a host-side drag selection in a normal-screen pane
+  and the pane continues to print
+- **THEN** the selected content remains in the same viewport position until
+  the user scrolls back to the live tail
+
 ### Requirement: Native touch snapshots reduce to stable terminal gestures
 
 The frontend-neutral input boundary SHALL reduce timestamped contact snapshots

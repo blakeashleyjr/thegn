@@ -249,7 +249,7 @@ pub(super) fn handle(
     if stream.write_all(&resp).is_err() {
         return;
     }
-    let _ = stream.flush();
+    stream.flush().unwrap();
 }
 
 /// Read a single CRLF-terminated line from the reader (byte at a time — the
