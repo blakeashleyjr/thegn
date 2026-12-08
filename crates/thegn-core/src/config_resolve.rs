@@ -4210,12 +4210,18 @@ mod tests {
         };
         assert_eq!(placement.host, "explicit.example");
 
-        let (env, _) = resolve_fixture(repo.path(), &cfg, None);
-        assert_eq!(env.name, "repo-box", "repo hint takes precedence over default_env");
-        let crate::placement::Placement::Ssh(placement) = env.placement else {
-            panic!("repo hint should retain its SSH placement");
-        };
-        assert_eq!(placement.host, "repo.example");
+        let (env, resolved) = resolve_fixture(repo.path(), &cfg, None);
+        assert_eq!(
+            env.name, "default-box",
+            "repo hints cannot select a non-local placement"
+        );
+        assert_eq!(env.placement.kind(), "sprites");
+        let clamp = resolved
+            .events
+            .iter()
+            .find(|event| event.key == "env")
+            .expect("rejected remote repo hint should record a clamp event");
+        assert!(clamp.reason.contains("placement"), "{}", clamp.reason);
     }
 
     #[test]
