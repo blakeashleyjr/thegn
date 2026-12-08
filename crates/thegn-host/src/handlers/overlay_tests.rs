@@ -432,7 +432,7 @@ fn palette_empty_results_frame() {
     let rendered = surface.screen_chars_to_string();
     assert_base_visible(&rendered, "palette empty results", 90);
     assert_at(&rendered, "palette empty results", 8, 11, "unmatched query");
-    assert_at(&rendered, "palette empty results", 10, 72, "0 matches");
+    assert_at(&rendered, "palette empty results", 11, 72, "0 matches");
     assert!(
         !rendered.contains("New pane"),
         "unexpected result row:\n{rendered}"
