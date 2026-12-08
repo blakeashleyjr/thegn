@@ -10174,9 +10174,13 @@ async fn event_loop<T: Terminal>(
         }
         // OOB capacity releases pulse the existing terminal waker; retrying
         // here keeps this path independent of cell composition and timers.
-        pending_preview_oob
-            .retry(|bytes| writer.try_submit_oob(crate::frame_writer::OobKind::Graphics, bytes));
-        let corner_visible = corner.is_some()
+        if cols >= crate::layout::MIN_TERMINAL_COLS && rows >= crate::layout::MIN_TERMINAL_ROWS {
+            pending_preview_oob
+                .retry(|bytes| writer.try_submit_oob(crate::frame_writer::OobKind::Graphics, bytes));
+        }
+        let corner_visible = cols >= crate::layout::MIN_TERMINAL_COLS
+            && rows >= crate::layout::MIN_TERMINAL_ROWS
+            && corner.is_some()
             && corner_kitty
             && !corner_occluded
             && !crate::preview_retry::corner_occluded(
@@ -17762,7 +17766,13 @@ async fn event_loop<T: Terminal>(
             // A wheel scroll whose fast path was refused is plain chrome damage.
             let mut damage = damage;
             crate::render_plan::fold_refused_wheel(&mut damage, scroll_dirty, scroll_fast);
-            let frame_plan = crate::render_plan::plan(&damage, &overlays);
+            let too_small = cols < crate::layout::MIN_TERMINAL_COLS
+                || rows < crate::layout::MIN_TERMINAL_ROWS;
+            let frame_plan = if too_small {
+                crate::render_plan::RenderPlan::Full
+            } else {
+                crate::render_plan::plan(&damage, &overlays)
+            };
             // Caret bookkeeping is per FULL frame only: the incremental paths
             // deliberately skip the overlay stack, so they must inherit the last
             // full frame's covers and claim rather than clear them and lose the
@@ -17820,7 +17830,9 @@ async fn event_loop<T: Terminal>(
                     })
                     .unwrap_or_default()
             };
-            if fast_select && !clear_on_next_frame {
+            if render_minimum_size_frame(&mut scratch, cols, rows) {
+                pane_diff_rects.clear();
+            } else if fast_select && !clear_on_next_frame {
                 if let Some((sp, sel)) = mouse_sel.as_ref() {
                     let frames = tree.layout_framed(chrome.center);
                     let target = if let Some(d) = drawer
@@ -18154,130 +18166,132 @@ async fn event_loop<T: Terminal>(
                     );
                 }
             } // end full-compose else (fast_select reuses the prior scratch)
-            let screen = Rect {
-                x: 0,
-                y: 0,
-                cols,
-                rows,
-            };
-            if let Some(pal) = &palette {
-                pal.render(&mut scratch, screen);
-            }
-            if let Some(sr) = &search_replace {
-                sr.render(&mut scratch, screen);
-            }
-            // Replay overlay paints the scratch grid over the center, below the
-            // search overlay/menus.
-            if let Some(ref ov) = replay
-                && let Some(rec) = panes.table.get(&ov.pane_id()).and_then(|p| p.recording())
-            {
-                ov.render(&mut scratch, chrome.center, rec);
-            }
-            // Search overlay is composited above the center, below menus.
-            if let Some(ref ov) = search {
-                let rect = search_overlay_rect(chrome.center);
-                ov.render(&mut scratch, rect);
-            }
-            if let Some(m) = &active_menu {
-                m.render(&mut scratch, screen);
-            }
-            if let Some(m) = &rollback {
-                let preview = m.preview_for(&panel_ui.hunks);
-                m.render(&mut scratch, screen, &preview);
-            }
-            if let Some((inp, _)) = &git_input {
-                inp.render(&mut scratch, screen);
-            }
-            if let Some((inp, _)) = &host_input {
-                inp.render(&mut scratch, screen);
-            }
-            if let Some(w) = &wizard_ui {
-                w.render(&mut scratch, screen);
-            }
-            if let Some(w) = &terminal_wizard_ui {
-                w.render(&mut scratch, screen);
-            }
-            if let Some(w) = &env_wizard_ui {
-                w.render(&mut scratch, screen);
-            }
-            onboarding.render(&mut scratch, screen);
-            if let Some(p) = &workspace_picker {
-                p.render(&mut scratch, screen);
-            }
-            // Worktree-creation progress renders as the new tab's loading splash.
-            // The hover preview floats above the panel, below modal input.
-            if let Some(hp) = &hover_popup {
-                hp.render(&mut scratch, screen);
-            }
-            // A bar-item detail popup/modal sits above the rest of the chrome
-            // overlays but below which-key/toasts (which stay topmost).
-            if let Some(d) = &bar_detail {
-                d.render(&mut scratch, screen);
-            }
-            // The system monitor is a modal at the same layer — drawn after the
-            // popup it may have been opened from, so an expanding popup never
-            // shows through.
-            if let Some(m) = &monitor {
-                m.render(&mut scratch, screen);
-            }
-            // The pipeline board is a modal at the same layer, drawn after the
-            // monitor so the two can never half-overlap.
-            if let Some(b) = &board {
-                b.render(&mut scratch, screen);
-            }
-            // The full-screen PR view sits at the same modal layer.
-            if let Some(v) = &pr_view {
-                v.render(&mut scratch, screen);
-            }
-            // The in-app diff viewer shares that modal layer.
-            if let Some(v) = &diff_view {
-                v.render(&mut scratch, screen);
-            }
-            if let Some(builder) = &theme_builder {
-                crate::handlers::theme_builder::render(builder, &mut scratch, screen, &chrome);
-            }
-            if let Some(h) = help_overlay.as_mut() {
-                h.render(&mut scratch, screen);
-            }
-            if !which_key.is_empty() {
-                crate::keyhint::render_which_key(
-                    &mut scratch,
-                    screen,
-                    &crate::keyhint::WhichKeyView {
-                        prefix: &which_key_prefix,
-                        rows: &which_key,
-                        filter: which_key_filter.as_ref(),
-                    },
-                );
-            }
-            // Toasts float above everything else — last in, top of the stack.
-            toasts.render(&mut scratch, screen);
-            // Predictive local echo: paint the focused pane's not-yet-confirmed
-            // keystrokes (dim, at its cursor) onto `scratch` just before the diff,
-            // so they appear instantly on a high-latency link and clear naturally
-            // when the server's authoritative output lands (which retires them).
-            // The focused pane is dirtied by the keystroke hook, so its rect is in
-            // the bounded diff and the overlay cells flush this frame.
-            if focus.center()
-                && let Some(p) = panes.table.get(&focused)
-            {
-                let pred = p.predicted();
-                if !pred.is_empty()
-                    && let Some((_, _, prect)) = tree
-                        .layout_framed(chrome.center)
-                        .into_iter()
-                        .find(|(id, _, _)| *id == focused)
+            if !too_small {
+                let screen = Rect {
+                    x: 0,
+                    y: 0,
+                    cols,
+                    rows,
+                };
+                if let Some(pal) = &palette {
+                    pal.render(&mut scratch, screen);
+                }
+                if let Some(sr) = &search_replace {
+                    sr.render(&mut scratch, screen);
+                }
+                // Replay overlay paints the scratch grid over the center, below the
+                // search overlay/menus.
+                if let Some(ref ov) = replay
+                    && let Some(rec) = panes.table.get(&ov.pane_id()).and_then(|p| p.recording())
                 {
-                    // The snapshot cursor, not the live one: the overlay must
-                    // sit on the grid this frame composed (see below).
-                    let (cur_row, cur_col) = p.emulator().snapshot_cursor();
-                    crate::compositor::overlay_predicted(
+                    ov.render(&mut scratch, chrome.center, rec);
+                }
+                // Search overlay is composited above the center, below menus.
+                if let Some(ref ov) = search {
+                    let rect = search_overlay_rect(chrome.center);
+                    ov.render(&mut scratch, rect);
+                }
+                if let Some(m) = &active_menu {
+                    m.render(&mut scratch, screen);
+                }
+                if let Some(m) = &rollback {
+                    let preview = m.preview_for(&panel_ui.hunks);
+                    m.render(&mut scratch, screen, &preview);
+                }
+                if let Some((inp, _)) = &git_input {
+                    inp.render(&mut scratch, screen);
+                }
+                if let Some((inp, _)) = &host_input {
+                    inp.render(&mut scratch, screen);
+                }
+                if let Some(w) = &wizard_ui {
+                    w.render(&mut scratch, screen);
+                }
+                if let Some(w) = &terminal_wizard_ui {
+                    w.render(&mut scratch, screen);
+                }
+                if let Some(w) = &env_wizard_ui {
+                    w.render(&mut scratch, screen);
+                }
+                onboarding.render(&mut scratch, screen);
+                if let Some(p) = &workspace_picker {
+                    p.render(&mut scratch, screen);
+                }
+                // Worktree-creation progress renders as the new tab's loading splash.
+                // The hover preview floats above the panel, below modal input.
+                if let Some(hp) = &hover_popup {
+                    hp.render(&mut scratch, screen);
+                }
+                // A bar-item detail popup/modal sits above the rest of the chrome
+                // overlays but below which-key/toasts (which stay topmost).
+                if let Some(d) = &bar_detail {
+                    d.render(&mut scratch, screen);
+                }
+                // The system monitor is a modal at the same layer — drawn after the
+                // popup it may have been opened from, so an expanding popup never
+                // shows through.
+                if let Some(m) = &monitor {
+                    m.render(&mut scratch, screen);
+                }
+                // The pipeline board is a modal at the same layer, drawn after the
+                // monitor so the two can never half-overlap.
+                if let Some(b) = &board {
+                    b.render(&mut scratch, screen);
+                }
+                // The full-screen PR view sits at the same modal layer.
+                if let Some(v) = &pr_view {
+                    v.render(&mut scratch, screen);
+                }
+                // The in-app diff viewer shares that modal layer.
+                if let Some(v) = &diff_view {
+                    v.render(&mut scratch, screen);
+                }
+                if let Some(builder) = &theme_builder {
+                    crate::handlers::theme_builder::render(builder, &mut scratch, screen, &chrome);
+                }
+                if let Some(h) = help_overlay.as_mut() {
+                    h.render(&mut scratch, screen);
+                }
+                if !which_key.is_empty() {
+                    crate::keyhint::render_which_key(
                         &mut scratch,
-                        prect,
-                        cur_row,
-                        cur_col,
-                        pred,
+                        screen,
+                        &crate::keyhint::WhichKeyView {
+                            prefix: &which_key_prefix,
+                            rows: &which_key,
+                            filter: which_key_filter.as_ref(),
+                        },
                     );
+                }
+                // Toasts float above everything else — last in, top of the stack.
+                toasts.render(&mut scratch, screen);
+                // Predictive local echo: paint the focused pane's not-yet-confirmed
+                // keystrokes (dim, at its cursor) onto `scratch` just before the diff,
+                // so they appear instantly on a high-latency link and clear naturally
+                // when the server's authoritative output lands (which retires them).
+                // The focused pane is dirtied by the keystroke hook, so its rect is in
+                // the bounded diff and the overlay cells flush this frame.
+                if focus.center()
+                    && let Some(p) = panes.table.get(&focused)
+                {
+                    let pred = p.predicted();
+                    if !pred.is_empty()
+                        && let Some((_, _, prect)) = tree
+                            .layout_framed(chrome.center)
+                            .into_iter()
+                            .find(|(id, _, _)| *id == focused)
+                    {
+                        // The snapshot cursor, not the live one: the overlay must
+                        // sit on the grid this frame composed (see below).
+                        let (cur_row, cur_col) = p.emulator().snapshot_cursor();
+                        crate::compositor::overlay_predicted(
+                            &mut scratch,
+                            prect,
+                            cur_row,
+                            cur_col,
+                            pred,
+                        );
+                    }
                 }
             }
             // Flush path: diff `scratch` against our own `front` buffer and
@@ -18372,7 +18386,9 @@ async fn event_loop<T: Terminal>(
             // gets it is decided below by `caret::resolve_frame`, against what
             // this frame actually painted — not against a list of modals, which
             // is what drifted and let the caret blink on top of the help box.
-            let (pane_caret, pane_cursor_shape) = if app_tile_active {
+            let (pane_caret, pane_cursor_shape) = if too_small {
+                (None, termwiz::surface::CursorShape::Default)
+            } else if app_tile_active {
                 let top = chrome.divider.y + chrome.divider.rows;
                 (
                     app_host.active_cursor_in_band(top, cols, chrome.statusbar.y),
@@ -18519,12 +18535,13 @@ async fn event_loop<T: Terminal>(
             // blank the video on occlusion, retaining only the latest complete
             // child update for replay after the overlay clears.
             if corner.is_some() && corner_kitty {
-                let occluded_now = crate::preview_retry::corner_occluded(
-                    !crate::caret::no_popup_covers(),
-                    app_tile_active,
-                    mouse_sel.is_some(),
-                    replay.is_some(),
-                );
+                let occluded_now = too_small
+                    || crate::preview_retry::corner_occluded(
+                        !crate::caret::no_popup_covers(),
+                        app_tile_active,
+                        mouse_sel.is_some(),
+                        replay.is_some(),
+                    );
                 if occluded_now && !corner_occluded {
                     pending_corner_oob.occlude();
                 }
@@ -18564,7 +18581,7 @@ async fn event_loop<T: Terminal>(
                         .panel
                         .map(|r| crate::chrome::panel_body_rect(&model, r)),
                     open_preview,
-                    overlays.any(),
+                    overlays.any() || too_small,
                     corner_kitty,
                 );
                 pending_preview_oob.offer(blob, |bytes| {
@@ -32038,6 +32055,16 @@ async fn event_loop<T: Terminal>(
             Ok(_) => {}
         }
     }
+}
+
+/// Compose the only content allowed on a terminal below the supported frame size.
+/// Returns true so callers can suppress every incremental painter and cursor.
+fn render_minimum_size_frame(surface: &mut Surface, cols: usize, rows: usize) -> bool {
+    if cols >= crate::layout::MIN_TERMINAL_COLS && rows >= crate::layout::MIN_TERMINAL_ROWS {
+        return false;
+    }
+    crate::chrome::render_too_small_frame(surface, cols, rows);
+    true
 }
 
 #[allow(dead_code)]

@@ -73,6 +73,220 @@ fn lines(s: &Surface) -> Vec<String> {
 }
 
 #[test]
+fn frame_does_not_panic_for_all_sizes_1_to_40_by_1_to_12() {
+    use unicode_width::UnicodeWidthStr;
+
+    let model = FrameModel {
+        worktree: "界界界界界界界界界界界界界界界界".into(),
+        status: "界界界界界界界界界界界界界界界界".into(),
+        ..FrameModel::default()
+    };
+    let center = crate::center::CenterTree::Leaf(1);
+    let emulator = AlacrittyEmulator::new(12, 40, 0);
+    for cols in 1..=40 {
+        for rows in 1..=12 {
+            let chrome = layout::compute(cols, rows, true, true);
+            let mut surface = Surface::new(cols, rows);
+            render_tab(
+                &mut surface,
+                &chrome,
+                &center,
+                1,
+                &model,
+                &crate::panel::PanelUi::default(),
+                |id| (id == 1).then_some(&emulator as &dyn PaneEmulator),
+                &|_| String::new(),
+                &|_| None,
+            );
+            for (y, line) in lines(&surface).iter().enumerate() {
+                assert_eq!(
+                    UnicodeWidthStr::width(line.as_str()),
+                    cols,
+                    "row {y} at {cols}x{rows}: {line:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn too_small_shows_message() {
+    let center = crate::center::CenterTree::Leaf(1);
+    for (cols, rows, expected) in [(5, 5, "Termi"), (20, 4, "Terminal too small")] {
+        let chrome = layout::compute(cols, rows, true, true);
+        let mut surface = Surface::new(cols, rows);
+        render_tab(
+            &mut surface,
+            &chrome,
+            &center,
+            1,
+            &FrameModel::default(),
+            &crate::panel::PanelUi::default(),
+            |_| None,
+            &|_| String::new(),
+            &|_| None,
+        );
+        assert!(
+            surface.screen_chars_to_string().contains(expected),
+            "fallback at {cols}x{rows}"
+        );
+    }
+
+    let chrome = layout::compute(20, 5, true, true);
+    let mut surface = Surface::new(20, 5);
+    render_tab(
+        &mut surface,
+        &chrome,
+        &center,
+        1,
+        &FrameModel::default(),
+        &crate::panel::PanelUi::default(),
+        |_| None,
+        &|_| String::new(),
+        &|_| None,
+    );
+    let rendered = surface.screen_chars_to_string();
+    assert!(!rendered.contains("Terminal too small"));
+    assert!(
+        rendered.contains("thegn"),
+        "normal chrome at 20x5: {rendered:?}"
+    );
+}
+
+#[test]
+fn pane_and_chrome_clipping_preserve_whole_wide_glyphs_and_edges() {
+    let chrome = layout::compute(24, 8, false, false);
+    let center = crate::center::CenterTree::Leaf(1);
+    let content = center.layout_framed(chrome.center)[0].2;
+    let mut emulator = AlacrittyEmulator::new(chrome.center.rows as u16, 40, 0);
+    let pane_prefix = "A".repeat(content.cols.saturating_sub(1));
+    emulator.advance(format!("{pane_prefix}界").as_bytes());
+    let mut surface = Surface::new(24, 8);
+    render_tab(
+        &mut surface,
+        &chrome,
+        &center,
+        1,
+        &FrameModel::default(),
+        &crate::panel::PanelUi::default(),
+        |id| (id == 1).then_some(&emulator as &dyn PaneEmulator),
+        &|_| String::new(),
+        &|_| None,
+    );
+    let row = surface
+        .screen_chars_to_string()
+        .lines()
+        .nth(content.y)
+        .unwrap()
+        .to_string();
+    assert!(row.contains(&pane_prefix));
+    assert!(
+        !row.contains('界'),
+        "wide pane glyph crossed its clip edge: {row:?}"
+    );
+    assert_eq!(
+        surface.screen_cells()[content.y][chrome.center.x + chrome.center.cols - 1].str(),
+        "│"
+    );
+
+    let mut chrome_surface = Surface::new(5, 1);
+    draw_text(
+        &mut chrome_surface,
+        0,
+        0,
+        "AB界",
+        col(S::Text),
+        col(S::Bg0),
+        3,
+    );
+    draw_text(&mut chrome_surface, 4, 0, "│", col(S::Text), col(S::Bg0), 1);
+    let chrome_row = chrome_surface.screen_chars_to_string();
+    assert!(chrome_row.contains("AB"));
+    assert!(
+        !chrome_row.contains('界'),
+        "wide chrome glyph crossed its clip edge"
+    );
+    assert_eq!(chrome_surface.screen_cells()[0][4].str(), "│");
+}
+
+#[test]
+fn huge_terminal_layout_invariants() {
+    let center = crate::center::CenterTree::Leaf(1);
+    for (cols, rows) in [(80, 24), (120, 40), (200, 60), (400, 120)] {
+        let chrome = layout::compute_full(
+            cols,
+            rows,
+            true,
+            true,
+            false,
+            layout::PanelWidth::Normal,
+            24,
+            true,
+            0.6,
+            0,
+            false,
+        );
+        let within = |rect: Rect| {
+            rect.x <= cols
+                && rect.y <= rows
+                && rect.cols <= cols.saturating_sub(rect.x)
+                && rect.rows <= rows.saturating_sub(rect.y)
+        };
+
+        assert!(within(chrome.masthead));
+        assert!(within(chrome.divider));
+        assert!(within(chrome.statusbar));
+        assert!(within(chrome.center_tabs));
+        assert!(within(chrome.center));
+        assert!(
+            chrome.sidebar.is_some_and(&within),
+            "sidebar missing at {cols}x{rows}"
+        );
+        assert_eq!(
+            chrome.panel.is_some_and(&within),
+            cols >= layout::PANEL_MIN_COLS,
+            "unexpected panel visibility at {cols}x{rows}"
+        );
+        assert!(
+            chrome.strip.is_some_and(&within),
+            "strip missing at {cols}x{rows}"
+        );
+        assert!(chrome.sep_left.is_some_and(|x| x < cols));
+        assert_eq!(
+            chrome.sep_right.is_some_and(|x| x < cols),
+            cols >= layout::PANEL_MIN_COLS,
+            "unexpected right separator visibility at {cols}x{rows}"
+        );
+
+        let frames = center.layout_framed(chrome.center);
+        assert!(!frames.is_empty(), "no pane frame at {cols}x{rows}");
+        for (_, frame, content) in frames {
+            assert!(within(frame), "pane frame outside terminal: {frame:?}");
+            assert!(
+                within(content),
+                "pane content outside terminal: {content:?}"
+            );
+        }
+
+        let mut emulator = AlacrittyEmulator::new(rows as u16, chrome.center.cols as u16, 0);
+        emulator.advance(b"PANE");
+        let mut surface = Surface::new(cols, rows);
+        render_tab(
+            &mut surface,
+            &chrome,
+            &center,
+            1,
+            &FrameModel::default(),
+            &crate::panel::PanelUi::default(),
+            |id| (id == 1).then_some(&emulator as &dyn PaneEmulator),
+            &|_| String::new(),
+            &|_| None,
+        );
+        assert!(surface.screen_chars_to_string().contains("PANE"));
+    }
+}
+
+#[test]
 fn panel_error_keeps_its_last_visible_line_above_the_retry_hint() {
     let mut surface = Surface::new(24, 5);
     let rect = Rect {
