@@ -384,15 +384,11 @@ fn parse_version(value: &str) -> Option<(u64, u64, u64, u64, u64)> {
     let (rank, number) = match pre {
         None => (u64::MAX, 0),
         Some(label) => {
-            let (rank, number) = if let Some(n) = label.strip_prefix("alpha.") {
-                (0, n)
-            } else if let Some(n) = label.strip_prefix("beta.") {
-                (1, n)
-            } else if let Some(n) = label.strip_prefix("rc.") {
-                (2, n)
-            } else {
-                return None;
-            };
+            let (rank, number) = label
+                .strip_prefix("alpha.")
+                .map(|n| (0, n))
+                .or_else(|| label.strip_prefix("beta.").map(|n| (1, n)))
+                .or_else(|| label.strip_prefix("rc.").map(|n| (2, n)))?;
             (rank, number.parse().ok()?)
         }
     };
