@@ -3906,6 +3906,75 @@ fn clamp_keeps_k8s_envs_in_stable() {
 }
 
 #[test]
+fn placement_channel_clamp() {
+    use crate::channel::{Channel, Feature};
+    use crate::config_placement::{PackStrategy, PlacementModePref};
+    use crate::placement::Placement;
+    use std::path::Path;
+
+    let source = r#"
+        [placement]
+        enabled = true
+        mode = "packed"
+        pack_strategy = "spread"
+        [env.sprites]
+        placement = "provider"
+        [env.sprites.provider]
+        provider = "sprites"
+        [env.vercel]
+        placement = "provider"
+        [env.vercel.provider]
+        provider = "vercel"
+    "#;
+    let mut stable: Config = toml::from_str(source).unwrap();
+    assert!(stable.clamp_to_channel(Channel::Stable).is_empty());
+    assert!(stable.placement.enabled);
+    let worktree = Path::new("/worktrees/feature");
+    let loc = crate::remote::GitLoc::Local(worktree.to_path_buf());
+    for (name, expected_provider) in [("sprites", "sprites"), ("vercel", "vercel")] {
+        let env = stable.env.get(name).expect("provider env survives stable clamp");
+        assert_eq!(env.provider.provider, expected_provider);
+        let placement = crate::envbuild::build_env_placement(
+            env,
+            &stable.sandbox,
+            &loc,
+            worktree,
+            Path::new("/repo"),
+        );
+        let Placement::Provider(placement) = placement else {
+            panic!("{name} should resolve to a provider placement");
+        };
+        assert!(placement.has_transport(), "{name} must have usable transport");
+        let policy = crate::config_placement::resolve_placement(&stable, Some(env), None);
+        assert_eq!(policy.mode, PlacementModePref::Packed);
+        assert_eq!(policy.pack_strategy, PackStrategy::Spread);
+    }
+    assert!(Feature::Placement.allowed_in(Channel::Stable));
+
+    let mut dev: Config = toml::from_str(source).unwrap();
+    assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
+    assert!(dev.placement.enabled);
+    for (name, expected_provider) in [("sprites", "sprites"), ("vercel", "vercel")] {
+        let env = dev.env.get(name).expect("provider env survives dev clamp");
+        assert_eq!(env.provider.provider, expected_provider);
+        let placement = crate::envbuild::build_env_placement(
+            env,
+            &dev.sandbox,
+            &loc,
+            worktree,
+            Path::new("/repo"),
+        );
+        let Placement::Provider(placement) = placement else {
+            panic!("{name} should resolve to a provider placement");
+        };
+        assert!(placement.has_transport(), "{name} must have usable transport");
+        let policy = crate::config_placement::resolve_placement(&dev, Some(env), None);
+        assert_eq!(policy.mode, PlacementModePref::Packed);
+        assert_eq!(policy.pack_strategy, PackStrategy::Spread);
+    }
+}
+
+#[test]
 fn stable_clamp_keeps_every_provider_env_now_that_providers_are_stable() {
     use crate::channel::{Channel, Feature};
     use crate::config::EnvProviderKind;
