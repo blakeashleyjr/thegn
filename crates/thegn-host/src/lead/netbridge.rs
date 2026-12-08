@@ -182,7 +182,7 @@ fn serve_proxy_with(
         Ok(addresses) => addresses.collect::<Vec<_>>(),
         Err(error) => {
             tracing::debug!(target: "thegn::lead::net", host = %request.host, port = request.port, %error, "refused unresolved Lead proxy destination");
-            return response(&mut client, "403 Forbidden");
+            return response(client, "403 Forbidden");
         }
     };
     let ips = addresses
@@ -192,14 +192,14 @@ fn serve_proxy_with(
     let decision = decide(&request.host, &ips, request.port);
     if decision != thegn_core::lead_net::Decision::Allow {
         tracing::debug!(target: "thegn::lead::net", host = %request.host, port = request.port, ?decision, "refused Lead proxy destination");
-        return response(&mut client, "403 Forbidden");
+        return response(client, "403 Forbidden");
     }
     let Some(address) = addresses.first() else {
-        return response(&mut client, "403 Forbidden");
+        return response(client, "403 Forbidden");
     };
     let mut upstream = match TcpStream::connect(address) {
         Ok(stream) => stream,
-        Err(_) => return response(&mut client, "502 Bad Gateway"),
+        Err(_) => return response(client, "502 Bad Gateway"),
     };
     upstream.set_read_timeout(Some(IDLE))?;
     upstream.set_write_timeout(Some(IDLE))?;
