@@ -8315,6 +8315,10 @@ async fn event_loop<T: Terminal>(
     // grid selection). Drags highlight within ONE pane only and auto-copy
     // (OSC 52) on release, zellij-style.
     let mut mouse_left_down = false;
+    // A selection press may temporarily pin a pane one row above its live
+    // tail. Remember whether the user already had a scrolled view so a bare
+    // click can undo only the pin introduced by that press.
+    let mut mouse_selection_start_offset: Option<usize> = None;
     let mut tab_hover = crate::chrome::TabHoverState::default();
     let mut panel_drill_drag: Option<usize> = None;
     // Panel-separator drag: press on the separator BAND (the separator column
@@ -19656,6 +19660,7 @@ async fn event_loop<T: Terminal>(
                         need_relayout = true;
                     }
                     mouse_sel = None;
+                    mouse_selection_start_offset = None;
                     search_walk = None;
                     if let Some((id, content)) = hit_pane {
                         // Interacting with the terminal clears selections
@@ -19674,7 +19679,14 @@ async fn event_loop<T: Terminal>(
                         // offset stable as new output arrives, so one row is
                         // enough to stop the live tail from moving under a drag.
                         // The alternate screen has no scrollback to pin.
-                        if let Some(pane) = panes.table.get_mut(&id)
+                        let start_offset = panes
+                            .table
+                            .get(&id)
+                            .map(|pane| pane.emulator().scrollback())
+                            .unwrap_or(0);
+                        mouse_selection_start_offset = Some(start_offset);
+                        if start_offset == 0
+                            && let Some(pane) = panes.table.get_mut(&id)
                             && !pane.emulator().alt_screen()
                         {
                             pane.scroll_up(1);
@@ -20604,8 +20616,16 @@ async fn event_loop<T: Terminal>(
                     // Release: auto-copy a non-empty selection (zellij-style).
                     mouse_selecting = false;
                     match mouse_sel.as_ref() {
-                        Some((_, sel)) if sel.anchor == sel.cursor => {
+                        Some((id, sel)) if sel.anchor == sel.cursor => {
                             mouse_sel = None; // a plain click — nothing to copy
+                            // A click must not leave the one-row drag pin in
+                            // place. Preserve a viewport that was already
+                            // scrolled before the press.
+                            if mouse_selection_start_offset == Some(0)
+                                && let Some(pane) = panes.table.get_mut(id)
+                            {
+                                pane.scroll_reset();
+                            }
                         }
                         Some((id, sel)) => {
                             if let Some(p) = panes.table.get(id) {
@@ -20644,6 +20664,7 @@ async fn event_loop<T: Terminal>(
                         }
                         None => {}
                     }
+                    mouse_selection_start_offset = None;
                     dirty = true;
                 }
                 mouse_left_down = left;
