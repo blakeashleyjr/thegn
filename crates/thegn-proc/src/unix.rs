@@ -1899,7 +1899,7 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        assert!(proc_state_gone_or_zombie(pid));
+        assert!(proc_state_gone_or_zombie(pid).unwrap());
     }
 
     #[test]
@@ -2414,7 +2414,7 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        assert!(proc_state_gone_or_zombie(pid));
+        assert!(proc_state_gone_or_zombie(pid).unwrap());
         let settle = Instant::now() + Duration::from_secs(2);
         while group_live(pid as libc::pid_t) && Instant::now() < settle {
             thread::sleep(Duration::from_millis(10));
