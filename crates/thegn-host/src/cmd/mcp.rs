@@ -1038,7 +1038,7 @@ async fn fetch_state(
                 .map(|rows| rows.into_iter().map(|r| r.worktree).collect())
                 .unwrap_or_default();
             let filter = thegn_svc::sessions::SessionFilter {
-                worktree: Some(serving_worktree.to_string()),
+                worktree: Some(serving_worktree),
                 harness: str_arg(args, "harness"),
             };
             let recs = thegn_svc::sessions::discover(cfg, &filter, &known);
@@ -1763,8 +1763,10 @@ mod tests {
     use super::host_install_choice;
     use super::input_payload;
     use super::issue_write_call;
+    use super::redact_snapshot_credentials;
     use super::routed_params;
     use super::sessions_for_worktree;
+    use super::state_fetch_jsonrpc_error;
     use super::with_terminal_search_opt_in;
     use thegn_core::control::ScopeSet;
 
