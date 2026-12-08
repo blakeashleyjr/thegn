@@ -1154,7 +1154,7 @@ fn lifecycle(cfg: &Config, worktree: Option<String>, action: Lifecycle) -> Resul
                     .into_owned();
                 return down_provider(cfg, &env, &p.id, &wt, opts);
             }
-            if let thegn_core::placement::Placement::Ssh(ssh) = &env.placement {
+            if let thegn_core::placement::Placement::Ssh(_) = &env.placement {
                 if opts.mode == DownMode::Stop {
                     anyhow::bail!(
                         "env down --stop cannot park SSH worktrees; {} is {}",
