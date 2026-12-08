@@ -1628,8 +1628,8 @@ pub fn center_tab_insertion_index(model: &FrameModel, strip: Rect, x: usize) -> 
     })
 }
 
-/// State captured when a tab chip is pressed. The group epoch and focused pane
-/// identify the source tab even if keyboard navigation changes the active group.
+/// State captured when a tab chip is pressed. The group epoch, tab layout, and
+/// focused pane identify its source and invalidate it after tab-set changes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TabLift {
     pub(crate) from: usize,
@@ -1637,8 +1637,13 @@ pub(crate) struct TabLift {
     pub(crate) press_y: usize,
     pub(crate) moved: bool,
     pub(crate) insertion: Option<usize>,
+    pub(crate) last_x: usize,
+    pub(crate) last_y: usize,
     group_epoch: u64,
     tab_pane: u32,
+    tab_layout: u64,
+    pub(crate) last_motion_at: std::time::Instant,
+    mouse_left_down: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1649,6 +1654,24 @@ pub(crate) enum TabLiftRelease {
 }
 
 const TAB_DRAG_STATUS_HINT: &str = "release to move tab · Esc cancels";
+const TAB_LIFT_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn tab_layout_fingerprint(group: &crate::session::WorktreeGroup) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for tab in &group.tabs {
+        tab.title.hash(&mut hasher);
+        tab.focused_pane.hash(&mut hasher);
+        tab.center.pane_ids().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+pub(crate) fn tab_lift_is_stale(lift: TabLift, now: std::time::Instant) -> bool {
+    now.checked_duration_since(lift.last_motion_at)
+        .is_some_and(|idle| idle >= TAB_LIFT_STALE_AFTER)
+}
 
 pub(crate) fn clear_tab_drag_hint(status: &mut String) {
     if status == TAB_DRAG_STATUS_HINT {
@@ -1679,7 +1702,11 @@ pub(crate) fn begin_tab_lift(
     strip: Rect,
     x: usize,
     y: usize,
+    mouse_left_down: bool,
 ) -> Option<TabLift> {
+    if !mouse_left_down {
+        return None;
+    }
     let from = center_tab_hit(model, strip, x)?;
     let group = session.active_group()?;
     let tab = group.tabs.get(from)?;
@@ -1689,8 +1716,13 @@ pub(crate) fn begin_tab_lift(
         press_y: y,
         moved: false,
         insertion: center_tab_insertion_index(model, strip, x),
+        last_x: x,
+        last_y: y,
         group_epoch: group.epoch,
         tab_pane: tab.focused_pane,
+        tab_layout: tab_layout_fingerprint(group),
+        last_motion_at: std::time::Instant::now(),
+        mouse_left_down,
     })
 }
 
@@ -1703,12 +1735,17 @@ pub(crate) fn release_tab_lift(
     lift: TabLift,
     x: usize,
     y: usize,
+    mouse_left_down: bool,
 ) -> TabLiftRelease {
     let Some(group) = session.active_group() else {
         return TabLiftRelease::Cancelled;
     };
     if group.epoch != lift.group_epoch
+        || tab_layout_fingerprint(group) != lift.tab_layout
         || group.tabs.get(lift.from).map(|tab| tab.focused_pane) != Some(lift.tab_pane)
+        || !lift.mouse_left_down
+        || !mouse_left_down
+        || tab_lift_is_stale(lift, std::time::Instant::now())
     {
         return TabLiftRelease::Cancelled;
     }

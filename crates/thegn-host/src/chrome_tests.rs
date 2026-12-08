@@ -2326,7 +2326,7 @@ fn tab_overflow_controls_are_actionable_and_respect_reserved_boundaries() {
         active: 0,
     };
     assert!(
-        begin_tab_lift(&session, &model, strip, control.x, strip.y,).is_none(),
+        begin_tab_lift(&session, &model, strip, control.x, strip.y, true).is_none(),
         "overflow controls must not arm a tab drag"
     );
     assert_eq!(
@@ -2576,13 +2576,13 @@ fn windowed_tab_drag_preserves_absolute_end_drop_slots_and_reorders() {
     assert_eq!(center_tab_insertion_index(&model, strip, 0), Some(0));
     let mut session = make_session();
     session.worktrees[0].active_tab = 2;
-    let lift = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y).unwrap();
+    let lift = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y, true).unwrap();
     let mut surface = Surface::new(strip.cols, 1);
     draw_center_tabs(&mut surface, strip, &model);
     draw_center_tab_drag_feedback(&mut surface, strip, &model, 2, Some(0));
     assert!(lines(&surface)[0].contains(crate::caps::active_glyphs().box_v));
     assert_eq!(
-        release_tab_lift(&mut session, &model, strip, lift, 0, strip.y),
+        release_tab_lift(&mut session, &model, strip, lift, 0, strip.y, true),
         TabLiftRelease::Moved
     );
     assert_eq!(
@@ -2604,9 +2604,9 @@ fn windowed_tab_drag_preserves_absolute_end_drop_slots_and_reorders() {
         Some(3)
     );
     let mut session = make_session();
-    let lift = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y).unwrap();
+    let lift = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y, true).unwrap();
     assert_eq!(
-        release_tab_lift(&mut session, &model, strip, lift, strip.cols - 1, strip.y),
+        release_tab_lift(&mut session, &model, strip, lift, strip.cols - 1, strip.y, true),
         TabLiftRelease::Moved
     );
     assert_eq!(
@@ -2756,18 +2756,18 @@ fn tab_drag_production_press_release_moves_tab_to_end() {
         active: 0,
     };
 
-    let lift = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y).unwrap();
+    let lift = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y, true).unwrap();
     assert_eq!(
         session.worktrees[0].active_tab, 0,
         "press does not switch tabs"
     );
     assert_eq!(
-        release_tab_lift(&mut session, &model, strip, lift, after_last, strip.y + 1),
+        release_tab_lift(&mut session, &model, strip, lift, after_last, strip.y + 1, true),
         TabLiftRelease::Cancelled
     );
     assert_eq!(session.worktrees[0].tabs[0].focused_pane, 10);
     assert_eq!(
-        release_tab_lift(&mut session, &model, strip, lift, after_last, strip.y),
+        release_tab_lift(&mut session, &model, strip, lift, after_last, strip.y, true),
         TabLiftRelease::Moved
     );
     let panes: Vec<u32> = session.worktrees[0]
@@ -2777,6 +2777,142 @@ fn tab_drag_production_press_release_moves_tab_to_end() {
         .collect();
     assert_eq!(panes, [20, 30, 10]);
     assert_eq!(session.worktrees[0].active_tab, 2);
+}
+
+#[test]
+fn tab_drag_cancels_when_the_tab_layout_changes() {
+    use crate::session::{GroupKind, Session, Tab, WorktreeGroup};
+
+    let model = FrameModel {
+        tabs: vec!["A".into(), "B".into(), "C".into()],
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 50,
+        rows: 1,
+    };
+    let spans = strip_chip_spans(&model, strip);
+    let after_last = spans[2].0 + spans[2].1 + 1;
+    let mut group = WorktreeGroup::new("app/home", GroupKind::Home, "/repo");
+    group.tabs = vec![10, 20, 30]
+        .into_iter()
+        .map(|pane| {
+            let mut tab = Tab::new("custom title");
+            tab.center = crate::center::CenterTree::Leaf(pane);
+            tab.focused_pane = pane;
+            tab
+        })
+        .collect();
+    let mut session = Session {
+        id: "/repo".into(),
+        worktrees: vec![group],
+        active: 0,
+    };
+
+    let lift = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y, true).unwrap();
+    session.worktrees[0].active_tab = 2;
+    let _closed = session.close_active_tab();
+    assert_eq!(
+        release_tab_lift(&mut session, &model, strip, lift, after_last, strip.y, true),
+        TabLiftRelease::Cancelled
+    );
+    assert_eq!(
+        session.worktrees[0]
+            .tabs
+            .iter()
+            .map(|tab| tab.focused_pane)
+            .collect::<Vec<_>>(),
+        [10, 20]
+    );
+
+    let mut group = WorktreeGroup::new("app/home", GroupKind::Home, "/repo");
+    group.tabs = vec![10, 20, 30]
+        .into_iter()
+        .map(|pane| {
+            let mut tab = Tab::new("custom title");
+            tab.center = crate::center::CenterTree::Leaf(pane);
+            tab.focused_pane = pane;
+            tab
+        })
+        .collect();
+    let mut session = Session {
+        id: "/repo".into(),
+        worktrees: vec![group],
+        active: 0,
+    };
+    let lift = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y, true).unwrap();
+    session.worktrees[0].add_tab();
+    assert_eq!(
+        release_tab_lift(&mut session, &model, strip, lift, after_last, strip.y, true),
+        TabLiftRelease::Cancelled
+    );
+    assert_eq!(session.worktrees[0].tabs.len(), 4);
+}
+
+#[test]
+fn tab_drag_requires_a_real_press_and_cancels_when_stale() {
+    use crate::session::{GroupKind, Session, Tab, WorktreeGroup};
+
+    let model = FrameModel {
+        tabs: vec!["A".into(), "B".into(), "C".into()],
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 50,
+        rows: 1,
+    };
+    let spans = strip_chip_spans(&model, strip);
+    let mut group = WorktreeGroup::new("app/home", GroupKind::Home, "/repo");
+    group.tabs = vec![10, 20, 30]
+        .into_iter()
+        .map(|pane| {
+            let mut tab = Tab::new("custom title");
+            tab.center = crate::center::CenterTree::Leaf(pane);
+            tab.focused_pane = pane;
+            tab
+        })
+        .collect();
+    let mut session = Session {
+        id: "/repo".into(),
+        worktrees: vec![group],
+        active: 0,
+    };
+
+    assert!(begin_tab_lift(&session, &model, strip, spans[0].0, strip.y, false).is_none());
+    let lift = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y, true).unwrap();
+    assert_eq!(
+        release_tab_lift(&mut session, &model, strip, lift, spans[2].0, strip.y, false),
+        TabLiftRelease::Cancelled
+    );
+    assert_eq!(
+        session.worktrees[0]
+            .tabs
+            .iter()
+            .map(|tab| tab.focused_pane)
+            .collect::<Vec<_>>(),
+        [10, 20, 30]
+    );
+
+    let mut stale = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y, true).unwrap();
+    let now = std::time::Instant::now();
+    stale.last_motion_at = now.checked_sub(std::time::Duration::from_secs(4)).unwrap();
+    assert!(tab_lift_is_stale(stale, now));
+    assert_eq!(
+        release_tab_lift(&mut session, &model, strip, stale, spans[2].0, strip.y, true),
+        TabLiftRelease::Cancelled
+    );
+    assert_eq!(
+        session.worktrees[0]
+            .tabs
+            .iter()
+            .map(|tab| tab.focused_pane)
+            .collect::<Vec<_>>(),
+        [10, 20, 30]
+    );
 }
 
 #[test]
@@ -2811,13 +2947,13 @@ fn tab_drag_production_press_release_click_switches_without_reordering() {
     };
 
     let x = spans[1].0;
-    let lift = begin_tab_lift(&session, &model, strip, x, strip.y).unwrap();
+    let lift = begin_tab_lift(&session, &model, strip, x, strip.y, true).unwrap();
     assert_eq!(
         session.worktrees[0].active_tab, 0,
         "press does not switch tabs"
     );
     assert_eq!(
-        release_tab_lift(&mut session, &model, strip, lift, x, strip.y),
+        release_tab_lift(&mut session, &model, strip, lift, x, strip.y, true),
         TabLiftRelease::Clicked(1)
     );
     assert_eq!(session.worktrees[0].active_tab, 1);
@@ -2865,11 +3001,11 @@ fn tab_drag_release_cancels_after_switching_worktrees() {
         worktrees: vec![make_group("app/home"), make_group("app/other")],
         active: 0,
     };
-    let lift = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y).unwrap();
+    let lift = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y, true).unwrap();
     session.active = 1;
 
     assert_eq!(
-        release_tab_lift(&mut session, &model, strip, lift, spans[2].0, strip.y),
+        release_tab_lift(&mut session, &model, strip, lift, spans[2].0, strip.y, true),
         TabLiftRelease::Cancelled
     );
     assert_eq!(
