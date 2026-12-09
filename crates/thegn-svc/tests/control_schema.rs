@@ -166,6 +166,19 @@ fn removed_browser_drive_is_absent_from_generated_contract_inputs() {
     assert!(!proto.contains("DriveBrowserRequest"));
 }
 
+#[test]
+fn retired_calendar_ingest_is_absent_from_generated_contract_inputs() {
+    let schema = wire_schema();
+    let routes = schema.get("routes").unwrap().as_array().unwrap();
+    assert!(!routes.iter().any(|route| {
+        route.get("cap").and_then(serde_json::Value::as_str) == Some("calendar.ingest")
+    }));
+    assert!(!schema.to_string().contains("calendar.ingest"));
+
+    let proto = include_str!("../proto/thegn/control/v1/control.proto");
+    assert!(!proto.contains("CalendarIngest"));
+}
+
 /// Every DTO an HTTP handler accepts must appear in the published contract.
 ///
 /// The `add!` list is hand-maintained, and for HTTP-only types nothing forced

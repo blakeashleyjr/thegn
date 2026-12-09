@@ -1520,9 +1520,7 @@ pub trait ControlApi: Send + Sync + 'static {
     ) -> BoxFuture<'a, ControlResult<Vec<thegn_core::db::MergeQueueRow>>>;
 
     // --- calendar -----------------------------------------------------------
-    // The third plugin surface: a daemon-style integration that runs on its own
-    // schedule can read the merged calendar and push its own events in, rather
-    // than being polled as a subprocess.
+    // Read-only calendar surfaces expose the merged calendar and resolved clocks.
     //
     // Defaulted to `Unsupported` so transport-only impls and test fakes need no
     // wiring, following the `publish_pairing` precedent.

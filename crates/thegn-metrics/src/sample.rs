@@ -51,18 +51,11 @@ pub struct SystemInfo {
 impl SystemInfo {
     pub fn collect() -> Self {
         SystemInfo {
-            hostname: result_option(System::host_name()),
-            kernel: result_option(System::kernel_version()),
-            os_name: result_option(System::name()),
-            os_version: result_option(System::os_version()),
+            hostname: System::host_name().ok(),
+            kernel: System::kernel_version().ok(),
+            os_name: System::name().ok(),
+            os_version: System::os_version().ok(),
         }
-    }
-}
-
-fn result_option<T, E>(result: Result<T, E>) -> Option<T> {
-    match result {
-        Ok(value) => Some(value),
-        Err(_) => None,
     }
 }
 
@@ -151,16 +144,10 @@ pub(crate) fn parse_default_route(contents: &str) -> Vec<String> {
             let iface = fields.next()?;
             let destination = fields.next()?;
             let _gateway = fields.next()?;
-            let flags = match u32::from_str_radix(fields.next()?, 16) {
-                Ok(flags) => flags,
-                Err(_) => return None,
-            };
+            let flags = u32::from_str_radix(fields.next()?, 16).ok()?;
             let _refcnt = fields.next()?;
             let _use = fields.next()?;
-            let metric = match fields.next()?.parse::<u64>() {
-                Ok(metric) => metric,
-                Err(_) => return None,
-            };
+            let metric = fields.next()?.parse::<u64>().ok()?;
             (destination == "00000000" && flags & 1 != 0).then(|| (metric, iface.to_string()))
         })
         .collect();
@@ -582,7 +569,7 @@ impl StatsSampler {
                 snap.load_avg = Some((la.one as f32, la.five as f32, la.fifteen as f32));
             }
         }
-        snap.uptime_secs = result_option(System::uptime());
+        snap.uptime_secs = Result::ok(System::uptime());
 
         // --- Per-process footprint (thegn + the pane daemon) ---
         // Only the specific PIDs are refreshed — sysinfo's cheap targeted path,
