@@ -165,10 +165,12 @@ impl Coverage {
         // Filter them before advancing the generation: cargo artifacts and
         // ignored dependency trees cannot invalidate cached Git reads.
         if !ev.paths.is_empty()
-            && !matches!(ev.kind, EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)))
+            && !matches!(
+                ev.kind,
+                EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+            )
             && ev.paths.iter().all(|p| {
-                !in_git_dir(p, &rules.roots)
-                    && crate::git_watch::prune_dir(p, &rules.ignore)
+                !in_git_dir(p, &rules.roots) && crate::git_watch::prune_dir(p, &rules.ignore)
             })
         {
             return;
@@ -528,7 +530,7 @@ impl Reviver {
     fn take_attempt(&self) -> Option<Duration> {
         let n = self
             .attempts
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 (n < MAX_REVIVES).then_some(n + 1)
             })
             .ok()?;

@@ -51,10 +51,16 @@ impl std::fmt::Display for ProbeError {
 }
 impl std::error::Error for ProbeError {}
 fn probe_error(message: impl Into<String>) -> ProbeError {
-    ProbeError { message: message.into(), kind: ProbeErrorKind::Other }
+    ProbeError {
+        message: message.into(),
+        kind: ProbeErrorKind::Other,
+    }
 }
 fn timeout_error(message: impl Into<String>) -> ProbeError {
-    ProbeError { message: message.into(), kind: ProbeErrorKind::Timeout }
+    ProbeError {
+        message: message.into(),
+        kind: ProbeErrorKind::Timeout,
+    }
 }
 
 pub(crate) fn capture(
@@ -114,7 +120,7 @@ fn budget_for(
         CaptureLane::Capability => 1,
     };
     counter
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
             (n < slots).then_some(n + 1)
         })
         .map(|_| Arc::new(GitBudget(counter)))
