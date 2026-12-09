@@ -133,6 +133,13 @@ A resident plugin with an accepted `IssueProvider` contribution SHALL be bridged
 - **WHEN** a bridged operation gets no reply within the plugin's timeout
 - **THEN** the call returns a classified transport error and a late reply is dropped
 
+#### Scenario: Daemon issue routes include live plugin providers
+
+- **WHEN** the daemon builds an issue router for a global or repo-scoped request
+- **THEN** live plugin issue providers join configured accounts under their contribution labels
+- **AND** plugin account-qualified reads and writes route through the same capability checks as panel requests
+- **AND** a router retained across plugin replacement refuses to dispatch through its stale generation
+
 ### Requirement: Plugin issue capabilities are declared and enforced locally
 
 An accepted `IssueProvider` contribution MAY carry the issue `caps` object.

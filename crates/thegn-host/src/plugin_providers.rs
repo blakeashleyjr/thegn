@@ -178,6 +178,15 @@ pub(crate) fn extend_issue_router(router: &mut thegn_svc::issue::IssueRouter) {
     }
 }
 
+/// Build the daemon's issue router from config and the current plugin snapshot.
+pub(crate) fn daemon_issue_router(
+    cfg: &thegn_core::config::IssuesConfig,
+) -> thegn_svc::issue::IssueRouter {
+    let mut router = thegn_svc::issue::IssueRouter::from_config(cfg);
+    extend_issue_router(&mut router);
+    router
+}
+
 #[cfg(test)]
 mod tests {
     // The registry is process-global, and the suite runs tests in parallel —
@@ -216,6 +225,47 @@ mod tests {
             IssueError::Api(message)
                 if message.contains("plugin issue provider handle is stale")
         ));
+
+        // Daemon routers use the same live registry and preserve the
+        // contribution's account label when composing it with config.
+        let (session, _rx) = fake_session();
+        let first = ProviderBridge::new(session, std::time::Duration::from_millis(50));
+        set_issue_providers(vec![(
+            "demo".into(),
+            "demo-account".into(),
+            first.clone(),
+            IssueCaps::default(),
+        )]);
+
+        let router = daemon_issue_router(&thegn_core::config::IssuesConfig::default());
+        assert!(router.is_configured());
+        assert_eq!(router.provider_ids(), vec!["plugin:demo"]);
+
+        // Replacing the registry generation makes an already-built daemon
+        // router stale before it can dispatch into the old plugin session.
+        let (replacement_session, _replacement_rx) = fake_session();
+        let replacement = ProviderBridge::new(
+            replacement_session,
+            std::time::Duration::from_millis(50),
+        );
+        set_issue_providers(vec![(
+            "demo".into(),
+            "demo-account".into(),
+            replacement,
+            IssueCaps::default(),
+        )]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let error = runtime
+            .block_on(router.get_issue("plugin:demo:1"))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            IssueError::Api(message) if message.contains("handle is stale")
+        ));
+        set_issue_providers(Vec::new());
     }
 
     fn fake_session() -> (thegn_svc::plugin::SessionWriter, ()) {

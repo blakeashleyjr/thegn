@@ -1672,21 +1672,18 @@ impl DaemonService {
     }
 }
 
-/// Plugin bridges live in the TUI process; the daemon cannot service these
-/// namespaced ids. Keep the refusal bounded like issue-router diagnostics.
-fn refuse_plugin_issue_id(id: &str) -> ControlResult<()> {
-    if id.starts_with("plugin:") {
-        let shown_id: String = id.chars().take(256).collect();
-        return Err(ControlError::FailedPrecondition(format!(
-            "plugin issue providers are served only by the TUI process hosting the plugin: {shown_id}"
-        )));
-    }
-    Ok(())
-}
-
 fn control_issue_ref(id: &str, account: &str) -> ControlResult<thegn_core::issue::IssueRef> {
     let shown_id: String = id.chars().take(256).collect();
-    let Some((provider, _)) = id.split_once(':') else {
+    let provider = if let Some(plugin_id_and_key) = id.strip_prefix("plugin:") {
+        let Some((plugin_id, _)) = plugin_id_and_key.split_once(':') else {
+            return Err(ControlError::InvalidArgument(format!(
+                "issues: an account-qualified issue id must be `<provider>:<key>`: {shown_id}"
+            )));
+        };
+        format!("plugin:{plugin_id}")
+    } else if let Some((provider, _)) = id.split_once(':') {
+        provider.to_string()
+    } else {
         return Err(ControlError::InvalidArgument(format!(
             "issues: an account-qualified issue id must be `<provider>:<key>`: {shown_id}"
         )));
@@ -4413,7 +4410,7 @@ impl ControlApi for DaemonService {
     ) -> BoxFuture<'a, ControlResult<IssueListing>> {
         Box::pin(async move {
             let issues_cfg = self.issue_config_for_repo(repo).await?;
-            let router = thegn_svc::issue::IssueRouter::from_config(&issues_cfg);
+            let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
             if !router.is_configured() {
                 return Err(ControlError::Unimplemented(
                     "no issue tracker configured (set [issues] providers/accounts)",
@@ -4433,8 +4430,7 @@ impl ControlApi for DaemonService {
         Box::pin(async move {
             let shown_id: String = id.chars().take(256).collect();
             let issues_cfg = self.issue_config_for_repo(repo).await?;
-            refuse_plugin_issue_id(id)?;
-            let router = thegn_svc::issue::IssueRouter::from_config(&issues_cfg);
+            let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
             let result = match account {
                 Some(account) => {
                     let issue_ref = control_issue_ref(id, account)?;
@@ -4456,8 +4452,7 @@ impl ControlApi for DaemonService {
         Box::pin(async move {
             let shown_id: String = id.chars().take(256).collect();
             let issues_cfg = self.issue_config_for_repo(repo).await?;
-            refuse_plugin_issue_id(id)?;
-            let router = thegn_svc::issue::IssueRouter::from_config(&issues_cfg);
+            let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
             match account {
                 Some(account) => {
                     let issue_ref = control_issue_ref(id, account)?;
@@ -4479,8 +4474,7 @@ impl ControlApi for DaemonService {
         Box::pin(async move {
             let shown_id: String = id.chars().take(256).collect();
             let issues_cfg = self.issue_config_for_repo(repo).await?;
-            refuse_plugin_issue_id(id)?;
-            let router = thegn_svc::issue::IssueRouter::from_config(&issues_cfg);
+            let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
             match account {
                 Some(account) => {
                     let issue_ref = control_issue_ref(id, account)?;
@@ -4828,8 +4822,7 @@ impl ControlApi for DaemonService {
                     .map_err(|e| {
                         ControlError::Internal(anyhow::anyhow!("worktrees.create: {e}"))
                     })?;
-                    refuse_plugin_issue_id(id)?;
-                    let router = thegn_svc::issue::IssueRouter::from_config(&issues_cfg);
+                    let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
                     let detail = router.get_issue(id).await.map_err(|e| {
                         ControlError::Internal(anyhow::anyhow!("worktrees.create {id}: {e}"))
                     })?;
@@ -7068,30 +7061,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daemon_refuses_plugin_issue_ids_with_failed_precondition() {
-        let (svc, _rx) = service(0);
-        let patch = thegn_core::issue::IssuePatch::default();
-        for result in [
-            svc.issues_get("plugin:demo:1", None, None)
-                .await
-                .map(|_| ()),
-            svc.issues_update("plugin:demo:1", &patch, None, None)
-                .await
-                .map(|_| ()),
-            svc.issues_comment("plugin:demo:1", "hello", None, None)
-                .await,
-        ] {
-            match result.unwrap_err() {
-                ControlError::FailedPrecondition(message) => {
-                    assert!(message.contains("TUI process hosting the plugin"));
-                    assert!(message.contains("plugin:demo:1"));
-                }
-                error => panic!("expected plugin issue refusal, got {error:?}"),
-            }
-        }
-    }
-
-    #[tokio::test]
     async fn issues_account_unknown_is_invalid_argument_without_a_backend_call() {
         let (svc, _rx) = service(0);
         let patch = thegn_core::issue::IssuePatch::default();
@@ -7132,13 +7101,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn issues_account_keeps_the_plugin_refusal_first() {
-        let (svc, _rx) = service(0);
-        let result = svc.issues_get("plugin:demo:1", None, Some("work")).await;
-        assert!(
-            matches!(result, Err(ControlError::FailedPrecondition(message)) if message.contains("TUI process hosting the plugin"))
-        );
+    #[test]
+    fn control_issue_ref_preserves_plugin_provider_namespace() {
+        let issue_ref = control_issue_ref("plugin:demo:issue-1", "demo-account").unwrap();
+        assert_eq!(issue_ref.provider, "plugin:demo");
+        assert_eq!(issue_ref.account, "demo-account");
+        assert_eq!(issue_ref.id, "plugin:demo:issue-1");
     }
 
     #[tokio::test]
@@ -7150,23 +7118,6 @@ mod tests {
         match result {
             Err(error) => assert_uniform_miss(&error, "/not/registered"),
             Ok(_) => panic!("unregistered repo unexpectedly routed"),
-        }
-    }
-
-    #[tokio::test]
-    async fn worktree_create_refuses_plugin_issue_ids_with_failed_precondition() {
-        let (svc, _rx) = service(0);
-        let req = thegn_svc::control::WorktreeCreateReq {
-            issue: Some("plugin:demo:1".into()),
-            ..Default::default()
-        };
-
-        match svc.worktree_create(req).await.unwrap_err() {
-            ControlError::FailedPrecondition(message) => {
-                assert!(message.contains("TUI process hosting the plugin"));
-                assert!(message.contains("plugin:demo:1"));
-            }
-            error => panic!("expected plugin issue refusal, got {error:?}"),
         }
     }
 
