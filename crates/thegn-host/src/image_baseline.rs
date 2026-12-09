@@ -39,6 +39,21 @@ pub(crate) fn read_head_image(
     {
         return Err("comparison is available only for image paths".into());
     }
+    let authorized_root = worktree
+        .canonicalize()
+        .map_err(|_| "authorized worktree is unavailable")?;
+    let discovered_root = git_capture(
+        worktree,
+        &["rev-parse", "--show-toplevel"],
+        4096,
+        cancel,
+    )?;
+    let discovered_root = Path::new(trim_line(&discovered_root)?)
+        .canonicalize()
+        .map_err(|_| "Git returned an invalid worktree root")?;
+    if discovered_root != authorized_root {
+        return Err("Git resolved a repository outside the authorized worktree".into());
+    }
     let commit = git_capture(
         worktree,
         &["rev-parse", "--verify", "HEAD^{commit}"],
@@ -102,8 +117,14 @@ fn git_capture(
             "--literal-pathspecs",
         ])
         .args(args);
-    crate::preview_jobs::bounded_capture(&mut command, cancel, GIT_DEADLINE, cap)
-        .map_err(|error| format!("committed image lookup failed: {error:?}"))
+    crate::preview_jobs::bounded_capture(&mut command, cancel, GIT_DEADLINE, cap).map_err(
+        |error| match error {
+            crate::preview_jobs::CaptureError::Capped(_) if args.first() == Some(&"cat-file") => {
+                "committed image exceeds the 32 MiB comparison limit".to_string()
+            }
+            error => format!("committed image lookup failed: {error:?}"),
+        },
+    )
 }
 
 fn trim_line(bytes: &[u8]) -> Result<&str, String> {
@@ -222,6 +243,15 @@ mod tests {
     }
 
     #[test]
+    fn nested_directory_cannot_fall_back_to_an_enclosing_checkout() {
+        let repo = Repo::new();
+        repo.put("nested/img.png", b"image");
+        repo.commit();
+        let nested = repo.root().join("nested");
+        assert!(read_head_image(&nested, "img.png", &AtomicBool::new(false)).is_err());
+    }
+
+    #[test]
     fn repository_without_history_reports_unavailable_baseline() {
         let repo = Repo::new();
         assert!(
@@ -296,6 +326,46 @@ mod tests {
     }
 
     #[test]
+    fn identical_paths_in_linked_worktrees_use_each_worktree_head() {
+        let repo = Repo::new();
+        repo.put("img.png", b"main image");
+        repo.commit();
+        let linked = tempfile::tempdir().unwrap();
+        git(
+            &repo.0,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "linked-image-test",
+                linked.path().to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        let main = read_head_image(repo.root(), "img.png", &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        std::fs::write(linked.path().join("img.png"), b"linked image").unwrap();
+        let status = thegn_core::util::git_cmd(linked.path())
+            .args(["add", "img.png"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = thegn_core::util::git_cmd(linked.path())
+            .args(["commit", "-qm", "linked image"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let linked_head = read_head_image(linked.path(), "img.png", &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        assert_ne!(main.commit, linked_head.commit);
+        assert_ne!(main.blob, linked_head.blob);
+        assert_eq!(main.bytes, b"main image");
+        assert_eq!(linked_head.bytes, b"linked image");
+    }
+
+    #[test]
     fn path_and_tree_parser_reject_unsafe_or_non_regular_entries() {
         assert!(validate_relative_path("../outside.png").is_err());
         assert!(validate_relative_path("/outside.png").is_err());
@@ -321,8 +391,19 @@ mod tests {
     #[test]
     fn baseline_bytes_are_capped() {
         let repo = Repo::new();
-        repo.put("large.png", &vec![1; MAX_BASELINE_BYTES + 1]);
+        repo.put("boundary.png", &vec![1; MAX_BASELINE_BYTES]);
         repo.commit();
+        assert_eq!(
+            read_head_image(repo.root(), "boundary.png", &AtomicBool::new(false))
+                .unwrap()
+                .unwrap()
+                .bytes
+                .len(),
+            MAX_BASELINE_BYTES
+        );
+        repo.put("large.png", &vec![1; MAX_BASELINE_BYTES + 1]);
+        git(&repo.0, &["add", "large.png"]);
+        git(&repo.0, &["commit", "-qm", "oversized image"]);
         assert!(
             read_head_image(repo.root(), "large.png", &AtomicBool::new(false))
                 .unwrap_err()
