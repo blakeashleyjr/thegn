@@ -263,6 +263,13 @@ async fn running(
     let mut stderr_live = true;
     let mut active: Option<(Vec<u8>, usize, Instant)> = None;
     let mut stdin_closed = false;
+    #[cfg(target_os = "linux")]
+    let mut escapee_refresh = tokio::time::interval_at(
+        Instant::now() + super::super::platform::ESCAPEE_REFRESH_INTERVAL,
+        super::super::platform::ESCAPEE_REFRESH_INTERVAL,
+    );
+    #[cfg(target_os = "linux")]
+    escapee_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         // Register before inspecting the latch/queue to avoid losing a close or
         // first frame between inspecting state and going to sleep.
@@ -306,6 +313,8 @@ async fn running(
             biased;
             _ = &mut wake => {}
             _ = expired => return CloseReason::WriteTimeout,
+            #[cfg(target_os = "linux")]
+            _ = escapee_refresh.tick() => process.leader.refresh_descendants(),
             ready = process.leader.wait_ready() => {
                 if let Err(error) = ready { process.errors.push(format!("leader observation: {error}")); }
                 return CloseReason::ProcessExit;
@@ -376,6 +385,15 @@ async fn cleanup(
             }
         }
     };
+    #[cfg(target_os = "linux")]
+    {
+        process.leader.kill_tracked_descendants();
+        if !process.leader.wait_descendants_until(deadline).await {
+            process
+                .errors
+                .push("tracked descendant termination deadline elapsed".into());
+        }
+    }
     // Drain already written output after leader exit (without losing the final
     // response), but bound inherited-pipe drainage independently of reaping.
     let drain_until = (Instant::now() + Duration::from_millis(100)).min(deadline);

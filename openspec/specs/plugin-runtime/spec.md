@@ -52,6 +52,37 @@ Resident plugins SHALL run as one long-lived process each, spoken to over NDJSON
 - **AND** the plugin is disabled or its host generation shuts down
 - **THEN** the retry timer is canceled and cannot enqueue a restart for that plugin
 
+### Requirement: Linux plugin shutdown retains observed escaped descendants
+
+Linux plugin supervisors SHALL periodically snapshot each live plugin's
+`/proc` descendant subtree while the plugin is running, retain observed
+descendant identities with their process start times, and on stop, timeout, or
+leader exit kill the retained descendants plus a final live-tree snapshot
+within the existing shutdown deadline. Teardown SHALL signal only identities
+observed beneath that plugin and whose start time still matches; it SHALL NOT
+discover targets with a host-wide process scan. Platforms without this Linux
+tracking remain governed by their platform tracks.
+
+#### Scenario: Stopping a plugin kills an observed setsid descendant
+
+- **WHEN** a Linux plugin starts a `setsid` grandchild that remains alive until
+  plugin stop
+- **THEN** stop kills the grandchild within the bounded shutdown deadline
+
+#### Scenario: A resident write timeout kills an observed setsid descendant
+
+- **WHEN** a Linux plugin starts a `setsid` grandchild and its resident write
+  deadline expires
+- **THEN** timeout cleanup kills the grandchild within the shared shutdown
+  deadline
+
+#### Scenario: A successful leader exit does not release tracked descendants
+
+- **WHEN** a Linux plugin starts a `setsid` descendant, the supervisor records
+  it, and the plugin leader exits successfully before shutdown cleanup
+- **THEN** cleanup kills the recorded descendant without signaling an
+  unrelated or PID-reused process
+
 ### Requirement: Verbs apply to the negotiated model
 
 Incoming plugin messages SHALL be applied to the core `PluginRuntime`: `register` accepts only negotiated contributions; `update`/`invalidate` maintain the surface view cache; `notify` lands in the notification store (the NotificationSource surface); `state.get`/`state.set` and the constrained `subscribe` verb behave per the plugin-api spec; reserved verbs such as `emit`, `io`, and `host.value` fail with typed `unsupported` errors before dispatch; junk lines are kept for diagnostics, never crash the host.
