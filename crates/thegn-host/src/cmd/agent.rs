@@ -338,12 +338,31 @@ pub(crate) fn choose_backend(
     choose_backend_excluding(cfg, agent, pinned, &[])
 }
 
-/// Choose the first headroom backend not already attempted by this run.
+/// Choose the first non-excluded, non-cooling backend with known headroom, then
+/// the first remaining unknown backend. The unknown fallback is initial-only.
 pub(crate) fn choose_backend_excluding(
     cfg: &Config,
     agent: &str,
     pinned: Option<&str>,
     excluded: &[String],
+) -> Result<Option<String>> {
+    choose_backend_with_policy(cfg, agent, pinned, excluded, true)
+}
+
+pub(crate) fn choose_backend_for_retry_excluding(
+    cfg: &Config,
+    agent: &str,
+    excluded: &[String],
+) -> Result<Option<String>> {
+    choose_backend_with_policy(cfg, agent, None, excluded, false)
+}
+
+fn choose_backend_with_policy(
+    cfg: &Config,
+    agent: &str,
+    pinned: Option<&str>,
+    excluded: &[String],
+    allow_unknown: bool,
 ) -> Result<Option<String>> {
     let Some(role) = cfg.agents.iter().find(|entry| entry.name == agent) else {
         anyhow::ensure!(
@@ -395,13 +414,20 @@ pub(crate) fn choose_backend_excluding(
         })
         .collect::<Vec<_>>();
     let excluded = excluded.iter().cloned().chain(cooling).collect::<Vec<_>>();
-    automatic_backend_for_accounts(&role.backends, &accounts, &excluded)
+    let selected = if allow_unknown {
+        automatic_backend_for_accounts(&role.backends, &accounts, &excluded)
+    } else {
+        automatic_backend_for_retry(&role.backends, &accounts, &excluded)
+    };
+    let refusal = if allow_unknown {
+        "no eligible backend remains: exhausted backends and backends cooling down or already attempted are skipped"
+    } else {
+        "no distinct untried backend has known headroom: unknown, exhausted, cooling, and attempted backends are skipped"
+    };
+    selected
         .map(|backend| Some(backend.name.clone()))
         .ok_or_else(|| {
-            anyhow::anyhow!(
-                "agent role {agent:?} has no backend with known usage headroom; \
-                 pin one with --backend to override"
-            )
+            anyhow::anyhow!("agent role {agent:?} {refusal}; pin one with --backend to override")
         })
 }
 
@@ -418,6 +444,14 @@ fn automatic_backend_for_accounts<'a>(
                 && backend_headroom(backend, accounts) == BackendHeadroom::Unknown
         })
     })
+}
+
+pub(crate) fn automatic_backend_for_retry<'a>(
+    backends: &'a [thegn_core::config::AgentBackend],
+    accounts: &[thegn_core::usage::AccountUsage],
+    excluded: &[String],
+) -> Option<&'a thegn_core::config::AgentBackend> {
+    thegn_core::usage::select_backend_excluding(backends, accounts, excluded)
 }
 
 const BACKEND_COOLDOWN_SCOPE: &str = "agent-backend-quota";
@@ -911,7 +945,7 @@ mod hook_tests {
             },
         ];
         cfg.agents.push(role);
-        let accounts = vec![
+        let accounts = [
             thegn_core::usage::AccountUsage::ok(
                 "claude",
                 "Claude A",
@@ -951,7 +985,7 @@ mod hook_tests {
 
     #[test]
     fn automatic_backend_selection_prefers_known_headroom_then_unknown_order() {
-        let backends = vec![
+        let backends = [
             thegn_core::config::AgentBackend {
                 name: "first".into(),
                 harness: "claude".into(),
@@ -980,12 +1014,15 @@ mod hook_tests {
         );
         let selected = automatic_backend_for_accounts(&backends, &[available], &[]);
 
-        assert_eq!(selected.map(|backend| backend.name.as_str()), Some("second"));
+        assert_eq!(
+            selected.map(|backend| backend.name.as_str()),
+            Some("second")
+        );
     }
 
     #[test]
     fn automatic_backend_selection_skips_exhausted_for_unknown_usage() {
-        let backends = vec![
+        let backends = [
             thegn_core::config::AgentBackend {
                 name: "exhausted".into(),
                 harness: "claude".into(),
@@ -1001,7 +1038,7 @@ mod hook_tests {
                 account: None,
             },
         ];
-        let accounts = vec![thegn_core::usage::AccountUsage::ok(
+        let accounts = [thegn_core::usage::AccountUsage::ok(
             "claude",
             "Claude",
             None,
@@ -1010,7 +1047,46 @@ mod hook_tests {
 
         let selected = automatic_backend_for_accounts(&backends, &accounts, &[]);
 
-        assert_eq!(selected.map(|backend| backend.name.as_str()), Some("unknown"));
+        assert_eq!(
+            selected.map(|backend| backend.name.as_str()),
+            Some("unknown")
+        );
+    }
+
+    #[test]
+    fn quota_retry_requires_known_headroom_and_skips_excluded_backends() {
+        let backends = [
+            thegn_core::config::AgentBackend {
+                name: "attempted".into(),
+                harness: "claude".into(),
+                model: None,
+                env: Default::default(),
+                account: None,
+            },
+            thegn_core::config::AgentBackend {
+                name: "unknown".into(),
+                harness: "codex".into(),
+                model: None,
+                env: Default::default(),
+                account: None,
+            },
+        ];
+        let excluded = ["attempted".to_string()];
+        assert!(automatic_backend_for_retry(&backends, &[], &excluded).is_none());
+
+        let available = thegn_core::usage::AccountUsage::ok(
+            "codex",
+            "Codex",
+            None,
+            vec![thegn_core::usage::UsageWindow::new("weekly", 40.0, None)],
+        );
+        assert_eq!(
+            automatic_backend_for_retry(&backends, &[available.clone()], &excluded)
+                .map(|backend| backend.name.as_str()),
+            Some("unknown")
+        );
+        let cooling = ["attempted".to_string(), "unknown".to_string()];
+        assert!(automatic_backend_for_retry(&backends, &[available], &cooling).is_none());
     }
 
     #[test]

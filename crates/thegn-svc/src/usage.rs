@@ -19,10 +19,9 @@
 //! (`candidate_homes`) and each is gathered separately; reading only the one
 //! home the env var currently points at would show one account out of eight.
 //!
-//! Source per provider (see `thegn_core::usage`): **Codex** reads the newest
-//! rollout `.jsonl` (offline); **Claude** and **Antigravity** don't persist
-//! window state, so they read the locally-stored OAuth token and make one
-//! lightweight authenticated request — gated behind `[usage] allow_network`.
+//! Source per provider: **Codex** asks its local `codex app-server` for the
+//! documented rate-limit snapshot; **Claude** reads the documented status-line
+//! JSON snapshot; **Antigravity** uses its opt-in local-token quota request.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -35,8 +34,8 @@ use thegn_core::account;
 use thegn_core::config::UsageConfig;
 use thegn_core::usage::{self, AccountUsage, HomeCandidate, HomeOrigin, UsageHome};
 
-/// Anthropic's undocumented per-account usage endpoint (what Claude Code's
-/// `/usage` reads). Authenticated with the OAuth token from `.credentials.json`.
+/// Anthropic's undocumented per-account usage endpoint, available only behind
+/// the separate, explicit unsupported-source consent.
 const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 /// Google Cloud Code quota summary (the closed-app path Antigravity companions use).
 const ANTIGRAVITY_QUOTA_URL: &str =
@@ -98,21 +97,24 @@ fn gather_enabled(cfg: &UsageConfig, registered: &[HomeCandidate]) -> Vec<Accoun
     homes.retain(|home| home.provider != "antigravity" || home.dir.is_dir());
 
     let mut rows: Vec<AccountUsage> = Vec::new();
-    // Codex is a local file read, so it costs nothing to do inline and keeps the
-    // thread-scope below to the requests that actually benefit from it.
-    let (net_homes, local_homes): (Vec<_>, Vec<_>) = homes
+    let (claude_homes, other_homes): (Vec<_>, Vec<_>) =
+        homes.into_iter().partition(|h| h.provider == "claude");
+    let (net_homes, local_homes): (Vec<_>, Vec<_>) = other_homes
         .into_iter()
-        .partition(|h| h.provider == "claude" || h.provider == "antigravity");
-    let client = if cfg.allow_network && !net_homes.is_empty() {
+        .partition(|h| h.provider == "antigravity");
+    let client = if cfg.allow_network && (!net_homes.is_empty() || !claude_homes.is_empty()) {
         shared_client()
     } else {
         None
     };
     for home in &local_homes {
         rows.push(match home.provider.as_str() {
-            "codex" => codex_usage(home, now),
+            "codex" => codex_usage(cfg, home, now),
             other => AccountUsage::unavailable(other, other, "unknown provider"),
         });
+    }
+    for home in &claude_homes {
+        rows.push(claude_usage(cfg, client, home));
     }
     for chunk in net_homes.chunks(FETCH_CONCURRENCY) {
         std::thread::scope(|s| {
@@ -484,15 +486,10 @@ fn safe_retry_after(headers: &reqwest::header::HeaderMap) -> Option<String> {
         .map(|seconds| seconds.to_string())
 }
 
-// --- Codex: offline, newest rollup ----------------------------------------
-
-/// The `sessions/` dir under a Codex credential home, if it exists.
-fn codex_sessions_dir(home: &Path) -> Option<PathBuf> {
-    let dir = home.join("sessions");
-    dir.is_dir().then_some(dir)
-}
+// --- Codex: documented local app-server -----------------------------------
 
 /// The most-recently-modified `rollout-*.jsonl` under `root` (recursively).
+#[cfg(test)]
 fn newest_rollout(root: &Path) -> Option<PathBuf> {
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     let mut stack = vec![root.to_path_buf()];
@@ -524,46 +521,239 @@ fn newest_rollout(root: &Path) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-fn codex_usage(home: &UsageHome, now: i64) -> AccountUsage {
+fn codex_usage(cfg: &UsageConfig, home: &UsageHome, now: i64) -> AccountUsage {
+    codex_usage_with(cfg, home, now, codex_app_server_snapshot)
+}
+
+fn codex_usage_with(
+    cfg: &UsageConfig,
+    home: &UsageHome,
+    now: i64,
+    app_server: impl FnOnce(&Path) -> Result<Option<serde_json::Value>, ()>,
+) -> AccountUsage {
     let label = home.fallback_label(".codex");
     let unavailable = |reason: thegn_core::usage::UsageReason, note: &str| {
         AccountUsage::unavailable("codex", &label, note)
             .with_home(&home.dir)
             .with_reason(reason, note)
     };
-    let Some(dir) = codex_sessions_dir(&home.dir) else {
+    if !cfg.allow_network {
+        return unavailable(thegn_core::usage::UsageReason::ConsentOff, "live fetch off");
+    }
+    if !home.dir.is_dir() {
         return unavailable(
             thegn_core::usage::UsageReason::NotInstalled,
             "not installed",
         );
-    };
-    let Some(file) = newest_rollout(&dir) else {
-        return unavailable(thegn_core::usage::UsageReason::NoSessions, "no sessions");
-    };
-    match std::fs::read(&file) {
-        // The per-vendor usage parser now lives behind the harness seam (one
-        // dispatch point); it delegates to the same `usage::parse_codex_rollup`
-        // as before, so this is behaviour-identical.
-        Ok(bytes) => match harness_parse_usage("codex", &bytes, now) {
-            // The parser labels the row "Codex"; a multi-home box needs the
-            // home's own name to tell two Codex logins apart.
-            Some(mut u) => {
-                u.account_label = label;
-                u.with_home(&home.dir)
+    }
+    match app_server(&home.dir) {
+        Ok(Some(snapshot)) => match parse_codex_app_server(&snapshot, now) {
+            Some(mut account) => {
+                account.account_label = label;
+                account.with_home(&home.dir)
             }
             None => unavailable(
                 thegn_core::usage::UsageReason::Other("no rate-limit data".into()),
                 "no rate-limit data",
             ),
         },
-        Err(_) => unavailable(
-            thegn_core::usage::UsageReason::Other("unreadable session".into()),
-            "unreadable session",
+        Ok(None) => unavailable(thegn_core::usage::UsageReason::SignedOut, "signed out"),
+        Err(()) => unavailable(
+            thegn_core::usage::UsageReason::Other("app-server unavailable".into()),
+            "app-server unavailable",
         ),
     }
 }
 
-// --- Claude: local token + identity + live GET ----------------------------
+fn codex_app_server_snapshot(home: &Path) -> Result<Option<serde_json::Value>, ()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("codex")
+        .args(["app-server", "--listen", "stdio://"])
+        .env("CODEX_HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| ())?;
+    let child = std::sync::Arc::new(Mutex::new(child));
+    let watchdog_child = std::sync::Arc::clone(&child);
+    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+    let watchdog = std::thread::spawn(move || {
+        if finish_rx.recv_timeout(FETCH_TIMEOUT).is_err() {
+            let mut child = watchdog_child
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match child.kill() {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+                Err(error) => {
+                    tracing::debug!(%error, "could not stop Codex app-server after timeout")
+                }
+            }
+        }
+    });
+    let result = (|| {
+        let (mut input, output) = {
+            let mut child = child
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                child.stdin.take().ok_or(())?,
+                child.stdout.take().ok_or(())?,
+            )
+        };
+        let mut output = BufReader::new(output);
+        let request = |id: u64, method: &str, params: serde_json::Value| {
+            serde_json::json!({"id": id, "method": method, "params": params}).to_string()
+        };
+        writeln!(input, "{}", request(1, "initialize", serde_json::json!({
+            "clientInfo": {"name": "thegn", "title": "thegn usage", "version": env!("CARGO_PKG_VERSION")}
+        }))).map_err(|_| ())?;
+        input.flush().map_err(|_| ())?;
+        read_app_server_response(&mut output, 1)?;
+        writeln!(
+            input,
+            "{}",
+            serde_json::json!({"method":"initialized","params":{}})
+        )
+        .map_err(|_| ())?;
+        writeln!(
+            input,
+            "{}",
+            request(2, "account/read", serde_json::json!({"refreshToken":false}))
+        )
+        .map_err(|_| ())?;
+        input.flush().map_err(|_| ())?;
+        let account = read_app_server_response(&mut output, 2)?;
+        let Some(account) = account.get("account").filter(|account| !account.is_null()) else {
+            return Ok(None);
+        };
+        if account.get("type").and_then(serde_json::Value::as_str) != Some("chatgpt") {
+            return Err(());
+        }
+        writeln!(
+            input,
+            "{}",
+            request(3, "account/rateLimits/read", serde_json::json!({}))
+        )
+        .map_err(|_| ())?;
+        input.flush().map_err(|_| ())?;
+        drop(input);
+        read_app_server_response(&mut output, 3).map(Some)
+    })();
+    if finish_tx.send(()).is_err() {
+        tracing::warn!("Codex app-server usage watchdog stopped unexpectedly");
+    }
+    watchdog.join().map_err(|_| ())?;
+    let mut child = child
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let kill_succeeded = match child.kill() {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => true,
+        Err(error) => {
+            tracing::debug!(%error, "could not stop Codex app-server after request");
+            false
+        }
+    };
+    let wait_result = child.wait().map_err(|_| ());
+    if !kill_succeeded {
+        return Err(());
+    }
+    wait_result?;
+    result
+}
+
+fn read_app_server_response(
+    output: &mut impl std::io::BufRead,
+    id: u64,
+) -> Result<serde_json::Value, ()> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if output.read_line(&mut line).map_err(|_| ())? == 0 {
+            return Err(());
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if value.get("id").and_then(serde_json::Value::as_u64) == Some(id) {
+            if value.get("error").is_some() {
+                return Err(());
+            }
+            return value.get("result").cloned().ok_or(());
+        }
+    }
+}
+
+fn parse_codex_app_server(snapshot: &serde_json::Value, now: i64) -> Option<AccountUsage> {
+    let buckets = snapshot.get("rateLimitsByLimitId").unwrap_or(snapshot);
+    let codex = buckets
+        .get("codex")
+        .or_else(|| snapshot.get("rateLimits"))?;
+    let mut windows = Vec::new();
+    for name in ["primary", "secondary"] {
+        let Some(window) = codex.get(name).filter(|value| !value.is_null()) else {
+            continue;
+        };
+        let Some(used) = window
+            .get("usedPercent")
+            .and_then(serde_json::Value::as_f64)
+        else {
+            continue;
+        };
+        let minutes = window
+            .get("windowDurationMins")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok());
+        let resets_at = window.get("resetsAt").and_then(serde_json::Value::as_i64);
+        if resets_at.is_some_and(|reset| reset <= now) {
+            continue;
+        }
+        let label = if minutes.is_some_and(|m| m >= 7 * 24 * 60) {
+            "weekly"
+        } else if name == "primary" {
+            "session"
+        } else {
+            "weekly"
+        };
+        windows.push(thegn_core::usage::UsageWindow::with_len(
+            label, used, resets_at, minutes,
+        ));
+    }
+    (!windows.is_empty()).then(|| AccountUsage::ok("codex", "Codex", None, windows))
+}
+
+// --- Claude: documented status-line snapshot, with explicit legacy fallback -
+
+fn claude_statusline_snapshot(home: &Path) -> PathBuf {
+    home.join(".thegn").join("claude-statusline.json")
+}
+
+fn parse_claude_statusline(bytes: &[u8], now: i64) -> Option<AccountUsage> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let limits = value.get("rate_limits")?;
+    let mut windows = Vec::new();
+    for (source, label) in [("five_hour", "5h"), ("seven_day", "7d")] {
+        let Some(window) = limits.get(source).filter(|value| !value.is_null()) else {
+            continue;
+        };
+        let Some(used) = window
+            .get("used_percentage")
+            .and_then(serde_json::Value::as_f64)
+        else {
+            continue;
+        };
+        let reset = window.get("resets_at").and_then(serde_json::Value::as_i64);
+        if reset.is_some_and(|at| at <= now) {
+            continue;
+        }
+        windows.push(thegn_core::usage::UsageWindow::new(label, used, reset));
+    }
+    (!windows.is_empty()).then(|| AccountUsage::ok("claude", "Claude", None, windows))
+}
 
 /// Read `<home>/.credentials.json` and extract the OAuth token + plan.
 fn claude_credentials(home: &Path) -> Option<thegn_core::usage::ClaudeCreds> {
@@ -613,9 +803,34 @@ fn claude_usage(
     client: Option<&reqwest::blocking::Client>,
     home: &UsageHome,
 ) -> AccountUsage {
-    claude_usage_at(cfg, client, home, CLAUDE_USAGE_URL)
+    claude_usage_with(
+        cfg,
+        client,
+        home,
+        |path| std::fs::read(path).ok(),
+        claude_credentials,
+    )
 }
 
+fn claude_usage_with(
+    cfg: &UsageConfig,
+    client: Option<&reqwest::blocking::Client>,
+    home: &UsageHome,
+    read_snapshot: impl FnOnce(&Path) -> Option<Vec<u8>>,
+    read_credentials: impl FnOnce(&Path) -> Option<thegn_core::usage::ClaudeCreds>,
+) -> AccountUsage {
+    let label = home.fallback_label(".claude");
+    let path = claude_statusline_snapshot(&home.dir);
+    if let Some(bytes) = read_snapshot(&path)
+        && let Some(mut usage) = parse_claude_statusline(&bytes, thegn_core::util::now())
+    {
+        usage.account_label = label;
+        return usage.with_home(&home.dir);
+    }
+    claude_usage_at_with(cfg, client, home, CLAUDE_USAGE_URL, read_credentials)
+}
+
+#[cfg(test)]
 fn claude_usage_at(
     cfg: &UsageConfig,
     client: Option<&reqwest::blocking::Client>,
@@ -637,7 +852,11 @@ fn claude_usage_at_with(
         let mut row = AccountUsage::unavailable("claude", &label, "live fetch off")
             .with_reason(thegn_core::usage::UsageReason::ConsentOff, "live fetch off")
             .with_home(&home.dir);
-        if let Some(label) = home.label.as_deref().filter(|label| !label.trim().is_empty()) {
+        if let Some(label) = home
+            .label
+            .as_deref()
+            .filter(|label| !label.trim().is_empty())
+        {
             row.account_label = label.to_string();
         }
         return row;
@@ -866,6 +1085,154 @@ fn antigravity_usage_at_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_statusline_maps_present_windows_and_ignores_missing_or_expired_ones() {
+        let populated = br#"{
+            "rate_limits": {
+                "five_hour": {"used_percentage": 42.5, "resets_at": 2000},
+                "seven_day": {"used_percentage": 81, "resets_at": 3000}
+            }
+        }"#;
+        let parsed = parse_claude_statusline(populated, 1000).expect("status-line usage");
+        assert_eq!(parsed.windows.len(), 2);
+        assert_eq!(parsed.windows[0].label, "5h");
+        assert_eq!(parsed.windows[0].used_percent, 42.5);
+        assert_eq!(parsed.windows[0].resets_at, Some(2000));
+        assert_eq!(parsed.windows[1].label, "7d");
+
+        let missing = br#"{"rate_limits":{"five_hour":null,"seven_day":{"used_percentage":25,"resets_at":4000}}}"#;
+        let parsed = parse_claude_statusline(missing, 1000).expect("remaining window");
+        assert_eq!(parsed.windows.len(), 1);
+        assert_eq!(parsed.windows[0].label, "7d");
+
+        let expired = br#"{"rate_limits":{"five_hour":{"used_percentage":99,"resets_at":900},"seven_day":{"used_percentage":30,"resets_at":5000}}}"#;
+        let parsed = parse_claude_statusline(expired, 1000).expect("unexpired window");
+        assert_eq!(parsed.windows.len(), 1);
+        assert_eq!(parsed.windows[0].label, "7d");
+        assert!(
+            parse_claude_statusline(
+                br#"{"rate_limits":{"five_hour":{"used_percentage":99,"resets_at":900}}}"#,
+                1000
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn codex_app_server_maps_documented_rate_limit_windows() {
+        let snapshot = serde_json::json!({
+            "rateLimitsByLimitId": {
+                "codex": {
+                    "primary": {"usedPercent": 23, "windowDurationMins": 300, "resetsAt": 2000},
+                    "secondary": {"usedPercent": 80, "windowDurationMins": 10080, "resetsAt": 3000}
+                }
+            }
+        });
+        let parsed = parse_codex_app_server(&snapshot, 1000).expect("Codex limits");
+        assert_eq!(parsed.windows.len(), 2);
+        assert_eq!(parsed.windows[0].label, "session");
+        assert_eq!(parsed.windows[0].window_minutes, Some(300));
+        assert_eq!(parsed.windows[1].label, "weekly");
+        assert_eq!(parsed.windows[1].used_percent, 80.0);
+    }
+
+    #[test]
+    fn claude_snapshot_precedes_credentials_and_missing_or_expired_data_stays_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let home = UsageHome {
+            provider: "claude".into(),
+            dir: root.path().to_path_buf(),
+            origin: HomeOrigin::Configured,
+            label: Some("Claude fixture".into()),
+        };
+        let cfg = UsageConfig {
+            enabled: true,
+            allow_network: true,
+            ..hermetic(&["claude"])
+        };
+        let credential_reads = AtomicUsize::new(0);
+        let snapshot =
+            br#"{"rate_limits":{"five_hour":{"used_percentage":40,"resets_at":9999999999}}}"#;
+        let row = claude_usage_with(
+            &cfg,
+            None,
+            &home,
+            |_| Some(snapshot.to_vec()),
+            |_| {
+                credential_reads.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+        );
+        assert_eq!(row.state, thegn_core::usage::UsageState::Ok);
+        assert_eq!(credential_reads.load(Ordering::SeqCst), 0);
+
+        let no_snapshot_cfg = UsageConfig {
+            allow_network: false,
+            ..cfg.clone()
+        };
+        let missing = claude_usage_with(
+            &no_snapshot_cfg,
+            None,
+            &home,
+            |_| None,
+            |_| {
+                credential_reads.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+        );
+        assert_eq!(missing.reason, thegn_core::usage::UsageReason::ConsentOff);
+        let expired = claude_usage_with(
+            &no_snapshot_cfg,
+            None,
+            &home,
+            |_| {
+                Some(
+                    br#"{"rate_limits":{"five_hour":{"used_percentage":90,"resets_at":1}}}"#
+                        .to_vec(),
+                )
+            },
+            |_| {
+                credential_reads.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+        );
+        assert_eq!(expired.reason, thegn_core::usage::UsageReason::ConsentOff);
+        assert_eq!(credential_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn codex_app_server_signed_out_and_unavailable_are_unknown_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let home = UsageHome {
+            provider: "codex".into(),
+            dir: root.path().to_path_buf(),
+            origin: HomeOrigin::Configured,
+            label: Some("Codex fixture".into()),
+        };
+        let cfg = UsageConfig {
+            allow_network: true,
+            ..hermetic(&["codex"])
+        };
+        let signed_out = codex_usage_with(&cfg, &home, 1000, |_| Ok(None));
+        assert_eq!(signed_out.reason, thegn_core::usage::UsageReason::SignedOut);
+        let unavailable = codex_usage_with(&cfg, &home, 1000, |_| Err(()));
+        assert_eq!(
+            unavailable.state,
+            thegn_core::usage::UsageState::Unavailable
+        );
+        assert!(
+            unavailable
+                .note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("unavailable")
+        );
+        let offline = codex_usage_with(&hermetic(&["codex"]), &home, 1000, |_| {
+            panic!("network-off Codex gather must not start app-server")
+        });
+        assert_eq!(offline.reason, thegn_core::usage::UsageReason::ConsentOff);
+    }
 
     #[test]
     fn resolve_identity_falls_back_to_last_good() {

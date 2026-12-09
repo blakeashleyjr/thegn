@@ -1,57 +1,67 @@
 # Usage tracker source review
 
 Review date: 2026-12-09. This is a product and source review, not a legal
-opinion. Provider terms and interfaces can change; this finding should be
-revisited when those documents change.
+opinion. Provider terms and interfaces can change; revisit this finding when
+those documents change.
 
 ## Anthropic / Claude
 
-The tracker reads the locally stored Claude OAuth token and sends it to
-`https://api.anthropic.com/api/oauth/usage`. This endpoint is not in Anthropic's
-published Claude API documentation, and the tracker has no documented local
-source for Claude account windows. Anthropic's current Claude Code compliance
-documentation says subscription OAuth is intended for native Anthropic apps,
-directs developers building products that interact with Claude to API-key
-authentication, and says third-party developers may not collect, store, or
-intermediate Claude.ai credentials or session tokens. The current tracker does
-not store the token, but does read and transmit it; consent does not establish
-that this is a supported integration.
+Claude Code documents a status-line JSON input on stdin. After the first API
+response, `rate_limits.five_hour` and `rate_limits.seven_day` can each include
+`used_percentage` and `resets_at`; either window can be absent and expired
+windows are removed. The tracker reads this documented snapshot from
+`<CLAUDE_CONFIG_DIR>/.thegn/claude-statusline.json` (or the default Claude home)
+and does not inspect `.credentials.json` when that snapshot is usable. Users
+can configure their existing status-line command to save the same JSON input
+at that path. Missing, unsupported, malformed, and fully expired snapshots
+produce unknown headroom.
 
-Claude Code exposes usage information for the user in its `/usage` interface,
-but no documented machine-readable interface for retrieving account windows
-was found. Until Anthropic publishes one, Claude live usage stays disabled by
-default. The user must separately enable `[usage] allow_network`, and the
-overlay confirmation now names the undocumented endpoint, the token transfer,
-and Anthropic's restriction before any credential read. Without consent, the
-tracker reports usage as unknown/unavailable and agent routing may choose an
-unknown backend in configured order.
+The previous OAuth fallback remains available only when the user explicitly
+confirms the overlay warning and turns on `[usage] allow_network`. It sends the
+saved token to `https://api.anthropic.com/api/oauth/usage` once per usage poll
+(at least 60 seconds apart). Anthropic says subscription OAuth is intended for
+native Anthropic apps, directs developers building products that interact with
+Claude to API-key authentication, and does not permit third parties to offer
+Claude.ai login or route subscription credentials on users' behalf. This
+fallback is unsupported; consent does not make it a documented integration.
 
-Sources: [Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance),
-[Anthropic Legal Center](https://www.anthropic.com/legal),
-[Claude Code commands](https://code.claude.com/docs/en/commands).
+Sources: [Claude Code status-line input and rate-limit fields](https://code.claude.com/docs/en/statusline#available-data),
+[Claude Code authentication and credential use](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use).
+
+## Google / Antigravity
+
+Google publishes quota information for Gemini Code Assist and explains that
+Antigravity CLI is the replacement for consumer Gemini CLI tiers, but this
+review found no documented Antigravity account-quota RPC for third-party tools.
+The tracker still uses Antigravity's local OAuth token with Google's
+`v1internal:retrieveUserQuotaSummary` endpoint. That internal interface is
+undocumented and version-sensitive, so it remains behind `[usage]
+allow_network` consent. A missing token, failed request, or unrecognized
+response produces unknown headroom; the tracker does not treat a missing
+snapshot as zero usage.
+
+Sources: [Google Cloud Gemini Code Assist quotas](https://docs.cloud.google.com/gemini/docs/quotas),
+[Google's Gemini CLI to Antigravity CLI transition](https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli/).
 
 ## OpenAI / Codex
 
-The tracker does not read a Codex login token and makes no OpenAI request. It
-reads the newest local Codex rollout file and parses its `rate_limits` record,
-which thegn's source documents as the same snapshot the Codex `/status` surface
-shows. OpenAI's Codex CLI documentation describes `/status` and rate-limit
-status-line items, but does not document a machine-readable interface to query
-the subscription window. OpenAI documents rate-limit response headers for
-requests made to the OpenAI API; those headers describe API request limits and
-do not provide a source for ChatGPT-plan Codex subscription windows. OpenAI's
-Terms prohibit automated extraction of service data or output. The on-disk
-rollout schema is a local implementation detail, not a documented usage API;
-this implementation remains offline and does not query OpenAI. The Terms do
-not expressly address reading locally written usage metadata, so this review
-does not conclude that the current local parser is covered by an explicit
-permission.
+When `[usage] allow_network` is on, the tracker invokes the user's local
+`codex app-server` with the selected `CODEX_HOME` and calls the documented
+`account/rateLimits/read` RPC. It maps
+`rateLimitsByLimitId.codex` primary and secondary windows from `usedPercent`,
+`windowDurationMins`, and `resetsAt`. It does not read Codex credential files
+or call OpenAI endpoints itself. A missing installation, signed-out local
+session, or unusable response produces unknown headroom. The existing rollout
+JSONL parser is no longer a quota source.
 
-If no usable rollout snapshot is available, Codex headroom is unknown. Routing
-now preserves configured backend order for unknown headroom instead of
-refusing to run, while still skipping backends known to be exhausted. No Codex
-credential opt-in is needed because no login token is read.
+OpenAI documents app-server authentication for local and open-source
+applications, but says it has never been permitted for commercial or hosted
+services. This integration is limited to the local app-server subprocess and
+must not be used as hosted-service authentication. OpenAI API rate-limit
+headers describe API usage and are not a substitute for ChatGPT-plan Codex
+quota. Initial agent selection may use an eligible unknown backend after all
+known headroom candidates; a waited quota retry still requires known headroom.
 
-Sources: [OpenAI Terms of Use](https://openai.com/policies/terms-of-use/),
-[OpenAI API rate limits and headers](https://developers.openai.com/api/docs/guides/rate-limits),
-[OpenAI Codex CLI status and rate-limit controls](https://developers.openai.com/codex/cli/slash-commands).
+Sources: [Codex App Server rate limits](https://learn.chatgpt.com/docs/app-server#6-rate-limits-chatgpt),
+[App Server authentication scope](https://learn.chatgpt.com/docs/app-server#auth-endpoints),
+[OpenAI API rate limits and headers](https://developers.openai.com/api/docs/guides/rate-limits).

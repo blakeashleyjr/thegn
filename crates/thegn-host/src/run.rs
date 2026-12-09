@@ -21143,13 +21143,22 @@ async fn event_loop<T: Terminal>(
                             continue;
                         }
                         if *key == 'n' && !model.usage_cfg.allow_network {
-                            active_menu = Some(crate::menu::confirm_menu(
-                                "Live usage fetch",
-                                "Claude usage is undocumented. This sends saved Claude OAuth tokens to api.anthropic.com; Anthropic restricts subscription OAuth to native apps and warns third parties against collecting or routing these tokens. Tracked Antigravity tokens also go to Google's quota endpoint. Continue? [y/N]",
-                                "usage-network",
-                                String::new(),
-                                false,
-                            ));
+                            active_menu = Some(
+                                crate::menu::confirm_menu_default_cancel(
+                                    "Live usage consent",
+                                    "",
+                                    "usage-network",
+                                    String::new(),
+                                )
+                                .with_body_lines([
+                                    "Claude token goes to api.anthropic.com.".into(),
+                                    "Antigravity token goes to Google's quota API.".into(),
+                                    "Codex app-server queries OpenAI for quota.".into(),
+                                    "Requests run once per usage poll (60s minimum).".into(),
+                                    "Claude OAuth is intended for native apps;".into(),
+                                    "third-party token routing is unsupported.".into(),
+                                ]),
+                            );
                             dirty = true;
                             continue;
                         }

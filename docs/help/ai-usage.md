@@ -106,25 +106,46 @@ it excludes one home, it doesn't say where the harness lives.
 
 ## Where the numbers come from
 
-**Codex** publishes its rate-limit snapshot to disk, in the newest
-`~/.codex/sessions/**/rollout-*.jsonl` — the same numbers `/status` shows. It is
-read offline, with no network access at all, and carries its own cumulative token
-counters. The tracker reads local session data, not Codex login credentials.
-The official `/status` command is intended for interactive inspection; OpenAI
-does not document a machine-readable interface for Codex subscription quota.
+**Codex** usage comes from the documented `account/rateLimits/read` RPC of the
+local `codex app-server`. thegn selects the app-server account with that
+account's configured `CODEX_HOME`; it does not inspect Codex credentials or
+contact OpenAI itself. Signed-out, missing, or unavailable app-server data is
+shown as unknown. OpenAI documents app-server authentication for local and
+open-source apps, not commercial or hosted services.
 
-**Claude** and **Antigravity** publish no window state to disk. Their windows
-require one lightweight authenticated request per account, using the OAuth token
-already sitting in the credential home. `[usage] allow_network` defaults to
-`false`. Setting it to `true` permits thegn to send that saved token to
-`api.anthropic.com` for Claude usage (and to Google's quota endpoint for
-Antigravity); it does not describe whether the network is connected. Anthropic
-does not document Claude's usage endpoint and states that subscription OAuth is
-intended for native apps, with restrictions on third-party collection or routing
-of session tokens. The confirmation names this limitation before sending any
-token. No credential is read and no request is made while consent is off.
-When consent is off, `n` in the overlay opens a `[y/N]` confirmation; `y`
-stores `usage.allow_network = true` and immediately refreshes usage.
+**Claude** usage comes from the documented Claude Code status-line JSON. A
+status-line command receives the session JSON on stdin. Configure that command
+to save its input as
+`$CLAUDE_CONFIG_DIR/.thegn/claude-statusline.json` (or
+`~/.claude/.thegn/claude-statusline.json` for the default home). The tracker
+reads `rate_limits.five_hour` and `rate_limits.seven_day` from that snapshot;
+each may be absent, and windows whose reset time has passed are ignored. The
+snapshot appears only after Claude Code's first API response. Missing or
+unusable snapshots show unknown headroom.
+
+For example, point Claude Code's `statusLine.command` at a script like this to
+save each documented JSON input while keeping the status line visible:
+
+```sh
+#!/bin/sh
+snapshot_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.thegn"
+mkdir -p "$snapshot_dir" || exit 1
+snapshot_tmp="$snapshot_dir/claude-statusline.json.tmp"
+cat > "$snapshot_tmp" || exit 1
+mv "$snapshot_tmp" "$snapshot_dir/claude-statusline.json" || exit 1
+printf 'Claude usage snapshot saved\n'
+```
+
+`[usage] allow_network` defaults to `false`. It enables the Codex app-server
+quota query, the Antigravity token request, and the unsupported Claude OAuth
+fallback only when no usable status-line snapshot exists. For Claude, the
+fallback sends the saved token to
+`api.anthropic.com` once per usage poll (at least 60 seconds apart). Anthropic
+restricts subscription OAuth to native apps and does not permit third parties
+to route subscription credentials for users. Press `n` in the overlay to open
+the multiline consent prompt; `y` explicitly accepts, while Enter, `n`, or Esc
+leaves consent off. The prompt names both token destinations, the polling
+cadence, and the Anthropic restriction before the token is read.
 The findings behind these choices are recorded in the
 [usage source review](../usage-source-review.md).
 
@@ -133,15 +154,11 @@ from the overlay and statusbar badge. It defaults to `[]`. Press `t` in the
 overlay to reveal or hide those accounts for the current session without
 changing the saved list.
 
-Unavailable rows distinguish the cause: **live fetch off** means consent is
-off; **signed out** means no saved token; **session expired** means the local
-credential expiry has passed or the server returned HTTP 401; **rate-limited**
-includes the server's `Retry-After` value when present; and **can't reach
-api.anthropic.com** means a timeout or connection failure. Other HTTP failures
-show their status and can be retried with `r`. Codex reports **no Codex sessions
-yet** when there is no local rollout, and a missing Codex installation is
-reported separately. Accounts are independent, so one failing never hides the
-rest.
+Unavailable rows distinguish consent, sign-in, and source availability. Claude
+with no usable status-line snapshot and consent off remains unknown without
+reading its credential file. Codex reports unknown when the local app-server is
+missing, signed out, or cannot return rate limits. Accounts are independent, so
+one unavailable source never hides the rest.
 
 Polling runs off the event loop on `[usage] poll_interval_secs` (default 300,
 floored at 60), on the blocking pool, so it never touches the event loop. A poll

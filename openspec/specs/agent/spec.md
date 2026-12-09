@@ -807,15 +807,16 @@ stable name, harness, optional model, optional env overlay and optional account
 usage key or credential-home path. Existing entries without backends SHALL
 retain their single-backend configuration. `thegn agent list` SHALL expose
 backend names and non-secret launch metadata without printing environment
-values or account paths. The core usage selector SHALL choose the first
-backend whose matching account has a known window below 100 percent; unknown
-usage SHALL NOT count as headroom. If no backend has known headroom but at least
-one eligible backend has unknown usage, automatic routing SHALL use the first
-unknown backend in configured order and report its headroom as `unknown`. Known
-exhausted backends SHALL remain skipped. A quota response on a waited CLI run SHALL
-persist a cooldown for the selected backend until the usage tracker reports
-the matching account's reset time; later automatic selections SHALL skip that
-backend while the cooldown is active. A tracked run SHALL record the backend
+values or account paths. Initial automatic routing SHALL prefer the first
+backend whose matching account has a known window below 100 percent. If no
+backend has known headroom, it SHALL use the first eligible backend with
+unknown usage in configured order and report its headroom as `unknown`. Known
+exhausted backends, active cooldowns, and backends already attempted in this run
+SHALL be skipped. After a quota response on a waited CLI run, automatic retry
+SHALL require known headroom and SHALL never select an unknown backend. A quota
+response SHALL persist a cooldown for the selected backend until the usage
+tracker reports the matching account's reset time; later automatic selections
+SHALL skip that backend while the cooldown is active. A tracked run SHALL record the backend
 that ultimately ran in its dispatch history, and the pipeline board SHALL show
 that recorded backend for the dispatch row.
 
@@ -830,10 +831,13 @@ that recorded backend for the dispatch row.
   account with a window below its limit
 - THEN the usage selector returns the Codex backend
 
-#### Scenario: Unknown usage is not headroom
+#### Scenario: Unknown usage is eligible only for initial routing
 
 - WHEN no matching account has a usable usage snapshot
-- THEN the usage selector returns no backend
+- THEN the core selector reports unknown
+- AND initial automatic routing can choose an eligible backend with unknown
+  headroom
+- AND a quota retry does not choose that unknown backend
 
 #### Scenario: Unknown usage does not stop automatic routing
 

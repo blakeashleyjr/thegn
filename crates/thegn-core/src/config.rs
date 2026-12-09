@@ -1821,15 +1821,17 @@ pub struct UsageConfig {
     /// `false` ⇒ no badge, no panel section, no gathering, and the
     /// `open-usage` overlay reports the feature off.
     pub enabled: bool,
-    /// Allow live usage fetches for Claude and Antigravity using the on-disk
-    /// OAuth token. Claude's `/api/oauth/usage` endpoint is undocumented, and
-    /// Anthropic documents subscription OAuth for native apps; enabling this
-    /// path is an explicit choice to use an unsupported third-party integration.
+    /// Allow live usage fetches for Antigravity and the explicitly unsupported
+    /// Claude OAuth fallback when no usable status-line snapshot exists. Claude's
+    /// `/api/oauth/usage` endpoint is undocumented, and Anthropic documents
+    /// subscription OAuth for native apps; enabling this path is explicit consent
+    /// to use an unsupported third-party integration.
     ///
     /// **Off by default**: thegn does not read Claude or Antigravity OAuth
-    /// tokens until the user opts in. Claude publishes no window state to disk,
-    /// so with this off its rows read "unavailable"; Codex rollup files are
-    /// still read offline. The shell itself stays offline either way.
+    /// tokens until the user opts in. Claude's documented status-line snapshot
+    /// is read locally; without a usable snapshot Claude is unknown unless the
+    /// user explicitly accepts the legacy token path. Codex quota comes from
+    /// the local app-server and never contacts OpenAI directly.
     pub allow_network: bool,
     /// Account labels or credential-home paths omitted from the Usage overlay
     /// and statusbar badge. The overlay's `t` key can reveal them temporarily.
