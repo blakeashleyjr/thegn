@@ -2213,7 +2213,7 @@ fn platform_hostname() -> Option<String> {
 
 #[cfg(not(target_os = "linux"))]
 fn platform_hostname() -> Option<String> {
-    sysinfo::System::host_name()
+    sysinfo::System::host_name().ok()
 }
 
 #[cfg(test)]

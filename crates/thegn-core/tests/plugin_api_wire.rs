@@ -12,15 +12,13 @@
 //! fields or defaulted variants). Host support metadata can narrow only when it
 //! corrects an inaccurate claim or removes a runtime capability fail-closed.
 
-use schemars::schema::RootSchema;
 use thegn_core::plugin_api::*;
 
 fn wire_schema() -> serde_json::Value {
     // One root object whose properties are the wire types, so a single file
     // pins the whole contract and a type removed from this list is itself a
     // visible diff.
-    let mut root = RootSchema::default();
-    let mut generator = schemars::r#gen::SchemaGenerator::default();
+    let mut generator = schemars::generate::SchemaSettings::draft07().into_generator();
     let mut props = serde_json::Map::new();
     macro_rules! add {
         ($($t:ty),* $(,)?) => {$(
@@ -60,8 +58,9 @@ fn wire_schema() -> serde_json::Value {
         IoResult,
         IoStatus,
     );
-    root.definitions = generator.take_definitions();
-    let mut v = serde_json::to_value(root).unwrap();
+    let mut v = serde_json::json!({
+        "definitions": generator.take_definitions(true),
+    });
     v["x-thegn-api-version"] = serde_json::Value::String(API_VERSION.to_string());
     v["x-thegn-host-verbs"] = serde_json::Value::Array(
         HostVerb::ALL
