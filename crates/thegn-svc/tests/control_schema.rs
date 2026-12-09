@@ -26,7 +26,11 @@ fn wire_schema() -> serde_json::Value {
     // One root object whose properties are the wire types, so a single file
     // pins the whole contract and a type removed from this list is itself a
     // visible diff. Routes are included so path/method changes surface too.
-    let mut generator = schemars::generate::SchemaSettings::draft07().into_generator();
+    // The committed wire snapshot predates Schemars' draft-07 transforms. Keep
+    // the same schema nodes and references while retaining the public dialect.
+    let mut generator = schemars::generate::SchemaSettings::draft07()
+        .with(|settings| settings.transforms.clear())
+        .into_generator();
     let mut props = serde_json::Map::new();
     macro_rules! add {
         ($($t:ty),* $(,)?) => {$(

@@ -1,32 +1,36 @@
 # GIX-091 central gate follow-up
 
-## Fixes
+## Gate diagnostics and fixes
 
-- `crates/thegn-core/src/config_compat.rs`, `config_validate.rs`, `config_repo.rs`, `config_admission.rs`, `config_resolve.rs`, `lsp_registry.rs`, and `config_admission_tests.rs`: TOML 1.2 changed `toml::Value`'s `FromStr` implementation to use `ValueDeserializer::parse`, which accepts a single TOML value. These call sites parse complete TOML documents, so `body.parse::<toml::Value>()` rejected valid table documents. Switched document parsing to `toml::from_str::<toml::Value>(...)`, which uses the document deserializer. Updated all affected document-parse test helpers. The serializer buffer migration remains unchanged.
-- `crates/thegn-host/tests/security_e2e.rs`: simplified the boolean guard flagged by `clippy::needless_bool`; prerequisite/skip behavior is unchanged.
-- `crates/thegn-host/src/automation_runtime.rs`: replaced identity `map_or` with `unwrap_or`, preserving the default tuple for a missing session.
-- `crates/thegn-host/src/monitor/graphs/tests.rs`: iterates the requested slice with `enumerate` to satisfy `clippy::needless_range_loop`; the same row indices and bounds checking are preserved.
+- **`thegn-core::plugin_api_wire::wire_schema_matches_the_committed_snapshot`**: the Schemars 1 migration generated Draft 7 schemas with its new Draft 7 transforms enabled, changing schema nodes relative to the committed wire snapshot. Kept the Draft 7 reference layout but cleared those transforms in the snapshot generator, preserving the historical wire schema representation.
+- **`thegn-svc::control_schema::control_wire_matches_the_committed_snapshot`**: same Schemars transform drift as the plugin snapshot. Applied the same generator settings so this snapshot still tracks the existing wire representation.
+- **Three `thegn-host::static_commands_process` failures** (`static_output_ignores_missing_malformed_config_and_invalid_overrides`, `static_output_precedes_legacy_migration_and_both_profile_selectors`, and `unix::static_commands_skip_config_but_configured_commands_refuse_fifo_sources`): `config schema` used `schema_for!`, whose Schemars 1 default is Draft 2020-12. The config command's documented/public dialect is Draft 7, so it now generates the root schema with `SchemaSettings::draft07()`.
+- **`thegn-job-spec::contract::schemas_and_a_terminal_result_are_available_without_a_daemon`**: `job_schema()` and `result_schema()` used `schema_for!`, which moved reusable schemas under `$defs` and omitted the expected Draft 7 layout. Both now generate with Draft 7 settings, preserving the contract's `definitions/Digest/hash/pattern` location and published schema dialect.
+- **`thegn-svc::network_inventory_ratchet_tests::resolved_dependencies_match_reviewed_name_baseline_ratchet`**: the gix 0.91 lockfile adds `gix-encoding`, `gix-macros`, `gix-note`, `gix-parallel`, `gix-zlib`, and `sha1dc`. Added those reviewed names to `test/network-dependency-ratchet.txt`; no lockfile or manifest changes were made. A read-only name comparison found no lockfile names missing from the baseline. Existing stale baseline entries were left untouched.
+- **Clippy**: the supplied gate output listed no Clippy errors.
 
-## Gate diagnostics assessed
+## Files changed for this follow-up
 
-- The three Clippy errors above were fixed.
-- The many reported core config, repo overlay, LSP registry, and admission test failures share the whole-document `Value::FromStr` misuse described above; no assertions or tests were weakened or removed.
-- `thegn-sandbox-proto` is reported as an unused dependency by Cargo. It was left unchanged because `crates/thegn-core/tests/crate_boundaries.rs` explicitly asserts this dependency as a crate-boundary contract.
-- The supplied failure excerpt ends during `config_admission_store::tests::admission_hash_change_requires_readmit`; the same normalization failure accounts for the subsequent admission-store tests listed in the excerpt. No unrelated failures could be isolated from the supplied output.
+- `crates/thegn-core/tests/plugin_api_wire.rs`: retain Draft 7 while disabling the newly introduced transforms for snapshot compatibility.
+- `crates/thegn-svc/tests/control_schema.rs`: same snapshot compatibility settings.
+- `crates/thegn-host/src/cmd/config.rs`: explicitly generate the config command's Draft 7 root schema.
+- `crates/thegn-job-spec/src/lib.rs`: explicitly generate Draft 7 job and result schemas.
+- `test/network-dependency-ratchet.txt`: add the six reviewed package names reported by the gate.
 
-## GIX API migration mapping
+## GIX 0.84 -> 0.91 API migration mapping
 
-The lane's earlier GIX-091 changes remain as recorded below:
+Previously implemented in this lane:
 
-- `crates/thegn-svc/src/git/native_diff/filter_route.rs`: gix 0.84 `Prepare` infallibly converted to `std::process::Command`; gix 0.91 requires `Command::try_from(prepare)`. The new preparation error is mapped into the existing `io::Error` return type.
-- `crates/thegn-svc/src/git/native_diff.rs`: gix 0.91 config sections return owned `BString`; select `&gix::bstr::BStr` explicitly for `Boolean::try_from`.
-- `crates/thegn-svc/src/git/native_diff.rs`: `Repository::merge_base()` changed from a not-found error to `Option<Id>`; convert `None` to an error before detaching the ID, preserving prior failure behavior.
-- `crates/thegn-svc/src/git/native_diff.rs`: filter routing returns `anyhow::Result`, while gix resource setup returns `gix::Result`; keep the filter route in its own `path_operation` boundary and handle its result at the gix resource boundary.
-- `crates/thegn-core/src/config_admission_tests.rs`: schemars 1.x `schema_for!` returns `Schema`; use `RootSchema::for_type` where the validator requires the compatibility root schema.
+- `crates/thegn-svc/src/git/native_diff/filter_route.rs`: `Prepare` infallible conversion to `Command` -> `Command::try_from(prepare)`; map its error to the existing `io::Error` result.
+- `crates/thegn-svc/src/git/native_diff.rs`: config-section values returned as owned `BString` -> explicitly borrow as `&gix::bstr::BStr` for `Boolean::try_from`.
+- `crates/thegn-svc/src/git/native_diff.rs`: `Repository::merge_base()` not-found error -> `Option<Id>`; convert `None` into the prior error path before detaching the ID.
+- `crates/thegn-svc/src/git/native_diff.rs`: filter route returns `anyhow::Result`, resource setup returns `gix::Result` -> preserve the existing path-operation boundary and map at the resource boundary.
+- `crates/thegn-core/src/config_admission_tests.rs`: Schemars 0.8 `schema_for!` root type -> Schemars 1 `Schema`; use the compatibility `RootSchema::for_type` where the validator needs root-schema fields.
 
-## Verification and open questions
+No gix feature or dependency version was changed by this follow-up.
 
-- No `cargo`, `just`, `nix`, `rustc`, build, or test command was run, as required.
-- `git diff --check` passed before report generation.
-- The parser fix is based on the locally installed TOML 1.2 source: `Value::from_str` delegates to `ValueDeserializer::parse`, while `toml::from_str` delegates to the document `Deserializer::parse`. The central gate should confirm the full failure set is resolved.
-- No gix feature or dependency version was changed.
+## Verification and open question
+
+- Did not run `cargo`, `just`, `nix`, `rustc`, a build, or a test, as requested.
+- `git diff --check` passed. The lockfile-to-ratchet name comparison reported no missing names.
+- The schema changes follow Schemars 1.2.3's local source: its default is Draft 2020-12, and Draft 7 settings enable transforms by default. The central gate must confirm that clearing transforms reproduces both committed wire snapshots and that the explicit Draft 7 generators match the published job schema; this could not be executed on this machine.
