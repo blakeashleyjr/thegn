@@ -3672,6 +3672,7 @@ fn clamp_to_channel_neutralises_experimental_in_stable() {
     cfg.sandbox.remote.host = "box.example".into();
     cfg.host.insert("gpu".into(), Default::default());
     cfg.voice.enabled = true;
+    cfg.observe.enabled = true;
     cfg.lead = Some(crate::config_lead::LeadConfig::default());
 
     let clamped = cfg.clamp_to_channel(Channel::Stable);
@@ -3688,11 +3689,12 @@ fn clamp_to_channel_neutralises_experimental_in_stable() {
     // Voice graduated to stable, so its opt-in survives the clamp.
     assert!(cfg.voice.enabled);
     assert!(!clamped.contains(&Feature::Voice));
+    assert!(!cfg.observe.enabled);
+    assert!(clamped.contains(&Feature::Observe));
     assert!(cfg.lead.is_none());
     assert!(clamped.contains(&Feature::Lead));
-    // Only the still-experimental Lead reports as clamped.
-    assert_eq!(clamped, [Feature::Lead]);
-    assert!(!clamped.contains(&Feature::Observe));
+    // The still-experimental Observe and Lead report as clamped.
+    assert_eq!(clamped, [Feature::Observe, Feature::Lead]);
     assert!(!clamped.contains(&Feature::PluginApps));
 
     let mut graduated = Config::default();
@@ -3702,13 +3704,18 @@ fn clamp_to_channel_neutralises_experimental_in_stable() {
         .apps
         .tab_order
         .push("plugin:todoist:workspace".into());
-    assert!(graduated.clamp_to_channel(Channel::Stable).is_empty());
-    assert!(graduated.observe.enabled);
+    assert_eq!(graduated.clamp_to_channel(Channel::Stable), [Feature::Observe]);
+    assert!(!graduated.observe.enabled);
     assert_eq!(graduated.apps.default_tab, "plugin:todoist:workspace");
     assert_eq!(
         graduated.apps.tab_order,
         ["work", "plugin:todoist:workspace"]
     );
+
+    let mut dev = Config::default();
+    dev.observe.enabled = true;
+    assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
+    assert!(dev.observe.enabled);
 }
 
 #[test]

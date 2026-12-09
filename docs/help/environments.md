@@ -522,11 +522,10 @@ while idle`, or `it reached its maximum lifetime`), a new kernel OOM kill
   one, the warning text. The fleet popup adds `mem`, `up` and `life` columns
   (memory percent, uptime, lifetime left) and lists each warning below the
   table; they appear once any listed sandbox has been sampled. The panel's
-  telemetry section (the Observe view) shows a `REMOTE` block for the focused
-  worktree: CPU, memory and disk with a sparkline of the recent samples, plus
-  uptime and lifetime left. Nothing is shown for a sandbox that has not been
-  sampled, and a failed probe shows `unknown` with its reason, never a
-  made-up reading.
+  dev-channel Observe view shows a `REMOTE` block for the focused worktree: CPU,
+  memory and disk with a sparkline of the recent samples, plus uptime and
+  lifetime left. Nothing is shown for a sandbox that has not been sampled, and
+  a failed probe shows `unknown` with its reason, never a made-up reading.
   `--probe` also works for a Vercel, VPS, Fly or machine0 env: pass the
   sandbox id from `fleet list` as the name and the provider's own listing is
   used instead of the Sprites API.

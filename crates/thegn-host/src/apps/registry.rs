@@ -100,4 +100,39 @@ mod tests {
         let off = super::super::AppHost::from_config(&Config::default());
         assert!(!off.tab_labels().iter().any(|l| l.contains("Observe")));
     }
+
+    #[test]
+    fn stable_channel_hides_observe_palette_and_tab_navigation() {
+        use thegn_core::channel::{Channel, Feature};
+        use termwiz::input::{KeyCode, Modifiers};
+
+        let mut cfg = Config::default();
+        cfg.observe.enabled = true;
+
+        assert_eq!(cfg.clamp_to_channel(Channel::Stable), [Feature::Observe]);
+        assert!(!cfg.observe.enabled);
+
+        let host = super::super::AppHost::from_config(&cfg);
+        assert_eq!(host.tab_labels(), vec!["work".to_string()]);
+        assert_eq!(host.tab_count(), 1);
+        assert_eq!(
+            super::super::tab_chord(Modifiers::ALT, &KeyCode::Char('2'), host.tab_count()),
+            None,
+            "Alt+2 must not claim a missing second app tab"
+        );
+
+        let palette = crate::palette::build_command_palette_items(&cfg);
+        assert!(
+            palette.iter().all(|item| item.key != "observe"),
+            "stable command palette must not expose an Observe action"
+        );
+
+        let mut dev_cfg = Config::default();
+        dev_cfg.observe.enabled = true;
+        assert!(dev_cfg.clamp_to_channel(Channel::Dev).is_empty());
+        assert_eq!(
+            super::super::AppHost::from_config(&dev_cfg).tab_labels(),
+            vec!["work".to_string(), "Observe".to_string()]
+        );
+    }
 }

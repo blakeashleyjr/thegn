@@ -1,7 +1,7 @@
-name: work_observe_app_tabs
-# Top-level Work/Observe navigation: click the masthead chips, then switch with
-# direct Alt+number selection and the Alt-bracket cycle. No snapshots: this
-# asserts stable center content without changing platform baselines.
+name: work_observe_app_tabs_dev
+# The Observe app tab remains available on dev: click the masthead chips, then
+# switch with direct Alt+number selection and the Alt-bracket cycle. No
+# snapshots: this asserts stable center content without changing baselines.
 case_tmp_env: XDG_STATE_HOME
 matrix:
   # Alt+[ and Alt+] need an unambiguous modified-key encoding: their legacy
@@ -41,6 +41,7 @@ spawn:
     exec thegn
 env:
   XDG_STATE_HOME: "{case_tmp}"
+  THEGN_CHANNEL: dev
   THEGN_LOG: warn
   MUSE_READY: "1"
   TERM: xterm-256color

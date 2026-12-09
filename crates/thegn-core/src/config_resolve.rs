@@ -3857,13 +3857,12 @@ mod tests {
     fn existing_channel_config_fixture_parses_and_keeps_its_channel_boundaries() {
         use crate::channel::{Channel, Feature};
 
-        // This fixture predates the nine programme gates. Keep it source-backed
-        // so parser and clamp compatibility are exercised against a real TOML
-        // shape already in use, not a newly invented config schema.
+        // Keep this source-backed so parser and clamp behavior are exercised
+        // against a real TOML shape already in use, not a newly invented schema.
         let source = include_str!("../tests/fixtures/release-channel-compat.toml");
         let mut stable: Config = toml::from_str(source).expect("legacy channel config parses");
         let clamped = stable.clamp_to_channel(Channel::Stable);
-        assert!(clamped.is_empty(), "{clamped:?}");
+        assert_eq!(clamped, [Feature::Observe]);
         assert!(Feature::Placement.allowed_in(Channel::Stable));
         assert!(stable.voice.enabled, "Voice is stable and keeps its opt-in");
         assert!(
@@ -3871,7 +3870,7 @@ mod tests {
                 .iter()
                 .all(|feature| !clamped.contains(feature))
         );
-        assert!(stable.observe.enabled, "Observe remains stable");
+        assert!(!stable.observe.enabled, "Observe is clamped off on stable");
         assert_eq!(stable.apps.default_tab, "plugin:legacy");
         assert!(stable.placement.enabled, "Placement is stable");
 
