@@ -10696,6 +10696,27 @@ args = ["--verbose"]
     }
 
     #[test]
+    fn doctor_shared_kernel_floor_miss_names_a_macos_remedy() {
+        let thegn_core::sandbox_floor::FloorDecision::Fail(miss) =
+            thegn_core::sandbox_floor::decide(
+                IsolationFloor::SharedKernel,
+                thegn_core::config::OnFloorMiss::Fail,
+                IsolationClass::HostProcess,
+                IsolationClass::HostProcess,
+            )
+        else {
+            panic!("expected a fail-closed sandbox-floor miss");
+        };
+
+        let advice = miss.refusal_for(true);
+        assert!(advice.contains("Apple `container`"), "{advice}");
+        assert!(advice.contains("brew install container"), "{advice}");
+        assert!(advice.contains("podman machine start"), "{advice}");
+        assert!(advice.contains("Docker Desktop"), "{advice}");
+        assert!(!advice.contains("bwrap"), "{advice}");
+    }
+
+    #[test]
     fn iroh_reach_json_reports_the_build() {
         let report = channel_json();
         let expected = if thegn_svc::iroh_reach::BUILT {

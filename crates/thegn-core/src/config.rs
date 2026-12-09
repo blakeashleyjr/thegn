@@ -716,10 +716,24 @@ impl IsolationFloor {
 
     /// A concrete way to satisfy this floor, for a miss message.
     pub fn remedy(self) -> &'static str {
+        self.remedy_for(cfg!(target_os = "macos"))
+    }
+
+    /// A concrete way to satisfy this floor on the requested platform.
+    /// `macos` is explicit so platform-specific advice can be tested on any host.
+    pub fn remedy_for(self, macos: bool) -> &'static str {
         match self {
             IsolationFloor::Off => "",
             IsolationFloor::SharedKernel => {
-                "start a container runtime (podman/docker/bwrap) — see `thegn doctor`"
+                if macos {
+                    concat!(
+                        "start Apple `container` (`brew install container && container system start`), ",
+                        "podman (`brew install podman && podman machine init && podman machine start`), ",
+                        "or Docker Desktop — see `thegn doctor`"
+                    )
+                } else {
+                    "start a container runtime (podman/docker/bwrap) — see `thegn doctor`"
+                }
             }
             IsolationFloor::UserspaceKernel => {
                 "set [sandbox] oci_runtime = \"runsc\" (gVisor) on podman or docker"
