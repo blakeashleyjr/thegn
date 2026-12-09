@@ -1242,6 +1242,8 @@ impl Config {
                 Feature::PrivateCopy => false,
                 // filled by WS11-P5-06
                 Feature::Escalation => false,
+                // Worker routing defaults do not start provider work on their own.
+                Feature::CloudWorkers => false,
             };
             if changed {
                 clamped.push(feat);

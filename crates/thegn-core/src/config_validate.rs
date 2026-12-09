@@ -172,6 +172,7 @@ const SECURITY_RELEVANT_ROOTS: &[&str] = &[
     "tools",
     "usage",
     "voice",
+    "workers",
     "watch",
     "weather",
     "workspace",
@@ -2031,11 +2032,12 @@ mod tests {
         // — Vercel sandbox network egress (deny by default).
         // 111 → 112 (THE-2791): `[env.<name>] agent_failover` (AgentFailover)
         // — opt-in local-sandbox retry for headless agent launches.
+        // 112 → 114 (THE-2874): `[workers] route` and `default_effort`.
         // (THE-2291 added `azure-openai` as a `ModelProviderKind` variant, not
-        // a new enum, so the definition count stays 112.)
+        // a new enum, so it did not change the definition count.)
         assert_eq!(
             defs.len(),
-            112,
+            114,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );

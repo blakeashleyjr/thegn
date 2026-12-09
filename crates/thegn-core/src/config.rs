@@ -5571,6 +5571,8 @@ pub struct Config {
     /// `[database]` — shared-schema migration authority and executable pin.
     pub database: DatabaseConfig,
     pub sandbox: SandboxConfig,
+    /// `[workers]` — routing and budget policy for agent-only providers.
+    pub workers: crate::config_workers::WorkersConfig,
     /// `[hooks]` lifecycle commands. Workspace and trusted repo layers add to
     /// these lists; repo entries are trust-gated before execution.
     pub hooks: HooksConfig,
@@ -5826,6 +5828,7 @@ impl Default for Config {
             update: UpdateConfig::default(),
             database: DatabaseConfig::default(),
             sandbox: SandboxConfig::default(),
+            workers: crate::config_workers::WorkersConfig::default(),
             hooks: HooksConfig::default(),
             toolchain: crate::toolchain::ToolchainConfig::default(),
             limits: LimitsConfig::default(),

@@ -872,6 +872,13 @@ by the focused zone rather than the registry, so they are not rebindable, but
 they are listed so nothing is hidden. See [[keybindings]] for the rebindable
 set.
 
+`[workers]` configures agent-only cloud-worker routing. `route` is `auto`,
+`included`, or `metered`; metered providers also require `allow_metered = true`
+and are bounded by `metered_daily_usd`. `min_headroom_pct` and `max_active`
+limit dispatch concurrency, while `default_model`, `default_effort`, and
+`default_budget_usd` provide request defaults. Worker settings do not add
+provider support or enable a provider by themselves.
+
 The complete key-by-key documentation is the generated
 [[config-reference]] — schema/example coverage and generated-key coverage keep
 it from drifting from the shipped example.
