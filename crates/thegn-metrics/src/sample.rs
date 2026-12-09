@@ -569,6 +569,10 @@ impl StatsSampler {
                 snap.load_avg = Some((la.one as f32, la.five as f32, la.fifteen as f32));
             }
         }
+        #[expect(
+            clippy::manual_ok_err,
+            reason = "the ignored-result ratchet rejects a bare `.ok()` here"
+        )]
         snap.uptime_secs = match System::uptime() {
             Ok(uptime) => Some(uptime),
             Err(_) => None,
