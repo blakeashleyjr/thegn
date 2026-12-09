@@ -1,703 +1,107 @@
 {
   "definitions": {
-    "Action": {
-      "description": "A command offered to the user, identified by `id`. `binding` gives the routing target and optional precondition for the event it produces. `disabled_reason` explains why `disabled` is set.",
+    "PluginManifest": {
+      "type": "object",
       "properties": {
-        "binding": {
-          "$ref": "#/definitions/InteractionBinding",
-          "default": {
-            "target": {}
-          },
-          "description": "Routing target and optional precondition for the resulting event."
-        },
-        "disabled": {
-          "default": false,
-          "description": "Whether the action is unavailable for selection.",
-          "type": "boolean"
-        },
-        "disabled_reason": {
-          "default": "",
-          "description": "Displayed explanation when the action is disabled.",
-          "type": "string"
-        },
         "id": {
-          "description": "Stable action identity within the widget.",
           "type": "string"
         },
-        "label": {
-          "description": "User-facing action label.",
+        "name": {
           "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "api": {
+          "$ref": "#/definitions/ApiVersion"
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Capability"
+          },
+          "default": []
+        },
+        "contributions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Contribution"
+          },
+          "default": []
         }
       },
       "required": [
         "id",
-        "label"
+        "name",
+        "version",
+        "api"
       ],
-      "type": "object"
-    },
-    "Alert": {
-      "properties": {
-        "message": {
-          "type": "string"
-        },
-        "source": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "message",
-        "source"
-      ],
-      "type": "object"
+      "description": "The plugin's identity and its full capability/contribution declaration."
     },
     "ApiVersion": {
       "type": "string"
     },
-    "AppEventParams": {
-      "description": "Envelope for one event sent to a resident app plugin. Call `validate` before dispatch when constructing an event directly.",
-      "oneOf": [
-        {
-          "description": "An action was selected.",
-          "properties": {
-            "data": {
-              "$ref": "#/definitions/Interaction"
-            },
-            "event": {
-              "enum": [
-                "action"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "data",
-            "event"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "A list, row, or tree item was activated.",
-          "properties": {
-            "data": {
-              "$ref": "#/definitions/Interaction"
-            },
-            "event": {
-              "enum": [
-                "activate"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "data",
-            "event"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "A form was submitted.",
-          "properties": {
-            "data": {
-              "$ref": "#/definitions/Submission"
-            },
-            "event": {
-              "enum": [
-                "submit"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "data",
-            "event"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Editing of a form instance was cancelled.",
-          "properties": {
-            "data": {
-              "$ref": "#/definitions/FormIdentity"
-            },
-            "event": {
-              "enum": [
-                "cancel"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "data",
-            "event"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "A form's draft values changed.",
-          "properties": {
-            "data": {
-              "$ref": "#/definitions/FormEdit"
-            },
-            "event": {
-              "enum": [
-                "change"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "data",
-            "event"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Selection changed in a list, table, or tree.",
-          "properties": {
-            "data": {
-              "$ref": "#/definitions/Selection"
-            },
-            "event": {
-              "enum": [
-                "select"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "data",
-            "event"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "A key was pressed while the widget had input focus.",
-          "properties": {
-            "data": {
-              "$ref": "#/definitions/KeyInput"
-            },
-            "event": {
-              "enum": [
-                "key"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "data",
-            "event"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Text was pasted into a widget.",
-          "properties": {
-            "data": {
-              "properties": {
-                "text": {
-                  "description": "Pasted text.",
-                  "type": "string"
-                },
-                "widget": {
-                  "description": "Target widget identity.",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "text",
-                "widget"
-              ],
-              "type": "object"
-            },
-            "event": {
-              "enum": [
-                "paste"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "data",
-            "event"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "The widget's available dimensions changed.",
-          "properties": {
-            "data": {
-              "properties": {
-                "height": {
-                  "description": "New height in cells.",
-                  "format": "uint16",
-                  "minimum": 0.0,
-                  "type": "integer"
-                },
-                "widget": {
-                  "description": "Target widget identity.",
-                  "type": "string"
-                },
-                "width": {
-                  "description": "New width in cells.",
-                  "format": "uint16",
-                  "minimum": 0.0,
-                  "type": "integer"
-                }
-              },
-              "required": [
-                "height",
-                "widget",
-                "width"
-              ],
-              "type": "object"
-            },
-            "event": {
-              "enum": [
-                "resize"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "data",
-            "event"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Focus entered or left the app surface.",
-          "properties": {
-            "data": {
-              "properties": {
-                "focused": {
-                  "description": "Whether the surface now has focus.",
-                  "type": "boolean"
-                }
-              },
-              "required": [
-                "focused"
-              ],
-              "type": "object"
-            },
-            "event": {
-              "enum": [
-                "focus"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "data",
-            "event"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "The app surface became visible or hidden.",
-          "properties": {
-            "data": {
-              "properties": {
-                "background": {
-                  "default": false,
-                  "description": "Whether the surface remains mounted in the background.",
-                  "type": "boolean"
-                },
-                "visible": {
-                  "description": "Whether the surface is visible.",
-                  "type": "boolean"
-                }
-              },
-              "required": [
-                "visible"
-              ],
-              "type": "object"
-            },
-            "event": {
-              "enum": [
-                "visibility"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "data",
-            "event"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "An app-defined invocation was requested.",
-          "properties": {
-            "data": {
-              "properties": {
-                "id": {
-                  "description": "Identity of the requested invocation.",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "id"
-              ],
-              "type": "object"
-            },
-            "event": {
-              "enum": [
-                "invoke"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "data",
-            "event"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "The user changed table sort order.",
-          "properties": {
-            "data": {
-              "properties": {
-                "column": {
-                  "description": "Identity of the sorted column.",
-                  "type": "string"
-                },
-                "descending": {
-                  "description": "Whether sorting is descending.",
-                  "type": "boolean"
-                },
-                "widget": {
-                  "description": "Target table identity.",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "column",
-                "descending",
-                "widget"
-              ],
-              "type": "object"
-            },
-            "event": {
-              "enum": [
-                "sort"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "data",
-            "event"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "The app surface was closed.",
-          "properties": {
-            "event": {
-              "enum": [
-                "closed"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "event"
-          ],
-          "type": "object"
-        }
-      ],
-      "properties": {
-        "focus_ticket": {
-          "description": "Optional focus correlation token.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "revision": {
-          "default": 0,
-          "description": "Revision of the view that produced the event; this is not a mutation lock.",
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "session": {
-          "default": "",
-          "description": "Host session associated with the event, or empty when not session-scoped.",
-          "type": "string"
-        },
-        "state_scope": {
-          "default": "",
-          "description": "State namespace associated with the displayed view.",
-          "type": "string"
-        },
-        "surface": {
-          "description": "Identity of the app surface receiving this event.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "surface"
-      ],
-      "type": "object"
-    },
-    "AppEventResult": {
-      "description": "Empty successful results acknowledge completed local acceptance. Field errors preserve the caller's submitted snapshot and do not acknowledge a save.",
-      "properties": {
-        "field_errors": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "default": {},
-          "description": "Field-specific validation errors keyed by field identity.",
-          "type": "object"
-        },
-        "message": {
-          "default": "",
-          "description": "Optional message displayed after local acceptance.",
-          "type": "string"
-        }
-      },
-      "type": "object"
-    },
-    "AppView": {
-      "description": "A complete app view sent by a plugin: one widget tree plus a status line.\n\n`revision` is a plugin-chosen counter for this view. `state_scope` names the state the view belongs to; it is capped at 256 bytes and must not contain control characters. Call `validate` before rendering a view from a plugin.",
-      "properties": {
-        "revision": {
-          "description": "Plugin-chosen view revision, used to identify the displayed snapshot.",
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "root": {
-          "$ref": "#/definitions/Widget",
-          "description": "Root of the rendered widget tree."
-        },
-        "state_scope": {
-          "default": "",
-          "description": "Plugin-defined namespace for state attached to this view; at most 256 bytes.",
-          "type": "string"
-        },
-        "status": {
-          "default": "",
-          "description": "Optional status-line text displayed with the view.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "revision",
-        "root"
-      ],
-      "type": "object"
-    },
-    "CadenceHint": {
-      "oneOf": [
-        {
-          "properties": {
-            "kind": {
-              "enum": [
-                "on_demand"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": {
-              "enum": [
-                "interval"
-              ],
-              "type": "string"
-            },
-            "millis": {
-              "format": "uint64",
-              "minimum": 0.0,
-              "type": "integer"
-            }
-          },
-          "required": [
-            "kind",
-            "millis"
-          ],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "events": {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            "kind": {
-              "enum": [
-                "on_event"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "events",
-            "kind"
-          ],
-          "type": "object"
-        }
-      ]
-    },
-    "ChoiceOption": {
-      "description": "One option of a choice field. `value` is the raw form value; `id` is the routing identity.",
-      "properties": {
-        "disabled": {
-          "default": false,
-          "description": "The choice is shown but cannot be selected.",
-          "type": "boolean"
-        },
-        "id": {
-          "description": "Stable choice identity used for routing.",
-          "type": "string"
-        },
-        "label": {
-          "description": "User-facing choice label.",
-          "type": "string"
-        },
-        "value": {
-          "default": "",
-          "description": "Raw form value; routing identity remains separate from stored content.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "id",
-        "label"
-      ],
-      "type": "object"
+    "Capability": {
+      "type": "string",
+      "description": "A capability grant or request (`kind:target`)."
     },
     "Contribution": {
-      "description": "A plugin's request to claim a single ExtensionPoint instance.",
+      "type": "object",
       "properties": {
-        "cadence": {
-          "$ref": "#/definitions/CadenceHint",
-          "default": {
-            "kind": "on_demand"
-          }
-        },
-        "caps": {
-          "description": "Provider contributions (CI / issue / forge) declare the seam's caps struct here; the host deserializes it into the seam's `XCaps` at load (missing keys ⇒ `false`, least privilege). `Null` for non-providers."
-        },
-        "chord": {
-          "description": "`PaletteAction` contributions may ask for a default chord (the user's `[keybinds]` still wins).",
-          "type": [
-            "string",
-            "null"
-          ]
+        "id": {
+          "type": "string"
         },
         "extension_point": {
           "$ref": "#/definitions/ExtensionPoint"
         },
-        "id": {
-          "type": "string"
-        },
         "label": {
           "type": "string"
-        },
-        "metadata": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "default": {},
-          "type": "object"
         },
         "surface": {
           "type": [
             "string",
             "null"
           ]
+        },
+        "cadence": {
+          "default": {
+            "kind": "on_demand"
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/CadenceHint"
+            }
+          ]
+        },
+        "metadata": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "caps": {
+          "description": "Provider contributions (CI / issue / forge) declare the seam's caps\nstruct here; the host deserializes it into the seam's `XCaps` at load\n(missing keys ⇒ `false`, least privilege). `Null` for non-providers."
+        },
+        "chord": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "`PaletteAction` contributions may ask for a default chord (the user's\n`[keybinds]` still wins)."
         }
       },
       "required": [
-        "extension_point",
         "id",
+        "extension_point",
         "label"
       ],
-      "type": "object"
-    },
-    "Event": {
-      "properties": {
-        "kind": {
-          "$ref": "#/definitions/EventKind"
-        },
-        "payload": true
-      },
-      "required": [
-        "kind",
-        "payload"
-      ],
-      "type": "object"
-    },
-    "EventKind": {
-      "oneOf": [
-        {
-          "enum": [
-            "Timer",
-            "FocusChanged",
-            "FileChanged",
-            "BusMessage"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "A `PaletteAction` contribution was invoked (`payload.id`).",
-          "enum": [
-            "Action"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "The active worktree changed (`payload.path`, `payload.branch`).",
-          "enum": [
-            "WorktreeChanged"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "A session's process exited (`payload.session`, `payload.code`).",
-          "enum": [
-            "SessionExit"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "A notification was raised (`payload` = the notification).",
-          "enum": [
-            "Notification"
-          ],
-          "type": "string"
-        },
-        {
-          "additionalProperties": false,
-          "description": "Anything else: a newer host's event a v0.2 plugin does not know, kept rather than dropped so it can still be logged or ignored by name.",
-          "properties": {
-            "Custom": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "Custom"
-          ],
-          "type": "object"
-        }
-      ]
+      "description": "A plugin's request to claim a single ExtensionPoint instance."
     },
     "ExtensionPoint": {
-      "description": "The typed slots the host offers for plugins to fill.",
-      "oneOf": [
+      "anyOf": [
         {
+          "type": "string",
           "enum": [
             "StatusBarSegment",
             "SidebarTab",
@@ -708,234 +112,247 @@
             "Theme",
             "Automation",
             "DataSource"
-          ],
-          "type": "string"
+          ]
         },
         {
-          "description": "A resident producer of one sidebar worktree field (API 0.5).",
-          "enum": [
-            "WorktreeField"
-          ],
-          "type": "string"
+          "type": "string",
+          "const": "WorktreeField",
+          "description": "A resident producer of one sidebar worktree field (API 0.5)."
         },
         {
-          "description": "Resident application tab rendered from an [`crate::plugin_app::AppView`] (API 0.4).",
-          "enum": [
-            "AppTab"
-          ],
-          "type": "string"
+          "type": "string",
+          "const": "AppTab",
+          "description": "Resident application tab rendered from an [`crate::plugin_app::AppView`] (API 0.4)."
         },
         {
-          "description": "Reserved v0.3 vocabulary for a plugin-contributed accordion section in the info panel. The wire shape and cached [`View`] model are stable, but current hosts negotiate this point as unsupported until host-side accordion placement and row activation land.",
-          "enum": [
-            "PanelSection"
-          ],
-          "type": "string"
+          "type": "string",
+          "const": "PanelSection",
+          "description": "Reserved v0.3 vocabulary for a plugin-contributed accordion section in\nthe info panel. The wire shape and cached [`View`] model are stable, but\ncurrent hosts negotiate this point as unsupported until host-side\naccordion placement and row activation land."
         },
         {
-          "description": "The plugin IS an issue-tracker backend: the host bridges the issue seam's operations to it as `provider.call` requests (`seam: \"issues\"`). The contribution's `caps` may carry provider facts; its `label` is the account name shown in the panel.",
-          "enum": [
-            "IssueProvider"
-          ],
-          "type": "string"
+          "type": "string",
+          "const": "IssueProvider",
+          "description": "The plugin IS an issue-tracker backend: the host bridges the issue\nseam's operations to it as `provider.call` requests (`seam:\n\"issues\"`). The contribution's `caps` may carry provider facts; its\n`label` is the account name shown in the panel."
         },
         {
-          "description": "Reserved vocabulary: a plugin-backed CI provider. Accepted by the wire, negotiated unsupported by the host until CI selection can name plugin providers.",
-          "enum": [
-            "CiProvider"
-          ],
-          "type": "string"
+          "type": "string",
+          "const": "CiProvider",
+          "description": "Reserved vocabulary: a plugin-backed CI provider. Accepted by the\nwire, negotiated unsupported by the host until CI selection can name\nplugin providers."
         },
         {
-          "description": "Reserved vocabulary: a plugin-backed forge. Same status as [`ExtensionPoint::CiProvider`].",
-          "enum": [
-            "ForgeProvider"
-          ],
-          "type": "string"
+          "type": "string",
+          "const": "ForgeProvider",
+          "description": "Reserved vocabulary: a plugin-backed forge. Same status as\n[`ExtensionPoint::CiProvider`]."
         },
         {
-          "description": "Reserved vocabulary: a plugin-backed debugger adapter (DAP) provider. Accepted by the wire, negotiated unsupported until the host's debug seam can bridge plugin adapters.",
-          "enum": [
-            "DebugAdapter"
-          ],
-          "type": "string"
+          "type": "string",
+          "const": "DebugAdapter",
+          "description": "Reserved vocabulary: a plugin-backed debugger adapter (DAP) provider.\nAccepted by the wire, negotiated unsupported until the host's debug\nseam can bridge plugin adapters."
         },
         {
-          "additionalProperties": false,
+          "type": "string"
+        }
+      ],
+      "description": "The typed slots the host offers for plugins to fill."
+    },
+    "CadenceHint": {
+      "oneOf": [
+        {
+          "type": "object",
           "properties": {
-            "Unknown": {
-              "type": "string"
+            "kind": {
+              "type": "string",
+              "const": "on_demand"
             }
           },
           "required": [
-            "Unknown"
-          ],
-          "type": "object"
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "interval"
+            },
+            "millis": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "millis"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "on_event"
+            },
+            "events": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "events"
+          ]
         }
       ]
     },
-    "Field": {
-      "description": "One input of a `Widget::Form`. `value` holds the current content; `error` and `helper` are display text. `choices` lists the options offered to the user.",
+    "PluginSpec": {
+      "type": "object",
       "properties": {
-        "choices": {
-          "description": "Choices offered when `kind` is `Choice`.",
-          "items": {
-            "$ref": "#/definitions/ChoiceOption"
-          },
-          "type": "array"
-        },
-        "disabled": {
-          "default": false,
-          "description": "Whether the field is currently unavailable for editing.",
-          "type": "boolean"
-        },
-        "error": {
-          "default": "",
-          "description": "Validation message displayed with the field.",
-          "type": "string"
-        },
-        "helper": {
-          "default": "",
-          "description": "Supporting text displayed with the field.",
-          "type": "string"
-        },
         "id": {
-          "description": "Stable field identity used in form submissions.",
           "type": "string"
         },
-        "kind": {
-          "$ref": "#/definitions/FieldKind",
-          "default": "text",
-          "description": "Controls the input widget used to edit this field."
-        },
-        "label": {
-          "description": "User-facing field label.",
+        "name": {
           "type": "string"
         },
-        "multiline": {
-          "default": false,
-          "description": "Whether a text field accepts multiple lines.",
-          "type": "boolean"
-        },
-        "read_only": {
-          "default": false,
-          "description": "Whether the field's current value can be edited.",
-          "type": "boolean"
-        },
-        "required": {
-          "default": false,
-          "description": "Whether the form requires a value for this field.",
-          "type": "boolean"
-        },
-        "value": {
-          "default": "",
-          "description": "Current field contents.",
+        "version": {
           "type": "string"
+        },
+        "api": {
+          "$ref": "#/definitions/ApiVersion"
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Capability"
+          },
+          "default": []
+        },
+        "contributions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Contribution"
+          },
+          "default": []
+        },
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "argv — never a shell string, so arguments with spaces survive and no\nshell is involved in launching plugin code."
+        },
+        "cwd": {
+          "type": "string",
+          "description": "Working directory; empty = the plugin's own directory (or the host cwd\nfor config-declared plugins).",
+          "default": ""
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Optional child environment. Plain values pass through verbatim;\n`keyring:`, `env:`, and `file:` references resolve at spawn for\nconfig-declared `[[plugins]]` entries through the host secret broker.\nAn unresolved reference refuses the plugin, and references in a\ndirectory `plugin.toml` are refused without expansion.",
+          "default": {}
+        },
+        "timeout_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Per-call (one-shot: per-run) wall-clock cap before the process group\nis killed, clamped to [`MAX_PLUGIN_TIMEOUT_SECS`] seconds.",
+          "default": 30
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Scope"
+          },
+          "description": "Host-capability scopes this plugin holds for `host.call` — the same\nlattice as control-API tokens (`read` / `write` / `git` / `merge_add` /\n`exec` / `admin`). Write, Git, and Exec are independent; Admin implies\nall of them. Plugin `merge.add` is currently refused because the daemon\ncannot bind the plugin session to its canonical worktree and branch.",
+          "default": []
+        },
+        "mode": {
+          "default": "one_shot",
+          "allOf": [
+            {
+              "$ref": "#/definitions/PluginMode"
+            }
+          ]
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "background": {
+          "type": "boolean",
+          "description": "User permission for declared `background:sync` work while the plugin's\napp tab is hidden. Effective only for resident plugins that declare the\ncapability; declaring it still requires `trusted_native`.",
+          "default": false
+        },
+        "trusted_native": {
+          "type": "boolean",
+          "description": "Explicitly opts this plugin into running as unsandboxed native code\nwith the user's full authority. Declared capabilities and scopes are\nprotocol checks, not executable containment.",
+          "default": false
         }
       },
       "required": [
         "id",
-        "label"
+        "name",
+        "version",
+        "api",
+        "command"
       ],
-      "type": "object"
+      "description": "Everything needed to *run* a plugin: the manifest says what it is, the\nspec says how to start it. This is the `[[plugins]]` config shape (and a\n`plugin.toml` in a plugin directory); every field beyond the manifest has\na default, so a v0.1 manifest plus `command` is a valid v0.2 spec."
     },
-    "FieldKind": {
-      "description": "The input type of a form `Field`. `Text` is the default.",
+    "Scope": {
       "oneOf": [
         {
-          "description": "Single-line text input; also the default for omitted wire values.",
-          "enum": [
-            "text"
-          ],
-          "type": "string"
+          "type": "string",
+          "const": "read",
+          "description": "List sessions/worktrees/leases, snapshots, the event feed."
         },
         {
-          "description": "Selection from the field's choice options.",
-          "enum": [
-            "choice"
-          ],
-          "type": "string"
+          "type": "string",
+          "const": "write",
+          "description": "Send terminal input, resize/split/record/kill sessions, open worktrees, and\nmutate issues, dispatches and notifications. (There is no browser surface in v1.)"
         },
         {
-          "description": "Boolean toggle.",
-          "enum": [
-            "toggle"
-          ],
-          "type": "string"
+          "type": "string",
+          "const": "git",
+          "description": "Stage/commit through the GitBackend seam."
         },
         {
-          "description": "Integer input.",
-          "enum": [
-            "integer"
-          ],
-          "type": "string"
+          "type": "string",
+          "const": "merge_add",
+          "description": "Enqueue one registered remote worktree on its owning host. This is a\ndeliberately single-verb grant used by provisioned environments; it\ncannot stage, commit, list queues, or clear queues."
         },
         {
-          "description": "Date input.",
-          "enum": [
-            "date"
-          ],
-          "type": "string"
+          "type": "string",
+          "const": "exec",
+          "description": "Launch a pre-declared `[[presets]]` shape into a workspace\n(`open --preset`). Runs configured commands — its own tier so an\n`open`/`write` token cannot execute launches, and vice versa."
         },
         {
-          "description": "Date and time input.",
-          "enum": [
-            "date_time"
-          ],
-          "type": "string"
+          "type": "string",
+          "const": "admin",
+          "description": "Pairing management, daemon shutdown."
         }
-      ]
-    },
-    "FormEdit": {
-      "description": "Updated draft values from an in-progress form edit.",
-      "properties": {
-        "draft_version": {
-          "description": "Version of the updated draft.",
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "instance": {
-          "description": "Identity distinguishing this instance of the form.",
-          "type": "string"
-        },
-        "values": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "description": "Current draft values keyed by field identity.",
-          "type": "object"
-        },
-        "widget": {
-          "description": "Identity of the form widget.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "draft_version",
-        "instance",
-        "values",
-        "widget"
       ],
-      "type": "object"
+      "description": "One capability a control-API token can hold.\n\n`Git` deliberately does **not** imply `Write` (a phone that can commit must\nnot be able to type into a terminal) and vice versa; `Exec` is a third such\nindependent silo (a client that can trigger pre-declared launches need not be\nable to type into terminals, and vice versa). All three imply `Read`.\n`Admin` implies everything. `MergeAdd` is deliberately narrower than the\nusual implication lattice: it does not imply `Read`."
     },
-    "FormIdentity": {
-      "description": "Identity of a form instance for submit, change, and cancel events.",
-      "properties": {
-        "instance": {
-          "description": "Identity distinguishing this instance of the form.",
-          "type": "string"
+    "PluginMode": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "one_shot",
+          "description": "Spawn per poll/render, read NDJSON to exit (the calendar `command`\nsource's shape). Stdin is closed."
         },
-        "widget": {
-          "description": "Identity of the form widget.",
-          "type": "string"
+        {
+          "type": "string",
+          "const": "resident",
+          "description": "One long-lived process driven over stdin/stdout for the session."
         }
-      },
-      "required": [
-        "instance",
-        "widget"
       ],
-      "type": "object"
+      "description": "How the host runs a plugin process."
     },
     "Frame": {
       "anyOf": [
@@ -946,38 +363,91 @@
           "$ref": "#/definitions/RpcResponse"
         }
       ],
-      "description": "One NDJSON line, either direction. A line with `method` is a message (request when it carries `id`, notification otherwise); a line with `result` or `error` is a response. A bare `{\"method\": …}` still decodes as a v0.1 message."
+      "description": "One NDJSON line, either direction. A line with `method` is a message\n(request when it carries `id`, notification otherwise); a line with\n`result` or `error` is a response. A bare `{\"method\": …}` still decodes\nas a v0.1 message."
     },
-    "GridCell": {
-      "description": "A cell of a `Widget::Grid` at position `x`, `y` with the given `span`.",
+    "RpcMessage": {
+      "type": "object",
       "properties": {
-        "span": {
-          "$ref": "#/definitions/Span",
-          "description": "Display style for this cell."
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
         },
-        "x": {
-          "description": "Horizontal grid coordinate.",
-          "format": "uint16",
-          "minimum": 0.0,
-          "type": "integer"
+        "method": {
+          "type": "string"
         },
-        "y": {
-          "description": "Vertical grid coordinate.",
-          "format": "uint16",
-          "minimum": 0.0,
-          "type": "integer"
+        "params": {
+          "description": "Defaulted so a verb that carries no arguments can be written as a bare\n`{\"method\":\"...\"}` — a plugin author shouldn't have to type `\"params\":{}`.",
+          "default": null
         }
       },
       "required": [
-        "span",
-        "x",
-        "y"
+        "method"
       ],
-      "type": "object"
+      "description": "JSON-RPC projection"
+    },
+    "RpcResponse": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "result": true,
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RpcError"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "description": "A reply to an `id`-bearing [`RpcMessage`], either direction. Exactly one\nof `result` / `error` is set."
+    },
+    "RpcError": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/definitions/RpcErrorCode"
+        },
+        "message": {
+          "type": "string"
+        },
+        "data": true
+      },
+      "required": [
+        "code",
+        "message"
+      ]
+    },
+    "RpcErrorCode": {
+      "type": "string",
+      "enum": [
+        "unsupported",
+        "not_found",
+        "denied",
+        "auth",
+        "rate_limited",
+        "timeout",
+        "invalid",
+        "other"
+      ],
+      "description": "Why a request failed, in a vocabulary both directions share. Provider\nplugins map these onto the seam's [`ErrorClass`](crate::seam::ErrorClass)\n(`unsupported` ⇒ the same value a defaulted optional op returns)."
     },
     "HostVerb": {
       "oneOf": [
         {
+          "type": "string",
           "enum": [
             "register",
             "subscribe",
@@ -989,665 +459,133 @@
             "state_get",
             "state_set",
             "host_value"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Invoke a host capability by catalog id (`{\"cap\": \"sessions.list\", \"params\": {…}}`), checked against the plugin's scope set exactly as a control-API token would be. A request: carries an `id` and gets a [`RpcResponse`].",
-          "enum": [
-            "host_call"
-          ],
-          "type": "string"
-        }
-      ]
-    },
-    "Interaction": {
-      "description": "Identity of a selected action, row, or tree item.",
-      "properties": {
-        "binding": {
-          "$ref": "#/definitions/InteractionBinding",
-          "default": {
-            "target": {}
-          },
-          "description": "Routing target and optional precondition supplied by the view."
-        },
-        "id": {
-          "description": "Stable action/row/node identity, never a display label.",
-          "type": "string"
-        },
-        "widget": {
-          "description": "Identity of the widget receiving the interaction.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "id",
-        "widget"
-      ],
-      "type": "object"
-    },
-    "InteractionBinding": {
-      "description": "Routing metadata attached to an interaction. The host interprets `target` and checks `precondition` according to the receiving plugin's contract.",
-      "properties": {
-        "precondition": {
-          "description": "Optional plugin-defined condition that must still hold for the interaction.",
-          "type": [
-            "string",
-            "null"
           ]
         },
-        "target": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "default": {},
-          "description": "String-valued routing parameters supplied with the interaction.",
-          "type": "object"
-        }
-      },
-      "type": "object"
-    },
-    "IoRequest": {
-      "properties": {
-        "payload": true,
-        "scheme": {
-          "type": "string"
-        },
-        "target": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "payload",
-        "scheme",
-        "target"
-      ],
-      "type": "object"
-    },
-    "IoResult": {
-      "properties": {
-        "body": true,
-        "status": {
-          "$ref": "#/definitions/IoStatus"
-        }
-      },
-      "required": [
-        "status"
-      ],
-      "type": "object"
-    },
-    "IoStatus": {
-      "oneOf": [
         {
-          "enum": [
-            "Accepted"
-          ],
-          "type": "string"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "Rejected": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "Rejected"
-          ],
-          "type": "object"
-        }
-      ]
-    },
-    "Item": {
-      "description": "One row of a `Widget::List`. `depth` is the indentation level (0 for top level).",
-      "properties": {
-        "depth": {
-          "default": 0,
-          "description": "Indentation level, with zero at the top level.",
-          "format": "uint16",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "id": {
-          "description": "Stable item identity within the widget.",
-          "type": "string"
-        },
-        "label": {
-          "description": "Text displayed for the item.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "id",
-        "label"
-      ],
-      "type": "object"
-    },
-    "KeyInput": {
-      "description": "Key input delivered to a focused widget.",
-      "properties": {
-        "key": {
-          "$ref": "#/definitions/NamedKey",
-          "description": "Pressed key."
-        },
-        "modifiers": {
-          "$ref": "#/definitions/KeyModifiers",
-          "default": {
-            "alt": false,
-            "control": false,
-            "shift": false,
-            "super_key": false
-          },
-          "description": "Modifier keys pressed with the key."
-        },
-        "widget": {
-          "description": "Identity of the widget receiving the key.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "key",
-        "widget"
-      ],
-      "type": "object"
-    },
-    "KeyModifiers": {
-      "description": "Modifier keys held during a key event.",
-      "properties": {
-        "alt": {
-          "description": "Alt modifier is pressed.",
-          "type": "boolean"
-        },
-        "control": {
-          "description": "Control modifier is pressed.",
-          "type": "boolean"
-        },
-        "shift": {
-          "description": "Shift modifier is pressed.",
-          "type": "boolean"
-        },
-        "super_key": {
-          "description": "Super modifier is pressed.",
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "alt",
-        "control",
-        "shift",
-        "super_key"
-      ],
-      "type": "object"
-    },
-    "NamedKey": {
-      "description": "A named key or textual key input.",
-      "oneOf": [
-        {
-          "description": "A character key, represented by its text.",
-          "properties": {
-            "name": {
-              "enum": [
-                "character"
-              ],
-              "type": "string"
-            },
-            "value": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "name",
-            "value"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Enter key.",
-          "properties": {
-            "name": {
-              "enum": [
-                "enter"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "name"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Escape key.",
-          "properties": {
-            "name": {
-              "enum": [
-                "escape"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "name"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Tab key.",
-          "properties": {
-            "name": {
-              "enum": [
-                "tab"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "name"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Reverse tab key.",
-          "properties": {
-            "name": {
-              "enum": [
-                "back_tab"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "name"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Backspace key.",
-          "properties": {
-            "name": {
-              "enum": [
-                "backspace"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "name"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Delete key.",
-          "properties": {
-            "name": {
-              "enum": [
-                "delete"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "name"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Left arrow key.",
-          "properties": {
-            "name": {
-              "enum": [
-                "left"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "name"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Right arrow key.",
-          "properties": {
-            "name": {
-              "enum": [
-                "right"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "name"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Up arrow key.",
-          "properties": {
-            "name": {
-              "enum": [
-                "up"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "name"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Down arrow key.",
-          "properties": {
-            "name": {
-              "enum": [
-                "down"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "name"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Home key.",
-          "properties": {
-            "name": {
-              "enum": [
-                "home"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "name"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "End key.",
-          "properties": {
-            "name": {
-              "enum": [
-                "end"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "name"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Page up key.",
-          "properties": {
-            "name": {
-              "enum": [
-                "page_up"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "name"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Page down key.",
-          "properties": {
-            "name": {
-              "enum": [
-                "page_down"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "name"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Function key numbered from 1 through 35.",
-          "properties": {
-            "name": {
-              "enum": [
-                "function"
-              ],
-              "type": "string"
-            },
-            "value": {
-              "format": "uint8",
-              "minimum": 0.0,
-              "type": "integer"
-            }
-          },
-          "required": [
-            "name",
-            "value"
-          ],
-          "type": "object"
+          "type": "string",
+          "const": "host_call",
+          "description": "Invoke a host capability by catalog id (`{\"cap\": \"sessions.list\",\n\"params\": {…}}`), checked against the plugin's scope set exactly as a\ncontrol-API token would be. A request: carries an `id` and gets a\n[`RpcResponse`]."
         }
       ]
     },
     "PluginCallback": {
+      "type": "string",
       "enum": [
         "activate",
         "on_event",
         "render",
         "deactivate"
-      ],
-      "type": "string"
+      ]
     },
-    "PluginManifest": {
-      "description": "The plugin's identity and its full capability/contribution declaration.",
+    "Event": {
+      "type": "object",
       "properties": {
-        "api": {
-          "$ref": "#/definitions/ApiVersion"
+        "kind": {
+          "$ref": "#/definitions/EventKind"
         },
-        "capabilities": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "contributions": {
-          "default": [],
-          "items": {
-            "$ref": "#/definitions/Contribution"
-          },
-          "type": "array"
-        },
-        "id": {
-          "type": "string"
-        },
-        "name": {
-          "type": "string"
-        },
-        "version": {
-          "type": "string"
-        }
+        "payload": true
       },
       "required": [
-        "api",
-        "id",
-        "name",
-        "version"
-      ],
-      "type": "object"
+        "kind",
+        "payload"
+      ]
     },
-    "PluginMode": {
-      "description": "How the host runs a plugin process.",
-      "oneOf": [
+    "EventKind": {
+      "anyOf": [
         {
-          "description": "Spawn per poll/render, read NDJSON to exit (the calendar `command` source's shape). Stdin is closed.",
+          "type": "string",
           "enum": [
-            "one_shot"
-          ],
-          "type": "string"
+            "Timer",
+            "FocusChanged",
+            "FileChanged",
+            "BusMessage"
+          ]
         },
         {
-          "description": "One long-lived process driven over stdin/stdout for the session.",
-          "enum": [
-            "resident"
-          ],
-          "type": "string"
+          "type": "string",
+          "const": "Action",
+          "description": "A `PaletteAction` contribution was invoked (`payload.id`)."
+        },
+        {
+          "type": "string",
+          "const": "WorktreeChanged",
+          "description": "The active worktree changed (`payload.path`, `payload.branch`)."
+        },
+        {
+          "type": "string",
+          "const": "SessionExit",
+          "description": "A session's process exited (`payload.session`, `payload.code`)."
+        },
+        {
+          "type": "string",
+          "const": "Notification",
+          "description": "A notification was raised (`payload` = the notification)."
+        },
+        {
+          "type": "string",
+          "description": "Anything else: a newer host's event a v0.2 plugin does not know, kept\nrather than dropped so it can still be logged or ignored by name."
         }
       ]
     },
-    "PluginSpec": {
-      "description": "Everything needed to *run* a plugin: the manifest says what it is, the spec says how to start it. This is the `[[plugins]]` config shape (and a `plugin.toml` in a plugin directory); every field beyond the manifest has a default, so a v0.1 manifest plus `command` is a valid v0.2 spec.",
+    "View": {
+      "type": "object",
       "properties": {
-        "api": {
-          "$ref": "#/definitions/ApiVersion"
-        },
-        "background": {
-          "default": false,
-          "description": "User permission for declared `background:sync` work while the plugin's app tab is hidden. Effective only for resident plugins that declare the capability; declaring it still requires `trusted_native`.",
-          "type": "boolean"
-        },
-        "capabilities": {
-          "default": [],
+        "spans": {
+          "type": "array",
           "items": {
-            "type": "string"
+            "$ref": "#/definitions/Span"
           },
-          "type": "array"
+          "description": "The single-line content — the v0.2 compat path an older plugin keeps\nusing. When [`View::rows`] is non-empty it is the effective content and\nthis is the first row (or empty for a pure multi-row view)."
         },
-        "command": {
-          "description": "argv — never a shell string, so arguments with spaces survive and no shell is involved in launching plugin code.",
+        "rows": {
+          "type": "array",
           "items": {
-            "type": "string"
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/Span"
+            }
           },
-          "type": "array"
-        },
-        "contributions": {
-          "default": [],
-          "items": {
-            "$ref": "#/definitions/Contribution"
-          },
-          "type": "array"
-        },
-        "cwd": {
-          "default": "",
-          "description": "Working directory; empty = the plugin's own directory (or the host cwd for config-declared plugins).",
-          "type": "string"
-        },
-        "enabled": {
-          "default": true,
-          "type": "boolean"
-        },
-        "env": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "default": {},
-          "description": "Optional child environment. Plain values pass through verbatim; `keyring:`, `env:`, and `file:` references resolve at spawn for config-declared `[[plugins]]` entries through the host secret broker. An unresolved reference refuses the plugin, and references in a directory `plugin.toml` are refused without expansion.",
-          "type": "object"
-        },
-        "id": {
-          "type": "string"
-        },
-        "mode": {
-          "$ref": "#/definitions/PluginMode",
-          "default": "one_shot"
-        },
-        "name": {
-          "type": "string"
-        },
-        "scopes": {
-          "default": [],
-          "description": "Host-capability scopes this plugin holds for `host.call` — the same lattice as control-API tokens (`read` / `write` / `git` / `merge_add` / `exec` / `admin`). Write, Git, and Exec are independent; Admin implies all of them. Plugin `merge.add` is currently refused because the daemon cannot bind the plugin session to its canonical worktree and branch.",
-          "items": {
-            "$ref": "#/definitions/Scope"
-          },
-          "type": "array"
-        },
-        "timeout_secs": {
-          "default": 30,
-          "description": "Per-call (one-shot: per-run) wall-clock cap before the process group is killed, clamped to [`MAX_PLUGIN_TIMEOUT_SECS`] seconds.",
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "trusted_native": {
-          "default": false,
-          "description": "Explicitly opts this plugin into running as unsandboxed native code with the user's full authority. Declared capabilities and scopes are protocol checks, not executable containment.",
-          "type": "boolean"
-        },
-        "version": {
-          "type": "string"
+          "description": "v0.3: optional multi-row content (rows of spans). Empty means \"single\nline\" and the wire bytes are identical to v0.2 (skipped when empty), so\nan older host ignores it and an older plugin never sends it."
         }
       },
       "required": [
-        "api",
-        "command",
-        "id",
-        "name",
-        "version"
-      ],
-      "type": "object"
-    },
-    "PresentationState": {
-      "description": "The state reported by a `Widget::Presentation`: loading, empty, offline, stale, error or ready.",
-      "oneOf": [
-        {
-          "description": "The operation is in progress.",
-          "enum": [
-            "loading"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "The operation completed with no content.",
-          "enum": [
-            "empty"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "The source is unavailable.",
-          "enum": [
-            "offline"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "The content may be out of date.",
-          "enum": [
-            "stale"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "The operation failed.",
-          "enum": [
-            "error"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "The content is available and current.",
-          "enum": [
-            "ready"
-          ],
-          "type": "string"
-        }
+        "spans"
       ]
     },
-    "RowFieldSlot": {
+    "Span": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/definitions/StyleRole"
+        },
+        "slot": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "v0.3: an optional theme-slot name the host resolves against its own token\nvocabulary (`chrome::S` slots). When absent — or naming a slot this host\ndoes not know — the span renders with its [`StyleRole`] instead, so an\nolder host ignores it and an older plugin never sends it. Untrusted\ndisplay data: the host resolves the name; it is never a host action."
+        }
+      },
+      "required": [
+        "text",
+        "role"
+      ]
+    },
+    "StyleRole": {
+      "type": "string",
       "enum": [
-        "detail",
-        "badge"
-      ],
-      "type": "string"
+        "Default",
+        "Accent",
+        "Warning",
+        "Error",
+        "Faint"
+      ]
     },
     "RowRole": {
-      "description": "The visual role a plugin may assign to a worktree row field.",
+      "type": "string",
       "enum": [
         "Accent",
         "Dim",
@@ -1656,776 +594,471 @@
         "Bad",
         "Unknown"
       ],
-      "type": "string"
+      "description": "The visual role a plugin may assign to a worktree row field."
     },
     "RowUpdate": {
-      "description": "One row-field value carried by an `update` notification.",
+      "type": "object",
       "properties": {
+        "worktree": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
         "role": {
           "$ref": "#/definitions/RowRole"
         },
-        "text": {
-          "type": "string"
-        },
         "ttl_secs": {
-          "description": "API 0.6: drop the value this many seconds after the host admitted it (`1..=MAX_ROW_TTL_SECS`). Absent: the value persists until replaced.",
-          "format": "uint32",
-          "minimum": 0.0,
           "type": [
             "integer",
             "null"
-          ]
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "API 0.6: drop the value this many seconds after the host admitted it\n(`1..=MAX_ROW_TTL_SECS`). Absent: the value persists until replaced."
         },
         "until_scan": {
-          "description": "API 0.6: drop the value on this worktree's next changed [`WORKTREE_SCANNED_EVENT`], whether or not the plugin subscribed to it.",
-          "type": "boolean"
-        },
-        "worktree": {
-          "type": "string"
+          "type": "boolean",
+          "description": "API 0.6: drop the value on this worktree's next changed\n[`WORKTREE_SCANNED_EVENT`], whether or not the plugin subscribed to it."
         }
       },
       "required": [
-        "role",
+        "worktree",
         "text",
-        "worktree"
+        "role"
       ],
-      "type": "object"
+      "description": "One row-field value carried by an `update` notification."
     },
-    "RpcError": {
+    "WorktreeFieldCaps": {
+      "type": "object",
       "properties": {
-        "code": {
-          "$ref": "#/definitions/RpcErrorCode"
-        },
-        "data": true,
-        "message": {
+        "field": {
           "type": "string"
-        }
-      },
-      "required": [
-        "code",
-        "message"
-      ],
-      "type": "object"
-    },
-    "RpcErrorCode": {
-      "description": "Why a request failed, in a vocabulary both directions share. Provider plugins map these onto the seam's [`ErrorClass`](crate::seam::ErrorClass) (`unsupported` ⇒ the same value a defaulted optional op returns).",
-      "enum": [
-        "unsupported",
-        "not_found",
-        "denied",
-        "auth",
-        "rate_limited",
-        "timeout",
-        "invalid",
-        "other"
-      ],
-      "type": "string"
-    },
-    "RpcMessage": {
-      "description": "JSON-RPC projection",
-      "properties": {
-        "id": {
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": [
-            "integer",
-            "null"
+        },
+        "slot": {
+          "default": "detail",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RowFieldSlot"
+            }
           ]
-        },
-        "method": {
-          "type": "string"
-        },
-        "params": {
-          "default": null,
-          "description": "Defaulted so a verb that carries no arguments can be written as a bare `{\"method\":\"...\"}` — a plugin author shouldn't have to type `\"params\":{}`."
         }
       },
       "required": [
-        "method"
+        "field"
       ],
-      "type": "object"
+      "description": "The manifest capability payload for a `WorktreeField` contribution."
     },
-    "RpcResponse": {
-      "description": "A reply to an `id`-bearing [`RpcMessage`], either direction. Exactly one of `result` / `error` is set.",
+    "RowFieldSlot": {
+      "type": "string",
+      "enum": [
+        "detail",
+        "badge"
+      ]
+    },
+    "AppView": {
+      "type": "object",
       "properties": {
-        "error": {
-          "anyOf": [
+        "state_scope": {
+          "type": "string",
+          "description": "Plugin-defined namespace for state attached to this view; at most 256 bytes.",
+          "default": ""
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Plugin-chosen view revision, used to identify the displayed snapshot."
+        },
+        "root": {
+          "description": "Root of the rendered widget tree.",
+          "allOf": [
             {
-              "$ref": "#/definitions/RpcError"
-            },
-            {
-              "type": "null"
+              "$ref": "#/definitions/Widget"
             }
           ]
         },
-        "id": {
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "result": true
-      },
-      "required": [
-        "id"
-      ],
-      "type": "object"
-    },
-    "Scope": {
-      "description": "One capability a control-API token can hold.\n\n`Git` deliberately does **not** imply `Write` (a phone that can commit must not be able to type into a terminal) and vice versa; `Exec` is a third such independent silo (a client that can trigger pre-declared launches need not be able to type into terminals, and vice versa). All three imply `Read`. `Admin` implies everything. `MergeAdd` is deliberately narrower than the usual implication lattice: it does not imply `Read`.",
-      "oneOf": [
-        {
-          "description": "List sessions/worktrees/leases, snapshots, the event feed.",
-          "enum": [
-            "read"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Send terminal input, resize/split/record/kill sessions, open worktrees, and mutate issues, dispatches and notifications. (There is no browser surface in v1.)",
-          "enum": [
-            "write"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Stage/commit through the GitBackend seam.",
-          "enum": [
-            "git"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Enqueue one registered remote worktree on its owning host. This is a deliberately single-verb grant used by provisioned environments; it cannot stage, commit, list queues, or clear queues.",
-          "enum": [
-            "merge_add"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Launch a pre-declared `[[presets]]` shape into a workspace (`open --preset`). Runs configured commands — its own tier so an `open`/`write` token cannot execute launches, and vice versa.",
-          "enum": [
-            "exec"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Pairing management, daemon shutdown.",
-          "enum": [
-            "admin"
-          ],
-          "type": "string"
-        }
-      ]
-    },
-    "Selection": {
-      "description": "Current selected item identities in a list, table, or tree.",
-      "properties": {
-        "current": {
-          "description": "Current item identity, when the widget has a current item.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "items": {
-          "description": "Selected item identities.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "widget": {
-          "description": "Identity of the widget whose selection changed.",
-          "type": "string"
+        "status": {
+          "type": "string",
+          "description": "Optional status-line text displayed with the view.",
+          "default": ""
         }
       },
       "required": [
-        "items",
-        "widget"
+        "revision",
+        "root"
       ],
-      "type": "object"
-    },
-    "Span": {
-      "properties": {
-        "role": {
-          "$ref": "#/definitions/StyleRole"
-        },
-        "slot": {
-          "description": "v0.3: an optional theme-slot name the host resolves against its own token vocabulary (`chrome::S` slots). When absent — or naming a slot this host does not know — the span renders with its [`StyleRole`] instead, so an older host ignores it and an older plugin never sends it. Untrusted display data: the host resolves the name; it is never a host action.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "text": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "role",
-        "text"
-      ],
-      "type": "object"
-    },
-    "SplitChild": {
-      "description": "A child of a `Widget::WeightedSplit`. `weight` sets its share of the space and `min_size` its minimum size.",
-      "properties": {
-        "min_size": {
-          "description": "Minimum size requested for the child.",
-          "format": "uint16",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "weight": {
-          "description": "Relative share of available space; interpretation is renderer-defined.",
-          "format": "uint16",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "widget": {
-          "$ref": "#/definitions/Widget",
-          "description": "Child widget."
-        }
-      },
-      "required": [
-        "min_size",
-        "weight",
-        "widget"
-      ],
-      "type": "object"
-    },
-    "StyleRole": {
-      "enum": [
-        "Default",
-        "Accent",
-        "Warning",
-        "Error",
-        "Faint"
-      ],
-      "type": "string"
-    },
-    "Submission": {
-      "description": "Values accepted from a form submission.",
-      "properties": {
-        "binding": {
-          "$ref": "#/definitions/InteractionBinding",
-          "default": {
-            "target": {}
-          },
-          "description": "Routing target and optional precondition for submission."
-        },
-        "draft_version": {
-          "description": "Version of the submitted draft.",
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "instance": {
-          "description": "Identity distinguishing this instance of the form.",
-          "type": "string"
-        },
-        "values": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "description": "Submitted values keyed by field identity.",
-          "type": "object"
-        },
-        "widget": {
-          "description": "Identity of the form widget.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "draft_version",
-        "instance",
-        "values",
-        "widget"
-      ],
-      "type": "object"
-    },
-    "TableColumn": {
-      "description": "A column of a `Widget::Table`. `sortable` marks whether the user may sort by it.",
-      "properties": {
-        "id": {
-          "description": "Stable column identity, used by sort events.",
-          "type": "string"
-        },
-        "label": {
-          "description": "User-facing column label.",
-          "type": "string"
-        },
-        "sortable": {
-          "default": false,
-          "description": "The user can sort the table by this column.",
-          "type": "boolean"
-        },
-        "width": {
-          "description": "Optional requested column width.",
-          "format": "uint16",
-          "minimum": 0.0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "id",
-        "label"
-      ],
-      "type": "object"
-    },
-    "TableRow": {
-      "description": "A row of a `Widget::Table`. `cells` holds the cell text in column order.",
-      "properties": {
-        "binding": {
-          "$ref": "#/definitions/InteractionBinding",
-          "default": {
-            "target": {}
-          },
-          "description": "Routing target and optional precondition for row activation."
-        },
-        "cells": {
-          "description": "Cell text in the same order as the table's columns.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "disabled": {
-          "default": false,
-          "description": "Whether the row is unavailable for selection or activation.",
-          "type": "boolean"
-        },
-        "id": {
-          "description": "Stable row identity used in selection and interaction events.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "cells",
-        "id"
-      ],
-      "type": "object"
-    },
-    "TreeItem": {
-      "description": "A node of a `Widget::Tree`. `parent` is the id of the parent node, or `None` at the top level.",
-      "properties": {
-        "binding": {
-          "$ref": "#/definitions/InteractionBinding",
-          "default": {
-            "target": {}
-          },
-          "description": "Routing target and optional precondition for node activation."
-        },
-        "disabled": {
-          "default": false,
-          "description": "Whether the node is unavailable for selection or activation.",
-          "type": "boolean"
-        },
-        "expanded": {
-          "default": false,
-          "description": "Whether this node's children are initially shown.",
-          "type": "boolean"
-        },
-        "id": {
-          "description": "Stable node identity used in selection and interaction events.",
-          "type": "string"
-        },
-        "label": {
-          "description": "User-facing node label.",
-          "type": "string"
-        },
-        "parent": {
-          "description": "Parent node identity, or `None` for a root node.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "id",
-        "label"
-      ],
-      "type": "object"
-    },
-    "View": {
-      "properties": {
-        "rows": {
-          "description": "v0.3: optional multi-row content (rows of spans). Empty means \"single line\" and the wire bytes are identical to v0.2 (skipped when empty), so an older host ignores it and an older plugin never sends it.",
-          "items": {
-            "items": {
-              "$ref": "#/definitions/Span"
-            },
-            "type": "array"
-          },
-          "type": "array"
-        },
-        "spans": {
-          "description": "The single-line content — the v0.2 compat path an older plugin keeps using. When [`View::rows`] is non-empty it is the effective content and this is the first row (or empty for a pure multi-row view).",
-          "items": {
-            "$ref": "#/definitions/Span"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "spans"
-      ],
-      "type": "object"
+      "description": "A complete app view sent by a plugin: one widget tree plus a status line.\n\n`revision` is a plugin-chosen counter for this view. `state_scope` names the\nstate the view belongs to; it is capped at 256 bytes and must not contain\ncontrol characters. Call `validate` before rendering a view from a plugin."
     },
     "Widget": {
-      "description": "One node of an app view's widget tree, tagged by `kind` on the wire.\n\nEvery variant carries an `id` that must be unique within the view; see `AppView::validate`. `Split` and `WeightedSplit` hold child widgets; use `child_widgets` to walk both kinds.",
       "oneOf": [
         {
-          "description": "A split of child widgets without explicit per-child size constraints.",
+          "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "split"
+            },
+            "id": {
+              "type": "string",
+              "description": "Stable widget identity within the view."
+            },
             "children": {
-              "description": "Child widgets, in display order.",
+              "type": "array",
               "items": {
                 "$ref": "#/definitions/Widget"
               },
-              "type": "array"
-            },
-            "id": {
-              "description": "Stable widget identity within the view.",
-              "type": "string"
-            },
-            "kind": {
-              "enum": [
-                "split"
-              ],
-              "type": "string"
+              "description": "Child widgets, in display order."
             },
             "vertical": {
-              "default": false,
+              "type": "boolean",
               "description": "Whether the children are arranged vertically rather than horizontally.",
-              "type": "boolean"
+              "default": false
             }
           },
           "required": [
-            "children",
+            "kind",
             "id",
-            "kind"
+            "children"
           ],
-          "type": "object"
+          "description": "A split of child widgets without explicit per-child size constraints."
         },
         {
-          "description": "A list of labeled items.",
+          "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "list"
+            },
             "id": {
-              "description": "Stable widget identity within the view.",
-              "type": "string"
+              "type": "string",
+              "description": "Stable widget identity within the view."
+            },
+            "title": {
+              "type": "string",
+              "description": "Optional title displayed above the list."
             },
             "items": {
-              "description": "List entries in display order.",
+              "type": "array",
               "items": {
                 "$ref": "#/definitions/Item"
               },
-              "type": "array"
-            },
-            "kind": {
-              "enum": [
-                "list"
-              ],
-              "type": "string"
-            },
-            "title": {
-              "description": "Optional title displayed above the list.",
-              "type": "string"
+              "description": "List entries in display order."
             }
           },
           "required": [
-            "id",
-            "items",
             "kind",
-            "title"
+            "id",
+            "title",
+            "items"
           ],
-          "type": "object"
+          "description": "A list of labeled items."
         },
         {
-          "description": "Read-only text content.",
+          "type": "object",
           "properties": {
-            "id": {
-              "description": "Stable widget identity within the view.",
-              "type": "string"
-            },
             "kind": {
-              "enum": [
-                "text"
-              ],
-              "type": "string"
+              "type": "string",
+              "const": "text"
+            },
+            "id": {
+              "type": "string",
+              "description": "Stable widget identity within the view."
+            },
+            "title": {
+              "type": "string",
+              "description": "Optional title displayed above the text."
             },
             "text": {
-              "description": "Text displayed by the widget.",
-              "type": "string"
-            },
-            "title": {
-              "description": "Optional title displayed above the text.",
-              "type": "string"
+              "type": "string",
+              "description": "Text displayed by the widget."
             }
           },
           "required": [
-            "id",
             "kind",
-            "text",
-            "title"
+            "id",
+            "title",
+            "text"
           ],
-          "type": "object"
+          "description": "Read-only text content."
         },
         {
-          "description": "A form that submits values through its configured binding.",
+          "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "form"
+            },
+            "id": {
+              "type": "string",
+              "description": "Stable widget identity within the view."
+            },
+            "instance": {
+              "type": "string",
+              "description": "Optional identity for distinguishing repeated form instances.",
+              "default": ""
+            },
             "binding": {
-              "$ref": "#/definitions/InteractionBinding",
               "default": {
                 "target": {}
               },
-              "description": "Routing target and optional precondition for form events."
+              "description": "Routing target and optional precondition for form events.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/InteractionBinding"
+                }
+              ]
+            },
+            "title": {
+              "type": "string",
+              "description": "Form title."
             },
             "fields": {
-              "description": "Form inputs in display order.",
+              "type": "array",
               "items": {
                 "$ref": "#/definitions/Field"
               },
-              "type": "array"
-            },
-            "id": {
-              "description": "Stable widget identity within the view.",
-              "type": "string"
-            },
-            "instance": {
-              "default": "",
-              "description": "Optional identity for distinguishing repeated form instances.",
-              "type": "string"
-            },
-            "kind": {
-              "enum": [
-                "form"
-              ],
-              "type": "string"
+              "description": "Form inputs in display order."
             },
             "submit": {
-              "description": "Label for the form's submit action.",
-              "type": "string"
-            },
-            "title": {
-              "description": "Form title.",
-              "type": "string"
+              "type": "string",
+              "description": "Label for the form's submit action."
             }
           },
           "required": [
-            "fields",
-            "id",
             "kind",
-            "submit",
-            "title"
+            "id",
+            "title",
+            "fields",
+            "submit"
           ],
-          "type": "object"
+          "description": "A form that submits values through its configured binding."
         },
         {
-          "description": "A group of actions offered by the widget.",
+          "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "actions"
+            },
+            "id": {
+              "type": "string",
+              "description": "Stable widget identity within the view."
+            },
             "actions": {
-              "description": "Available actions in display order.",
+              "type": "array",
               "items": {
                 "$ref": "#/definitions/Action"
               },
-              "type": "array"
-            },
-            "id": {
-              "description": "Stable widget identity within the view.",
-              "type": "string"
-            },
-            "kind": {
-              "enum": [
-                "actions"
-              ],
-              "type": "string"
+              "description": "Available actions in display order."
             }
           },
           "required": [
-            "actions",
+            "kind",
             "id",
-            "kind"
+            "actions"
           ],
-          "type": "object"
+          "description": "A group of actions offered by the widget."
         },
         {
-          "description": "A confirmation prompt that emits an activation event when accepted.",
+          "type": "object",
           "properties": {
-            "accept": {
-              "description": "Label for the accept action.",
-              "type": "string"
+            "kind": {
+              "type": "string",
+              "const": "confirm"
+            },
+            "id": {
+              "type": "string",
+              "description": "Stable widget identity within the view."
             },
             "binding": {
-              "$ref": "#/definitions/InteractionBinding",
               "default": {
                 "target": {}
               },
-              "description": "Routing target and optional precondition for confirmation events."
-            },
-            "id": {
-              "description": "Stable widget identity within the view.",
-              "type": "string"
-            },
-            "kind": {
-              "enum": [
-                "confirm"
-              ],
-              "type": "string"
+              "description": "Routing target and optional precondition for confirmation events.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/InteractionBinding"
+                }
+              ]
             },
             "message": {
-              "description": "Confirmation message.",
-              "type": "string"
+              "type": "string",
+              "description": "Confirmation message."
+            },
+            "accept": {
+              "type": "string",
+              "description": "Label for the accept action."
             }
           },
           "required": [
-            "accept",
-            "id",
             "kind",
-            "message"
+            "id",
+            "message",
+            "accept"
           ],
-          "type": "object"
+          "description": "A confirmation prompt that emits an activation event when accepted."
         },
         {
-          "description": "A split whose children specify relative weights and minimum sizes.",
+          "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "weighted_split"
+            },
+            "id": {
+              "type": "string",
+              "description": "Stable widget identity within the view."
+            },
             "children": {
-              "description": "Child widgets with layout constraints, in display order.",
+              "type": "array",
               "items": {
                 "$ref": "#/definitions/SplitChild"
               },
-              "type": "array"
-            },
-            "id": {
-              "description": "Stable widget identity within the view.",
-              "type": "string"
-            },
-            "kind": {
-              "enum": [
-                "weighted_split"
-              ],
-              "type": "string"
+              "description": "Child widgets with layout constraints, in display order."
             },
             "vertical": {
-              "default": false,
+              "type": "boolean",
               "description": "Whether the children are arranged vertically rather than horizontally.",
-              "type": "boolean"
+              "default": false
             }
           },
           "required": [
-            "children",
+            "kind",
             "id",
-            "kind"
+            "children"
           ],
-          "type": "object"
+          "description": "A split whose children specify relative weights and minimum sizes."
         },
         {
-          "description": "Tabular data with optional selection and row actions.",
+          "type": "object",
           "properties": {
-            "actions": {
-              "default": [],
-              "description": "Actions available for the table.",
-              "items": {
-                "$ref": "#/definitions/Action"
-              },
-              "type": "array"
+            "kind": {
+              "type": "string",
+              "const": "table"
+            },
+            "id": {
+              "type": "string",
+              "description": "Stable widget identity within the view."
+            },
+            "title": {
+              "type": "string",
+              "description": "Optional title displayed above the table."
             },
             "columns": {
-              "description": "Columns in the order used by each row's `cells`.",
+              "type": "array",
               "items": {
                 "$ref": "#/definitions/TableColumn"
               },
-              "type": "array"
-            },
-            "id": {
-              "description": "Stable widget identity within the view.",
-              "type": "string"
-            },
-            "kind": {
-              "enum": [
-                "table"
-              ],
-              "type": "string"
-            },
-            "multiple": {
-              "default": false,
-              "description": "Whether the user may select multiple rows.",
-              "type": "boolean"
+              "description": "Columns in the order used by each row's `cells`."
             },
             "rows": {
-              "description": "Table rows in display order.",
+              "type": "array",
               "items": {
                 "$ref": "#/definitions/TableRow"
               },
-              "type": "array"
+              "description": "Table rows in display order."
             },
-            "title": {
-              "description": "Optional title displayed above the table.",
-              "type": "string"
-            }
-          },
-          "required": [
-            "columns",
-            "id",
-            "kind",
-            "rows",
-            "title"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Hierarchical items with optional selection and node actions.",
-          "properties": {
+            "multiple": {
+              "type": "boolean",
+              "description": "Whether the user may select multiple rows.",
+              "default": false
+            },
             "actions": {
-              "default": [],
-              "description": "Actions available for the tree.",
+              "type": "array",
               "items": {
                 "$ref": "#/definitions/Action"
               },
-              "type": "array"
-            },
-            "id": {
-              "description": "Stable widget identity within the view.",
-              "type": "string"
-            },
-            "items": {
-              "description": "Tree nodes; each node names its parent by identity.",
-              "items": {
-                "$ref": "#/definitions/TreeItem"
-              },
-              "type": "array"
-            },
-            "kind": {
-              "enum": [
-                "tree"
-              ],
-              "type": "string"
-            },
-            "multiple": {
-              "default": false,
-              "description": "Whether the user may select multiple nodes.",
-              "type": "boolean"
-            },
-            "title": {
-              "description": "Optional title displayed above the tree.",
-              "type": "string"
+              "description": "Actions available for the table.",
+              "default": []
             }
           },
           "required": [
-            "id",
-            "items",
             "kind",
-            "title"
+            "id",
+            "title",
+            "columns",
+            "rows"
           ],
-          "type": "object"
+          "description": "Tabular data with optional selection and row actions."
         },
         {
-          "description": "Progress information with an optional cancellation action.",
+          "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "tree"
+            },
+            "id": {
+              "type": "string",
+              "description": "Stable widget identity within the view."
+            },
+            "title": {
+              "type": "string",
+              "description": "Optional title displayed above the tree."
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/TreeItem"
+              },
+              "description": "Tree nodes; each node names its parent by identity."
+            },
+            "multiple": {
+              "type": "boolean",
+              "description": "Whether the user may select multiple nodes.",
+              "default": false
+            },
+            "actions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/Action"
+              },
+              "description": "Actions available for the tree.",
+              "default": []
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "title",
+            "items"
+          ],
+          "description": "Hierarchical items with optional selection and node actions."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "progress"
+            },
+            "id": {
+              "type": "string",
+              "description": "Stable widget identity within the view."
+            },
+            "label": {
+              "type": "string",
+              "description": "Text describing the operation."
+            },
+            "current": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0,
+              "description": "Completed work, if known."
+            },
+            "total": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0,
+              "description": "Total work, if known."
+            },
             "cancel": {
               "anyOf": [
                 {
@@ -2436,285 +1069,1475 @@
                 }
               ],
               "description": "Optional cancellation action."
-            },
-            "current": {
-              "description": "Completed work, if known.",
-              "format": "uint64",
-              "minimum": 0.0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "id": {
-              "description": "Stable widget identity within the view.",
-              "type": "string"
-            },
-            "kind": {
-              "enum": [
-                "progress"
-              ],
-              "type": "string"
-            },
-            "label": {
-              "description": "Text describing the operation.",
-              "type": "string"
-            },
-            "total": {
-              "description": "Total work, if known.",
-              "format": "uint64",
-              "minimum": 0.0,
-              "type": [
-                "integer",
-                "null"
-              ]
             }
           },
           "required": [
-            "id",
             "kind",
+            "id",
             "label"
           ],
-          "type": "object"
+          "description": "Progress information with an optional cancellation action."
         },
         {
-          "description": "A status message with a semantic state and optional actions.",
+          "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "presentation"
+            },
+            "id": {
+              "type": "string",
+              "description": "Stable widget identity within the view."
+            },
+            "title": {
+              "type": "string",
+              "description": "Optional title displayed above the message."
+            },
+            "message": {
+              "type": "string",
+              "description": "Message text."
+            },
+            "state": {
+              "description": "Semantic state associated with the message.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/PresentationState"
+                }
+              ]
+            },
             "actions": {
-              "default": [],
-              "description": "Actions available with the message.",
+              "type": "array",
               "items": {
                 "$ref": "#/definitions/Action"
               },
-              "type": "array"
-            },
-            "id": {
-              "description": "Stable widget identity within the view.",
-              "type": "string"
-            },
-            "kind": {
-              "enum": [
-                "presentation"
-              ],
-              "type": "string"
-            },
-            "message": {
-              "description": "Message text.",
-              "type": "string"
-            },
-            "state": {
-              "$ref": "#/definitions/PresentationState",
-              "description": "Semantic state associated with the message."
-            },
-            "title": {
-              "description": "Optional title displayed above the message.",
-              "type": "string"
+              "description": "Actions available with the message.",
+              "default": []
             }
           },
           "required": [
-            "id",
             "kind",
+            "id",
+            "title",
             "message",
-            "state",
-            "title"
+            "state"
           ],
-          "type": "object"
+          "description": "A status message with a semantic state and optional actions."
         },
         {
-          "description": "A fixed-size grid of positioned cells.",
+          "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "grid"
+            },
+            "id": {
+              "type": "string",
+              "description": "Stable widget identity within the view."
+            },
+            "width": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0,
+              "maximum": 65535,
+              "description": "Grid width in cells."
+            },
+            "height": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0,
+              "maximum": 65535,
+              "description": "Grid height in cells."
+            },
             "cells": {
-              "description": "Cells placed in the grid.",
+              "type": "array",
               "items": {
                 "$ref": "#/definitions/GridCell"
               },
-              "type": "array"
+              "description": "Cells placed in the grid."
             },
             "cursor": {
-              "description": "Optional cursor position as `(x, y)`.",
-              "items": [
-                {
-                  "format": "uint16",
-                  "minimum": 0.0,
-                  "type": "integer"
-                },
-                {
-                  "format": "uint16",
-                  "minimum": 0.0,
-                  "type": "integer"
-                }
-              ],
-              "maxItems": 2,
-              "minItems": 2,
               "type": [
                 "array",
                 "null"
-              ]
-            },
-            "height": {
-              "description": "Grid height in cells.",
-              "format": "uint16",
-              "minimum": 0.0,
-              "type": "integer"
-            },
-            "id": {
-              "description": "Stable widget identity within the view.",
-              "type": "string"
-            },
-            "kind": {
-              "enum": [
-                "grid"
               ],
-              "type": "string"
-            },
-            "width": {
-              "description": "Grid width in cells.",
-              "format": "uint16",
-              "minimum": 0.0,
-              "type": "integer"
+              "description": "Optional cursor position as `(x, y)`.",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": [
+                {
+                  "type": "integer",
+                  "format": "uint16",
+                  "minimum": 0,
+                  "maximum": 65535
+                },
+                {
+                  "type": "integer",
+                  "format": "uint16",
+                  "minimum": 0,
+                  "maximum": 65535
+                }
+              ]
             }
           },
           "required": [
-            "cells",
-            "height",
-            "id",
             "kind",
-            "width"
+            "id",
+            "width",
+            "height",
+            "cells"
           ],
-          "type": "object"
+          "description": "A fixed-size grid of positioned cells."
         }
-      ]
+      ],
+      "description": "One node of an app view's widget tree, tagged by `kind` on the wire.\n\nEvery variant carries an `id` that must be unique within the view; see\n`AppView::validate`. `Split` and `WeightedSplit` hold child widgets; use\n`child_widgets` to walk both kinds."
     },
-    "WorktreeFieldCaps": {
-      "description": "The manifest capability payload for a `WorktreeField` contribution.",
+    "Item": {
+      "type": "object",
       "properties": {
-        "field": {
-          "type": "string"
+        "id": {
+          "type": "string",
+          "description": "Stable item identity within the widget."
         },
-        "slot": {
-          "$ref": "#/definitions/RowFieldSlot",
-          "default": "detail"
+        "label": {
+          "type": "string",
+          "description": "Text displayed for the item."
+        },
+        "depth": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "Indentation level, with zero at the top level.",
+          "default": 0
         }
       },
       "required": [
-        "field"
+        "id",
+        "label"
       ],
-      "type": "object"
-    }
-  },
-  "properties": {
+      "description": "One row of a `Widget::List`. `depth` is the indentation level (0 for top level)."
+    },
+    "InteractionBinding": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "String-valued routing parameters supplied with the interaction.",
+          "default": {}
+        },
+        "precondition": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional plugin-defined condition that must still hold for the interaction."
+        }
+      },
+      "description": "Routing metadata attached to an interaction. The host interprets `target`\nand checks `precondition` according to the receiving plugin's contract."
+    },
+    "Field": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "default": "text",
+          "description": "Controls the input widget used to edit this field.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/FieldKind"
+            }
+          ]
+        },
+        "required": {
+          "type": "boolean",
+          "description": "Whether the form requires a value for this field.",
+          "default": false
+        },
+        "read_only": {
+          "type": "boolean",
+          "description": "Whether the field's current value can be edited.",
+          "default": false
+        },
+        "disabled": {
+          "type": "boolean",
+          "description": "Whether the field is currently unavailable for editing.",
+          "default": false
+        },
+        "helper": {
+          "type": "string",
+          "description": "Supporting text displayed with the field.",
+          "default": ""
+        },
+        "error": {
+          "type": "string",
+          "description": "Validation message displayed with the field.",
+          "default": ""
+        },
+        "id": {
+          "type": "string",
+          "description": "Stable field identity used in form submissions."
+        },
+        "label": {
+          "type": "string",
+          "description": "User-facing field label."
+        },
+        "value": {
+          "type": "string",
+          "description": "Current field contents.",
+          "default": ""
+        },
+        "multiline": {
+          "type": "boolean",
+          "description": "Whether a text field accepts multiple lines.",
+          "default": false
+        },
+        "choices": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ChoiceOption"
+          },
+          "description": "Choices offered when `kind` is `Choice`."
+        }
+      },
+      "required": [
+        "id",
+        "label"
+      ],
+      "description": "One input of a `Widget::Form`. `value` holds the current content; `error` and\n`helper` are display text. `choices` lists the options offered to the user."
+    },
+    "FieldKind": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "text",
+          "description": "Single-line text input; also the default for omitted wire values."
+        },
+        {
+          "type": "string",
+          "const": "choice",
+          "description": "Selection from the field's choice options."
+        },
+        {
+          "type": "string",
+          "const": "toggle",
+          "description": "Boolean toggle."
+        },
+        {
+          "type": "string",
+          "const": "integer",
+          "description": "Integer input."
+        },
+        {
+          "type": "string",
+          "const": "date",
+          "description": "Date input."
+        },
+        {
+          "type": "string",
+          "const": "date_time",
+          "description": "Date and time input."
+        }
+      ],
+      "description": "The input type of a form `Field`. `Text` is the default."
+    },
+    "ChoiceOption": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Stable choice identity used for routing."
+        },
+        "label": {
+          "type": "string",
+          "description": "User-facing choice label."
+        },
+        "value": {
+          "type": "string",
+          "description": "Raw form value; routing identity remains separate from stored content.",
+          "default": ""
+        },
+        "disabled": {
+          "type": "boolean",
+          "description": "The choice is shown but cannot be selected.",
+          "default": false
+        }
+      },
+      "required": [
+        "id",
+        "label"
+      ],
+      "description": "One option of a choice field. `value` is the raw form value; `id` is the routing identity."
+    },
+    "Action": {
+      "type": "object",
+      "properties": {
+        "binding": {
+          "default": {
+            "target": {}
+          },
+          "description": "Routing target and optional precondition for the resulting event.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/InteractionBinding"
+            }
+          ]
+        },
+        "disabled": {
+          "type": "boolean",
+          "description": "Whether the action is unavailable for selection.",
+          "default": false
+        },
+        "disabled_reason": {
+          "type": "string",
+          "description": "Displayed explanation when the action is disabled.",
+          "default": ""
+        },
+        "id": {
+          "type": "string",
+          "description": "Stable action identity within the widget."
+        },
+        "label": {
+          "type": "string",
+          "description": "User-facing action label."
+        }
+      },
+      "required": [
+        "id",
+        "label"
+      ],
+      "description": "A command offered to the user, identified by `id`. `binding` gives the routing\ntarget and optional precondition for the event it produces. `disabled_reason`\nexplains why `disabled` is set."
+    },
+    "SplitChild": {
+      "type": "object",
+      "properties": {
+        "widget": {
+          "description": "Child widget.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Widget"
+            }
+          ]
+        },
+        "weight": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "Relative share of available space; interpretation is renderer-defined."
+        },
+        "min_size": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "Minimum size requested for the child."
+        }
+      },
+      "required": [
+        "widget",
+        "weight",
+        "min_size"
+      ],
+      "description": "A child of a `Widget::WeightedSplit`. `weight` sets its share of the space\nand `min_size` its minimum size."
+    },
+    "TableColumn": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Stable column identity, used by sort events."
+        },
+        "label": {
+          "type": "string",
+          "description": "User-facing column label."
+        },
+        "width": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "Optional requested column width."
+        },
+        "sortable": {
+          "type": "boolean",
+          "description": "The user can sort the table by this column.",
+          "default": false
+        }
+      },
+      "required": [
+        "id",
+        "label"
+      ],
+      "description": "A column of a `Widget::Table`. `sortable` marks whether the user may sort by it."
+    },
+    "TableRow": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Stable row identity used in selection and interaction events."
+        },
+        "cells": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Cell text in the same order as the table's columns."
+        },
+        "binding": {
+          "default": {
+            "target": {}
+          },
+          "description": "Routing target and optional precondition for row activation.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/InteractionBinding"
+            }
+          ]
+        },
+        "disabled": {
+          "type": "boolean",
+          "description": "Whether the row is unavailable for selection or activation.",
+          "default": false
+        }
+      },
+      "required": [
+        "id",
+        "cells"
+      ],
+      "description": "A row of a `Widget::Table`. `cells` holds the cell text in column order."
+    },
+    "TreeItem": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Stable node identity used in selection and interaction events."
+        },
+        "label": {
+          "type": "string",
+          "description": "User-facing node label."
+        },
+        "parent": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Parent node identity, or `None` for a root node."
+        },
+        "binding": {
+          "default": {
+            "target": {}
+          },
+          "description": "Routing target and optional precondition for node activation.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/InteractionBinding"
+            }
+          ]
+        },
+        "disabled": {
+          "type": "boolean",
+          "description": "Whether the node is unavailable for selection or activation.",
+          "default": false
+        },
+        "expanded": {
+          "type": "boolean",
+          "description": "Whether this node's children are initially shown.",
+          "default": false
+        }
+      },
+      "required": [
+        "id",
+        "label"
+      ],
+      "description": "A node of a `Widget::Tree`. `parent` is the id of the parent node, or `None` at the top level."
+    },
+    "PresentationState": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "loading",
+          "description": "The operation is in progress."
+        },
+        {
+          "type": "string",
+          "const": "empty",
+          "description": "The operation completed with no content."
+        },
+        {
+          "type": "string",
+          "const": "offline",
+          "description": "The source is unavailable."
+        },
+        {
+          "type": "string",
+          "const": "stale",
+          "description": "The content may be out of date."
+        },
+        {
+          "type": "string",
+          "const": "error",
+          "description": "The operation failed."
+        },
+        {
+          "type": "string",
+          "const": "ready",
+          "description": "The content is available and current."
+        }
+      ],
+      "description": "The state reported by a `Widget::Presentation`: loading, empty, offline, stale, error or ready."
+    },
+    "GridCell": {
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "Horizontal grid coordinate."
+        },
+        "y": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "Vertical grid coordinate."
+        },
+        "span": {
+          "description": "Display style for this cell.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Span"
+            }
+          ]
+        }
+      },
+      "required": [
+        "x",
+        "y",
+        "span"
+      ],
+      "description": "A cell of a `Widget::Grid` at position `x`, `y` with the given `span`."
+    },
+    "AppEventParams": {
+      "type": "object",
+      "properties": {
+        "surface": {
+          "type": "string",
+          "description": "Identity of the app surface receiving this event."
+        },
+        "session": {
+          "type": "string",
+          "description": "Host session associated with the event, or empty when not session-scoped.",
+          "default": ""
+        },
+        "state_scope": {
+          "type": "string",
+          "description": "State namespace associated with the displayed view.",
+          "default": ""
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Revision of the view that produced the event; this is not a mutation lock.",
+          "default": 0
+        },
+        "focus_ticket": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional focus correlation token."
+        }
+      },
+      "required": [
+        "surface"
+      ],
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "action"
+            },
+            "data": {
+              "$ref": "#/definitions/Interaction"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "description": "An action was selected."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "activate"
+            },
+            "data": {
+              "$ref": "#/definitions/Interaction"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "description": "A list, row, or tree item was activated."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "submit"
+            },
+            "data": {
+              "$ref": "#/definitions/Submission"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "description": "A form was submitted."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "cancel"
+            },
+            "data": {
+              "$ref": "#/definitions/FormIdentity"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "description": "Editing of a form instance was cancelled."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "change"
+            },
+            "data": {
+              "$ref": "#/definitions/FormEdit"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "description": "A form's draft values changed."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "select"
+            },
+            "data": {
+              "$ref": "#/definitions/Selection"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "description": "Selection changed in a list, table, or tree."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "key"
+            },
+            "data": {
+              "$ref": "#/definitions/KeyInput"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "description": "A key was pressed while the widget had input focus."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "paste"
+            },
+            "data": {
+              "type": "object",
+              "properties": {
+                "widget": {
+                  "description": "Target widget identity.",
+                  "type": "string"
+                },
+                "text": {
+                  "description": "Pasted text.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "widget",
+                "text"
+              ]
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "description": "Text was pasted into a widget."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "resize"
+            },
+            "data": {
+              "type": "object",
+              "properties": {
+                "widget": {
+                  "description": "Target widget identity.",
+                  "type": "string"
+                },
+                "width": {
+                  "description": "New width in cells.",
+                  "type": "integer",
+                  "format": "uint16",
+                  "minimum": 0,
+                  "maximum": 65535
+                },
+                "height": {
+                  "description": "New height in cells.",
+                  "type": "integer",
+                  "format": "uint16",
+                  "minimum": 0,
+                  "maximum": 65535
+                }
+              },
+              "required": [
+                "widget",
+                "width",
+                "height"
+              ]
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "description": "The widget's available dimensions changed."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "focus"
+            },
+            "data": {
+              "type": "object",
+              "properties": {
+                "focused": {
+                  "description": "Whether the surface now has focus.",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "focused"
+              ]
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "description": "Focus entered or left the app surface."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "visibility"
+            },
+            "data": {
+              "type": "object",
+              "properties": {
+                "visible": {
+                  "description": "Whether the surface is visible.",
+                  "type": "boolean"
+                },
+                "background": {
+                  "description": "Whether the surface remains mounted in the background.",
+                  "type": "boolean",
+                  "default": false
+                }
+              },
+              "required": [
+                "visible"
+              ]
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "description": "The app surface became visible or hidden."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "invoke"
+            },
+            "data": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "description": "Identity of the requested invocation.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id"
+              ]
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "description": "An app-defined invocation was requested."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "sort"
+            },
+            "data": {
+              "type": "object",
+              "properties": {
+                "widget": {
+                  "description": "Target table identity.",
+                  "type": "string"
+                },
+                "column": {
+                  "description": "Identity of the sorted column.",
+                  "type": "string"
+                },
+                "descending": {
+                  "description": "Whether sorting is descending.",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "widget",
+                "column",
+                "descending"
+              ]
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "description": "The user changed table sort order."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "closed"
+            }
+          },
+          "required": [
+            "event"
+          ],
+          "description": "The app surface was closed."
+        }
+      ],
+      "description": "Envelope for one event sent to a resident app plugin. Call `validate` before\ndispatch when constructing an event directly."
+    },
+    "Interaction": {
+      "type": "object",
+      "properties": {
+        "widget": {
+          "type": "string",
+          "description": "Identity of the widget receiving the interaction."
+        },
+        "id": {
+          "type": "string",
+          "description": "Stable action/row/node identity, never a display label."
+        },
+        "binding": {
+          "default": {
+            "target": {}
+          },
+          "description": "Routing target and optional precondition supplied by the view.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/InteractionBinding"
+            }
+          ]
+        }
+      },
+      "required": [
+        "widget",
+        "id"
+      ],
+      "description": "Identity of a selected action, row, or tree item."
+    },
+    "Submission": {
+      "type": "object",
+      "properties": {
+        "widget": {
+          "type": "string",
+          "description": "Identity of the form widget."
+        },
+        "instance": {
+          "type": "string",
+          "description": "Identity distinguishing this instance of the form."
+        },
+        "values": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Submitted values keyed by field identity."
+        },
+        "draft_version": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Version of the submitted draft."
+        },
+        "binding": {
+          "default": {
+            "target": {}
+          },
+          "description": "Routing target and optional precondition for submission.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/InteractionBinding"
+            }
+          ]
+        }
+      },
+      "required": [
+        "widget",
+        "instance",
+        "values",
+        "draft_version"
+      ],
+      "description": "Values accepted from a form submission."
+    },
+    "FormIdentity": {
+      "type": "object",
+      "properties": {
+        "widget": {
+          "type": "string",
+          "description": "Identity of the form widget."
+        },
+        "instance": {
+          "type": "string",
+          "description": "Identity distinguishing this instance of the form."
+        }
+      },
+      "required": [
+        "widget",
+        "instance"
+      ],
+      "description": "Identity of a form instance for submit, change, and cancel events."
+    },
+    "FormEdit": {
+      "type": "object",
+      "properties": {
+        "widget": {
+          "type": "string",
+          "description": "Identity of the form widget."
+        },
+        "instance": {
+          "type": "string",
+          "description": "Identity distinguishing this instance of the form."
+        },
+        "values": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Current draft values keyed by field identity."
+        },
+        "draft_version": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Version of the updated draft."
+        }
+      },
+      "required": [
+        "widget",
+        "instance",
+        "values",
+        "draft_version"
+      ],
+      "description": "Updated draft values from an in-progress form edit."
+    },
+    "Selection": {
+      "type": "object",
+      "properties": {
+        "widget": {
+          "type": "string",
+          "description": "Identity of the widget whose selection changed."
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Selected item identities."
+        },
+        "current": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Current item identity, when the widget has a current item."
+        }
+      },
+      "required": [
+        "widget",
+        "items"
+      ],
+      "description": "Current selected item identities in a list, table, or tree."
+    },
+    "KeyInput": {
+      "type": "object",
+      "properties": {
+        "widget": {
+          "type": "string",
+          "description": "Identity of the widget receiving the key."
+        },
+        "key": {
+          "description": "Pressed key.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/NamedKey"
+            }
+          ]
+        },
+        "modifiers": {
+          "default": {
+            "control": false,
+            "alt": false,
+            "shift": false,
+            "super_key": false
+          },
+          "description": "Modifier keys pressed with the key.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/KeyModifiers"
+            }
+          ]
+        }
+      },
+      "required": [
+        "widget",
+        "key"
+      ],
+      "description": "Key input delivered to a focused widget."
+    },
+    "NamedKey": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "const": "character"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "value"
+          ],
+          "description": "A character key, represented by its text."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "const": "enter"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "description": "Enter key."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "const": "escape"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "description": "Escape key."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "const": "tab"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "description": "Tab key."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "const": "back_tab"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "description": "Reverse tab key."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "const": "backspace"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "description": "Backspace key."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "const": "delete"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "description": "Delete key."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "const": "left"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "description": "Left arrow key."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "const": "right"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "description": "Right arrow key."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "const": "up"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "description": "Up arrow key."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "const": "down"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "description": "Down arrow key."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "const": "home"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "description": "Home key."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "const": "end"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "description": "End key."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "const": "page_up"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "description": "Page up key."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "const": "page_down"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "description": "Page down key."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "const": "function"
+            },
+            "value": {
+              "type": "integer",
+              "format": "uint8",
+              "minimum": 0,
+              "maximum": 255
+            }
+          },
+          "required": [
+            "name",
+            "value"
+          ],
+          "description": "Function key numbered from 1 through 35."
+        }
+      ],
+      "description": "A named key or textual key input."
+    },
+    "KeyModifiers": {
+      "type": "object",
+      "properties": {
+        "control": {
+          "type": "boolean",
+          "description": "Control modifier is pressed."
+        },
+        "alt": {
+          "type": "boolean",
+          "description": "Alt modifier is pressed."
+        },
+        "shift": {
+          "type": "boolean",
+          "description": "Shift modifier is pressed."
+        },
+        "super_key": {
+          "type": "boolean",
+          "description": "Super modifier is pressed."
+        }
+      },
+      "required": [
+        "control",
+        "alt",
+        "shift",
+        "super_key"
+      ],
+      "description": "Modifier keys held during a key event."
+    },
+    "AppEventResult": {
+      "type": "object",
+      "properties": {
+        "field_errors": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Field-specific validation errors keyed by field identity.",
+          "default": {}
+        },
+        "message": {
+          "type": "string",
+          "description": "Optional message displayed after local acceptance.",
+          "default": ""
+        }
+      },
+      "description": "Empty successful results acknowledge completed local acceptance. Field\nerrors preserve the caller's submitted snapshot and do not acknowledge a save."
+    },
     "Alert": {
-      "$ref": "#/definitions/Alert"
-    },
-    "CadenceHint": {
-      "$ref": "#/definitions/CadenceHint"
-    },
-    "Capability": {
-      "type": "string"
-    },
-    "Contribution": {
-      "$ref": "#/definitions/Contribution"
-    },
-    "Event": {
-      "$ref": "#/definitions/Event"
-    },
-    "EventKind": {
-      "$ref": "#/definitions/EventKind"
-    },
-    "ExtensionPoint": {
-      "$ref": "#/definitions/ExtensionPoint"
-    },
-    "Frame": {
-      "$ref": "#/definitions/Frame"
-    },
-    "HostVerb": {
-      "$ref": "#/definitions/HostVerb"
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "message"
+      ]
     },
     "IoRequest": {
-      "$ref": "#/definitions/IoRequest"
+      "type": "object",
+      "properties": {
+        "scheme": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "payload": true
+      },
+      "required": [
+        "scheme",
+        "target",
+        "payload"
+      ]
     },
     "IoResult": {
-      "$ref": "#/definitions/IoResult"
+      "type": "object",
+      "properties": {
+        "status": {
+          "$ref": "#/definitions/IoStatus"
+        },
+        "body": true
+      },
+      "required": [
+        "status"
+      ]
     },
     "IoStatus": {
-      "$ref": "#/definitions/IoStatus"
-    },
-    "PluginCallback": {
-      "$ref": "#/definitions/PluginCallback"
-    },
-    "PluginManifest": {
-      "$ref": "#/definitions/PluginManifest"
-    },
-    "PluginMode": {
-      "$ref": "#/definitions/PluginMode"
-    },
-    "PluginSpec": {
-      "$ref": "#/definitions/PluginSpec"
-    },
-    "RowFieldSlot": {
-      "$ref": "#/definitions/RowFieldSlot"
-    },
-    "RowRole": {
-      "$ref": "#/definitions/RowRole"
-    },
-    "RowUpdate": {
-      "$ref": "#/definitions/RowUpdate"
-    },
-    "RpcError": {
-      "$ref": "#/definitions/RpcError"
-    },
-    "RpcErrorCode": {
-      "$ref": "#/definitions/RpcErrorCode"
-    },
-    "RpcMessage": {
-      "$ref": "#/definitions/RpcMessage"
-    },
-    "RpcResponse": {
-      "$ref": "#/definitions/RpcResponse"
-    },
-    "Span": {
-      "$ref": "#/definitions/Span"
-    },
-    "StyleRole": {
-      "$ref": "#/definitions/StyleRole"
-    },
-    "View": {
-      "$ref": "#/definitions/View"
-    },
-    "WorktreeFieldCaps": {
-      "$ref": "#/definitions/WorktreeFieldCaps"
-    },
-    "thegn_core::plugin_app::AppEventParams": {
-      "$ref": "#/definitions/AppEventParams"
-    },
-    "thegn_core::plugin_app::AppEventResult": {
-      "$ref": "#/definitions/AppEventResult"
-    },
-    "thegn_core::plugin_app::AppView": {
-      "$ref": "#/definitions/AppView"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "Accepted"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "Rejected": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "Rejected"
+          ],
+          "additionalProperties": false
+        }
+      ]
     }
   },
   "x-thegn-api-version": "0.6.0",
+  "x-thegn-host-verbs": [
+    "register",
+    "subscribe",
+    "update",
+    "invalidate",
+    "io",
+    "notify",
+    "emit",
+    "state.get",
+    "state.set",
+    "host.value",
+    "host.call"
+  ],
   "x-thegn-extension-support": [
     {
-      "cadences": [
-        "on_demand"
-      ],
-      "callbacks": [
-        "activate",
-        "on_event",
-        "deactivate"
-      ],
       "extension_point": "WorktreeField",
-      "modes": [
-        "resident"
-      ],
-      "owner": "sidebar row fields",
-      "required_capability": "surface:rowfield",
       "since": "0.5.0",
-      "state": "wired"
-    },
-    {
+      "state": "wired",
+      "required_capability": "surface:rowfield",
+      "modes": [
+        "resident"
+      ],
       "cadences": [
         "on_demand"
       ],
@@ -2723,56 +2546,16 @@
         "on_event",
         "deactivate"
       ],
+      "owner": "sidebar row fields"
+    },
+    {
       "extension_point": "AppTab",
-      "modes": [
-        "resident"
-      ],
-      "owner": "plugin app runtime (dev channel)",
-      "required_capability": "surface:app",
       "since": "0.4.0",
-      "state": "wired"
-    },
-    {
-      "cadences": [
-        "on_demand",
-        "interval"
-      ],
-      "callbacks": [
-        "activate",
-        "render",
-        "deactivate"
-      ],
-      "extension_point": "StatusBarSegment",
+      "state": "wired",
+      "required_capability": "surface:app",
       "modes": [
-        "one_shot",
         "resident"
       ],
-      "owner": "general compositor statusbar runtime",
-      "required_capability": "surface:statusbar",
-      "since": "0.1.0",
-      "state": "wired"
-    },
-    {
-      "cadences": [],
-      "callbacks": [],
-      "extension_point": "PanelSection",
-      "modes": [],
-      "owner": "THE-108",
-      "required_capability": "surface:panel",
-      "since": "0.3.0",
-      "state": "reserved"
-    },
-    {
-      "cadences": [],
-      "callbacks": [],
-      "extension_point": "SidebarTab",
-      "modes": [],
-      "owner": "THE-107",
-      "required_capability": "surface:sidebar",
-      "since": "0.1.0",
-      "state": "reserved"
-    },
-    {
       "cadences": [
         "on_demand"
       ],
@@ -2781,17 +2564,17 @@
         "on_event",
         "deactivate"
       ],
-      "extension_point": "PaletteAction",
+      "owner": "plugin app runtime (dev channel)"
+    },
+    {
+      "extension_point": "StatusBarSegment",
+      "since": "0.1.0",
+      "state": "wired",
+      "required_capability": "surface:statusbar",
       "modes": [
         "one_shot",
         "resident"
       ],
-      "owner": "general compositor palette runtime",
-      "required_capability": "surface:palette",
-      "since": "0.1.0",
-      "state": "wired"
-    },
-    {
       "cadences": [
         "on_demand",
         "interval"
@@ -2801,67 +2584,125 @@
         "render",
         "deactivate"
       ],
-      "extension_point": "NotificationSource",
+      "owner": "general compositor statusbar runtime"
+    },
+    {
+      "extension_point": "PanelSection",
+      "since": "0.3.0",
+      "state": "reserved",
+      "required_capability": "surface:panel",
+      "modes": [],
+      "cadences": [],
+      "callbacks": [],
+      "owner": "THE-108"
+    },
+    {
+      "extension_point": "SidebarTab",
+      "since": "0.1.0",
+      "state": "reserved",
+      "required_capability": "surface:sidebar",
+      "modes": [],
+      "cadences": [],
+      "callbacks": [],
+      "owner": "THE-107"
+    },
+    {
+      "extension_point": "PaletteAction",
+      "since": "0.1.0",
+      "state": "wired",
+      "required_capability": "surface:palette",
       "modes": [
         "one_shot",
         "resident"
       ],
-      "owner": "general compositor notification runtime",
+      "cadences": [
+        "on_demand"
+      ],
+      "callbacks": [
+        "activate",
+        "on_event",
+        "deactivate"
+      ],
+      "owner": "general compositor palette runtime"
+    },
+    {
+      "extension_point": "NotificationSource",
+      "since": "0.1.0",
+      "state": "wired",
       "required_capability": "surface:notification",
-      "since": "0.1.0",
-      "state": "wired"
+      "modes": [
+        "one_shot",
+        "resident"
+      ],
+      "cadences": [
+        "on_demand",
+        "interval"
+      ],
+      "callbacks": [
+        "activate",
+        "render",
+        "deactivate"
+      ],
+      "owner": "general compositor notification runtime"
     },
     {
-      "cadences": [],
-      "callbacks": [],
       "extension_point": "HarnessAdapter",
-      "modes": [],
-      "owner": "add-agent-harness-seam",
+      "since": "0.1.0",
+      "state": "reserved",
       "required_capability": "surface:harness",
-      "since": "0.1.0",
-      "state": "reserved"
-    },
-    {
+      "modes": [],
       "cadences": [],
       "callbacks": [],
+      "owner": "add-agent-harness-seam"
+    },
+    {
       "extension_point": "ProgramAdapter",
-      "modes": [],
-      "owner": "no accepted runtime owner",
+      "since": "0.1.0",
+      "state": "reserved",
       "required_capability": "surface:program",
-      "since": "0.1.0",
-      "state": "reserved"
-    },
-    {
+      "modes": [],
       "cadences": [],
       "callbacks": [],
+      "owner": "no accepted runtime owner"
+    },
+    {
       "extension_point": "Theme",
-      "modes": [],
-      "owner": "THE-107",
+      "since": "0.1.0",
+      "state": "reserved",
       "required_capability": "surface:theme",
-      "since": "0.1.0",
-      "state": "reserved"
-    },
-    {
+      "modes": [],
       "cadences": [],
       "callbacks": [],
+      "owner": "THE-107"
+    },
+    {
       "extension_point": "Automation",
-      "modes": [],
-      "owner": "native automation engine; no plugin adapter",
-      "required_capability": "surface:automation",
       "since": "0.1.0",
-      "state": "reserved"
-    },
-    {
+      "state": "reserved",
+      "required_capability": "surface:automation",
+      "modes": [],
       "cadences": [],
       "callbacks": [],
-      "extension_point": "DataSource",
-      "modes": [],
-      "owner": "calendar command-account adapter",
-      "required_capability": "surface:data",
-      "since": "0.1.0",
-      "state": "separate_adapter"
+      "owner": "native automation engine; no plugin adapter"
     },
     {
+      "extension_point": "DataSource",
+      "since": "0.1.0",
+      "state": "separate_adapter",
+      "required_capability": "surface:data",
+      "modes": [],
+      "cadences": [],
+      "callbacks": [],
+      "owner": "calendar command-account adapter"
+    },
+    {
+      "extension_point": "IssueProvider",
+      "since": "0.2.0",
+      "state": "wired",
+      "required_capability": "surface:provider",
+      "modes": [
+        "resident"
+      ],
       "cadences": [
         "on_demand"
       ],
@@ -2869,44 +2710,153 @@
         "activate",
         "deactivate"
       ],
-      "extension_point": "IssueProvider",
+      "owner": "issue provider bridge"
+    },
+    {
+      "extension_point": "CiProvider",
+      "since": "0.2.0",
+      "state": "reserved",
+      "required_capability": "surface:provider",
+      "modes": [],
+      "cadences": [],
+      "callbacks": [],
+      "owner": "no dynamic CI provider selector"
+    },
+    {
+      "extension_point": "ForgeProvider",
+      "since": "0.2.0",
+      "state": "reserved",
+      "required_capability": "surface:provider",
+      "modes": [],
+      "cadences": [],
+      "callbacks": [],
+      "owner": "no dynamic forge provider selector"
+    },
+    {
+      "extension_point": "DebugAdapter",
+      "since": "0.3.0",
+      "state": "reserved",
+      "required_capability": "surface:debug",
+      "modes": [],
+      "cadences": [],
+      "callbacks": [],
+      "owner": "THE-102"
+    }
+  ],
+  "x-thegn-host-verb-support": [
+    {
+      "verb": "register",
+      "since": "0.1.0",
+      "state": "wired",
+      "authority": "surface:<contribution>",
+      "modes": [
+        "one_shot",
+        "resident"
+      ],
+      "owner": "plugin runtime"
+    },
+    {
+      "verb": "subscribe",
+      "since": "0.1.0",
+      "state": "wired",
+      "authority": "none",
       "modes": [
         "resident"
       ],
-      "owner": "issue provider bridge",
-      "required_capability": "surface:provider",
-      "since": "0.2.0",
-      "state": "wired"
+      "owner": "event bridge"
     },
     {
-      "cadences": [],
-      "callbacks": [],
-      "extension_point": "CiProvider",
-      "modes": [],
-      "owner": "no dynamic CI provider selector",
-      "required_capability": "surface:provider",
-      "since": "0.2.0",
-      "state": "reserved"
+      "verb": "update",
+      "since": "0.1.0",
+      "state": "wired",
+      "authority": "surface:<registered>",
+      "modes": [
+        "one_shot",
+        "resident"
+      ],
+      "owner": "surface cache"
     },
     {
-      "cadences": [],
-      "callbacks": [],
-      "extension_point": "ForgeProvider",
-      "modes": [],
-      "owner": "no dynamic forge provider selector",
-      "required_capability": "surface:provider",
-      "since": "0.2.0",
-      "state": "reserved"
+      "verb": "invalidate",
+      "since": "0.1.0",
+      "state": "wired",
+      "authority": "surface:<registered>",
+      "modes": [
+        "one_shot",
+        "resident"
+      ],
+      "owner": "surface cache"
     },
     {
-      "cadences": [],
-      "callbacks": [],
-      "extension_point": "DebugAdapter",
+      "verb": "io",
+      "since": "0.1.0",
+      "state": "reserved",
+      "authority": "declared scheme:target capability",
+      "modes": [
+        "one_shot",
+        "resident"
+      ],
+      "owner": "THE-162 (no bounded I/O implementation)"
+    },
+    {
+      "verb": "notify",
+      "since": "0.1.0",
+      "state": "wired",
+      "authority": "notify:<source>",
+      "modes": [
+        "one_shot",
+        "resident"
+      ],
+      "owner": "notification bridge"
+    },
+    {
+      "verb": "emit",
+      "since": "0.1.0",
+      "state": "reserved",
+      "authority": "none",
       "modes": [],
-      "owner": "THE-102",
-      "required_capability": "surface:debug",
-      "since": "0.3.0",
-      "state": "reserved"
+      "owner": "THE-162 (no observable plugin event sink)"
+    },
+    {
+      "verb": "state.get",
+      "since": "0.2.0",
+      "state": "wired",
+      "authority": "state:<plugin>",
+      "modes": [
+        "resident"
+      ],
+      "owner": "namespaced state"
+    },
+    {
+      "verb": "state.set",
+      "since": "0.2.0",
+      "state": "wired",
+      "authority": "state:<plugin>",
+      "modes": [
+        "one_shot",
+        "resident"
+      ],
+      "owner": "namespaced state"
+    },
+    {
+      "verb": "host.value",
+      "since": "0.2.0",
+      "state": "reserved",
+      "authority": "none",
+      "modes": [
+        "resident"
+      ],
+      "owner": "THE-162 (the host seeds no host values)"
+    },
+    {
+      "verb": "host.call",
+      "since": "0.2.0",
+      "state": "wired",
+      "authority": "catalog-required control scope",
+      "modes": [
+        "resident"
+      ],
+      "owner": "capability catalog dispatcher"
     }
   ],
   "x-thegn-host-call-capabilities": [
@@ -2950,133 +2900,96 @@
     "worktrees.create",
     "folders.assign"
   ],
-  "x-thegn-host-verb-support": [
-    {
-      "authority": "surface:<contribution>",
-      "modes": [
-        "one_shot",
-        "resident"
-      ],
-      "owner": "plugin runtime",
-      "since": "0.1.0",
-      "state": "wired",
-      "verb": "register"
+  "properties": {
+    "PluginManifest": {
+      "$ref": "#/definitions/PluginManifest"
     },
-    {
-      "authority": "none",
-      "modes": [
-        "resident"
-      ],
-      "owner": "event bridge",
-      "since": "0.1.0",
-      "state": "wired",
-      "verb": "subscribe"
+    "PluginSpec": {
+      "$ref": "#/definitions/PluginSpec"
     },
-    {
-      "authority": "surface:<registered>",
-      "modes": [
-        "one_shot",
-        "resident"
-      ],
-      "owner": "surface cache",
-      "since": "0.1.0",
-      "state": "wired",
-      "verb": "update"
+    "PluginMode": {
+      "$ref": "#/definitions/PluginMode"
     },
-    {
-      "authority": "surface:<registered>",
-      "modes": [
-        "one_shot",
-        "resident"
-      ],
-      "owner": "surface cache",
-      "since": "0.1.0",
-      "state": "wired",
-      "verb": "invalidate"
+    "Contribution": {
+      "$ref": "#/definitions/Contribution"
     },
-    {
-      "authority": "declared scheme:target capability",
-      "modes": [
-        "one_shot",
-        "resident"
-      ],
-      "owner": "THE-162 (no bounded I/O implementation)",
-      "since": "0.1.0",
-      "state": "reserved",
-      "verb": "io"
+    "ExtensionPoint": {
+      "$ref": "#/definitions/ExtensionPoint"
     },
-    {
-      "authority": "notify:<source>",
-      "modes": [
-        "one_shot",
-        "resident"
-      ],
-      "owner": "notification bridge",
-      "since": "0.1.0",
-      "state": "wired",
-      "verb": "notify"
+    "CadenceHint": {
+      "$ref": "#/definitions/CadenceHint"
     },
-    {
-      "authority": "none",
-      "modes": [],
-      "owner": "THE-162 (no observable plugin event sink)",
-      "since": "0.1.0",
-      "state": "reserved",
-      "verb": "emit"
+    "Capability": {
+      "$ref": "#/definitions/Capability"
     },
-    {
-      "authority": "state:<plugin>",
-      "modes": [
-        "resident"
-      ],
-      "owner": "namespaced state",
-      "since": "0.2.0",
-      "state": "wired",
-      "verb": "state.get"
+    "Frame": {
+      "$ref": "#/definitions/Frame"
     },
-    {
-      "authority": "state:<plugin>",
-      "modes": [
-        "one_shot",
-        "resident"
-      ],
-      "owner": "namespaced state",
-      "since": "0.2.0",
-      "state": "wired",
-      "verb": "state.set"
+    "RpcMessage": {
+      "$ref": "#/definitions/RpcMessage"
     },
-    {
-      "authority": "none",
-      "modes": [
-        "resident"
-      ],
-      "owner": "THE-162 (the host seeds no host values)",
-      "since": "0.2.0",
-      "state": "reserved",
-      "verb": "host.value"
+    "RpcResponse": {
+      "$ref": "#/definitions/RpcResponse"
     },
-    {
-      "authority": "catalog-required control scope",
-      "modes": [
-        "resident"
-      ],
-      "owner": "capability catalog dispatcher",
-      "since": "0.2.0",
-      "state": "wired",
-      "verb": "host.call"
+    "RpcError": {
+      "$ref": "#/definitions/RpcError"
+    },
+    "RpcErrorCode": {
+      "$ref": "#/definitions/RpcErrorCode"
+    },
+    "HostVerb": {
+      "$ref": "#/definitions/HostVerb"
+    },
+    "PluginCallback": {
+      "$ref": "#/definitions/PluginCallback"
+    },
+    "Event": {
+      "$ref": "#/definitions/Event"
+    },
+    "EventKind": {
+      "$ref": "#/definitions/EventKind"
+    },
+    "View": {
+      "$ref": "#/definitions/View"
+    },
+    "RowRole": {
+      "$ref": "#/definitions/RowRole"
+    },
+    "RowUpdate": {
+      "$ref": "#/definitions/RowUpdate"
+    },
+    "WorktreeFieldCaps": {
+      "$ref": "#/definitions/WorktreeFieldCaps"
+    },
+    "RowFieldSlot": {
+      "$ref": "#/definitions/RowFieldSlot"
+    },
+    "thegn_core::plugin_app::AppView": {
+      "$ref": "#/definitions/AppView"
+    },
+    "thegn_core::plugin_app::AppEventParams": {
+      "$ref": "#/definitions/AppEventParams"
+    },
+    "thegn_core::plugin_app::AppEventResult": {
+      "$ref": "#/definitions/AppEventResult"
+    },
+    "Span": {
+      "$ref": "#/definitions/Span"
+    },
+    "StyleRole": {
+      "$ref": "#/definitions/StyleRole"
+    },
+    "Alert": {
+      "$ref": "#/definitions/Alert"
+    },
+    "IoRequest": {
+      "$ref": "#/definitions/IoRequest"
+    },
+    "IoResult": {
+      "$ref": "#/definitions/IoResult"
+    },
+    "IoStatus": {
+      "$ref": "#/definitions/IoStatus"
     }
-  ],
-  "x-thegn-host-verbs": [
-    "register",
-    "subscribe",
-    "update",
-    "invalidate",
-    "io",
-    "notify",
-    "emit",
-    "state.get",
-    "state.set",
-    "host.value",
-    "host.call"
-  ]
+  }
 }
