@@ -28,7 +28,7 @@ pub(crate) struct SchemaObject {
     pub(crate) enum_values: Option<Vec<Value>>,
     pub(crate) subschemas: Option<Box<SubschemaValidation>>,
     pub(crate) object: Option<ObjectValidation>,
-    pub(crate) array: Option<ArrayValidation>,
+    pub(crate) array: Option<Box<ArrayValidation>>,
     pub(crate) number: Option<NumberValidation>,
     pub(crate) extensions: BTreeMap<String, Value>,
 }
@@ -45,20 +45,27 @@ impl<'de> Deserialize<'de> for SchemaObject {
         let any_of = take(&mut fields, "anyOf")?;
         let one_of = take(&mut fields, "oneOf")?;
         let subschemas = (all_of.is_some() || any_of.is_some() || one_of.is_some()).then_some(
-            Box::new(SubschemaValidation { all_of, any_of, one_of }),
+            Box::new(SubschemaValidation {
+                all_of,
+                any_of,
+                one_of,
+            }),
         );
         let has_properties = fields.contains_key("properties");
-        let properties = take::<BTreeMap<String, Schema>, _>(&mut fields, "properties")?
-            .unwrap_or_default();
+        let properties =
+            take::<BTreeMap<String, Schema>, _>(&mut fields, "properties")?.unwrap_or_default();
         let has_additional_properties = fields.contains_key("additionalProperties");
-        let additional_properties = take(&mut fields, "additionalProperties")?
-            .map(Box::new);
-        let object = (has_properties || has_additional_properties)
-            .then_some(ObjectValidation { properties, additional_properties });
+        let additional_properties = take(&mut fields, "additionalProperties")?.map(Box::new);
+        let object = (has_properties || has_additional_properties).then_some(ObjectValidation {
+            properties,
+            additional_properties,
+        });
         let items = take(&mut fields, "items")?;
-        let array = items.map(|items| ArrayValidation { items });
+        let array = items.map(|items| Box::new(ArrayValidation { items }));
         let maximum = fields.remove("maximum").and_then(|value| value.as_f64());
-        let number = maximum.map(|maximum| NumberValidation { maximum: Some(maximum) });
+        let number = maximum.map(|maximum| NumberValidation {
+            maximum: Some(maximum),
+        });
         Ok(Self {
             reference,
             instance_type,
@@ -144,8 +151,11 @@ impl RootSchema {
             .transpose()
             .expect("definitions are schema nodes")
             .unwrap_or_default();
-        let schema = serde_json::from_value(Value::Object(fields))
-            .expect("root schema fields are valid");
-        Self { schema, definitions }
+        let schema =
+            serde_json::from_value(Value::Object(fields)).expect("root schema fields are valid");
+        Self {
+            schema,
+            definitions,
+        }
     }
 }
