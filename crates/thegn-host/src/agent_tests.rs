@@ -367,12 +367,28 @@ fn compose_policy_miss_halts_before_auto_chain_host_entry() {
     let fake_root = tempfile::tempdir().unwrap();
     let fake_bin = fake_root.path().join("bin");
     std::fs::create_dir_all(&fake_bin).unwrap();
+    // Resolve `true` before replacing PATH so the fixture works on systems
+    // that do not install it at /usr/bin/true.
+    use std::os::unix::fs::PermissionsExt as _;
+    let true_executable = std::env::split_paths(
+        &std::env::var_os("PATH").expect("the test process has an inherited PATH"),
+    )
+    .find_map(|directory| {
+        let candidate = directory.join("true");
+        let metadata = std::fs::metadata(&candidate).ok()?;
+        if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 {
+            std::fs::canonicalize(candidate).ok()
+        } else {
+            None
+        }
+    })
+    .expect("the inherited PATH contains an executable `true`");
     // A fake `docker` whose `version` succeeds: an OCI backend that resolves
     // (smol, used here before, is reserved and never a candidate). Use a system
     // executable so this probe doesn't depend on macOS scanning a fresh script
     // under load.
     let fake_docker = fake_bin.join("docker");
-    std::os::unix::fs::symlink("/usr/bin/true", &fake_docker).unwrap();
+    std::os::unix::fs::symlink(true_executable, &fake_docker).unwrap();
     let path = format!("{}:/usr/bin:/bin", fake_bin.display());
     let _state = crate::testenv::IsolatedState::with_env(&[("PATH", &path)]);
     let mut cfg = Config::default();
