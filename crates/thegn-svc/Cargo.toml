@@ -30,19 +30,19 @@ workspace = true
 # The lesson for THE-672 (feature-gating `iroh`): a Cargo feature is only
 # optional if EVERY first-party consumer's code is cfg-guarded behind it.
 # Declaring the feature is the easy half.
-control-grpc = ["dep:tonic", "dep:prost"]
+control-grpc = ["dep:tonic", "dep:prost", "dep:tonic-prost"]
 # Optional call-home transport; release and Nix builds enable it through the host feature (THE-672).
 iroh = ["dep:iroh"]
 
 [package.metadata.cargo-machete]
-# prost is referenced only by tonic-build's GENERATED proto bindings
-# (`include_proto!` expands to `::prost::…` under the control-grpc feature),
-# which machete's source scan can't see.
-ignored = ["prost"]
+# prost and tonic-prost are referenced only by the GENERATED proto bindings
+# (`include_proto!` expands to `::prost::…` and `::tonic_prost::…` under the
+# control-grpc feature), which machete's source scan can't see.
+ignored = ["prost", "tonic-prost"]
 
 [build-dependencies]
 # Proto codegen for `control-grpc` (build.rs no-ops without the feature).
-tonic-build.workspace = true
+tonic-prost-build.workspace = true
 protox.workspace = true
 
 [dependencies]
@@ -73,19 +73,19 @@ chrono.workspace = true
 # Plugin directory manifests (`plugins/*/plugin.toml`) — see plugin::loader.
 toml.workspace = true
 # Control wire schema (docs/api/control-v1.json; tests/control_schema.rs).
-schemars = "0.8"
-base64 = "0.22"
+schemars = "1.2"
+base64 = "0.23"
 # Resident-bridge `fs.watch`: inotify in the env, streamed to the host. Matches
 # the host's pin so the workspace resolves one version.
 notify = "9"
 # ACP client transport (newline-JSON over TCP) + request/reply plumbing.
-futures-util = "0.3.32"
+futures-util = "0.3.34"
 # Native provider exec transport (Sprites WSS PTY exec — see provider::SpritesProvider).
 tokio-tungstenite.workspace = true
 # The read-only IMAP inbox backend (inbox/imap.rs): implicit TLS, webpki roots.
 tokio-rustls.workspace = true
 webpki-roots.workspace = true
-rusty-s3 = "0.10"
+rusty-s3 = "0.12"
 # iroh call-home reach: the compositor's home Endpoint (accept loop + per-sandbox
 # connection registry) and the exec surface bridged over iroh bi-streams.
 iroh = { workspace = true, optional = true }
@@ -100,7 +100,7 @@ tower-http = { version = "0.6", features = ["cors"] }
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = "0.1"
 http-body-util = "0.1"
-sha2 = "0.10"
+sha2 = "0.11"
 unicode-normalization = "0.1"
 # Zeroize share plan secrets on drop (THE-325); already in the graph via thegn-media.
 zeroize = "1"
@@ -110,6 +110,7 @@ flate2 = "1"
 getrandom = "0.4"
 tonic = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
+tonic-prost = { workspace = true, optional = true }
 # In-process control dispatch (`control::http::dispatch_local`): the push
 # command inbox runs an admitted envelope through the SAME axum router the
 # control API serves, via `ServiceExt::oneshot` — one capability dispatch, never
