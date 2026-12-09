@@ -346,16 +346,8 @@ mod tests {
             .unwrap()
             .unwrap();
         std::fs::write(linked.path().join("img.png"), b"linked image").unwrap();
-        let status = thegn_core::util::git_cmd(linked.path())
-            .args(["add", "img.png"])
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let status = thegn_core::util::git_cmd(linked.path())
-            .args(["commit", "-qm", "linked image"])
-            .status()
-            .unwrap();
-        assert!(status.success());
+        git(&linked, &["add", "img.png"]);
+        git(&linked, &["commit", "-qm", "linked image"]);
         let linked_head = read_head_image(linked.path(), "img.png", &AtomicBool::new(false))
             .unwrap()
             .unwrap();
