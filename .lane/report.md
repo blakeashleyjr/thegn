@@ -1,28 +1,19 @@
 # DEPS-LATEST build gate report
 
-Fix commit: `53ed318e83` (`fix(DEPS-LATEST): gate API migrations`).
+Fix commit: `312db1b5d33d` (`fix(DEPS-LATEST): gate recursive schema model`).
 
 ## Clippy/compiler errors
 
-- `thegn-cas`: Schemars 1 derives `Digest` through its Serde `try_from` representation, so `WireDigest` also needs `JsonSchema`. Added that derive.
-- `thegn-metrics` Linux proc backend: sysinfo 0.40 makes `System::uptime()` fallible. The process-age path now uses zero when uptime is unavailable; its subtraction is saturating.
-- `thegn-metrics/src/cpu_freq.rs`: sysinfo renamed `CpuRefreshKind::with_cpu_usage` to `with_usage`. Updated both platform branches. Its test fixtures now handle the fallible `System::new()` result.
-- `thegn-metrics/src/procs.rs`: sysinfo system construction is fallible. The sampler and reset path now report initialization failures with descriptive `expect` messages.
-- `thegn-metrics/src/sample.rs`: system identity, load average, and uptime probes now map errors to unavailable values. System, network, disk, and component sampler constructors now report initialization failures.
-- `thegn-core/src/activity.rs`: sysinfo process scanning now returns an empty sample if system initialization fails.
-- `thegn-core/src/util.rs`: hostname lookup now maps the sysinfo error to the existing `Option` fallback path.
-- `thegn-core` Schemars migrations: Schemars 1 replaces the old `schema` object API with `Schema` JSON values and moves `SchemaGenerator` and `Schema`. Updated custom `JsonSchema` implementations and generator call sites. Added `schema_compat.rs`, a Draft 7 schema walker model, so config duration and strict validation retain their current traversal behavior.
-- Config schema traversal tests/helpers: Schemars 1's default schema uses `$defs`; updated schema consumers that inspect default generated schemas. Plugin and control wire snapshot generators explicitly use Draft 7 and retain their `definitions` output.
-- `thegn-core/src/search.rs` and `thegn-host/src/fff_backend.rs`: neo-frizbee 0.13 moved list matching from the free `match_list` function to `Matcher::match_list`. Migrated both call sites.
-- `thegn-job-spec`: Schemars 1's `schema_for!` returns `schemars::Schema`; updated both schema function return types.
+- `thegn-core/src/schema_compat.rs`: the supplied E0072 compiler error came from the new schema compatibility model. `Schema` contains `SchemaObject`, whose `array` field contained `ArrayValidation` inline; `ArrayValidation.items` can then contain `Schema` inline through `SingleOrVec::Single`, creating an infinitely sized recursive type. Boxed `SchemaObject.array` and boxed the value when deserializing it. This adds the required indirection without changing schema traversal behavior.
+- The prior lane report documented the dependency API migrations in `thegn-cas`, `thegn-metrics`, `thegn-core`, `thegn-host`, and `thegn-job-spec` addressed by `53ed318e83` and `1ebc50ff11`; no additional errors for those changes were included in this gate output.
 
 ## Tests and checks
 
-- The supplied gate output contained no failing-test panic details.
-- Did not run Cargo, Just, Nix, rustc, or any build/test command, as requested.
-- `git diff --check` passed before the fix commit.
+- The supplied gate output had no failing-test panic messages, so it identified no test failure to fix.
+- Did not run Cargo, Just, Nix, rustc, builds, or tests, as requested.
+- `git diff --check` passed. The commit hook formatter passed on retry; no build or test was run.
 
 ## Open questions
 
-- The central test suite was not rerun here. In particular, any schema snapshots beyond the supplied gate output remain unverified against the new dependency versions.
-- Git printed a `packed-refs.lock` read-only warning during commit hooks, but the commit was created and `git status` showed a clean worktree afterward.
+- The central workspace gate was not rerun after the recursive-size fix. No further compiler errors or test failures can be ruled out from the supplied output alone.
+- AgentMemory could not be updated from this session: no AgentMemory MCP tool is exposed, and the installed CLI has no save command. The commit and source path are recorded here for handoff.
