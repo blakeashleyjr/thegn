@@ -72,8 +72,8 @@ thegn-core` / `mcp_tools_cover_catalog` should now fail-then-pass as
       `bytes_b64`, call `client.send_input(session, bytes, enter)`. - `sessions.wait`: `parse_wait_condition(condition)` (3.1), call
       `client.wait(session, cond, timeout_ms)`. - `sessions.kill`: call `client.kill(session)`.
       All four: `client.map_err(|*| NO_DAEMON.to_string())?`first, matching
-the existing four arms' no-daemon handling (no DB-cache fallback —
-these need a live daemon, same as`sessions.list`/`leases.list`/`me`).
+      the existing four arms' no-daemon handling (no DB-cache fallback —
+      these need a live daemon, same as`sessions.list`/`leases.list`/`me`).
 - [x] 3.5 Update `mcp_scope_mapping_read_covers_every_state_cap` /
       `mcp_scope_mapping_none_disables_state_tools` (now false as written —
       "every scope csv gives the full set" no longer holds) with the split
