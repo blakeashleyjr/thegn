@@ -657,7 +657,6 @@ fn doctor_json_schema() {
         "skills",
         "sound",
         "source_control",
-        "ssh_persistence",
         "stage_worker",
         "system_metrics",
         "toolchain",
@@ -670,6 +669,8 @@ fn doctor_json_schema() {
     ] {
         assert!(report[key].is_object(), "{key} must be an object");
     }
+    // One row per SSH host, SSH env and remote sandbox placement.
+    assert!(report["ssh_persistence"].is_array(), "ssh_persistence must be an array");
     assert!(report["update"].is_null() || report["update"].is_object());
     assert!(report["probe"].is_null() || report["probe"].is_object());
     assert!(report["replay"]["enabled"].is_boolean());
