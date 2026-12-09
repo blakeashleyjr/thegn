@@ -119,6 +119,8 @@ attach SHALL be refused before provider sync or remote worktree transfer.
 - **WHEN** a sealed backend enforces HOME isolation with deny rules and reports `HomeView::Denied`
 - **THEN** the backend satisfies the sealed-home requirement because host HOME contents are denied even though names remain visible
 
+This B23 qualification means enforced denial of host HOME contents satisfies the HOME condition even when host HOME names remain visible. All other sealed-launch refusal conditions above remain in force.
+
 ## ADDED Requirements
 
 ### Requirement: Every backend declares an enforcement manifest
