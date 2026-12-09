@@ -411,12 +411,13 @@ highlighting is built in. The flake wraps these optional tools onto `PATH`.
 
 **macOS (Apple silicon):** `brew install blakeashleyjr/thegn/thegn`. Homebrew
 installs `thegn`, `thegn-musl`, and the `tg` symlink. `thegn-musl` is a Linux
-x86_64 musl bridge helper for Sprites and Vercel sandboxes; it cannot run on
-macOS itself. Homebrew does not quarantine its downloads, so this needs no extra
-step. The `aarch64-apple-darwin` release tarball works too, but it is not yet signed or
-notarized, so downloads are quarantined by Gatekeeper. To install it manually,
-use `TARGET=aarch64-apple-darwin` in the download commands above and verify
-with `shasum -a 256 -c "$CHECKSUM"`; extract both `thegn` and `thegn-musl`,
+x86_64 musl resident bridge helper for supported remote sandboxes such as
+Sprites; it cannot run on macOS itself. Vercel uses `vercel-exec` instead of a
+resident bridge. Homebrew does not quarantine its downloads, so this needs no
+extra step. The `aarch64-apple-darwin` release tarball works too, but it is not
+yet signed or notarized, so downloads are quarantined by Gatekeeper. To install
+it manually, use `TARGET=aarch64-apple-darwin` in the download commands above
+and verify with `shasum -a 256 -c "$CHECKSUM"`; extract both `thegn` and `thegn-musl`,
 then install both in the same directory (for example,
 `$HOME/.local/bin`). If downloaded through a browser, clear quarantine on both
 with `xattr -d com.apple.quarantine ./thegn ./thegn-musl` before launching.

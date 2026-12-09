@@ -44,20 +44,39 @@ class HomebrewTapNameTest(unittest.TestCase):
 
     def test_installed_files_match_upgrade_documentation(self):
         formula = (ROOT / "packaging/homebrew/thegn.rb.tmpl").read_text()
-        installed = set(
-            re.findall(r'^\s*bin\.install\s+"([^"]+)"', formula, re.MULTILINE)
+        installed = set()
+        statements = re.findall(
+            r"^\s*bin\.install(?:_symlink)?\b.*$", formula, re.MULTILINE
         )
-        installed.update(
-            re.findall(
-                r'^\s*bin\.install_symlink\s+"[^"]+"\s*=>\s*"([^"]+)"',
-                formula,
-                re.MULTILINE,
+        for statement in statements:
+            install = re.fullmatch(
+                r"\s*bin\.install\s+((?:\"[^\"]+\"|'[^']+')"
+                r"(?:\s*,\s*(?:\"[^\"]+\"|'[^']+'))*)\s*",
+                statement,
             )
-        )
+            if install:
+                installed.update(
+                    value
+                    for pair in re.findall(r"\"([^\"]+)\"|'([^']+)'", install.group(1))
+                    for value in pair
+                    if value
+                )
+                continue
+
+            symlink = re.fullmatch(
+                r"\s*bin\.install_symlink\s+(?:\"[^\"]+\"|'[^']+')"
+                r"\s*=>\s*(?:\"([^\"]+)\"|'([^']+)')\s*",
+                statement,
+            )
+            self.assertIsNotNone(
+                symlink,
+                f"unrecognized Homebrew install statement: {statement.strip()!r}",
+            )
+            installed.add(next(value for value in symlink.groups() if value is not None))
 
         docs = (ROOT / "docs/help/upgrading-and-uninstalling.md").read_text()
         install_list = re.search(
-            r"Homebrew installs (.*?) in\n  its `bin` directory", docs, re.DOTALL
+            r"Homebrew installs (.*?)\s+in\s+its `bin` directory", docs, re.DOTALL
         )
         self.assertIsNotNone(
             install_list, "Homebrew installed files are not listed in the upgrade docs"

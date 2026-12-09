@@ -19,8 +19,10 @@ See [[sandboxing]] and [[getting-started]].
 
 - **macOS (Apple silicon):** `brew install blakeashleyjr/thegn/thegn`.
   Homebrew installs `thegn`, `thegn-musl`, and `tg` (a symlink to `thegn`) in
-  its `bin` directory. `thegn-musl` is the executable Linux x86_64 musl bridge
-  helper for Sprites and Vercel sandboxes; it cannot run on macOS itself.
+  its `bin` directory. `thegn-musl` is the executable Linux x86_64 musl
+  resident bridge helper for supported remote sandboxes such as Sprites; it
+  cannot run on macOS itself. Vercel uses `vercel-exec` instead of a resident
+  bridge.
 - **Linux x86_64 release archive:** download the GNU or musl archive, verify it,
   and put `thegn` and `thegn-musl` together on your `PATH`. The commands are
   under [Release archive](#release-archive) below. Use the musl archive on older
@@ -138,9 +140,10 @@ On macOS, use `TARGET=aarch64-apple-darwin` and verify with
 `shasum -a 256 -c "$CHECKSUM"`. Keep the installed binaries together.
 
 The archive also contains `README.md` and licence files. Keep `thegn-musl`
-beside `thegn`; the host looks for that sibling when starting the remote
-bridge used by Sprites and Vercel environments. The commands above keep a copy
-of the previous binaries when they exist. Optionally, verify build provenance
+beside `thegn`; the host looks for that sibling when starting the resident
+bridge in supported remote Linux sandboxes such as Sprites. Vercel uses
+`vercel-exec` instead of a resident bridge. The commands above keep a copy of
+the previous binaries when they exist. Optionally, verify build provenance
 with `gh attestation verify` (requires GitHub CLI authentication).
 
 ### Nix
