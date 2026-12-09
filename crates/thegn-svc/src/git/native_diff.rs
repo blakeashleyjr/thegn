@@ -721,7 +721,8 @@ fn tree_to_worktree(repo: &gix::Repository, rev: &str) -> Result<Vec<DiffEntry>>
         // tree is an add, which `set_resource` models as a null id.
         // `BString` → `Path` explicitly: `as_ref()` is ambiguous between
         // `AsRef<BStr>` and `AsRef<[u8]>`, and git paths are bytes on unix.
-        let rela_path = gix::path::from_bstr(rela.as_ref() as &gix::bstr::BStr);
+        let rela_path = gix::path::from_bstr(rela.as_ref() as &gix::bstr::BStr)
+            .context("convert gix status path")?;
         let (old_id, old_kind) = match path_operation(rela.as_ref(), "tree lookup", || {
             old_tree.lookup_entry_by_path(rela_path.as_ref())
         })? {
@@ -754,7 +755,7 @@ fn tree_to_worktree(repo: &gix::Repository, rev: &str) -> Result<Vec<DiffEntry>>
             cache
                 .platform_mut()
                 .set_resource(
-                    old_id,
+                    Some(old_id),
                     old_kind,
                     rela.as_ref(),
                     gix::diff::blob::ResourceKind::OldOrSource,
@@ -783,7 +784,7 @@ fn tree_to_worktree(repo: &gix::Repository, rev: &str) -> Result<Vec<DiffEntry>>
                     let saved = platform.filter.roots.new_root.take();
                     let set_result = platform
                         .set_resource(
-                            id,
+                            Some(id),
                             gix::object::tree::EntryKind::Blob,
                             rela.as_ref(),
                             gix::diff::blob::ResourceKind::NewOrDestination,
@@ -796,7 +797,7 @@ fn tree_to_worktree(repo: &gix::Repository, rev: &str) -> Result<Vec<DiffEntry>>
                 None => cache
                     .platform_mut()
                     .set_resource(
-                        repo.object_hash().null(),
+                        None,
                         gix::object::tree::EntryKind::Blob,
                         rela.as_ref(),
                         gix::diff::blob::ResourceKind::NewOrDestination,
