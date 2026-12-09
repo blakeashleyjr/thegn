@@ -10,6 +10,14 @@ of opening the Lead. The
 setup SHALL check bubblewrap, preview the `[lead]` and `[daemon] enabled` lines before writing them with
 the config writer, confirm before restarting the daemon, run the agent and MCP logins by running
 `thegn lead login` in a thegn pane, and offer a reset that removes `[lead]`. Only claude SHALL be offered as the Lead's agent.
+On macOS, setup SHALL ask whether the Lead's agent may use the login keychain, default to yes, and
+write the choice to `[lead] macos_keychain`. The setup SHALL skip this prompt on other platforms.
+
+#### Scenario: macOS keychain choice
+
+- **WHEN** Lead setup reaches the config write step on macOS
+- **THEN** it asks whether the Lead's agent may use the login keychain, with yes preselected, and
+  persists the selected value as `[lead] macos_keychain`
 
 #### Scenario: Unconfigured jump
 

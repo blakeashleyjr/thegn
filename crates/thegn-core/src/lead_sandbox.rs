@@ -48,6 +48,7 @@ pub fn seatbelt_profile(
     plan: &LeadMountPlan,
     net: &LeadSeatbeltNet,
     aliases: &LeadSeatbeltAliases,
+    deny_login_keychain: bool,
 ) -> Result<String, SbplError> {
     if net.control_port == 0 {
         return Err(SbplError::BadLiteral("localhost:0".to_owned()));
@@ -185,6 +186,15 @@ pub fn seatbelt_profile(
         vec![Op::MachLookup],
         vec![Filter::GlobalName("com.apple.dnssd.service".to_owned())],
     );
+    if deny_login_keychain {
+        for service in ["com.apple.SecurityServer", "com.apple.securityd"] {
+            push(
+                Action::Deny,
+                vec![Op::MachLookup],
+                vec![Filter::GlobalName(service.to_owned())],
+            );
+        }
+    }
     push(
         Action::Deny,
         vec![Op::NetworkOutbound],
@@ -640,7 +650,11 @@ mod tests {
     #[test]
     fn seatbelt_profile_masks_then_reexposes_paths_and_limits_network() {
         let plan = LeadMountPlan {
-            masked: vec![p("/var/run"), p("/fixture/alias-mask")],
+            masked: vec![
+                p("/var/run"),
+                p("/fixture/alias-mask"),
+                p("/home/u/Library/Keychains"),
+            ],
             state_masked: vec![p("/home/u/.local/state/thegn")],
             masked_files: vec![p("/home/u/.claude.json"), p("/fixture/secret-canonical")],
             readable: vec![
@@ -686,6 +700,7 @@ mod tests {
             &LeadSeatbeltAliases {
                 paths: path_aliases,
             },
+            true,
         )
         .unwrap();
         crate::seatbelt_sbpl_lint::lint(&profile).unwrap();
@@ -724,6 +739,9 @@ mod tests {
         assert!(
             profile.contains("(deny mach-lookup\n    (global-name \"com.apple.dnssd.service\")")
         );
+        assert!(profile.contains("(global-name \"com.apple.SecurityServer\")"));
+        assert!(profile.contains("(global-name \"com.apple.securityd\")"));
+        assert!(profile.contains("(subpath \"/home/u/Library/Keychains\")"));
         assert!(profile.contains("/private/var/run/mDNSResponder"));
     }
 
@@ -737,11 +755,14 @@ mod tests {
                 temp_dir: p("/tmp/lead-empty-rules"),
             },
             &LeadSeatbeltAliases::default(),
+            false,
         )
         .unwrap();
         assert!(!profile.contains("(allow file-read*\n)"));
         assert!(!profile.contains("(allow file-read* file-write*\n)"));
         assert!(!profile.contains("(deny file-read* file-write*\n)"));
+        assert!(!profile.contains("com.apple.SecurityServer"));
+        assert!(!profile.contains("com.apple.securityd"));
     }
 
     fn p(s: &str) -> PathBuf {

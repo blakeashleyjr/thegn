@@ -73,6 +73,8 @@ pub(crate) struct Facts {
     /// `[lead] network = "host"` as written in the user config file. The Lead
     /// refuses it, so the flow rewrites it to `isolated`.
     pub file_host_network: bool,
+    /// `[lead] macos_keychain` as written; `None` uses the default `true`.
+    pub file_macos_keychain: Option<bool>,
     /// `[daemon] enabled = true` as written in the user config file.
     pub daemon_enabled: bool,
     /// Whether the platform's supported Lead sandbox is available.
@@ -86,12 +88,24 @@ pub(crate) struct Facts {
 }
 
 /// The user's choices so far, carried in every row's arg.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Plan {
     /// The chosen `[lead] agent` (empty until picked).
     pub agent: String,
+    /// Whether the macOS Lead profile may use the login keychain.
+    pub macos_keychain: bool,
     /// The daemon stop was already issued in this run.
     pub restarted: bool,
+}
+
+impl Default for Plan {
+    fn default() -> Self {
+        Self {
+            agent: String::new(),
+            macos_keychain: true,
+            restarted: false,
+        }
+    }
 }
 
 impl Plan {
@@ -99,19 +113,27 @@ impl Plan {
     pub(crate) fn from_facts(f: &Facts) -> Self {
         Plan {
             agent: f.file_agent.clone().unwrap_or_default(),
+            macos_keychain: f.file_macos_keychain.unwrap_or(true),
             restarted: false,
         }
     }
 
     fn encode(&self) -> String {
-        format!("{}|{}", self.agent, u8::from(self.restarted))
+        format!(
+            "{}|{}|{}",
+            self.agent,
+            u8::from(self.restarted),
+            u8::from(self.macos_keychain)
+        )
     }
 
     fn decode(s: &str) -> Option<Plan> {
-        let (agent, restarted) = s.rsplit_once('|')?;
+        let (prefix, macos_keychain) = s.rsplit_once('|')?;
+        let (agent, restarted) = prefix.rsplit_once('|')?;
         Some(Plan {
             agent: agent.to_string(),
             restarted: restarted == "1",
+            macos_keychain: macos_keychain == "1",
         })
     }
 
@@ -125,6 +147,7 @@ impl Plan {
         if f.file_host_network {
             lines.push("network = \"isolated\"".into());
         }
+        lines.push(format!("macos_keychain = {}", self.macos_keychain));
         lines.push("[daemon]".into());
         lines.push("enabled = true".into());
         lines
@@ -311,16 +334,42 @@ fn step_menu_for_platform(f: &Facts, plan: &Plan, platform: &str) -> MenuOverlay
             TAG,
             vec![row('r', "check again", arg("go", plan, "")), cancel()],
         ),
-        Step::WriteConfig => choice_menu(
-            "Write the Lead config?",
-            format!(
+        Step::WriteConfig => {
+            let body = format!(
                 "Adds to your config file, keeping everything else:\n{}\nUndo any time from \
                  this flow's reset row.",
                 plan.preview(f).join("\n")
-            ),
-            TAG,
-            vec![row('y', "write config", arg("write", plan, "")), cancel()],
-        ),
+            );
+            if platform == "macos" {
+                choice_menu(
+                    "Lead login keychain access",
+                    format!(
+                        "Let the Lead's agent use your login keychain (needed for keychain-based sign-in)?\n\n{body}"
+                    ),
+                    TAG,
+                    vec![
+                        row(
+                            'y',
+                            "yes, allow keychain access (default)",
+                            arg("keychain", plan, "1"),
+                        ),
+                        row(
+                            'n',
+                            "no, deny keychain access",
+                            arg("keychain", plan, "0"),
+                        ),
+                        cancel(),
+                    ],
+                )
+            } else {
+                choice_menu(
+                    "Write the Lead config?",
+                    body,
+                    TAG,
+                    vec![row('y', "write config", arg("write", plan, "")), cancel()],
+                )
+            }
+        }
         Step::Restart => choice_menu(
             "Restart the daemon?",
             "The Lead needs the daemon to restart so it carries the Lead's control listener. \
@@ -593,6 +642,21 @@ pub(crate) fn apply(host: &mut dyn Host, arg_str: &str) -> Applied {
                 Err(e) => Applied::status(format!("Lead config not written: {e}")),
             }
         }
+        "keychain" => {
+            let plan = Plan {
+                macos_keychain: extra == "1",
+                ..plan
+            };
+            let facts = host.facts();
+            match host.write_config(&plan, &facts) {
+                Ok(()) => Applied {
+                    status: Some("Lead config written".into()),
+                    menu: menu_now(host, &plan),
+                    ..Applied::default()
+                },
+                Err(e) => Applied::status(format!("Lead config not written: {e}")),
+            }
+        }
         "restartask" => Applied {
             status: Some("checking the daemon's live sessions…".into()),
             job: Some(Job::Sessions(plan)),
@@ -674,11 +738,11 @@ pub(crate) struct RealHost<'a> {
     pub cfg: &'a thegn_core::config::Config,
 }
 
-/// `[lead] agent`, `[lead] network`, `[daemon] enabled` and `[lead] preview`
-/// from config text.
-pub(crate) fn parse_file_facts(text: &str) -> (Option<String>, bool, bool, bool) {
+/// `[lead] agent`, `[lead] network`, `[lead] macos_keychain`, `[daemon] enabled`
+/// and `[lead] preview` from config text.
+pub(crate) fn parse_file_facts(text: &str) -> (Option<String>, bool, bool, bool, Option<bool>) {
     let Ok(v) = text.parse::<toml::Table>() else {
-        return (None, false, false, false);
+        return (None, false, false, false, None);
     };
     let lead = v.get("lead").and_then(toml::Value::as_table);
     let agent = lead
@@ -700,7 +764,10 @@ pub(crate) fn parse_file_facts(text: &str) -> (Option<String>, bool, bool, bool)
         .and_then(|t| t.get("preview"))
         .and_then(toml::Value::as_bool)
         .unwrap_or(false);
-    (agent, host, daemon, preview)
+    let macos_keychain = lead
+        .and_then(|t| t.get("macos_keychain"))
+        .and_then(toml::Value::as_bool);
+    (agent, host, daemon, preview, macos_keychain)
 }
 
 /// Agent options: configured `[[agents]]` entries plus built-in harnesses whose
@@ -737,7 +804,8 @@ fn agent_options(cfg: &thegn_core::config::Config) -> Vec<AgentOption> {
 impl Host for RealHost<'_> {
     fn facts(&self) -> Facts {
         let text = std::fs::read_to_string(thegn_core::config::Config::path()).unwrap_or_default();
-        let (file_agent, file_host_network, daemon_enabled, file_preview) = parse_file_facts(&text);
+        let (file_agent, file_host_network, daemon_enabled, file_preview, file_macos_keychain) =
+            parse_file_facts(&text);
         let state = thegn_core::util::xdg_state_home();
         let harness = file_agent
             .as_deref()
@@ -754,6 +822,7 @@ impl Host for RealHost<'_> {
             agents: agent_options(self.cfg),
             file_agent,
             file_host_network,
+            file_macos_keychain,
             daemon_enabled,
             sandbox_available: crate::platform::lead_sandbox_available().is_ok(),
             listener_up: state
@@ -783,6 +852,11 @@ impl Host for RealHost<'_> {
             set_key(&path, "lead.agent", &plan.agent)?;
             // The marker the stable-channel clamp honours (preview).
             set_key(&path, "lead.preview", "true")?;
+            set_key(
+                &path,
+                "lead.macos_keychain",
+                if plan.macos_keychain { "true" } else { "false" },
+            )?;
             if f.file_host_network {
                 set_key(&path, "lead.network", "isolated")?;
             }
@@ -868,6 +942,7 @@ mod tests {
             agents: vec![claude()],
             file_agent: Some("claude".into()),
             file_host_network: false,
+            file_macos_keychain: None,
             daemon_enabled: true,
             sandbox_available: true,
             listener_up: true,
@@ -898,6 +973,7 @@ mod tests {
     fn plan_round_trips_and_rejects_garbage() {
         let p = Plan {
             agent: "my-claude".into(),
+            macos_keychain: true,
             restarted: true,
         };
         assert_eq!(Plan::decode(&p.encode()), Some(p));
@@ -1207,8 +1283,52 @@ mod tests {
             agent: "claude".into(),
             ..Plan::default()
         };
-        let m = step_menu(&host.facts, &p);
+        let m = step_menu_for_platform(&host.facts, &p, "linux");
         assert_eq!(m.title, "Write the Lead config?");
+    }
+
+    #[test]
+    fn macos_setup_prompts_for_keychain_access_with_yes_preselected() {
+        let f = Facts {
+            dev_channel: true,
+            sandbox_available: true,
+            agents: vec![claude()],
+            ..Facts::default()
+        };
+        let p = Plan {
+            agent: "claude".into(),
+            ..Plan::default()
+        };
+        let menu = step_menu_for_platform(&f, &p, "macos");
+        assert_eq!(menu.title, "Lead login keychain access");
+        assert!(menu.body().unwrap().contains(
+            "Let the Lead's agent use your login keychain (needed for keychain-based sign-in)?"
+        ));
+        assert_eq!(menu.selected(), 0);
+        let labels: Vec<&str> = menu.items().iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels[0], "yes, allow keychain access (default)");
+    }
+
+    #[test]
+    fn macos_setup_persists_a_keychain_opt_out() {
+        let mut host = Fake {
+            facts: Facts {
+                dev_channel: true,
+                sandbox_available: true,
+                agents: vec![claude()],
+                ..Facts::default()
+            },
+            ..Fake::default()
+        };
+        let p = Plan {
+            agent: "claude".into(),
+            ..Plan::default()
+        };
+        let menu = step_menu_for_platform(&host.facts, &p, "macos");
+        let no = args(&menu)[1].clone().expect("keychain opt-out row");
+        let out = apply(&mut host, &no);
+        assert!(out.status.is_some_and(|s| s.contains("config written")));
+        assert!(!host.wrote[0].0.macos_keychain);
     }
 
     #[test]
@@ -1345,15 +1465,20 @@ mod tests {
 
     #[test]
     fn file_facts_read_the_lead_and_daemon_keys() {
-        let (agent, host, daemon, preview) = parse_file_facts(
+        let (agent, host, daemon, preview, keychain) = parse_file_facts(
             "[lead]\nagent = \"claude\"\nnetwork = \"host\"\npreview = true\n[daemon]\nenabled = true\n",
         );
         assert_eq!(agent.as_deref(), Some("claude"));
         assert!(host && daemon && preview);
-        assert_eq!(parse_file_facts("not toml ["), (None, false, false, false));
+        assert_eq!(keychain, None);
+        assert_eq!(
+            parse_file_facts("[lead]\nmacos_keychain = false"),
+            (None, false, false, false, Some(false))
+        );
+        assert_eq!(parse_file_facts("not toml ["), (None, false, false, false, None));
         assert_eq!(
             parse_file_facts("[lead]\nagent = \"\"\n"),
-            (None, false, false, false)
+            (None, false, false, false, None)
         );
     }
 
@@ -1370,6 +1495,7 @@ mod tests {
                 "[lead]",
                 "agent = \"claude\"",
                 "preview = true",
+                "macos_keychain = true",
                 "[daemon]",
                 "enabled = true"
             ]

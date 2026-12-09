@@ -2041,3 +2041,15 @@ default ports.
 
 - **WHEN** a ceiling entry is `github.com:22` and a repo entry is `github.com`
 - **THEN** the name-only clamp match does not admit the repo entry
+
+### Requirement: The Lead's macOS keychain access is configurable
+
+The macOS Lead Seatbelt profile SHALL allow login-keychain access by default.
+When `[lead] macos_keychain = false`, it SHALL deny Mach lookup of
+`com.apple.SecurityServer` and `com.apple.securityd`, and deny access to
+`~/Library/Keychains`.
+
+#### Scenario: Keychain access is denied for the Lead
+
+- **WHEN** the Lead launches on macOS with `[lead] macos_keychain = false`
+- **THEN** its Seatbelt profile denies both keychain services and the login Keychains directory
