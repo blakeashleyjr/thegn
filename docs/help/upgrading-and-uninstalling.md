@@ -14,11 +14,13 @@ uninstall the binary.
 ## Install
 
 Pick one channel. Only `git` is required at runtime. The default sandbox needs
-a backend: on Linux, `bwrap`, podman or docker; on macOS, Apple `container`,
-podman with a running machine, or Docker Desktop. For Apple `container`, run
+a backend: on Linux, `bwrap`, podman or docker; on macOS, Apple `container`
+(Apple silicon with macOS 26 or later), podman with a running machine, or
+Docker Desktop. For Apple `container`, run
 `brew install container && container system start`; for podman, run
-`brew install podman && podman machine init && podman machine start`. Without a
-backend the default `shared-kernel` floor refuses launches. To deliberately
+`brew install podman && podman machine init && podman machine start`; after
+installing Docker Desktop, open it. Without a backend the default
+`shared-kernel` floor refuses launches. To deliberately
 run without a sandbox, set `[sandbox] enabled = false` or select
 `[sandbox] backend = "none"`. See [[sandboxing]] and [[getting-started]].
 

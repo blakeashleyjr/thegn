@@ -97,9 +97,11 @@ Headless agent runs, the queue, tests and language servers run on the host.
 Plugins run in the plugin sandbox on Linux and macOS and need
 `trusted_native = true` where it cannot be enforced (see [[plugins]]). The
 default sandbox floor refuses launches until a usable backend is installed and
-started. On macOS, use Apple `container` (`brew install container && container
-system start`), podman (`brew install podman && podman machine init && podman
-machine start`), or Docker Desktop. `thegn doctor` reports the available fixes.
+started. On macOS, use Apple `container` on Apple silicon with macOS 26 or
+later (`brew install container && container system start`), podman with a
+running VM (`brew install podman && podman machine init && podman machine
+start`), or Docker Desktop, which you need to open after installing. `thegn
+doctor` reports the available fixes.
 To deliberately run without a sandbox, set `[sandbox] enabled = false` or
 choose `[h] run on host` in the refusal prompt; the latter applies only to that
 worktree for this session. See [[sandboxing]] and [[sandbox-profiles]] to choose
