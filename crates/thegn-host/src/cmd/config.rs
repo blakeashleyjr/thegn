@@ -91,9 +91,8 @@ pub fn run(
                 let new_enum_errs: Vec<&String> = enum_errs
                     .iter()
                     .filter(|error| {
-                        !prior_errs.contains(
-                            thegn_core::config_validate::diagnostic_identity(error),
-                        )
+                        !prior_errs
+                            .contains(thegn_core::config_validate::diagnostic_identity(error))
                     })
                     .collect();
                 if parse_err.is_some() || !new_enum_errs.is_empty() {
@@ -182,7 +181,9 @@ pub(crate) fn print_path(path: &Path) {
 
 /// Generate the schema from the type, without constructing effective configuration.
 pub(crate) fn print_schema() {
-    let schema = schemars::schema_for!(Config);
+    let schema = schemars::generate::SchemaSettings::draft07()
+        .into_generator()
+        .into_root_schema_for::<Config>();
     outln!("{}", serde_json::to_string_pretty(&schema).unwrap());
 }
 
@@ -737,7 +738,10 @@ mod tests {
         assert!(written.contains("branch_prefix = \"repaired/\""));
         let errors = thegn_core::config_validate::validate_str(&written);
         assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains("unknown_policy: unknown key"), "{errors:?}");
+        assert!(
+            errors[0].contains("unknown_policy: unknown key"),
+            "{errors:?}"
+        );
     }
 
     #[test]

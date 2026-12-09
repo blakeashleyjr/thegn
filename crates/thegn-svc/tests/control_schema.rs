@@ -120,7 +120,9 @@ fn wire_schema() -> serde_json::Value {
         "version": "1",
         "routes": routes,
         "types": serde_json::Value::Object(props),
-        "definitions": serde_json::to_value(generator.take_definitions(true)).unwrap(),
+        // Match the raw definitions emitted by Schemars 0.8's
+        // `take_definitions()`; applying 1.x transforms changes this snapshot.
+        "definitions": serde_json::to_value(generator.take_definitions(false)).unwrap(),
     })
 }
 
