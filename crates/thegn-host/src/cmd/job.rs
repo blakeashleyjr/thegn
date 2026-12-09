@@ -230,12 +230,12 @@ pub(crate) fn run_recipe(cfg: &Config, args: &RunArgs) -> Result<()> {
         .clone()
         .or_else(|| (!choice.env.is_empty()).then(|| choice.env.clone()));
     let env_name = selected_runner::select_env(cfg, requested.as_deref())?;
-    if let Some(env) = cfg.env.get(&env_name)
+    if let Some(env) = cfg.env.get(env_name)
         && env.placement == thegn_core::config::PlacementMode::AgentOnly
     {
         let refusal = thegn_core::placement::Placement::AgentOnly {
             provider: env.provider.provider.clone(),
-            environment: env_name.clone(),
+            environment: env_name.to_string(),
         }
         .transport_refusal()
         .map(|reason| reason.to_string())

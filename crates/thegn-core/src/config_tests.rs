@@ -3987,6 +3987,7 @@ fn placement_channel_clamp() {
         let env = stable.env.get(name).expect("provider env survives stable clamp");
         assert_eq!(env.provider.provider, expected_provider);
         let placement = crate::envbuild::build_env_placement(
+            name,
             env,
             &stable.sandbox,
             &loc,
@@ -4010,6 +4011,7 @@ fn placement_channel_clamp() {
         let env = dev.env.get(name).expect("provider env survives dev clamp");
         assert_eq!(env.provider.provider, expected_provider);
         let placement = crate::envbuild::build_env_placement(
+            name,
             env,
             &dev.sandbox,
             &loc,

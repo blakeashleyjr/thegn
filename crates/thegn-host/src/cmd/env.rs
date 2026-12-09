@@ -2012,7 +2012,7 @@ fn pull(cfg: &Config, worktree: Option<String>) -> Result<()> {
             Ok(())
         }
         thegn_core::placement::Placement::AgentOnly { .. } => {
-            bail!(
+            anyhow::bail!(
                 "{}",
                 env.placement
                     .transport_refusal()
