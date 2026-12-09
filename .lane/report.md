@@ -1,27 +1,32 @@
 # GIX-091 central gate follow-up
 
-## Fixes in this commit
+## Fixes
 
-- `crates/thegn-svc/src/git/native_diff/filter_route.rs`: gix 0.91's `gix::command::Prepare` no longer converts infallibly into `std::process::Command`. Use `Command::try_from(prepare)` and map the gix preparation error into `io::Error`, which is the existing command-factory error type.
-- `crates/thegn-svc/src/git/native_diff.rs`: gix 0.91 config sections return an owned `BString`; its `.as_ref()` is ambiguous for `Boolean::try_from`. Select `&gix::bstr::BStr` explicitly, matching the `TryFrom<&BStr>` implementation.
-- `crates/thegn-svc/src/git/native_diff.rs`: gix 0.84 `Repository::merge_base()` returned `Id` or a not-found error, while 0.91 returns `Option<Id>`. Convert `None` into an error with context before detaching the ID, preserving the old failure behavior.
-- `crates/thegn-svc/src/git/native_diff.rs`: the filter route returns `anyhow::Result`, while gix resource setup returns `gix::Result`; the old `?` crossed incompatible error types. Run routing in its own `path_operation` boundary, then handle the result in the gix resource setup boundary.
-- `crates/thegn-core/src/config_admission_tests.rs`: the schemars refresh changed `schema_for!` to return `schemars::Schema`, but this validator accepts the project's compatibility `RootSchema`. Generate that root schema with `RootSchema::for_type`.
+- `crates/thegn-core/src/config_compat.rs`, `config_validate.rs`, `config_repo.rs`, `config_admission.rs`, `config_resolve.rs`, `lsp_registry.rs`, and `config_admission_tests.rs`: TOML 1.2 changed `toml::Value`'s `FromStr` implementation to use `ValueDeserializer::parse`, which accepts a single TOML value. These call sites parse complete TOML documents, so `body.parse::<toml::Value>()` rejected valid table documents. Switched document parsing to `toml::from_str::<toml::Value>(...)`, which uses the document deserializer. Updated all affected document-parse test helpers. The serializer buffer migration remains unchanged.
+- `crates/thegn-host/tests/security_e2e.rs`: simplified the boolean guard flagged by `clippy::needless_bool`; prerequisite/skip behavior is unchanged.
+- `crates/thegn-host/src/automation_runtime.rs`: replaced identity `map_or` with `unwrap_or`, preserving the default tuple for a missing session.
+- `crates/thegn-host/src/monitor/graphs/tests.rs`: iterates the requested slice with `enumerate` to satisfy `clippy::needless_range_loop`; the same row indices and bounds checking are preserved.
 
-## Reported diagnostics left unchanged
+## Gate diagnostics assessed
 
-These diagnostics are outside the GIX-091 call-site changes and the named files have no source diff against `tg/lanes-trial`:
+- The three Clippy errors above were fixed.
+- The many reported core config, repo overlay, LSP registry, and admission test failures share the whole-document `Value::FromStr` misuse described above; no assertions or tests were weakened or removed.
+- `thegn-sandbox-proto` is reported as an unused dependency by Cargo. It was left unchanged because `crates/thegn-core/tests/crate_boundaries.rs` explicitly asserts this dependency as a crate-boundary contract.
+- The supplied failure excerpt ends during `config_admission_store::tests::admission_hash_change_requires_readmit`; the same normalization failure accounts for the subsequent admission-store tests listed in the excerpt. No unrelated failures could be isolated from the supplied output.
 
-- `crates/thegn-core/tests/ci_runbook_drift.rs:260,275`: clippy considers the `u32::try_from` calls redundant for the current tree-sitter index type.
-- `crates/thegn-core/src/custom_cmd/command_tests.rs:1`: unused glob import.
-- `crates/thegn-svc/src/inbox/imap.rs:421`: deprecated rustls ring `default_provider` call.
-- `crates/thegn-svc/src/forge/native.rs:1123`, `issue/http.rs:282`, `lsp/mod.rs:1904,2657`, and `plugin/session/admission.rs:171`: deprecated atomic `fetch_update` calls.
+## GIX API migration mapping
 
-The `lsp/mod.rs` diff in this lane only changes digest formatting for the digest dependency migration; it does not touch the reported atomic call sites. The central-gate output also reports `thegn-sandbox-proto` as an unused dependency; this is a Cargo warning, not one of the listed compilation errors. The Git hook installation/refusal messages are hook configuration output, not Rust diagnostics.
+The lane's earlier GIX-091 changes remain as recorded below:
+
+- `crates/thegn-svc/src/git/native_diff/filter_route.rs`: gix 0.84 `Prepare` infallibly converted to `std::process::Command`; gix 0.91 requires `Command::try_from(prepare)`. The new preparation error is mapped into the existing `io::Error` return type.
+- `crates/thegn-svc/src/git/native_diff.rs`: gix 0.91 config sections return owned `BString`; select `&gix::bstr::BStr` explicitly for `Boolean::try_from`.
+- `crates/thegn-svc/src/git/native_diff.rs`: `Repository::merge_base()` changed from a not-found error to `Option<Id>`; convert `None` to an error before detaching the ID, preserving prior failure behavior.
+- `crates/thegn-svc/src/git/native_diff.rs`: filter routing returns `anyhow::Result`, while gix resource setup returns `gix::Result`; keep the filter route in its own `path_operation` boundary and handle its result at the gix resource boundary.
+- `crates/thegn-core/src/config_admission_tests.rs`: schemars 1.x `schema_for!` returns `Schema`; use `RootSchema::for_type` where the validator requires the compatibility root schema.
 
 ## Verification and open questions
 
-- No cargo, just, nix, rustc, build, or test command was run, as required. There were no failing test names or panic messages in the supplied gate output.
-- `git diff --check` passed.
-- The changed gix signatures were checked in the locally installed gix 0.91 and gix-command 0.12.2 sources. I cannot confirm the edits compile without the prohibited build gate; the central VM should verify them.
-- No gix feature was added and no intended diff, filter, or error-classification behavior was changed.
+- No `cargo`, `just`, `nix`, `rustc`, build, or test command was run, as required.
+- `git diff --check` passed before report generation.
+- The parser fix is based on the locally installed TOML 1.2 source: `Value::from_str` delegates to `ValueDeserializer::parse`, while `toml::from_str` delegates to the document `Deserializer::parse`. The central gate should confirm the full failure set is resolved.
+- No gix feature or dependency version was changed.

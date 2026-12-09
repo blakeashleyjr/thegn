@@ -39,8 +39,8 @@ fn assert_cell_styles_rows(
     start_row: usize,
     end_row: usize,
 ) {
-    for row_index in start_row..end_row {
-        let line = &out.lines[row_index];
+    for (offset, line) in out.lines[start_row..end_row].iter().enumerate() {
+        let row_index = start_row + offset;
         let Line::Segs(segs) = line else {
             panic!("expected emitted runs")
         };

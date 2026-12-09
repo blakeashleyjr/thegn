@@ -735,7 +735,10 @@ fn safe_validation_diagnostic(message: &str) -> String {
     let key = message
         .split_once(": ")
         .map_or("configuration", |(key, _)| key);
-    let key = key.chars().flat_map(char::escape_default).collect::<String>();
+    let key = key
+        .chars()
+        .flat_map(char::escape_default)
+        .collect::<String>();
     let location = message
         .rsplit_once(" (line ")
         .filter(|(_, suffix)| suffix.ends_with(')'))
@@ -958,9 +961,7 @@ fn parse_layer(
     if normalized.body.len() > config_budget::MAX_NORMALIZED_BYTES {
         return Err(ConfigAdmissionError::Oversized);
     }
-    let raw: toml::Value = normalized
-        .body
-        .parse()
+    let raw: toml::Value = toml::from_str(&normalized.body)
         .map_err(|_| layer_error(layer, ConfigAdmissionError::ParseInvalid))?;
     config_budget::check_toml_value(&raw)
         .map_err(|_| layer_error(layer, ConfigAdmissionError::Oversized))?;
@@ -1109,9 +1110,8 @@ fn validate_and_apply_overrides(
             source.push_str("v = ");
             source.push_str(trimmed);
             config_budget::scan(source.as_bytes()).map_err(|_| ConfigAdmissionError::Oversized)?;
-            let parsed: toml::Value = source
-                .parse()
-                .map_err(|_| ConfigAdmissionError::CliInvalid)?;
+            let parsed: toml::Value =
+                toml::from_str(&source).map_err(|_| ConfigAdmissionError::CliInvalid)?;
             config_budget::check_toml_value(&parsed)
                 .map_err(|_| ConfigAdmissionError::Oversized)?;
         }
