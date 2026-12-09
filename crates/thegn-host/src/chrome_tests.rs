@@ -386,7 +386,8 @@ fn sidebar_folders_collapsed() {
     };
     assert_eq!(
         sidebar_frame_golden(&model, rect, 0),
-        "0@2+1* alpha\n1@3+1 pinned\n2@4+1 home\n3@5+1 later\n4@6+1 Backend"
+        // Collapsing the folder frees a row for the always-shown TERMINALS banner.
+        "0@2+1* alpha\n1@3+1 pinned\n2@4+1 home\n3@5+1 later\n4@6+1 Backend\n5@7+1 TERMINALS"
     );
     crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Ascii, || {
         let painted = sidebar_paint_golden(&model, rect);
