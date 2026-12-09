@@ -39,7 +39,7 @@ pub struct SandboxBuild {
 pub fn dockerfile_sha256(path: &Path) -> io::Result<String> {
     let mut file = crate::fsperm::open_regular_file_nofollow(path)?;
     let mut hasher = Sha256::new();
-    io::copy(&mut file, &mut hasher)?;
+    hash_reader(&mut file, &mut hasher)?;
     Ok(crate::util::hex_lower(hasher.finalize()))
 }
 
@@ -176,7 +176,7 @@ pub(crate) fn context_sha256_bounded(
                     .len();
                 let mut file_hasher = Sha256::new();
                 let mut bounded = (&mut file).take(remaining.saturating_add(1));
-                let read = io::copy(&mut bounded, &mut file_hasher).map_err(|error| {
+                let read = hash_reader(&mut bounded, &mut file_hasher).map_err(|error| {
                     ContextDigestError::Io {
                         path: path.clone(),
                         error,
@@ -290,6 +290,19 @@ pub fn content_tag(
 fn hash_field(hasher: &mut Sha256, value: &[u8]) {
     hasher.update((value.len() as u64).to_be_bytes());
     hasher.update(value);
+}
+
+fn hash_reader(reader: &mut impl Read, hasher: &mut Sha256) -> io::Result<u64> {
+    let mut buffer = [0; 8192];
+    let mut total = 0u64;
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(total);
+        }
+        hasher.update(&buffer[..read]);
+        total += read as u64;
+    }
 }
 
 fn hash_optional_field(hasher: &mut Sha256, value: Option<&str>) {

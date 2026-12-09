@@ -61,7 +61,8 @@ pub struct Envelope {
 /// `<params>` is compact JSON with recursively sorted object keys, so input
 /// insertion order cannot change the signature.
 pub fn canonical_signing_string(v: u32, id: &str, ts: i64, cap: &str, params: &Value) -> String {
-    let params = serde_json::to_string(&canonical_json_value(params)).unwrap_or_else(|_| "null".into());
+    let params =
+        serde_json::to_string(&canonical_json_value(params)).unwrap_or_else(|_| "null".into());
     format!("{v}\n{id}\n{ts}\n{cap}\n{params}")
 }
 
@@ -83,7 +84,7 @@ fn canonical_json_value(value: &Value) -> Value {
 
 /// The hex HMAC-SHA256 of the canonical form under `secret`.
 pub fn sign(secret: &[u8], v: u32, id: &str, ts: i64, cap: &str, params: &Value) -> String {
-    use hmac::Mac;
+    use hmac::{KeyInit, Mac};
     let mut mac = HmacSha256::new_from_slice(secret).expect("hmac accepts any key length");
     mac.update(canonical_signing_string(v, id, ts, cap, params).as_bytes());
     hex(&mac.finalize().into_bytes())
@@ -480,9 +481,10 @@ mod tests {
             canonical_signing_string(1, "x", 10, "c", &nested_b),
             "nested object key order must not change the signature"
         );
-        assert!(canonical_signing_string(1, "x", 10, "c", &nested_a).ends_with(
-            r#"{"items":[{"b":3,"y":2}],"outer":{"a":1,"z":0}}"#
-        ));
+        assert!(
+            canonical_signing_string(1, "x", 10, "c", &nested_a)
+                .ends_with(r#"{"items":[{"b":3,"y":2}],"outer":{"a":1,"z":0}}"#)
+        );
     }
 
     #[test]
