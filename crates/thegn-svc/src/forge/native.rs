@@ -1120,7 +1120,7 @@ struct TokenPermit(&'static std::sync::atomic::AtomicUsize);
 impl TokenPermit {
     fn acquire(budget: &'static std::sync::atomic::AtomicUsize) -> Option<Self> {
         budget
-            .fetch_update(
+            .try_update(
                 std::sync::atomic::Ordering::AcqRel,
                 std::sync::atomic::Ordering::Acquire,
                 |active| (active < MAX_TOKEN_HELPERS).then_some(active + 1),

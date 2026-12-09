@@ -1294,7 +1294,7 @@ fn only_the_configuration_layers_relax_unknown_keys() {
     assert!(
         !crate::config_validate::validate_schema_value_with_root(
             &row,
-            &schemars::schema_for!(crate::host_config::HostConfig),
+            &crate::schema_compat::RootSchema::for_type::<crate::host_config::HostConfig>(),
         )
         .is_empty()
     );

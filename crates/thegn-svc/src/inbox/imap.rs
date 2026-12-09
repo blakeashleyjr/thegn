@@ -417,13 +417,11 @@ async fn connect_tls(host: &str, port: u16) -> Result<Box<dyn ImapStream>, Inbox
         .map(|name| name.to_owned())
         .map_err(|_| InboxError::Network("invalid TLS server name".into()))?;
     let roots: rustls::RootCertStore = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| InboxError::Network(format!("TLS setup: {e}")))?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let config = rustls::ClientConfig::builder()
+        .with_safe_default_protocol_versions()
+        .map_err(|e| InboxError::Network(format!("TLS setup: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let tcp = tokio::net::TcpStream::connect((host, port))
         .await
         .map_err(|e| InboxError::Network(format!("connect: {}", e.kind())))?;
