@@ -13,6 +13,35 @@ future AI layer must be strictly additive.
 
 ## Requirements
 
+### Requirement: Pipeline dispatch text is safe to inspect in terminal output
+
+Human-readable pipeline roster and status output SHALL render persisted dispatch
+identities, reports, and notes through terminal-safe display text. Report output
+SHALL quote each displayed line, clip it on grapheme boundaries to a bounded
+display width, and cap the number of rendered lines with an explicit omission
+marker. Note cells SHALL truncate on grapheme boundaries and display columns.
+JSON output SHALL preserve the stored value when parsed while escaping terminal
+control and Unicode format characters in its serialized representation.
+
+#### Scenario: A legacy report cannot forge adjacent status output
+
+- **WHEN** a dispatch status report contains terminal controls, bidi formatting,
+  an over-width line, or more than the display line limit
+- **THEN** controls and formatting are visibly neutralized, each shown line is
+  quoted and clipped safely, and omitted lines are reported
+
+#### Scenario: A clipped note does not split a grapheme
+
+- **WHEN** a roster note is clipped at the cell boundary
+- **THEN** the display preserves complete grapheme clusters and does not exceed
+  the configured display width
+
+#### Scenario: JSON retains canonical values without raw terminal controls
+
+- **WHEN** dispatch JSON contains terminal-sensitive text
+- **THEN** the serialized document uses JSON escapes for those characters and
+  parsing it returns the original stored values
+
 ### Requirement: Managed coding-agent accounts have a non-empty exact name
 
 The account resolver SHALL reject an empty or whitespace-only account name

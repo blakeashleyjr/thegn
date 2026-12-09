@@ -6,7 +6,6 @@ use crate::issue::{AgentDispatch, DispatchNote};
 use std::collections::HashMap;
 use std::fmt;
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
 
 // --- text validation --------------------------------------------------------
@@ -129,35 +128,9 @@ pub fn display_fit(s: &str, cells: usize) -> String {
     if cells == 0 {
         return String::new();
     }
-
-    let safe = display_cell(s);
-    let mut output = String::new();
-    let mut width = 0;
-    let mut truncated = false;
-
-    for c in safe.chars() {
-        let char_width = UnicodeWidthChar::width(c).unwrap_or(0);
-        if output.is_empty() && char_width == 0 {
-            continue;
-        }
-        if width + char_width > cells {
-            truncated = true;
-            break;
-        }
-        output.push(c);
-        width += char_width;
-    }
-
-    if truncated {
-        while width + 1 > cells
-            && let Some(last) = output.pop()
-        {
-            width -= UnicodeWidthChar::width(last).unwrap_or(0);
-        }
-        output.push('…');
-        width += 1;
-    }
-    output.push_str(&" ".repeat(cells - width));
+    let clipped = display_clip_meta(s, cells);
+    let mut output = clipped.text;
+    output.push_str(&" ".repeat(cells.saturating_sub(clipped.shown_cells)));
     output
 }
 
@@ -817,6 +790,13 @@ mod tests {
     #[test]
     fn display_fit_drops_a_leading_zero_width_character() {
         assert_eq!(display_fit("\u{0301}x", 2), "x ");
+    }
+
+    #[test]
+    fn display_fit_never_splits_a_combining_grapheme_cluster() {
+        let shown = display_fit("a\u{301}\u{302}bc", 2);
+        assert_eq!(shown, "a\u{301}\u{302}…");
+        assert_eq!(UnicodeWidthStr::width(shown.as_str()), 2);
     }
 
     #[test]

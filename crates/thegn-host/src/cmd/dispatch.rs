@@ -1784,7 +1784,8 @@ fn note_cell(note: Option<&str>) -> String {
         return "-".into();
     };
     let one_line = n.split_whitespace().collect::<Vec<_>>().join(" ");
-    pipeline_report::display_fit(&one_line, MAX)
+    pipeline_report::display_clip_meta(&one_line, MAX)
+        .text
         .trim_end()
         .to_string()
 }
@@ -1801,12 +1802,25 @@ fn display_dispatch_cells(
     )
 }
 
-/// Render legacy multiline text one terminal-safe physical line at a time.
+/// Render legacy multiline text as a bounded, visibly quoted block.
 fn display_multiline(text: &str) -> String {
-    text.lines()
-        .map(pipeline_report::display_cell)
-        .collect::<Vec<_>>()
-        .join("\n")
+    const MAX_LINES: usize = 100;
+    const MAX_LINE_CELLS: usize = 240;
+
+    let mut lines = text.lines();
+    let mut shown = lines
+        .by_ref()
+        .take(MAX_LINES)
+        .map(|line| {
+            let clipped = pipeline_report::display_clip_meta(line, MAX_LINE_CELLS);
+            format!("  | {}", clipped.text)
+        })
+        .collect::<Vec<_>>();
+    let omitted = lines.count();
+    if omitted > 0 {
+        shown.push(format!("  | … {omitted} additional lines omitted"));
+    }
+    shown.join("\n")
 }
 
 /// Should recording `status` prompt for a reason that was not given?
@@ -4403,6 +4417,15 @@ mod tests {
     }
 
     #[test]
+    fn note_cell_truncation_keeps_combining_marks_with_their_base() {
+        let note = format!("{}e\u{301}z", "a".repeat(32));
+        let shown = note_cell(Some(&note));
+        assert!(shown.ends_with('…'));
+        assert!(!shown.ends_with('\u{301}'));
+        assert_eq!(thegn_core::ui_text::text_cells(&shown), 33);
+    }
+
+    #[test]
     fn note_quota_status_json_reports_total_shown_truncated_and_quota() {
         let (_dir, db) = db("note-quota-status");
         let row = put(
@@ -4484,10 +4507,24 @@ mod tests {
     fn status_multiline_display_sanitizes_each_legacy_line() {
         let shown = display_multiline("report\x1b[2J\n\u{202e}verdict\u{0085}");
         assert_eq!(shown.lines().count(), 2);
+        assert!(shown.lines().all(|line| line.starts_with("  | ")));
         assert!(shown.lines().all(|line| {
             line.chars()
                 .all(|c| !c.is_control() && !pipeline_report::is_format_control(c))
         }));
+    }
+
+    #[test]
+    fn status_multiline_display_bounds_rows_and_line_width() {
+        let many_lines = (0..105).map(|_| "x".repeat(300)).collect::<Vec<_>>().join("\n");
+        let shown = display_multiline(&many_lines);
+        let lines = shown.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 101);
+        assert!(lines[..100].iter().all(|line| line.starts_with("  | ")));
+        assert_eq!(lines[100], "  | … 5 additional lines omitted");
+        assert!(lines[..100]
+            .iter()
+            .all(|line| pipeline_report::display_clip_meta(line, 244).shown_cells <= 244));
     }
 
     #[test]
