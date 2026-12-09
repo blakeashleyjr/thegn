@@ -24,7 +24,6 @@ this is why:
 
 | Feature   | Covers                                                                         | Config     |
 | --------- | ------------------------------------------------------------------------------ | ---------- |
-| `observe` | the Observe dashboard and fleet-view app tab (dev-only while it is redesigned) | `[observe]` |
 | `lead`    | the Lead meta agent: a hosted agent CLI in a global tab                        | `[lead]`   |
 
 Voice dictation (`[voice]`, [[voice]]) graduated and is **stable**: it is

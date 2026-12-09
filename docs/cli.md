@@ -46,9 +46,8 @@ channel (`.#dev` flake output or `THEGN_CHANNEL=dev`); a stable build refuses
 dev-only verbs with a message identifying each as a dev-channel feature and
 directing you to the dev build or `THEGN_CHANNEL=dev`. Remote offload
 (`host`, `placement`, `fleet`, `job`, Sprites and Vercel environments) is
-stable. Observe dashboards are dev-only while redesigned; plugin app tabs are
-stable. The stable/dev matrix is shown by `thegn doctor` and [release
-channels](help/release-channels.md).
+stable. Plugin app tabs are stable. The stable/dev matrix is shown by
+`thegn doctor` and [release channels](help/release-channels.md).
 
 `voice setup [--language en|auto] [--model NAME] [--kind embedded|http|command|hex]`
 configures experimental dictation. Setup confirms model size before download;

@@ -708,7 +708,7 @@ silently not applied: `[sandbox]` (and everything nested under it),
 `[presets]`, `[profiles]`, `[worktree_templates]`, `[watch]`, `[ci]`,
 `[pr]`, `[issues]`, `[jobs]`, `[model_proxy]`, `[mcp]`, `[mcp_proxy]`,
 `[mcp_servers.*]`, `[managed_tools.*]`, `[calendar]`, `[voice]`, `[lead]`, `[pins]`,
-`[secrets]`, `[credentials]`, `[bundle]`, `[zone.*]`, `[observe]` (dev-only),
+`[secrets]`, `[credentials]`, `[bundle]`, `[zone.*]`,
 `[weather]`, `[usage]`, `[disk]`, `[drawer]`, `[media]`, `[stats]`, and the
 per-project overlay
 `[project.<slug>]` (also written `[workspace.<slug>]`, which is normalized to

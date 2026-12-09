@@ -63,6 +63,7 @@ dropping the managed host pool, so env resolution retains a non-empty target.
 
 #### Scenario: Observe has no stable-channel entry points
 
+- **GIVEN** the app tab strip contains only the built-in Work tab
 - **WHEN** a stable binary loads `[observe] enabled = true`
 - **THEN** Observe is clamped off, its app tab and palette navigation are
   absent, and the second-tab shortcut is not claimed

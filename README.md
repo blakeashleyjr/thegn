@@ -668,7 +668,6 @@ features that are not yet implemented (`thegn doctor` lists them). Remote
 offload (Sprites and Vercel environments, SSH/mosh remotes, host placement) is
 stable and works by default.
 
-Observe dashboards are available only on the dev channel while redesigned.
 Plugin app tabs are stable. Voice dictation is also stable, but it is off until
 you run `thegn voice setup` or set `[voice] enabled = true`. Native dictation is
 available in the Nix package and macOS Apple silicon release, but not in the

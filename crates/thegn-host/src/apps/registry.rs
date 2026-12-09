@@ -106,6 +106,7 @@ mod tests {
         use thegn_core::channel::{Channel, Feature};
         use termwiz::input::{KeyCode, Modifiers};
 
+        let _channel_guard = crate::handlers::plugins::app_tests::channel_guard(Channel::Stable);
         let mut cfg = Config::default();
         cfg.observe.enabled = true;
 
@@ -121,10 +122,28 @@ mod tests {
             "Alt+2 must not claim a missing second app tab"
         );
 
-        let palette = crate::palette::build_command_palette_items(&cfg);
+        let session = crate::session::Session::default();
+        let palette = crate::palette::build_palette_seed(&session, &cfg, &[]);
         assert!(
             palette.iter().all(|item| item.key != "observe"),
             "stable command palette must not expose an Observe action"
+        );
+        let config_help = palette
+            .iter()
+            .find(|item| item.key == "help:config-reference")
+            .expect("config reference is included in the production palette seed");
+        assert!(
+            !config_help.search.to_lowercase().contains("observe"),
+            "stable palette search must not expose Observe config instructions"
+        );
+        let (help, errors) = crate::help::pages::build_registry(&cfg);
+        assert!(errors.is_empty(), "stable help registry errors: {errors:?}");
+        let config_reference = help
+            .page("config-reference")
+            .expect("generated config reference is registered");
+        assert!(
+            !config_reference.body.to_lowercase().contains("observe"),
+            "stable help config reference must not expose Observe instructions"
         );
 
         let mut dev_cfg = Config::default();
