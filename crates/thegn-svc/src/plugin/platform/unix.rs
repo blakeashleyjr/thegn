@@ -14,6 +14,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::time::Instant;
 
 const MAX_TRACKED_DESCENDANTS: usize = 4096;
+#[cfg(target_os = "linux")]
 pub(crate) const ESCAPEE_REFRESH_INTERVAL: std::time::Duration =
     std::time::Duration::from_millis(20);
 #[cfg(target_os = "linux")]
@@ -781,18 +782,18 @@ impl Leader {
             if self.signal_override.is_some() {
                 Vec::new()
             } else {
-                let mut tracked = linux_descendants(leader_pid);
-                #[cfg(target_os = "linux")]
-                merge_tracked(&mut tracked, self.tracked_descendants.clone());
-                tracked
+                linux_descendants(leader_pid)
             }
             #[cfg(not(test))]
             {
-                let mut tracked = linux_descendants(leader_pid);
-                #[cfg(target_os = "linux")]
-                merge_tracked(&mut tracked, self.tracked_descendants.clone());
-                tracked
+                linux_descendants(leader_pid)
             }
+        };
+        #[cfg(target_os = "linux")]
+        let tracked = {
+            let mut tracked = tracked;
+            merge_tracked(&mut tracked, self.tracked_descendants.clone());
+            tracked
         };
         let group = -leader_pid;
         let mut group_result = self.signal_group(group);
@@ -899,7 +900,7 @@ impl Leader {
     }
 
     #[cfg(target_os = "linux")]
-    pub async fn wait_descendants_until(&self, deadline: Instant) -> bool {
+    pub async fn wait_descendants_until(&mut self, deadline: Instant) -> bool {
         loop {
             if !tracked_descendant_alive(&self.tracked_descendants) {
                 return true;
@@ -918,9 +919,6 @@ impl Leader {
     pub fn kill_tracked_descendants(&self) {
         kill_tracked(&self.tracked_descendants);
     }
-
-    #[cfg(not(target_os = "linux"))]
-    pub fn refresh_descendants(&mut self) {}
 
     fn signal_group(&mut self, group: libc::pid_t) -> io::Result<()> {
         #[cfg(test)]

@@ -248,6 +248,14 @@ async fn write(
     std::future::pending().await
 }
 
+async fn descendant_refresh_tick(timer: &mut Option<tokio::time::Interval>) {
+    if let Some(timer) = timer {
+        timer.tick().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
 async fn running(
     process: &mut Process,
     shared: &Shared,
@@ -263,13 +271,7 @@ async fn running(
     let mut stderr_live = true;
     let mut active: Option<(Vec<u8>, usize, Instant)> = None;
     let mut stdin_closed = false;
-    #[cfg(target_os = "linux")]
-    let mut escapee_refresh = tokio::time::interval_at(
-        Instant::now() + super::super::platform::ESCAPEE_REFRESH_INTERVAL,
-        super::super::platform::ESCAPEE_REFRESH_INTERVAL,
-    );
-    #[cfg(target_os = "linux")]
-    escapee_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut escapee_refresh = super::super::platform::resident_refresh_timer();
     loop {
         // Register before inspecting the latch/queue to avoid losing a close or
         // first frame between inspecting state and going to sleep.
@@ -313,8 +315,9 @@ async fn running(
             biased;
             _ = &mut wake => {}
             _ = expired => return CloseReason::WriteTimeout,
-            #[cfg(target_os = "linux")]
-            _ = escapee_refresh.tick() => process.leader.refresh_descendants(),
+            _ = descendant_refresh_tick(&mut escapee_refresh) => {
+                super::super::platform::refresh_descendants(&mut process.leader);
+            }
             ready = process.leader.wait_ready() => {
                 if let Err(error) = ready { process.errors.push(format!("leader observation: {error}")); }
                 return CloseReason::ProcessExit;
@@ -342,7 +345,7 @@ async fn running(
             },
         }
         // Sustained output must not monopolize an executor worker. This is
-        // useful-work yielding; resident idle has no timer.
+        // useful-work yielding; only Linux adds periodic descendant refreshes.
         tokio::task::yield_now().await;
     }
 }
@@ -385,14 +388,10 @@ async fn cleanup(
             }
         }
     };
-    #[cfg(target_os = "linux")]
-    {
-        process.leader.kill_tracked_descendants();
-        if !process.leader.wait_descendants_until(deadline).await {
-            process
-                .errors
-                .push("tracked descendant termination deadline elapsed".into());
-        }
+    if !super::super::platform::cleanup_descendants(&mut process.leader, deadline).await {
+        process
+            .errors
+            .push("tracked descendant termination deadline elapsed".into());
     }
     // Drain already written output after leader exit (without losing the final
     // response), but bound inherited-pipe drainage independently of reaping.

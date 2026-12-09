@@ -52,36 +52,36 @@ Resident plugins SHALL run as one long-lived process each, spoken to over NDJSON
 - **AND** the plugin is disabled or its host generation shuts down
 - **THEN** the retry timer is canceled and cannot enqueue a restart for that plugin
 
-### Requirement: Linux plugin shutdown retains observed escaped descendants
+### Requirement: Linux plugin shutdown contains every plugin descendant
 
-Linux plugin supervisors SHALL periodically snapshot each live plugin's
-`/proc` descendant subtree while the plugin is running, retain observed
-descendant identities with their process start times, and on stop, timeout, or
-leader exit kill the retained descendants plus a final live-tree snapshot
-within the existing shutdown deadline. Teardown SHALL signal only identities
-observed beneath that plugin and whose start time still matches; it SHALL NOT
-discover targets with a host-wide process scan. Platforms without this Linux
-tracking remain governed by their platform tracks.
+Linux plugin supervisors SHALL establish kernel-owned containment before the
+plugin can execute or fork. On stop, timeout, cancellation, or leader exit,
+teardown SHALL terminate every process in that containment within the existing
+shutdown deadline. If the required containment cannot be established, plugin
+admission SHALL fail before the plugin can execute. Periodic `/proc` snapshots
+may support diagnostics, but SHALL NOT be the authority for containment,
+identity, or admission. Platforms without this Linux containment remain
+governed by their platform tracks.
 
-#### Scenario: Stopping a plugin kills an observed setsid descendant
+#### Scenario: Stopping a plugin kills every setsid descendant
 
-- **WHEN** a Linux plugin starts a `setsid` grandchild that remains alive until
-  plugin stop
+- **WHEN** a Linux plugin starts a `setsid` grandchild and plugin stop begins
 - **THEN** stop kills the grandchild within the bounded shutdown deadline
 
-#### Scenario: A resident write timeout kills an observed setsid descendant
+#### Scenario: A resident write timeout kills a re-parented setsid descendant
 
-- **WHEN** a Linux plugin starts a `setsid` grandchild and its resident write
+- **WHEN** a Linux plugin starts a `setsid` grandchild, the grandchild is
+  re-parented before the first userspace snapshot, and its resident write
   deadline expires
 - **THEN** timeout cleanup kills the grandchild within the shared shutdown
   deadline
 
-#### Scenario: A successful leader exit does not release tracked descendants
+#### Scenario: A successful leader exit does not release its descendants
 
-- **WHEN** a Linux plugin starts a `setsid` descendant, the supervisor records
-  it, and the plugin leader exits successfully before shutdown cleanup
-- **THEN** cleanup kills the recorded descendant without signaling an
-  unrelated or PID-reused process
+- **WHEN** a Linux plugin starts a `setsid` descendant and the plugin leader
+  exits successfully before shutdown cleanup
+- **THEN** cleanup kills the descendant without signaling an unrelated or
+  PID-reused process
 
 ### Requirement: Verbs apply to the negotiated model
 
