@@ -15,7 +15,7 @@
 //! [`crate::drawer_state::DrawerPool`].
 //!
 //! Eviction (and the `limit = 0` reap-on-switch) drops each evicted pane
-//! through [`Panes::detach_pane`](crate::panes::Panes::detach_pane), **not** a
+//! through `Panes::detach_pane`, **not** a
 //! bare `table.remove`: a daemon-backed pane is marked detach-on-drop so its
 //! server-side session keeps running in the pane daemon (the next visit
 //! warm-reattaches it) rather than being killed — only in-process PTY panes
