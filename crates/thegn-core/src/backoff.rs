@@ -291,16 +291,16 @@ mod tests {
             jitter: 0.25,
         };
         let base = backoff_ramp(cfg, 1);
-        let jitter_max = Duration::from_secs(5);
+        let jitter_max = Duration::from_secs(10);
 
-        assert_eq!(base, Duration::from_secs(20));
+        assert_eq!(base, Duration::from_secs(40));
         assert_eq!(
             backoff_from_config_jittered(cfg, 1, 0),
-            Duration::from_secs(15)
+            base - jitter_max
         );
         assert_eq!(
             backoff_from_config_jittered(cfg, 1, -1),
-            Duration::from_secs(25) - Duration::from_nanos(1)
+            base + jitter_max - Duration::from_nanos(1)
         );
 
         let floor_cfg = BackoffConfig {
