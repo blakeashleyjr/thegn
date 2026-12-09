@@ -12,6 +12,7 @@ The supplied gate listed no Clippy errors.
 - `thegn-host::static_commands_process::static_output_precedes_legacy_migration_and_both_profile_selectors`: same `config schema` dialect mismatch; fixed by generating the CLI schema as draft-07.
 - `thegn-host::static_commands_process::unix::static_commands_skip_config_but_configured_commands_refuse_fifo_sources`: same `config schema` dialect mismatch; fixed by generating the CLI schema as draft-07.
 - `thegn-job-spec::contract::schemas_and_a_terminal_result_are_available_without_a_daemon`: `job_schema()` and `result_schema()` used Schemars 1's default 2020-12 output, but the published schemas and contract use draft-07 (`definitions` and draft-07 regex placement). Updated both producers to use draft-07 settings.
+- `thegn-job-spec::contract::schemas_and_a_terminal_result_are_available_without_a_daemon` (central gate rerun): the schema snapshot produced by Schemars 1 represents each `JobStatus` discriminator with draft-07 `const`, but the contract test only searched for a single-value `enum`; it therefore failed to find the `Rejected` shape and unwrapped `None`. Updated the lookup to match the exact status value through either `const` or a single-value `enum`, preserving the assertion that the fixture corresponds to `Rejected`.
 
 ## Earlier lane fixes retained
 
@@ -30,4 +31,4 @@ Cargo reported `thegn-sandbox-proto` as unused in `crates/thegn-core/Cargo.toml`
 
 - `git diff --check` passed.
 - Did not run Cargo, Just, Nix, rustc, builds, or tests, as requested.
-- The central gate was not rerun. The fixes above follow the reported failures and Schemars 1 API semantics, but their build-gate result remains unverified on this machine.
+- The central gate was not rerun. This fix follows the committed generated schema and Schemars 1 draft-07 output, but its build-gate result remains unverified on this machine.

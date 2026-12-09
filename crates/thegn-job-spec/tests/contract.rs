@@ -310,7 +310,13 @@ fn schemas_and_a_terminal_result_are_available_without_a_daemon() {
         .unwrap();
     let rejected = shapes
         .iter()
-        .find(|shape| shape["properties"]["kind"]["enum"][0] == status["kind"])
+        .find(|shape| {
+            let kind = &shape["properties"]["kind"];
+            kind["const"] == status["kind"]
+                || kind["enum"]
+                    .as_array()
+                    .is_some_and(|values| values.first() == Some(&status["kind"]))
+        })
         .unwrap();
     for key in rejected["required"].as_array().unwrap() {
         assert!(
