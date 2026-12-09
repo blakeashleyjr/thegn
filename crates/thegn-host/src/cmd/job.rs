@@ -230,6 +230,18 @@ pub(crate) fn run_recipe(cfg: &Config, args: &RunArgs) -> Result<()> {
         .clone()
         .or_else(|| (!choice.env.is_empty()).then(|| choice.env.clone()));
     let env_name = selected_runner::select_env(cfg, requested.as_deref())?;
+    if let Some(env) = cfg.env.get(&env_name)
+        && env.placement == thegn_core::config::PlacementMode::AgentOnly
+    {
+        let refusal = thegn_core::placement::Placement::AgentOnly {
+            provider: env.provider.provider.clone(),
+            environment: env_name.clone(),
+        }
+        .transport_refusal()
+        .map(|reason| reason.to_string())
+        .unwrap_or_else(|| "agent-only environment does not support shell jobs".to_string());
+        bail!("{refusal}");
+    }
     let project = selected_runner::project_key(&repo_root).ok_or_else(|| {
         anyhow!(
             "cannot derive a project name from {}; it needs an ASCII letter or digit",

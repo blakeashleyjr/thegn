@@ -1451,7 +1451,9 @@ pub const HOSTNAME_RULES: HostnameRulesPolicy = HostnameRulesPolicy::WarnUnenfor
 fn placement_lowers_hostname_rules(placement: &Placement) -> bool {
     match placement {
         Placement::Provider(p) => crate::config::EnvProviderKind::of(&p.provider).egress_api(),
-        Placement::Local | Placement::Ssh(_) | Placement::K8s(_) => false,
+        Placement::Local | Placement::Ssh(_) | Placement::K8s(_) | Placement::AgentOnly { .. } => {
+            false
+        }
     }
 }
 

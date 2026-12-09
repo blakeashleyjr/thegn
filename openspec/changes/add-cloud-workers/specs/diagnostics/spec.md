@@ -4,8 +4,8 @@
 
 ### Requirement: Worker failures have stable codes
 
-Worker lifecycle failures SHALL expose a stable machine-readable code and a
-safe human-readable message. Diagnostic output MUST NOT include provider
+Worker lifecycle failures SHALL expose a stable machine-readable code and an
+independent safe human-readable message. Diagnostic output MUST NOT include provider
 credentials or raw secret material.
 
 #### Scenario: Provider reports a worker failure

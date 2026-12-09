@@ -517,7 +517,7 @@ pub fn prepare_sandbox_env_with_selection(
         return Err(SandboxHalt {
             env_name: env_name.clone(),
             placement: placement_label.clone(),
-            reason,
+            reason: reason.to_string(),
             ask: false,
             dormant: None,
             sealed_home: false,
@@ -6162,6 +6162,15 @@ fn deprovision_sync_in(dir: &Path, cfg: &Config, path: &str) -> Result<(), Strin
                 entry.env_name
             ));
         };
+        if env.placement == thegn_core::config::PlacementMode::AgentOnly {
+            return Err(thegn_core::placement::Placement::AgentOnly {
+                provider: env.provider.provider.clone(),
+                environment: entry.env_name,
+            }
+            .transport_refusal()
+            .map(|reason| reason.to_string())
+            .unwrap_or_else(|| "agent-only environment does not support sync".to_string()));
+        }
         let Some((provider, id, workdir)) = provider_sync_target(cfg, &entry.env_name) else {
             return Err(format!(
                 "provider sync journal entry for {path} names environment {} whose provider sync target is unavailable; keeping the entry",
@@ -6216,6 +6225,17 @@ fn deprovision_sync_in(dir: &Path, cfg: &Config, path: &str) -> Result<(), Strin
         return finish_provider_sync(dir, path, &entry.env_name, result);
     };
 
+    if let Some(env) = cfg.env.get(&env_name)
+        && env.placement == thegn_core::config::PlacementMode::AgentOnly
+    {
+        return Err(thegn_core::placement::Placement::AgentOnly {
+            provider: env.provider.provider.clone(),
+            environment: env_name,
+        }
+        .transport_refusal()
+        .map(|reason| reason.to_string())
+        .unwrap_or_else(|| "agent-only environment does not support sync".to_string()));
+    }
     let result = match provider_sync_target(cfg, &env_name) {
         Some((provider, id, workdir)) => {
             if let Ok(Some(entry)) = thegn_svc::sync_journal::load_at(dir, path)
@@ -6494,7 +6514,10 @@ pub struct LaunchExtras<'a> {
 ///   would silently run a provider/remote env on the host.
 pub(crate) fn host_argv_refusal(sb: &SandboxOutcome) -> Option<String> {
     match &sb.spec {
-        Some(spec) => spec.placement.transport_refusal(),
+        Some(spec) => spec
+            .placement
+            .transport_refusal()
+            .map(|reason| reason.to_string()),
         None if sb.is_remote || sb.location.is_some() => {
             Some("refusing to run a provider/remote env on the host".to_string())
         }

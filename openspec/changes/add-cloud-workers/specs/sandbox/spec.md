@@ -5,7 +5,7 @@
 ### Requirement: Agent-only placements refuse shell transport
 
 Thegn SHALL represent providers that accept worker requests but expose no shell
-as `Placement::AgentOnly { provider }`. Any operation that requires exec, a
+as `Placement::AgentOnly { provider, environment }`. Any operation that requires exec, a
 PTY, SSH, or port forwarding MUST refuse before side effects with the shared
 message: “`<env>` runs cloud workers only; use `thegn worker spawn --env <env>`”.
 

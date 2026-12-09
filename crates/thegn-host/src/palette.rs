@@ -914,6 +914,7 @@ fn build_env_palette_in(
                     format!("{}:{}", e.provider.provider, e.provider.id)
                 }
             }
+            P::AgentOnly => format!("worker:{}", e.provider.provider),
         };
         items.push(crate::palette::PaletteItem::new(
             name.clone(),

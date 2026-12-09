@@ -606,6 +606,7 @@ pub fn provider_table_warnings(cfg: &crate::config::Config) -> Vec<String> {
         let p = &env.provider;
         let provider = p.provider.trim().to_ascii_lowercase();
         if !p.login_homes.is_empty()
+            && env.placement != crate::config::PlacementMode::AgentOnly
             && (provider.is_empty() || env.placement != crate::config::PlacementMode::Provider)
         {
             warnings.push(format!(
@@ -654,7 +655,9 @@ pub fn provider_table_warnings(cfg: &crate::config::Config) -> Vec<String> {
                 ));
             }
         }
-        if env.placement != crate::config::PlacementMode::Provider {
+        if env.placement != crate::config::PlacementMode::Provider
+            && env.placement != crate::config::PlacementMode::AgentOnly
+        {
             warnings.push(format!(
                 "env.{env_name}.provider.provider: env.{env_name} has a provider table but placement is \"{}\"; add placement = \"provider\" or it runs locally",
                 env.placement.as_str()

@@ -150,6 +150,7 @@ pub fn env_snapshots(cfg: &Config, bound: Option<&str>) -> Vec<EnvSnapshot> {
                     }
                     target
                 }
+                PlacementMode::AgentOnly => format!("worker provider {}", e.provider.provider),
                 PlacementMode::Local => String::new(),
             };
             push_detail(&mut detail, "target", target);

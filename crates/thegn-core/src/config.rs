@@ -749,12 +749,14 @@ config_enum! {
 config_enum! {
     /// Where a named environment's processes run (its [`crate::placement`]).
     /// `local` runs on the host; `ssh`/`mosh` over ssh; `k8s` inside a pod via
-    /// `kubectl exec`; `provider` through a managed-sandbox provider (Daytona, …).
+    /// `kubectl exec`; `provider` through a managed sandbox; `agent-only` runs
+    /// cloud workers without exposing a shell transport.
     pub enum PlacementMode: "placement" {
         Local = "local" | "host",
         Ssh = "ssh" | "mosh" | "remote",
         K8s = "k8s" | "kubernetes" | "kube",
         Provider = "provider",
+        AgentOnly = "agent-only",
     } default = Local;
 }
 config_enum! {

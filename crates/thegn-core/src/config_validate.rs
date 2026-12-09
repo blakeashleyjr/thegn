@@ -635,7 +635,16 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     }
     batch!(crate::custom_cmd::validate_commands(&cfg.git_commands));
     batch!(cfg.autopilot.validate("autopilot"));
+    batch!(cfg.workers.validate());
     for (name, env) in &cfg.env {
+        if env.placement == crate::config::PlacementMode::AgentOnly
+            && env.provider.provider.trim().is_empty()
+        {
+            errs.push(format!(
+                "env.{name}.provider.provider must name the agent-only provider"
+            ));
+            stop!();
+        }
         if let Some(builder) = &env.builder {
             if env.placement != crate::config::PlacementMode::Ssh {
                 errs.push(format!(

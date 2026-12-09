@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::config_enum;
+use crate::config::{config_enum, config_warn};
 
 config_enum! {
     /// Worker routing preference. Metered routes still require
@@ -29,7 +29,7 @@ pub struct WorkersConfig {
     pub allow_metered: bool,
     /// Minimum available local capacity, as a percentage, before dispatch.
     pub min_headroom_pct: u8,
-    /// Maximum number of active workers across providers.
+    /// Maximum number of active workers across providers. Zero refuses all dispatches.
     pub max_active: usize,
     /// Maximum metered spend per UTC day in USD. Zero disables metered spend.
     pub metered_daily_usd: f64,
@@ -37,8 +37,25 @@ pub struct WorkersConfig {
     pub default_model: String,
     /// Default model effort.
     pub default_effort: WorkerEffort,
-    /// Optional per-worker budget in USD.
+    /// Optional per-worker budget in USD. Zero means no global budget override.
     pub default_budget_usd: f64,
+}
+
+impl WorkersConfig {
+    /// Validate worker admission policy before any provider dispatch.
+    pub fn validate(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if self.min_headroom_pct > 100 {
+            errors.push("workers.min_headroom_pct must be between 0 and 100".to_string());
+        }
+        if !self.metered_daily_usd.is_finite() || self.metered_daily_usd < 0.0 {
+            errors.push("workers.metered_daily_usd must be finite and non-negative".to_string());
+        }
+        if !self.default_budget_usd.is_finite() || self.default_budget_usd < 0.0 {
+            errors.push("workers.default_budget_usd must be finite and non-negative".to_string());
+        }
+        errors
+    }
 }
 
 impl Default for WorkersConfig {
@@ -84,7 +101,60 @@ default_effort = "high"
 
     #[test]
     fn workers_config_rejects_unknown_enum_values() {
-        assert!(toml::from_str::<WorkersConfig>("route = \"automatic\"").is_err());
-        assert!(toml::from_str::<WorkersConfig>("default_effort = \"extreme\"").is_err());
+        for (body, key) in [
+            ("route = \"automatic\"", "workers.route"),
+            ("default_effort = \"extreme\"", "workers.default_effort"),
+        ] {
+            assert!(
+                crate::config_validate::validate_diagnostics(&format!("[workers]\n{body}"))
+                    .iter()
+                    .any(|diagnostic| diagnostic.message.contains(key)),
+                "strict config validation must reject {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn workers_admission_accepts_boundaries_and_rejects_invalid_budgets() {
+        for pct in [0, 100] {
+            let config = WorkersConfig {
+                min_headroom_pct: pct,
+                ..Default::default()
+            };
+            assert!(config.validate().is_empty(), "{pct}");
+        }
+        let zero_spend = WorkersConfig::default();
+        assert_eq!(zero_spend.metered_daily_usd, 0.0);
+        assert!(zero_spend.validate().is_empty());
+        let zero_concurrency = WorkersConfig {
+            max_active: 0,
+            ..Default::default()
+        };
+        assert!(zero_concurrency.validate().is_empty());
+        let invalid = [
+            WorkersConfig {
+                min_headroom_pct: 101,
+                ..Default::default()
+            },
+            WorkersConfig {
+                metered_daily_usd: -1.0,
+                ..Default::default()
+            },
+            WorkersConfig {
+                metered_daily_usd: f64::NAN,
+                ..Default::default()
+            },
+            WorkersConfig {
+                default_budget_usd: -1.0,
+                ..Default::default()
+            },
+            WorkersConfig {
+                default_budget_usd: f64::INFINITY,
+                ..Default::default()
+            },
+        ];
+        for config in invalid {
+            assert!(!config.validate().is_empty(), "{config:?}");
+        }
     }
 }
