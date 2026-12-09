@@ -649,7 +649,8 @@ mod tests {
         vercel.focus = Field::Egress;
         let vercel_frame = frame(&vercel);
         for row in [
-            "kind    ‹ vercel ›",
+            // Only the focused selector (network, here) carries the ‹ › chevrons.
+            "kind    vercel",
             "name    ❯ env name (e.g. fly-dev)",
             "token   ❯ paste API token (stored securely)",
             "team    ❯ team_… (Vercel team id)",
