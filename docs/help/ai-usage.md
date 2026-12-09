@@ -109,17 +109,24 @@ it excludes one home, it doesn't say where the harness lives.
 **Codex** publishes its rate-limit snapshot to disk, in the newest
 `~/.codex/sessions/**/rollout-*.jsonl` — the same numbers `/status` shows. It is
 read offline, with no network access at all, and carries its own cumulative token
-counters.
+counters. The tracker reads local session data, not Codex login credentials.
+The official `/status` command is intended for interactive inspection; OpenAI
+does not document a machine-readable interface for Codex subscription quota.
 
 **Claude** and **Antigravity** publish no window state to disk. Their windows
 require one lightweight authenticated request per account, using the OAuth token
 already sitting in the credential home. `[usage] allow_network` defaults to
 `false`. Setting it to `true` permits thegn to send that saved token to
 `api.anthropic.com` for Claude usage (and to Google's quota endpoint for
-Antigravity); it does not describe whether the network is connected. No request
-is made while this consent is off.
+Antigravity); it does not describe whether the network is connected. Anthropic
+does not document Claude's usage endpoint and states that subscription OAuth is
+intended for native apps, with restrictions on third-party collection or routing
+of session tokens. The confirmation names this limitation before sending any
+token. No credential is read and no request is made while consent is off.
 When consent is off, `n` in the overlay opens a `[y/N]` confirmation; `y`
 stores `usage.allow_network = true` and immediately refreshes usage.
+The findings behind these choices are recorded in the
+[usage source review](../usage-source-review.md).
 
 `[usage] hidden` is a list of account labels or credential-home paths excluded
 from the overlay and statusbar badge. It defaults to `[]`. Press `t` in the

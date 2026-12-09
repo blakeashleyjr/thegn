@@ -5271,14 +5271,12 @@ vocabulary = []
 # Opt in to gathering usage. Off by default, including on the stable channel;
 # while off, no usage polls, transcript scans, or credential reads occur.
 enabled = false
-# Allow the outward-facing live fetches. Only Codex persists its rate-limit
-# snapshot to disk (read offline from ~/.codex/sessions/); Claude and Antigravity
-# don't, so their windows require a lightweight authenticated request using the
-# on-disk OAuth token (Anthropic /api/oauth/usage; Antigravity quota summary),
-# run off the event loop. Set false and those two read "unavailable" and no
-# network call is ever made — which for a Claude-only setup means the feature has
-# nothing to show. Opt-in: thegn does not use an existing login until you enable
-# this. Default: false.
+# Allow live fetches for Claude and Antigravity. Claude's /api/oauth/usage is
+# undocumented, and Anthropic documents subscription OAuth for native apps;
+# enabling this sends the saved token to an unsupported third-party endpoint.
+# The Usage overlay names this limitation before asking for consent. No
+# credential is read and no network call is made until consent is enabled.
+# Codex's local session snapshot is read offline. Default: false.
 allow_network = false
 # Account labels or credential-home paths to hide from the overlay and badge.
 # Press `t` in the Usage overlay to reveal these accounts for this session.

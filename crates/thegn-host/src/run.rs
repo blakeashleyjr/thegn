@@ -21145,7 +21145,7 @@ async fn event_loop<T: Terminal>(
                         if *key == 'n' && !model.usage_cfg.allow_network {
                             active_menu = Some(crate::menu::confirm_menu(
                                 "Live usage fetch",
-                                "Allow live usage fetch? thegn will send each saved Claude token to api.anthropic.com once per refresh. [y/N]",
+                                "Claude usage is undocumented. This sends saved Claude OAuth tokens to api.anthropic.com; Anthropic restricts subscription OAuth to native apps and warns third parties against collecting or routing these tokens. Tracked Antigravity tokens also go to Google's quota endpoint. Continue? [y/N]",
                                 "usage-network",
                                 String::new(),
                                 false,

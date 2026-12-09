@@ -809,7 +809,10 @@ retain their single-backend configuration. `thegn agent list` SHALL expose
 backend names and non-secret launch metadata without printing environment
 values or account paths. The core usage selector SHALL choose the first
 backend whose matching account has a known window below 100 percent; unknown
-usage SHALL NOT count as headroom. A quota response on a waited CLI run SHALL
+usage SHALL NOT count as headroom. If no backend has known headroom but at least
+one eligible backend has unknown usage, automatic routing SHALL use the first
+unknown backend in configured order and report its headroom as `unknown`. Known
+exhausted backends SHALL remain skipped. A quota response on a waited CLI run SHALL
 persist a cooldown for the selected backend until the usage tracker reports
 the matching account's reset time; later automatic selections SHALL skip that
 backend while the cooldown is active. A tracked run SHALL record the backend
@@ -831,6 +834,19 @@ that recorded backend for the dispatch row.
 
 - WHEN no matching account has a usable usage snapshot
 - THEN the usage selector returns no backend
+
+#### Scenario: Unknown usage does not stop automatic routing
+
+- WHEN every eligible backend has unknown usage and no backend has known
+  headroom
+- THEN an automatic run selects the first eligible backend in configured order
+- AND backend status continues to report its headroom as `unknown`
+
+#### Scenario: A known exhausted backend is skipped for an unknown backend
+
+- WHEN one backend is known exhausted and the next eligible backend has unknown
+  usage
+- THEN automatic routing selects the unknown backend
 
 #### Scenario: A quota response cools a backend until its reported reset
 

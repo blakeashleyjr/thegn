@@ -1821,14 +1821,15 @@ pub struct UsageConfig {
     /// `false` ⇒ no badge, no panel section, no gathering, and the
     /// `open-usage` overlay reports the feature off.
     pub enabled: bool,
-    /// Allow the outward-facing live fetches (Claude `/api/oauth/usage`,
-    /// Antigravity quota summary) using the on-disk OAuth token.
+    /// Allow live usage fetches for Claude and Antigravity using the on-disk
+    /// OAuth token. Claude's `/api/oauth/usage` endpoint is undocumented, and
+    /// Anthropic documents subscription OAuth for native apps; enabling this
+    /// path is an explicit choice to use an unsupported third-party integration.
     ///
-    /// **Off by default**: thegn does not use an existing Claude (or
-    /// Antigravity) login until the user opts in. Claude publishes no window
-    /// state to disk, so with this off its rows read "unavailable"; Codex
-    /// rollup files are still read offline. The shell itself stays offline
-    /// either way.
+    /// **Off by default**: thegn does not read Claude or Antigravity OAuth
+    /// tokens until the user opts in. Claude publishes no window state to disk,
+    /// so with this off its rows read "unavailable"; Codex rollup files are
+    /// still read offline. The shell itself stays offline either way.
     pub allow_network: bool,
     /// Account labels or credential-home paths omitted from the Usage overlay
     /// and statusbar badge. The overlay's `t` key can reveal them temporarily.

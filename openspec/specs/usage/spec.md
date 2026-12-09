@@ -26,6 +26,11 @@ Claude and Antigravity credential files SHALL be read only when
 `[usage] allow_network = true`. With live consent disabled, those providers
 SHALL report consent-off without reading credentials or making a request.
 Credential values SHALL NOT be written to logs or included in debug bundles.
+The Claude consent prompt SHALL say that it sends the saved OAuth token to an
+undocumented endpoint and summarize Anthropic's documented restriction of
+subscription OAuth to native apps and third-party handling of session tokens.
+Codex usage gathering SHALL read local session data only and SHALL NOT read a
+Codex login token or contact OpenAI to obtain subscription quota.
 
 #### Scenario: Live consent is off
 
@@ -37,3 +42,9 @@ Credential values SHALL NOT be written to logs or included in debug bundles.
 
 - **WHEN** a usage credential file contains a sentinel token
 - **THEN** the sentinel does not appear in logs or the debug bundle
+
+#### Scenario: Claude OAuth usage is explicitly accepted
+
+- **WHEN** a user enables live usage fetch from the Usage overlay
+- **THEN** the confirmation explains the undocumented endpoint and token use
+- **AND** the token is read and sent only after the user confirms

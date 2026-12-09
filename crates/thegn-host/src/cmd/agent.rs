@@ -395,7 +395,7 @@ pub(crate) fn choose_backend_excluding(
         })
         .collect::<Vec<_>>();
     let excluded = excluded.iter().cloned().chain(cooling).collect::<Vec<_>>();
-    thegn_core::usage::select_backend_excluding(&role.backends, &accounts, &excluded)
+    automatic_backend_for_accounts(&role.backends, &accounts, &excluded)
         .map(|backend| Some(backend.name.clone()))
         .ok_or_else(|| {
             anyhow::anyhow!(
@@ -403,6 +403,21 @@ pub(crate) fn choose_backend_excluding(
                  pin one with --backend to override"
             )
         })
+}
+
+fn automatic_backend_for_accounts<'a>(
+    backends: &'a [thegn_core::config::AgentBackend],
+    accounts: &[thegn_core::usage::AccountUsage],
+    excluded: &[String],
+) -> Option<&'a thegn_core::config::AgentBackend> {
+    use thegn_core::usage::{BackendHeadroom, backend_headroom};
+
+    thegn_core::usage::select_backend_excluding(backends, accounts, excluded).or_else(|| {
+        backends.iter().find(|backend| {
+            !excluded.iter().any(|name| name == &backend.name)
+                && backend_headroom(backend, accounts) == BackendHeadroom::Unknown
+        })
+    })
 }
 
 const BACKEND_COOLDOWN_SCOPE: &str = "agent-backend-quota";
@@ -932,6 +947,70 @@ mod hook_tests {
         assert_eq!(rows[1].headroom, "available");
         let json = serde_json::to_value(&rows).expect("serialize status rows");
         assert!(!json.to_string().contains("/accounts/a"));
+    }
+
+    #[test]
+    fn automatic_backend_selection_prefers_known_headroom_then_unknown_order() {
+        let backends = vec![
+            thegn_core::config::AgentBackend {
+                name: "first".into(),
+                harness: "claude".into(),
+                model: None,
+                env: Default::default(),
+                account: None,
+            },
+            thegn_core::config::AgentBackend {
+                name: "second".into(),
+                harness: "codex".into(),
+                model: None,
+                env: Default::default(),
+                account: None,
+            },
+        ];
+
+        let selected = automatic_backend_for_accounts(&backends, &[], &[]);
+
+        assert_eq!(selected.map(|backend| backend.name.as_str()), Some("first"));
+
+        let available = thegn_core::usage::AccountUsage::ok(
+            "codex",
+            "Codex",
+            None,
+            vec![thegn_core::usage::UsageWindow::new("weekly", 40.0, None)],
+        );
+        let selected = automatic_backend_for_accounts(&backends, &[available], &[]);
+
+        assert_eq!(selected.map(|backend| backend.name.as_str()), Some("second"));
+    }
+
+    #[test]
+    fn automatic_backend_selection_skips_exhausted_for_unknown_usage() {
+        let backends = vec![
+            thegn_core::config::AgentBackend {
+                name: "exhausted".into(),
+                harness: "claude".into(),
+                model: None,
+                env: Default::default(),
+                account: None,
+            },
+            thegn_core::config::AgentBackend {
+                name: "unknown".into(),
+                harness: "codex".into(),
+                model: None,
+                env: Default::default(),
+                account: None,
+            },
+        ];
+        let accounts = vec![thegn_core::usage::AccountUsage::ok(
+            "claude",
+            "Claude",
+            None,
+            vec![thegn_core::usage::UsageWindow::new("weekly", 100.0, None)],
+        )];
+
+        let selected = automatic_backend_for_accounts(&backends, &accounts, &[]);
+
+        assert_eq!(selected.map(|backend| backend.name.as_str()), Some("unknown"));
     }
 
     #[test]
