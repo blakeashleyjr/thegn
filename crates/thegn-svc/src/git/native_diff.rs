@@ -2,7 +2,7 @@
 //!
 //! These are the CLI holdouts that sat *inside* an otherwise-native path:
 //! [`super::GixGit`] already served `is_dirty` / `current_branch` / `branches` /
-//! `ahead_behind` from gix, but [`super::local_glyph_reads`] still shelled out
+//! `ahead_behind` from gix, but `super::local_glyph_reads` still shelled out
 //! twice per sidebar glyph scan, and the diff panel shelled out again per
 //! rebuild. On a large repo `git diff --numstat <base>...HEAD` is a merge-base
 //! computation plus a whole-tree diff: it measured at ~88% of a core per
@@ -280,7 +280,7 @@ pub(crate) fn parse_spec(s: &str) -> Spec<'_> {
 /// whole-file diff on every LFS-tracked path.
 ///
 /// `Drop` is the second line of defence, not the first — see
-/// [`prefer_oneshot_filters`], which stops the long-running process being
+/// `prefer_oneshot_filters`, which stops the long-running process being
 /// spawned at all for the driver shape git-lfs actually installs.
 struct ReapingCache(gix::diff::blob::Platform);
 
@@ -336,7 +336,7 @@ fn prefer_oneshot_filters(cache: &mut gix::diff::blob::Platform) {
 /// repository snapshot. This runs on every `discover_for_status`/`open()`, so
 /// machines with a global `filter.lfs` from `git lfs install` clone and
 /// re-resolve the config snapshot on every scan. The status pipeline is built
-/// internally by gix, so it cannot use [`prefer_oneshot_filters`]; updating the
+/// internally by gix, so it cannot use `prefer_oneshot_filters`; updating the
 /// snapshot makes that pipeline choose the waited one-shot `clean` path too.
 /// Sections gix would ignore as untrusted are rerouted as well, which is
 /// harmless.

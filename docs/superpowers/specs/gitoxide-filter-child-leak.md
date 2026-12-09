@@ -1,85 +1,63 @@
 # Upstream follow-up draft — `handle_io_err` still drops a filter child
 
-**Status:** drafted, not submitted. Intended as a follow-up to
-[gitoxide issue #2947](https://github.com/GitoxideLabs/gitoxide/issues/2947),
-which was closed by [PR #2946](https://github.com/GitoxideLabs/gitoxide/pull/2946).
-Blake owns posting it.
+**Status:** drafted, not submitted. Blake owns posting it.
 
-Posting to another project's tracker is an external action. The text below is
-ready to paste as a comment on #2947, or as a new issue if maintainers prefer a
-separate report.
+The existing issue [#2947](https://github.com/GitoxideLabs/gitoxide/issues/2947)
+was closed with [PR #2946](https://github.com/GitoxideLabs/gitoxide/pull/2946),
+which addressed the general state-drop path. This follow-up can be posted on
+the closed issue or opened separately at maintainer discretion.
 
 ---
 
 ## Suggested title
 
-`gix-filter`: `handle_io_err` still drops a process-filter child without waiting
+`gix-filter`: wait for process-filter child removed by `handle_io_err`
 
 ## Suggested body
 
-Thanks for fixing the general `State` drop path in #2946. I checked upstream
-`main` at [`2ec2b38`](https://github.com/GitoxideLabs/gitoxide/commit/2ec2b38e55a8d3b9a422616c80ad5b550139d9e5):
-the `State` lifecycle docs now describe best-effort waiting on drop, but
-`driver::apply::handle_io_err` still removes and drops a process entry directly
-([source](https://github.com/GitoxideLabs/gitoxide/blob/2ec2b38e55a8d3b9a422616c80ad5b550139d9e5/gix-filter/src/driver/apply.rs#L307)):
+The thegn worktree resolves `gix-filter 0.37.0`. In that release,
+`driver::apply::handle_io_err` removes the process client from `running` for
+`BrokenPipe` and `UnexpectedEof`, then drops the removed value without waiting
+([source at v0.37.0](https://github.com/GitoxideLabs/gitoxide/blob/v0.37.0/gix-filter/src/driver/apply.rs#L200-L206)).
+The same removal is still present on upstream `main`
+([source](https://github.com/GitoxideLabs/gitoxide/blob/main/gix-filter/src/driver/apply.rs#L307-L314)).
 
-```rust
-pub(super) fn handle_io_err(err: &std::io::Error, running: &mut ProcessMap, process: &BStr) {
-    if matches!(
-        err.kind(),
-        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::UnexpectedEof
-    ) {
-        running.remove(process).expect("present or we wouldn't be here");
-    }
-}
-```
+The `Client` owns a `std::process::Child`; dropping the child handle does not
+wait for it. Because the entry has already been removed, neither
+`State::shutdown()` nor the best-effort state-drop reaper added in #2946 can
+wait for it. On Unix, an exited child can therefore remain an unreaped zombie.
+The current `main` state-drop fallback does not address a client removed before
+the map is dropped.
 
-`Client` owns a `std::process::Child`, and `Child` does not wait on drop. Since
-the entry is removed before it is dropped, it is no longer present for the
-process-map drop fallback added in #2946 or for `State::shutdown()`. On Unix,
-the failed filter can therefore remain as an unreaped zombie. This path is
-particularly relevant for drivers that implement only `process`, or whose
-`process` is used instead of a non-required one-shot filter.
+The state lifecycle comment is also still misleading in the released 0.37.0
+source: it says closing stdin/stdout means nothing else is needed after drop
+([source](https://github.com/GitoxideLabs/gitoxide/blob/v0.37.0/gix-filter/src/driver/mod.rs#L61-L74)).
+The updated lifecycle documentation on `main` correctly says callers should
+call `shutdown()` to wait for processes
+([source](https://github.com/GitoxideLabs/gitoxide/blob/main/gix-filter/src/driver/mod.rs#L56-L65)).
 
-This is separate from the general state-drop leak fixed by #2946. The thegn
-worktree observed five zombies after five worktree diffs with a `cat` process
-filter and `gix-filter` 0.31.0, but that fixture fails during the initial
-process handshake. It does **not** isolate `handle_io_err`, which is reached
-only after a client has handshaken and a later invocation hits `BrokenPipe` or
-`UnexpectedEof`. A cache shutdown reaped zero of the handshake-failure
-children. The same ownership bug is present at `handle_io_err`, but that path
-needs its own regression test.
+### Focused benign fixture
 
-### Related downstream observation (not a reproducer for this path)
+The downstream `filter.tgtest.process = cat` observation is not a reproducer
+for this path: it fails during the initial handshake. A focused regression
+fixture should launch a small helper process that completes the version 2
+filter-process handshake, advertises `clean`, and accepts one invocation. On
+that invocation, have it write an incomplete packet-line length to stdout and
+exit. The resulting `UnexpectedEof` reaches `handle_io_err` after a successful
+handshake. A companion case can close stdin before consuming a sufficiently
+large input to exercise `BrokenPipe`.
 
-In a disposable repository, configure a process-only filter:
-
-```sh
-printf 'tracked content\n' > tracked.txt
-git add tracked.txt
-git commit -m seed
-git config filter.tgtest.process cat
-printf 'tracked.txt filter=tgtest\n' > .gitattributes
-printf 'changed content\n' > tracked.txt
-```
-
-This downstream fixture demonstrates that handshake failure also leaves an
-unreaped child, but it does not exercise the reported `handle_io_err` path. To
-test that path in gix-filter, use a helper process that completes the filter
-handshake, then closes its output or exits during an invocation; assert that
-the removed child's process is waited on. Cover both `BrokenPipe` and
-`UnexpectedEof` with focused tests of the error cleanup.
+The test should verify that the removed child's PID has been reaped after the
+error. Keep the helper short-lived and local; no network or external service is
+needed. Cover both error kinds if the test harness can trigger them reliably.
 
 ### Requested change
 
-Please retire the client's protocol pipes and wait on its child, or transfer it
-to a reaper that will do both, instead of dropping the removed client. A
-regression test should exercise both `BrokenPipe` and `UnexpectedEof` cleanup
-and verify that the removed child is eventually waited on.
-
-The broader leak from dropping a populated state and its misleading lifecycle
-comment appear addressed by #2946; this report is only for the still-untracked
-client removed on the I/O-error path.
+Wait for the removed client's child (after closing its protocol pipes), or
+transfer the child to a reaper, instead of dropping it. Add a regression test
+for the post-handshake I/O-error cleanup. Please also keep the state lifecycle
+comment clear that closing pipes makes the child exit but does not itself wait
+for it.
 
 ---
 
@@ -87,6 +65,6 @@ client removed on the I/O-error path.
 
 After a gix release includes a fix for this I/O-error path, revisit
 `prefer_oneshot_filters` in `crates/thegn-svc/src/git/native_diff.rs`. It is a
-real behavior choice because it gives up `delay` batching; the thegn workaround
-was added to avoid the filter-child leaks. Preserve or remove it based on the
-released gix behavior and diff semantics.
+behavior choice because it gives up `delay` batching; the thegn workaround was
+added to avoid filter-child leaks. Preserve or remove it based on the released
+gix behavior and diff semantics.
