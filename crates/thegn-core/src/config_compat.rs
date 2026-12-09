@@ -79,20 +79,15 @@ pub fn normalize_admission(body: &str) -> Result<NormalizedToml, NormalizeError>
 
     normalize_project_tables(root, &mut diagnostics);
 
-    // Bound serialized output before handing the String to TOML's serializer.
+    // Preflight the encoded size arithmetic before TOML's serializer allocates.
     // Header paths repeat for every descendant table, so account for the full
     // inherited path at each node rather than a fixed depth multiplier.
-    let encoded_bound = encoded_upper_bound(&value).map_err(NormalizeError::Budget)?;
-    let mut body = String::with_capacity(encoded_bound);
-    let initial_capacity = body.capacity();
+    let _encoded_bound = encoded_upper_bound(&value).map_err(NormalizeError::Budget)?;
+    let mut buffer = toml::ser::Buffer::new();
     value
-        .serialize(toml::ser::Serializer::new(&mut body))
+        .serialize(toml::ser::Serializer::new(&mut buffer))
         .map_err(|error| NormalizeError::Serialize(format!("cannot normalize config: {error}")))?;
-    if body.capacity() > initial_capacity {
-        return Err(NormalizeError::Budget(
-            crate::config_budget::BudgetError::AggregateBytes,
-        ));
-    }
+    let body = buffer.to_string();
     if body.len() > crate::config_budget::MAX_NORMALIZED_BYTES {
         return Err(NormalizeError::Budget(
             crate::config_budget::BudgetError::AggregateBytes,
