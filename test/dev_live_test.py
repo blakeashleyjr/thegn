@@ -184,6 +184,60 @@ class DevLiveTests(unittest.TestCase):
         self.assertEqual(stable.read_bytes(), b"stable binary")
         self.assertEqual((home / ".dev/bin/thegn").read_bytes(), b"prebuilt dev binary")
 
+    def test_prebuilt_dev_install_refuses_stable_build_record_destination(self):
+        home = self.root / "home"
+        home.mkdir()
+        layout = self.root / "instance-layout.txt"
+        layout.write_text(
+            "stable_binary=.dev/bin/thegn.build.json\n"
+            "dev_binary=.dev/bin/thegn\n"
+            "dev_root=.dev\n"
+            "dev_state=.dev/state\n"
+            "dev_home=.dev/home\n"
+            "dev_config=.config/thegn-dev\n"
+        )
+        stable = home / ".dev/bin/thegn.build.json"
+        stable.parent.mkdir(parents=True)
+        stable.write_bytes(b"stable binary")
+        built = self.root / "built"
+        built.write_bytes(b"prebuilt dev binary")
+        built.chmod(0o755)
+        uid = os.stat(built).st_uid
+
+        with patch.object(live, "INSTANCE_LAYOUT_FILE", layout), \
+                patch.object(live, "real_home", return_value=home), \
+                patch.object(live.os, "getuid", return_value=uid), \
+                patch.object(live, "validate_config"):
+            with self.assertRaisesRegex(live.Refusal, "record path matches the stable binary path"):
+                live.main(["--prebuilt", str(built), "--install-only"], home=home)
+
+        self.assertEqual(stable.read_bytes(), b"stable binary")
+
+    def test_dev_install_refuses_stable_lock_destination_before_opening_it(self):
+        home = self.root / "home"
+        home.mkdir()
+        layout = self.root / "instance-layout.txt"
+        layout.write_text(
+            "stable_binary=.dev/bin/.build.lock\n"
+            "dev_binary=.dev/bin/thegn\n"
+            "dev_root=.dev\n"
+            "dev_state=.dev/state\n"
+            "dev_home=.dev/home\n"
+            "dev_config=.config/thegn-dev\n"
+        )
+        stable = home / ".dev/bin/.build.lock"
+        built = self.root / "built"
+        built.write_bytes(b"prebuilt dev binary")
+        built.chmod(0o755)
+
+        with patch.object(live, "INSTANCE_LAYOUT_FILE", layout), \
+                patch.object(live, "real_home", return_value=home), \
+                patch.object(live.os, "getuid", return_value=os.stat(built).st_uid):
+            with self.assertRaisesRegex(live.Refusal, "lock path matches the stable binary path"):
+                live.main(["--prebuilt", str(built), "--install-only"], home=home)
+
+        self.assertFalse(stable.exists())
+
     def test_dev_install_refuses_layout_that_aliases_stable_binary(self):
         home = self.root / "home"
         home.mkdir()

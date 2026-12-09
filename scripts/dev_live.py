@@ -214,9 +214,15 @@ def _atomic_json(value: dict, destination: Path) -> None:
                 pass
 
 
+def _guard_stable_destinations(paths: dict) -> None:
+    stable = paths["stable_bin"].resolve()
+    for name in ("bin", "record", "lock"):
+        if paths[name].resolve() == stable:
+            raise Refusal(f"dev {name} path matches the stable binary path; refusing to write stable")
+
+
 def install_binary(built: Path, paths: dict, record: dict) -> None:
-    if paths["bin"].resolve() == paths["stable_bin"].resolve():
-        raise Refusal("dev binary path matches the stable binary path; refusing to replace stable")
+    _guard_stable_destinations(paths)
     paths["bin"].parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     _atomic_copy(built, paths["bin"], 0o755)
     _atomic_json(record, paths["record"])
@@ -309,6 +315,7 @@ def main(argv: list[str] | None = None, home: Path | None = None) -> int:
     repo = Path(__file__).resolve().parent.parent
     selected_home = home or real_home()
     paths = dev_paths(selected_home)
+    _guard_stable_destinations(paths)
     account_state = real_home() / ".local" / "state"
     if paths["state"] in (account_state, account_state / "thegn"):
         raise Refusal("dev state must not be the stable state")
