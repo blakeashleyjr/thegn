@@ -51,10 +51,10 @@ pub struct SystemInfo {
 impl SystemInfo {
     pub fn collect() -> Self {
         SystemInfo {
-            hostname: System::host_name().map_or(None, Some),
-            kernel: System::kernel_version().map_or(None, Some),
-            os_name: System::name().map_or(None, Some),
-            os_version: System::os_version().map_or(None, Some),
+            hostname: System::host_name().ok(),
+            kernel: System::kernel_version().ok(),
+            os_name: System::name().ok(),
+            os_version: System::os_version().ok(),
         }
     }
 }
@@ -144,10 +144,10 @@ pub(crate) fn parse_default_route(contents: &str) -> Vec<String> {
             let iface = fields.next()?;
             let destination = fields.next()?;
             let _gateway = fields.next()?;
-            let flags = u32::from_str_radix(fields.next()?, 16).map_or(None, Some)?;
+            let flags = u32::from_str_radix(fields.next()?, 16).ok()?;
             let _refcnt = fields.next()?;
             let _use = fields.next()?;
-            let metric = fields.next()?.parse::<u64>().map_or(None, Some)?;
+            let metric = fields.next()?.parse::<u64>().ok()?;
             (destination == "00000000" && flags & 1 != 0).then(|| (metric, iface.to_string()))
         })
         .collect();

@@ -15,7 +15,8 @@ activity indicators.
 
 ## Theme Builder keys
 
-The command palette also lists it as **Open theme builder**.
+The command palette lists **Open theme builder**. The launch menu
+(`Ctrl-Alt-l`) also has a **Theme…** entry.
 
 - `↑` / `↓` selects a built-in or user theme in the catalog.
 - `v` switches the editor column between the **token view** (the twenty
@@ -61,8 +62,8 @@ While a token, element or picker row is selected, the preview underlines each
 sample that uses that color and marks its line with a leading arrow. A
 `highlighted: …` legend under the preview lists the interface elements the
 color paints, or reads `not shown in preview` when the sample has no segment for
-it. The highlight lives in the builder's preview, not on the workspace behind
-the popup.
+it. In the element view, the selected group's workspace region stays lit behind
+the popup while the other regions dim.
 
 Each catalog row ends with a six-cell swatch strip (bg0, panel, accent, focus,
 green, red) painted from that theme's own palette. The strip is dropped when the
