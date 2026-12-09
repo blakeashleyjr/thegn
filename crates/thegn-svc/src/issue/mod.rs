@@ -555,6 +555,7 @@ fn kaneo_stored_token(base_url: &str) -> Option<String> {
 /// account)` — supporting multiple accounts of the same provider.
 struct AccountBackend {
     account: String,
+    display_account: String,
     inner: Box<dyn IssueBackend>,
 }
 
@@ -583,6 +584,16 @@ impl IssueRouter {
         account: String,
         inner: Box<dyn IssueBackend>,
     ) -> Result<(), IssueError> {
+        self.push_backend_with_display_account(account.clone(), account, inner)
+    }
+
+    /// Append a backend with a stable routing key and a separate display label.
+    pub fn push_backend_with_display_account(
+        &mut self,
+        account: String,
+        display_account: String,
+        inner: Box<dyn IssueBackend>,
+    ) -> Result<(), IssueError> {
         if let Some(namespace) = inner.provider_id().strip_prefix("plugin:") {
             identity::plugin_namespace(namespace).map_err(IssueError::Parse)?;
         }
@@ -591,7 +602,11 @@ impl IssueRouter {
         {
             return Err(IssueError::Parse("invalid issue provider namespace".into()));
         }
-        self.inner.push(AccountBackend { account, inner });
+        self.inner.push(AccountBackend {
+            account,
+            display_account,
+            inner,
+        });
         Ok(())
     }
 
@@ -625,7 +640,8 @@ impl IssueRouter {
             .filter_map(|acct| {
                 backend_from_account(&acct, dir, Arc::clone(&http_budget)).map(|inner| {
                     AccountBackend {
-                        account: acct.name,
+                        account: acct.name.clone(),
+                        display_account: acct.name,
                         inner,
                     }
                 })
@@ -819,7 +835,7 @@ impl IssueRouter {
             .inner
             .iter()
             .map(|b| {
-                let metadata = (b.account.clone(), b.inner.provider_id());
+                let metadata = (b.display_account.clone(), b.inner.provider_id());
                 let account = b.account.clone();
                 (metadata, async move {
                     // Keep PartialList as an error so cache refreshes never persist it as complete.

@@ -121,7 +121,7 @@ Accepted `PaletteAction` contributions SHALL appear as command-palette rows keye
 
 ### Requirement: A plugin can be an issue provider
 
-A resident plugin with an accepted `IssueProvider` contribution SHALL be bridged onto the issue seam: each `IssueBackend` operation is sent as a `provider.call` request (`{"seam":"issues","op":…,"args":…}`) and the plugin's `RpcResponse` is the operation's result, with `unsupported` errors mapping to the seam's optional-op fall-through and unanswered calls timing out at the plugin's `timeout_secs`. Live plugin providers SHALL join every `IssueRouter` the host builds, labeled by the contribution's label, and leave it on exit/disable. `CiProvider` and `ForgeProvider` SHALL be accepted wire vocabulary negotiated unsupported until their seams support dynamic selection.
+A resident plugin with an accepted `IssueProvider` contribution SHALL be bridged onto the issue seam: each `IssueBackend` operation is sent as a `provider.call` request (`{"seam":"issues","op":…,"args":…}`) and the plugin's `RpcResponse` is the operation's result, with `unsupported` errors mapping to the seam's optional-op fall-through and unanswered calls timing out at the plugin's `timeout_secs`. Live plugin providers SHALL join every `IssueRouter` composed in the process that owns their resident session, labeled by the contribution's display label. Daemon processes SHALL route only providers enrolled in that daemon process; a UI-owned provider is not implicitly shared across the process boundary. Repo account restrictions SHALL filter plugin providers as well as configured accounts. Daemon reads for an unavailable plugin provider SHALL return bounded `FailedPrecondition`; account-qualified routing SHALL use a routable account key while retaining the contribution label for display. Plugin `issues.update` and `issues.comment` remain refused by the daemon until their write authority is explicitly owned. `CiProvider` and `ForgeProvider` SHALL be accepted wire vocabulary negotiated unsupported until their seams support dynamic selection.
 
 #### Scenario: Plugin issues join the panel feed
 
@@ -132,6 +132,22 @@ A resident plugin with an accepted `IssueProvider` contribution SHALL be bridged
 
 - **WHEN** a bridged operation gets no reply within the plugin's timeout
 - **THEN** the call returns a classified transport error and a late reply is dropped
+
+#### Scenario: Daemon issue routes include daemon-enrolled plugin providers
+
+- **WHEN** the daemon builds an issue router for a global or repo-scoped request
+- **THEN** only providers enrolled in that daemon process join configured accounts
+- **AND** a UI-owned provider without a daemon enrollment remains unavailable
+- **AND** repo account restrictions apply to the combined account set
+- **AND** plugin account-qualified reads use a routable account key while list rows retain the contribution label
+- **AND** daemon update and comment requests for plugin providers return `FailedPrecondition`
+- **AND** a router retained across plugin replacement refuses to dispatch through its stale generation
+
+#### Scenario: An unavailable plugin provider preserves default C
+
+- **WHEN** a daemon request names a valid plugin provider ID with no live daemon backend
+- **THEN** the request returns bounded `FailedPrecondition`, including issue-based worktree creation
+- **AND** a wrong account for a live provider remains a distinct invalid-account error
 
 ### Requirement: Plugin issue capabilities are declared and enforced locally
 
