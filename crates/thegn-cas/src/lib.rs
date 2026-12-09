@@ -306,7 +306,7 @@ fn is_digest_hash(hash: &str) -> bool {
 
 // Protobuf field numbers follow build.bazel.remote.execution.v2.
 // Job JSON uses the same hash and size, with a numeric sizeBytes.
-#[derive(Clone, PartialEq, Message, Deserialize)]
+#[derive(Clone, PartialEq, Message, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct WireDigest {
     #[prost(string, tag = "1")]

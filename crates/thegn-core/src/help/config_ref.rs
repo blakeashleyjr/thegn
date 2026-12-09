@@ -397,7 +397,7 @@ name = \"x\"
         let schema = schemars::schema_for!(crate::config::Config);
         let root = serde_json::to_value(&schema).expect("schema serializes");
         let defs = root
-            .get("definitions")
+            .get("$defs")
             .and_then(Value::as_object)
             .expect("schema definitions");
         let mut schema_keys = BTreeSet::new();

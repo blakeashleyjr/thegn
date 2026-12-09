@@ -100,6 +100,7 @@ pub mod config_skills;
 pub mod config_theme;
 pub mod config_ui;
 pub mod config_validate;
+mod schema_compat;
 pub mod config_voice;
 pub mod config_vpn;
 pub mod config_weather;

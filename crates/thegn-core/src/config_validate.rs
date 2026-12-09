@@ -15,7 +15,7 @@
 
 use std::sync::OnceLock;
 
-use schemars::schema::{InstanceType, RootSchema, Schema, SchemaObject, SingleOrVec};
+use crate::schema_compat::{InstanceType, RootSchema, Schema, SchemaObject, SingleOrVec};
 
 use crate::config::Config;
 
@@ -27,7 +27,7 @@ pub const ENUM_MARKER: &str = "x-thegn-enum";
 /// for schema metadata; these are not installed as an effective Config.
 fn config_schema() -> &'static RootSchema {
     static SCHEMA: OnceLock<RootSchema> = OnceLock::new();
-    SCHEMA.get_or_init(|| schemars::schema_for!(Config))
+    SCHEMA.get_or_init(RootSchema::for_type::<Config>)
 }
 
 /// Strictly validate a raw `config.toml` body, collecting human-readable errors
@@ -1314,7 +1314,7 @@ pub(crate) mod semantic_observation {
 pub(crate) fn validate_schema_value<T: schemars::JsonSchema>(
     value: &serde_json::Value,
 ) -> Vec<String> {
-    let root = schemars::schema_for!(T);
+    let root = RootSchema::for_type::<T>();
     validate_schema_value_with_root(value, &root)
 }
 
@@ -2388,13 +2388,13 @@ mod tests {
             ..Default::default()
         };
         let one_of = SchemaObject {
-            subschemas: Some(Box::new(schemars::schema::SubschemaValidation {
+            subschemas: Some(Box::new(crate::schema_compat::SubschemaValidation {
                 one_of: Some(vec![Schema::Object(string), Schema::Object(object)]),
                 ..Default::default()
             })),
             ..Default::default()
         };
-        let root = schemars::schema_for!(StrictStringDocument);
+        let root = RootSchema::for_type::<StrictStringDocument>();
         let mut errs = Vec::new();
         walk_object(
             &one_of,
@@ -2433,7 +2433,7 @@ pre_create = [
     #[test]
     fn app_tabs_are_schema_listed_and_unknown_ids_are_actionable() {
         let schema = serde_json::to_value(schemars::schema_for!(Config)).unwrap();
-        let apps = &schema["definitions"]["AppsConfig"];
+        let apps = &schema["$defs"]["AppsConfig"];
         for id_schema in [
             &apps["properties"]["default_tab"],
             &apps["properties"]["tab_order"]["items"],
@@ -2622,7 +2622,7 @@ template = "image:registry.example/dev:1"
 
     #[test]
     fn schema_marker_lists_reserved_spellings() {
-        let root = schemars::schema_for!(crate::config::Config);
+        let root = RootSchema::for_type::<crate::config::Config>();
         let def = root
             .definitions
             .get("CiProviderKind")
@@ -3574,7 +3574,7 @@ on_blocked = "escalate"
     /// Rust variant identifiers.
     #[test]
     fn published_schema_advertises_canonical_strings() {
-        let picker = schemars::schema_for!(crate::config::Picker);
+        let picker = RootSchema::for_type::<crate::config::Picker>();
         let values: Vec<&str> = picker
             .schema
             .enum_values
@@ -3584,7 +3584,7 @@ on_blocked = "escalate"
             .collect();
         assert_eq!(values, ["auto", "gum", "fzf", "select"]);
 
-        let wm = schemars::schema_for!(crate::config::WorktreeMode);
+        let wm = RootSchema::for_type::<crate::config::WorktreeMode>();
         let values: Vec<&str> = wm
             .schema
             .enum_values

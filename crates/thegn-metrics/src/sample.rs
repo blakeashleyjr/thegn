@@ -51,10 +51,10 @@ pub struct SystemInfo {
 impl SystemInfo {
     pub fn collect() -> Self {
         SystemInfo {
-            hostname: System::host_name(),
-            kernel: System::kernel_version(),
-            os_name: System::name(),
-            os_version: System::os_version(),
+            hostname: System::host_name().ok(),
+            kernel: System::kernel_version().ok(),
+            os_name: System::name().ok(),
+            os_version: System::os_version().ok(),
         }
     }
 }
@@ -208,18 +208,22 @@ impl StatsSampler {
     /// `disk` masthead widget (the worktrees dir).
     pub fn new(disk_path: std::path::PathBuf) -> Self {
         // Only the subsystems we read; processes are deliberately excluded.
-        let sys = System::new_with_specifics(refresh_kind_for_platform(cfg!(target_os = "linux")));
+        let sys = System::new_with_specifics(refresh_kind_for_platform(cfg!(target_os = "linux")))
+            .expect("initialize sysinfo stats sampler");
         let now = Instant::now();
         StatsSampler {
             sys,
             #[cfg(not(target_os = "linux"))]
-            nets: Networks::new_with_refreshed_list(),
+            nets: Networks::new_with_refreshed_list()
+                .expect("initialize sysinfo network sampler"),
             #[cfg(not(target_os = "linux"))]
-            disks: Disks::new_with_refreshed_list(),
+            disks: Disks::new_with_refreshed_list()
+                .expect("initialize sysinfo disk sampler"),
             #[cfg(target_os = "linux")]
             disk_aggregate: crate::disk_aggregate::DiskAggregate::new(),
             #[cfg(not(target_os = "linux"))]
-            comps: Components::new_with_refreshed_list(),
+            comps: Components::new_with_refreshed_list()
+                .expect("initialize sysinfo component sampler"),
             gpu: GpuMonitor::new(),
             thermal: ThermalProbe::probe(),
             #[cfg(target_os = "linux")]
@@ -563,10 +567,11 @@ impl StatsSampler {
         // --- Load average + uptime (every tick; cheap) ---
         #[cfg(unix)]
         {
-            let la = System::load_average();
-            snap.load_avg = Some((la.one as f32, la.five as f32, la.fifteen as f32));
+            if let Ok(la) = System::load_average() {
+                snap.load_avg = Some((la.one as f32, la.five as f32, la.fifteen as f32));
+            }
         }
-        snap.uptime_secs = Some(System::uptime());
+        snap.uptime_secs = System::uptime().ok();
 
         // --- Per-process footprint (thegn + the pane daemon) ---
         // Only the specific PIDs are refreshed — sysinfo's cheap targeted path,
