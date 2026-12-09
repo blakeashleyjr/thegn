@@ -139,12 +139,7 @@ fn reap_unambiguous(pc: &EnvProviderConfig, kept: &mut crate::reaper_policy::Kep
         ));
     }
     let now = thegn_core::util::now();
-    for rec in view
-        .records
-        .iter()
-        .filter(|r| r.provider == "fly")
-        .cloned()
-    {
+    for rec in view.records.iter().filter(|r| r.provider == "fly").cloned() {
         // Legacy created_at is local intent/finalization time, not provider
         // machine age. Never promote it into destructive age evidence.
         if pc.max_lifetime_secs == 0 && rec.state != "creating" {
@@ -463,7 +458,10 @@ mod tests {
         let before_grace = expiry_decision(&rec, now + grace as i64 - 1, created, 0);
         assert_eq!(before_grace, thegn_core::time_policy::ResourceExpiry::Keep);
         let after_grace = expiry_decision(&rec, now + grace as i64, created, 0);
-        assert_eq!(after_grace, thegn_core::time_policy::ResourceExpiry::Expired);
+        assert_eq!(
+            after_grace,
+            thegn_core::time_policy::ResourceExpiry::Expired
+        );
 
         let calls = RefCell::new(Vec::new());
         complete_reap(
@@ -510,31 +508,34 @@ mod tests {
             "created_at": "1970-01-01T02:46:40Z",
             "config": { "metadata": { "managed-by": "thegn", "tg-host": "other-host" } }
         }]);
-        assert!(thegn_svc::fly::machines::pending_reaper_creation_time(
-            &unowned,
-            "tg-sbx",
-            "build-host-1",
-        )
-        .is_err());
-        let decision =
-            thegn_core::time_policy::ResourceExpiry::Quarantine("ownership unavailable");
-        assert!(complete_reap(
-            decision,
-            Some(()),
-            |_| {
-                calls.borrow_mut().push("destroy");
-                Ok(())
-            },
-            || {
-                calls.borrow_mut().push("revoke");
-                Ok(())
-            },
-            |_| {
-                calls.borrow_mut().push("retire");
-                Ok(())
-            },
-        )
-        .is_err());
+        assert!(
+            thegn_svc::fly::machines::pending_reaper_creation_time(
+                &unowned,
+                "tg-sbx",
+                "build-host-1",
+            )
+            .is_err()
+        );
+        let decision = thegn_core::time_policy::ResourceExpiry::Quarantine("ownership unavailable");
+        assert!(
+            complete_reap(
+                decision,
+                Some(()),
+                |_| {
+                    calls.borrow_mut().push("destroy");
+                    Ok(())
+                },
+                || {
+                    calls.borrow_mut().push("revoke");
+                    Ok(())
+                },
+                |_| {
+                    calls.borrow_mut().push("retire");
+                    Ok(())
+                },
+            )
+            .is_err()
+        );
         assert!(calls.borrow().is_empty());
     }
 

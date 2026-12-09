@@ -8,10 +8,10 @@ changes="$root/crates/thegn-host/src/handlers/panel_changes.rs"
 task_output="$root/crates/thegn-host/src/handlers/task_output.rs"
 pattern='std::fs::|Command::new|\.output\(\)|\.is_dir\(\)|\.exists\(\)'
 if grep -nE "$pattern" "$changes"; then
-    echo 'ERROR: blocking filesystem or subprocess call in panel_changes event handler'
-    exit 1
+  echo 'ERROR: blocking filesystem or subprocess call in panel_changes event handler'
+  exit 1
 fi
 if sed -n '/fn task_output_dir()/,/^}/p' "$task_output" | grep -nE "$pattern"; then
-    echo 'ERROR: task_output_dir must stay a pure path lookup; filesystem work belongs in ensure_task_output_dir worker'
-    exit 1
+  echo 'ERROR: task_output_dir must stay a pure path lookup; filesystem work belongs in ensure_task_output_dir worker'
+  exit 1
 fi

@@ -3147,28 +3147,24 @@ fn read_status(
     }
     if json {
         if row_mode {
-            let digest = digests
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("selected dispatch row produced no status digest"))?;
+            let digest = digests.into_iter().next().ok_or_else(|| {
+                anyhow::anyhow!("selected dispatch row produced no status digest")
+            })?;
             let mut v = serde_json::to_value(&digest)?;
-            let row_id = row.ok_or_else(|| anyhow::anyhow!("row-mode status lost its selected row"))?;
-            let notes = newest_status_notes(
-                notes_map
-                    .get(&row_id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]),
-            )
-            .iter()
-            .map(|n| {
-                serde_json::json!({
-                    "id": n.id,
-                    "dispatch_id": n.dispatch_id,
-                    "created_at_ms": n.created_at_ms,
-                    "text": n.text,
-                })
-            })
-            .collect::<Vec<_>>();
+            let row_id =
+                row.ok_or_else(|| anyhow::anyhow!("row-mode status lost its selected row"))?;
+            let notes =
+                newest_status_notes(notes_map.get(&row_id).map(Vec::as_slice).unwrap_or(&[]))
+                    .iter()
+                    .map(|n| {
+                        serde_json::json!({
+                            "id": n.id,
+                            "dispatch_id": n.dispatch_id,
+                            "created_at_ms": n.created_at_ms,
+                            "text": n.text,
+                        })
+                    })
+                    .collect::<Vec<_>>();
             let notes_shown = notes.len();
             v["notes"] = serde_json::Value::Array(notes);
             attach_note_quota_status(&mut v, digest.note_count, notes_shown);

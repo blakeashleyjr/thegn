@@ -277,7 +277,10 @@ mod tests {
         remove_worktree(path);
 
         let cold = merge_header(path, Err(()), Err(()), Err(()));
-        assert_eq!(cold.branch, "—", "an invalidated entry must not survive a failed read");
+        assert_eq!(
+            cold.branch, "—",
+            "an invalidated entry must not survive a failed read"
+        );
 
         merge_header(path, Ok("new-branch".into()), Ok(None), Ok(None));
         let header = merge_header(path, Err(()), Err(()), Err(()));

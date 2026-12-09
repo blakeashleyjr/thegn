@@ -350,7 +350,9 @@ mod tests {
             }),
         );
         assert!(show_wake, "a shown app view resumes its terminal wake");
-        let (_, _, latest) = inbox.pop().expect("shown view is queued for the active app");
+        let (_, _, latest) = inbox
+            .pop()
+            .expect("shown view is queued for the active app");
         assert!(matches!(latest,
             thegn_svc::plugin::SessionEvent::Message(message)
                 if message.params["app"]["status"] == "shown latest view"

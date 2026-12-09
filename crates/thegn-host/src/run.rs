@@ -35,9 +35,8 @@ use crate::handlers::provision::{
     sandbox_halt_overlay, spec_err,
 };
 use crate::hydrate::{
-    RefreshKind, active_tab_path, build_initial_model,
-    neighbor_worktree_paths, retarget_diff_watcher, spawn_model_hydration, spawn_panel_prefetch,
-    spawn_pr_cache_refresh,
+    RefreshKind, active_tab_path, build_initial_model, neighbor_worktree_paths,
+    retarget_diff_watcher, spawn_model_hydration, spawn_panel_prefetch, spawn_pr_cache_refresh,
 };
 use crate::hydrate_schedule::{RefreshGeneration, ScheduleOwner};
 use crate::input::key_bytes;
@@ -7855,10 +7854,7 @@ async fn event_loop<T: Terminal>(
         }
         for (path, value) in db.ui_state_in_scope("panel.plain").unwrap_or_default() {
             if value == "0" || value == "1" {
-                plain_panel_visibility.insert(
-                    std::path::PathBuf::from(path),
-                    value == "1",
-                );
+                plain_panel_visibility.insert(std::path::PathBuf::from(path), value == "1");
             }
         }
         // Restore collapsed directories in the Files tree.
@@ -10107,7 +10103,8 @@ async fn event_loop<T: Terminal>(
                 return Err(anyhow::anyhow!("terminal writer failed: {e}{note}"));
             }
         }
-        if let Some(first_written_at) = writer.take_first_successful_frame(&mut first_frame_logged) {
+        if let Some(first_written_at) = writer.take_first_successful_frame(&mut first_frame_logged)
+        {
             // Resolve the pane daemon route only after a successful first
             // terminal write. This keeps the bounded legacy-socket probe and
             // its routing safety checks out of the launch critical path while
@@ -10179,8 +10176,9 @@ async fn event_loop<T: Terminal>(
         // OOB capacity releases pulse the existing terminal waker; retrying
         // here keeps this path independent of cell composition and timers.
         if cols >= crate::layout::MIN_TERMINAL_COLS && rows >= crate::layout::MIN_TERMINAL_ROWS {
-            pending_preview_oob
-                .retry(|bytes| writer.try_submit_oob(crate::frame_writer::OobKind::Graphics, bytes));
+            pending_preview_oob.retry(|bytes| {
+                writer.try_submit_oob(crate::frame_writer::OobKind::Graphics, bytes)
+            });
         }
         let corner_visible = cols >= crate::layout::MIN_TERMINAL_COLS
             && rows >= crate::layout::MIN_TERMINAL_ROWS
@@ -16848,8 +16846,17 @@ async fn event_loop<T: Terminal>(
             .any(|id| {
                 matches!(
                     id.as_str(),
-                    "cpu" | "mem" | "gpu" | "temp" | "net" | "battery" | "disk"
-                        | "swap" | "freq" | "load" | "uptime"
+                    "cpu"
+                        | "mem"
+                        | "gpu"
+                        | "temp"
+                        | "net"
+                        | "battery"
+                        | "disk"
+                        | "swap"
+                        | "freq"
+                        | "load"
+                        | "uptime"
                 )
             });
         let alerts_armed = current_config.stats.alerts.enabled;
@@ -17770,8 +17777,8 @@ async fn event_loop<T: Terminal>(
             // A wheel scroll whose fast path was refused is plain chrome damage.
             let mut damage = damage;
             crate::render_plan::fold_refused_wheel(&mut damage, scroll_dirty, scroll_fast);
-            let too_small = cols < crate::layout::MIN_TERMINAL_COLS
-                || rows < crate::layout::MIN_TERMINAL_ROWS;
+            let too_small =
+                cols < crate::layout::MIN_TERMINAL_COLS || rows < crate::layout::MIN_TERMINAL_ROWS;
             let frame_plan = if too_small {
                 crate::render_plan::RenderPlan::Full
             } else {
@@ -20694,10 +20701,9 @@ async fn event_loop<T: Terminal>(
                             // SSH); the native tool hits the local
                             // clipboard directly for terminals that
                             // ignore OSC52. Belt and braces.
-                            pending_clipboard_oob
-                                .offer(crate::copymode::osc52(&text), |bytes| {
-                                    writer.try_submit_host_clipboard(bytes)
-                                });
+                            pending_clipboard_oob.offer(crate::copymode::osc52(&text), |bytes| {
+                                writer.try_submit_host_clipboard(bytes)
+                            });
                             let copy_result = crate::clipboard::copy(&text);
                             // Also land in the default register (persisted),
                             // so `PasteRegister "` recalls it across restarts.
@@ -20708,10 +20714,8 @@ async fn event_loop<T: Terminal>(
                                 keymap.config().clipboard.persist_registers,
                             );
                             match copy_result {
-                                Ok(()) => toasts.info(
-                                    "Copying text to clipboard…",
-                                    std::time::Instant::now(),
-                                ),
+                                Ok(()) => toasts
+                                    .info("Copying text to clipboard…", std::time::Instant::now()),
                                 Err(error) => toasts.info_ttl(
                                     format!("Clipboard copy failed: {error}"),
                                     std::time::Instant::now(),
@@ -28886,8 +28890,7 @@ async fn event_loop<T: Terminal>(
                                 {
                                     plain_panel_visibility.insert(context.clone(), want_panel);
                                     crate::panel_util::persist_plain_panel_visibility(
-                                        &context,
-                                        want_panel,
+                                        &context, want_panel,
                                     );
                                 }
                                 chrome = recompute_chrome!();
@@ -32466,7 +32469,10 @@ mod startup_deferred_work_tests {
             "crate::plugins::spawn_plugins_host(",
             "drawer_runtime.prewarm_files(",
         ] {
-            assert!(gated.contains(work), "startup work escaped successful write gate: {work}");
+            assert!(
+                gated.contains(work),
+                "startup work escaped successful write gate: {work}"
+            );
         }
     }
 }

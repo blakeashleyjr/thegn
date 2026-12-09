@@ -435,8 +435,11 @@ fn render_receipt(
     writeln!(out, "duration: {duration}").expect("write to String");
     writeln!(out, "cost: {}", cost_text(summary)).expect("write to String");
     if result.truncated {
-        writeln!(out, "log (incomplete; earlier output was dropped or the stream ended early):")
-            .expect("write to String");
+        writeln!(
+            out,
+            "log (incomplete; earlier output was dropped or the stream ended early):"
+        )
+        .expect("write to String");
         if result.log_tail.is_empty() {
             write!(out, "(empty)").expect("write to String");
         } else {

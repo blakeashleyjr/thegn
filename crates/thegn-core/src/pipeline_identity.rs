@@ -177,8 +177,14 @@ mod tests {
 
     #[test]
     fn same_issue_distinguishes_named_accounts_but_keeps_legacy_ids_ambiguous() {
-        assert!(same_issue("linear:THE-1|account=a", "LINEAR:the-1|account=A"));
-        assert!(!same_issue("linear:THE-1|account=a", "linear:THE-1|account=b"));
+        assert!(same_issue(
+            "linear:THE-1|account=a",
+            "LINEAR:the-1|account=A"
+        ));
+        assert!(!same_issue(
+            "linear:THE-1|account=a",
+            "linear:THE-1|account=b"
+        ));
         assert!(same_issue("linear:THE-1", "linear:THE-1|account=b"));
     }
 

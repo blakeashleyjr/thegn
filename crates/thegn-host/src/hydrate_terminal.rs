@@ -162,8 +162,14 @@ mod tests {
         db.put_worktree("repo", "/repo", "/wt/host", "branch", None, None)
             .unwrap();
         db.set_worktree_observed("/wt/host", "host").unwrap();
-        assert_eq!(active_backend(&db, "/wt/host", SandboxBackend::Auto), "host");
-        assert_eq!(active_backend(&db, "/wt/never-launched", SandboxBackend::Auto), "");
+        assert_eq!(
+            active_backend(&db, "/wt/host", SandboxBackend::Auto),
+            "host"
+        );
+        assert_eq!(
+            active_backend(&db, "/wt/never-launched", SandboxBackend::Auto),
+            ""
+        );
     }
 
     #[test]

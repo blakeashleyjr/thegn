@@ -234,7 +234,13 @@ impl Queue {
               AND expires_ms>?5
               AND EXISTS(SELECT 1 FROM job_run WHERE run_id=?1 AND epoch=?2
                 AND state='leased' AND deadline_ms>?5)",
-            params![attempt.run_id, epoch, attempt.worker_id, attempt.pool_id, sql_int(now)?],
+            params![
+                attempt.run_id,
+                epoch,
+                attempt.worker_id,
+                attempt.pool_id,
+                sql_int(now)?
+            ],
         )?;
         if changed != 1 {
             return Err(QueueError::Fenced);

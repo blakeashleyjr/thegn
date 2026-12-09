@@ -760,15 +760,8 @@ mod tests {
     #[test]
     fn opening_disabled_usage_renders_off_state_without_scheduling_a_poll() {
         let cfg = UsageConfig::default();
-        let (overlay, schedule_poll) = open_usage(
-            &[],
-            &Default::default(),
-            None,
-            &cfg,
-            false,
-            120,
-            40,
-        );
+        let (overlay, schedule_poll) =
+            open_usage(&[], &Default::default(), None, &cfg, false, 120, 40);
         assert!(!schedule_poll);
         let DetailContent::Sections(detail) = overlay.content else {
             panic!("usage overlay should contain sections");

@@ -598,8 +598,7 @@ mod tests {
         assert!(a.feed(b"5n", (4, 9), (24, 80), COLORS).is_empty());
         assert_eq!(a.feed(b"\x1b[5n", (4, 9), (24, 80), COLORS), b"\x1b[0n");
         assert!(
-            b.feed(b"5n", (0, 0), (24, 80), COLORS)
-                .is_empty(),
+            b.feed(b"5n", (0, 0), (24, 80), COLORS).is_empty(),
             "pane b cannot complete pane a's partial CSI"
         );
     }

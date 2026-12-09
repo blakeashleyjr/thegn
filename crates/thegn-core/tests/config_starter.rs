@@ -93,7 +93,11 @@ fn validation_errors_locate_syntax_unknown_keys_and_wrong_types() {
             "TOML syntax error at line 4",
             "line 4",
         ),
-        ("[sandbox]\nunknown_policy = true\n", "unknown key", "line 2"),
+        (
+            "[sandbox]\nunknown_policy = true\n",
+            "unknown key",
+            "line 2",
+        ),
         (
             "# leading comment\nsandbox.enabled = \"false\"\n",
             "config would be rejected on load",
@@ -103,7 +107,9 @@ fn validation_errors_locate_syntax_unknown_keys_and_wrong_types() {
     for (body, category, location) in cases {
         let errors = thegn_core::config_validate::validate_str(body);
         assert!(
-            errors.iter().any(|error| error.contains(category) && error.contains(location)),
+            errors
+                .iter()
+                .any(|error| error.contains(category) && error.contains(location)),
             "expected {category} at {location} for {body:?}: {errors:?}"
         );
     }
@@ -153,14 +159,22 @@ fn ignorable_unknown_key_does_not_hide_deserialization_rejection() {
         body,
         thegn_core::config_validate::UnknownKeys::RejectSecurityRelevant,
     );
-    assert!(diagnostics.iter().any(|diagnostic| {
-        diagnostic.severity == thegn_core::config_validate::ValidationSeverity::Warning
-            && diagnostic.message.contains("unknown key")
-    }), "{diagnostics:?}");
-    assert!(diagnostics.iter().any(|diagnostic| {
-        diagnostic.severity == thegn_core::config_validate::ValidationSeverity::Error
-            && diagnostic.message.contains("config would be rejected on load")
-    }), "{diagnostics:?}");
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == thegn_core::config_validate::ValidationSeverity::Warning
+                && diagnostic.message.contains("unknown key")
+        }),
+        "{diagnostics:?}"
+    );
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == thegn_core::config_validate::ValidationSeverity::Error
+                && diagnostic
+                    .message
+                    .contains("config would be rejected on load")
+        }),
+        "{diagnostics:?}"
+    );
 }
 
 #[test]
@@ -172,6 +186,10 @@ fn validation_refuses_oversized_source_before_toml_parse() {
         diagnostics[0].severity,
         thegn_core::config_validate::ValidationSeverity::Error
     );
-    assert!(diagnostics[0].message.contains("source exceeds the byte limit"));
+    assert!(
+        diagnostics[0]
+            .message
+            .contains("source exceeds the byte limit")
+    );
     assert!(diagnostics[0].message.lines().count() == 1);
 }

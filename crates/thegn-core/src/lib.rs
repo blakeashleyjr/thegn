@@ -100,7 +100,6 @@ pub mod config_skills;
 pub mod config_theme;
 pub mod config_ui;
 pub mod config_validate;
-mod schema_compat;
 pub mod config_voice;
 pub mod config_vpn;
 pub mod config_weather;
@@ -129,6 +128,7 @@ pub mod db_compute;
 mod db_control;
 mod db_dispatch;
 mod db_dispatch_capability;
+mod schema_compat;
 pub use db_dispatch_capability::{
     CapabilityGrant, CapabilityMint, CapabilityRefusal, CapabilityVerb, MAX_CAPABILITY_TTL_MS,
     capability_token_digest, parse_capability_token,
@@ -173,6 +173,7 @@ pub mod db_workspace_forget;
 mod db_worktree_identity;
 mod db_zones;
 pub mod debug;
+pub mod delivery_registry;
 pub mod devcontainer;
 pub mod devcontainer_features;
 pub mod devcontainer_inventory;
@@ -180,7 +181,6 @@ pub mod devcontainer_overlay;
 pub mod devcontainer_privilege;
 pub mod devcontainer_select;
 pub mod devenv;
-pub mod delivery_registry;
 pub mod diff_highlight;
 pub mod diff_sbs;
 pub mod difft;
@@ -429,9 +429,9 @@ pub mod search_replace;
 pub mod secret_store;
 // The typed secret-reference vocabulary (keyring/env/file/literal), parsed once
 // at config load; redacted Debug, no Display/Serialize of a literal value.
-pub mod secretref;
 #[cfg(test)]
 mod secret_test_corpus;
+pub mod secretref;
 pub mod semantic;
 pub mod semantic_graph;
 pub mod series;

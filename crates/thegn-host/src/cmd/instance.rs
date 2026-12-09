@@ -613,11 +613,7 @@ mod tests {
                 } else {
                     Some(expected_value.as_path())
                 };
-                assert_eq!(
-                    vars[OsStr::new(key)].map(Path::new),
-                    expected,
-                    "{key}"
-                );
+                assert_eq!(vars[OsStr::new(key)].map(Path::new), expected, "{key}");
             }
             assert_eq!(
                 vars[OsStr::new("THEGN_BIN")],

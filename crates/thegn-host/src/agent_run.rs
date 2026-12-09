@@ -746,8 +746,9 @@ pub(crate) fn agent_floor_gate(
             Some(thegn_core::config::SandboxProfile::Sealed),
         );
     }
-    let effective = effective_queue_fixer_sandbox(full, worktree)
-        .map(|sandbox| require_sandbox_profile(sandbox, Some(thegn_core::config::SandboxProfile::Sealed)));
+    let effective = effective_queue_fixer_sandbox(full, worktree).map(|sandbox| {
+        require_sandbox_profile(sandbox, Some(thegn_core::config::SandboxProfile::Sealed))
+    });
     agent_floor_gate_with_effective_check(full, worktree, floor, on_miss, effective, |_| None)
 }
 
@@ -1289,12 +1290,8 @@ pub(crate) fn run_outcome_cancellable(
         }
         _ => None,
     };
-    let verdict = bounded::verdict_for_run(
-        &argv,
-        outcome,
-        &result.stderr.bytes,
-        task.sandbox.is_some(),
-    );
+    let verdict =
+        bounded::verdict_for_run(&argv, outcome, &result.stderr.bytes, task.sandbox.is_some());
     match outcome {
         bounded::AgentRunOutcome::TimedOut
         | bounded::AgentRunOutcome::Unsettled
@@ -1733,7 +1730,9 @@ pub(crate) mod bounded {
             assert!(reason.contains("Failed to connect to bus"), "{reason}");
             assert_eq!(
                 verdict.not_started(),
-                Some("systemd scope could not start the agent (exit 1): Failed to connect to bus: No medium found")
+                Some(
+                    "systemd scope could not start the agent (exit 1): Failed to connect to bus: No medium found"
+                )
             );
             let refused = verdict_for_run(
                 &argv,
@@ -1741,7 +1740,11 @@ pub(crate) mod bounded {
                 b"Failed to start transient scope unit: unit refused\n",
                 true,
             );
-            assert!(refused.not_started().is_some_and(|why| why.contains("unit refused")));
+            assert!(
+                refused
+                    .not_started()
+                    .is_some_and(|why| why.contains("unit refused"))
+            );
             assert!(matches!(
                 verdict_for_run(
                     &["agent".into()],
@@ -2392,10 +2395,7 @@ mod tests {
         let effective = effective_queue_fixer_sandbox_at(&full, repo.path(), repo.path()).unwrap();
 
         assert_eq!(effective.network, thegn_core::config::Network::None);
-        assert_eq!(
-            effective.git.mode,
-            thegn_core::config::SandboxGitMode::Full
-        );
+        assert_eq!(effective.git.mode, thegn_core::config::SandboxGitMode::Full);
         assert_eq!(
             effective.git.credential,
             thegn_core::config::GitCredential::None

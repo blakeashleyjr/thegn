@@ -333,7 +333,8 @@ fn auto_chain_without_host_halts_instead_of_opening_a_host_shell() {
             .downcast_ref::<crate::agent::SandboxHalt>()
             .expect("a missing backend must use the typed sandbox halt route");
         assert!(
-            halt.to_string().contains("will not silently fall back to the host"),
+            halt.to_string()
+                .contains("will not silently fall back to the host"),
             "actionable halt: {halt}"
         );
     });

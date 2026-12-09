@@ -957,7 +957,10 @@ async fn control_unauthorized_401() {
 
     assert_eq!(
         error_code(response).await,
-        (StatusCode::UNAUTHORIZED, super::ControlErrorCode::Unauthorized)
+        (
+            StatusCode::UNAUTHORIZED,
+            super::ControlErrorCode::Unauthorized
+        )
     );
 }
 
@@ -1031,9 +1034,8 @@ async fn control_unknown_route_404() {
         .uri("/v1/not-a-route")
         .body(Body::empty())
         .unwrap();
-    let assembled = router(r.state.clone()).merge(
-        tonic::service::Routes::default().into_axum_router(),
-    );
+    let assembled =
+        router(r.state.clone()).merge(tonic::service::Routes::default().into_axum_router());
     let response = super::http::normalize_assembled_router(assembled)
         .oneshot(request)
         .await
@@ -1048,9 +1050,8 @@ async fn control_unknown_route_404() {
 #[tokio::test]
 async fn assembled_control_router_keeps_tonic_fallback() {
     let r = rig(false);
-    let assembled = router(r.state.clone()).merge(
-        tonic::service::Routes::default().into_axum_router(),
-    );
+    let assembled =
+        router(r.state.clone()).merge(tonic::service::Routes::default().into_axum_router());
     let request = Request::builder()
         .method("POST")
         .uri("/unimplemented")
@@ -1063,11 +1064,13 @@ async fn assembled_control_router_keeps_tonic_fallback() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(response
-        .headers()
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("application/grpc")));
+    assert!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("application/grpc"))
+    );
 }
 
 #[tokio::test]
@@ -1075,7 +1078,11 @@ async fn control_json_rejections_keep_status_code_and_framework_diagnostic() {
     let r = rig(false);
     let admin = token(&r, "read,write,git,admin");
     for (content_type, body, expected_status) in [
-        (Some("application/json"), "{}", StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            Some("application/json"),
+            "{}",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
         (None, "{}", StatusCode::UNSUPPORTED_MEDIA_TYPE),
     ] {
         let mut builder = Request::builder()

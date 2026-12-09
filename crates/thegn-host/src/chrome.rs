@@ -68,9 +68,9 @@ pub fn set_palette(p: theme::Palette) {
 /// Snapshot the palette currently used by chrome.
 pub fn palette_snapshot() -> theme::Palette {
     #[cfg(test)]
-    if let Some(palette) = TEST_PALETTE.with(|slot| {
-        slot.borrow().as_ref().map(|(palette, _)| palette.clone())
-    }) {
+    if let Some(palette) =
+        TEST_PALETTE.with(|slot| slot.borrow().as_ref().map(|(palette, _)| palette.clone()))
+    {
         return palette;
     }
     PALETTE.read().expect("palette lock").clone()
@@ -97,7 +97,9 @@ pub fn slot_rgb(p: &theme::Palette, s: S) -> &str {
 pub fn col(s: S) -> ColorAttribute {
     #[cfg(test)]
     if let Some(color) = TEST_PALETTE.with(|slot| {
-        slot.borrow().as_ref().map(|(_, resolved)| resolved[s as usize])
+        slot.borrow()
+            .as_ref()
+            .map(|(_, resolved)| resolved[s as usize])
     }) {
         return color;
     }
@@ -157,7 +159,9 @@ pub fn with_palette<R>(f: impl FnOnce(&theme::Palette) -> R) -> R {
 pub fn focus_rgb() -> String {
     #[cfg(test)]
     if let Some(value) = TEST_PALETTE.with(|slot| {
-        slot.borrow().as_ref().map(|(palette, _)| palette.focus.clone())
+        slot.borrow()
+            .as_ref()
+            .map(|(palette, _)| palette.focus.clone())
     }) {
         return value;
     }
@@ -168,7 +172,9 @@ pub fn focus_rgb() -> String {
 pub fn panel_rgb() -> String {
     #[cfg(test)]
     if let Some(value) = TEST_PALETTE.with(|slot| {
-        slot.borrow().as_ref().map(|(palette, _)| palette.panel.clone())
+        slot.borrow()
+            .as_ref()
+            .map(|(palette, _)| palette.panel.clone())
     }) {
         return value;
     }
@@ -1341,7 +1347,9 @@ fn layout_tab_chips(titles: &[String], active: usize, available: usize) -> Vec<T
                 let shortened = middle_ellipsis_parts(
                     &clusters[tab],
                     full_widths[tab],
-                    display_widths[*i].saturating_sub(over).max(TAB_TITLE_MIN_CELLS),
+                    display_widths[*i]
+                        .saturating_sub(over)
+                        .max(TAB_TITLE_MIN_CELLS),
                 );
                 display.iter().enumerate().all(|(other, label)| {
                     other == *i
@@ -1355,8 +1363,8 @@ fn layout_tab_chips(titles: &[String], active: usize, available: usize) -> Vec<T
             let padded = available >= 3;
             let title_width = if padded { available - 2 } else { available };
             let text = middle_ellipsis_parts(&clusters[active], full_widths[active], title_width);
-            let width = UnicodeWidthStr::width(text.as_str()).min(available)
-                + if padded { 2 } else { 0 };
+            let width =
+                UnicodeWidthStr::width(text.as_str()).min(available) + if padded { 2 } else { 0 };
             return vec![TabStripChip {
                 x: 0,
                 width,
@@ -1591,7 +1599,12 @@ pub(crate) fn center_tab_wheel_target(
 }
 
 /// Full title for an abbreviated tab chip under the pointer.
-pub fn center_tab_hover_title(model: &FrameModel, strip: Rect, x: usize, _y: usize) -> Option<&str> {
+pub fn center_tab_hover_title(
+    model: &FrameModel,
+    strip: Rect,
+    x: usize,
+    _y: usize,
+) -> Option<&str> {
     let chip = strip_chip_layout(model, strip).into_iter().find(|chip| {
         chip.tab_index
             .is_some_and(|_| x >= chip.x && x < chip.x + chip.width)

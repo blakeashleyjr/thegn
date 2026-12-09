@@ -812,7 +812,10 @@ mod tests {
             &AtomicBool::new(false),
         );
         assert!(matches!(&result.end, End::LeaderExited));
-        assert!(matches!(result.exit_status().and_then(|status| status.code()), Some(7)));
+        assert!(matches!(
+            result.exit_status().and_then(|status| status.code()),
+            Some(7)
+        ));
         assert!(matches!(
             result.error(),
             Some(crate::ProcError::NonZero(status)) if status.code() == Some(7)

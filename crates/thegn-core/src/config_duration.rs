@@ -208,16 +208,13 @@ pub(crate) fn check_number(
             errors.push(format!("{path}: duration must be in 0..={maximum} in the field's documented units (got {value})"));
         }
     } else if value.is_null()
-        && obj
-            .instance_type
-            .as_ref()
-            .is_some_and(|types| match types {
-                SingleOrVec::Single(crate::schema_compat::InstanceType::Null) => false,
-                SingleOrVec::Vec(types) => !types
-                    .iter()
-                    .any(|kind| matches!(kind, crate::schema_compat::InstanceType::Null)),
-                _ => true,
-            })
+        && obj.instance_type.as_ref().is_some_and(|types| match types {
+            SingleOrVec::Single(crate::schema_compat::InstanceType::Null) => false,
+            SingleOrVec::Vec(types) => !types
+                .iter()
+                .any(|kind| matches!(kind, crate::schema_compat::InstanceType::Null)),
+            _ => true,
+        })
     {
         // serde_json represents a parsed floating NaN/Infinity as null. A
         // genuine optional duration includes Null in its schema and is valid.

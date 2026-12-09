@@ -194,19 +194,22 @@ async fn narinfo_text(
 ) -> anyhow::Result<String> {
     let path = path.to_path_buf();
     let probe_path = path.clone();
-    let out = tokio::time::timeout(std::time::Duration::from_secs(6), tokio::task::spawn_blocking(move || {
-        let mut command = std::process::Command::new("nix");
-        command
-            .args(["--extra-experimental-features", "nix-command"])
-            .arg("path-info")
-            .arg("--json")
-            .arg(probe_path);
-        crate::bounded_git_probe::capture_capability(
-            command,
-            std::time::Duration::from_secs(5),
-            256 * 1024,
-        )
-    }))
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        tokio::task::spawn_blocking(move || {
+            let mut command = std::process::Command::new("nix");
+            command
+                .args(["--extra-experimental-features", "nix-command"])
+                .arg("path-info")
+                .arg("--json")
+                .arg(probe_path);
+            crate::bounded_git_probe::capture_capability(
+                command,
+                std::time::Duration::from_secs(5),
+                256 * 1024,
+            )
+        }),
+    )
     .await
     .map_err(|_| anyhow::anyhow!("nix path-info probe queue timed out"))?
     .map_err(anyhow::Error::from)??;

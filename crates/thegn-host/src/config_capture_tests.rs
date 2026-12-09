@@ -257,7 +257,9 @@ fn malformed_profile_diagnostic_keeps_profile_path_when_base_has_tolerated_key()
     );
     sources.bodies.insert(
         profile.clone(),
-        Ok(Some(b"# profile header\n[sandbox]\nprofile = \"invalid\"\n".to_vec())),
+        Ok(Some(
+            b"# profile header\n[sandbox]\nprofile = \"invalid\"\n".to_vec(),
+        )),
     );
     let error = load_empty(&captured, &sources).unwrap_err();
     let CaptureFailure::Admission(_, Some(detail)) = error else {
@@ -265,7 +267,10 @@ fn malformed_profile_diagnostic_keeps_profile_path_when_base_has_tolerated_key()
     };
     assert!(detail.contains(&profile.display().to_string()), "{detail}");
     assert!(detail.contains("line 3"), "{detail}");
-    assert!(!detail.contains(&captured.base.path.display().to_string()), "{detail}");
+    assert!(
+        !detail.contains(&captured.base.path.display().to_string()),
+        "{detail}"
+    );
 }
 
 #[test]
@@ -602,10 +607,7 @@ fn invalid_utf8_oversized_and_source_failures_are_typed() {
     );
     assert!(matches!(
         load_empty(&captured, &sources),
-        Err(CaptureFailure::SourceAt(
-            ConfigFileReadError::TooLarge,
-            _
-        ))
+        Err(CaptureFailure::SourceAt(ConfigFileReadError::TooLarge, _))
     ));
 }
 

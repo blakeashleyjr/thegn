@@ -257,7 +257,11 @@ fn list_pagination_selection_matches_recorded_schema() {
 fn list_page_query_escapes_cursor_and_uses_requested_page_size() {
     let query = build_list_page_query(&IssueFilter::default(), None, Some("cursor\"x"), 17);
     assert!(
-        query.split("nodes {").next().unwrap_or(&query).contains("first: 17"),
+        query
+            .split("nodes {")
+            .next()
+            .unwrap_or(&query)
+            .contains("first: 17"),
         "{query}"
     );
     assert!(query.contains(r#"after: "cursor\"x""#), "{query}");
@@ -268,7 +272,11 @@ fn list_page_query_escapes_cursor_and_uses_requested_page_size() {
 fn search_page_query_selects_page_info_and_escapes_cursor() {
     let query = build_search_page_query("hello", Some("cursor\"x"), 17);
     assert!(
-        query.split("nodes {").next().unwrap_or(&query).contains("first: 17"),
+        query
+            .split("nodes {")
+            .next()
+            .unwrap_or(&query)
+            .contains("first: 17"),
         "{query}"
     );
     assert!(query.contains(r#"after: "cursor\"x""#), "{query}");
@@ -355,7 +363,10 @@ fn unfiltered_list_query_is_well_formed() {
     assert!(!q.contains(", ,"), "empty argument slot:\n{q}");
     assert!(braces_balanced(&q), "unbalanced braces:\n{q}");
     assert!(
-        q.split("nodes {").next().unwrap_or(&q).contains("first: 100"),
+        q.split("nodes {")
+            .next()
+            .unwrap_or(&q)
+            .contains("first: 100"),
         "unfiltered list must ask for a full page:\n{q}"
     );
     // The default list shows open work only (backlog..started), so the one
@@ -430,7 +441,10 @@ fn limit_clamps_to_the_page_maximum() {
         assert!(list.contains("inverseRelations(first: 10)"), "{list}");
         let search = build_search_query("hello", limit);
         let search_outer = search.split("nodes {").next().unwrap_or(&search);
-        assert!(search_outer.contains(want), "search limit {limit}:\n{search}");
+        assert!(
+            search_outer.contains(want),
+            "search limit {limit}:\n{search}"
+        );
         assert!(search.contains("inverseRelations(first: 10)"), "{search}");
     }
 }

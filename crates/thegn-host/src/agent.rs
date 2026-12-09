@@ -230,9 +230,7 @@ pub struct SandboxHalt {
     pub sealed_home: bool,
 }
 
-fn local_backend_failure(
-    requested: thegn_core::config::SandboxBackend,
-) -> Option<String> {
+fn local_backend_failure(requested: thegn_core::config::SandboxBackend) -> Option<String> {
     let backend = thegn_core::sandbox::Backend::from_config(requested)?;
     match backend {
         thegn_core::sandbox::Backend::Bwrap => {
@@ -982,13 +980,16 @@ fn prepare_sandbox_env_with_selection_on_host_os(
             exec_placement.clone(),
         );
         backend_phase.finish();
-        if resolved.is_none() && exec_placement.is_local()
+        if resolved.is_none()
+            && exec_placement.is_local()
             && let Some(backend) = sandbox::Backend::from_config(candidate.backend)
         {
             let binary = backend.binary();
             if !binary.is_empty()
                 && thegn_core::util::which_path(binary).is_none()
-                && !missing_backend_tools.iter().any(|missing| missing == binary)
+                && !missing_backend_tools
+                    .iter()
+                    .any(|missing| missing == binary)
             {
                 missing_backend_tools.push(binary.to_string());
             }
@@ -1216,8 +1217,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
                 ));
             }
             warnings.extend(thegn_core::sandbox::local_resource_limit_warnings(
-                &spec,
-                host_os,
+                &spec, host_os,
             ));
             if let Some(note) = thegn_core::sandbox::hostname_rules_note(&spec) {
                 warnings.push(note);
@@ -1371,8 +1371,9 @@ fn prepare_sandbox_env_with_selection_on_host_os(
         } else if candidate.backend == thegn_core::config::SandboxBackend::None {
             break;
         } else if explicit_choice {
-            let reason = local_backend_failure(candidate.backend)
-                .unwrap_or_else(|| format!("sandbox backend '{}' is unavailable", candidate.backend));
+            let reason = local_backend_failure(candidate.backend).unwrap_or_else(|| {
+                format!("sandbox backend '{}' is unavailable", candidate.backend)
+            });
             return Err(SandboxHalt {
                 env_name: env_name.clone(),
                 placement: placement_label.clone(),

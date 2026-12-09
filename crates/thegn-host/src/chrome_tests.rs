@@ -384,8 +384,12 @@ fn panel_golden(tab: crate::panel::PanelTab, state: PanelGoldenState) {
                     }
                     PanelTab::Help => {
                         let source = "---\nid: index\ntitle: Golden help\norder: 0\n---\n\n# Golden heading\n\nGolden help row zero.\n\nGolden help row one.\n\nGolden help row two.\n\nGolden help row three.\n";
-                        let (registry, errors) = thegn_core::help::HelpRegistry::build(&[source], &[]);
-                        assert!(errors.is_empty(), "fixture help page must parse: {errors:?}");
+                        let (registry, errors) =
+                            thegn_core::help::HelpRegistry::build(&[source], &[]);
+                        assert!(
+                            errors.is_empty(),
+                            "fixture help page must parse: {errors:?}"
+                        );
                         ui.help.reg = Some(Arc::new(registry));
                         ui.scroll = 5;
                     }
@@ -532,7 +536,11 @@ fn panel_help_populated_golden_keeps_a_nonzero_scroll_position() {
         draw_panel(&mut surface, rect, &model, &ui);
         surface.screen_chars_to_string()
     };
-    assert_ne!(render(0), render(2), "scroll offset must move the Help body");
+    assert_ne!(
+        render(0),
+        render(2),
+        "scroll offset must move the Help body"
+    );
 }
 
 fn has_bidi_control(text: &str) -> bool {
@@ -667,7 +675,11 @@ fn row(kind: crate::sidebar::RowKind, label: &str) -> crate::sidebar::SidebarRow
 /// remain covered by the same frame fixture.
 fn sidebar_frame_golden(model: &FrameModel, rect: Rect, scroll: usize) -> String {
     let frame = build_sidebar(model, rect, scroll);
-    let visible: Vec<_> = model.sidebar_rows.iter().filter(|row| row.visible).collect();
+    let visible: Vec<_> = model
+        .sidebar_rows
+        .iter()
+        .filter(|row| row.visible)
+        .collect();
     frame
         .rows
         .iter()
@@ -791,7 +803,10 @@ fn sidebar_folders_collapsed() {
         .iter()
         .position(|r| r.kind == RowKind::Folder)
         .unwrap();
-    assert!(feature_index > folder_index, "filed child remains under its folder");
+    assert!(
+        feature_index > folder_index,
+        "filed child remains under its folder"
+    );
     let pinned_index = expanded_model
         .sidebar_rows
         .iter()
@@ -913,7 +928,10 @@ fn sidebar_remote_badge() {
             "remote backend badge delimiters on the selected worktree's detail row: {painted:?}"
         );
         let row = painted.lines().nth(3).unwrap();
-        assert!(row.starts_with('|'), "selected row bar is painted: {painted:?}");
+        assert!(
+            row.starts_with('|'),
+            "selected row bar is painted: {painted:?}"
+        );
         assert!(
             row.contains("* remote-task"),
             "activity dot on worktree row: {painted:?}"
@@ -1824,21 +1842,12 @@ fn populated_theme_frame(
     surface
 }
 
-fn assert_rendered_pair_meets(
-    surface: &mut Surface,
-    fg: &str,
-    bg: &str,
-    floor: f32,
-) {
+fn assert_rendered_pair_meets(surface: &mut Surface, fg: &str, bg: &str, floor: f32) {
     let expected_fg = theme_color(fg);
     let expected_bg = theme_color(bg);
-    let present = surface
-        .screen_cells()
-        .into_iter()
-        .flatten()
-        .any(|cell| {
-            cell.attrs().foreground() == expected_fg && cell.attrs().background() == expected_bg
-        });
+    let present = surface.screen_cells().into_iter().flatten().any(|cell| {
+        cell.attrs().foreground() == expected_fg && cell.attrs().background() == expected_bg
+    });
     assert!(present, "frame did not render {fg} on {bg}");
     let ratio = theme::contrast_ratio(fg, bg);
     assert!(
@@ -1850,13 +1859,11 @@ fn assert_rendered_pair_meets(
 #[test]
 fn ascii_mode_has_no_private_use_glyphs() {
     let palette = theme::preset("prism").expect("built-in theme");
-    let rendered = crate::caps::test_override::with_unicode(
-        thegn_core::termcaps::UnicodeLevel::Ascii,
-        || {
+    let rendered =
+        crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Ascii, || {
             populated_theme_frame(palette, thegn_core::config::StatsConfig::default())
                 .screen_chars_to_string()
-        },
-    );
+        });
 
     assert!(
         rendered.contains("feat"),
@@ -1882,10 +1889,8 @@ fn every_builtin_theme_renders_a_populated_frame() {
     for name in theme::PRESETS {
         let mut palette = theme::preset(name).expect("listed built-in theme");
         theme::extend_palette(&mut palette);
-        let mut frame = populated_theme_frame(
-            palette.clone(),
-            thegn_core::config::StatsConfig::default(),
-        );
+        let mut frame =
+            populated_theme_frame(palette.clone(), thegn_core::config::StatsConfig::default());
         let rendered = frame.screen_chars_to_string();
         assert!(
             rendered.contains("REPO \u{25b8} home")
@@ -1894,9 +1899,7 @@ fn every_builtin_theme_renders_a_populated_frame() {
             "{name} should render populated chrome: {rendered:?}"
         );
         assert!(
-        rendered.contains("\u{f1eb} ↓")
-            && rendered.contains("1K")
-            && rendered.contains("512B"),
+            rendered.contains("\u{f1eb} ↓") && rendered.contains("1K") && rendered.contains("512B"),
             "{name} paints the Full network icon and both rates"
         );
         let text_floor = if *name == "prism" { 7.0 } else { 4.5 };
@@ -1913,10 +1916,10 @@ fn basic_unicode_without_nerd_font_uses_plain_text_stats_icons() {
         net_icon: "NET".into(),
         ..Default::default()
     };
-    let rendered = crate::caps::test_override::with_unicode(
-        thegn_core::termcaps::UnicodeLevel::Basic,
-        || populated_theme_frame(palette, icons).screen_chars_to_string(),
-    );
+    let rendered =
+        crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Basic, || {
+            populated_theme_frame(palette, icons).screen_chars_to_string()
+        });
     assert!(
         rendered.contains("NET ↓") && rendered.contains("1K") && rendered.contains("512B"),
         "plain-text network icon and both rates are visible: {rendered:?}"
@@ -3303,7 +3306,10 @@ fn tab_layout_counts_every_overflow_gap_and_uses_compact_narrow_fallback() {
     let twelve = layout_tab_chips(&titles, 1, 12);
     assert!(twelve.iter().any(|chip| chip.tab_index == Some(1)));
     assert!(twelve.iter().any(|chip| chip.text == "+2"));
-    let active = twelve.iter().find(|chip| chip.tab_index == Some(1)).unwrap();
+    let active = twelve
+        .iter()
+        .find(|chip| chip.tab_index == Some(1))
+        .unwrap();
     assert_eq!(UnicodeWidthStr::width(active.text.as_str()), 7);
     assert!(twelve.last().unwrap().x + twelve.last().unwrap().width <= 12);
 
@@ -3348,9 +3354,11 @@ fn tab_strip_keeps_long_agent_titles_and_active_chip_visible() {
     let mut surface = Surface::new(narrow.cols, narrow.rows);
     draw_center_tabs(&mut surface, narrow, &model);
     let chips = strip_chip_layout(&model, narrow);
-    assert!(chips
-        .iter()
-        .any(|chip| chip.text == "+1" && chip.overflow_target == Some(0)));
+    assert!(
+        chips
+            .iter()
+            .any(|chip| chip.text == "+1" && chip.overflow_target == Some(0))
+    );
     let active = chips
         .iter()
         .find(|chip| chip.tab_index == Some(model.active_tab))
@@ -3378,10 +3386,7 @@ fn a_long_worktree_label_yields_cells_to_the_active_tab() {
     };
     let chips = strip_chip_layout(&model, strip);
     assert!(chips.iter().any(|chip| chip.tab_index == Some(0)));
-    assert!(
-        chips.last().unwrap().x + chips.last().unwrap().width
-            <= strip_chip_end(&model, strip)
-    );
+    assert!(chips.last().unwrap().x + chips.last().unwrap().width <= strip_chip_end(&model, strip));
     let mut surface = Surface::new(strip.cols, strip.rows);
     draw_center_tabs(&mut surface, strip, &model);
     assert!(lines(&surface)[0].contains("1 agent task"));
@@ -3702,18 +3707,10 @@ fn windowed_tab_drag_preserves_absolute_end_drop_slots_and_reorders() {
     assert_eq!(center_tab_insertion_index(&model, strip, 0), Some(0));
     let mut session = make_session();
     session.worktrees[0].active_tab = 2;
-    let press = termwiz::input::MouseButtons::from(
-        termwiz::escape::csi::MouseButton::Button1Press,
-    );
-    let lift = begin_tab_lift_from_mouse_report(
-        &session,
-        &model,
-        strip,
-        spans[0].0,
-        strip.y,
-        &press,
-    )
-    .unwrap();
+    let press = termwiz::input::MouseButtons::from(termwiz::escape::csi::MouseButton::Button1Press);
+    let lift =
+        begin_tab_lift_from_mouse_report(&session, &model, strip, spans[0].0, strip.y, &press)
+            .unwrap();
     let mut surface = Surface::new(strip.cols, 1);
     draw_center_tabs(&mut surface, strip, &model);
     draw_center_tab_drag_feedback(&mut surface, strip, &model, 2, Some(0));
@@ -3743,7 +3740,15 @@ fn windowed_tab_drag_preserves_absolute_end_drop_slots_and_reorders() {
     let mut session = make_session();
     let lift = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y, true).unwrap();
     assert_eq!(
-        release_tab_lift(&mut session, &model, strip, lift, strip.cols - 1, strip.y, true),
+        release_tab_lift(
+            &mut session,
+            &model,
+            strip,
+            lift,
+            strip.cols - 1,
+            strip.y,
+            true
+        ),
         TabLiftRelease::Moved
     );
     assert_eq!(
@@ -3893,24 +3898,24 @@ fn tab_drag_production_press_release_moves_tab_to_end() {
         active: 0,
     };
 
-    let press = termwiz::input::MouseButtons::from(
-        termwiz::escape::csi::MouseButton::Button1Press,
-    );
-    let lift = begin_tab_lift_from_mouse_report(
-        &session,
-        &model,
-        strip,
-        spans[0].0,
-        strip.y,
-        &press,
-    )
-    .unwrap();
+    let press = termwiz::input::MouseButtons::from(termwiz::escape::csi::MouseButton::Button1Press);
+    let lift =
+        begin_tab_lift_from_mouse_report(&session, &model, strip, spans[0].0, strip.y, &press)
+            .unwrap();
     assert_eq!(
         session.worktrees[0].active_tab, 0,
         "press does not switch tabs"
     );
     assert_eq!(
-        release_tab_lift(&mut session, &model, strip, lift, after_last, strip.y + 1, true),
+        release_tab_lift(
+            &mut session,
+            &model,
+            strip,
+            lift,
+            after_last,
+            strip.y + 1,
+            true
+        ),
         TabLiftRelease::Cancelled
     );
     assert_eq!(session.worktrees[0].tabs[0].focused_pane, 10);
@@ -3982,11 +3987,22 @@ fn tab_drag_cancels_when_the_tab_layout_changes() {
     let refreshed_spans = strip_chip_spans(&model, strip);
     let refreshed_last = refreshed_spans[1].0 + refreshed_spans[1].1 - 1;
     let mut status = "release to move tab · Esc cancels".to_owned();
-    assert!(cancel_tab_lift_on_transition(&mut pending_lift, &mut status));
+    assert!(cancel_tab_lift_on_transition(
+        &mut pending_lift,
+        &mut status
+    ));
     assert!(pending_lift.is_none());
     assert!(status.is_empty());
     assert_eq!(
-        release_tab_lift(&mut session, &model, strip, lift, refreshed_last, strip.y, true),
+        release_tab_lift(
+            &mut session,
+            &model,
+            strip,
+            lift,
+            refreshed_last,
+            strip.y,
+            true
+        ),
         TabLiftRelease::Cancelled
     );
     assert_eq!(
@@ -4059,7 +4075,15 @@ fn tab_drag_requires_a_real_press_and_cancels_when_stale() {
     assert!(begin_tab_lift(&session, &model, strip, spans[0].0, strip.y, false).is_none());
     let lift = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y, true).unwrap();
     assert_eq!(
-        release_tab_lift(&mut session, &model, strip, lift, spans[2].0, strip.y, false),
+        release_tab_lift(
+            &mut session,
+            &model,
+            strip,
+            lift,
+            spans[2].0,
+            strip.y,
+            false
+        ),
         TabLiftRelease::Cancelled
     );
     assert_eq!(
@@ -4076,7 +4100,15 @@ fn tab_drag_requires_a_real_press_and_cancels_when_stale() {
     stale.last_motion_at = now.checked_sub(std::time::Duration::from_secs(4)).unwrap();
     assert!(tab_lift_is_stale(stale, now));
     assert_eq!(
-        release_tab_lift(&mut session, &model, strip, stale, spans[2].0, strip.y, true),
+        release_tab_lift(
+            &mut session,
+            &model,
+            strip,
+            stale,
+            spans[2].0,
+            strip.y,
+            true
+        ),
         TabLiftRelease::Cancelled
     );
     assert_eq!(
@@ -4142,7 +4174,9 @@ fn tab_lift_idle_deadline_expires_without_mouse_input_and_motion_extends_it() {
     lift.last_motion_at = now;
     let old_deadline = tab_lift_deadline(lift).unwrap();
     let moved_at = now + std::time::Duration::from_secs(2);
-    assert!(record_tab_lift_motion(&mut lift, spans[1].0, strip.y, moved_at));
+    assert!(record_tab_lift_motion(
+        &mut lift, spans[1].0, strip.y, moved_at
+    ));
     let extended_deadline = tab_lift_deadline(lift).unwrap();
     assert!(extended_deadline > old_deadline);
     let mut pending = Some(lift);
@@ -4191,10 +4225,9 @@ fn tab_drag_production_press_release_click_switches_without_reordering() {
     };
 
     let x = spans[1].0;
-    let press = termwiz::input::MouseButtons::from(
-        termwiz::escape::csi::MouseButton::Button1Press,
-    );
-    let lift = begin_tab_lift_from_mouse_report(&session, &model, strip, x, strip.y, &press).unwrap();
+    let press = termwiz::input::MouseButtons::from(termwiz::escape::csi::MouseButton::Button1Press);
+    let lift =
+        begin_tab_lift_from_mouse_report(&session, &model, strip, x, strip.y, &press).unwrap();
     assert_eq!(
         session.worktrees[0].active_tab, 0,
         "press does not switch tabs"

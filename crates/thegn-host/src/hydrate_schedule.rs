@@ -206,12 +206,8 @@ impl ScheduleConfig {
             usage_every_slots: (cfg.usage.enabled
                 || (cfg.model_proxy.enabled && cfg.model_proxy.budget.enabled))
                 .then(|| {
-                    thegn_core::time_policy::cadence_slots(
-                        cfg.usage.effective_poll_secs(),
-                        60,
-                        500,
-                    )
-                    .get()
+                    thegn_core::time_policy::cadence_slots(cfg.usage.effective_poll_secs(), 60, 500)
+                        .get()
                 }),
             weather_every_slots: cfg.weather.poll_secs().map(|secs| {
                 thegn_core::time_policy::cadence_slots(

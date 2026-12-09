@@ -2838,8 +2838,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let db = thegn_core::db::Db::open_at(&temp.path().join("proxy-budget.db")).unwrap();
         let now = thegn_core::util::now_ms();
-        db.add_model_proxy_spend("global", 10, 0.0, now, 0)
-            .unwrap();
+        db.add_model_proxy_spend("global", 10, 0.0, now, 0).unwrap();
         let budget = thegn_core::config::BudgetConfig {
             enabled: true,
             scopes: std::collections::BTreeMap::from([(

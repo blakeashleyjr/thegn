@@ -24,19 +24,19 @@ this page explains how to turn it into media without making unsupported claims.
 
 ## Shot list
 
-| Clip              | Visible beat                                              | Caption                                | Evidence                                                          |
-| ----------------- | --------------------------------------------------------- | -------------------------------------- | ----------------------------------------------------------------- |
-| `worktrees-tabs`  | Create a worktree and show its tab in the project sidebar | Worktrees, grouped by project          | [`center_tabs_show_worktree_label_and_chips`](../../crates/thegn-host/src/chrome_tests.rs) |
-| `panes-layouts`   | Split a terminal, move focus, and show both live panes    | Split panes and move focus             | [`split_wraps_the_target_leaf`](../../crates/thegn-host/src/center.rs) |
-| `command-palette` | Query the palette and land on the matching action         | Find an action in the palette          | [`command_palette_surfaces_every_registered_keybind`](../../crates/thegn-host/src/palette.rs) |
-| `themes`          | Switch a theme while the workspace recolours              | Theme changes update the workspace     | [`theme_change_is_delivered_once_per_generation_and_invalidates_cache`](../../crates/thegn-host/src/apps/mod.rs) |
-| `sandbox-doctor`  | Show a profile and its doctor readiness result            | Check sandbox readiness before launch  | [`doctor_separates_authority_inputs_and_contained_state`](../../crates/thegn-host/src/build_cache.rs) |
-| `agents-sandbox`  | Launch a configured agent in a sandboxed pane             | Configured agents launch in a sandbox | [`autonomous_agent_bwrap_sandbox_commits_in_its_worktree_and_cannot_write_outside`](../../crates/thegn-host/src/agent_run.rs) |
-| `merge-review`    | Show the review decision and queue the branch             | Review a branch, then queue it         | [`merge_queue_row_scores_when_parseable`](../../crates/thegn-host/src/attention_status.rs) |
-| `search`          | Search pane history for a symbol and show the match        | Find a match in pane history           | [`search_walk_steps_forward_and_back_with_wrap`](../../crates/thegn-host/src/search.rs) |
-| `memory-badge`    | Open the memory details view and show its available/free breakdown | Inspect memory details                 | [`memory_popup_breakdown_has_available_then_optional_free`](../../crates/thegn-host/src/detail_tests.rs) |
-| `onboarding`      | Advance through workspace setup and show the path fields  | Set up workspace paths                 | [`paths_write_only_changed_values`](../../crates/thegn-host/src/onboarding.rs) |
-| `remote-offload`  | Show the remote placement preview without provisioning    | Preview remote placement               | [`remote_placement_creates_no_placeholder`](../../crates/thegn-host/src/agent_exec_config.rs) |
+| Clip              | Visible beat                                                       | Caption                               | Evidence                                                                                                                      |
+| ----------------- | ------------------------------------------------------------------ | ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `worktrees-tabs`  | Create a worktree and show its tab in the project sidebar          | Worktrees, grouped by project         | [`center_tabs_show_worktree_label_and_chips`](../../crates/thegn-host/src/chrome_tests.rs)                                    |
+| `panes-layouts`   | Split a terminal, move focus, and show both live panes             | Split panes and move focus            | [`split_wraps_the_target_leaf`](../../crates/thegn-host/src/center.rs)                                                        |
+| `command-palette` | Query the palette and land on the matching action                  | Find an action in the palette         | [`command_palette_surfaces_every_registered_keybind`](../../crates/thegn-host/src/palette.rs)                                 |
+| `themes`          | Switch a theme while the workspace recolours                       | Theme changes update the workspace    | [`theme_change_is_delivered_once_per_generation_and_invalidates_cache`](../../crates/thegn-host/src/apps/mod.rs)              |
+| `sandbox-doctor`  | Show a profile and its doctor readiness result                     | Check sandbox readiness before launch | [`doctor_separates_authority_inputs_and_contained_state`](../../crates/thegn-host/src/build_cache.rs)                         |
+| `agents-sandbox`  | Launch a configured agent in a sandboxed pane                      | Configured agents launch in a sandbox | [`autonomous_agent_bwrap_sandbox_commits_in_its_worktree_and_cannot_write_outside`](../../crates/thegn-host/src/agent_run.rs) |
+| `merge-review`    | Show the review decision and queue the branch                      | Review a branch, then queue it        | [`merge_queue_row_scores_when_parseable`](../../crates/thegn-host/src/attention_status.rs)                                    |
+| `search`          | Search pane history for a symbol and show the match                | Find a match in pane history          | [`search_walk_steps_forward_and_back_with_wrap`](../../crates/thegn-host/src/search.rs)                                       |
+| `memory-badge`    | Open the memory details view and show its available/free breakdown | Inspect memory details                | [`memory_popup_breakdown_has_available_then_optional_free`](../../crates/thegn-host/src/detail_tests.rs)                      |
+| `onboarding`      | Advance through workspace setup and show the path fields           | Set up workspace paths                | [`paths_write_only_changed_values`](../../crates/thegn-host/src/onboarding.rs)                                                |
+| `remote-offload`  | Show the remote placement preview without provisioning             | Preview remote placement              | [`remote_placement_creates_no_placeholder`](../../crates/thegn-host/src/agent_exec_config.rs)                                 |
 
 ## Review gate
 

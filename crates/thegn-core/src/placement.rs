@@ -86,10 +86,7 @@ pub fn dtach_missing_warning() -> &'static str {
 /// not need dtach. A fallback from mosh to SSH uses this refusal path.
 fn remote_launch_script(kind: TransportKind, session_id: &str, raw: &str) -> String {
     let fallback = match kind {
-        TransportKind::Ssh => format!(
-            "printf '%s\\n' '{}' >&2; exit 125",
-            dtach_missing_warning()
-        ),
+        TransportKind::Ssh => format!("printf '%s\\n' '{}' >&2; exit 125", dtach_missing_warning()),
         TransportKind::Mosh => format!("exec {raw}"),
     };
     format!(
@@ -1022,9 +1019,7 @@ mod tests {
         let raw = util::sh_join(&argv);
         let ssh = SshPlacement::plain("dev@box".into(), 22, true, TransportKind::Ssh);
         let script = remote_launch_script(TransportKind::Ssh, &dtach_session_id(&ssh, &raw), &raw);
-        assert!(script.contains(
-            "; else printf '%s\\n' 'thegn: refusing to start this ssh pane"
-        ));
+        assert!(script.contains("; else printf '%s\\n' 'thegn: refusing to start this ssh pane"));
         assert!(script.contains("; exit 125; fi"));
         assert!(!script.contains("else exec echo hello"));
         assert_eq!(
@@ -1072,20 +1067,19 @@ mod tests {
         let mosh = fake_bin.join("mosh");
         let ssh = fake_bin.join("ssh");
         let write_fake = |path: &std::path::Path, body: &str| {
-            std::fs::write(path, body)
-                .and_then(|()| {
-                    std::process::Command::new(&chmod)
-                        .arg("700")
-                        .arg(path)
-                        .status()
-                        .and_then(|status| {
-                            if status.success() {
-                                Ok(())
-                            } else {
-                                Err(std::io::Error::other("chmod failed"))
-                            }
-                        })
-                })
+            std::fs::write(path, body).and_then(|()| {
+                std::process::Command::new(&chmod)
+                    .arg("700")
+                    .arg(path)
+                    .status()
+                    .and_then(|status| {
+                        if status.success() {
+                            Ok(())
+                        } else {
+                            Err(std::io::Error::other("chmod failed"))
+                        }
+                    })
+            })
         };
         let mosh_script = concat!(
             "#!/bin/sh\n",
@@ -1103,22 +1097,14 @@ mod tests {
             "remote_command=$1\n",
             "exec /bin/sh -c \"$remote_command\"\n",
         );
-        if write_fake(&mosh, mosh_script).is_err()
-            || write_fake(
-                &ssh,
-                ssh_script,
-            )
-            .is_err()
-        {
+        if write_fake(&mosh, mosh_script).is_err() || write_fake(&ssh, ssh_script).is_err() {
             std::fs::remove_dir_all(&fake_bin).expect("remove fake SSH tools");
             return;
         }
 
         let placement = SshPlacement::plain("example-host".into(), 22, false, TransportKind::Mosh);
-        let argv = Placement::Ssh(placement).interactive_argv(&[
-            "printf".into(),
-            "remote backend ran".into(),
-        ]);
+        let argv = Placement::Ssh(placement)
+            .interactive_argv(&["printf".into(), "remote backend ran".into()]);
         let output = std::process::Command::new(shell)
             .arg("-c")
             .arg(&argv[2])
@@ -1301,11 +1287,8 @@ mod tests {
         let out = Placement::Ssh(s.clone()).interactive_argv(&["echo".into(), "hi".into()]);
         let script = &out[2];
         let raw = util::sh_join(&["echo".into(), "hi".into()]);
-        let ssh_remote = remote_launch_script(
-            TransportKind::Ssh,
-            &dtach_session_id(&s, &raw),
-            &raw,
-        );
+        let ssh_remote =
+            remote_launch_script(TransportKind::Ssh, &dtach_session_id(&s, &raw), &raw);
         // The fallback is the plain-ssh pane with SSH persistence refusal.
         let ssh = util::sh_join(&s.ssh_tty_argv(&ssh_remote));
         assert!(script.contains(&format!("exec {ssh}\n")), "{script}");

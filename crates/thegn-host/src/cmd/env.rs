@@ -1167,7 +1167,11 @@ fn lifecycle(cfg: &Config, worktree: Option<String>, action: Lifecycle) -> Resul
                     .into_owned();
                 let loc = GitLoc::for_worktree_op(Path::new(&wt), "env down")
                     .map_err(anyhow::Error::msg)?;
-                if let GitLoc::Remote { ssh: remote_ssh, path } = loc {
+                if let GitLoc::Remote {
+                    ssh: remote_ssh,
+                    path,
+                } = loc
+                {
                     return down_ssh(cfg, &env, &wt, &remote_ssh, &path);
                 }
             }
@@ -1196,8 +1200,7 @@ fn down_ssh(
     ssh: &thegn_core::remote::SshTarget,
     path: &str,
 ) -> Result<()> {
-    let (report, dirty) =
-        crate::provider_git::pull_back_ssh(cfg, wt, &env.name, ssh, path)?;
+    let (report, dirty) = crate::provider_git::pull_back_ssh(cfg, wt, &env.name, ssh, path)?;
     outln!("pull-back: {}", report.summary());
     if dirty != Some(0) {
         let reason = match dirty {
@@ -1218,11 +1221,9 @@ fn down_ssh(
             )
         }
     }
-    if let Err(error) = crate::worktree_lifecycle::reap_ssh_worktree_sessions_with_program(
-        ssh,
-        path,
-        "ssh",
-    ) {
+    if let Err(error) =
+        crate::worktree_lifecycle::reap_ssh_worktree_sessions_with_program(ssh, path, "ssh")
+    {
         msg::warn(&format!(
             "could not reap remote SSH sessions for {path}: {error}"
         ));
@@ -4130,7 +4131,12 @@ mod ssh_down_tests {
     }
 
     fn placement() -> SshPlacement {
-        SshPlacement::plain("changed-config-host.invalid".into(), 2200, false, TransportKind::Ssh)
+        SshPlacement::plain(
+            "changed-config-host.invalid".into(),
+            2200,
+            false,
+            TransportKind::Ssh,
+        )
     }
 
     fn environment() -> thegn_core::env::Environment {
@@ -4164,7 +4170,10 @@ mod ssh_down_tests {
         .unwrap();
         let ssh_log = std::fs::read_to_string(root.path().join("ssh.log")).unwrap();
         assert!(ssh_log.contains("127.0.0.1"), "{ssh_log}");
-        assert!(!ssh_log.contains("changed-config-host.invalid"), "{ssh_log}");
+        assert!(
+            !ssh_log.contains("changed-config-host.invalid"),
+            "{ssh_log}"
+        );
         assert_eq!(git(&local, &["rev-parse", "HEAD"]), remote_head);
         assert!(!remote.exists());
         assert_eq!(

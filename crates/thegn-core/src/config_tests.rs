@@ -3732,8 +3732,14 @@ fn starter_replay_stays_enabled_when_stable_clamp_removes_dev_only_config() {
     let clamped = cfg.clamp_to_channel(Channel::Stable);
 
     assert_eq!(clamped, [Feature::Lead]);
-    assert!(cfg.lead.is_none(), "dev-only Lead config is removed on stable");
-    assert!(cfg.replay.enabled, "starter replay remains enabled on stable");
+    assert!(
+        cfg.lead.is_none(),
+        "dev-only Lead config is removed on stable"
+    );
+    assert!(
+        cfg.replay.enabled,
+        "starter replay remains enabled on stable"
+    );
 }
 
 #[test]
@@ -3932,7 +3938,10 @@ fn placement_channel_clamp() {
     let worktree = Path::new("/worktrees/feature");
     let loc = crate::remote::GitLoc::Local(worktree.to_path_buf());
     for (name, expected_provider) in [("sprites", "sprites"), ("vercel", "vercel")] {
-        let env = stable.env.get(name).expect("provider env survives stable clamp");
+        let env = stable
+            .env
+            .get(name)
+            .expect("provider env survives stable clamp");
         assert_eq!(env.provider.provider, expected_provider);
         let placement = crate::envbuild::build_env_placement(
             env,
@@ -3944,7 +3953,10 @@ fn placement_channel_clamp() {
         let Placement::Provider(placement) = placement else {
             panic!("{name} should resolve to a provider placement");
         };
-        assert!(placement.has_transport(), "{name} must have usable transport");
+        assert!(
+            placement.has_transport(),
+            "{name} must have usable transport"
+        );
         let policy = crate::config_placement::resolve_placement(&stable, Some(env), None);
         assert_eq!(policy.mode, PlacementModePref::Packed);
         assert_eq!(policy.pack_strategy, PackStrategy::Spread);
@@ -3967,7 +3979,10 @@ fn placement_channel_clamp() {
         let Placement::Provider(placement) = placement else {
             panic!("{name} should resolve to a provider placement");
         };
-        assert!(placement.has_transport(), "{name} must have usable transport");
+        assert!(
+            placement.has_transport(),
+            "{name} must have usable transport"
+        );
         let policy = crate::config_placement::resolve_placement(&dev, Some(env), None);
         assert_eq!(policy.mode, PlacementModePref::Packed);
         assert_eq!(policy.pack_strategy, PackStrategy::Spread);

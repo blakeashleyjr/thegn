@@ -81,9 +81,8 @@ fn persisted_gate_outcome_redacts_error_detail() {
     registered(&db);
     let observed = db.observe_merge_outcome(WORKTREE).unwrap();
     let sentinel = "merge-outcome-secret-sentinel";
-    let raw = format!(
-        "gate failed TOKEN={sentinel} https://user:{sentinel}@build-host-1.example/path"
-    );
+    let raw =
+        format!("gate failed TOKEN={sentinel} https://user:{sentinel}@build-host-1.example/path");
     let outcome = MergeFinalOutcome {
         worktree: WORKTREE,
         branch: "feature",

@@ -233,11 +233,7 @@ mod tests {
         let once_text = once.to_string();
         for credential in crate::secret_test_corpus::CREDENTIALS {
             assert_eq!(once[credential.key], PLACEHOLDER, "{}", credential.name);
-            assert!(
-                !once_text.contains(credential.value),
-                "{}",
-                credential.name
-            );
+            assert!(!once_text.contains(credential.value), "{}", credential.name);
         }
         assert_eq!(once["project_key"], "DEMO");
         assert_eq!(

@@ -495,14 +495,20 @@ mod tests {
             ".thegn/profiles/work",
             ".claude-profiles/work",
         ] {
-            assert!(!h.contains(&s(f.home.join(rel))), "active {rel} hidden: {h:?}");
+            assert!(
+                !h.contains(&s(f.home.join(rel))),
+                "active {rel} hidden: {h:?}"
+            );
         }
         for rel in [
             ".config/thegn/profiles/other",
             ".thegn/profiles/other",
             ".claude-profiles/other",
         ] {
-            assert!(h.contains(&s(f.home.join(rel))), "sibling {rel} not hidden: {h:?}");
+            assert!(
+                h.contains(&s(f.home.join(rel))),
+                "sibling {rel} not hidden: {h:?}"
+            );
         }
     }
 
@@ -607,9 +613,7 @@ mod tests {
         for rel in MACOS_CREDENTIAL_PATHS {
             std::fs::create_dir_all(f.home.join(rel)).unwrap();
         }
-        let group = f
-            .home
-            .join("Library/Group Containers/team.com.1password");
+        let group = f.home.join("Library/Group Containers/team.com.1password");
         std::fs::create_dir_all(&group).unwrap();
         let h = standard_hidden_paths(
             &f.home,

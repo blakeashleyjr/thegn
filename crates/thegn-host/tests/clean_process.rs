@@ -64,9 +64,8 @@ impl Fixture {
         }
         let coreutils_path = path.join("coreutils-path");
         for name in [
-            "cat", "cp", "cut", "date", "dirname", "env", "head", "id", "mkdir", "mv",
-            "printf", "pwd", "rm", "sort", "tail", "tee", "touch", "tr", "true", "uname",
-            "wc", "xargs",
+            "cat", "cp", "cut", "date", "dirname", "env", "head", "id", "mkdir", "mv", "printf",
+            "pwd", "rm", "sort", "tail", "tee", "touch", "tr", "true", "uname", "wc", "xargs",
         ] {
             if let Some(source) = find_on_path(name) {
                 symlink(source, coreutils_path.join(name)).unwrap();
@@ -158,14 +157,25 @@ fn doctor_reports_missing_local_tools_with_coreutils_only_path_without_panicking
         output.status.success(),
         "doctor failed: stdout={stdout} stderr={stderr}"
     );
-    for tool in ["podman", "docker", "bwrap", "systemd-run", "ssh", "nix", "git"] {
+    for tool in [
+        "podman",
+        "docker",
+        "bwrap",
+        "systemd-run",
+        "ssh",
+        "nix",
+        "git",
+    ] {
         assert!(
             stdout.contains(&format!("{tool:<13} MISSING")),
             "doctor omitted missing {tool}: {stdout}"
         );
     }
     assert!(!combined.contains("panicked at"), "{combined}");
-    assert!(!combined.contains("No such file or directory"), "{combined}");
+    assert!(
+        !combined.contains("No such file or directory"),
+        "{combined}"
+    );
 }
 
 #[test]

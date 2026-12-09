@@ -4,22 +4,22 @@
 
 ### What's working (native host / thegn)
 
-| Component                                                                    | Status                     |
+| Component | Status |
 | ---------------------------------------------------------------------------- | -------------------------- | ----------- |
-| DB: `workspaces` table (repo_path, name, created_at, last_active)            | ✅ Complete                |
-| DB: `put_workspace()` upsert                                                 | ✅ Complete                |
-| DB: `workspaces()` list (by last_active DESC)                                | ✅ Complete                |
-| DB: `slug_for_repo()` with collision handling                                | ✅ Complete                |
-| DB: `touch_repo()` / `recent_repos()` for recents                            | ✅ Complete                |
-| DB: `known_repos()` union across workspaces/worktrees/repos                  | ✅ Complete                |
-| DB: `is_known_repo()` exists check                                           | ✅ Complete                |
+| DB: `workspaces` table (repo_path, name, created_at, last_active) | ✅ Complete |
+| DB: `put_workspace()` upsert | ✅ Complete |
+| DB: `workspaces()` list (by last_active DESC) | ✅ Complete |
+| DB: `slug_for_repo()` with collision handling | ✅ Complete |
+| DB: `touch_repo()` / `recent_repos()` for recents | ✅ Complete |
+| DB: `known_repos()` union across workspaces/worktrees/repos | ✅ Complete |
+| DB: `is_known_repo()` exists check | ✅ Complete |
 | CLI: `thegn new-workspace [path                                              | url]` (legacy zellij path) | ✅ Complete |
-| Session: `switch_to_workspace()` persist-old → resurrect-new → seed-if-empty | ✅ Complete                |
-| Sidebar: builds workspace list from `db.workspaces()` + session tabs         | ✅ Complete                |
-| Palette: "new-workspace", "switch-workspace" entries                         | ✅ Exists                  |
-| Palette: workspace entries (✦ repo_name) as switch targets                   | ✅ Complete                |
-| Keybind: `Alt W` → `NewWorkspace`, `Alt o` → `SwitchWorkspace`               | ✅ Complete                |
-| Keybind: `Alt x` → `CloseTab`, `Alt X` → `CloseWorktree`                     | ✅ Complete                |
+| Session: `switch_to_workspace()` persist-old → resurrect-new → seed-if-empty | ✅ Complete |
+| Sidebar: builds workspace list from `db.workspaces()` + session tabs | ✅ Complete |
+| Palette: "new-workspace", "switch-workspace" entries | ✅ Exists |
+| Palette: workspace entries (✦ repo_name) as switch targets | ✅ Complete |
+| Keybind: `Alt W` → `NewWorkspace`, `Alt o` → `SwitchWorkspace` | ✅ Complete |
+| Keybind: `Alt x` → `CloseTab`, `Alt X` → `CloseWorktree` | ✅ Complete |
 
 ### What's partially implemented
 
