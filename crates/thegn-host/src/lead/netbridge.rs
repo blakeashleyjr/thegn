@@ -57,7 +57,10 @@ fn value(args: &[String], name: &str) -> anyhow::Result<String> {
 }
 
 fn run_host(dir: &Path, control_target: &str, command: &[String]) -> anyhow::Result<i32> {
-    let _cleanup = RuntimeCleanup(dir.to_path_buf());
+    let _cleanup = RuntimeCleanup {
+        dir: dir.to_path_buf(),
+        remove_tmp: false,
+    };
     thegn_core::fsperm::ensure_private_dir(dir)?;
     let target: SocketAddr = control_target.parse()?;
     if target.ip() != IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
@@ -98,15 +101,37 @@ fn run_host_direct(
     unset_env: &[String],
     command: &[String],
 ) -> anyhow::Result<i32> {
-    let _cleanup = RuntimeCleanup(dir.to_path_buf());
+    let _cleanup = RuntimeCleanup {
+        dir: dir.to_path_buf(),
+        remove_tmp: true,
+    };
     thegn_core::fsperm::ensure_private_dir(dir)?;
     thegn_core::fsperm::ensure_private_dir(&dir.join("tmp"))?;
     let proxy = TcpListener::bind(("127.0.0.1", proxy_port))?;
+    let live_port = proxy.local_addr()?.port();
     proxy.set_nonblocking(true)?;
     let (alive, task) = spawn_direct_proxy(proxy);
     let _signals = SignalHandlers::install();
     let mut child_command = Command::new(&command[0]);
-    child_command.args(&command[1..]);
+    let port = live_port.to_string();
+    for arg in &command[1..] {
+        if arg.starts_with("(version 1)") {
+            child_command.arg(arg.replace("localhost:0", &format!("localhost:{port}")));
+        } else {
+            child_command.arg(arg.as_str());
+        }
+    }
+    let proxy_url = format!("http://127.0.0.1:{port}");
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        child_command.env(key, &proxy_url);
+    }
     for key in unset_env {
         child_command.env_remove(key);
     }
@@ -139,6 +164,10 @@ fn spawn_direct_proxy(listener: TcpListener) -> (Arc<AtomicBool>, thread::JoinHa
         while worker_alive.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    if let Err(error) = stream.set_nonblocking(false) {
+                        tracing::debug!(%error, "could not restore blocking mode on Lead proxy client");
+                        continue;
+                    }
                     if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
                         active.fetch_sub(1, Ordering::AcqRel);
                         continue;
@@ -167,21 +196,25 @@ fn spawn_direct_proxy(listener: TcpListener) -> (Arc<AtomicBool>, thread::JoinHa
     (alive, task)
 }
 
-struct RuntimeCleanup(PathBuf);
+struct RuntimeCleanup {
+    dir: PathBuf,
+    remove_tmp: bool,
+}
 
 impl Drop for RuntimeCleanup {
     fn drop(&mut self) {
-        cleanup_path(&self.0.join("proxy.sock"), false);
-        cleanup_path(&self.0.join("control.sock"), false);
-        if let Err(error) = std::fs::remove_dir_all(self.0.join("tmp"))
+        cleanup_path(&self.dir.join("proxy.sock"), false);
+        cleanup_path(&self.dir.join("control.sock"), false);
+        if self.remove_tmp
+            && let Err(error) = std::fs::remove_dir_all(self.dir.join("tmp"))
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            tracing::debug!(path = %self.0.join("tmp").display(), %error, "could not clean Lead temporary directory");
+            tracing::debug!(path = %self.dir.join("tmp").display(), %error, "could not clean Lead temporary directory");
         }
-        if let Err(error) = std::fs::remove_dir(&self.0)
+        if let Err(error) = std::fs::remove_dir(&self.dir)
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            tracing::debug!(path = %self.0.display(), %error, "could not clean Lead network runtime directory");
+            tracing::debug!(path = %self.dir.display(), %error, "could not clean Lead network runtime directory");
         }
     }
 }
@@ -258,6 +291,7 @@ fn serve_proxy_with(
     client: &mut impl ProxyStream,
     decide: impl Fn(&str, &[IpAddr], u16) -> thegn_core::lead_net::Decision,
 ) -> std::io::Result<()> {
+    client.set_proxy_blocking()?;
     client.set_proxy_timeouts(Some(IDLE))?;
     let header = match read_header(client) {
         Ok(header) => header,
@@ -429,10 +463,15 @@ trait CloneStream: Read + Write + Send + 'static {
 }
 
 trait ProxyStream: CloneStream {
+    fn set_proxy_blocking(&self) -> std::io::Result<()>;
     fn set_proxy_timeouts(&self, timeout: Option<Duration>) -> std::io::Result<()>;
 }
 
 impl ProxyStream for TcpStream {
+    fn set_proxy_blocking(&self) -> std::io::Result<()> {
+        self.set_nonblocking(false)
+    }
+
     fn set_proxy_timeouts(&self, timeout: Option<Duration>) -> std::io::Result<()> {
         self.set_read_timeout(timeout)?;
         self.set_write_timeout(timeout)
@@ -440,6 +479,10 @@ impl ProxyStream for TcpStream {
 }
 
 impl ProxyStream for UnixStream {
+    fn set_proxy_blocking(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+
     fn set_proxy_timeouts(&self, timeout: Option<Duration>) -> std::io::Result<()> {
         self.set_read_timeout(timeout)?;
         self.set_write_timeout(timeout)
@@ -737,6 +780,66 @@ mod tests {
         client.read_to_end(&mut response).unwrap();
         assert!(response.starts_with(b"HTTP/1.1 431"));
         proxy.join().unwrap();
+    }
+
+    #[test]
+    fn direct_tcp_accept_handles_split_request_and_refuses_local_destination() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (alive, task) = spawn_direct_proxy(listener);
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(b"CONNECT 127.0.0.1:").unwrap();
+        thread::sleep(Duration::from_millis(20));
+        client
+            .write_all(b"443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n")
+            .unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 403 Forbidden"));
+        alive.store(false, Ordering::Release);
+        task.join().unwrap();
+    }
+
+    #[test]
+    fn direct_proxy_listener_stays_owned_until_child_exit_then_cleans_runtime() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("launch-runtime");
+        let port_file = root.path().join("proxy-url");
+        let command = vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            format!(
+                "printf %s \"$HTTP_PROXY\" > '{}' ; sleep 0.4",
+                port_file.display()
+            ),
+        ];
+        let run_dir = dir.clone();
+        let runner = thread::spawn(move || run_host_direct(&run_dir, 0, &[], &command));
+        let proxy_url = loop {
+            if let Ok(value) = std::fs::read_to_string(&port_file) {
+                break value;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        let port = proxy_url
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .write_all(b"CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n")
+            .unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 403 Forbidden"));
+        assert_eq!(runner.join().unwrap().unwrap(), 0);
+        assert!(
+            !dir.exists(),
+            "the launch runtime is removed after child exit"
+        );
     }
 
     #[test]

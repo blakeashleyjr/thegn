@@ -5,6 +5,13 @@ use std::process::{Child, Command};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+#[cfg(target_os = "macos")]
+pub(crate) fn seatbelt_available() -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata("/usr/bin/sandbox-exec")
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
 #[cfg(all(test, feature = "iroh"))]
 pub(crate) fn make_world_readable_for_test(path: &std::path::Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;

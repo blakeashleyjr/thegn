@@ -420,9 +420,9 @@ Seatbelt (`/usr/bin/sandbox-exec`) on macOS. Its
   there). The Lead never writes your `~/.claude`; log in once inside the Lead.
   The Lead starts in the notes dir.
 - **Hidden:** `$XDG_RUNTIME_DIR`, the daemon socket dir, the state `run` dir,
-  every control-socket location and `/tmp` are replaced with empty dirs. The
-  rootful docker and podman sockets and the system D-Bus socket are hidden
-  too. `THEGN_CONTROL_SOCKET`,
+  every control-socket location and, on Linux, `/tmp` are replaced with empty
+  dirs. The rootful docker and podman sockets and the system D-Bus socket are
+  hidden too. `THEGN_CONTROL_SOCKET`,
   `DBUS_SESSION_BUS_ADDRESS`, `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY`
   and `XAUTHORITY` are unset.
   `~/.ssh`, `~/.gnupg`, `~/.config/gh`, `~/.config/glab-cli`,
@@ -434,9 +434,12 @@ Seatbelt (`/usr/bin/sandbox-exec`) on macOS. Its
 - **thegn's state is hidden:** `$XDG_STATE_HOME/thegn`, `$XDG_DATA_HOME/thegn`,
   `$XDG_CACHE_HOME/thegn`, thegn's home (`~/.thegn` or `$THEGN_DIR`) and the
   legacy pre-rename dirs are hidden. Linux replaces them with empty dirs;
-  Seatbelt returns permission denied for masked paths. That covers the
-  database, logs, scrollback, gate target dirs, provider ssh keys and other
-  workers' transcripts. Registered repos beneath them come back read-only.
+  Seatbelt returns permission denied for masked paths. It does not create an
+  empty-directory view, and configured masks under `/tmp` remain active on
+  macOS. That covers the database, logs, scrollback, gate target dirs, provider
+  ssh keys and other workers' transcripts. A registered repo whose root is
+  beneath one of these state masks remains masked: its root may be named by a
+  literal read grant, but its contents are not re-exposed.
   The agent homes `~/.claude`, `~/.codex` and `~/.pi` are hidden the same way,
   and `~/.claude.json` reads as empty. Only three things come back inside
   them: the notes dir and the private agent home (writable), and the Lead's
@@ -474,8 +477,8 @@ out of reach in the admitted isolated sandbox.
 
 thegn refuses to open the Lead when:
 
-- bwrap is missing. The error is "the Lead needs bwrap (Linux); not available
-  here". It never falls back to a host shell.
+- Linux bwrap or macOS `/usr/bin/sandbox-exec` is missing. The error names the
+  required platform sandbox. It never falls back to a host shell.
 - The network is `host`. The Lead refuses to launch because that setting
   exposes host loopback services and abstract unix sockets.
 - `[lead] notes_dir` or an agent state dir is inside a registered repo or

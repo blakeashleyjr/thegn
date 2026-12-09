@@ -23,7 +23,7 @@ pub(crate) fn enabled(cfg: &thegn_core::config::Config) -> bool {
 /// Stable's explicit preview marker is the documented exception to the
 /// channel registry's dev-only gate.
 pub(crate) fn disabled_reason(cfg: &thegn_core::config::Config) -> Option<String> {
-    disabled_reason_with(cfg, thegn_core::lead_sandbox::sandbox_available())
+    disabled_reason_with(cfg, crate::platform::lead_sandbox_available())
 }
 
 fn disabled_reason_with(

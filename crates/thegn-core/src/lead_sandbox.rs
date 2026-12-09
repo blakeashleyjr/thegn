@@ -34,10 +34,22 @@ pub struct LeadSeatbeltNet {
     pub temp_dir: PathBuf,
 }
 
+/// Lexical and host-resolved spellings prepared by the launcher for Seatbelt.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LeadSeatbeltAliases {
+    /// `(configured path, canonical path)` pairs. Both are emitted where
+    /// Seatbelt can resolve either spelling to the same host object.
+    pub paths: Vec<(PathBuf, PathBuf)>,
+}
+
 /// Render the macOS Lead policy. Rule order is significant: later path grants
 /// re-expose approved files and writable directories after the masks.
-pub fn seatbelt_profile(plan: &LeadMountPlan, net: &LeadSeatbeltNet) -> Result<String, SbplError> {
-    if net.proxy_port == 0 || net.control_port == 0 {
+pub fn seatbelt_profile(
+    plan: &LeadMountPlan,
+    net: &LeadSeatbeltNet,
+    aliases: &LeadSeatbeltAliases,
+) -> Result<String, SbplError> {
+    if net.control_port == 0 {
         return Err(SbplError::BadLiteral("localhost:0".to_owned()));
     }
     if !net.temp_dir.is_absolute() || net.temp_dir == Path::new("/") {
@@ -46,7 +58,14 @@ pub fn seatbelt_profile(plan: &LeadMountPlan, net: &LeadSeatbeltNet) -> Result<S
     let canonical_paths = |paths: &[PathBuf]| {
         paths
             .iter()
-            .flat_map(|path| [Some(path.clone()), path.canonicalize().ok()])
+            .flat_map(|path| {
+                let resolved = aliases
+                    .paths
+                    .iter()
+                    .find(|(lexical, _)| lexical == path)
+                    .map(|(_, canonical)| canonical.clone());
+                [Some(path.clone()), resolved]
+            })
             .flatten()
             .collect::<Vec<_>>()
     };
@@ -92,35 +111,61 @@ pub fn seatbelt_profile(plan: &LeadMountPlan, net: &LeadSeatbeltNet) -> Result<S
         .chain(&plan.state_masked)
         .cloned()
         .collect();
-    push(
-        Action::Deny,
-        vec![Op::FileReadAll, Op::FileWriteAll],
-        subpaths(&masks)?,
-    );
-    push(
-        Action::Deny,
-        vec![Op::FileReadAll, Op::FileWriteAll],
-        literals(&plan.masked_files)?,
-    );
+    let mask_filters = subpaths(&masks)?;
+    if !mask_filters.is_empty() {
+        push(
+            Action::Deny,
+            vec![Op::FileReadAll, Op::FileWriteAll],
+            mask_filters,
+        );
+    }
+    let masked_file_filters = literals(&plan.masked_files)?;
+    if !masked_file_filters.is_empty() {
+        push(
+            Action::Deny,
+            vec![Op::FileReadAll, Op::FileWriteAll],
+            masked_file_filters,
+        );
+    }
     let mut readable = plan.readable.clone();
     readable.extend(
         plan.file_binds
             .iter()
             .map(|(_, destination)| destination.clone()),
     );
-    push(Action::Allow, vec![Op::FileReadAll], literals(&readable)?);
-    push(
-        Action::Allow,
-        vec![Op::FileReadAll, Op::FileWriteAll],
-        subpaths(&plan.writable)?,
-    );
+    let denied_files = canonical_paths(&plan.masked_files);
+    let readable = readable
+        .into_iter()
+        .filter(|path| {
+            !denied_files.iter().any(|denied| {
+                path == denied
+                    || aliases.paths.iter().any(|(lexical, canonical)| {
+                        (lexical == path && canonical == denied)
+                            || (canonical == path && lexical == denied)
+                    })
+            })
+        })
+        .collect::<Vec<_>>();
+    let readable_filters = literals(&readable)?;
+    if !readable_filters.is_empty() {
+        push(Action::Allow, vec![Op::FileReadAll], readable_filters);
+    }
+    let writable_filters = subpaths(&plan.writable)?;
+    if !writable_filters.is_empty() {
+        push(
+            Action::Allow,
+            vec![Op::FileReadAll, Op::FileWriteAll],
+            writable_filters,
+        );
+    }
+    let fixed_writable = ["/dev/null", "/dev/zero", "/dev/tty", "/dev/fd"]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect::<Vec<_>>();
     push(
         Action::Allow,
         vec![Op::FileWriteAll],
-        ["/dev/null", "/dev/zero", "/dev/tty", "/dev/fd"]
-            .into_iter()
-            .map(|path| Filter::Subpath(path.to_owned()))
-            .collect(),
+        subpaths(&fixed_writable)?,
     );
     push(
         Action::Allow,
@@ -143,7 +188,7 @@ pub fn seatbelt_profile(plan: &LeadMountPlan, net: &LeadSeatbeltNet) -> Result<S
     push(
         Action::Deny,
         vec![Op::NetworkOutbound],
-        vec![Filter::Literal("/private/var/run/mDNSResponder".to_owned())],
+        literals(&[PathBuf::from("/private/var/run/mDNSResponder")])?,
     );
     render(&profile)
 }
@@ -575,17 +620,8 @@ pub fn bwrap_available() -> bool {
         ) == crate::placement::RuntimeProbe::Present
 }
 
-/// Whether this host has the supported Lead sandbox backend. Linux keeps the
-/// existing bwrap probe; macOS checks only the system Seatbelt executable.
-pub fn sandbox_available() -> Result<(), String> {
-    sandbox_available_for(
-        std::env::consts::OS,
-        bwrap_available(),
-        seatbelt_available(),
-    )
-}
-
-fn sandbox_available_for(os: &str, bwrap: bool, seatbelt: bool) -> Result<(), String> {
+/// Resolve injected platform sandbox probe results to a user-facing status.
+pub fn sandbox_available_for(os: &str, bwrap: bool, seatbelt: bool) -> Result<(), String> {
     match os {
         "linux" => bwrap
             .then_some(())
@@ -597,21 +633,6 @@ fn sandbox_available_for(os: &str, bwrap: bool, seatbelt: bool) -> Result<(), St
     }
 }
 
-/// Probe the fixed system path; never search `PATH` for Seatbelt.
-pub fn seatbelt_available() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        return std::fs::metadata("/usr/bin/sandbox-exec").is_ok_and(|metadata| {
-            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-        });
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        false
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,10 +640,13 @@ mod tests {
     #[test]
     fn seatbelt_profile_masks_then_reexposes_paths_and_limits_network() {
         let plan = LeadMountPlan {
-            masked: vec![p("/var/run")],
+            masked: vec![p("/var/run"), p("/fixture/alias-mask")],
             state_masked: vec![p("/home/u/.local/state/thegn")],
-            masked_files: vec![p("/home/u/.claude.json")],
-            readable: vec![p("/home/u/.local/state/thegn/token.json")],
+            masked_files: vec![p("/home/u/.claude.json"), p("/fixture/secret-canonical")],
+            readable: vec![
+                p("/home/u/.local/state/thegn/token.json"),
+                p("/fixture/config-link"),
+            ],
             writable: vec![
                 p("/home/u/.local/state/thegn/lead"),
                 p("/home/u/.local/state/thegn/lead-harness/claude"),
@@ -630,6 +654,24 @@ mod tests {
             chdir: p("/home/u/.local/state/thegn/lead"),
             ..LeadMountPlan::default()
         };
+        let temp_path = p("/private/var/tmp/lead-tmp");
+        let mut path_aliases: Vec<(PathBuf, PathBuf)> = plan
+            .masked
+            .iter()
+            .chain(&plan.state_masked)
+            .chain(&plan.masked_files)
+            .chain(&plan.readable)
+            .chain(&plan.writable)
+            .chain(std::iter::once(&temp_path))
+            .map(|path| {
+                (
+                    path.clone(),
+                    path.canonicalize().unwrap_or_else(|_| path.clone()),
+                )
+            })
+            .collect();
+        path_aliases.push((p("/fixture/alias-mask"), p("/fixture/canonical-mask")));
+        path_aliases.push((p("/fixture/config-link"), p("/fixture/secret-canonical")));
         let profile = seatbelt_profile(
             &plan,
             &LeadSeatbeltNet {
@@ -637,10 +679,13 @@ mod tests {
                 control_port: 4568,
                 temp_dir: p("/private/var/tmp/lead-tmp"),
             },
+            &LeadSeatbeltAliases {
+                paths: path_aliases,
+            },
         )
         .unwrap();
         crate::seatbelt_sbpl_lint::lint(&profile).unwrap();
-        let base = profile.find("(allow default)").unwrap();
+        let base = profile.find("(allow default").unwrap();
         let mask = profile
             .find("(deny file-read* file-write*\n    (subpath \"/home/u/.local/state/thegn\")")
             .unwrap();
@@ -658,13 +703,35 @@ mod tests {
         assert!(base < mask && mask < masked_file && masked_file < readable && readable < writable);
         let canonical_run = p("/var/run").canonicalize().unwrap();
         assert!(profile.contains(canonical_run.to_str().unwrap()));
+        assert!(profile.contains("/fixture/alias-mask"));
+        assert!(profile.contains("/fixture/canonical-mask"));
+        assert!(!profile.contains("(allow file-read*\n    (literal \"/fixture/config-link\")"));
         assert!(profile.contains("localhost:4567"));
         assert!(profile.contains("localhost:4568"));
         assert!(!profile.contains("localhost:*"));
+        assert_eq!(profile.matches("(allow network-outbound").count(), 2);
+        assert!(profile.contains("(deny network*\n)"));
         assert!(
             profile.contains("(deny mach-lookup\n    (global-name \"com.apple.dnssd.service\")")
         );
         assert!(profile.contains("/private/var/run/mDNSResponder"));
+    }
+
+    #[test]
+    fn seatbelt_profile_skips_empty_path_rules() {
+        let profile = seatbelt_profile(
+            &LeadMountPlan::default(),
+            &LeadSeatbeltNet {
+                proxy_port: 4567,
+                control_port: 4568,
+                temp_dir: p("/tmp/lead-empty-rules"),
+            },
+            &LeadSeatbeltAliases::default(),
+        )
+        .unwrap();
+        assert!(!profile.contains("(allow file-read*\n)"));
+        assert!(!profile.contains("(allow file-read* file-write*\n)"));
+        assert!(!profile.contains("(deny file-read* file-write*\n)"));
     }
 
     fn p(s: &str) -> PathBuf {

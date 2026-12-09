@@ -47,6 +47,8 @@ struct LeadHost<'a> {
     control_dirs: &'a dyn Fn(&Config) -> Vec<PathBuf>,
     /// The MCP plan for this tab (`lead::mcp::prepare`).
     mcp: &'a dyn Fn(&Config, &Path, &str) -> anyhow::Result<crate::lead::mcp::LeadMcpPlan>,
+    /// Revoke a token if preflight fails after the MCP plan was minted.
+    revoke_mcp: &'a dyn Fn(&Config, &str),
     /// Whether this pane is daemon-owned (drops `--die-with-parent`).
     daemon_owned: bool,
     /// `$XDG_STATE_HOME`: the parent of the Lead's private harness home.
@@ -142,6 +144,7 @@ fn host_paths() -> LeadHost<'static> {
         repo_roots: &registered_repo_roots,
         control_dirs: &control_dirs,
         mcp: &crate::lead::mcp::prepare,
+        revoke_mcp: &revoke_mcp_token,
         daemon_owned: false,
         state_home: thegn_core::util::xdg_state_home(),
         data_home: xdg_home("XDG_DATA_HOME", ".local/share"),
@@ -155,7 +158,7 @@ fn host_paths() -> LeadHost<'static> {
 }
 
 fn real_sandbox_backend() -> anyhow::Result<SandboxBackend> {
-    thegn_core::lead_sandbox::sandbox_available().map_err(anyhow::Error::msg)?;
+    crate::platform::lead_sandbox_available().map_err(anyhow::Error::msg)?;
     if cfg!(target_os = "linux") {
         Ok(SandboxBackend::Bwrap)
     } else if cfg!(target_os = "macos") {
@@ -175,6 +178,14 @@ fn which_program(word: &str) -> Option<PathBuf> {
 fn current_exe() -> Option<PathBuf> {
     std::env::current_exe().ok()
 }
+
+fn revoke_mcp_token(cfg: &Config, caller: &str) {
+    if let Err(error) = crate::lead::mcp::revoke_tab_token(cfg, caller) {
+        tracing::debug!(%caller, %error, "could not revoke Lead token after launch preflight failed");
+    }
+}
+
+fn no_revoke_mcp(_: &Config, _: &str) {}
 
 fn env_home() -> Option<PathBuf> {
     std::env::var_os("HOME")
@@ -306,9 +317,13 @@ fn launch_spec_with(
     let kept = reexposed_repos(&repo_roots, &masks.state_dirs);
     let mut reexposed = writable.clone();
     reexposed.extend(kept.iter().cloned());
-    let program = command
-        .split_whitespace()
-        .next()
+    let program_name = if backend == SandboxBackend::Seatbelt {
+        split_lead_argv(&command).and_then(|argv| argv.into_iter().next())
+    } else {
+        command.split_whitespace().next().map(str::to_owned)
+    };
+    let program = program_name
+        .as_deref()
         .and_then(|word| (host.agent_program)(word));
     let current_exe = (host.current_exe)();
     for (what, path) in [
@@ -326,12 +341,18 @@ fn launch_spec_with(
         }
     }
 
-    // Mint last among the fallible steps that need no mount plan, so a
-    // refused render never leaves a live token behind.
+    // Mint after host admission checks. The cleanup guard revokes the pairing
+    // if plan validation, argv parsing or Seatbelt rendering then fails.
     let mcp = (host.mcp)(cfg, &notes, &caller)?;
+    let mut token_cleanup = McpTokenCleanup {
+        cfg,
+        caller: &caller,
+        revoke: host.revoke_mcp,
+        armed: true,
+    };
     let mut env: Vec<(String, String)> = eff.expanded_env();
     env.extend(mcp.env.iter().cloned());
-    env.push(("THEGN_CALLER".to_string(), caller));
+    env.push(("THEGN_CALLER".to_string(), caller.clone()));
     // Pushed after the agent env so it overrides any agent-env
     // `CLAUDE_CONFIG_DIR`.
     if let Some((var, dir)) = harness_home {
@@ -385,9 +406,11 @@ fn launch_spec_with(
     let exe = current_exe.context("resolving thegn for the Lead network bridge")?;
     let runtime_dir = lead_runtime_dir(&host.state_home)?;
     let control_addr = format!("127.0.0.1:{listener_port}");
+    // The host-mode bridge binds port zero once, immediately before spawning
+    // Seatbelt, then substitutes the selected port into its profile and env.
     let proxy_port = match backend {
         SandboxBackend::Bwrap => 3128,
-        SandboxBackend::Seatbelt => available_loopback_port()?,
+        SandboxBackend::Seatbelt => 0,
     };
     let proxy_url = format!("http://127.0.0.1:{proxy_port}");
     let mut set_env = [
@@ -451,7 +474,7 @@ fn launch_spec_with(
             let mut sandbox_inner = relay;
             sandbox_inner.extend(inner);
             let sandboxed = lead_sandbox::bwrap_argv(&plan, &sandbox_inner);
-            let sandboxed = wrap_lead_cpu(mode, notes, sandboxed);
+            let sandboxed = wrap_lead_cpu(mode, &notes, sandboxed);
             let mut argv = vec![
                 exe.to_string_lossy().into_owned(),
                 "__lead-netbridge".to_string(),
@@ -471,25 +494,27 @@ fn launch_spec_with(
                 "TMPDIR".to_owned(),
                 runtime_dir.join("tmp").to_string_lossy().into_owned(),
             ));
-            let command_text = cmd.trim_start();
-            let command_word = command_text.split_whitespace().next().unwrap_or_default();
-            let command_tail = command_text.strip_prefix(command_word).unwrap_or_default();
-            let program = std::fs::canonicalize(&program).unwrap_or(program);
-            cmd = format!(
-                "{}{}",
-                thegn_core::util::sh_quote(&program.to_string_lossy()),
-                command_tail
-            );
             let mut inner = split_lead_argv(&cmd)
                 .context("the macOS Lead command must be a simple argv without shell operators")?;
+            let resolved = std::fs::canonicalize(&program).with_context(|| {
+                format!("resolving the Lead agent executable {}", program.display())
+            })?;
+            anyhow::ensure!(
+                resolved.is_absolute(),
+                "the Lead agent executable must resolve to an absolute path"
+            );
+            let program = resolved;
             inner[0] = program.to_string_lossy().into_owned();
+            let temp_dir = runtime_dir.join("tmp");
+            let aliases = seatbelt_aliases(&plan, &temp_dir);
             let profile = lead_sandbox::seatbelt_profile(
                 &plan,
                 &lead_sandbox::LeadSeatbeltNet {
                     proxy_port,
                     control_port: listener_port,
-                    temp_dir: runtime_dir.join("tmp"),
+                    temp_dir: temp_dir.clone(),
                 },
+                &aliases,
             )
             .map_err(|error| anyhow::anyhow!("rendering the Lead Seatbelt profile: {error}"))?;
             let mut sandboxed = vec![
@@ -499,7 +524,7 @@ fn launch_spec_with(
                 "--".to_owned(),
             ];
             sandboxed.extend(inner);
-            let sandboxed = wrap_lead_cpu(mode, notes, sandboxed);
+            let sandboxed = wrap_lead_cpu(mode, &notes, sandboxed);
             let mut argv = vec![
                 exe.to_string_lossy().into_owned(),
                 "__lead-netbridge".to_string(),
@@ -541,7 +566,7 @@ fn launch_spec_with(
     env.push(("NO_PROXY".to_string(), "127.0.0.1,localhost".to_string()));
     env.push(("no_proxy".to_string(), "127.0.0.1,localhost".to_string()));
     env.push(("THEGN_CONTROL_ADDR".to_string(), control_addr.clone()));
-    Ok(LeadLaunch {
+    let launch = LeadLaunch {
         spec: crate::agent::LaunchSpec {
             argv,
             cwd: Some(notes),
@@ -556,7 +581,24 @@ fn launch_spec_with(
             remote: false,
         },
         prompt_file,
-    })
+    };
+    token_cleanup.armed = false;
+    Ok(launch)
+}
+
+struct McpTokenCleanup<'a> {
+    cfg: &'a Config,
+    caller: &'a str,
+    revoke: &'a dyn Fn(&Config, &str),
+    armed: bool,
+}
+
+impl Drop for McpTokenCleanup<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            (self.revoke)(self.cfg, self.caller);
+        }
+    }
 }
 
 /// Split a shell-quoted command into argv without evaluating shell syntax.
@@ -644,12 +686,38 @@ fn lead_runtime_dir(state_home: &Path) -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
-fn available_loopback_port() -> anyhow::Result<u16> {
-    Ok(
-        std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?
-            .local_addr()?
-            .port(),
-    )
+fn seatbelt_aliases(plan: &LeadMountPlan, temp_dir: &Path) -> lead_sandbox::LeadSeatbeltAliases {
+    let mut paths = plan
+        .masked
+        .iter()
+        .chain(&plan.state_masked)
+        .chain(&plan.masked_files)
+        .chain(&plan.readable)
+        .chain(&plan.writable)
+        .chain(plan.file_binds.iter().map(|(_, destination)| destination))
+        .chain(std::iter::once(&plan.chdir))
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    paths.extend(
+        [
+            "/dev/null",
+            "/dev/zero",
+            "/dev/tty",
+            "/dev/fd",
+            "/private/var/run/mDNSResponder",
+        ]
+        .map(PathBuf::from),
+    );
+    paths.insert(temp_dir.to_path_buf());
+    lead_sandbox::LeadSeatbeltAliases {
+        paths: paths
+            .into_iter()
+            .map(|path| {
+                let canonical = canonical_prospective(&path);
+                (path, canonical)
+            })
+            .collect(),
+    }
 }
 
 fn wrap_lead_cpu(mode: LeadMode<'_>, notes: &Path, argv: Vec<String>) -> Vec<String> {
@@ -854,7 +922,7 @@ const MCP_DIR_NAME: &str = "mcp";
 
 /// What the Lead sandbox hides, computed without touching the disk beyond
 /// metadata reads (the launch creates missing mount points first, in
-/// [`prepare_masks`]).
+/// (`prepare_masks`).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct MaskSet {
     /// Control-socket dirs and credential dirs (tmpfs).
@@ -935,8 +1003,16 @@ fn prepare_masks(host: &LeadHost<'_>, cfg: &Config) -> anyhow::Result<()> {
 /// The mask set for `host`: control-socket dirs, host sockets, `$HOME`
 /// credentials, thegn's state/data/cache dirs and home, the shared harness
 /// homes, the config dir and the secret files. Canonical, parents first; only
-/// what exists is masked. The launch and [`masked_roots`] share it.
+/// what exists is masked. The launch and `masked_roots` share it.
 fn mask_set(host: &LeadHost<'_>, cfg: &Config) -> anyhow::Result<MaskSet> {
+    mask_set_for_platform(host, cfg, std::env::consts::OS)
+}
+
+fn mask_set_for_platform(
+    host: &LeadHost<'_>,
+    cfg: &Config,
+    platform: &str,
+) -> anyhow::Result<MaskSet> {
     let home = host
         .home
         .as_deref()
@@ -946,7 +1022,7 @@ fn mask_set(host: &LeadHost<'_>, cfg: &Config) -> anyhow::Result<MaskSet> {
     control.dedup();
     let mut masked: Vec<PathBuf> = Vec::new();
     for dir in control {
-        if !dir.is_absolute() || dir.starts_with("/tmp") {
+        if !dir.is_absolute() || (platform == "linux" && dir.starts_with("/tmp")) {
             continue;
         }
         if masked.iter().any(|m| dir.starts_with(m)) {
@@ -990,7 +1066,7 @@ fn mask_set(host: &LeadHost<'_>, cfg: &Config) -> anyhow::Result<MaskSet> {
     candidates.sort();
     candidates.dedup();
     for dir in candidates {
-        if !dir.is_absolute() || dir.starts_with("/tmp") {
+        if !dir.is_absolute() || (platform == "linux" && dir.starts_with("/tmp")) {
             continue;
         }
         if !std::fs::metadata(&dir).is_ok_and(|m| m.is_dir()) {
@@ -1016,7 +1092,9 @@ fn mask_set(host: &LeadHost<'_>, cfg: &Config) -> anyhow::Result<MaskSet> {
         && std::fs::metadata(dir).is_ok_and(|m| m.is_dir())
     {
         let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        if !dir.starts_with("/tmp") && !state_masked.iter().any(|m| dir.starts_with(m)) {
+        if (platform != "linux" || !dir.starts_with("/tmp"))
+            && !state_masked.iter().any(|m| dir.starts_with(m))
+        {
             state_masked.push(dir.clone());
         }
         if std::fs::metadata(&host.config_path).is_ok_and(|m| m.is_file())
@@ -1134,7 +1212,7 @@ pub(crate) fn harness_home_env(cfg: &Config, state_home: &Path) -> Option<(Strin
 }
 
 /// Create (owner-only) and resolve the configured Lead agent's private
-/// harness home ([`harness_home_env`]) beneath `state_home`: `(env var,
+/// harness home (`harness_home_env`) beneath `state_home`: `(env var,
 /// canonical dir)`, or `None` for a harness with no home to relocate. The
 /// launch and `thegn lead login` both go through here.
 pub(crate) fn ensure_harness_home(
@@ -1398,6 +1476,7 @@ mod tests {
                 repo_roots: &roots,
                 control_dirs: &dirs,
                 mcp: &mcp,
+                revoke_mcp: &no_revoke_mcp,
                 daemon_owned: true,
                 state_home: fx.root.join("state"),
                 data_home: fx.root.join("data"),
@@ -1596,7 +1675,24 @@ mod tests {
     #[test]
     fn seatbelt_launch_uses_host_proxy_and_absolute_agent_program() {
         let mut fx = fixture();
-        fx.program = Some(fx.root.join("bin/lead-agent"));
+        let state = fx.root.join("state");
+        std::fs::remove_dir(&state).unwrap();
+        let canonical_state = fx.root.join("resolved-state");
+        std::fs::create_dir_all(&canonical_state).unwrap();
+        if crate::platform::symlink_dir_for_test(&canonical_state, &state).is_err() {
+            return;
+        }
+        let program_path = fx.root.join("bin dir/lead-agent");
+        std::fs::create_dir_all(program_path.parent().unwrap()).unwrap();
+        std::fs::write(&program_path, "fixture executable").unwrap();
+        fx.program = Some(program_path.clone());
+        fx.cfg.agents = vec![
+            toml::from_str(&format!(
+                "name = \"lead-agent\"\ncommand = '\"{}\" --flag'\n",
+                program_path.display()
+            ))
+            .unwrap(),
+        ];
         let launch = run_mode_backend(
             &fx,
             LeadMode::Interactive {
@@ -1623,11 +1719,26 @@ mod tests {
         let profile = spec
             .argv
             .iter()
-            .find(|arg| arg.contains("(allow default)"))
+            .find(|arg| arg.contains("(allow default"))
             .unwrap();
         assert!(profile.contains("localhost:4242"));
         assert!(!profile.contains("localhost:*"));
-        let agent = fx.program.unwrap().to_string_lossy().into_owned();
+        assert_eq!(profile.matches("(allow network-outbound").count(), 2);
+        assert!(profile.contains("(deny network*\n)"));
+        assert!(profile.contains("com.apple.dnssd.service"));
+        assert!(profile.contains("mDNSResponder"));
+        let temp_dir = spec
+            .env
+            .iter()
+            .find(|(key, _)| key == "TMPDIR")
+            .map(|(_, value)| PathBuf::from(value))
+            .unwrap();
+        assert!(profile.contains(temp_dir.to_str().unwrap()));
+        assert!(profile.contains(canonical_prospective(&temp_dir).to_str().unwrap()));
+        let agent = std::fs::canonicalize(fx.program.unwrap())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         assert!(spec.argv.iter().any(|arg| arg == &agent));
         let proxy = spec
             .env
@@ -2175,6 +2286,10 @@ mod tests {
 
     /// The fixture's mask set, without a launch.
     fn fixture_masks(fx: &Fixture, control: Vec<PathBuf>) -> MaskSet {
+        fixture_masks_for_platform(fx, control, std::env::consts::OS)
+    }
+
+    fn fixture_masks_for_platform(fx: &Fixture, control: Vec<PathBuf>, platform: &str) -> MaskSet {
         let no = || Err(anyhow::anyhow!(NO_BWRAP));
         let roots = || -> anyhow::Result<Vec<PathBuf>> { Ok(Vec::new()) };
         let dirs = move |_: &Config| control.clone();
@@ -2184,12 +2299,13 @@ mod tests {
             };
         let none = |_: &str| -> Option<PathBuf> { None };
         let no_exe = || -> Option<PathBuf> { None };
-        mask_set(
+        mask_set_for_platform(
             &LeadHost {
                 sandbox_backend: &no,
                 repo_roots: &roots,
                 control_dirs: &dirs,
                 mcp: &mcp,
+                revoke_mcp: &no_revoke_mcp,
                 daemon_owned: false,
                 state_home: fx.root.join("state"),
                 data_home: fx.root.join("data"),
@@ -2201,8 +2317,18 @@ mod tests {
                 current_exe: &no_exe,
             },
             &fx.cfg,
+            platform,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn macos_masks_temp_paths_that_linux_bwrap_handles_with_its_private_mount() {
+        let fx = fixture();
+        let linux = fixture_masks_for_platform(&fx, vec![PathBuf::from("/tmp")], "linux");
+        let macos = fixture_masks_for_platform(&fx, vec![PathBuf::from("/tmp")], "macos");
+        assert!(!linux.dirs.contains(&PathBuf::from("/tmp")));
+        assert!(macos.dirs.contains(&PathBuf::from("/tmp")));
     }
 
     #[test]

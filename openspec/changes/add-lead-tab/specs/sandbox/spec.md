@@ -8,9 +8,14 @@ The Lead SHALL launch only inside a sandbox that masks the daemon socket and run
 directories. If the sandbox is unavailable the launch MUST be refused and SHALL
 NOT fall back to a host shell.
 
-#### Scenario: No supported platform sandbox
+#### Scenario: Linux bwrap is unavailable
 
-- **WHEN** Linux bwrap or macOS `/usr/bin/sandbox-exec` is unavailable
+- **WHEN** Linux bwrap is unavailable
+- **THEN** opening the Lead reports an error and starts no process
+
+#### Scenario: macOS Seatbelt is unavailable
+
+- **WHEN** macOS `/usr/bin/sandbox-exec` is unavailable
 - **THEN** opening the Lead reports an error and starts no process
 
 #### Scenario: macOS Seatbelt masks and re-exposes paths
@@ -20,8 +25,8 @@ NOT fall back to a host shell.
 - **AND** the masked state paths and files are denied
 - **AND** the notes dir, private harness home and readable MCP files are
   re-exposed with their declared access
-- **AND** masked paths report permission denied rather than appearing as empty
-  directories
+- **AND** masked paths, including paths beneath `/tmp`, report permission
+  denied rather than appearing as empty directories
 
 #### Scenario: Daemon socket probe
 
@@ -47,7 +52,8 @@ the legacy shared-host network setting.
 - **WHEN** a Lead is admitted with the isolated network policy
 - **THEN** host loopback services and abstract unix sockets are unreachable
 - **AND** allowed HTTP(S) requests pass through the host's restricted proxy
-- **AND** the scoped Lead listener remains reachable through its relay
+- **AND** the scoped Lead listener remains reachable through its Linux relay
+  or the directly allowed macOS control port
 - **AND** other host-local services are unreachable
 
 #### Scenario: macOS Seatbelt admits only proxy and control ports

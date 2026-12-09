@@ -23,13 +23,39 @@ mod windows;
 #[cfg(windows)]
 pub use windows::*;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "../lead/netbridge.rs"]
 mod lead_netbridge;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn run_lead_netbridge(args: &[String]) -> anyhow::Result<i32> {
     lead_netbridge::run_from_args(args)
+}
+
+pub(crate) fn lead_sandbox_available() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    let (bwrap, seatbelt) = (thegn_core::lead_sandbox::bwrap_available(), false);
+    #[cfg(target_os = "macos")]
+    let (bwrap, seatbelt) = (false, unix::seatbelt_available());
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let (bwrap, seatbelt) = (false, false);
+    thegn_core::lead_sandbox::sandbox_available_for(std::env::consts::OS, bwrap, seatbelt)
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn symlink_dir_for_test(
+    target: &std::path::Path,
+    link: &std::path::Path,
+) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn symlink_dir_for_test(
+    target: &std::path::Path,
+    link: &std::path::Path,
+) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_dir(target, link)
 }
 
 pub(crate) fn unix_socket_live(path: &std::path::Path) -> bool {

@@ -1263,14 +1263,21 @@ mod user_error_tests {
         assert!(!message.contains("unknown configured agent"));
         assert!(!message.contains("/private/worktree"));
     }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn hidden_lead_netbridge_entry_dispatches_to_the_platform_runner() {
+        let error = super::dispatch_lead_netbridge(&[]).unwrap_err();
+        assert!(error.to_string().contains("needs -- before its command"));
+    }
 }
 
 fn run_main() -> anyhow::Result<()> {
     run::mark_process_start();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__lead-netbridge")) {
         let args = std::env::args().skip(2).collect::<Vec<_>>();
-        let code = platform::run_lead_netbridge(&args)?;
+        let code = dispatch_lead_netbridge(&args)?;
         std::process::exit(code.clamp(0, 255) as i32);
     }
     // Private worker bypasses normal config/channel/UI startup. Only an
@@ -1545,6 +1552,11 @@ fn run_main() -> anyhow::Result<()> {
     // down its alternate screen and maps Retryable to exit 2. Returning here
     // also lets the runtime, profile lock, and other guards unwind normally.
     result
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn dispatch_lead_netbridge(args: &[String]) -> anyhow::Result<i32> {
+    platform::run_lead_netbridge(args)
 }
 
 fn background_qos() {

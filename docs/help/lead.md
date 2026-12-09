@@ -32,9 +32,9 @@ agents chapter (`l`) open the same flow.
    keeps the Lead once the marker is written.
 2. **Agent.** Choose the Lead's agent from the detected agents. Only claude is
    supported today; others are listed as not offered.
-3. **Prerequisites.** bubblewrap is required (the flow shows install hints and
-   a "check again" row). Network isolation is provided by bwrap and does not
-   require a separately installed networking tool.
+3. **Prerequisites.** Linux requires bubblewrap (the flow shows install hints
+   and a "check again" row); macOS uses its built-in `/usr/bin/sandbox-exec`.
+   Network isolation does not require a separately installed networking tool.
 4. **Config.** A preview shows the exact `[lead]` (including `preview = true`)
    and `[daemon] enabled = true` lines; confirming writes them to your config
    file, keeping the rest of it.
