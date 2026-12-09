@@ -3232,7 +3232,7 @@ dependencies = [
 
 [[package]]
 name = "gtui-app"
-version = "0.1.0-alpha.157"
+version = "0.1.0-alpha.158"
 dependencies = [
  "chrono",
  "gtui-core",
@@ -3241,7 +3241,7 @@ dependencies = [
 
 [[package]]
 name = "gtui-core"
-version = "0.1.0-alpha.157"
+version = "0.1.0-alpha.158"
 dependencies = [
  "chrono",
  "serde",
@@ -3251,7 +3251,7 @@ dependencies = [
 
 [[package]]
 name = "gtui-embed"
-version = "0.1.0-alpha.157"
+version = "0.1.0-alpha.158"
 dependencies = [
  "chrono",
  "gtui-app",
@@ -3266,7 +3266,7 @@ dependencies = [
 
 [[package]]
 name = "gtui-query"
-version = "0.1.0-alpha.157"
+version = "0.1.0-alpha.158"
 dependencies = [
  "chrono",
  "gtui-core",
@@ -3280,7 +3280,7 @@ dependencies = [
 
 [[package]]
 name = "gtui-render"
-version = "0.1.0-alpha.157"
+version = "0.1.0-alpha.158"
 dependencies = [
  "criterion",
  "gtui-core",
@@ -7644,7 +7644,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-core"
-version = "0.1.0-alpha.157"
+version = "0.1.0-alpha.158"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7708,7 +7708,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-host"
-version = "0.1.0-alpha.157"
+version = "0.1.0-alpha.158"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -7786,7 +7786,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-jobs"
-version = "0.1.0-alpha.157"
+version = "0.1.0-alpha.158"
 dependencies = [
  "rusqlite",
  "tempfile",
@@ -7805,7 +7805,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-media"
-version = "0.1.0-alpha.157"
+version = "0.1.0-alpha.158"
 dependencies = [
  "futures",
  "libc",
@@ -7822,7 +7822,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-metrics"
-version = "0.1.0-alpha.157"
+version = "0.1.0-alpha.158"
 dependencies = [
  "core-foundation",
  "libc",
@@ -7861,7 +7861,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-proc"
-version = "0.1.0-alpha.157"
+version = "0.1.0-alpha.158"
 dependencies = [
  "libc",
  "nix 0.31.4",
@@ -7871,7 +7871,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-proxy"
-version = "0.1.0-alpha.157"
+version = "0.1.0-alpha.158"
 dependencies = [
  "anyhow",
  "axum",
@@ -7890,7 +7890,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-sandbox-proto"
-version = "0.1.0-alpha.157"
+version = "0.1.0-alpha.158"
 dependencies = [
  "serde",
  "serde_json",
@@ -7898,7 +7898,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-svc"
-version = "0.1.0-alpha.157"
+version = "0.1.0-alpha.158"
 dependencies = [
  "anyhow",
  "axum",
@@ -7950,7 +7950,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-voice"
-version = "0.1.0-alpha.157"
+version = "0.1.0-alpha.158"
 dependencies = [
  "anyhow",
  "cpal",
