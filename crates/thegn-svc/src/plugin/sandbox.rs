@@ -422,6 +422,7 @@ pub fn mount_plan(
         die_with_parent: true,
         sandbox_ids: None,
         unset_env: Vec::new(),
+        set_env: Vec::new(),
         isolate_net: !needs.network,
         new_session: true,
     })

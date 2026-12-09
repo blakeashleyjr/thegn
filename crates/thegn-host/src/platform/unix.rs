@@ -42,14 +42,6 @@ pub(crate) fn account_home() -> Option<std::path::PathBuf> {
         .map(|u| u.dir)
 }
 
-/// The real uid and gid of this process.
-pub(crate) fn current_ids() -> Option<(u32, u32)> {
-    Some((
-        nix::unistd::getuid().as_raw(),
-        nix::unistd::getgid().as_raw(),
-    ))
-}
-
 /// Stable account identity for local audit records.
 pub(crate) fn current_actor_identity() -> Option<String> {
     Some(format!("uid {}", nix::unistd::geteuid().as_raw()))

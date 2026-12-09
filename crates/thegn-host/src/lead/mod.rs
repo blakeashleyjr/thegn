@@ -33,11 +33,17 @@ pub(crate) fn disabled_reason(cfg: &thegn_core::config::Config) -> Option<String
     if !thegn_core::lead_sandbox::bwrap_available() {
         return Some("disabled: install bubblewrap, then press Alt i".into());
     }
-    if !thegn_core::lead_net::pasta_available() {
-        return Some("disabled: install pasta, then press Alt i".into());
-    }
     if !enabled(cfg) {
         return None;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sidebar_readiness_does_not_require_an_external_network_tool() {
+        let reason = super::disabled_reason(&thegn_core::config::Config::default());
+        assert!(reason.is_none_or(|text| !text.contains("pasta") && !text.contains("passt")));
+    }
 }

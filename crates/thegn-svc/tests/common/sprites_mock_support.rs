@@ -207,14 +207,11 @@ pub(super) fn handle(
         }
     } else if method == "POST" && path.split('?').next() == Some("/v1/sprites") {
         // Echo the requested name, as the real API does: create refuses any other.
-        let name = serde_json::from_slice::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("name")
-                    .and_then(|name| name.as_str())
-                    .map(str::to_owned)
-            })
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let name = value
+            .get("name")
+            .and_then(|name| name.as_str())
+            .map(str::to_owned)
             .unwrap_or_else(|| "tgtest1".to_owned());
         let mut sprites = inventory.lock().unwrap();
         if !sprites.contains(&name) {
@@ -246,7 +243,9 @@ pub(super) fn handle(
     if stream.write_all(head.as_bytes()).is_err() {
         return;
     }
-    let _ = stream.write_all(&resp);
+    if let Err(error) = stream.write_all(&resp) {
+        tracing::debug!(%error, "Sprites mock response write failed");
+    }
 }
 
 /// Read a single CRLF-terminated line from the reader (byte at a time — the
