@@ -30,6 +30,7 @@ PANE_VARS = ("THEGN_SESSION_ID", "THEGN_CONTROL_SOCKET", "THEGN_WORKTREE", "THEG
              "THEGN_FORK_SCROLLBACK", "THEGN_ROUTE_TOKEN", "THEGN_ROUTE_ORIGIN", "THEGN_PROMPT", "THEGN_EVENT", "THEGN_BIN")  # devel-launch.sh:13 (b173)
 REMOVED_FLAGS = ("--relink-launchers", "--install-dir", "--yes", "--no-scope")
 MAX_RECORD = 64 * 1024
+INSTANCE_LAYOUT_FILE = Path(__file__).resolve().parent.parent / "instance-layout.txt"
 
 
 class Refusal(Exception):
@@ -41,8 +42,7 @@ def real_home() -> Path:
 
 
 def instance_layout_path(name: str) -> Path:
-    layout = Path(__file__).resolve().parent.parent / "instance-layout.txt"
-    for line in layout.read_text(encoding="utf-8").splitlines():
+    for line in INSTANCE_LAYOUT_FILE.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if line and not line.startswith("#"):
             key, value = line.split("=", 1)
@@ -58,6 +58,7 @@ def dev_paths(home: Path) -> dict:
         "state": home / instance_layout_path("dev_state"),
         "thegn_dir": home / instance_layout_path("dev_home"),
         "bin": home / instance_layout_path("dev_binary"),
+        "stable_bin": home / instance_layout_path("stable_binary"),
         "record": (home / instance_layout_path("dev_binary")).with_name("thegn.build.json"),
         "lock": root / "bin" / ".build.lock",
         "config": home / instance_layout_path("dev_config"),
@@ -214,6 +215,8 @@ def _atomic_json(value: dict, destination: Path) -> None:
 
 
 def install_binary(built: Path, paths: dict, record: dict) -> None:
+    if paths["bin"].resolve() == paths["stable_bin"].resolve():
+        raise Refusal("dev binary path matches the stable binary path; refusing to replace stable")
     paths["bin"].parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     _atomic_copy(built, paths["bin"], 0o755)
     _atomic_json(record, paths["record"])

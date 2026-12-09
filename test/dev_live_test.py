@@ -156,6 +156,54 @@ class DevLiveTests(unittest.TestCase):
             live.main([], home=home)
         self.assertEqual(len(calls), 2)
 
+    def test_prebuilt_dev_install_preserves_injected_stable_binary_path(self):
+        home = self.root / "home"
+        home.mkdir()
+        layout = self.root / "instance-layout.txt"
+        layout.write_text(
+            "stable_binary=.stable/thegn\n"
+            "dev_binary=.dev/bin/thegn\n"
+            "dev_root=.dev\n"
+            "dev_state=.dev/state\n"
+            "dev_home=.dev/home\n"
+            "dev_config=.config/thegn-dev\n"
+        )
+        stable = home / ".stable/thegn"
+        stable.parent.mkdir(parents=True)
+        stable.write_bytes(b"stable binary")
+        built = self.root / "built"
+        built.write_bytes(b"prebuilt dev binary")
+        built.chmod(0o755)
+
+        with patch.object(live, "INSTANCE_LAYOUT_FILE", layout), \
+                patch.object(live.os, "getuid", return_value=1000), \
+                patch.object(live, "validate_config"), \
+                patch.object(live, "dev_daemons", return_value=[]):
+            self.assertEqual(live.main(["--prebuilt", str(built), "--install-only"], home=home), 0)
+
+        self.assertEqual(stable.read_bytes(), b"stable binary")
+        self.assertEqual((home / ".dev/bin/thegn").read_bytes(), b"prebuilt dev binary")
+
+    def test_dev_install_refuses_layout_that_aliases_stable_binary(self):
+        home = self.root / "home"
+        home.mkdir()
+        layout = self.root / "instance-layout.txt"
+        layout.write_text(
+            "stable_binary=.shared/thegn\n"
+            "dev_binary=.shared/thegn\n"
+            "dev_root=.dev\n"
+            "dev_state=.dev/state\n"
+            "dev_home=.dev/home\n"
+            "dev_config=.config/thegn-dev\n"
+        )
+        built = self.root / "built"
+        built.write_bytes(b"prebuilt dev binary")
+        with patch.object(live, "INSTANCE_LAYOUT_FILE", layout):
+            paths = live.dev_paths(home)
+            with self.assertRaisesRegex(live.Refusal, "matches the stable binary path"):
+                live.install_binary(built, paths, {})
+        self.assertFalse(paths["bin"].exists())
+
     def test_removed_flags_are_refused(self):
         with self.assertRaisesRegex(live.Refusal, "just update stable"):
             live.main(["--relink-launchers"], home=self.root / "home")
