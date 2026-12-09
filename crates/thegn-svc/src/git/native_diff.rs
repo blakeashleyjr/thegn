@@ -111,8 +111,8 @@ fn worktree_diff_memo_key(
 
 fn expanded_attributes_file(repo: &gix::Repository) -> Option<std::path::PathBuf> {
     match repo.config_snapshot().trusted_path("core.attributesFile") {
-        Some(Ok(path)) => Some(path.into_owned()),
-        Some(Err(_)) | None => None,
+        Ok(path) => path,
+        Err(_) => None,
     }
 }
 
@@ -426,9 +426,9 @@ impl Drop for ReapingCache {
         // `gix::filter::plumbing` is gix's re-export of the `gix-filter` crate
         // (`pub use gix_filter as plumbing`), so this needs no new dependency.
         use gix::filter::plumbing::driver::shutdown::Mode;
-        // `shutdown` consumes the state and `State: Default`, so take it and
-        // leave a fresh one behind; we are being dropped anyway.
-        let state = std::mem::take(self.0.filter.worktree_filter.driver_state_mut());
+        // `shutdown` needs mutable access to the state; take it and leave a
+        // fresh one behind while waiting for any running filter processes.
+        let mut state = std::mem::take(self.0.filter.worktree_filter.driver_state_mut());
         if let Err(error) = state.shutdown(Mode::WaitForProcesses) {
             // best-effort: the diff itself already succeeded; a filter we could
             // not wait for is worth a line, not a failure.
@@ -521,7 +521,7 @@ pub(crate) fn totals(
 /// path here never passed it.
 fn tree_to_tree(old: &gix::Tree<'_>, new: &gix::Tree<'_>) -> Result<Vec<DiffEntry>> {
     let mut cache = new_cache(
-        old.repo
+        old.repo()
             .diff_resource_cache_for_tree_diff()
             .context("gix diff resource cache")?,
     );
@@ -597,7 +597,7 @@ fn tree_to_tree(old: &gix::Tree<'_>, new: &gix::Tree<'_>) -> Result<Vec<DiffEntr
                 binary,
             });
             cache.platform_mut().clear_resource_cache_keep_allocation();
-            Ok::<_, anyhow::Error>(std::ops::ControlFlow::Continue(()))
+            Ok(std::ops::ControlFlow::Continue(()))
         })
         .context("gix tree diff")?;
     if let Some(error) = path_error {
@@ -761,9 +761,10 @@ fn tree_to_worktree(repo: &gix::Repository, rev: &str) -> Result<Vec<DiffEntry>>
                     gix::diff::blob::ResourceKind::OldOrSource,
                     &repo.objects,
                 )
-                .map_err(anyhow::Error::from)
+                .map_err(|error| error.into_error())
         })?;
-        // The worktree side: a null id means "read it from the worktree root".
+        // The worktree-side object ID is unknown, so read from the configured
+        // worktree root. A missing file there is an absent resource.
         path_operation(rela.as_ref(), "load worktree resource", || {
             match route.route_worktree_side(
                 &filter_repo,
@@ -790,7 +791,7 @@ fn tree_to_worktree(repo: &gix::Repository, rev: &str) -> Result<Vec<DiffEntry>>
                             gix::diff::blob::ResourceKind::NewOrDestination,
                             &overlay,
                         )
-                        .map_err(anyhow::Error::from);
+                        .map_err(|error| error.into_error());
                     platform.filter.roots.new_root = saved;
                     set_result
                 }
@@ -803,15 +804,21 @@ fn tree_to_worktree(repo: &gix::Repository, rev: &str) -> Result<Vec<DiffEntry>>
                         gix::diff::blob::ResourceKind::NewOrDestination,
                         &repo.objects,
                     )
-                    .map_err(anyhow::Error::from),
+                    .map_err(|error| error.into_error()),
             }
         })?;
         let prep = path_operation(rela.as_ref(), "prepare diff", || {
-            cache.platform_mut().prepare_diff()
+            cache
+                .platform_mut()
+                .prepare_diff()
+                .map_err(|error| error.into_error())
         })?;
         match prep.operation {
-            gix::diff::blob::platform::prepare_diff::Operation::InternalDiff { algorithm } => {
-                let input = prep.interned_input();
+            gix::diff::blob::platform::prepare_diff::Operation::InternalDiff {
+                algorithm,
+                change,
+            } => {
+                let input = change.patch_input();
                 let d = gix::diff::blob::Diff::compute(algorithm, &input);
                 out.push(DiffEntry {
                     path,
@@ -830,6 +837,15 @@ fn tree_to_worktree(repo: &gix::Repository, rev: &str) -> Result<Vec<DiffEntry>>
             }
             gix::diff::blob::platform::prepare_diff::Operation::ExternalCommand { .. } => {
                 bail!("gix external diff/filter disposition requires CLI fallback for {path:?}")
+            }
+            gix::diff::blob::platform::prepare_diff::Operation::NeitherExists => {
+                return path_operation(
+                    rela.as_ref(),
+                    "prepare diff",
+                    || -> Result<Vec<DiffEntry>> {
+                        bail!("both worktree diff resources are absent")
+                    },
+                );
             }
         }
         if let Some(key) = memo_key
@@ -922,8 +938,8 @@ mod tests {
         let gr = gix::discover(&repo.dir).unwrap();
 
         let expected = match gr.config_snapshot().trusted_path("core.attributesFile") {
-            Some(Ok(path)) => Some(path.into_owned()),
-            Some(Err(_)) | None => None,
+            Ok(path) => path,
+            Err(_) => None,
         };
         assert!(expected.is_some(), "gix should resolve %(prefix) here");
         assert_eq!(expanded_attributes_file(&gr), expected);
@@ -1356,6 +1372,21 @@ mod tests {
         // off or every count inflates.
         std::fs::write(repo.dir.join("untracked.txt"), "u\nu\nu\n").unwrap();
         assert_parity(&repo, "HEAD");
+    }
+
+    #[test]
+    fn staged_addition_removed_from_disk_falls_back_to_cli_rows() {
+        let repo = TestRepo::new("nd-staged-addition-removed-from-disk");
+        repo.commit_file("base.txt", "base\n", "seed");
+        let path = repo.dir.join("removed.txt");
+        std::fs::write(&path, "staged addition\n").unwrap();
+        repo.out(&["add", "removed.txt"]);
+        std::fs::remove_file(path).unwrap();
+
+        let error =
+            diff_entries(&repo.dir, "HEAD").expect_err("native diff must reject absent sides");
+        assert!(error.to_string().contains("prepare diff failed for path bytes"));
+        assert_backend_rows_match_cli(&repo, "HEAD");
     }
 
     #[test]

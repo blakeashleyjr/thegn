@@ -256,7 +256,7 @@ impl gix::objs::Find for Overlay<'_> {
         &self,
         id: &gix::hash::oid,
         buffer: &'a mut Vec<u8>,
-    ) -> Result<Option<gix::objs::Data<'a>>, gix::objs::find::Error> {
+    ) -> gix::Result<Option<gix::objs::Data<'a>>> {
         if id == self.id.as_ref() {
             buffer.clear();
             buffer.extend_from_slice(self.bytes);
@@ -274,7 +274,7 @@ impl gix::objs::FindHeader for Overlay<'_> {
     fn try_header(
         &self,
         id: &gix::hash::oid,
-    ) -> Result<Option<gix::objs::Header>, gix::objs::find::Error> {
+    ) -> gix::Result<Option<gix::objs::Header>> {
         if id == self.id.as_ref() {
             return Ok(Some(gix::objs::Header {
                 kind: gix::objs::Kind::Blob,
