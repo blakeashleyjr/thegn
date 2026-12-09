@@ -5,7 +5,6 @@ use static_cli_support::{Fixture, Output, success};
 use std::fs;
 use std::path::Path;
 use thegn_core::capability::{CATALOG, Surface, scope_of};
-use thegn_core::store::WorkspaceStore;
 
 const STATIC: &[&[&str]] = &[
     &["config", "path"],
@@ -379,6 +378,10 @@ fn configured_get_still_loads_file_and_runs_legacy_profile_startup() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test initializes an isolated Git fixture"
+)]
 fn wt_list_json_schema() {
     let mut fixture = Fixture::new();
     let repo = fixture.path("repo");
@@ -466,17 +469,17 @@ fn wt_list_json_schema() {
     assert_eq!(
         row.keys().map(String::as_str).collect::<Vec<_>>(),
         [
+            "workspace",
+            "repo",
+            "path",
+            "branch",
             "agent",
+            "dirty",
             "ahead",
             "behind",
-            "branch",
             "created_at",
-            "dirty",
             "exists",
             "folder_gone",
-            "path",
-            "repo",
-            "workspace",
         ]
     );
     for key in ["workspace", "repo", "path", "branch", "agent"] {
@@ -612,6 +615,7 @@ fn doctor_json_schema() {
     ] {
         assert!(report[key].is_array(), "{key} must be an array");
     }
+    assert!(report["host_execution"].is_array());
     for key in [
         "batteries",
         "calendar_diagnostics",
@@ -625,7 +629,6 @@ fn doctor_json_schema() {
         "devcontainer",
         "env",
         "headless_agent_handoff",
-        "host_execution",
         "identification",
         "instance",
         "keyboard",
@@ -669,10 +672,10 @@ fn doctor_json_schema() {
     }
     assert!(report["update"].is_null() || report["update"].is_object());
     assert!(report["probe"].is_null() || report["probe"].is_object());
-    assert_eq!(report["replay"]["enabled"].is_boolean(), true);
-    assert_eq!(report["replay"]["max_bytes_per_pane"].is_number(), true);
-    assert_eq!(report["replay"]["max_duration_secs"].is_number(), true);
-    assert_eq!(report["replay"]["persist"].is_boolean(), true);
+    assert!(report["replay"]["enabled"].is_boolean());
+    assert!(report["replay"]["max_bytes_per_pane"].is_number());
+    assert!(report["replay"]["max_duration_secs"].is_number());
+    assert!(report["replay"]["persist"].is_boolean());
     for caps in [
         &report["detected"],
         &report["resolved"],

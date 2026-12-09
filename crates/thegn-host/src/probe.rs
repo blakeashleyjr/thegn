@@ -88,7 +88,7 @@ pub fn probe_outer_terminal_cli() -> Option<thegn_core::termcaps::ProbeResult> {
 
 #[cfg(unix)]
 mod unix {
-    use std::io::{IsTerminal as _, Read as _, Write as _};
+    use std::io::{IsTerminal as _, Read as _};
     use std::os::fd::AsRawFd as _;
     use std::time::{Duration, Instant};
 
