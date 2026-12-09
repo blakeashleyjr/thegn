@@ -59,10 +59,9 @@ fn wire_schema() -> serde_json::Value {
         IoStatus,
     );
     let mut v = serde_json::json!({
-        // Schemars 0.8's `take_definitions()` returned the generated schemas
-        // without applying root-schema visitors. Preserve that snapshot shape
-        // across the 1.x API migration.
-        "definitions": generator.take_definitions(false),
+        // Apply the draft-07 transforms (e.g. tuple `prefixItems` -> `items: [...]`) so the
+        // published document is valid draft-07, as its meta-schema claims.
+        "definitions": generator.take_definitions(true),
     });
     v["x-thegn-api-version"] = serde_json::Value::String(API_VERSION.to_string());
     v["x-thegn-host-verbs"] = serde_json::Value::Array(
