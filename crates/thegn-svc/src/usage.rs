@@ -566,10 +566,10 @@ fn codex_usage_with(
 }
 
 fn codex_app_server_snapshot(home: &Path) -> Result<Option<serde_json::Value>, ()> {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufReader, Write};
     use std::process::{Command, Stdio};
 
-    let mut child = Command::new("codex")
+    let child = Command::new("codex")
         .args(["app-server", "--listen", "stdio://"])
         .env("CODEX_HOME", home)
         .stdin(Stdio::piped())
@@ -720,7 +720,7 @@ fn parse_codex_app_server(snapshot: &serde_json::Value, now: i64) -> Option<Acco
             "weekly"
         };
         windows.push(thegn_core::usage::UsageWindow::with_len(
-            label, used, resets_at, minutes,
+            label, used as f32, resets_at, minutes,
         ));
     }
     (!windows.is_empty()).then(|| AccountUsage::ok("codex", "Codex", None, windows))
@@ -750,7 +750,7 @@ fn parse_claude_statusline(bytes: &[u8], now: i64) -> Option<AccountUsage> {
         if reset.is_some_and(|at| at <= now) {
             continue;
         }
-        windows.push(thegn_core::usage::UsageWindow::new(label, used, reset));
+        windows.push(thegn_core::usage::UsageWindow::new(label, used as f32, reset));
     }
     (!windows.is_empty()).then(|| AccountUsage::ok("claude", "Claude", None, windows))
 }
@@ -1478,19 +1478,28 @@ mod tests {
     }
 
     #[test]
-    fn codex_missing_sessions_has_structured_no_sessions_reason() {
+    fn codex_app_server_usage_does_not_require_rollout_sessions() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("sessions")).unwrap();
         let home = UsageHome {
             provider: "codex".into(),
             dir: dir.path().to_path_buf(),
             origin: HomeOrigin::Configured,
             label: None,
         };
-        assert_eq!(
-            codex_usage(&home, 0).reason,
-            thegn_core::usage::UsageReason::NoSessions
-        );
+        let cfg = UsageConfig {
+            allow_network: true,
+            ..hermetic(&["codex"])
+        };
+        let snapshot = serde_json::json!({
+            "rateLimitsByLimitId": {
+                "codex": {
+                    "primary": {"usedPercent": 23, "windowDurationMins": 300, "resetsAt": 2000}
+                }
+            }
+        });
+        let row = codex_usage_with(&cfg, &home, 1000, |_| Ok(Some(snapshot)));
+        assert_eq!(row.state, thegn_core::usage::UsageState::Ok);
+        assert_eq!(row.windows[0].used_percent, 23.0);
     }
 
     #[test]
@@ -1502,10 +1511,14 @@ mod tests {
             origin: HomeOrigin::Configured,
             label: None,
         };
-        assert_eq!(
-            codex_usage(&home, 0).reason,
-            thegn_core::usage::UsageReason::NotInstalled
-        );
+        let cfg = UsageConfig {
+            allow_network: true,
+            ..hermetic(&["codex"])
+        };
+        let row = codex_usage_with(&cfg, &home, 0, |_| {
+            panic!("missing Codex home must not start app-server")
+        });
+        assert_eq!(row.reason, thegn_core::usage::UsageReason::NotInstalled);
     }
 
     #[test]
