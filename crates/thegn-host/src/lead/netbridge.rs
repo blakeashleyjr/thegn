@@ -120,6 +120,7 @@ fn spawn_unix_accept(
 ) -> thread::JoinHandle<()> {
     thegn_core::thread_name::spawn_named("thegn-l-accept", move || {
         // QoS: background; accepts and dispatches bounded local IPC clients.
+        crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
         let active = Arc::new(AtomicUsize::new(0));
         while let Ok((stream, _)) = listener.accept() {
             if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
@@ -130,6 +131,7 @@ fn spawn_unix_accept(
             let target = control_target.clone();
             thegn_core::thread_name::spawn_named("thegn-l-client", move || {
                 // QoS: background; each client performs blocking socket relay I/O.
+                crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
                 if proxy {
                     if let Err(error) = serve_proxy(stream) {
                         tracing::debug!(%error, "Lead proxy connection ended with an error");
@@ -354,6 +356,7 @@ where
     let mut b_write = b.try_clone_stream()?;
     let forward = thegn_core::thread_name::spawn_named("thegn-l-copy", move || {
         // QoS: background; copies bytes for an active socket relay.
+        crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
         std::io::copy(&mut a_read, &mut b_write)
     });
     let reverse = std::io::copy(&mut b, &mut a);
@@ -414,6 +417,7 @@ fn spawn_tcp_accept(
     let worker_alive = alive.clone();
     let task = thegn_core::thread_name::spawn_named("thegn-l-accept", move || {
         // QoS: background; polls a nonblocking listener and dispatches local clients.
+        crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
         let active = Arc::new(AtomicUsize::new(0));
         while worker_alive.load(Ordering::Acquire) {
             match listener.accept() {
@@ -436,6 +440,7 @@ fn spawn_tcp_accept(
                     let path = path.clone();
                     thegn_core::thread_name::spawn_named("thegn-l-client", move || {
                         // QoS: background; performs blocking socket relay I/O.
+                        crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
                         if let Ok(unix) = UnixStream::connect(path) {
                             if proxy {
                                 if let Err(error) = serve_tcp_proxy(stream, unix) {
