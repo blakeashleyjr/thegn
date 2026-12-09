@@ -5,6 +5,7 @@
 use crate::issue::{AgentDispatch, DispatchNote};
 use std::collections::HashMap;
 use std::fmt;
+use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -25,6 +26,8 @@ pub const NOTE_MAX_PER_ROW: usize = 2_000;
 pub const NOTE_MAX_PER_MINUTE: usize = 120;
 /// THE-243: maximum UTF-8 text bytes in the worker/CLI note lane for one row.
 pub const NOTE_MAX_BYTES_PER_ROW: usize = 2 * 1024 * 1024;
+/// Maximum encoded bytes in one persisted roster identity field.
+pub const DISPATCH_IDENTITY_MAX_BYTES: usize = 4_096;
 
 /// Unicode format characters that can change the apparent order or shape of
 /// text without changing its stored logical order.
@@ -32,10 +35,18 @@ pub fn is_format_control(c: char) -> bool {
     crate::terminal_text::is_format(c)
 }
 
+/// Dispatch identity/report policy also rejects shaping joiners so a roster
+/// cell has no context-dependent invisible formatting state.
+pub fn is_dispatch_format_control(c: char) -> bool {
+    is_format_control(c) || matches!(c as u32, 0x200C | 0x200D)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DispatchTextClass {
     Control,
     Format,
+    Normalization,
+    TooLong,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,23 +61,46 @@ impl fmt::Display for DispatchTextRejected {
         let class = match self.class {
             DispatchTextClass::Control => "terminal control",
             DispatchTextClass::Format => "Unicode format",
+            DispatchTextClass::Normalization => "non-NFC Unicode",
+            DispatchTextClass::TooLong => "over-limit",
         };
-        write!(
-            f,
-            "dispatch {} contains a {class} character at character {}",
-            self.field, self.at
-        )
+        match self.class {
+            DispatchTextClass::TooLong => write!(
+                f,
+                "dispatch {} exceeds the {DISPATCH_IDENTITY_MAX_BYTES}-byte identity limit",
+                self.field
+            ),
+            DispatchTextClass::Normalization => {
+                write!(
+                    f,
+                    "dispatch {} must use NFC Unicode normalization",
+                    self.field
+                )
+            }
+            DispatchTextClass::Control | DispatchTextClass::Format => write!(
+                f,
+                "dispatch {} contains a {class} character at character {}",
+                self.field, self.at
+            ),
+        }
     }
 }
 
 impl std::error::Error for DispatchTextRejected {}
 
-/// Reject terminal controls and Unicode format characters in persisted dispatch identity fields.
+/// Reject over-limit, non-NFC, terminal-control, and roster-format identity values.
 pub fn dispatch_text_field(field: &'static str, value: &str) -> Result<(), DispatchTextRejected> {
+    if value.len() > DISPATCH_IDENTITY_MAX_BYTES {
+        return Err(DispatchTextRejected {
+            field,
+            class: DispatchTextClass::TooLong,
+            at: 0,
+        });
+    }
     for (at, c) in value.chars().enumerate() {
         let class = if c.is_control() {
             Some(DispatchTextClass::Control)
-        } else if is_format_control(c) {
+        } else if is_dispatch_format_control(c) {
             Some(DispatchTextClass::Format)
         } else {
             None
@@ -75,13 +109,34 @@ pub fn dispatch_text_field(field: &'static str, value: &str) -> Result<(), Dispa
             return Err(DispatchTextRejected { field, class, at });
         }
     }
+    if !value.nfc().eq(value.chars()) {
+        return Err(DispatchTextRejected {
+            field,
+            class: DispatchTextClass::Normalization,
+            at: 0,
+        });
+    }
     Ok(())
 }
 
 /// Render untrusted text as a single terminal-safe cell while preserving its
 /// scalar positions for diagnostics.
 pub fn display_cell(s: &str) -> String {
-    crate::terminal_text::display_text(s).into_owned()
+    let non_nfc = !s.nfc().eq(s.chars());
+    let mut safe_joiners = s
+        .chars()
+        .map(|character| {
+            if matches!(character as u32, 0x200C | 0x200D) {
+                '\u{fffd}'
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    if non_nfc {
+        safe_joiners.insert(0, '\u{fffd}');
+    }
+    crate::terminal_text::display_text(&safe_joiners).into_owned()
 }
 
 /// Escape control and Unicode format characters in a compact JSON document
@@ -93,7 +148,7 @@ pub fn json_terminal_safe(json: &str) -> std::borrow::Cow<'_, str> {
     let mut copied_until = 0;
 
     for (byte_index, c) in json.char_indices() {
-        if crate::terminal_text::is_terminal_sensitive(c) {
+        if crate::terminal_text::is_terminal_sensitive(c) || matches!(c as u32, 0x200C | 0x200D) {
             let escaped =
                 output.get_or_insert_with(|| String::with_capacity(json.len().saturating_add(16)));
             escaped.push_str(&json[copied_until..byte_index]);
@@ -122,8 +177,9 @@ pub fn json_terminal_safe(json: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// Render untrusted text into a terminal cell with a fixed display width.
-/// Controls and format characters are replaced, leading zero-width characters
-/// are dropped, and truncation reserves one column for an ellipsis.
+/// Controls and format characters are replaced, leading zero-width clusters
+/// are omitted and marked as truncated, and truncation reserves one column for
+/// an ellipsis.
 pub fn display_fit(s: &str, cells: usize) -> String {
     if cells == 0 {
         return String::new();
@@ -164,6 +220,7 @@ pub fn display_clip_meta(s: &str, cells: usize) -> DisplayClipMeta {
     for cluster in safe.graphemes(true) {
         let cluster_width = UnicodeWidthStr::width(cluster);
         if clusters.is_empty() && cluster_width == 0 {
+            truncated = true;
             continue;
         }
         if width + cluster_width > cells || bytes.saturating_add(cluster.len()) > byte_budget {
@@ -176,9 +233,10 @@ pub fn display_clip_meta(s: &str, cells: usize) -> DisplayClipMeta {
     }
 
     if !truncated {
+        let text = clusters.concat();
         return DisplayClipMeta {
-            text: clusters.concat(),
-            shown_cells: width,
+            shown_cells: UnicodeWidthStr::width(text.as_str()),
+            text,
             truncated: false,
         };
     }
@@ -204,8 +262,9 @@ pub fn display_clip_meta(s: &str, cells: usize) -> DisplayClipMeta {
 }
 
 /// Render untrusted text clipped to at most `cells` display columns.
-/// Controls and format characters are replaced, leading zero-width characters
-/// are dropped, and a truncated value ends in an ellipsis without padding.
+/// Controls and format characters are replaced, leading zero-width clusters
+/// are omitted and marked as truncated, and a clipped value ends in an ellipsis
+/// without padding.
 pub fn display_clip(s: &str, cells: usize) -> String {
     display_clip_meta(s, cells).text
 }
@@ -215,12 +274,16 @@ pub fn display_clip(s: &str, cells: usize) -> String {
 pub enum ReportError {
     Empty,
     TooLong { len: usize },
+    InvalidNormalization,
 }
 
 impl fmt::Display for ReportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ReportError::Empty => f.write_str("report must not be empty"),
+            ReportError::InvalidNormalization => {
+                f.write_str("report must use NFC Unicode normalization")
+            }
             ReportError::TooLong { len } => write!(
                 f,
                 "report is {len} chars, max {REPORT_MAX_CHARS} — put the full artifact \
@@ -235,23 +298,30 @@ impl fmt::Display for ReportError {
 pub enum NoteError {
     Empty,
     TooLong { len: usize },
+    InvalidNormalization,
 }
 
 impl fmt::Display for NoteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             NoteError::Empty => f.write_str("note must not be empty"),
+            NoteError::InvalidNormalization => {
+                f.write_str("note must use NFC Unicode normalization")
+            }
             NoteError::TooLong { len } => write!(f, "note is {len} chars, max {NOTE_MAX_CHARS}"),
         }
     }
 }
 
 /// Encode hostile characters visibly, then trim and validate a multiline
-/// report. LF is preserved, CRLF is normalized, tabs become spaces, a trailing
-/// CR is dropped, and other controls or format characters become U+FFFD.
+/// report. LF is preserved, CRLF is normalized, tabs become spaces, a lone CR
+/// becomes U+FFFD, and other controls or format characters become U+FFFD.
 /// Hostile characters are never silently removed. Returns an error on empty
 /// or over-cap text.
 pub fn report_text(text: &str) -> Result<String, ReportError> {
+    if !text.nfc().eq(text.chars()) {
+        return Err(ReportError::InvalidNormalization);
+    }
     let t = encode_hostile(text, true);
     if !t.chars().any(|c| !c.is_whitespace() && c != '\u{fffd}') {
         return Err(ReportError::Empty);
@@ -265,10 +335,13 @@ pub fn report_text(text: &str) -> Result<String, ReportError> {
 }
 
 /// Encode hostile characters visibly, then trim and validate a single-line
-/// progress note. LF, CR, and tabs become spaces; a trailing CR is dropped;
+/// progress note. LF, CR, and tabs become spaces;
 /// other controls or format characters become U+FFFD. Hostile characters are
 /// never silently removed. Returns an error on empty or over-cap text.
 pub fn note_text(text: &str) -> Result<String, NoteError> {
+    if !text.nfc().eq(text.chars()) {
+        return Err(NoteError::InvalidNormalization);
+    }
     let t = encode_hostile(text, false);
     if !t.chars().any(|c| !c.is_whitespace() && c != '\u{fffd}') {
         return Err(NoteError::Empty);
@@ -286,7 +359,7 @@ fn encode_hostile(text: &str, multiline: bool) -> String {
     let mut encoded = String::with_capacity(text.len());
     while let Some(c) = chars.next() {
         if c == '\r' {
-            if chars.peek() == Some(&'\n') || chars.peek().is_none() {
+            if multiline && chars.peek() == Some(&'\n') {
                 continue;
             }
             encoded.push(if multiline { '\u{fffd}' } else { ' ' });
@@ -294,7 +367,7 @@ fn encode_hostile(text: &str, multiline: bool) -> String {
             encoded.push(if multiline { '\n' } else { ' ' });
         } else if c == '\t' {
             encoded.push(' ');
-        } else if c.is_control() || is_format_control(c) {
+        } else if c.is_control() || is_dispatch_format_control(c) {
             encoded.push('\u{fffd}');
         } else {
             encoded.push(c);
@@ -800,6 +873,28 @@ mod tests {
     }
 
     #[test]
+    fn display_clip_does_not_split_a_wide_regional_indicator_grapheme() {
+        let clipped = display_clip_meta("🇺🇸x", 1);
+        assert_eq!(clipped.text, "…");
+        assert_eq!(clipped.shown_cells, 1);
+        assert!(clipped.truncated);
+    }
+
+    #[test]
+    fn display_metadata_uses_emitted_string_width_and_marks_dropped_zero_width() {
+        let joined = display_clip_meta("لا", 4);
+        assert_eq!(
+            joined.shown_cells,
+            UnicodeWidthStr::width(joined.text.as_str())
+        );
+        assert_eq!(UnicodeWidthStr::width(display_fit("لا", 4).as_str()), 4);
+        let leading = display_clip_meta("\u{301}x", 2);
+        assert_eq!(leading.text, "x…");
+        assert!(leading.truncated);
+        assert_eq!(display_fit("\u{301}x", 2), "x…");
+    }
+
+    #[test]
     fn display_fit_replaces_terminal_controls_and_format_state() {
         let shown = display_fit("a\x1b]0;t\x07\u{202e}", 20);
         assert!(!shown.contains('\x1b'));
@@ -843,11 +938,72 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_text_field_rejects_every_c0_c1_and_terminal_payload_control() {
+        for codepoint in (0x00..=0x1f).chain(0x7f..=0x9f) {
+            let value = format!("a{}b", char::from_u32(codepoint).unwrap());
+            assert!(
+                dispatch_text_field("identity", &value).is_err(),
+                "U+{codepoint:04X}"
+            );
+            let displayed = display_cell(&value);
+            assert!(displayed.chars().all(|character| !character.is_control()));
+        }
+        for payload in [
+            "\u{1b}]52;c;ZXZpbA==\u{7}",
+            "\u{1b}]0;forged title\u{1b}\\",
+            "\u{1b}[?25l",
+            "\u{1b}P1;2;3DCS payload\u{1b}\\",
+            "\u{202e}rtl\u{202c}",
+            "\u{2066}isolate\u{2069}",
+            "\u{200b}\u{200c}\u{200d}",
+        ] {
+            assert!(dispatch_text_field("identity", payload).is_err());
+            assert!(
+                display_cell(payload)
+                    .chars()
+                    .all(|character| !character.is_control() && !is_format_control(character))
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_text_field_rejects_over_limit_non_nfc_and_shaping_format() {
+        assert_eq!(
+            dispatch_text_field("identity", &"x".repeat(DISPATCH_IDENTITY_MAX_BYTES + 1)),
+            Err(DispatchTextRejected {
+                field: "identity",
+                class: DispatchTextClass::TooLong,
+                at: 0,
+            })
+        );
+        assert_eq!(
+            dispatch_text_field("identity", "e\u{301}"),
+            Err(DispatchTextRejected {
+                field: "identity",
+                class: DispatchTextClass::Normalization,
+                at: 0,
+            })
+        );
+        assert!(dispatch_text_field("identity", "👩\u{200d}🚀").is_err());
+    }
+
+    #[test]
+    fn reports_and_notes_require_nfc_but_encode_separators_and_formatting() {
+        assert_eq!(
+            report_text("e\u{301}"),
+            Err(ReportError::InvalidNormalization)
+        );
+        assert_eq!(note_text("e\u{301}"), Err(NoteError::InvalidNormalization));
+        assert_eq!(report_text("a\u{2028}b").unwrap(), "a�b");
+        assert_eq!(note_text("a\u{0085}b").unwrap(), "a�b");
+        assert!(display_cell("e\u{301}").starts_with('�'));
+    }
+
+    #[test]
     fn dispatch_text_field_accepts_ordinary_identities() {
         for value in [
             "linear:THE-74",
             "/home/u/wt/my repo",
-            "joiner\u{200d}kept",
             "claude",
             ".thegn/pipeline/THE-74/code/3.md",
             "\u{05d0}\u{4e2d}\u{1f600}",

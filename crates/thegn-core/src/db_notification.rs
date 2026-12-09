@@ -1723,6 +1723,20 @@ mod tests {
                 assert!(db.list_dispatches().unwrap().is_empty());
             }
         }
+
+        let over_limit = "x".repeat(crate::pipeline_report::DISPATCH_IDENTITY_MAX_BYTES + 1);
+        let result = db.put_agent_dispatch(crate::issue::NewDispatch::new(
+            &over_limit,
+            "/wt/a",
+            "claude",
+        ));
+        assert!(matches!(
+            result,
+            Err(ref error)
+                if error.downcast_ref::<crate::pipeline_report::DispatchTextRejected>()
+                    .is_some_and(|rejected| rejected.class == crate::pipeline_report::DispatchTextClass::TooLong)
+        ));
+        assert!(db.list_dispatches().unwrap().is_empty());
     }
 
     #[test]

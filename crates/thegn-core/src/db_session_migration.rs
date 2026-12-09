@@ -134,6 +134,55 @@ impl SessionMigrationStore for Db {
 
     fn import_migration(&self, plan: &MigrationPlan) -> Result<MigrationImportResult> {
         let bundle = &plan.bundle;
+        // Inspect source roster data before the target transaction. Reject
+        // malformed identities without changing them: these are authorization
+        // keys and must remain available in the source for diagnosis.
+        for row in &bundle.dispatches {
+            for (field, value) in [
+                ("issue_id", row.issue_id.as_str()),
+                ("worktree_path", row.worktree_path.as_str()),
+                ("agent_name", row.agent_name.as_str()),
+            ] {
+                crate::pipeline_report::dispatch_text_field(field, value).map_err(|error| {
+                    anyhow::anyhow!("legacy dispatch {}: {error}", row.source_id)
+                })?;
+            }
+            if let Some(stage) = row.stage.as_deref() {
+                crate::pipeline_report::dispatch_text_field("stage", stage).map_err(|error| {
+                    anyhow::anyhow!("legacy dispatch {}: {error}", row.source_id)
+                })?;
+            }
+            if let Some(path) = row.chunk_path.as_deref() {
+                crate::pipeline_report::dispatch_text_field("chunk_path", path).map_err(
+                    |error| anyhow::anyhow!("legacy dispatch {}: {error}", row.source_id),
+                )?;
+            }
+            if let Some(session_id) = row.session_id.as_deref() {
+                crate::pipeline_report::dispatch_text_field("session_id", session_id).map_err(
+                    |error| anyhow::anyhow!("legacy dispatch {}: {error}", row.source_id),
+                )?;
+            }
+            if let Some(path) = row.artifact_path.as_deref() {
+                crate::pipeline_report::dispatch_text_field("artifact_path", path).map_err(
+                    |error| anyhow::anyhow!("legacy dispatch {}: {error}", row.source_id),
+                )?;
+            }
+            if let Some(report) = row.report.as_deref() {
+                crate::pipeline_report::report_text(report).map_err(|error| {
+                    anyhow::anyhow!("legacy dispatch {}: {error}", row.source_id)
+                })?;
+            }
+            if let Some(note) = row.note.as_deref() {
+                crate::pipeline_report::note_text(note).map_err(|error| {
+                    anyhow::anyhow!("legacy dispatch {}: {error}", row.source_id)
+                })?;
+            }
+        }
+        for note in &bundle.notes {
+            crate::pipeline_report::note_text(&note.text).map_err(|error| {
+                anyhow::anyhow!("legacy dispatch note {}: {error}", note.source_id)
+            })?;
+        }
         let mut result = MigrationImportResult {
             counts: MigrationCounts::default(),
             dispatch_id_map: BTreeMap::new(),
@@ -230,6 +279,18 @@ impl SessionMigrationStore for Db {
                 )?;
             }
             for (dispatch, row) in bundle.dispatches.iter().zip(&imported.dispatches) {
+                let report = row
+                    .report
+                    .as_deref()
+                    .map(crate::pipeline_report::report_text)
+                    .transpose()
+                    .map_err(anyhow::Error::new)?;
+                let note = row
+                    .note
+                    .as_deref()
+                    .map(crate::pipeline_report::note_text)
+                    .transpose()
+                    .map_err(anyhow::Error::new)?;
                 db.conn().execute(
                     "INSERT INTO agent_dispatches
                        (issue_id,worktree_path,agent_name,dispatched_at_ms,status,stage,
@@ -244,9 +305,9 @@ impl SessionMigrationStore for Db {
                         row.status,
                         row.stage,
                         row.artifact_path,
-                        row.note,
+                        note,
                         row.chunk_path,
-                        row.report,
+                        report,
                         row.chunk_scope,
                         crate::pipeline_run::classify_dispatch_kind(
                             row.stage.as_deref(),
@@ -278,7 +339,12 @@ impl SessionMigrationStore for Db {
                 db.conn().execute(
                     "INSERT INTO agent_dispatch_notes(dispatch_id,created_at_ms,text)
                      VALUES (?1,?2,?3)",
-                    params![dispatch_id, note.created_at_ms, note.text],
+                    params![
+                        dispatch_id,
+                        note.created_at_ms,
+                        crate::pipeline_report::note_text(&note.text)
+                            .map_err(anyhow::Error::new)?
+                    ],
                 )?;
                 result.counts.dispatch_notes += 1;
             }
@@ -541,6 +607,77 @@ mod tests {
     use super::*;
     use crate::session_migration::{HistoryPolicy, MigrationConflict, plan_migration};
     use crate::store::SessionMigrationStore;
+
+    #[test]
+    fn import_reports_invalid_legacy_identity_before_target_write() {
+        let source = Db::open_memory().unwrap();
+        let target = Db::open_memory().unwrap();
+        source
+            .conn()
+            .execute(
+                "INSERT INTO agent_dispatches
+                   (issue_id,worktree_path,agent_name,dispatched_at_ms,status)
+                 VALUES(?1,'/migration','agent',1,'done')",
+                [format!(
+                    "{}",
+                    "x".repeat(crate::pipeline_report::DISPATCH_IDENTITY_MAX_BYTES + 1)
+                )],
+            )
+            .unwrap();
+        let bundle = source
+            .migration_snapshot("source", "target", "source", "/migration")
+            .unwrap();
+        let plan = plan_migration(
+            bundle,
+            target
+                .migration_target_snapshot("target", "/migration")
+                .unwrap(),
+            HistoryPolicy::Include,
+        )
+        .unwrap();
+        let error = target.import_migration(&plan).unwrap_err();
+        assert!(error.to_string().contains("issue_id"));
+        assert!(target.list_dispatches().unwrap().is_empty());
+        let source_issue: String = source
+            .conn()
+            .query_row("SELECT issue_id FROM agent_dispatches", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            source_issue.len(),
+            crate::pipeline_report::DISPATCH_IDENTITY_MAX_BYTES + 1
+        );
+    }
+
+    #[test]
+    fn import_rejects_non_nfc_report_and_note_before_target_write() {
+        let source = Db::open_memory().unwrap();
+        let target = Db::open_memory().unwrap();
+        source
+            .conn()
+            .execute(
+                "INSERT INTO agent_dispatches
+                   (issue_id,worktree_path,agent_name,dispatched_at_ms,status,report,note)
+                 VALUES('THE-507','/migration','agent',1,'done','é','é')",
+                [],
+            )
+            .unwrap();
+        let bundle = source
+            .migration_snapshot("source", "target", "source", "/migration")
+            .unwrap();
+        let plan = plan_migration(
+            bundle,
+            target
+                .migration_target_snapshot("target", "/migration")
+                .unwrap(),
+            HistoryPolicy::Include,
+        )
+        .unwrap();
+        let error = target.import_migration(&plan).unwrap_err();
+        assert!(error.to_string().contains("NFC"));
+        assert!(target.list_dispatches().unwrap().is_empty());
+    }
 
     fn history_fixture() -> (Db, Db, MigrationBundle) {
         let source = Db::open_memory().unwrap();

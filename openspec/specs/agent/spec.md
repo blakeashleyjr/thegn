@@ -15,13 +15,24 @@ future AI layer must be strictly additive.
 
 ### Requirement: Pipeline dispatch text is safe to inspect in terminal output
 
-Human-readable pipeline roster and status output SHALL render persisted dispatch
-identities, reports, and notes through terminal-safe display text. Report output
-SHALL quote each displayed line, clip it on grapheme boundaries to a bounded
-display width, and cap the number of rendered lines with an explicit omission
-marker. Note cells SHALL truncate on grapheme boundaries and display columns.
-JSON output SHALL preserve the stored value when parsed while escaping terminal
-control and Unicode format characters in its serialized representation.
+Human-readable pipeline roster, notification, status, wait, and diagnostic output
+SHALL render persisted dispatch identities, reports, and notes through bounded
+terminal-safe display cells at the final output boundary. Identity admission
+SHALL reject C0/C1 controls, Unicode format controls (including joiners),
+non-NFC text, and values over the shared byte limit. Reports SHALL use NFC text,
+preserve LF as their only line break, and encode other controls visibly; notes
+SHALL use NFC single-line text and encode line breaks visibly. Display output
+SHALL replace disallowed legacy scalars before whitespace folding or layout.
+Report output SHALL quote every displayed line, keep each physical row within
+the 40-cell policy including its prefix, cap rendered lines, and use a distinct
+trusted omission row. Stored notes SHALL render as bounded single-line entries.
+JSON output SHALL preserve canonical values when parsed and add explicit safe
+display fields with shown-cell and clipping metadata.
+
+Session import SHALL inspect identities before target writes and reject
+malformed authorization keys without rewriting them. Imported reports and notes
+SHALL pass the same text validation as new writes. The text log formatter SHALL
+neutralize terminal controls and Unicode formatting in every dynamic field.
 
 #### Scenario: A legacy report cannot forge adjacent status output
 

@@ -715,6 +715,7 @@ where
         ctx.field_format()
             .format_fields(Writer::new(&mut fields), event)?;
         let fields = crate::log_redact::redact_text(&fields);
+        let fields = crate::terminal_text::log_text(&fields);
         if self.ansi {
             write!(writer, "{}", ansi_field_names(&fields))?;
         } else {
@@ -784,6 +785,7 @@ impl Brand {
         ctx.field_format()
             .format_fields(Writer::new(&mut fields), event)?;
         fields = crate::log_redact::redact_text(&fields);
+        fields = crate::terminal_text::log_text(&fields).into_owned();
 
         let ts = chrono::Local::now().to_rfc3339();
         write!(
@@ -1368,21 +1370,46 @@ mod tests {
                     timestamp: false,
                     json: false,
                 });
-            tracing::subscriber::with_default(
-                tracing_subscriber::registry().with(layer),
-                || {
-                    tracing::warn!(
-                        target: "thegn::redaction",
-                        secret = format!("file:{sentinel}"),
-                        url = %format!("https://user:{sentinel}@build-host-1.example/path"),
-                        "formatter sentinel event"
-                    );
-                },
-            );
+            tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+                tracing::warn!(
+                    target: "thegn::redaction",
+                    secret = format!("file:{sentinel}"),
+                    url = %format!("https://user:{sentinel}@build-host-1.example/path"),
+                    "formatter sentinel event"
+                );
+            });
             let line = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
             assert!(line.contains("formatter sentinel event"), "{line:?}");
             assert!(!line.contains(sentinel), "{line:?}");
         }
+    }
+
+    #[test]
+    fn text_formatter_neutralizes_terminal_controls_in_dynamic_diagnostics() {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(BufWriter(buf.clone()))
+            .event_format(Brand {
+                ansi: false,
+                timestamp: false,
+                json: false,
+            });
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            tracing::warn!(
+                target: "thegn::pipeline",
+                worktree = "/tmp/legacy\u{1b}]52;c;ZXZpbA==\u{7}\u{202e}",
+                error = "git failed\nforged row",
+                "dispatch verify diagnostic"
+            );
+        });
+        let line = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert_eq!(line.lines().count(), 1, "{line:?}");
+        assert!(!line.contains('\u{1b}'), "{line:?}");
+        assert!(!line.contains('\u{7}'), "{line:?}");
+        assert!(!line.contains('\u{202e}'), "{line:?}");
+        assert!(line.contains("^[]52;c;"), "{line:?}");
+        assert!(line.contains("forged row"), "{line:?}");
     }
 
     #[test]
@@ -1405,7 +1432,10 @@ mod tests {
         });
         let line = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
         let value: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-        assert!(!value["msg"].as_str().unwrap().contains(sentinel), "{value}");
+        assert!(
+            !value["msg"].as_str().unwrap().contains(sentinel),
+            "{value}"
+        );
     }
 
     #[test]
@@ -1559,7 +1589,10 @@ mod tests {
                 assert!(stderr.contains("could not open log file"), "{stderr}");
             } else if case == "panic" {
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                assert!(!stderr.contains("panic-payload-secret-sentinel"), "{stderr}");
+                assert!(
+                    !stderr.contains("panic-payload-secret-sentinel"),
+                    "{stderr}"
+                );
                 assert!(!stderr.contains("panic-secret-sentinel"), "{stderr}");
                 assert!(stderr.contains(crate::log_redact::REDACTED), "{stderr}");
                 assert!(stderr.contains("TOKEN=***redacted***"), "{stderr}");

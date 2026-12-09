@@ -6,7 +6,8 @@ use std::borrow::Cow;
 ///
 /// Line breaks become visible replacement characters so one hostile value
 /// cannot create additional rows. Joiners, variation selectors, combining
-/// marks, RTL letters, and ordinary text remain unchanged.
+/// marks, RTL letters, and ordinary text remain unchanged for legitimate
+/// shaping; dispatch roster fields apply a stricter contextual policy.
 pub fn display_text(text: &str) -> Cow<'_, str> {
     sanitize(text)
 }
@@ -74,9 +75,7 @@ fn sanitize(text: &str) -> Cow<'_, str> {
     }
 
     let needs_change = |ch: char| replacement(ch).is_some();
-    let Some((first_index, first_char)) = text
-        .char_indices()
-        .find(|(_, ch)| needs_change(*ch))
+    let Some((first_index, first_char)) = text.char_indices().find(|(_, ch)| needs_change(*ch))
     else {
         return Cow::Borrowed(text);
     };
