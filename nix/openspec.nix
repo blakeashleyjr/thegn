@@ -39,7 +39,7 @@ stdenv.mkDerivation (finalAttrs: {
   pnpmDeps = fetchPnpmDeps {
     inherit (finalAttrs) pname version src;
     fetcherVersion = 4;
-    hash = "sha256-+392kmJ9fWQZW4R7n3sompLirulmA5VfTUWH6IL9MBU=";
+    hash = "sha256-z0QBDoWTZzIgK/iWoGqkld6QG/ImcBeTPnfW7dI99aM=";
   };
 
   # The postinstall script only prints a shell-completions tip; CI=1 +

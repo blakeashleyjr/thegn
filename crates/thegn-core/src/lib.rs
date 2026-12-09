@@ -330,6 +330,7 @@ pub mod pipeline_resume;
 pub mod pipeline_run;
 pub mod pipeline_supervise;
 pub mod pipeline_validate;
+pub mod pipeline_verdict;
 pub mod placement;
 #[cfg(test)]
 mod platform_ratchet_tests;

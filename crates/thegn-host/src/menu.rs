@@ -1055,7 +1055,7 @@ pub fn pr_merge_menu(number: u64, blockers: &[String]) -> MenuOverlay {
 /// The System ▸ Hosts action menu (opened with `m` on a host row): a
 /// discoverable list mirroring the per-key accelerators, plus remove. Every
 /// item resolves to a `Confirm { tag, arg: host_id }` routed by
-/// [`crate::handlers::host::intercept_menu_choice`]. `remove host` is offered
+/// `crate::handlers::host::intercept_menu_choice`. `remove host` is offered
 /// only for runtime-added (DB) hosts — declarative `config.toml` hosts are
 /// edited in the file.
 pub fn host_actions_menu(name: &str, id: &str, is_db_def: bool) -> MenuOverlay {

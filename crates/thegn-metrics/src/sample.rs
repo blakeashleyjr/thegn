@@ -51,10 +51,23 @@ pub struct SystemInfo {
 impl SystemInfo {
     pub fn collect() -> Self {
         SystemInfo {
-            hostname: System::host_name().ok(),
-            kernel: System::kernel_version().ok(),
-            os_name: System::name().ok(),
-            os_version: System::os_version().ok(),
+            hostname: optional_system_info("hostname", System::host_name()),
+            kernel: optional_system_info("kernel version", System::kernel_version()),
+            os_name: optional_system_info("OS name", System::name()),
+            os_version: optional_system_info("OS version", System::os_version()),
+        }
+    }
+}
+
+fn optional_system_info<T, E: std::fmt::Display>(
+    field: &'static str,
+    result: Result<T, E>,
+) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            tracing::debug!(field, %error, "system information unavailable");
+            None
         }
     }
 }
@@ -569,16 +582,7 @@ impl StatsSampler {
                 snap.load_avg = Some((la.one as f32, la.five as f32, la.fifteen as f32));
             }
         }
-        #[expect(
-            clippy::manual_ok_err,
-            reason = "uptime is an optional metric and read failure means no sample"
-        )]
-        {
-            snap.uptime_secs = match System::uptime() {
-                Ok(uptime) => Some(uptime),
-                Err(_) => None,
-            };
-        }
+        snap.uptime_secs = optional_system_info("uptime", System::uptime());
 
         // --- Per-process footprint (thegn + the pane daemon) ---
         // Only the specific PIDs are refreshed — sysinfo's cheap targeted path,
