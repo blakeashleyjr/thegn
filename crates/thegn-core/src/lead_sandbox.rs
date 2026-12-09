@@ -49,7 +49,7 @@ pub fn seatbelt_profile(
     net: &LeadSeatbeltNet,
     aliases: &LeadSeatbeltAliases,
 ) -> Result<String, SbplError> {
-    if net.control_port == 0 || net.proxy_port == 0 {
+    if net.control_port == 0 {
         return Err(SbplError::BadLiteral("localhost:0".to_owned()));
     }
     if !net.temp_dir.is_absolute() || net.temp_dir == Path::new("/") {
@@ -686,8 +686,13 @@ mod tests {
         .unwrap();
         crate::seatbelt_sbpl_lint::lint(&profile).unwrap();
         let base = profile.find("(allow default").unwrap();
+        // The directory-mask rule lists `masked` first (/var/run and its canonical form), then
+        // `state_masked`, so anchor on its first filter and look for the state dir inside it.
         let mask = profile
-            .find("(deny file-read* file-write*\n    (subpath \"/home/u/.local/state/thegn\")")
+            .find("(deny file-read* file-write*\n    (subpath \"/var/run\")")
+            .unwrap();
+        let state_mask = profile
+            .find("(subpath \"/home/u/.local/state/thegn\")")
             .unwrap();
         let masked_file = profile
             .find("(deny file-read* file-write*\n    (literal \"/home/u/.claude.json\")")
@@ -701,6 +706,7 @@ mod tests {
             )
             .unwrap();
         assert!(base < mask && mask < masked_file && masked_file < readable && readable < writable);
+        assert!(mask < state_mask && state_mask < masked_file);
         let canonical_run = p("/var/run").canonicalize().unwrap();
         assert!(profile.contains(canonical_run.to_str().unwrap()));
         assert!(profile.contains("/fixture/alias-mask"));
