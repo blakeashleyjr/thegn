@@ -238,6 +238,7 @@ gix-date
 gix-diff
 gix-dir
 gix-discover
+gix-encoding
 gix-error
 gix-features
 gix-filter
@@ -250,10 +251,13 @@ gix-imara-diff
 gix-index
 gix-lock
 gix-mailmap
+gix-macros
 gix-negotiate
+gix-note
 gix-object
 gix-odb
 gix-pack
+gix-parallel
 gix-packetline
 gix-path
 gix-pathspec
@@ -278,6 +282,7 @@ gix-validate
 gix-worktree
 gix-worktree-state
 gix-worktree-stream
+gix-zlib
 glob
 globset
 globwalk
@@ -611,6 +616,7 @@ serdect
 serial2
 sha1
 sha1-checked
+sha1dc
 sha1_smol
 sha2
 sharded-slab

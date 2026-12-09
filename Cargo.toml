@@ -227,8 +227,8 @@ regex = "1"
 # Keep the native, local-only Git reader on the feature set its callers use.
 # In particular, `extras` also enables credentials, archive/worktree mutation,
 # blame and mailmap support, none of which the service uses.
-gix = { version = "0.84", default-features = false, features = [
-  "max-performance-safe",
+gix = { version = "0.91", default-features = false, features = [
+  "max-performance",
   "comfort",
   "blob-diff",
   "revision",
