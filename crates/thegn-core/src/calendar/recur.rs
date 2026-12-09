@@ -162,7 +162,7 @@ impl schemars::JsonSchema for RRule {
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         // Serialized as the RFC 5545 string, not as the struct's fields.
         let mut schema = generator.subschema_for::<String>();
-        let _ = schema.insert(
+        let _previous_description = schema.insert(
             "description".to_string(),
             serde_json::Value::from("RFC 5545 RRULE value, e.g. `FREQ=WEEKLY;BYDAY=MO`"),
         );
