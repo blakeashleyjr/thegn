@@ -5573,6 +5573,8 @@ pub struct Config {
     pub update: UpdateConfig,
     /// `[database]` — shared-schema migration authority and executable pin.
     pub database: DatabaseConfig,
+    /// `[privacy]` replacement rules and outgoing lane scrub hooks.
+    pub privacy: crate::config_privacy::PrivacyConfig,
     pub sandbox: SandboxConfig,
     /// `[hooks]` lifecycle commands. Workspace and trusted repo layers add to
     /// these lists; repo entries are trust-gated before execution.
@@ -5830,6 +5832,7 @@ impl Default for Config {
             diagnostics: DiagnosticsConfig::default(),
             update: UpdateConfig::default(),
             database: DatabaseConfig::default(),
+            privacy: crate::config_privacy::PrivacyConfig::default(),
             sandbox: SandboxConfig::default(),
             hooks: HooksConfig::default(),
             toolchain: crate::toolchain::ToolchainConfig::default(),

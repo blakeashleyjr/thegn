@@ -11,6 +11,7 @@
 # regenerate with `just ratchet-update` (THEGN_RATCHET_UPDATE=1).
 
 # lead.* — Lead is configured per machine; no CI job flips it.
+# privacy.* — replacements protect local output and are a reviewed policy, not a launcher override.
 # inbox.* — global-only config (THE-2214): the switch that lets the daemon poll
 # third-party accounts is a reviewed file setting, never an ambient launcher knob.
 # autopilot.* — issue pickup is a trusted file/workspace policy, not a

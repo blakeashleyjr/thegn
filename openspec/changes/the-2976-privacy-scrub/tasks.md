@@ -1,0 +1,5 @@
+- [x] Add deterministic pure replacement rules and environment-derived defaults.
+- [x] Add `[privacy]` configuration and `thegn scrub` CLI entry point.
+- [ ] Complete regression coverage for guard scope, file safety, CLI check/apply, and idempotence.
+- [ ] Add lane commit, brief, and report in-memory scrub hooks.
+- [x] Document the CLI and add delivery inventory entries.
