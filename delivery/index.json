@@ -3027,6 +3027,18 @@
       "summary": "Terminal history search scores an owned snapshot on a worker with generation-safe results, deferred Enter and failure fallback; live frame-time check open."
     },
     {
+      "change": "terminal-search-rendered-history",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2237",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Terminal history overlay searches rendered emulator text so cursor movement and overwrites do not create false hits."
+    },
+    {
       "change": "the-2481",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",
