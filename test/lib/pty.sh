@@ -49,6 +49,18 @@ pty_run_to() {
   fi
 }
 
+# Run a command under a PTY and send it one input string after startup has had
+# time to paint its first frame. This is useful for interactive smoke checks
+# that need to close a modal without a terminal emulator.
+pty_run_input_to() {
+  local log="$1" cmd="$2" input="$3"
+  if _pty_is_util_linux; then
+    { sleep 2; printf '%s' "$input"; } | script -qec "$cmd" "$log"
+  else
+    { sleep 2; printf '%s' "$input"; } | script -q "$log" /bin/sh -c "$cmd"
+  fi
+}
+
 # Run "$1" under a PTY, discarding the typescript.
 pty_run() {
   pty_run_to /dev/null "$1"
