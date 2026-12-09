@@ -127,6 +127,36 @@ pub(crate) fn check_bwrap(available: bool) -> Check {
     )
 }
 
+pub(crate) fn check_sandbox(available: Result<(), String>) -> Check {
+    check_sandbox_for(std::env::consts::OS, available)
+}
+
+fn check_sandbox_for(platform: &str, available: Result<(), String>) -> Check {
+    if platform == "linux" {
+        return check_bwrap(available.is_ok());
+    }
+    let name = if platform == "macos" {
+        "sandbox-exec"
+    } else {
+        "platform sandbox"
+    };
+    match available {
+        Ok(()) => check("sandbox", Level::Ok, format!("{name} available"), None),
+        Err(reason) => check(
+            "sandbox",
+            Level::Fail,
+            reason,
+            Some(if platform == "linux" {
+                "install bubblewrap"
+            } else if platform == "macos" {
+                "macOS provides sandbox-exec"
+            } else {
+                "this platform is unsupported"
+            }),
+        ),
+    }
+}
+
 pub(crate) fn check_network(network: thegn_core::config_lead::LeadNetwork) -> Check {
     if network == thegn_core::config_lead::LeadNetwork::Host {
         check(
@@ -633,7 +663,7 @@ pub(crate) fn inspect(cfg: &Config) -> LeadReadiness {
         checks.push(check_account(
             lead.account.as_deref().filter(|a| !a.trim().is_empty()),
         ));
-        checks.push(check_bwrap(thegn_core::lead_sandbox::bwrap_available()));
+        checks.push(check_sandbox(crate::platform::lead_sandbox_available()));
         checks.push(check_network(lead.network));
         let probe = if cfg.daemon.enabled {
             super::doctor::probe_daemon_channel(cfg)
@@ -975,6 +1005,32 @@ mod tests {
     fn bwrap_ok_and_miss() {
         assert_eq!(lv(&check_bwrap(true)), Level::Ok);
         assert_eq!(lv(&check_bwrap(false)), Level::Fail);
+    }
+
+    #[test]
+    fn mac_sandbox_doctor_output_names_seatbelt() {
+        let check = check_sandbox_for(
+            "macos",
+            Err("the Lead needs /usr/bin/sandbox-exec (macOS); not available here".into()),
+        );
+        assert!(check.text.contains("sandbox-exec"));
+        assert!(!check.text.contains("bwrap") && !check.text.contains("pasta"));
+        assert!(
+            check
+                .fix
+                .as_ref()
+                .is_some_and(|fix| fix.contains("sandbox-exec"))
+        );
+        let text = lines(&LeadReadiness {
+            checks: vec![check],
+            unconfigured: false,
+        })
+        .join("\n");
+        assert!(
+            text.contains("sandbox-exec") && !text.contains("bwrap") && !text.contains("pasta")
+        );
+        let ready = check_sandbox_for("macos", Ok(()));
+        assert_eq!(ready.text, "sandbox-exec available");
     }
 
     #[test]

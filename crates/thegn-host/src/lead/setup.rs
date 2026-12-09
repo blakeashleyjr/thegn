@@ -27,10 +27,16 @@ use crate::menu::{ChoiceRow, MenuOverlay, choice_menu, confirm_menu};
 /// The menu confirm tag every setup row resolves to.
 pub(crate) const TAG: &str = "lead-setup";
 
-/// Install hint for bubblewrap, the Lead sandbox's hard requirement.
-const BWRAP_HINT: &str = "Install bubblewrap: apt install bubblewrap (Debian/Ubuntu), \
-     dnf install bubblewrap (Fedora), pacman -S bubblewrap (Arch), or add \
-     pkgs.bubblewrap on Nix. The Lead needs Linux.";
+fn sandbox_hint(platform: &str) -> String {
+    match platform {
+        "linux" => "Install bubblewrap: apt install bubblewrap (Debian/Ubuntu), \
+             dnf install bubblewrap (Fedora), pacman -S bubblewrap (Arch), or add \
+             pkgs.bubblewrap on Nix. The Lead needs Linux."
+            .to_owned(),
+        "macos" => "The Lead uses /usr/bin/sandbox-exec, which is provided by macOS.".to_owned(),
+        other => format!("The Lead sandbox is unavailable on {other}."),
+    }
+}
 
 /// One agent the flow can offer for the Lead.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,8 +75,8 @@ pub(crate) struct Facts {
     pub file_host_network: bool,
     /// `[daemon] enabled = true` as written in the user config file.
     pub daemon_enabled: bool,
-    /// Whether `bwrap` is installed.
-    pub bwrap: bool,
+    /// Whether the platform's supported Lead sandbox is available.
+    pub sandbox_available: bool,
     /// Whether the daemon's Lead control listener has announced itself.
     pub listener_up: bool,
     /// Whether the Lead's private home holds credentials.
@@ -130,8 +136,8 @@ impl Plan {
 pub(crate) enum Step {
     /// Pick the Lead's agent.
     ChooseAgent,
-    /// bubblewrap is missing: nothing can proceed.
-    NeedBwrap,
+    /// The platform sandbox is missing: nothing can proceed.
+    NeedSandbox,
     /// Write `[lead]` and `[daemon] enabled` (with a preview).
     WriteConfig,
     /// Stop the daemon so it restarts with the Lead's listener.
@@ -147,8 +153,8 @@ pub(crate) fn next_step(f: &Facts, plan: &Plan) -> Step {
     if plan.agent.is_empty() {
         return Step::ChooseAgent;
     }
-    if !f.bwrap {
-        return Step::NeedBwrap;
+    if !f.sandbox_available {
+        return Step::NeedSandbox;
     }
     let written = f.file_agent.as_deref() == Some(plan.agent.as_str())
         && !f.file_host_network
@@ -290,12 +296,17 @@ pub(crate) fn after_restart(host: &dyn Host) -> MenuOverlay {
 
 /// The menu for `plan` given fresh facts.
 pub(crate) fn step_menu(f: &Facts, plan: &Plan) -> MenuOverlay {
+    step_menu_for_platform(f, plan, std::env::consts::OS)
+}
+
+fn step_menu_for_platform(f: &Facts, plan: &Plan, platform: &str) -> MenuOverlay {
     match next_step(f, plan) {
         Step::ChooseAgent => agent_menu(f, plan),
-        Step::NeedBwrap => choice_menu(
-            "Lead: bubblewrap is missing",
+        Step::NeedSandbox => choice_menu(
+            "Lead sandbox is unavailable",
             format!(
-                "The Lead runs in a bubblewrap sandbox and refuses to open without it. {BWRAP_HINT}"
+                "The Lead runs in a platform sandbox and refuses to open without it. {}",
+                sandbox_hint(platform)
             ),
             TAG,
             vec![row('r', "check again", arg("go", plan, "")), cancel()],
@@ -389,11 +400,11 @@ fn review_menu(f: &Facts, plan: &Plan) -> MenuOverlay {
 /// The last step; `checks` is the Lead checks report once they have run.
 fn review_menu_with(f: &Facts, plan: &Plan, checks: Option<&[String]>) -> MenuOverlay {
     let mut body = format!(
-        "{} agent {}\n{} bubblewrap\n{} daemon enabled, Lead listener \
+        "{} agent {}\n{} platform sandbox\n{} daemon enabled, Lead listener \
          up\n{} agent login",
         mark(true),
         plan.agent,
-        mark(f.bwrap),
+        mark(f.sandbox_available),
         mark(f.daemon_enabled && f.listener_up),
         mark(f.logged_in),
     );
@@ -744,7 +755,7 @@ impl Host for RealHost<'_> {
             file_agent,
             file_host_network,
             daemon_enabled,
-            bwrap: thegn_core::lead_sandbox::bwrap_available(),
+            sandbox_available: crate::platform::lead_sandbox_available().is_ok(),
             listener_up: state
                 .join(crate::lead::mcp::CONTROL_DIR_REL)
                 .join(crate::lead::mcp::CONTROL_ADDR_FILE)
@@ -858,7 +869,7 @@ mod tests {
             file_agent: Some("claude".into()),
             file_host_network: false,
             daemon_enabled: true,
-            bwrap: true,
+            sandbox_available: true,
             listener_up: true,
             logged_in: true,
             mcp_servers: vec!["todoist".into()],
@@ -903,8 +914,8 @@ mod tests {
         let mut p = plan(&f);
         assert_eq!(next_step(&f, &p), Step::ChooseAgent);
         p.agent = "claude".into();
-        assert_eq!(next_step(&f, &p), Step::NeedBwrap);
-        f.bwrap = true;
+        assert_eq!(next_step(&f, &p), Step::NeedSandbox);
+        f.sandbox_available = true;
         assert_eq!(next_step(&f, &p), Step::WriteConfig);
         f.file_agent = Some("claude".into());
         f.daemon_enabled = true;
@@ -1118,7 +1129,7 @@ mod tests {
         let mut host = Fake {
             facts: Facts {
                 dev_channel: true,
-                bwrap: true,
+                sandbox_available: true,
                 agents: vec![claude()],
                 ..Facts::default()
             },
@@ -1182,11 +1193,11 @@ mod tests {
     }
 
     #[test]
-    fn setup_proceeds_after_bwrap_check() {
+    fn setup_proceeds_after_platform_sandbox_check() {
         let host = Fake {
             facts: Facts {
                 dev_channel: true,
-                bwrap: true,
+                sandbox_available: true,
                 agents: vec![claude()],
                 ..Facts::default()
             },
@@ -1201,8 +1212,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_bwrap_blocks_with_an_install_hint() {
-        assert!(!BWRAP_HINT.contains("pasta") && !BWRAP_HINT.contains("passt"));
+    fn missing_platform_sandbox_blocks_with_a_platform_specific_hint() {
         let f = Facts {
             agents: vec![claude()],
             ..Facts::default()
@@ -1211,8 +1221,30 @@ mod tests {
             agent: "claude".into(),
             ..Plan::default()
         };
-        let m = step_menu(&f, &p);
-        assert_eq!(m.title, "Lead: bubblewrap is missing");
+        let m = step_menu_for_platform(&f, &p, "linux");
+        assert_eq!(m.title, "Lead sandbox is unavailable");
+        assert!(m.body().unwrap().contains("bubblewrap"));
+    }
+
+    #[test]
+    fn mac_setup_menu_uses_platform_data_for_both_probe_outcomes() {
+        let mut f = Facts {
+            agents: vec![claude()],
+            ..Facts::default()
+        };
+        let p = Plan {
+            agent: "claude".into(),
+            ..Plan::default()
+        };
+        let missing = step_menu_for_platform(&f, &p, "macos");
+        let body = missing.body().unwrap();
+        assert!(body.contains("sandbox-exec"));
+        assert!(!body.contains("bwrap") && !body.contains("pasta"));
+        f.sandbox_available = true;
+        assert_eq!(
+            step_menu_for_platform(&f, &p, "macos").title,
+            "Write the Lead config?"
+        );
     }
 
     #[test]
