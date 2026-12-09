@@ -110,10 +110,10 @@ fn worktree_diff_memo_key(
 }
 
 fn expanded_attributes_file(repo: &gix::Repository) -> Option<std::path::PathBuf> {
-    match repo.config_snapshot().trusted_path("core.attributesFile") {
-        Ok(path) => path,
-        Err(_) => None,
-    }
+    // An unreadable or invalid value counts as unset, as before.
+    repo.config_snapshot()
+        .trusted_path("core.attributesFile")
+        .unwrap_or_default()
 }
 
 fn worktree_diff_environment(
@@ -349,9 +349,7 @@ fn persistent_filter_sections(repo: &gix::Repository) -> Vec<gix::config::file::
             section.header().subsection_name()?;
             let required = section
                 .value("required")
-                .map(|value| {
-                    gix::config::Boolean::try_from(value.as_ref() as &gix::bstr::BStr)
-                })
+                .map(|value| gix::config::Boolean::try_from(value.as_ref() as &gix::bstr::BStr))
                 .transpose()
                 .is_ok_and(|value| value.unwrap_or_default().into());
             (required && section.value("clean").is_some() && section.value("process").is_some())
@@ -777,41 +775,39 @@ fn tree_to_worktree(repo: &gix::Repository, rev: &str) -> Result<Vec<DiffEntry>>
                 cache.platform_mut(),
             )
         })?;
-        path_operation(rela.as_ref(), "load worktree resource", || {
-            match routed {
-                Some(bytes) => {
-                    let id =
-                        gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, &bytes)?;
-                    let overlay = filter_route::Overlay {
-                        id,
-                        bytes: &bytes,
-                        inner: &repo.objects,
-                    };
-                    let platform = cache.platform_mut();
-                    let saved = platform.filter.roots.new_root.take();
-                    let set_result = platform
-                        .set_resource(
-                            Some(id),
-                            gix::object::tree::EntryKind::Blob,
-                            rela.as_ref(),
-                            gix::diff::blob::ResourceKind::NewOrDestination,
-                            &overlay,
-                        )
-                        .map_err(|error| error.into_error());
-                    platform.filter.roots.new_root = saved;
-                    set_result
-                }
-                None => cache
-                    .platform_mut()
+        path_operation(rela.as_ref(), "load worktree resource", || match routed {
+            Some(bytes) => {
+                let id =
+                    gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, &bytes)?;
+                let overlay = filter_route::Overlay {
+                    id,
+                    bytes: &bytes,
+                    inner: &repo.objects,
+                };
+                let platform = cache.platform_mut();
+                let saved = platform.filter.roots.new_root.take();
+                let set_result = platform
                     .set_resource(
-                        None,
+                        Some(id),
                         gix::object::tree::EntryKind::Blob,
                         rela.as_ref(),
                         gix::diff::blob::ResourceKind::NewOrDestination,
-                        &repo.objects,
+                        &overlay,
                     )
-                    .map_err(|error| error.into_error()),
+                    .map_err(|error| error.into_error());
+                platform.filter.roots.new_root = saved;
+                set_result
             }
+            None => cache
+                .platform_mut()
+                .set_resource(
+                    None,
+                    gix::object::tree::EntryKind::Blob,
+                    rela.as_ref(),
+                    gix::diff::blob::ResourceKind::NewOrDestination,
+                    &repo.objects,
+                )
+                .map_err(|error| error.into_error()),
         })?;
         let prep = path_operation(rela.as_ref(), "prepare diff", || {
             cache
@@ -943,10 +939,10 @@ mod tests {
         repo.out(&["config", "core.attributesFile", configured]);
         let gr = gix::discover(&repo.dir).unwrap();
 
-        let expected = match gr.config_snapshot().trusted_path("core.attributesFile") {
-            Ok(path) => path,
-            Err(_) => None,
-        };
+        let expected = gr
+            .config_snapshot()
+            .trusted_path("core.attributesFile")
+            .unwrap_or_default();
         assert!(expected.is_some(), "gix should resolve %(prefix) here");
         assert_eq!(expanded_attributes_file(&gr), expected);
         assert_ne!(expected, Some(std::path::PathBuf::from(configured)));
@@ -1391,7 +1387,11 @@ mod tests {
 
         let error =
             diff_entries(&repo.dir, "HEAD").expect_err("native diff must reject absent sides");
-        assert!(error.to_string().contains("prepare diff failed for path bytes"));
+        assert!(
+            error
+                .to_string()
+                .contains("prepare diff failed for path bytes")
+        );
         assert_backend_rows_match_cli(&repo, "HEAD");
     }
 
