@@ -256,10 +256,11 @@ impl PtyApp {
 
     fn stop(&mut self) {
         self.child.stop();
-        if let Some(reader) = self.reader.take() {
-            if self.reader_done.load(Ordering::Acquire) && reader.join().is_err() {
-                tracing::warn!("thegn PTY reader panicked");
-            }
+        if let Some(reader) = self.reader.take()
+            && self.reader_done.load(Ordering::Acquire)
+            && reader.join().is_err()
+        {
+            tracing::warn!("thegn PTY reader panicked");
         }
     }
 }
