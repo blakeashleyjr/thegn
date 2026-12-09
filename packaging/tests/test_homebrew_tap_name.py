@@ -42,6 +42,31 @@ class HomebrewTapNameTest(unittest.TestCase):
         self.assertIn(INSTALL, (ROOT / "README.md").read_text())
         self.assertIn(f"<owner>/{TAP_REPO}", (ROOT / ".github/workflows/release.yml").read_text())
 
+    def test_installed_files_match_upgrade_documentation(self):
+        formula = (ROOT / "packaging/homebrew/thegn.rb.tmpl").read_text()
+        installed = set(
+            re.findall(r'^\s*bin\.install\s+"([^"]+)"', formula, re.MULTILINE)
+        )
+        installed.update(
+            re.findall(
+                r'^\s*bin\.install_symlink\s+"[^"]+"\s*=>\s*"([^"]+)"',
+                formula,
+                re.MULTILINE,
+            )
+        )
+
+        docs = (ROOT / "docs/help/upgrading-and-uninstalling.md").read_text()
+        install_list = re.search(
+            r"Homebrew installs (.*?) in\n  its `bin` directory", docs, re.DOTALL
+        )
+        self.assertIsNotNone(
+            install_list, "Homebrew installed files are not listed in the upgrade docs"
+        )
+        documented = set(re.findall(r"`([^`]+)`", install_list.group(1)))
+        self.assertEqual(
+            installed, documented, "Homebrew formula and upgrade docs list different files"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

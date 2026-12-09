@@ -51,10 +51,10 @@ pub struct SystemInfo {
 impl SystemInfo {
     pub fn collect() -> Self {
         SystemInfo {
-            hostname: System::host_name().ok(),
-            kernel: System::kernel_version().ok(),
-            os_name: System::name().ok(),
-            os_version: System::os_version().ok(),
+            hostname: System::host_name().map_or_else(|_| None, Some),
+            kernel: System::kernel_version().map_or_else(|_| None, Some),
+            os_name: System::name().map_or_else(|_| None, Some),
+            os_version: System::os_version().map_or_else(|_| None, Some),
         }
     }
 }
@@ -569,7 +569,7 @@ impl StatsSampler {
                 snap.load_avg = Some((la.one as f32, la.five as f32, la.fifteen as f32));
             }
         }
-        snap.uptime_secs = System::uptime().ok();
+        snap.uptime_secs = System::uptime().map_or_else(|_| None, Some);
 
         // --- Per-process footprint (thegn + the pane daemon) ---
         // Only the specific PIDs are refreshed — sysinfo's cheap targeted path,

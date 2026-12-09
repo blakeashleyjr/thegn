@@ -18,7 +18,9 @@ Pick one channel. Only `git` is required at runtime; a sandbox backend
 See [[sandboxing]] and [[getting-started]].
 
 - **macOS (Apple silicon):** `brew install blakeashleyjr/thegn/thegn`.
-  Homebrew installs `thegn` and the `tg` alias.
+  Homebrew installs `thegn`, `thegn-musl`, and `tg` (a symlink to `thegn`) in
+  its `bin` directory. `thegn-musl` is the executable Linux x86_64 musl bridge
+  helper for Sprites and Vercel sandboxes; it cannot run on macOS itself.
 - **Linux x86_64 release archive:** download the GNU or musl archive, verify it,
   and put `thegn` and `thegn-musl` together on your `PATH`. The commands are
   under [Release archive](#release-archive) below. Use the musl archive on older
@@ -290,7 +292,8 @@ There is no install manifest for a release archive. Delete the `thegn` and
 
 ### Homebrew
 
-Run `brew uninstall thegn`. It removes the binary and the `tg` alias only.
+Run `brew uninstall thegn` to remove `thegn`, `thegn-musl`, and the `tg` alias.
+To remove the tap as well, run `brew untap blakeashleyjr/thegn`.
 
 ### Nix
 

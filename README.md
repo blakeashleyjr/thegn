@@ -410,8 +410,10 @@ inspector, Git UI and GitHub PR/CI fallback; `delta` is not needed because diff
 highlighting is built in. The flake wraps these optional tools onto `PATH`.
 
 **macOS (Apple silicon):** `brew install blakeashleyjr/thegn/thegn`. Homebrew
-does not quarantine its downloads, so this needs no extra step. The
-`aarch64-apple-darwin` release tarball works too, but it is not yet signed or
+installs `thegn`, `thegn-musl`, and the `tg` symlink. `thegn-musl` is a Linux
+x86_64 musl bridge helper for Sprites and Vercel sandboxes; it cannot run on
+macOS itself. Homebrew does not quarantine its downloads, so this needs no extra
+step. The `aarch64-apple-darwin` release tarball works too, but it is not yet signed or
 notarized, so downloads are quarantined by Gatekeeper. To install it manually,
 use `TARGET=aarch64-apple-darwin` in the download commands above and verify
 with `shasum -a 256 -c "$CHECKSUM"`; extract both `thegn` and `thegn-musl`,

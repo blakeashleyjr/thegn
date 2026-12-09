@@ -24,8 +24,10 @@ class Thegn < Formula
   def install
     bin.install "thegn"
     # Linux musl bridge pushed into Sprites/Vercel sandboxes; the host finds it
-    # next to its own executable.
+    # next to its own executable. It is not a macOS executable, but must retain
+    # its executable bit when the host places it in a remote Linux sandbox.
     bin.install "thegn-musl"
+    (bin / "thegn-musl").chmod 0755
     bin.install_symlink "thegn" => "tg"
   end
 
