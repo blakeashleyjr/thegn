@@ -1692,6 +1692,31 @@ fn control_issue_ref(id: &str, account: &str) -> ControlResult<thegn_core::issue
         .map_err(|error| ControlError::InvalidArgument(format!("issues: {error} for {shown_id}")))
 }
 
+fn plugin_issue_namespace(id: &str) -> Option<String> {
+    let rest = id.strip_prefix("plugin:")?;
+    let (plugin, _) = rest.split_once(':')?;
+    Some(format!("plugin:{plugin}"))
+}
+
+fn unavailable_plugin_issue(id: &str) -> ControlError {
+    let shown_id: String = id.chars().take(256).collect();
+    ControlError::FailedPrecondition(format!(
+        "issues: plugin issue provider is unavailable for {shown_id}"
+    ))
+}
+
+fn require_live_plugin_issue(
+    router: &thegn_svc::issue::IssueRouter,
+    id: &str,
+) -> ControlResult<()> {
+    if let Some(namespace) = plugin_issue_namespace(id)
+        && !router.provider_ids().contains(&namespace.as_str())
+    {
+        return Err(unavailable_plugin_issue(id));
+    }
+    Ok(())
+}
+
 /// Preserve typed client errors for router failures while keeping the
 /// existing diagnostic text for internal failures.
 fn issue_router_control_error(
@@ -4431,6 +4456,7 @@ impl ControlApi for DaemonService {
             let shown_id: String = id.chars().take(256).collect();
             let issues_cfg = self.issue_config_for_repo(repo).await?;
             let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
+            require_live_plugin_issue(&router, id)?;
             let result = match account {
                 Some(account) => {
                     let issue_ref = control_issue_ref(id, account)?;
@@ -4452,6 +4478,11 @@ impl ControlApi for DaemonService {
         Box::pin(async move {
             let shown_id: String = id.chars().take(256).collect();
             let issues_cfg = self.issue_config_for_repo(repo).await?;
+            if plugin_issue_namespace(id).is_some() {
+                return Err(ControlError::FailedPrecondition(
+                    "issues.update is not enabled for plugin providers".into(),
+                ));
+            }
             let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
             match account {
                 Some(account) => {
@@ -4474,6 +4505,11 @@ impl ControlApi for DaemonService {
         Box::pin(async move {
             let shown_id: String = id.chars().take(256).collect();
             let issues_cfg = self.issue_config_for_repo(repo).await?;
+            if plugin_issue_namespace(id).is_some() {
+                return Err(ControlError::FailedPrecondition(
+                    "issues.comment is not enabled for plugin providers".into(),
+                ));
+            }
             let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
             match account {
                 Some(account) => {
@@ -4823,8 +4859,16 @@ impl ControlApi for DaemonService {
                         ControlError::Internal(anyhow::anyhow!("worktrees.create: {e}"))
                     })?;
                     let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
+                    require_live_plugin_issue(&router, id)?;
                     let detail = router.get_issue(id).await.map_err(|e| {
-                        ControlError::Internal(anyhow::anyhow!("worktrees.create {id}: {e}"))
+                        match e {
+                            thegn_svc::issue::IssueError::NotConfigured => {
+                                unavailable_plugin_issue(id)
+                            }
+                            error => ControlError::Internal(anyhow::anyhow!(
+                                "worktrees.create {id}: {error}"
+                            )),
+                        }
                     })?;
                     thegn_core::issue::issue_branch_seed(
                         detail.issue.branch_hint.as_deref(),
@@ -7103,10 +7147,19 @@ mod tests {
 
     #[test]
     fn control_issue_ref_preserves_plugin_provider_namespace() {
-        let issue_ref = control_issue_ref("plugin:demo:issue-1", "demo-account").unwrap();
+        let issue_ref = control_issue_ref("plugin:demo:issue-1", "plugin-demo").unwrap();
         assert_eq!(issue_ref.provider, "plugin:demo");
-        assert_eq!(issue_ref.account, "demo-account");
+        assert_eq!(issue_ref.account, "plugin-demo");
         assert_eq!(issue_ref.id, "plugin:demo:issue-1");
+    }
+
+    #[test]
+    fn unavailable_plugin_issue_keeps_default_precondition_error() {
+        assert!(matches!(
+            unavailable_plugin_issue("plugin:missing:issue-1"),
+            ControlError::FailedPrecondition(message)
+                if message.contains("plugin issue provider is unavailable")
+        ));
     }
 
     #[tokio::test]
