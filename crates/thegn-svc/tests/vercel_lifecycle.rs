@@ -1,6 +1,10 @@
 //! Hermetic Vercel Sandbox lifecycle against the shared recorded-response mock.
 
 #[path = "common/vercel_mock_support.rs"]
+#[expect(
+    dead_code,
+    reason = "shared mock support; `sandbox_json` is only used by vercel_mock.rs"
+)]
 mod vercel_mock;
 
 use std::collections::HashMap;
@@ -356,7 +360,8 @@ fn vercel_lifecycle_pull_roundtrips_tar() {
     flate2::read::GzDecoder::new(upload.as_slice())
         .read_to_end(&mut tar)
         .unwrap();
-    assert_eq!(&tar[..9], b"file.txt\0\0");
+    // The ustar name field holds the uploaded relative path, NUL-terminated.
+    assert_eq!(&tar[..16], b"nested/file.txt\0");
     assert_eq!(&tar[257..263], b"ustar\0");
     let requests = mock.requests();
     assert_eq!(
