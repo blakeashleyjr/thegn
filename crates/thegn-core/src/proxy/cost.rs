@@ -215,7 +215,10 @@ impl TariffRevision {
             .join("|");
         let source = source.into();
         let canonical = format!("{effective_at_ms}\n{source}\n{canonical_rates}");
-        let revision = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
+        let revision = format!(
+            "sha256:{}",
+            crate::util::hex_lower(Sha256::digest(canonical.as_bytes()))
+        );
         Self {
             revision,
             effective_at_ms,

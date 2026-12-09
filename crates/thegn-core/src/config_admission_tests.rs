@@ -127,7 +127,7 @@ fn scanner_accepts_literal_quotes_before_multiline_terminators() {
                 crate::config_budget::scan(source.as_bytes()).is_ok(),
                 "{source:?}"
             );
-            let parsed: toml::Value = source.parse().unwrap();
+            let parsed: toml::Value = toml::from_str(&source).unwrap();
             assert_eq!(parsed["x"].as_str().unwrap().len(), 5 + trailing_quotes - 3);
         }
     }
@@ -1294,7 +1294,7 @@ fn only_the_configuration_layers_relax_unknown_keys() {
     assert!(
         !crate::config_validate::validate_schema_value_with_root(
             &row,
-            &schemars::schema_for!(crate::host_config::HostConfig),
+            &crate::schema_compat::RootSchema::for_type::<crate::host_config::HostConfig>(),
         )
         .is_empty()
     );

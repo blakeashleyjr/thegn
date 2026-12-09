@@ -26,7 +26,7 @@ fn wire_schema() -> serde_json::Value {
     // One root object whose properties are the wire types, so a single file
     // pins the whole contract and a type removed from this list is itself a
     // visible diff. Routes are included so path/method changes surface too.
-    let mut generator = schemars::r#gen::SchemaGenerator::default();
+    let mut generator = schemars::generate::SchemaSettings::draft07().into_generator();
     let mut props = serde_json::Map::new();
     macro_rules! add {
         ($($t:ty),* $(,)?) => {$(
@@ -120,7 +120,9 @@ fn wire_schema() -> serde_json::Value {
         "version": "1",
         "routes": routes,
         "types": serde_json::Value::Object(props),
-        "definitions": serde_json::to_value(generator.take_definitions()).unwrap(),
+        // Apply the draft-07 transforms (e.g. tuple `prefixItems` -> `items: [...]`) so the
+        // published document is valid draft-07, as its meta-schema claims.
+        "definitions": serde_json::to_value(generator.take_definitions(true)).unwrap(),
     })
 }
 

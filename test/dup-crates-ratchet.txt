@@ -4,65 +4,74 @@
 # aes/cipher/inout: RustCrypto 0.9/0.5/0.2 generation alongside the older 0.8/0.4/0.1 chain pulled in by a lane dependency; upstream crates have not converged yet.
 # shlex has a 1.3/2.0 split through optional voice-native -> whisper-rs-sys -> bindgen.
 # Regenerate with just ratchet-update.
+# 2026-12-09 dependency refresh (tg/deps-latest): splits left after taking every dependency to its newest
+# release that adds no duplicate. Each remaining one is transitive or a dependabot recommendation:
+#   mach2 0.6/0.7 (cpal vs starship-battery 0.12, dependabot #61); prettyplease 0.2/0.3 and itertools 0.15
+#   (tonic-prost-build vs prost-build 0.14.6, dependabot #64); jiff 0.2/1.x (gix-date vs env_logger and rusty-s3);
+#   nix 0.32 (mac_address 1.2.2 via wezterm-blob-leases); defmt/foldhash/hashbrown/lru/miniz_oxide/object and the
+#   windows-* 0.100/0.101 generation are transitive crates that moved on ahead of their siblings.
 aes 2 0.8.4 0.9.4
 base64 2 0.22.1 0.23.1
 bit-set 2 0.5.3 0.8.0
 bit-vec 2 0.6.3 0.8.0
-bitflags 2 1.3.2 2.13.1
-block-buffer 2 0.10.4 0.12.1
+bitflags 2 1.3.2 2.13.2
+block-buffer 2 0.10.4 0.12.2
 cfg_aliases 2 0.1.1 0.2.2
 cipher 2 0.4.4 0.5.2
-core-foundation 2 0.10.1 0.9.4
-cpufeatures 2 0.2.17 0.3.0
+cpufeatures 2 0.2.17 0.3.1
 crypto-common 2 0.1.7 0.2.2
+defmt 2 0.3.101 1.2.0
 digest 2 0.10.7 0.11.3
 embedded-io 2 0.4.0 0.6.1
 fancy-regex 2 0.11.0 0.16.2
-fixedbitset 2 0.4.2 0.5.7
-getrandom 3 0.2.17 0.3.4 0.4.3
-hashbrown 3 0.14.5 0.16.1 0.17.1
-hmac 2 0.12.1 0.13.0
+fixedbitset 2 0.4.2 0.5.9
+foldhash 2 0.1.5 0.2.0
+getrandom 3 0.2.17 0.3.4 0.4.4
+hashbrown 4 0.14.5 0.15.5 0.16.1 0.17.2
 inout 2 0.1.4 0.2.6
-itertools 3 0.10.5 0.11.0 0.14.0
+itertools 4 0.11.0 0.13.0 0.14.0 0.15.0
+jiff 2 0.2.46 1.1.1
+jiff-core 2 0.1.8 1.1.1
+jiff-static 2 0.2.46 1.1.1
 jni 2 0.21.1 0.22.4
 jni-sys 2 0.3.1 0.4.1
-nix 4 0.26.4 0.28.0 0.29.0 0.31.3
-notify 2 8.2.0 9.0.0-rc.4
-quick-xml 2 0.26.0 0.41.0
-r-efi 2 5.3.0 6.0.0
-rand 3 0.10.2 0.8.7 0.9.5
+lru 2 0.18.5 0.19.2
+mach2 2 0.6.0 0.7.0
+miniz_oxide 2 0.8.9 0.9.1
+nix 5 0.26.4 0.28.0 0.29.0 0.31.4 0.32.0
+object 2 0.39.1 0.40.0
+prettyplease 2 0.2.37 0.3.0
+quick-xml 2 0.26.0 0.42.0
+r-efi 2 5.3.0 7.2.0
+rand 3 0.10.5 0.8.8 0.9.5
 rand_chacha 2 0.3.1 0.9.0
 rand_core 3 0.10.1 0.6.4 0.9.5
-reqwest 2 0.12.28 0.13.4
-serde_spanned 2 0.6.9 1.1.1
-sha2 2 0.10.9 0.11.0
+reqwest 2 0.12.28 0.13.5
+sha2 2 0.10.9 0.11.3
 shlex 2 1.3.0 2.0.1
-signal-hook 2 0.3.18 0.4.4
-socket2 2 0.5.10 0.6.5
+signal-hook 2 0.3.18 0.4.6
 spin 2 0.10.1 0.9.9
-syn 3 1.0.109 2.0.119 3.0.3
-thiserror 2 1.0.69 2.0.20
-thiserror-impl 2 1.0.69 2.0.20
-toml 2 0.8.23 0.9.12+spec-1.1.0
-toml_datetime 3 0.6.11 0.7.5+spec-1.1.0 1.1.1+spec-1.1.0
-toml_edit 2 0.22.27 0.25.13+spec-1.1.0
-unicode-width 2 0.1.14 0.2.2
+syn 3 1.0.109 2.0.119 3.0.10
+thiserror 2 1.0.69 2.0.21
+thiserror-impl 2 1.0.69 2.0.21
+toml 2 0.9.12+spec-1.1.0 1.2.3+spec-1.1.0
+toml_datetime 2 0.7.5+spec-1.1.0 1.1.3+spec-1.1.0
+unicode-width 2 0.1.14 0.2.3
 wasm-streams 2 0.4.2 0.5.0
-webpki-roots 2 0.26.11 1.0.11
-windows 2 0.58.0 0.62.2
-windows-core 2 0.58.0 0.62.2
-windows-implement 2 0.58.0 0.60.2
-windows-interface 2 0.58.0 0.59.3
-windows-result 2 0.2.0 0.4.1
-windows-strings 2 0.1.0 0.5.1
-windows-sys 6 0.45.0 0.48.0 0.52.0 0.59.0 0.60.2 0.61.2
-windows-targets 4 0.42.2 0.48.5 0.52.6 0.53.5
-windows_aarch64_gnullvm 4 0.42.2 0.48.5 0.52.6 0.53.1
-windows_aarch64_msvc 4 0.42.2 0.48.5 0.52.6 0.53.1
-windows_i686_gnu 4 0.42.2 0.48.5 0.52.6 0.53.1
-windows_i686_gnullvm 2 0.52.6 0.53.1
-windows_i686_msvc 4 0.42.2 0.48.5 0.52.6 0.53.1
-windows_x86_64_gnu 4 0.42.2 0.48.5 0.52.6 0.53.1
-windows_x86_64_gnullvm 4 0.42.2 0.48.5 0.52.6 0.53.1
-windows_x86_64_msvc 4 0.42.2 0.48.5 0.52.6 0.53.1
-winnow 2 0.7.15 1.0.4
+webpki-roots 2 0.26.11 1.0.12
+windows-core 2 0.100.0 0.62.2
+windows-implement 2 0.100.0 0.60.2
+windows-interface 2 0.100.0 0.59.3
+windows-link 3 0.100.0 0.101.0 0.2.1
+windows-result 3 0.100.0 0.101.0 0.4.1
+windows-strings 3 0.100.0 0.101.0 0.5.1
+windows-sys 6 0.101.0 0.45.0 0.48.0 0.52.0 0.59.0 0.61.2
+windows-targets 3 0.42.2 0.48.5 0.52.6
+windows_aarch64_gnullvm 3 0.42.2 0.48.5 0.52.6
+windows_aarch64_msvc 3 0.42.2 0.48.5 0.52.6
+windows_i686_gnu 3 0.42.2 0.48.5 0.52.6
+windows_i686_msvc 3 0.42.2 0.48.5 0.52.6
+windows_x86_64_gnu 3 0.42.2 0.48.5 0.52.6
+windows_x86_64_gnullvm 3 0.42.2 0.48.5 0.52.6
+windows_x86_64_msvc 3 0.42.2 0.48.5 0.52.6
+winnow 2 0.7.15 1.0.5

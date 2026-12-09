@@ -175,7 +175,7 @@ fn example_config_documents_every_section_and_key() {
     let root = serde_json::to_value(&schema).expect("schema serializes");
     let empty = serde_json::Map::new();
     let defs = root
-        .get("definitions")
+        .get("$defs")
         .and_then(Value::as_object)
         .unwrap_or(&empty);
 

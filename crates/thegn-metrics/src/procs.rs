@@ -204,7 +204,8 @@ impl ProcSampler {
         ProcSampler {
             // Nothing but processes: this instance never reads cpu/mem/disk
             // globals, which the main sampler already covers.
-            sys: System::new_with_specifics(RefreshKind::nothing()),
+            sys: System::new_with_specifics(RefreshKind::nothing())
+                .expect("initialize sysinfo process sampler"),
             scratch: Vec::new(),
             start_path: String::new(),
             start_buf: Vec::new(),
@@ -233,7 +234,8 @@ impl ProcSampler {
     /// Called when the gate closes, so a monitor the user shut costs exactly
     /// nothing — not a stale few hundred KB of process map.
     pub fn reset(&mut self) {
-        self.sys = System::new_with_specifics(RefreshKind::nothing());
+        self.sys = System::new_with_specifics(RefreshKind::nothing())
+            .expect("reinitialize sysinfo process sampler");
         self.scratch = Vec::new();
         self.start_path = String::new();
         self.start_buf = Vec::new();

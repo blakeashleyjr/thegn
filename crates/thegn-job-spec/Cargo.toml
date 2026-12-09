@@ -11,7 +11,7 @@ description = "Portable job descriptions for Thegn executors"
 workspace = true
 
 [dependencies]
-schemars = "0.8"
+schemars = "1.2"
 anyhow.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true

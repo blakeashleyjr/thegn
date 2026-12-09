@@ -168,7 +168,7 @@ impl SessionWriter {
     pub fn next_request_id(&self) -> Result<u64, SessionFailure> {
         self.0
             .next_request
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| SessionFailure::Closed)
     }
 

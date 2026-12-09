@@ -306,12 +306,17 @@ fn is_digest_hash(hash: &str) -> bool {
 
 // Protobuf field numbers follow build.bazel.remote.execution.v2.
 // Job JSON uses the same hash and size, with a numeric sizeBytes.
-#[derive(Clone, PartialEq, Message, Deserialize)]
+// Schemars 1 follows `Digest`'s `serde(try_from = "WireDigest")`, so the published schema is generated from this
+// type: keep it named `Digest` and carry the same constraints `Digest::try_from` enforces.
+#[derive(Clone, PartialEq, Message, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[schemars(rename = "Digest")]
 struct WireDigest {
     #[prost(string, tag = "1")]
+    #[schemars(regex(pattern = "^[0-9a-f]{64}$"))]
     hash: String,
     #[prost(int64, tag = "2")]
+    #[schemars(range(min = 0))]
     size_bytes: i64,
 }
 

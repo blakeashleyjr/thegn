@@ -257,7 +257,7 @@ fn is_test_attribute(node: Node<'_>, source: &str) -> bool {
 fn collect_test_functions(node: Node<'_>, source: &str, names: &mut Vec<String>) {
     let mut pending_test_attribute = false;
     for index in 0..node.child_count() {
-        let Some(child) = u32::try_from(index).ok().and_then(|index| node.child(index)) else {
+        let Some(child) = node.child(index) else {
             continue;
         };
         if child.kind().contains("comment") {
@@ -272,9 +272,8 @@ fn collect_test_functions(node: Node<'_>, source: &str, names: &mut Vec<String>)
         }
         if child.kind() == "function_item" {
             let has_nested_test_attribute = (0..child.child_count()).any(|nested_index| {
-                u32::try_from(nested_index)
-                    .ok()
-                    .and_then(|nested_index| child.child(nested_index))
+                child
+                    .child(nested_index)
                     .is_some_and(|nested| is_test_attribute(nested, source))
             });
             if (pending_test_attribute || has_nested_test_attribute)

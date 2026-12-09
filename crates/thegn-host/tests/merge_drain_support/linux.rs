@@ -58,7 +58,7 @@ fn digest(path: &Path) -> String {
         }
         hash.update(&buf[..count]);
     }
-    format!("{:x}", hash.finalize())
+    thegn_core::util::hex_lower(hash.finalize())
 }
 
 struct Fixture {
@@ -1971,9 +1971,25 @@ fn race_operator_verbs_are_refused_while_a_drain_holds_the_row() {
     );
 
     let clear = f.cli_failing(&["merge", "clear"]);
-    assert!(clear.stderr.contains("kept rows claimed by an active drain"), "{}", clear.stderr);
-    assert!(clear.stderr.contains("Clear again after the drain finishes"), "{}", clear.stderr);
-    assert!(!clear.stderr.contains(&wt), "clear diagnostic must omit the worktree path: {}", clear.stderr);
+    assert!(
+        clear
+            .stderr
+            .contains("kept rows claimed by an active drain"),
+        "{}",
+        clear.stderr
+    );
+    assert!(
+        clear
+            .stderr
+            .contains("Clear again after the drain finishes"),
+        "{}",
+        clear.stderr
+    );
+    assert!(
+        !clear.stderr.contains(&wt),
+        "clear diagnostic must omit the worktree path: {}",
+        clear.stderr
+    );
     assert_eq!(
         row_state(&f),
         held,

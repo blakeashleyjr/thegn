@@ -245,8 +245,7 @@ fn handle(
             .body
             .len()
             .saturating_add(if reply.incomplete { 1 } else { 0 });
-        writeln!(head, "Content-Length: {length}\r")
-            .expect("writing to String cannot fail");
+        writeln!(head, "Content-Length: {length}\r").expect("writing to String cannot fail");
     }
     head.push_str("Connection: close\r\n\r\n");
     if stream.write_all(head.as_bytes()).is_err()
@@ -602,7 +601,7 @@ async fn a_pinned_attempt_runs_on_a_fresh_sandbox_and_reports_exit_and_digest() 
     assert!(receipt.sandbox_deleted);
     assert_eq!(
         receipt.outputs.get(OUTPUT),
-        Some(&format!("{:x}", Sha256::digest(b"built")))
+        Some(&thegn_core::util::hex_lower(Sha256::digest(b"built")))
     );
     assert!(!receipt.outputs_fenced);
 
@@ -882,7 +881,10 @@ async fn vercel_create_5xx_no_orphan() {
         .as_str()
         .expect("the create request names its sandbox")
         .to_owned();
-    assert!(fs.lock().unwrap().deleted, "the ambiguous create was deleted");
+    assert!(
+        fs.lock().unwrap().deleted,
+        "the ambiguous create was deleted"
+    );
     assert_eq!(mock.count("DELETE", &sandbox), 1);
     assert_eq!(mock.count("POST", "/cmd"), 0);
     let record = store.read(1).unwrap().unwrap();

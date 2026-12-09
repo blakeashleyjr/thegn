@@ -81,7 +81,7 @@ serde_json.workspace = true
 # `config show` round-trips the effective config as TOML; `config schema` emits
 # the JSON schema (schemars pinned to core's version).
 toml.workspace = true
-schemars = "0.8"
+schemars = "1.2"
 # OS keyring for provider tokens (src/secret.rs). keyring 4's v1 compatibility
 # API retains Entry and selects native macOS/Windows stores plus the pure-Rust
 # zbus Secret Service store on Linux. A missing Secret Service falls back to a
@@ -111,14 +111,14 @@ chrono-tz.workspace = true
 ignore.workspace = true
 # Pure-Rust SIMD matcher for in-memory list fuzzing (palette/gitui/workspace picker).
 neo_frizbee.workspace = true
-notify = "=9.0.0-rc.4"
+notify = "=9.0.0"
 reqwest = { version = "0.12", default-features = false, features = [
   "blocking",
   "rustls-tls",
 ] }
 # Optional in-process sampling profiler (the `profiling` feature). flamegraph
 # feature emits an SVG directly; protobuf would add pprof output.
-pprof = { version = "0.14", features = ["flamegraph"], optional = true }
+pprof = { version = "0.15", features = ["flamegraph"], optional = true }
 # The app-tab embedding contract (AppTile, shared theme, the pinned ratatui
 # re-export). The host renders embedded apps' ratatui buffers through
 # `tg_kit::ratatui` and drives `tg_kit::standalone::run` for `thegn plugin preview`.
@@ -134,18 +134,18 @@ rayon.workspace = true
 # identifier from a definition line returned by fff grep.
 regex.workspace = true
 alacritty_terminal = "0.26"
-toml_edit = "0.25.12"
+toml_edit = "0.25.21"
 # Display-width math: chrome layout (CJK/wide/emoji-aware truncation, so a line
 # that measures `w` paints exactly `w` columns) and the compositor border clamp
 # (never advance a wide cell past a pane's content rect into the card border).
 unicode-width = "0.2"
 # Match the grapheme boundaries used by the existing termwiz Surface renderer.
-finl_unicode = "1.4"
+finl_unicode = "1.5"
 unicode-normalization = "0.1"
-sha2 = "0.10"
+sha2 = "0.11"
 tempfile.workspace = true
 same-file.workspace = true
-base64 = "0.22"
+base64 = "0.23"
 rusqlite.workspace = true
 # Serve mode mounts the control-plane gRPC service into the TCP axum router.
 tonic.workspace = true

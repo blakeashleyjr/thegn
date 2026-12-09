@@ -253,7 +253,7 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     if pending
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
             (count < cap).then_some(count + 1)
         })
         .is_err()

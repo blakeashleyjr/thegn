@@ -34,7 +34,7 @@ starship-battery.workspace = true
 # symbols are resolved at runtime so their removal degrades to "no thermals"
 # instead of a binary that will not launch.
 [target.'cfg(target_os = "macos")'.dependencies]
-core-foundation = "0.9"
+core-foundation = "0.10"
 libc.workspace = true
 
 [dev-dependencies]

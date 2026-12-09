@@ -48,7 +48,7 @@ impl ProcBackend {
             native,
             request,
             Instant::now(),
-            sysinfo::System::uptime(),
+            sysinfo::System::uptime().unwrap_or_default(),
             primed,
         );
         Some(snapshot)
