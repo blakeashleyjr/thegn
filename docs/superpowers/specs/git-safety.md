@@ -54,15 +54,17 @@ this with a grep guardrail.
    so the wrapped script `unset`s them before the shell/agent runs (bwrap/systemd
    inherit the host env; OCI already passes only a whitelist).
 6. **Cross-process git lock** — `try_lock_git_mutations{,_within}` and
-   `begin_git_mutation(worktree, wait)` take a bounded, fallible lock on the
-   canonical Git common directory. The lock is advisory, released on Drop or
-   process death, and required local mutations fail closed when acquisition or
-   repository identity validation fails. `begin_git_mutation` is reentrant on
-   the owning thread so nested helpers share the outer transaction. Local svc
-   write runners and worktree lifecycle helpers use this lock; remote writes
-   are refused until an authority-side transaction with generation verification
-   is available. Ordinary Git processes do not honor this advisory lock, so
-   ref compare-and-swap and operation-specific identity checks remain necessary.
+   `begin_git_mutation(worktree, wait)` take a fallible lock on the Git common
+   directory. `try_lock_git_mutations` uses blocking `File::lock` on Unix;
+   `try_lock_git_mutations_within` and `begin_git_mutation` bound contention
+   waits. The lock is advisory, released on Drop or process death, and required
+   local mutations fail closed when acquisition or repository identity
+   validation fails. `begin_git_mutation` is reentrant on the owning thread so
+   nested helpers share the outer transaction. Local svc write runners and
+   worktree lifecycle helpers use this lock; remote writes are refused until an
+   authority-side transaction with generation verification is available.
+   Ordinary Git processes do not honor this advisory lock, so ref
+   compare-and-swap and operation-specific identity checks remain necessary.
 
 ## Integration transaction
 
@@ -70,18 +72,20 @@ The selected-fold entrypoint in `thegn-host/src/integrate_persistence.rs`
 acquires the repository transaction before pre-fold observations and keeps it
 through candidate snapshotting, gate worktree preparation/execution/cleanup,
 source and target revalidation, ref compare-and-swap publication, target
-checkout resync, and queue projection. Cancellation and lock timeout abort
-before the selected fold starts. Nested local mutation helpers reuse the held
-transaction.
+checkout resync, and queue projection. The single-branch landing path used by
+`thegn land` and queue drain also acquires the transaction before local plan
+reads and holds it through gate work, publication, cleanup, and resync.
+Cancellation and lock timeout abort before fold work starts. Nested local
+mutation helpers reuse the held transaction.
 
 Gate preparation does not run repository-wide `git worktree prune` or force
-recreate a stale registration. It creates or updates the isolated gate
-worktree, and removes its checkout and registration during cleanup, while the
-selected-fold transaction is held. A stale or unverifiable registration is
-preserved for repair. The transaction coordinates Thegn processes; ordinary
-Git still cannot honor it. The ref compare-and-swap fences target/source ref
-movement, but it does not prove preservation against every concurrent index,
-worktree, sequencer, or scratch-state mutation.
+recreate a stale registration. A temporary gate worktree and its registration
+are removed during cleanup. A reused gate worktree intentionally survives
+`Workspace::cleanup`; a stale or unverifiable registration is preserved for
+repair. The transaction coordinates Thegn processes; ordinary Git still
+cannot honor it. The ref compare-and-swap fences target/source ref movement,
+but it does not prove preservation against every concurrent index, worktree,
+sequencer, or scratch-state mutation.
 
 The transaction begins after callers discover and select candidates (and, for
 the CLI, after confirmation). Selected identities are revalidated before dirty

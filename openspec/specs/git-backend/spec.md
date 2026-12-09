@@ -135,8 +135,30 @@ Integration candidate selection may happen before confirmation, but after a
 selected fold starts, one common-directory transaction SHALL span pre-fold
 observations, candidate snapshotting, gate worktree preparation and execution,
 source and target validation, compare-and-swap publication, checkout resync,
-and queue projection. Git ref compare-and-swap remains necessary because
-ordinary Git processes do not honor the thegn advisory lock.
+and queue projection. The single-branch landing path used by `thegn land` and
+queue drain SHALL acquire the same transaction before its local plan reads and
+hold it through gate preparation, execution, cleanup, publication, and target
+resync. Git ref compare-and-swap remains necessary because ordinary Git
+processes do not honor the thegn advisory lock.
+
+The transaction key SHALL identify the verified Git common directory used by
+the operation. If checkout or Git control-path identity changes during
+acquisition or before mutation, the operation SHALL fail closed. Confirmation
+for a selected fold SHALL cover the target ref and base OID, ordered source
+tips, applicable queue authorization generation, and the exact dirty state
+authorized for snapshots. The confirmed plan SHALL be revalidated under the
+transaction before any snapshot; a changed generation requires fresh
+confirmation. Cancellation observed when acquisition completes SHALL abort
+before observations or snapshot mutation.
+
+Recovery SHALL preserve selected worktrees' refs, index, worktree, stash, and
+sequencer state when a snapshot, gate preparation, publication, or resync step
+fails. Cleanup SHALL be identity-checked; if safe cleanup cannot be verified,
+the operation SHALL retain recovery details and leave the affected registration
+or state available for repair. Checkout resync SHALL proceed only while its
+checkout identity, symbolic HEAD, target tip, index, and sequencer fence still
+match the state authorized for resync; otherwise it SHALL leave the checkout
+untouched.
 
 #### Scenario: Two writers serialize
 
@@ -152,6 +174,33 @@ ordinary Git processes do not honor the thegn advisory lock.
   held through gate preparation/execution/cleanup, ref publication, checkout
   resync, and queue projection
 - **AND** a lock or identity failure refuses the fold before it mutates Git
+
+#### Scenario: Single-branch landing serializes with a selected fold
+
+- **WHEN** a land or queue-drain process starts while another Thegn process
+  holds the repository transaction
+- **THEN** it cannot begin gate preparation, publication, or checkout resync
+  until that transaction is released
+
+#### Scenario: Confirmation generation changes while waiting for the lock
+
+- **WHEN** the target base, queue authorization, source tips, or authorized
+  dirty snapshot state changes after confirmation and before transaction
+  acquisition
+- **THEN** no snapshot is created and the caller must obtain fresh confirmation
+
+#### Scenario: Cancellation arrives during transaction acquisition
+
+- **WHEN** cancellation is requested while acquisition waits for another
+  holder
+- **THEN** successful acquisition is released without observations, snapshots,
+  or gate mutations
+
+#### Scenario: Resync checkout fence changes after publication
+
+- **WHEN** the checkout identity, symbolic HEAD, target tip, index, or
+  sequencer state changes after publication and before resync
+- **THEN** automatic resync leaves the checkout and index untouched
 
 #### Scenario: Reads are not blocked
 

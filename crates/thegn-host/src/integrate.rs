@@ -3060,6 +3060,11 @@ fn attempt_land_admitted(
     expected_tip: Option<&str>,
     trusted_base: Option<&str>,
 ) -> Result<AttemptOutcome> {
+    // Both `thegn land` and queue drain enter this shared path. Acquire before
+    // target/source observations, gate preparation, cleanup, publication, and
+    // checkout resync so they serialize with selected folds as one operation.
+    let _mutation = persistence::acquire_selected_fold_mutation(repo_root)
+        .context("could not acquire repository mutation transaction for landing")?;
     let (loc, history) = CanonicalHistory::worktree_loc(repo_root)?;
     // A target-store observation is not proof about a remote/provider source.
     let source_history = history.local_child(branch_loc)?;
