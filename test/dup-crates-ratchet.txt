@@ -3,6 +3,8 @@
 # Shrink-only: add an entry only with a reason in the THE-196 follow-up.
 # aes/cipher/inout: RustCrypto 0.9/0.5/0.2 generation alongside the older 0.8/0.4/0.1 chain pulled in by a lane dependency; upstream crates have not converged yet.
 # shlex has a 1.3/2.0 split through optional voice-native -> whisper-rs-sys -> bindgen.
+# gix 0.91 (tg/gix-091): parking_lot 0.13 / lock_api 0.5 / parking_lot_core 0.10 / redox_syscall split from
+#   crossterm, alacritty_terminal, tokei and dashmap, still on parking_lot 0.12; winreg 0.56 (gix-path) vs 0.10 (portable-pty).
 # Regenerate with just ratchet-update.
 # 2026-12-09 dependency refresh (tg/deps-latest): splits left after taking every dependency to its newest
 # release that adds no duplicate. Each remaining one is transitive or a dependabot recommendation:
@@ -30,22 +32,23 @@ getrandom 3 0.2.17 0.3.4 0.4.4
 hashbrown 4 0.14.5 0.15.5 0.16.1 0.17.2
 inout 2 0.1.4 0.2.6
 itertools 4 0.11.0 0.13.0 0.14.0 0.15.0
-jiff 2 0.2.46 1.1.1
-jiff-core 2 0.1.8 1.1.1
-jiff-static 2 0.2.46 1.1.1
 jni 2 0.21.1 0.22.4
 jni-sys 2 0.3.1 0.4.1
+lock_api 2 0.4.14 0.5.0
 lru 2 0.18.5 0.19.2
 mach2 2 0.6.0 0.7.0
 miniz_oxide 2 0.8.9 0.9.1
 nix 5 0.26.4 0.28.0 0.29.0 0.31.4 0.32.0
 object 2 0.39.1 0.40.0
+parking_lot 2 0.12.5 0.13.0
+parking_lot_core 2 0.10.0 0.9.12
 prettyplease 2 0.2.37 0.3.0
 quick-xml 2 0.26.0 0.42.0
 r-efi 2 5.3.0 7.2.0
 rand 3 0.10.5 0.8.8 0.9.5
 rand_chacha 2 0.3.1 0.9.0
 rand_core 3 0.10.1 0.6.4 0.9.5
+redox_syscall 2 0.5.18 0.9.5
 reqwest 2 0.12.28 0.13.5
 sha2 2 0.10.9 0.11.3
 shlex 2 1.3.0 2.0.1
@@ -75,3 +78,4 @@ windows_x86_64_gnu 3 0.42.2 0.48.5 0.52.6
 windows_x86_64_gnullvm 3 0.42.2 0.48.5 0.52.6
 windows_x86_64_msvc 3 0.42.2 0.48.5 0.52.6
 winnow 2 0.7.15 1.0.5
+winreg 2 0.10.1 0.56.0
