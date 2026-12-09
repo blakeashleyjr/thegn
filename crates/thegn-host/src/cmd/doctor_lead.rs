@@ -1015,7 +1015,12 @@ mod tests {
         );
         assert!(check.text.contains("sandbox-exec"));
         assert!(!check.text.contains("bwrap") && !check.text.contains("pasta"));
-        assert!(check.fix.is_some_and(|fix| fix.contains("sandbox-exec")));
+        assert!(
+            check
+                .fix
+                .as_ref()
+                .is_some_and(|fix| fix.contains("sandbox-exec"))
+        );
         let text = lines(&LeadReadiness {
             checks: vec![check],
             unconfigured: false,

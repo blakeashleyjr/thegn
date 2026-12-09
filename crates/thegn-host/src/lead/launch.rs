@@ -185,6 +185,7 @@ fn revoke_mcp_token(cfg: &Config, caller: &str) {
     }
 }
 
+#[cfg(test)]
 fn no_revoke_mcp(_: &Config, _: &str) {}
 
 fn env_home() -> Option<PathBuf> {
