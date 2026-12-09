@@ -822,28 +822,6 @@ impl Control for GrpcControl {
         Ok(Response::new(proto::CalendarClocksReply { clocks_json }))
     }
 
-    async fn calendar_ingest(
-        &self,
-        req: Request<proto::CalendarIngestRequest>,
-    ) -> Result<Response<proto::CalendarIngestReply>, Status> {
-        self.authed(&req, Verb::CalendarIngest)?;
-        let r = req.into_inner();
-        let events: Vec<thegn_core::calendar::CalEvent> = serde_json::from_str(&r.events_json)
-            .map_err(|_| {
-                Status::invalid_argument(
-                    "events_json is invalid; check the event fields and retry",
-                )
-            })?;
-        let stored = self
-            .api
-            .calendar_ingest(&r.account, events)
-            .await
-            .map_err(Status::from)?;
-        Ok(Response::new(proto::CalendarIngestReply {
-            stored: stored as u64,
-        }))
-    }
-
     type EventsStream = EventStream;
 
     async fn events(
@@ -1371,7 +1349,6 @@ pub const GRPC_CAPS: &[&str] = &[
     "merge.clear",
     "calendar.events",
     "calendar.clocks",
-    "calendar.ingest",
     "events.subscribe",
     "leases.list",
     "me",

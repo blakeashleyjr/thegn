@@ -16,7 +16,7 @@ use thegn_svc::control::*;
 // Named explicitly rather than glob-imported so a collision with an existing
 // wire type is a compile error here instead of silently shadowing one.
 use thegn_svc::control::http::{
-    AgentSessionsQuery, AttachQuery, CalendarIngestBody, CalendarQuery, CommentBody, CommitBody,
+    AgentSessionsQuery, AttachQuery, CalendarQuery, CommentBody, CommitBody,
     DetachBody, DispatchStatusBody, DispatchesQuery, EventsQuery, InputBody, IssueBody,
     IssueRepoQuery, IssuesQuery, MergeBody, OpenWorktreeBody, PairBody, ResizeBody,
     SessionSearchQuery, SplitBody, StageBody, WaitBody, WorktreeQuery,
@@ -101,7 +101,6 @@ fn wire_schema() -> serde_json::Value {
         CommitBody,
         MergeBody,
         CalendarQuery,
-        CalendarIngestBody,
         AgentSessionsQuery,
         EventsQuery,
         AttachQuery,

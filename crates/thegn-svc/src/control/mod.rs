@@ -1550,22 +1550,6 @@ pub trait ControlApi: Send + Sync + 'static {
         Box::pin(async { Err(ControlError::Unimplemented("calendar is not configured")) })
     }
 
-    /// Push events into one source's cache. Returns how many were stored.
-    ///
-    /// This is *ingest*, not a write to an upstream provider — thegn stays
-    /// read-only towards those.
-    fn calendar_ingest<'a>(
-        &'a self,
-        _account: &'a str,
-        _events: Vec<thegn_core::calendar::CalEvent>,
-    ) -> BoxFuture<'a, ControlResult<usize>> {
-        Box::pin(async {
-            Err(ControlError::Unimplemented(
-                "calendar ingest is not enabled",
-            ))
-        })
-    }
-
     /// Cached PR status, one row per worktree with a `pr_cache` entry (the
     /// `pr.status` verb). A cache read — the forge is the source of truth;
     /// each row's `fetched_at` carries its staleness.

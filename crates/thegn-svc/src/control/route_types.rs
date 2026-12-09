@@ -167,7 +167,6 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
         "{events, skipped_rows, incomplete}",
     ),
     ("calendar.clocks", "—", "{clocks}"),
-    ("calendar.ingest", "CalendarIngestBody", "{stored}"),
     ("pairings.list", "—", "{pairings}"),
     (
         "pairings.issue",

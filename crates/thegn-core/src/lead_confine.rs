@@ -164,7 +164,6 @@ pub fn rule(verb: Verb) -> Rule {
         // argv, env, hook or free path.
         Verb::KillSession
         | Verb::RecordSession
-        | Verb::CalendarIngest
         | Verb::NotifyPush
         | Verb::McpProxyReload
         | Verb::ProjectCreate
@@ -591,7 +590,6 @@ mod tests {
         (Verb::MergeClear, Allow),
         (Verb::CalendarEvents, Allow),
         (Verb::CalendarClocks, Allow),
-        (Verb::CalendarIngest, Allow),
         (Verb::Events, Allow),
         (Verb::LeaseStatus, Allow),
         (Verb::Me, Allow),

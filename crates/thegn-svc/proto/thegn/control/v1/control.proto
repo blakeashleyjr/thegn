@@ -40,11 +40,10 @@ service Control {
   rpc MergeList(MergeListRequest) returns (MergeListReply);
   rpc MergeAdd(MergeAddRequest) returns (MergeAddReply);
   rpc MergeClear(MergeClearRequest) returns (MergeClearReply);
-  // Calendar: events/clocks/ingest. CalEvent is a rich recurrence-bearing
-  // serde type, so it rides as JSON (the same payload the HTTP surface returns).
+  // Calendar reads. CalEvent is a rich recurrence-bearing serde type, so it
+  // rides as JSON (the same payload the HTTP surface returns).
   rpc CalendarEvents(CalendarEventsRequest) returns (CalendarEventsReply);
   rpc CalendarClocks(CalendarClocksRequest) returns (CalendarClocksReply);
-  rpc CalendarIngest(CalendarIngestRequest) returns (CalendarIngestReply);
   // The broadcast feed: activity, lease, pairing, session-list events.
   rpc Events(EventsRequest) returns (stream Event);
   rpc LeaseStatus(LeaseStatusRequest) returns (LeaseStatusReply);
@@ -238,12 +237,6 @@ message CalendarEventsReply {
 }
 message CalendarClocksRequest {}
 message CalendarClocksReply { string clocks_json = 1; }  // JSON value
-message CalendarIngestRequest {
-  string account = 1;
-  string events_json = 2;    // JSON array of CalEvent
-}
-message CalendarIngestReply { uint64 stored = 1; }
-
 message PreviewFetchRequest {
   string url = 1;
   string worktree = 2;        // empty = none

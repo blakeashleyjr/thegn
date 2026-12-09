@@ -430,27 +430,6 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
         args: &[],
     },
     StateToolSpec {
-        cap: "calendar.ingest",
-        description: "Push events into a calendar source's cache. Each event requires `uid`, \
-                      `title`, `start`, and `end`; it accepts the CalEvent fields from the \
-                      calendar plugin API. Write-scoped (`--scopes write`); requires a running \
-                      daemon.",
-        args: &[
-            ArgSpec {
-                name: "account",
-                kind: ArgKind::String,
-                required: true,
-                description: "Calendar source account id",
-            },
-            ArgSpec {
-                name: "events",
-                kind: ArgKind::ObjectArray,
-                required: true,
-                description: "CalEvent objects with required uid, title, start, and end fields",
-            },
-        ],
-    },
-    StateToolSpec {
         cap: "issues.list",
         description: "List tracker issues matching optional status, project, query, and \
                       limit filters. Read-only; requires a running daemon.",
@@ -1546,7 +1525,6 @@ pub const MCP_STATE_CAPS: &[&str] = &[
     "ci.logs",
     "calendar.events",
     "calendar.clocks",
-    "calendar.ingest",
     "issues.list",
     "issues.get",
     "issues.update",
@@ -1855,11 +1833,6 @@ fn validate_semantics(cap: &str, args: &Value) -> Result<(), String> {
                 return Err("`scope` must be `worktree` or `workspace`".into());
             }
         }
-        "calendar.ingest" => {
-            let events = args.get("events").cloned().ok_or("missing `events`")?;
-            serde_json::from_value::<Vec<crate::calendar::CalEvent>>(events)
-                .map_err(|error| format!("`events` contains an invalid calendar event: {error}"))?;
-        }
         "issues.update" => {
             if !non_empty("id") {
                 return Err("`id` must be a non-empty string".into());
@@ -1937,15 +1910,6 @@ pub fn redact_for_audit(cap: &str, args: &Value) -> Value {
     };
     let mut out = obj.clone();
     match cap {
-        "calendar.ingest" => {
-            let digest = out
-                .get("events")
-                .filter(|v| v.is_array())
-                .map(|v| text_digest(&v.to_string()));
-            if let Some(digest) = digest {
-                out.insert("events".to_string(), json!(digest));
-            }
-        }
         "sessions.input" => {
             for key in ["text", "bytes_b64"] {
                 if let Some(v) = out.get(key).and_then(Value::as_str) {
@@ -2173,59 +2137,6 @@ mod tests {
             .unwrap()
             .is_ok()
         );
-    }
-
-    #[test]
-    fn calendar_ingest_is_write_scoped_with_account_path_and_event_objects() {
-        assert_eq!(scope_of(lookup("calendar.ingest").unwrap()), Scope::Write);
-        let r = StateRouter::new(vec!["calendar.ingest"], |cap, args| {
-            Ok(json!({ "cap": cap, "args": args }))
-        });
-        let entries = r.tool_entries();
-        let entry = &entries[0];
-        assert_eq!(entry["name"], "calendar_ingest");
-        assert_eq!(
-            entry["inputSchema"]["required"],
-            json!(["account", "events"])
-        );
-        assert_eq!(
-            entry["inputSchema"]["properties"]["events"]["items"]["type"],
-            "object"
-        );
-        assert!(
-            r.call(
-                "calendar_ingest",
-                &json!({
-                    "account": "calendar-account",
-                    "events": [{
-                        "uid": "event-1",
-                        "title": "Planning",
-                        "start": {
-                            "kind": "instant",
-                            "at": "2026-11-30T09:00:00Z"
-                        },
-                        "end": {
-                            "kind": "instant",
-                            "at": "2026-11-30T09:30:00Z"
-                        }
-                    }]
-                })
-            )
-            .unwrap()
-            .is_ok()
-        );
-        let (code, message) = r
-            .call(
-                "calendar_ingest",
-                &json!({
-                    "account": "calendar-account",
-                    "events": [{ "title": "missing required fields" }]
-                }),
-            )
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(code, -32602);
-        assert!(message.contains("events"), "{message}");
     }
 
     #[test]
@@ -3099,22 +3010,6 @@ mod tests {
     }
 
     #[test]
-    fn redact_for_audit_hides_calendar_event_payloads() {
-        let args = json!({
-            "account": "team-calendar",
-            "events": [{
-                "uid": "event-1",
-                "title": "Private meeting",
-                "description": "Sensitive notes"
-            }]
-        });
-        let redacted = redact_for_audit("calendar.ingest", &args);
-        assert_eq!(redacted["account"], "team-calendar");
-        assert!(redacted["events"].as_str().unwrap().contains("sha256:"));
-        assert!(redacted.to_string().find("Sensitive notes").is_none());
-    }
-
-    #[test]
     fn tool_entries_string_array_declares_items() {
         let r = StateRouter::new(vec!["sessions.open"], |_, _| Ok(json!(null)));
         let entries = r.tool_entries();
@@ -3303,7 +3198,6 @@ mod tests {
             "automations.enable",
             "approvals.request",
             "automations.pause",
-            "calendar.ingest",
         ];
         // Folder assignment is a repo-local worktree metadata mutation: Git.
         let git = [

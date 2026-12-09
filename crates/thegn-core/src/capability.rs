@@ -436,12 +436,6 @@ pub const CATALOG: &[HostCapability] = &[
         "Resolved world clocks",
     ),
     cap(
-        "calendar.ingest",
-        Verb::CalendarIngest,
-        SurfaceSet::ALL,
-        "Push events into a calendar source's own cache",
-    ),
-    cap(
         "notify.push",
         Verb::NotifyPush,
         SurfaceSet::ALL,
