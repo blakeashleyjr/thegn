@@ -1,11 +1,34 @@
 //! `thegn issue tracker get|update|comment` (THE-324 slice e): exact-account tracker issue verbs.
 
-use thegn_core::issue::{Issue, IssueDetail, IssuePatch, IssuePriority, IssueRef, IssueStatus};
+use thegn_core::issue::{
+    Issue, IssueDetail, IssueDraft, IssuePatch, IssuePriority, IssueRef, IssueStatus,
+};
 use thegn_core::{msg, outln};
 use thegn_svc::issue::{IssueError, IssueRouter};
 
 #[derive(clap::Subcommand, Clone)]
 pub enum TrackerAction {
+    /// Create a Linear issue through the configured tracker account.
+    Create {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        body_file: std::path::PathBuf,
+        #[arg(long)]
+        parent: Option<String>,
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        #[arg(long, value_parser = ["urgent", "high", "medium", "low", "none"])]
+        priority: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Show a tracker issue with its comments (exact account).
     Get {
         /// Tracker issue id as `issue list --json` prints it: `<provider>:<key>`.
@@ -54,6 +77,7 @@ pub(crate) enum Op {
 
 /// What the router answered.
 pub(crate) enum Outcome {
+    Created(Issue),
     Detail(IssueDetail),
     Updated(Issue),
     Commented(IssueRef),
@@ -205,6 +229,12 @@ pub(crate) fn render_text(outcome: &Outcome) -> Vec<String> {
             }
             lines
         }
+        Outcome::Created(issue) => vec![format!(
+            "Created {} {} ({})",
+            safe(&issue.number),
+            safe(&issue.title),
+            safe(&issue.url)
+        )],
         Outcome::Updated(issue) => vec![format!(
             "Updated {} {} [{}]",
             safe(&issue.number),
@@ -224,77 +254,152 @@ pub fn run(
     action: TrackerAction,
     config_path: &std::path::Path,
 ) -> anyhow::Result<()> {
-    let (op, verb, json) = match action {
-        TrackerAction::Get { id, account, json } => (
-            Op::Get(
-                tracker_ref(&id, &account)
-                    .unwrap_or_else(|error| msg::die(&format!("issue tracker: {error}"))),
-            ),
-            "get",
-            json,
-        ),
-        TrackerAction::Update {
-            id,
-            account,
-            status,
-            title,
-            priority,
-            assign_me,
-            unassign_me,
-            json,
-        } => (
-            Op::Update(
-                tracker_ref(&id, &account)
-                    .unwrap_or_else(|error| msg::die(&format!("issue tracker: {error}"))),
-                build_patch(
-                    status.as_deref(),
-                    title,
-                    priority.as_deref(),
-                    assign_me,
-                    unassign_me,
-                )
-                .unwrap_or_else(|error| msg::die(&format!("issue tracker: {error}"))),
-            ),
-            "update",
-            json,
-        ),
-        TrackerAction::Comment { id, account, body } => {
-            if body.trim().is_empty() {
-                msg::die("issue tracker: the comment body may not be empty");
-            }
-            (
-                Op::Comment(
-                    tracker_ref(&id, &account)
-                        .unwrap_or_else(|error| msg::die(&format!("issue tracker: {error}"))),
-                    body,
-                ),
-                "comment",
-                false,
-            )
+    if let TrackerAction::Create {
+        title,
+        body_file,
+        parent,
+        labels,
+        priority,
+        project,
+        account,
+        dry_run,
+        json,
+    } = action
+    {
+        let body = std::fs::read_to_string(&body_file)?;
+        const MAX_ISSUE_BODY_BYTES: usize = 64 * 1024;
+        if body.len() > MAX_ISSUE_BODY_BYTES {
+            msg::die("issue tracker create failed: body exceeds 65536 bytes");
         }
-    };
-    let router = super::issue::tracker_router(cfg, std::env::current_dir().ok().as_deref());
-    if !router.is_configured() {
-        msg::die(&super::issue::no_tracker_message(
-            &super::issue::skipped_plugin_issue_providers(
-                cfg,
-                config_path.parent().unwrap_or(std::path::Path::new("")),
-            ),
-        ));
-    }
-    let runtime = tokio::runtime::Runtime::new()?;
-    match runtime.block_on(execute(&router, op)) {
-        Ok(outcome) => match (&outcome, json) {
-            (Outcome::Detail(detail), true) => super::emit_json(detail),
-            (Outcome::Updated(issue), true) => super::emit_json(issue),
-            _ => {
-                for line in render_text(&outcome) {
+        let body = body
+            .chars()
+            .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\r' | '\t'))
+            .collect::<String>();
+        if title.trim().is_empty() {
+            msg::die("issue tracker create failed: title may not be empty");
+        }
+        let priority = priority
+            .as_deref()
+            .map(parse_priority)
+            .unwrap_or(IssuePriority::None);
+        let draft = IssueDraft {
+            title: title.trim().to_string(),
+            body: Some(body),
+            priority,
+            project_id: project,
+            parent_id: parent,
+            labels,
+        };
+        let target = thegn_svc::issue::CreateTarget {
+            provider: "linear".into(),
+            account,
+        };
+        if dry_run {
+            let payload = serde_json::json!({
+                "provider": target.provider,
+                "account": target.account,
+                "draft": draft
+            });
+            super::emit_json(&payload)?;
+            return Ok(());
+        }
+        let router = super::issue::tracker_router(cfg, std::env::current_dir().ok().as_deref());
+        let runtime = tokio::runtime::Runtime::new()?;
+        match runtime.block_on(router.create_issue_on(&target, &draft)) {
+            Ok(issue) if json => super::emit_json(&issue),
+            Ok(issue) => {
+                for line in render_text(&Outcome::Created(issue)) {
                     outln!("{line}");
                 }
                 Ok(())
             }
-        },
-        Err(error) => msg::die(&format!("issue tracker {verb} failed: {error}")),
+            Err(error) => msg::die(&format!("issue tracker create failed: {error}")),
+        }
+    } else {
+        let (op, verb, json) = match action {
+            TrackerAction::Get { id, account, json } => (
+                Op::Get(
+                    tracker_ref(&id, &account)
+                        .unwrap_or_else(|error| msg::die(&format!("issue tracker: {error}"))),
+                ),
+                "get",
+                json,
+            ),
+            TrackerAction::Update {
+                id,
+                account,
+                status,
+                title,
+                priority,
+                assign_me,
+                unassign_me,
+                json,
+            } => (
+                Op::Update(
+                    tracker_ref(&id, &account)
+                        .unwrap_or_else(|error| msg::die(&format!("issue tracker: {error}"))),
+                    build_patch(
+                        status.as_deref(),
+                        title,
+                        priority.as_deref(),
+                        assign_me,
+                        unassign_me,
+                    )
+                    .unwrap_or_else(|error| msg::die(&format!("issue tracker: {error}"))),
+                ),
+                "update",
+                json,
+            ),
+            TrackerAction::Comment { id, account, body } => {
+                if body.trim().is_empty() {
+                    msg::die("issue tracker: the comment body may not be empty");
+                }
+                (
+                    Op::Comment(
+                        tracker_ref(&id, &account)
+                            .unwrap_or_else(|error| msg::die(&format!("issue tracker: {error}"))),
+                        body,
+                    ),
+                    "comment",
+                    false,
+                )
+            }
+            TrackerAction::Create { .. } => unreachable!(),
+        };
+        let router = super::issue::tracker_router(cfg, std::env::current_dir().ok().as_deref());
+        if !router.is_configured() {
+            msg::die(&super::issue::no_tracker_message(
+                &super::issue::skipped_plugin_issue_providers(
+                    cfg,
+                    config_path.parent().unwrap_or(std::path::Path::new("")),
+                ),
+            ));
+        }
+        let runtime = tokio::runtime::Runtime::new()?;
+        match runtime.block_on(execute(&router, op)) {
+            Ok(outcome) => match (&outcome, json) {
+                (Outcome::Created(issue), true) => super::emit_json(issue),
+                (Outcome::Detail(detail), true) => super::emit_json(detail),
+                (Outcome::Updated(issue), true) => super::emit_json(issue),
+                _ => {
+                    for line in render_text(&outcome) {
+                        outln!("{line}");
+                    }
+                    Ok(())
+                }
+            },
+            Err(error) => msg::die(&format!("issue tracker {verb} failed: {error}")),
+        }
+    }
+}
+
+fn parse_priority(value: &str) -> IssuePriority {
+    match value {
+        "urgent" => IssuePriority::Urgent,
+        "high" => IssuePriority::High,
+        "medium" => IssuePriority::Medium,
+        "low" => IssuePriority::Low,
+        _ => IssuePriority::None,
     }
 }
 
@@ -534,6 +639,40 @@ mod tests {
             Wrapper::try_parse_from(["w", "comment", "linear:THE-1", "--account", "work", "hi"])
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn tracker_create_parses_parent_labels_and_dry_run() {
+        let parsed = Wrapper::try_parse_from([
+            "w",
+            "create",
+            "--title",
+            "Follow up",
+            "--body-file",
+            "body.md",
+            "--parent",
+            "linear:THE-1",
+            "--label",
+            "bug",
+            "--label",
+            "urgent-work",
+            "--priority",
+            "high",
+            "--project",
+            "project-id",
+            "--account",
+            "work",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.action,
+            TrackerAction::Create {
+                labels,
+                dry_run: true,
+                ..
+            } if labels == vec!["bug".to_string(), "urgent-work".to_string()]
+        ));
     }
 
     #[test]

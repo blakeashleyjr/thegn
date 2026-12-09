@@ -225,6 +225,12 @@ struct IssueCreatePayload {
 }
 
 #[derive(Deserialize)]
+struct LinearLabelId {
+    id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
 struct IssueUpdateData {
     #[serde(rename = "issueUpdate")]
     issue_update: IssueUpdatePayload,
@@ -443,7 +449,11 @@ fn linear_issue_to_domain(li: LinearIssue) -> Result<Issue, IssueError> {
             .nodes
             .into_iter()
             .filter_map(|attachment| {
-                let url = attachment.url.split(['?', '#']).next()?.trim_end_matches('/');
+                let url = attachment
+                    .url
+                    .split(['?', '#'])
+                    .next()?
+                    .trim_end_matches('/');
                 (!url.is_empty()).then(|| url.to_string())
             })
             .collect(),
@@ -692,8 +702,8 @@ fn build_search_query(query: &str, limit: usize) -> String {
 /// itself is constant apart from the shared selection.
 fn build_create_mutation() -> String {
     format!(
-        r#"mutation($title: String!, $priority: Int, $description: String, $teamId: String) {{
-            issueCreate(input: {{ title: $title, priority: $priority, description: $description, teamId: $teamId }}) {{
+        r#"mutation($title: String!, $priority: Int, $description: String, $teamId: String, $projectId: String, $parentId: String, $labelIds: [String!]) {{
+            issueCreate(input: {{ title: $title, priority: $priority, description: $description, teamId: $teamId, projectId: $projectId, parentId: $parentId, labelIds: $labelIds }}) {{
                 issue {{ {ISSUE_MUTATION_FIELDS} }}
             }}
         }}"#
@@ -922,12 +932,12 @@ where
         let page_info = data.issues.page_info;
         let mut linear_issues = data.issues.nodes;
         for issue in &mut linear_issues {
-            let first_relations = issue.inverse_relations.take().ok_or_else(|| {
-                IssueError::Parse("Linear issue omitted inverseRelations".into())
-            })?;
-            issue.inverse_relations = Some(
-                collect_relation_pages(op, &issue.identifier, first_relations).await?,
-            );
+            let first_relations = issue
+                .inverse_relations
+                .take()
+                .ok_or_else(|| IssueError::Parse("Linear issue omitted inverseRelations".into()))?;
+            issue.inverse_relations =
+                Some(collect_relation_pages(op, &issue.identifier, first_relations).await?);
         }
         let nodes = linear_issues
             .into_iter()
@@ -1032,12 +1042,12 @@ impl IssueBackend for LinearBackend {
             let query = build_get_query(identifier);
             let data: LinearIssueWithComments = Self::gql(&mut op, &query, Vars {}).await?;
             let mut li = data.issue;
-            let first_relation_page = li.issue.inverse_relations.take().ok_or_else(|| {
-                IssueError::Parse("Linear issue omitted inverseRelations".into())
-            })?;
-            li.issue.inverse_relations = Some(
-                collect_relation_pages(&mut op, identifier, first_relation_page).await?,
-            );
+            let first_relation_page =
+                li.issue.inverse_relations.take().ok_or_else(|| {
+                    IssueError::Parse("Linear issue omitted inverseRelations".into())
+                })?;
+            li.issue.inverse_relations =
+                Some(collect_relation_pages(&mut op, identifier, first_relation_page).await?);
             let first_label_info = li
                 .issue
                 .labels
@@ -1137,10 +1147,94 @@ impl IssueBackend for LinearBackend {
             // string-splicing it into the mutation: interpolation breaks on
             // multi-line/quoted/backslash bodies (GraphQL string literals can't hold
             // raw line terminators) and would let a crafted body inject fields.
-            let team_id = match (&self.team_id, draft.project_id.as_deref()) {
-                (_, Some(pid)) => Some(pid),
-                (Some(tid), None) => Some(tid.as_str()),
-                (None, None) => None,
+            ensure_dynamic_input(&draft.title)?;
+            if let Some(body) = draft.body.as_deref() {
+                ensure_dynamic_input(body)?;
+            }
+            let team_id = self.team_id.as_deref();
+            let project_id = draft.project_id.as_deref();
+            if let Some(project_id) = project_id {
+                ensure_dynamic_input(project_id)?;
+            }
+            let parent_id = if let Some(parent) = draft.parent_id.as_deref() {
+                ensure_dynamic_input(parent)?;
+                Some(parent.strip_prefix("linear:").unwrap_or(parent))
+            } else {
+                None
+            };
+            let http = self.http()?;
+            let mut op = http.operation();
+            op.prepare().await?;
+
+            // Resolve every requested label in one read before the mutation so
+            // an unknown name cannot create an unlabeled issue by accident.
+            let label_ids = if draft.labels.is_empty() {
+                Vec::new()
+            } else {
+                for label in &draft.labels {
+                    ensure_dynamic_input(label)?;
+                }
+                #[derive(Serialize)]
+                struct LabelVars<'a> {
+                    names: &'a [String],
+                }
+                #[derive(Deserialize)]
+                struct LabelsData {
+                    issue_labels: LinearLabelNodes,
+                }
+                #[derive(Deserialize)]
+                struct LinearLabelNodes {
+                    nodes: Vec<LinearLabelId>,
+                }
+                let data: LabelsData = Self::gql(
+                    &mut op,
+                    "query($names: [String!]!) { issueLabels(filter: { name: { in: $names } }) { nodes { id name } } }",
+                    LabelVars { names: &draft.labels },
+                )
+                .await?;
+                let mut ids = Vec::with_capacity(draft.labels.len());
+                for name in &draft.labels {
+                    let Some(label) = data
+                        .issue_labels
+                        .nodes
+                        .iter()
+                        .find(|label| label.name.eq_ignore_ascii_case(name))
+                    else {
+                        return Err(IssueError::Parse(format!("unknown Linear label: {name}")));
+                    };
+                    ids.push(label.id.clone());
+                }
+                ids
+            };
+            let parent_id = if let Some(parent_id) = parent_id {
+                #[derive(Serialize)]
+                struct ParentVars<'a> {
+                    id: &'a str,
+                }
+                #[derive(Deserialize)]
+                struct ParentData {
+                    issue: Option<ParentIssue>,
+                }
+                #[derive(Deserialize)]
+                struct ParentIssue {
+                    id: String,
+                }
+                let parent: ParentData = Self::gql(
+                    &mut op,
+                    "query($id: String!) { issue(id: $id) { id } }",
+                    ParentVars { id: parent_id },
+                )
+                .await?;
+                Some(
+                    parent
+                        .issue
+                        .ok_or_else(|| {
+                            IssueError::Parse("Linear parent issue was not found".into())
+                        })?
+                        .id,
+                )
+            } else {
+                None
             };
             #[derive(Serialize)]
             struct Vars<'a> {
@@ -1150,6 +1244,12 @@ impl IssueBackend for LinearBackend {
                 description: Option<&'a str>,
                 #[serde(rename = "teamId", skip_serializing_if = "Option::is_none")]
                 team_id: Option<&'a str>,
+                #[serde(rename = "projectId", skip_serializing_if = "Option::is_none")]
+                project_id: Option<&'a str>,
+                #[serde(rename = "parentId", skip_serializing_if = "Option::is_none")]
+                parent_id: Option<&'a str>,
+                #[serde(rename = "labelIds")]
+                label_ids: Vec<&'a str>,
             }
             // The write-specific shared selection avoids duplicating the
             // fields that used to let `assignees` survive (THE-72).
@@ -1158,10 +1258,10 @@ impl IssueBackend for LinearBackend {
                 priority: priority_to_int(draft.priority),
                 description: draft.body.as_deref(),
                 team_id,
+                project_id,
+                parent_id: parent_id.as_deref(),
+                label_ids: label_ids.iter().map(String::as_str).collect(),
             };
-            let http = self.http()?;
-            let mut op = http.operation();
-            op.prepare().await?;
             let query = build_create_mutation();
             let data: IssueCreateData = Self::gql(&mut op, &query, vars).await?;
             data.issue_create
@@ -1439,6 +1539,15 @@ mod tests {
             query.contains(r#"state: { type: { in: ["backlog", "triage"] } }"#),
             "{query}"
         );
+    }
+
+    #[test]
+    fn create_mutation_supports_parent_project_and_labels() {
+        let query = build_create_mutation();
+        assert!(query.contains("projectId: $projectId"));
+        assert!(query.contains("parentId: $parentId"));
+        assert!(query.contains("labelIds: $labelIds"));
+        assert!(query.contains("$labelIds: [String!]"));
     }
 
     #[test]

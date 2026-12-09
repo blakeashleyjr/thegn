@@ -1,0 +1,5 @@
+- [x] Add parent and label fields to the issue draft and Linear creation.
+- [x] Add account-selected CLI creation and dry-run output.
+- [ ] Add bounded parent-and-children batch creation and failure reporting.
+- [ ] Add the `issues.create` control API and MCP capability with deny-by-default grants.
+- [ ] Add provider payload and write-boundary tests for every acceptance case.

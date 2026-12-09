@@ -214,6 +214,11 @@ required). `update` takes `--status`, `--title`, `--priority` and
 are served only by the running UI. The forge verbs `issue view` and
 `issue comment <number>` are unchanged.
 
+Create a Linear tracker issue with `thegn issue tracker create --title TITLE
+--body-file PATH [--account NAME] [--parent linear:KEY] [--label NAME ...]
+[--priority PRIORITY] [--project ID]`. A dry run prints the selected account
+and payload without writing; `--json` emits machine-readable output.
+
 The multi-repo group commands use the canonical `thegn program` namespace.
 `thegn project` remains a deprecated, behavior-identical alias for three
 stable releases and warns with the replacement. Likewise, `wt new --program`

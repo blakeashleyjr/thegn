@@ -78,6 +78,11 @@ file; repeatable `--vars` bindings render `{key}` placeholders in that file.
 `--brief-file` and `--vars` are for plain opens and cannot be combined with
 `--prompt`, `--issue` or `--resume-work`; `--vars` requires `--brief-file`.
 
+`issue tracker create --title TITLE --body-file PATH` creates a Linear tracker
+issue through the configured account. Optional `--account`, `--project`,
+`--parent`, repeatable `--label`, `--priority`, `--dry-run` and `--json` flags
+select the account and issue fields or print the payload without writing.
+
 The daemon session controls accept either a positional session id or the
 existing `--session` spelling: `session snapshot [SESSION]`, `session attach
 [SESSION]`, and `session wait [SESSION]`. `snapshot` emits the raw ANSI screen

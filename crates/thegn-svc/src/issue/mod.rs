@@ -1051,6 +1051,11 @@ impl IssueRouter {
                 });
             }
         };
+        if backend.inner.provider_id() != "linear"
+            && (draft.parent_id.is_some() || !draft.labels.is_empty())
+        {
+            return Err(IssueError::unsupported("parent or label issue creation"));
+        }
         let issue = backend.inner.create_issue(draft).await?;
         if issue.provider != target.provider {
             return Err(IssueError::Policy(
@@ -1414,6 +1419,28 @@ mod tests {
         assert_eq!(created.account.as_deref(), Some("kaneo-account"));
         assert_eq!(linear_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(kaneo_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn non_linear_parent_and_label_creation_is_unsupported_before_write() {
+        let runtime = create_runtime();
+        let mut router = IssueRouter::from_config(&IssuesConfig::default());
+        let (backend, calls) = create_backend("kaneo", "task-1");
+        router.push_backend("work".into(), backend).unwrap();
+
+        let result = runtime.block_on(router.create_issue_on(
+            &create_target("kaneo", Some("work")),
+            &IssueDraft {
+                parent_id: Some("kaneo:task-parent".into()),
+                ..Default::default()
+            },
+        ));
+
+        assert!(matches!(
+            result,
+            Err(IssueError::Unsupported("parent or label issue creation"))
+        ));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]
