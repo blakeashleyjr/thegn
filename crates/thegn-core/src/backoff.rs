@@ -303,14 +303,16 @@ mod tests {
             base + jitter_max - Duration::from_nanos(1)
         );
 
+        // 1.5s base at factor 1.0: the most negative jitter (-1.5s) would reach
+        // zero, so the result is the 1s floor rather than the raw sum.
         let floor_cfg = BackoffConfig {
-            initial: Duration::from_secs(2),
+            initial: Duration::from_millis(1500),
             multiplier: 2.0,
             ceiling: Duration::from_secs(100),
-            jitter: 0.5,
+            jitter: 1.0,
         };
         assert_eq!(
-            backoff_from_config_jittered(floor_cfg, 1, 0),
+            backoff_from_config_jittered(floor_cfg, 0, 0),
             SECOND,
             "negative jitter is floored at one second"
         );
