@@ -85,6 +85,37 @@ pub(crate) fn terminal_input_error_is_lost(error: &std::io::Error) -> bool {
     }
 }
 
+pub(crate) mod scrub {
+    use std::fs::{File, Metadata};
+
+    pub(crate) fn same_file(left: &Metadata, right: &Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            left.dev() == right.dev() && left.ino() == right.ino()
+        }
+        #[cfg(not(unix))]
+        {
+            left.len() == right.len() && left.modified().ok() == right.modified().ok()
+        }
+    }
+
+    pub(crate) fn preserve_mode(metadata: &Metadata, file: &File) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(
+                metadata.permissions().mode(),
+            ))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (metadata, file);
+            Ok(())
+        }
+    }
+}
+
 pub(crate) fn create_private_file_new(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {

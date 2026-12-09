@@ -225,6 +225,8 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     ("watch.pr_interval_secs", Live, H::Schedule),
     ("log.*", Restart, H::None),
     ("diagnostics.*", Restart, H::None),
+    // Privacy policy is read by each scrub/output handoff.
+    ("privacy.*", NextUse, H::None),
     ("database.*", Restart, H::None),
     // Sandbox policy (including `sandbox.git.*`) is resolved per launch.
     ("sandbox.*", NextUse, H::None),

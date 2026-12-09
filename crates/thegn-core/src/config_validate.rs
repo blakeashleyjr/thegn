@@ -157,6 +157,7 @@ const SECURITY_RELEVANT_ROOTS: &[&str] = &[
     "pipeline",
     "placement",
     "plugins",
+    "privacy",
     "pr",
     "pr_queue",
     "presets",
@@ -369,6 +370,20 @@ pub fn validate_diagnostics_with_policy(
                 severity: ValidationSeverity::Error,
                 message,
             });
+        }
+        if let Err(message) = crate::privacy_scrub::ordered_rules(&cfg.privacy.replacements) {
+            diagnostics.push(ValidationDiagnostic {
+                severity: ValidationSeverity::Error,
+                message,
+            });
+        }
+        for hook in &cfg.privacy.hooks {
+            if !["pre-commit-lane", "brief", "report"].contains(&hook.as_str()) {
+                diagnostics.push(ValidationDiagnostic {
+                    severity: ValidationSeverity::Error,
+                    message: format!("privacy.hooks contains unknown output class {hook:?}"),
+                });
+            }
         }
         for (index, mount) in cfg.sandbox.mounts.iter().enumerate() {
             if let Err(error) = crate::sandbox_mounts::parse_mount_checked(mount) {
@@ -1876,6 +1891,14 @@ fn join_key(path: &str, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn privacy_guard_and_hook_policy_are_strictly_validated() {
+        let errors =
+            validate_str("[privacy]\nguard = 'python3 test/guard.py'\nhooks = ['unknown']\n");
+        assert!(errors.iter().any(|error| error.contains("privacy.hooks")));
+        assert!(is_security_relevant_path("privacy.guard"));
+    }
 
     #[test]
     fn validate_rejects_control_characters_in_path_settings_and_ssh_host() {

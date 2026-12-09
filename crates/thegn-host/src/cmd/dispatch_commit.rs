@@ -70,13 +70,19 @@ fn check_row(id: i64, worktree_path: &str, status: AgentDispatchStatus) -> Resul
     Ok(worktree)
 }
 
-pub(crate) fn run(id: i64, msg_file: &Path, trailers: &[String], json: bool) -> Result<()> {
+pub(crate) fn run(
+    cfg: &thegn_core::config::Config,
+    id: i64,
+    msg_file: &Path,
+    trailers: &[String],
+    json: bool,
+) -> Result<()> {
     let db = Db::open()?;
     let row = db
         .get_dispatch(id)?
         .ok_or_else(|| anyhow::anyhow!("no dispatch with id {id}"))?;
     let worktree = check_row(id, &row.worktree_path, row.status)?;
-    let outcome = commit_in(worktree, msg_file, trailers)?;
+    let outcome = commit_in_with_policy(cfg, worktree, msg_file, trailers)?;
     if json {
         outln!(
             "{}",
@@ -92,6 +98,21 @@ pub(crate) fn run(id: i64, msg_file: &Path, trailers: &[String], json: bool) -> 
         outln!("nothing to commit");
     }
     Ok(())
+}
+
+fn commit_in_with_policy(
+    cfg: &thegn_core::config::Config,
+    worktree: &Path,
+    msg_file: &Path,
+    trailers: &[String],
+) -> Result<CommitOutcome> {
+    let raw = std::fs::read_to_string(msg_file)
+        .with_context(|| format!("reading message file {}", msg_file.display()))?;
+    let scrubbed = super::scrub::scrub_outgoing(cfg, worktree, "pre-commit-lane", &raw)?;
+    let mut temp = tempfile::NamedTempFile::new().context("creating scrubbed temp message file")?;
+    temp.write_all(scrubbed.as_bytes())?;
+    temp.flush()?;
+    commit_in(worktree, temp.path(), trailers)
 }
 
 /// Stage everything in `worktree` and commit it; see the module docs.

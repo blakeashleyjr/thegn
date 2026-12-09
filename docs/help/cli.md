@@ -57,7 +57,7 @@ programs grouping repos):
 | Group         | Commands                                                                                                                                      |
 | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
 | Project       | `wt list/new/rm/prune/diff/disk/clean` · `repo list/recent` · `open <repo>` · `map` · `land` · `integrate` · `merge` · `dispatch` · `release` |
-| Privacy       | `scrub [--check|--apply] [--paths PATH ...] [--include-dirty] [--json]` — check or rewrite private strings in a worktree |
+| Privacy       | `scrub [--check\|--apply] [--paths PATH ...] [--include-dirty] [--json]` — check or rewrite private strings in a worktree |
 | Program       | `program list/create/rename/rm/assign` · `wt new --program`                                                                                   |
 | Forge         | `pr` · `issue` · `ci` · `kaneo`                                                                                                               |
 | Automation    | `autopilot status [--repo PATH] [--json]`                                                                                                     |
