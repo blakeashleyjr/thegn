@@ -569,10 +569,7 @@ impl StatsSampler {
                 snap.load_avg = Some((la.one as f32, la.five as f32, la.fifteen as f32));
             }
         }
-        snap.uptime_secs = match System::uptime() {
-            Ok(uptime) => Some(uptime),
-            Err(_) => None,
-        };
+        snap.uptime_secs = Result::ok(System::uptime());
 
         // --- Per-process footprint (thegn + the pane daemon) ---
         // Only the specific PIDs are refreshed — sysinfo's cheap targeted path,

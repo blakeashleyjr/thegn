@@ -52,7 +52,7 @@ pub struct VerdictFinding {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FindingSeverity {
-    /// No severity floor is crossed by this finding.
+    /// Lowest severity level; a configured `low` floor includes this finding.
     Low,
     /// Informational or minor issue.
     Medium,
@@ -72,15 +72,15 @@ pub enum VerdictError {
     /// The schema discriminator was not supported.
     WrongSchema,
     /// The stated verdict was not declared by the step.
-    UndeclaredVerdict(String),
+    UndeclaredVerdict,
     /// The document was reviewed against another commit.
-    StaleCommit { reviewed: String, lane_tip: String },
+    StaleCommit,
     /// The findings list exceeded the count bound.
     TooManyFindings { count: usize },
     /// A bounded text field was empty, too long, or contained controls.
     InvalidField(&'static str),
     /// A severity floor did not name one of the closed severity values.
-    InvalidSeverityFloor(String),
+    InvalidSeverityFloor,
 }
 
 impl fmt::Display for VerdictError {
@@ -92,13 +92,8 @@ impl fmt::Display for VerdictError {
             ),
             Self::Malformed(reason) => write!(f, "malformed verdict: {reason}"),
             Self::WrongSchema => f.write_str("verdict schema must be thegn.verdict/v1"),
-            Self::UndeclaredVerdict(verdict) => {
-                write!(f, "verdict {verdict:?} is not declared by this step")
-            }
-            Self::StaleCommit { reviewed, lane_tip } => write!(
-                f,
-                "verdict reviewed commit {reviewed:?}, lane tip is {lane_tip:?}"
-            ),
+            Self::UndeclaredVerdict => f.write_str("verdict is not declared by this step"),
+            Self::StaleCommit => f.write_str("verdict reviewed commit does not match the lane tip"),
             Self::TooManyFindings { count } => {
                 write!(f, "verdict has {count} findings, maximum is {MAX_FINDINGS}")
             }
@@ -106,10 +101,9 @@ impl fmt::Display for VerdictError {
                 f,
                 "verdict field {field} is empty, too long, or contains terminal controls"
             ),
-            Self::InvalidSeverityFloor(value) => write!(
-                f,
-                "invalid block_severity {value:?}; expected low, medium, high, or critical"
-            ),
+            Self::InvalidSeverityFloor => {
+                f.write_str("invalid block_severity; expected low, medium, high, or critical")
+            }
         }
     }
 }
@@ -128,8 +122,8 @@ pub fn validate(
     if json.len() > MAX_VERDICT_BYTES {
         return Err(VerdictError::TooLarge { bytes: json.len() });
     }
-    let mut document: VerdictDocument =
-        serde_json::from_str(json).map_err(|error| VerdictError::Malformed(error.to_string()))?;
+    let mut document: VerdictDocument = serde_json::from_str(json)
+        .map_err(|_| VerdictError::Malformed("invalid JSON or verdict shape".to_owned()))?;
     if document.schema != "thegn.verdict/v1" {
         return Err(VerdictError::WrongSchema);
     }
@@ -138,18 +132,11 @@ pub fn validate(
         .iter()
         .any(|declared| declared == &document.verdict)
     {
-        return Err(VerdictError::UndeclaredVerdict(document.verdict));
+        return Err(VerdictError::UndeclaredVerdict);
     }
-    validate_text(
-        "reviewed_commit",
-        &document.reviewed_commit,
-        MAX_FINDING_FIELD_BYTES,
-    )?;
+    validate_raw_text("reviewed_commit", &document.reviewed_commit)?;
     if document.reviewed_commit != lane_tip {
-        return Err(VerdictError::StaleCommit {
-            reviewed: document.reviewed_commit,
-            lane_tip: lane_tip.to_owned(),
-        });
+        return Err(VerdictError::StaleCommit);
     }
     if document.findings.len() > MAX_FINDINGS {
         return Err(VerdictError::TooManyFindings {
@@ -157,19 +144,14 @@ pub fn validate(
         });
     }
     for finding in &mut document.findings {
-        validate_identifier("finding.category", &finding.category)?;
-        validate_text("finding.title", &finding.title, MAX_FINDING_FIELD_BYTES)?;
+        finding.category = sanitize_identifier("finding.category", &finding.category)?;
+        finding.title = sanitize_text("finding.title", &finding.title)?;
         if let Some(path) = &mut finding.path {
-            validate_text("finding.path", path, MAX_FINDING_FIELD_BYTES)?;
-            *path = crate::terminal_text::display_text(path).into_owned();
+            *path = sanitize_text("finding.path", path)?;
         }
         if let Some(detail) = &mut finding.detail {
-            validate_text("finding.detail", detail, MAX_FINDING_FIELD_BYTES)?;
-            let redacted = crate::ci_log::redact(detail);
-            *detail = crate::terminal_text::display_text(&redacted).into_owned();
+            *detail = sanitize_text("finding.detail", detail)?;
         }
-        let title = crate::ci_log::redact(&finding.title);
-        finding.title = crate::terminal_text::display_text(&title).into_owned();
     }
     Ok(document)
 }
@@ -180,22 +162,40 @@ pub fn validate(
 /// verdict is returned. With no floor, the worker's declared verdict is kept.
 pub fn effective_verdict<'a>(
     document: &'a VerdictDocument,
+    declared_verdicts: &[String],
     block_severity: Option<&str>,
     block_verdict: Option<&'a str>,
 ) -> Result<&'a str, VerdictError> {
     let Some(floor) = block_severity else {
         return Ok(&document.verdict);
     };
-    let floor = parse_severity(floor)
-        .ok_or_else(|| VerdictError::InvalidSeverityFloor(floor.to_owned()))?;
+    let floor = parse_severity(floor).ok_or(VerdictError::InvalidSeverityFloor)?;
     if document
         .findings
         .iter()
         .any(|finding| finding.severity >= floor)
     {
-        return Ok(block_verdict.unwrap_or("block"));
+        let blocking = block_verdict.unwrap_or("block");
+        if !declared_verdicts.iter().any(|value| value == blocking) {
+            return Err(VerdictError::InvalidField("block_verdict"));
+        }
+        let stated_rank = conventional_verdict_rank(&document.verdict);
+        let blocking_rank = conventional_verdict_rank(blocking);
+        if stated_rank > blocking_rank {
+            return Ok(&document.verdict);
+        }
+        return Ok(blocking);
     }
     Ok(&document.verdict)
+}
+
+fn conventional_verdict_rank(verdict: &str) -> u8 {
+    match verdict {
+        "approve" => 1,
+        "request_changes" => 2,
+        "block" => 3,
+        _ => 0,
+    }
 }
 
 fn parse_severity(value: &str) -> Option<FindingSeverity> {
@@ -220,14 +220,37 @@ fn validate_identifier(field: &'static str, value: &str) -> Result<(), VerdictEr
     Ok(())
 }
 
-fn validate_text(field: &'static str, value: &str, max_bytes: usize) -> Result<(), VerdictError> {
+fn validate_raw_text(field: &'static str, value: &str) -> Result<(), VerdictError> {
     if value.trim().is_empty()
-        || value.len() > max_bytes
-        || value.chars().any(|character| character.is_control())
+        || value.len() > MAX_FINDING_FIELD_BYTES
+        || value.chars().any(char::is_control)
     {
         return Err(VerdictError::InvalidField(field));
     }
     Ok(())
+}
+
+fn sanitize_text(field: &'static str, value: &str) -> Result<String, VerdictError> {
+    let redacted = crate::ci_log::redact(value);
+    let sanitized = crate::terminal_text::display_text(&redacted).into_owned();
+    if sanitized.trim().is_empty()
+        || sanitized.len() > MAX_FINDING_FIELD_BYTES
+        || sanitized.chars().any(|character| character.is_control())
+    {
+        return Err(VerdictError::InvalidField(field));
+    }
+    Ok(sanitized)
+}
+
+fn sanitize_identifier(field: &'static str, value: &str) -> Result<String, VerdictError> {
+    if crate::ci_log::contains_known_credential(value).is_some() {
+        return Err(VerdictError::InvalidField(field));
+    }
+    validate_identifier(field, value)?;
+    if value.len() > MAX_FINDING_FIELD_BYTES {
+        return Err(VerdictError::InvalidField(field));
+    }
+    Ok(value.to_owned())
 }
 
 #[cfg(test)]
@@ -267,7 +290,7 @@ mod tests {
         );
         assert!(matches!(
             validate(&artifact("unknown", "[]"), &declared(), TIP),
-            Err(VerdictError::UndeclaredVerdict(_))
+            Err(VerdictError::UndeclaredVerdict)
         ));
         assert!(matches!(
             validate(
@@ -275,7 +298,7 @@ mod tests {
                 &declared(),
                 "fedcba9876543210fedcba9876543210fedcba98"
             ),
-            Err(VerdictError::StaleCommit { .. })
+            Err(VerdictError::StaleCommit)
         ));
         let invalid_finding = artifact(
             "approve",
@@ -305,7 +328,7 @@ mod tests {
         let findings = format!("[{}]", vec![finding; MAX_FINDINGS + 1].join(","));
         assert!(matches!(
             validate(&artifact("approve", &findings), &declared(), TIP),
-            Err(VerdictError::TooManyFindings { count: MAX_FINDINGS + 1 })
+            Err(VerdictError::TooManyFindings { count }) if count == MAX_FINDINGS + 1
         ));
     }
 
@@ -317,14 +340,14 @@ mod tests {
             TIP,
         )
         .expect("valid verdict");
-        assert_eq!(effective_verdict(&parsed, Some("high"), None), Ok("block"));
+        assert_eq!(effective_verdict(&parsed, &declared(), Some("high"), None), Ok("block"));
         assert_eq!(
-            effective_verdict(&parsed, Some("critical"), None),
+            effective_verdict(&parsed, &declared(), Some("critical"), None),
             Ok("approve")
         );
         assert!(matches!(
-            effective_verdict(&parsed, Some("urgent"), None),
-            Err(VerdictError::InvalidSeverityFloor(_))
+            effective_verdict(&parsed, &declared(), Some("urgent"), None),
+            Err(VerdictError::InvalidSeverityFloor)
         ));
         assert!(
             !parsed.findings[0]
@@ -332,6 +355,110 @@ mod tests {
                 .as_deref()
                 .unwrap_or_default()
                 .contains("secret")
+        );
+    }
+
+    #[test]
+    fn errors_do_not_echo_worker_values_or_terminal_controls() {
+        let credential = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let malformed = format!(
+            r#"{{"schema":"thegn.verdict/v1","verdict":"approve","reviewed_commit":"{TIP}","{credential}\u001b":"x"}}"#
+        );
+        let error = validate(&malformed, &declared(), TIP).unwrap_err().to_string();
+        assert!(!error.contains(credential));
+        assert!(!error.contains('\u{1b}'));
+
+        let stale = format!(
+            r#"{{"schema":"thegn.verdict/v1","verdict":"approve","reviewed_commit":"{credential}\u001b","findings":[]}}"#
+        );
+        let error = validate(&stale, &declared(), TIP).unwrap_err().to_string();
+        assert!(!error.contains(credential));
+        assert!(!error.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn rejects_bad_json_identifiers_and_finding_text() {
+        assert!(matches!(validate("{", &declared(), TIP), Err(VerdictError::Malformed(_))));
+        assert_eq!(
+            validate(&artifact("bad verdict", "[]"), &declared(), TIP),
+            Err(VerdictError::InvalidField("verdict"))
+        );
+        for field in ["title", "path", "detail"] {
+            let finding = match field {
+                "title" => r#"[{"severity":"low","category":"test","title":""}]"#.to_owned(),
+                "path" => r#"[{"severity":"low","category":"test","title":"ok","path":""}]"#.to_owned(),
+                _ => r#"[{"severity":"low","category":"test","title":"ok","detail":""}]"#.to_owned(),
+            };
+            assert!(matches!(
+                validate(&artifact("approve", &finding), &declared(), TIP),
+                Err(VerdictError::InvalidField(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn redacts_credential_paths_and_rejects_credential_categories() {
+        let credential = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let path_finding = format!(
+            r#"[{{"severity":"high","category":"security","title":"issue","path":"src/{credential}.rs"}}]"#
+        );
+        let parsed = validate(&artifact("approve", &path_finding), &declared(), TIP)
+            .expect("path credential is redacted");
+        assert!(!parsed.findings[0].path.as_deref().unwrap().contains(credential));
+
+        let category_finding = format!(
+            r#"[{{"severity":"high","category":"{credential}","title":"issue"}}]"#
+        );
+        let error = validate(&artifact("approve", &category_finding), &declared(), TIP)
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains(credential));
+    }
+
+    #[test]
+    fn rejects_fields_that_exceed_the_bound_after_terminal_sanitization() {
+        let expanded = format!("{}\u{0001}", "x".repeat(MAX_FINDING_FIELD_BYTES - 1));
+        let finding = serde_json::json!([{
+            "severity": "low",
+            "category": "test",
+            "title": "bounded",
+            "path": expanded,
+        }])
+        .to_string();
+        assert_eq!(
+            validate(&artifact("approve", &finding), &declared(), TIP),
+            Err(VerdictError::InvalidField("finding.path"))
+        );
+    }
+
+    #[test]
+    fn severity_floor_requires_a_declared_block_verdict_and_preserves_block() {
+        let parsed = validate(
+            &artifact("block", r#"[{"severity":"critical","category":"security","title":"issue"}]"#),
+            &declared(),
+            TIP,
+        )
+        .expect("valid blocking verdict");
+        assert_eq!(
+            effective_verdict(&parsed, &declared(), Some("critical"), Some("request_changes")),
+            Ok("block")
+        );
+        assert_eq!(
+            effective_verdict(&parsed, &declared(), Some("critical"), Some("missing")),
+            Err(VerdictError::InvalidField("block_verdict"))
+        );
+        assert_eq!(effective_verdict(&parsed, &declared(), None, None), Ok("block"));
+
+        let custom_verdicts = vec!["pass".to_owned(), "fail".to_owned(), "needs_human".to_owned()];
+        let custom = validate(
+            &artifact("pass", r#"[{"severity":"high","category":"security","title":"issue"}]"#),
+            &custom_verdicts,
+            TIP,
+        )
+        .expect("custom verdict set");
+        assert_eq!(
+            effective_verdict(&custom, &custom_verdicts, Some("high"), Some("fail")),
+            Ok("fail")
         );
     }
 }
