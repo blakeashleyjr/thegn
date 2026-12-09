@@ -426,6 +426,8 @@ pub enum Verb {
     IssuesList,
     /// Read one tracker issue with its detail/comments.
     IssuesGet,
+    /// Create a tracker issue with the configured account.
+    IssuesCreate,
     /// Apply a patch (status/assignee/…) to a tracker issue — a write into an
     /// external system on the user's credentials.
     IssuesUpdate,
@@ -628,6 +630,7 @@ impl Verb {
         Verb::ProjectNewFeature,
         Verb::IssuesList,
         Verb::IssuesGet,
+        Verb::IssuesCreate,
         Verb::IssuesUpdate,
         Verb::IssuesComment,
         Verb::DispatchesList,
@@ -776,6 +779,7 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::ProjectRemove
         | Verb::ProjectAssign
         | Verb::ProjectNewFeature
+        | Verb::IssuesCreate
         | Verb::IssuesUpdate
         | Verb::IssuesComment
         | Verb::DispatchesPut
@@ -1280,6 +1284,7 @@ mod tests {
             ProjectRemove,
             ProjectAssign,
             ProjectNewFeature,
+            IssuesCreate,
             IssuesUpdate,
             IssuesComment,
             DispatchesPut,

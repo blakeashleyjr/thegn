@@ -3160,7 +3160,7 @@
           "project": "Agent & Workflow Platform"
         }
       ],
-      "summary": "Account-bound single Linear issue creation is implemented; batch children and control/MCP grant wiring remain open."
+      "summary": "Linear create schema and label lookup, selected-account keyring lookup, bounded draft validation, CLI batch and close paths are in progress; control/MCP grants, complete batch preflight, and acceptance tests remain open."
     },
     {
       "change": "the-2991-remote-launch-persistence",

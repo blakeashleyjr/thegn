@@ -78,10 +78,16 @@ file; repeatable `--vars` bindings render `{key}` placeholders in that file.
 `--brief-file` and `--vars` are for plain opens and cannot be combined with
 `--prompt`, `--issue` or `--resume-work`; `--vars` requires `--brief-file`.
 
-`issue tracker create --title TITLE --body-file PATH` creates a Linear tracker
-issue through the configured account. Optional `--account`, `--project`,
-`--parent`, repeatable `--label`, `--priority`, `--dry-run` and `--json` flags
-select the account and issue fields or print the payload without writing.
+`issue tracker create --title TITLE [--body-file PATH]` creates a Linear
+tracker issue through the repo-selected account. Optional `--children-file`
+accepts a JSON array of up to 50 child drafts; use `--parent` for an existing
+parent or `--title` to create the parent first. `--account`, `--project`,
+`--parent`, repeatable `--label`, `--priority`, `--dry-run` and `--json` select
+the account and issue fields or print prepared payloads without writing.
+`issue tracker close <provider:key> --account NAME [--comment TEXT-or-@FILE]`
+marks the issue Done before posting the optional comment. A comment failure
+reports the completed close. Agent calls to `issues.create` require an explicit
+sandbox tracker-write grant and are denied by default.
 
 The daemon session controls accept either a positional session id or the
 existing `--session` spelling: `session snapshot [SESSION]`, `session attach

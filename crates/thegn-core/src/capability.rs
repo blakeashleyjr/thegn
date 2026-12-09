@@ -862,6 +862,12 @@ pub const CATALOG: &[HostCapability] = &[
         "Read one tracker issue with its detail and comments",
     ),
     cap(
+        "issues.create",
+        Verb::IssuesCreate,
+        SurfaceSet::of(&[Surface::Http, Surface::Cli, Surface::Mcp]),
+        "Create a tracker issue through the repo-bound tracker account",
+    ),
+    cap(
         "issues.update",
         Verb::IssuesUpdate,
         SurfaceSet::ALL,

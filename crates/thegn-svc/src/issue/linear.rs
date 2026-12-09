@@ -241,6 +241,22 @@ struct IssueUpdatePayload {
     issue: Option<LinearIssue>,
 }
 
+#[derive(Serialize)]
+struct IssueCreateVars<'a> {
+    title: &'a str,
+    priority: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'a str>,
+    #[serde(rename = "teamId")]
+    team_id: &'a str,
+    #[serde(rename = "projectId", skip_serializing_if = "Option::is_none")]
+    project_id: Option<&'a str>,
+    #[serde(rename = "parentId", skip_serializing_if = "Option::is_none")]
+    parent_id: Option<&'a str>,
+    #[serde(rename = "labelIds")]
+    label_ids: Vec<&'a str>,
+}
+
 // ---- domain type conversion -------------------------------------------------
 
 /// Linear's workflow-state `type` values, folded onto the five domain
@@ -702,7 +718,7 @@ fn build_search_query(query: &str, limit: usize) -> String {
 /// itself is constant apart from the shared selection.
 fn build_create_mutation() -> String {
     format!(
-        r#"mutation($title: String!, $priority: Int, $description: String, $teamId: String, $projectId: String, $parentId: String, $labelIds: [String!]) {{
+        r#"mutation($title: String!, $priority: Int, $description: String, $teamId: String!, $projectId: String, $parentId: String, $labelIds: [String!]) {{
             issueCreate(input: {{ title: $title, priority: $priority, description: $description, teamId: $teamId, projectId: $projectId, parentId: $parentId, labelIds: $labelIds }}) {{
                 issue {{ {ISSUE_MUTATION_FIELDS} }}
             }}
@@ -1151,7 +1167,6 @@ impl IssueBackend for LinearBackend {
             if let Some(body) = draft.body.as_deref() {
                 ensure_dynamic_input(body)?;
             }
-            let team_id = self.team_id.as_deref();
             let project_id = draft.project_id.as_deref();
             if let Some(project_id) = project_id {
                 ensure_dynamic_input(project_id)?;
@@ -1166,6 +1181,80 @@ impl IssueBackend for LinearBackend {
             let mut op = http.operation();
             op.prepare().await?;
 
+            #[derive(Serialize)]
+            struct TeamVars<'a> {
+                after: Option<&'a str>,
+            }
+            #[derive(Deserialize)]
+            struct TeamNodes {
+                nodes: Vec<LinearTeamId>,
+                #[serde(rename = "pageInfo")]
+                page_info: Option<LinearPageInfo>,
+            }
+            #[derive(Deserialize)]
+            struct LinearTeamId {
+                id: String,
+            }
+            #[derive(Deserialize)]
+            struct TeamData {
+                teams: TeamNodes,
+            }
+            let pinned_team_id = self.team_id.as_deref();
+            let mut team_ids = Vec::new();
+            let mut after: Option<String> = None;
+            let mut seen_cursors = std::collections::HashSet::new();
+            let team_id = loop {
+                let data: TeamData = Self::gql(
+                    &mut op,
+                    "query($after: String) { teams(first: 250, after: $after) { nodes { id } pageInfo { hasNextPage endCursor } } }",
+                    TeamVars { after: after.as_deref() },
+                )
+                .await?;
+                team_ids.extend(
+                    data.teams
+                        .nodes
+                        .into_iter()
+                        .map(|team| team.id)
+                        .filter(|id| pinned_team_id.is_none_or(|pinned| id == pinned)),
+                );
+                let Some(info) = data.teams.page_info else {
+                    return Err(IssueError::Parse(
+                        "Linear team lookup omitted pagination metadata".into(),
+                    ));
+                };
+                if !info.has_next_page {
+                    break;
+                }
+                if seen_cursors.len() + 1 >= MAX_LIST_PAGES {
+                    return Err(IssueError::Parse(
+                        "Linear team lookup page cap reached".into(),
+                    ));
+                }
+                let cursor = info
+                    .end_cursor
+                    .ok_or_else(|| IssueError::Parse("Linear team lookup omitted cursor".into()))?;
+                if !seen_cursors.insert(cursor.clone()) {
+                    return Err(IssueError::Parse(
+                        "Linear team lookup repeated cursor".into(),
+                    ));
+                }
+                after = Some(cursor);
+            };
+            let team_id = match team_ids.as_slice() {
+                [team_id] => team_id.as_str(),
+                [] => {
+                    return Err(IssueError::NoCreateTarget {
+                        provider: "linear".into(),
+                        account: None,
+                    });
+                }
+                _ => {
+                    return Err(IssueError::Policy(
+                        "Linear create requires a configured team when the account has multiple teams",
+                    ));
+                }
+            };
+
             // Resolve every requested label in one read before the mutation so
             // an unknown name cannot create an unlabeled issue by accident.
             let label_ids = if draft.labels.is_empty() {
@@ -1174,33 +1263,74 @@ impl IssueBackend for LinearBackend {
                 for label in &draft.labels {
                     ensure_dynamic_input(label)?;
                 }
-                #[derive(Serialize)]
-                struct LabelVars<'a> {
-                    names: &'a [String],
-                }
                 #[derive(Deserialize)]
                 struct LabelsData {
+                    #[serde(rename = "issueLabels")]
                     issue_labels: LinearLabelNodes,
                 }
                 #[derive(Deserialize)]
                 struct LinearLabelNodes {
                     nodes: Vec<LinearLabelId>,
+                    #[serde(rename = "pageInfo")]
+                    page_info: Option<LinearPageInfo>,
                 }
-                let data: LabelsData = Self::gql(
-                    &mut op,
-                    "query($names: [String!]!) { issueLabels(filter: { name: { in: $names } }) { nodes { id name } } }",
-                    LabelVars { names: &draft.labels },
-                )
-                .await?;
+                let mut after: Option<String> = None;
+                let mut seen_cursors = std::collections::HashSet::new();
+                let mut available = Vec::new();
+                let data = loop {
+                    let query = "query($names: [String!]!, $teamId: String!, $after: String) { issueLabels(first: 250, after: $after, filter: { name: { in: $names }, or: [{ team: { id: { eq: $teamId } } }, { team: { null: true } }], isGroup: { eq: false } }) { nodes { id name } pageInfo { hasNextPage endCursor } } }";
+                    #[derive(Serialize)]
+                    struct LabelPageVars<'a> {
+                        names: &'a [String],
+                        #[serde(rename = "teamId")]
+                        team_id: &'a str,
+                        after: Option<&'a str>,
+                    }
+                    let page: LabelsData = Self::gql(
+                        &mut op,
+                        query,
+                        LabelPageVars {
+                            names: &draft.labels,
+                            team_id,
+                            after: after.as_deref(),
+                        },
+                    )
+                    .await?;
+                    available.extend(page.issue_labels.nodes);
+                    let Some(info) = page.issue_labels.page_info else {
+                        return Err(IssueError::Parse(
+                            "Linear label lookup omitted pagination metadata".into(),
+                        ));
+                    };
+                    if !info.has_next_page {
+                        break available;
+                    }
+                    if seen_cursors.len() + 1 >= MAX_LIST_PAGES {
+                        return Err(IssueError::Parse(
+                            "Linear label lookup page cap reached".into(),
+                        ));
+                    }
+                    let cursor = info.end_cursor.ok_or_else(|| {
+                        IssueError::Parse("Linear label lookup omitted cursor".into())
+                    })?;
+                    if !seen_cursors.insert(cursor.clone()) {
+                        return Err(IssueError::Parse(
+                            "Linear label lookup repeated cursor".into(),
+                        ));
+                    }
+                    after = Some(cursor);
+                };
                 let mut ids = Vec::with_capacity(draft.labels.len());
                 for name in &draft.labels {
-                    let Some(label) = data
-                        .issue_labels
-                        .nodes
+                    let matches: Vec<&LinearLabelId> = data
                         .iter()
-                        .find(|label| label.name.eq_ignore_ascii_case(name))
-                    else {
-                        return Err(IssueError::Parse(format!("unknown Linear label: {name}")));
+                        .filter(|label| label.name.eq_ignore_ascii_case(name))
+                        .collect();
+                    let [label] = matches.as_slice() else {
+                        if matches.is_empty() {
+                            return Err(IssueError::Parse(format!("unknown Linear label: {name}")));
+                        }
+                        return Err(IssueError::Parse(format!("ambiguous Linear label: {name}")));
                     };
                     ids.push(label.id.clone());
                 }
@@ -1236,24 +1366,9 @@ impl IssueBackend for LinearBackend {
             } else {
                 None
             };
-            #[derive(Serialize)]
-            struct Vars<'a> {
-                title: &'a str,
-                priority: i64,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                description: Option<&'a str>,
-                #[serde(rename = "teamId", skip_serializing_if = "Option::is_none")]
-                team_id: Option<&'a str>,
-                #[serde(rename = "projectId", skip_serializing_if = "Option::is_none")]
-                project_id: Option<&'a str>,
-                #[serde(rename = "parentId", skip_serializing_if = "Option::is_none")]
-                parent_id: Option<&'a str>,
-                #[serde(rename = "labelIds")]
-                label_ids: Vec<&'a str>,
-            }
             // The write-specific shared selection avoids duplicating the
             // fields that used to let `assignees` survive (THE-72).
-            let vars = Vars {
+            let vars = IssueCreateVars {
                 title: &draft.title,
                 priority: priority_to_int(draft.priority),
                 description: draft.body.as_deref(),
@@ -1544,10 +1659,36 @@ mod tests {
     #[test]
     fn create_mutation_supports_parent_project_and_labels() {
         let query = build_create_mutation();
+        assert!(query.contains("$teamId: String!"));
         assert!(query.contains("projectId: $projectId"));
         assert!(query.contains("parentId: $parentId"));
         assert!(query.contains("labelIds: $labelIds"));
         assert!(query.contains("$labelIds: [String!]"));
+    }
+
+    #[test]
+    fn create_mutation_variables_snapshot_required_team_and_child_fields() {
+        let vars = IssueCreateVars {
+            title: "Follow-up",
+            priority: 2,
+            description: Some("repro steps"),
+            team_id: "team-uuid",
+            project_id: Some("project-uuid"),
+            parent_id: Some("parent-uuid"),
+            label_ids: vec!["label-bug", "label-agent"],
+        };
+        assert_eq!(
+            serde_json::to_value(vars).unwrap(),
+            json!({
+                "title": "Follow-up",
+                "priority": 2,
+                "description": "repro steps",
+                "teamId": "team-uuid",
+                "projectId": "project-uuid",
+                "parentId": "parent-uuid",
+                "labelIds": ["label-bug", "label-agent"]
+            })
+        );
     }
 
     #[test]

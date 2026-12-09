@@ -1,5 +1,10 @@
 - [x] Add parent and label fields to the issue draft and Linear creation.
 - [x] Add account-selected CLI creation and dry-run output.
-- [ ] Add bounded parent-and-children batch creation and failure reporting.
+- [ ] Resolve a required Linear team UUID and restrict fully paged labels to assignable labels on that team.
+- [ ] Add bounded parent-and-children batch creation with full preflight and completed-prefix reporting.
+- [ ] Restrict creation credential lookup to the repo-selected account's credential-store reference.
+- [ ] Validate title and body at the shared boundary; bound body-file reads.
+- [ ] Add `issue tracker close` with an explicit closed result when its comment fails.
 - [ ] Add the `issues.create` control API and MCP capability with deny-by-default grants.
-- [ ] Add provider payload and write-boundary tests for every acceptance case.
+- [ ] Add provider payload, CLI batch, credential, control and MCP tests for every acceptance case.
+- [ ] Update the help and CLI docs and sync the canonical issue-tracking spec.

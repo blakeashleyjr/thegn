@@ -1303,7 +1303,7 @@ async fn fetch_state(
         }
         // Tracker writes: `write`, as `POST /v1/issues/{id}` and its comment
         // route require. `account`/`repo` travel in the query string.
-        "issues.update" | "issues.comment" => {
+        "issues.create" | "issues.update" | "issues.comment" => {
             let (method, path, body) = issue_write_call(cap, args)?;
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
             c.call_raw(method, &path, body)
@@ -2063,7 +2063,7 @@ mod tests {
 
     #[test]
     fn issue_writes_need_write_like_http() {
-        for cap in ["issues.update", "issues.comment"] {
+        for cap in ["issues.create", "issues.update", "issues.comment"] {
             assert!(!READ_CAPS.contains(&cap), "{cap} must not be read-scoped");
             for scopes in ["none", "read", "git", "merge_add", "read,git", "exec"] {
                 assert!(
@@ -2078,6 +2078,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn issue_create_maps_payload_and_account_to_the_create_route() {
+        let args = serde_json::json!({
+            "title": "Follow-up",
+            "body": "repro steps",
+            "parent_id": "linear:T-1",
+            "labels": ["bug"],
+            "priority": "high",
+            "project_id": "project-id",
+            "account": "work",
+            "repo": "/repo"
+        });
+        let (method, path, body) = issue_write_call("issues.create", &args).unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/issues?repo=%2Frepo&account=work");
+        let draft: thegn_core::issue::IssueDraft = serde_json::from_value(body.unwrap()).unwrap();
+        assert_eq!(draft.title, "Follow-up");
+        assert_eq!(draft.body.as_deref(), Some("repro steps"));
+        assert_eq!(draft.parent_id.as_deref(), Some("linear:T-1"));
+        assert_eq!(draft.labels, ["bug"]);
+        assert_eq!(draft.priority, thegn_core::issue::IssuePriority::High);
+        assert_eq!(draft.project_id.as_deref(), Some("project-id"));
+        assert!(!allowed_state_caps(ScopeSet::parse("read"), false).contains(&"issues.create"));
     }
 
     #[test]

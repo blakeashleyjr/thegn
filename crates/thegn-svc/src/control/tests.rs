@@ -102,6 +102,43 @@ impl ControlApi for FakeApi {
         })
     }
 
+    fn issues_create<'a>(
+        &'a self,
+        draft: &'a thegn_core::issue::IssueDraft,
+        repo: Option<&'a str>,
+        account: Option<&'a str>,
+    ) -> BoxFuture<'a, ControlResult<thegn_core::issue::Issue>> {
+        self.record(&format!(
+            "issues_create:{}:repo={}:account={}",
+            draft.title,
+            repo.unwrap_or(""),
+            account.unwrap_or("")
+        ));
+        Box::pin(async {
+            Err(super::ControlError::Unimplemented(
+                "recording issue fixture",
+            ))
+        })
+    }
+
+    fn issues_create_confined<'a>(
+        &'a self,
+        draft: &'a thegn_core::issue::IssueDraft,
+        _repo: Option<&'a str>,
+        _account: Option<&'a str>,
+        caller: super::LeadCaller,
+    ) -> BoxFuture<'a, ControlResult<thegn_core::issue::Issue>> {
+        self.record(&format!(
+            "issues_create_confined:{}:{}",
+            draft.title, caller.label
+        ));
+        Box::pin(async {
+            Err(super::ControlError::Unimplemented(
+                "recording confined issue fixture",
+            ))
+        })
+    }
+
     fn issues_update<'a>(
         &'a self,
         id: &'a str,
@@ -957,7 +994,10 @@ async fn control_unauthorized_401() {
 
     assert_eq!(
         error_code(response).await,
-        (StatusCode::UNAUTHORIZED, super::ControlErrorCode::Unauthorized)
+        (
+            StatusCode::UNAUTHORIZED,
+            super::ControlErrorCode::Unauthorized
+        )
     );
 }
 
@@ -1031,9 +1071,8 @@ async fn control_unknown_route_404() {
         .uri("/v1/not-a-route")
         .body(Body::empty())
         .unwrap();
-    let assembled = router(r.state.clone()).merge(
-        tonic::service::Routes::default().into_axum_router(),
-    );
+    let assembled =
+        router(r.state.clone()).merge(tonic::service::Routes::default().into_axum_router());
     let response = super::http::normalize_assembled_router(assembled)
         .oneshot(request)
         .await
@@ -1048,9 +1087,8 @@ async fn control_unknown_route_404() {
 #[tokio::test]
 async fn assembled_control_router_keeps_tonic_fallback() {
     let r = rig(false);
-    let assembled = router(r.state.clone()).merge(
-        tonic::service::Routes::default().into_axum_router(),
-    );
+    let assembled =
+        router(r.state.clone()).merge(tonic::service::Routes::default().into_axum_router());
     let request = Request::builder()
         .method("POST")
         .uri("/unimplemented")
@@ -1063,11 +1101,13 @@ async fn assembled_control_router_keeps_tonic_fallback() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(response
-        .headers()
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("application/grpc")));
+    assert!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("application/grpc"))
+    );
 }
 
 #[tokio::test]
@@ -1075,7 +1115,11 @@ async fn control_json_rejections_keep_status_code_and_framework_diagnostic() {
     let r = rig(false);
     let admin = token(&r, "read,write,git,admin");
     for (content_type, body, expected_status) in [
-        (Some("application/json"), "{}", StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            Some("application/json"),
+            "{}",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
         (None, "{}", StatusCode::UNSUPPORTED_MEDIA_TYPE),
     ] {
         let mut builder = Request::builder()
@@ -3984,6 +4028,58 @@ async fn lead_confined_issue_comment_routes_to_the_confined_method() {
     .await;
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
     assert!(r.api.issue_patches.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn issues_create_requires_write_scope_before_the_api_call() {
+    let r = rig(false);
+    let read = token(&r, "read");
+    let write = token(&r, "write");
+    let draft = serde_json::json!({ "title": "Follow-up", "body": "details" });
+    let (status, _) = post_json(
+        &r,
+        "/v1/issues?account=repo-linear&repo=%2Frepo",
+        &read,
+        draft.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        r.api.calls().is_empty(),
+        "read-only refusal must happen before tracker routing"
+    );
+
+    let (status, _) = post_json(
+        &r,
+        "/v1/issues?account=repo-linear&repo=%2Frepo",
+        &write,
+        draft,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_IMPLEMENTED,
+        "the fake API records granted writes"
+    );
+    assert_eq!(
+        r.api.calls(),
+        ["issues_create:Follow-up:repo=/repo:account=repo-linear"]
+    );
+
+    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let (status, _) = post_json(
+        &r,
+        "/v1/issues",
+        &lead,
+        serde_json::json!({ "title": "Lead follow-up" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    let calls = r.api.calls();
+    assert_eq!(
+        calls.last().map(String::as_str),
+        Some(format!("issues_create_confined:Lead follow-up:{LEAD_LABEL}").as_str())
+    );
 }
 
 /// b155: a Lead-confined `sessions.snapshot` has token shapes redacted; an

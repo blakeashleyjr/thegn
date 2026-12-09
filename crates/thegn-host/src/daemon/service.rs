@@ -546,14 +546,11 @@ impl DaemonService {
                     .map_err(Self::layout_error)?;
             layouts.insert(update.session_id.clone(), snapshot);
         }
-        let snapshot = layouts
-            .get(&update.session_id)
-            .cloned()
-            .ok_or_else(|| {
-                ControlError::Internal(anyhow::anyhow!(
-                    "layout authority entry disappeared while locked"
-                ))
-            })?;
+        let snapshot = layouts.get(&update.session_id).cloned().ok_or_else(|| {
+            ControlError::Internal(anyhow::anyhow!(
+                "layout authority entry disappeared while locked"
+            ))
+        })?;
         let updated = shared_layout::apply(
             snapshot,
             update,
@@ -795,9 +792,15 @@ impl DaemonService {
                     }
                     while let Some(result) = tasks.join_next().await {
                         match result {
-                            Ok((id, Some(_))) => tracing::debug!(session_id = %id, "residual session process reaped"),
-                            Ok((id, None)) => tracing::warn!(session_id = %id, "residual session process was not reaped"),
-                            Err(error) => tracing::warn!(%error, "residual session process reap task failed"),
+                            Ok((id, Some(_))) => {
+                                tracing::debug!(session_id = %id, "residual session process reaped")
+                            }
+                            Ok((id, None)) => {
+                                tracing::warn!(session_id = %id, "residual session process was not reaped")
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "residual session process reap task failed")
+                            }
                         }
                     }
                 };
@@ -4342,6 +4345,21 @@ impl ControlApi for DaemonService {
         })
     }
 
+    fn issues_create_confined<'a>(
+        &'a self,
+        draft: &'a thegn_core::issue::IssueDraft,
+        repo: Option<&'a str>,
+        account: Option<&'a str>,
+        caller: LeadCaller,
+    ) -> BoxFuture<'a, ControlResult<thegn_core::issue::Issue>> {
+        Box::pin(async move {
+            let body = serde_json::json!({ "draft": draft, "repo": repo, "account": account });
+            super::lead_caps::outward::gate(self, "issues.create", "tracker", body, &caller)
+                .await?;
+            self.issues_create(draft, repo, account).await
+        })
+    }
+
     fn issues_comment_confined<'a>(
         &'a self,
         id: &'a str,
@@ -4466,6 +4484,24 @@ impl ControlApi for DaemonService {
                 None => router.update_issue(id, patch).await,
             }
             .map_err(|e| issue_router_control_error("update", &shown_id, e))
+        })
+    }
+
+    fn issues_create<'a>(
+        &'a self,
+        draft: &'a thegn_core::issue::IssueDraft,
+        repo: Option<&'a str>,
+        account: Option<&'a str>,
+    ) -> BoxFuture<'a, ControlResult<thegn_core::issue::Issue>> {
+        Box::pin(async move {
+            let issues_cfg = self.issue_config_for_repo(repo).await?;
+            let (router, target) =
+                thegn_svc::issue::IssueRouter::for_create(&issues_cfg, None, "linear", account)
+                    .map_err(|error| issue_router_control_error("create", "tracker", error))?;
+            router
+                .create_issue_on(&target, draft)
+                .await
+                .map_err(|error| issue_router_control_error("create", "tracker", error))
         })
     }
 
@@ -5819,7 +5855,10 @@ mod tests {
         let shutdown_service = Arc::clone(&svc);
         let shutdown = tokio::spawn(async move { shutdown_service.shutdown_sessions().await });
         tokio::task::yield_now().await;
-        assert!(!shutdown.is_finished(), "shutdown must wait for registration");
+        assert!(
+            !shutdown.is_finished(),
+            "shutdown must wait for registration"
+        );
         let sessions = Arc::clone(&svc.sessions);
         let actor = tokio::spawn(async move {
             if matches!(msg_rx.recv().await, Some(SessionMsg::Kill)) {

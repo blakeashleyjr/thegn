@@ -232,9 +232,7 @@ async fn normalize_http_rejection(request: Request, next: Next) -> Response {
     let (code, fallback_message) = match response.status() {
         StatusCode::BAD_REQUEST
         | StatusCode::UNSUPPORTED_MEDIA_TYPE
-        | StatusCode::UNPROCESSABLE_ENTITY => {
-            (ControlErrorCode::BadRequest, "malformed request")
-        }
+        | StatusCode::UNPROCESSABLE_ENTITY => (ControlErrorCode::BadRequest, "malformed request"),
         StatusCode::NOT_FOUND => (ControlErrorCode::NotFound, "unknown route"),
         StatusCode::PAYLOAD_TOO_LARGE => (
             ControlErrorCode::ResourceExhausted,
@@ -1663,6 +1661,43 @@ pub(super) async fn issues_list(
     match state.api.issues_list(&filter, q.repo.as_deref()).await {
         Ok(listing) => axum::Json(listing).into_response(),
         Err(e) => e.into_response(),
+    }
+}
+
+pub(super) async fn issue_create(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(q): Query<IssueRepoQuery>,
+    body: axum::Json<thegn_core::issue::IssueDraft>,
+) -> Response {
+    let ctx = match authed_shaped(
+        &state,
+        &headers,
+        Verb::IssuesCreate,
+        "tracker",
+        &issue_shape(),
+    ) {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
+    let created = if ctx.lead_confined {
+        let caller = super::LeadCaller {
+            pairing_id: ctx.pairing_id,
+            label: ctx.label,
+        };
+        state
+            .api
+            .issues_create_confined(&body.0, q.repo.as_deref(), q.account.as_deref(), caller)
+            .await
+    } else {
+        state
+            .api
+            .issues_create(&body.0, q.repo.as_deref(), q.account.as_deref())
+            .await
+    };
+    match created {
+        Ok(issue) => axum::Json(issue).into_response(),
+        Err(error) => error.into_response(),
     }
 }
 

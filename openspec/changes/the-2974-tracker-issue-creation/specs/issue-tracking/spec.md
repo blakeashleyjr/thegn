@@ -17,3 +17,22 @@ fail before any write.
 
 - **WHEN** an operator creates an issue with a parent and existing labels
 - **THEN** Linear receives the parent id and label ids in the create mutation
+
+### Requirement: Tracker batch creation preflights bounded children
+
+Tracker creation SHALL accept at most 50 child drafts. The CLI SHALL validate
+all titles and resolve all requested labels before its first mutation. If a
+later mutation fails, the result SHALL identify the exact successful prefix
+and SHALL NOT retry any request automatically.
+
+### Requirement: Agent tracker creation is explicitly granted
+
+The control API and MCP SHALL expose `issues.create` only with the tracker-write
+grant. The capability SHALL be denied by default, and a lead-confined caller
+SHALL use the confined outward-write approval path.
+
+### Requirement: Closing reports a completed status when commenting fails
+
+`issue tracker close` SHALL mark the issue Done before posting an optional
+comment. If the comment fails, the command SHALL explicitly report that the
+issue is already closed.

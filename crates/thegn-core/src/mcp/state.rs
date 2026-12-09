@@ -564,6 +564,61 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
         ],
     },
     StateToolSpec {
+        cap: "issues.create",
+        description: "Create one tracker issue using the repo-bound Linear account. \
+                      Write-scoped (`--scopes write`); requires an explicit tracker-write grant and a running daemon.",
+        args: &[
+            ArgSpec {
+                name: "title",
+                kind: ArgKind::String,
+                required: true,
+                description: "Issue title",
+            },
+            ArgSpec {
+                name: "body",
+                kind: ArgKind::String,
+                required: false,
+                description: "Issue description",
+            },
+            ArgSpec {
+                name: "parent_id",
+                kind: ArgKind::String,
+                required: false,
+                description: "Parent issue id",
+            },
+            ArgSpec {
+                name: "labels",
+                kind: ArgKind::StringArray,
+                required: false,
+                description: "Assignable team label names",
+            },
+            ArgSpec {
+                name: "priority",
+                kind: ArgKind::String,
+                required: false,
+                description: "Priority: urgent, high, medium, low or none",
+            },
+            ArgSpec {
+                name: "project_id",
+                kind: ArgKind::String,
+                required: false,
+                description: "Project id",
+            },
+            ArgSpec {
+                name: "account",
+                kind: ArgKind::String,
+                required: false,
+                description: "Configured tracker account",
+            },
+            ArgSpec {
+                name: "repo",
+                kind: ArgKind::String,
+                required: false,
+                description: "Repository path for its issue configuration",
+            },
+        ],
+    },
+    StateToolSpec {
         cap: "issues.comment",
         description: "Post a comment on a tracker issue (the wire mirror of \
                       `POST /v1/issues/{id}/comment`). `body` is non-empty and at most \
@@ -1550,6 +1605,7 @@ pub const MCP_STATE_CAPS: &[&str] = &[
     "issues.list",
     "issues.get",
     "issues.update",
+    "issues.create",
     "issues.comment",
     "dispatches.list",
     "dispatches.put",
@@ -1887,6 +1943,20 @@ fn validate_semantics(cap: &str, args: &Value) -> Result<(), String> {
             }
             if args.get("status").is_some() && !non_empty("status") {
                 return Err("`status` must not be empty".into());
+            }
+        }
+        "issues.create" => {
+            if !non_empty("title") {
+                return Err("`title` must be a non-empty string".into());
+            }
+            if args
+                .get("priority")
+                .and_then(Value::as_str)
+                .is_some_and(|priority| {
+                    !matches!(priority, "urgent" | "high" | "medium" | "low" | "none")
+                })
+            {
+                return Err("`priority` must be urgent, high, medium, low or none".into());
             }
         }
         "issues.comment" => {
@@ -3037,6 +3107,45 @@ mod tests {
             let (code, _) = r.call(tool, &bad).unwrap().unwrap_err();
             assert_eq!(code, -32602, "{tool} {bad}");
         }
+    }
+
+    #[test]
+    fn issue_create_is_write_scoped_and_validates_before_fetch() {
+        let denied = StateRouter::new(vec!["issues.list"], |_, _| -> Result<Value, String> {
+            panic!("a denied create must not reach the daemon")
+        });
+        let args = json!({ "title": "Follow-up", "labels": ["bug"] });
+        let (code, message) = denied.call("issues_create", &args).unwrap().unwrap_err();
+        assert_eq!(code, -32001);
+        assert!(message.contains("--scopes write"), "{message}");
+
+        let denied_arguments =
+            StateRouter::new(vec!["issues.create"], |_, _| -> Result<Value, String> {
+                panic!("invalid create args must not reach the daemon")
+            });
+        for args in [
+            json!({}),
+            json!({ "title": "  " }),
+            json!({ "title": "X", "priority": "p0" }),
+        ] {
+            assert_eq!(
+                denied_arguments
+                    .call("issues_create", &args)
+                    .unwrap()
+                    .unwrap_err()
+                    .0,
+                -32602
+            );
+        }
+
+        let router = StateRouter::new(vec!["issues.create"], |cap, args| {
+            Ok(json!({ "cap": cap, "args": args }))
+        });
+        let result = router.call("issue_create", &args).unwrap().unwrap();
+        let body: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["cap"], "issues.create");
+        assert_eq!(body["args"]["title"], "Follow-up");
     }
 
     #[test]
