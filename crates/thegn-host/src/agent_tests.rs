@@ -802,6 +802,7 @@ fn provider_isolation_floor_refusal_precedes_sync_upload_on_real_launch_route() 
 backend = "none"
 profile = "standard"
 isolation_floor = "shared-kernel"
+on_floor_miss = "fail"
 
 [env.provider]
 placement = "provider"
@@ -826,7 +827,18 @@ exec_command = ["fixture-exec", "{id}", "--"]
             Some("provider"),
         );
 
-        assert!(result.is_err(), "provider placement cannot meet the isolation floor");
+        assert!(matches!(
+            &result,
+            Err(error)
+                if error
+                    .downcast_ref::<thegn_core::sandbox_floor::ProviderRefusal>()
+                    .is_some_and(|refusal| {
+                        refusal.request
+                            == thegn_core::sandbox_floor::ExplicitIsolation::FailClosedFloor(
+                                thegn_core::config::IsolationFloor::SharedKernel,
+                            )
+                    })
+        ), "provider placement must be refused for the explicit fail-closed floor: {result:?}");
         assert!(
             !super::provider_sync_attempts_for_test()
                 .lock()
@@ -1843,6 +1855,33 @@ fn final_systemd_mount_gate_blocks_provider_upload_callback() {
     });
 
     assert!(result.is_err(), "systemd specifier paths must be refused");
+    assert_eq!(effects, 0, "no launch effect may follow refusal");
+}
+
+#[test]
+fn final_launch_gate_blocks_control_socket_mount_before_effects() {
+    let control_dir = tempfile::tempdir().unwrap();
+    let control_path = control_dir.path().to_path_buf();
+    thegn_core::sandbox_control_guard::publish_control_socket_dir(control_path.clone());
+    let mut spec = thegn_core::sandbox::SandboxSpec {
+        backend: thegn_core::sandbox::Backend::Podman,
+        placement: thegn_core::placement::Placement::Local,
+        mounts: vec![thegn_core::sandbox::Mount {
+            host: control_path.to_string_lossy().into_owned(),
+            dest: "/run/thegn".into(),
+            ro: true,
+            cache: false,
+        }],
+        ..thegn_core::sandbox::SandboxSpec::default()
+    };
+    let mut effects = 0;
+
+    let result = admit_final_sandbox_spec_then(&mut spec, |_| {
+        effects += 1;
+        Ok(())
+    });
+
+    assert!(result.is_err(), "OCI control socket mounts must be refused");
     assert_eq!(effects, 0, "no launch effect may follow refusal");
 }
 

@@ -1672,6 +1672,9 @@ fn admit_configured_volume_sources(sb: &thegn_core::config::SandboxConfig) -> an
 /// seam: an invalid spec returns before a caller can perform VPN, ensure,
 /// secret-file, or OCI argv work.
 fn admit_final_sandbox_spec(spec: &thegn_core::sandbox::SandboxSpec) -> anyhow::Result<()> {
+    thegn_core::sandbox::admit_launch_plan(spec)
+        .map_err(anyhow::Error::new)
+        .context("sandbox launch policy admission failed")?;
     thegn_core::sandbox::admit_volumes(spec)
         .map_err(anyhow::Error::new)
         .context("sandbox volume admission failed")?;

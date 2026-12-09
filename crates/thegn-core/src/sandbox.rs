@@ -1181,6 +1181,12 @@ fn launchable(spec: &SandboxSpec) -> Result<std::borrow::Cow<'_, SandboxSpec>, E
     )
 }
 
+/// Validate the policy and mount plan that sandbox entry will enforce, without
+/// starting a runtime or creating a container.
+pub fn admit_launch_plan(spec: &SandboxSpec) -> Result<(), EnterError> {
+    launchable(spec).map(|_| ())
+}
+
 fn launchable_guarded<'a>(
     spec: &'a SandboxSpec,
     control_dirs: &[std::path::PathBuf],
