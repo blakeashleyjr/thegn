@@ -1901,7 +1901,7 @@ fn enqueue_body(
     }
     let byte_len = format!("Content-Length: {}\r\n\r\n", body.len()).len() + body.len();
     if queued_bytes
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |queued| {
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |queued| {
             queued
                 .checked_add(byte_len)
                 .filter(|total| *total <= limits::MAX_OUTBOUND_QUEUED_BYTES)
@@ -2654,7 +2654,7 @@ impl LspClient {
         self.ensure_open()?;
         let id = self
             .next_id
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |id| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |id| {
                 (id > 0 && id < i64::MAX).then_some(id + 1)
             })
             .map_err(|_| LspError::Bounded("LSP request id space exhausted".into()))?;
