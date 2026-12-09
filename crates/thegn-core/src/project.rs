@@ -49,31 +49,13 @@ pub fn feature_branch_name(feature: &str, branch_prefix: &str) -> Result<String,
 /// Pure approximation of `git check-ref-format --branch` for the rules that
 /// matter to a user-typed name. Conservative: anything it accepts Git accepts.
 pub fn is_valid_branch_name(name: &str) -> bool {
-    if name.is_empty()
-        || name == "@"
-        // `HEAD` (and any path whose last component is HEAD) is a pseudo-ref:
-        // Git accepts the branch but every `rev-parse`/checkout that follows
-        // is ambiguous.
-        || name == "HEAD"
-        || name.ends_with("/HEAD")
-        || name.starts_with('-')
-        || name.starts_with('/')
-        || name.ends_with('/')
-        || name.ends_with('.')
-        || name.contains("..")
-        || name.contains("//")
-        || name.contains("@{")
-    {
+    // `HEAD` (and any path whose last component is HEAD) is a pseudo-ref:
+    // Git accepts the branch but every `rev-parse`/checkout that follows is
+    // ambiguous. All common and ref-format rules come from the shared check.
+    if name == "HEAD" || name.ends_with("/HEAD") {
         return false;
     }
-    if name
-        .chars()
-        .any(|c| c.is_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
-    {
-        return false;
-    }
-    name.split('/')
-        .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+    crate::git_operand::branch_name(name).is_ok()
 }
 
 /// One member repo of a project, tagged with whether it already has the feature

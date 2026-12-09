@@ -1184,7 +1184,10 @@ impl std::fmt::Display for ControlError {
             }
             ControlError::Unavailable(what) => write!(f, "unavailable: {what}"),
             ControlError::Unimplemented(what) => write!(f, "not implemented: {what}"),
-            ControlError::Internal(e) => write!(f, "{e:#}"),
+            ControlError::Internal(_) => write!(
+                f,
+                "the daemon could not complete the request; check daemon health with `thegn doctor` and retry"
+            ),
         }
     }
 }

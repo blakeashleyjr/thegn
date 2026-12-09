@@ -127,6 +127,12 @@ impl ReplayOverlay {
         }
     }
 
+    pub(crate) fn from_config(pane: u32, rec: &Recording, cfg: &ReplayConfig) -> Self {
+        let mut overlay = Self::new(pane, rec, cfg.idle_threshold_ms);
+        overlay.set_search_config(cfg);
+        overlay
+    }
+
     /// Install the loop waker once the overlay enters the event loop. The worker
     /// is lazy with respect to searches, but its thread is owned by this overlay.
     pub fn set_search_waker(&mut self, waker: TerminalWaker) {
@@ -702,6 +708,36 @@ impl Drop for SearchWorker {
     }
 }
 
+pub(crate) enum DispatchResult {
+    NotReplayAction,
+    Opened,
+    NothingRecorded,
+    Disabled,
+}
+
+/// Dispatch the replay action against the focused pane. The event loop and
+/// focused-pane regression test share this production path.
+pub(crate) fn dispatch_action(
+    action: crate::keymap::Action,
+    focused: u32,
+    panes: &crate::panes::Panes,
+    cfg: &ReplayConfig,
+    replay: &mut Option<ReplayOverlay>,
+) -> DispatchResult {
+    if action != crate::keymap::Action::EnterReplay {
+        return DispatchResult::NotReplayAction;
+    }
+
+    match panes.table.get(&focused).and_then(|pane| pane.recording()) {
+        Some(rec) if !rec.is_empty() => {
+            *replay = Some(ReplayOverlay::from_config(focused, rec, cfg));
+            DispatchResult::Opened
+        }
+        Some(_) => DispatchResult::NothingRecorded,
+        None => DispatchResult::Disabled,
+    }
+}
+
 /// Frame cadence of the playback clock (~30 fps). Playback speed scales the
 /// per-tick step, not the tick rate, so this stays constant.
 pub const REPLAY_FRAME_DT_MS: u64 = 33;
@@ -820,6 +856,38 @@ mod tests {
         assert_eq!(ov.cursor_ms, rec.end_ms());
         // The scratch grid shows the tail content.
         assert!(grid_text(&ov.scratch).contains("world"));
+    }
+
+    #[test]
+    fn stable_default_alt_r_opens_replay_for_a_pane_with_output() {
+        use thegn_core::channel::Channel;
+        use thegn_core::config::Config;
+
+        let mut cfg = Config::default();
+        assert!(cfg.clamp_to_channel(Channel::Stable).is_empty());
+        assert!(cfg.replay.enabled);
+        let action = crate::keymap::map_key(&KeyCode::Char('r'), Modifiers::ALT).unwrap();
+        assert_eq!(action, crate::keymap::Action::EnterReplay);
+
+        let (pane_events, _pane_event_rx) =
+            tokio::sync::mpsc::channel::<crate::pane::PaneEvent>(1);
+        let mut panes = crate::panes::Panes::new(pane_events);
+        panes.insert_test_recorded_pane(7, &cfg.replay);
+        panes.table.get_mut(&7).unwrap().feed(b"fresh install\r\n");
+        let live_tail = panes.table.get(&7).unwrap().recording().unwrap().end_ms();
+
+        let mut replay = None;
+        match dispatch_action(action, 7, &panes, &cfg.replay, &mut replay) {
+            DispatchResult::Opened => {}
+            DispatchResult::NotReplayAction => panic!("Alt+r was not dispatched as replay"),
+            DispatchResult::NothingRecorded => panic!("pane output was not recorded"),
+            DispatchResult::Disabled => panic!("replay recording was not attached to pane"),
+        }
+        let overlay = replay.as_ref().expect("dispatch installs the replay overlay");
+
+        assert_eq!(overlay.pane_id(), 7);
+        assert_eq!(overlay.cursor_ms, live_tail);
+        assert!(grid_text(&overlay.scratch).contains("fresh install"));
     }
 
     #[test]

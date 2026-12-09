@@ -7,7 +7,10 @@
 
 use anyhow::Result;
 use thegn_core::capabilities::{Capabilities, IsolationClass};
-use thegn_core::config::{Config, EnvProviderKind, FileAccess, SandboxGitMode, SandboxProfile};
+use thegn_core::config::{
+    Config, EnvProviderKind, FileAccess, IsolationFloor, SandboxBackend, SandboxGitMode,
+    SandboxProfile,
+};
 use thegn_core::db::Db;
 use thegn_core::hooks::HookEvent;
 use thegn_core::managed_tool::{ManagedTool, Resolution};
@@ -83,7 +86,7 @@ fn isolation_of(backend_name: &str, oci_runtime: Option<&str>) -> Option<Isolati
     )
 }
 
-/// [`isolation_of`] with the OS explicit, so the reported class can be tested
+/// `isolation_of` with the OS explicit, so the reported class can be tested
 /// for every platform from one machine. A local OCI container on macOS runs in
 /// a VM, so it reports `guest-kernel` there and `shared-kernel` on Linux.
 fn isolation_of_on(
@@ -114,7 +117,7 @@ fn cfg_oci_runtime(cfg: &Config) -> Option<&str> {
 /// binary (and read-write access to `/dev/kvm`, for libkrun) works on THIS host,
 /// so the user learns a strong runtime would silently fall back before they rely
 /// on it. OCI engines without a `--runtime` flag never use the value, so probe
-/// nothing and say it is ignored — the same predicate [`Capabilities`] derives
+/// nothing and say it is ignored — the same predicate `Capabilities` derives
 /// from. `None` (an `auto` chain) still probes: each chain row below states
 /// which engines ignore the runtime.
 fn oci_runtime_status(backend: Option<Backend>, rt: &str) -> String {
@@ -131,7 +134,7 @@ fn oci_runtime_status(backend: Option<Backend>, rt: &str) -> String {
     )
 }
 
-/// [`oci_runtime_status`] with both probes injected, so the reported suffix is
+/// `oci_runtime_status` with both probes injected, so the reported suffix is
 /// testable without a `/dev/kvm` node or a runtime binary on the runner.
 fn oci_runtime_status_with(
     rt: &str,
@@ -203,8 +206,10 @@ fn sandbox_json_with(cfg: &Config, backend: Backend, actual: IsolationClass) -> 
         })
         .collect();
     serde_json::json!({
+        "active_escape_hatches": active_escape_hatches(cfg),
         "enabled": cfg.sandbox.enabled,
         "backend": cfg.sandbox.backend.as_str(),
+        "selected_backend": backend.label(),
         "candidates": chain,
         "network": cfg.sandbox.network.as_str(),
         "shell_profile": {
@@ -522,7 +527,7 @@ fn stage_worker_readiness_report(cfg: &Config) {
     }
 }
 
-/// Pure JSON form of a [`StageWorkerStatus`]. `ready` is true only for a ready
+/// Pure JSON form of a `StageWorkerStatus`. `ready` is true only for a ready
 /// worker; `proven` is false whenever containment could not be judged at all
 /// (no stages, no worktree, unsupported platform or backend).
 fn stage_worker_json_from(
@@ -953,7 +958,7 @@ fn preview_renderers_report() {
 
 /// The derived enforcement matrix for the running host, as JSON — one object per
 /// reachable backend with its honest cells. Aggregation-only (see
-/// [`enforcement_matrix_report`]).
+/// `enforcement_matrix_report`).
 fn enforcement_matrix_json() -> serde_json::Value {
     let os = thegn_core::sandbox_backend::host_os();
     let probed = thegn_core::sandbox_cpucap::detect_cap_facts();
@@ -965,6 +970,8 @@ fn enforcement_matrix_json() -> serde_json::Value {
                 "fs": r.fs.as_str(),
                 "net": r.net.as_str(),
                 "ceiling": r.ceiling_label(Some(probed)),
+                "memory": r.memory_label(Some(probed)),
+                "pids": r.pids.as_str(),
                 "scoping": r.scoping.as_str(),
                 "class": r.class.as_str(),
                 "verified": r.verified,
@@ -1236,7 +1243,7 @@ fn toolchain_report(cfg: &Config) {
     );
 }
 
-/// Text twin of [`providers_json`]. Never affects the exit status: a missing
+/// Text twin of `providers_json`. Never affects the exit status: a missing
 /// optional binary is information, not a doctor failure. The tailnet row
 /// redacts the tailnet name and control URL unless `detail` is
 /// [`IdentityDetail::Full`] (`thegn doctor --full`, alias `--unredacted`);
@@ -1619,11 +1626,11 @@ fn control_surface_report(cfg: &Config) {
 /// are current — the detection half of the completions story (a package
 /// regenerates the file with the binary, but a hand-installed one can drift and
 /// nothing else would ever say so). Logic lives in
-/// [`crate::completions_health`]; this only renders it.
+/// `crate::completions_health`; this only renders it.
 ///
 /// A healthy install collapses to one line: only rows that need the user to do
 /// something are worth scrolling, and those carry the exact fix command. Either
-/// way it closes with [`value_source_report`] — the seam's own projection.
+/// way it closes with `value_source_report` — the seam's own projection.
 fn completions_report() {
     use crate::completions_health::State;
     let report = crate::completions_health::report();
@@ -1697,7 +1704,7 @@ fn value_source_report() {
     }
 }
 
-/// Text twin of [`completions_report`] for `--json`: one object per
+/// Text twin of `completions_report` for `--json`: one object per
 /// (shell, command) pair.
 fn completions_json() -> serde_json::Value {
     let rows: Vec<serde_json::Value> = crate::completions_health::report()
@@ -2404,7 +2411,7 @@ fn instance_ports_list_model_proxy_only_when_enabled() {
     );
 }
 
-/// `--json` twin of [`system_metrics_report`]: one object keyed by family with
+/// `--json` twin of `system_metrics_report`: one object keyed by family with
 /// `available` and, when absent, a `reason`.
 fn system_metrics_json(cfg: &Config) -> serde_json::Value {
     let map: serde_json::Map<String, serde_json::Value> = sample_metric_coverage(cfg)
@@ -2883,13 +2890,19 @@ pub(crate) fn log_sinks(cfg: &Config) -> Vec<SinkInfo> {
 /// Daemon liveness for the identification block: reachable (a live heartbeat),
 /// stale (a registry row past its TTL — a crashed/wedged daemon), or absent.
 /// Version is the daemon's reported `CARGO_PKG_VERSION` when a row exists.
-fn daemon_health() -> (&'static str, Option<String>) {
+fn daemon_health(cfg: &Config) -> (&'static str, Option<String>) {
     use thegn_core::store::ControlStore;
     let db = match doctor_db() {
         DoctorDb::Ready(db) => db,
         DoctorDb::Absent => return ("no daemon registered", None),
-        DoctorDb::OtherSchema { .. } | DoctorDb::Unavailable(_) => {
-            return ("unknown (state DB not read)", None);
+        DoctorDb::OtherSchema { .. } => {
+            return (
+                daemon_schema_mismatch_state(daemon_endpoint_live(cfg)),
+                None,
+            );
+        }
+        DoctorDb::Unavailable(_) => {
+            return ("unverified (state DB not read)", None);
         }
     };
     let now = std::time::SystemTime::now()
@@ -2919,6 +2932,22 @@ fn daemon_health() -> (&'static str, Option<String>) {
         )
     } else {
         ("no daemon registered", None)
+    }
+}
+
+fn daemon_endpoint_live(cfg: &Config) -> bool {
+    let socket = crate::daemon::socket_path(&cfg.daemon);
+    if crate::platform::unix_socket_live(&socket) {
+        return true;
+    }
+    crate::daemon::legacy_socket_state() == crate::daemon::LegacySocketState::Live
+}
+
+fn daemon_schema_mismatch_state(endpoint_live: bool) -> &'static str {
+    if endpoint_live {
+        "unverified (live daemon endpoint; state schema differs)"
+    } else {
+        "unverified (state DB schema differs; daemon identity unavailable)"
     }
 }
 
@@ -3265,7 +3294,7 @@ fn instance_info(cfg: &Config) -> InstanceInfo {
     }
 }
 
-/// Human `doctor` block for [`instance_info`].
+/// Human `doctor` block for `instance_info`.
 fn instance_report(cfg: &Config) {
     let info = instance_info(cfg);
     outln!("Instance");
@@ -3295,7 +3324,7 @@ fn instance_report(cfg: &Config) {
     outln!("");
 }
 
-/// `doctor --json` `instance` object for [`instance_info`].
+/// `doctor --json` `instance` object for `instance_info`.
 fn instance_json(cfg: &Config) -> serde_json::Value {
     let info = instance_info(cfg);
     serde_json::json!({
@@ -3321,7 +3350,7 @@ fn instance_json(cfg: &Config) -> serde_json::Value {
 /// Report thegn's own identity: version, channel, build, OS, the daemon's
 /// version + reachability, the `[log]` sinks with sizes/caps, and recent crash
 /// reports — the first questions any bug report needs answered.
-fn identification_report(cfg: &Config) {
+fn identification_report_with_daemon(cfg: &Config, daemon: (&'static str, Option<String>)) {
     let id = crate::diag::identity(crate::channel_state::current().as_str());
     outln!("Installation");
     outln!("  version       {}", id.version);
@@ -3331,7 +3360,7 @@ fn identification_report(cfg: &Config) {
         id.build.as_deref().unwrap_or("(unknown)")
     );
     outln!("  os/arch       {}/{}", id.os, id.arch);
-    let (dstate, dver) = daemon_health();
+    let (dstate, dver) = daemon;
     outln!(
         "  daemon        {} (version {})",
         dstate,
@@ -3382,9 +3411,12 @@ fn identification_report(cfg: &Config) {
 }
 
 /// The identification block for `--json`.
-fn identification_json(cfg: &Config) -> serde_json::Value {
+fn identification_json_with_daemon(
+    cfg: &Config,
+    daemon: (&'static str, Option<String>),
+) -> serde_json::Value {
     let id = crate::diag::identity(crate::channel_state::current().as_str());
-    let (dstate, dver) = daemon_health();
+    let (dstate, dver) = daemon;
     let sinks: Vec<serde_json::Value> = log_sinks(cfg)
         .into_iter()
         .map(|s| {
@@ -3463,21 +3495,72 @@ fn doctor_json_with_health_and_overrides_and_legacy(
     legacy_state_override: Option<&str>,
     detail: IdentityDetail,
 ) -> serde_json::Value {
+    doctor_json_with_health_and_overrides_and_legacy_and_persistence(
+        cfg,
+        DoctorJsonContext {
+            health,
+            cli_overrides,
+            legacy_state_override,
+            detail,
+            ssh_persistence: ssh_persistence_unverified(cfg),
+            daemon: daemon_health(cfg),
+            bridge: crate::bridge_sup::LocalBridgeReport::probe(),
+        },
+    )
+}
+
+struct DoctorJsonContext<'a> {
+    health: &'a ConfigHealth,
+    cli_overrides: &'a [String],
+    legacy_state_override: Option<&'a str>,
+    detail: IdentityDetail,
+    ssh_persistence: serde_json::Value,
+    daemon: (&'static str, Option<String>),
+    bridge: crate::bridge_sup::LocalBridgeReport,
+}
+
+fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
+    cfg: &Config,
+    context: DoctorJsonContext<'_>,
+) -> serde_json::Value {
+    let DoctorJsonContext {
+        health,
+        cli_overrides,
+        legacy_state_override,
+        detail,
+        ssh_persistence,
+        daemon,
+        bridge,
+    } = context;
     let env = TermEnv::from_env();
     let detected = thegn_core::termcaps::detect(&env);
     let resolved = crate::run::resolve_termcaps(cfg);
     let probe = crate::probe::probe_outer_terminal_cli();
     let probed = crate::run::resolve_termcaps_with_probe(cfg, probe.as_ref());
+    let update_enabled = cfg
+        .update
+        .check_enabled(crate::channel_state::current() == thegn_core::channel::Channel::Dev);
+    let update_notice = crate::update_notice::cached_notice(update_enabled);
+    let update_check_result = crate::update_notice::cached_check_result(update_enabled);
     serde_json::json!({
         "instance": instance_json(cfg),
         "runtime_exposure": super::doctor_exposure::json(cfg),
-        "identification": identification_json(cfg),
+        "identification": identification_json_with_daemon(cfg, daemon),
         "channel": channel_json(),
-        "update": crate::update_notice::cached_notice(cfg.update.check_enabled(crate::channel_state::current() == thegn_core::channel::Channel::Dev)).map(|notice| serde_json::json!({
+        "update": update_notice.as_ref().map(|notice| serde_json::json!({
             "available": format!("thegn {} is available", notice.version),
             "version": notice.version,
             "upgrade": notice.command,
         })),
+        "update_check": {
+            "enabled": update_enabled,
+            "available": update_notice.is_some(),
+            "result": if update_enabled {
+                update_check_result.unwrap_or("not checked")
+            } else {
+                "disabled"
+            },
+        },
         "completions": completions_json(),
         "core_deps": core_deps_json(),
         "env": {
@@ -3517,6 +3600,14 @@ fn doctor_json_with_health_and_overrides_and_legacy(
             "ctrl_digits_reportable": probe.as_ref().and_then(|p| p.ctrl_digit_reportable()),
         },
         "sandbox": sandbox_json(cfg),
+        "replay": {
+            "enabled": cfg.replay.enabled,
+            "max_bytes_per_pane": cfg.replay.max_bytes_per_pane,
+            "max_duration_secs": cfg.replay.max_duration_secs,
+            "persist": cfg.replay.persist,
+        },
+        "usage_gauge": usage_gauge_json(cfg),
+        "ssh_persistence": ssh_persistence,
         "compiler_cache": crate::build_cache::sandbox_cache_doctor_json(
             cfg,
             Some(health.main_path.clone()),
@@ -3536,7 +3627,7 @@ fn doctor_json_with_health_and_overrides_and_legacy(
             "reason": reason,
         })).collect::<Vec<_>>(),
         "host_execution": thegn_core::gate::host_execution_json(),
-        "resident_bridge": crate::bridge_sup::LocalBridgeReport::probe().json(),
+        "resident_bridge": bridge.json(),
         "managed_tools": managed_tools_json(cfg),
         "mcp_servers": mcp_servers_json(cfg),
         "network": network_json(cfg),
@@ -3566,6 +3657,15 @@ fn doctor_json_with_health_and_overrides_and_legacy(
         "control_surface_coverage": crate::cmd::api::coverage_json(
             &crate::cmd::api::coverage_report(),
         ),
+    })
+}
+
+fn usage_gauge_json(cfg: &Config) -> serde_json::Value {
+    serde_json::json!({
+        "enabled": cfg.usage.enabled,
+        "opted_in": cfg.usage.allow_network,
+        "allow_network": cfg.usage.allow_network,
+        "readiness": if !cfg.usage.enabled { "disabled" } else if cfg.usage.allow_network { "network_opted_in" } else { "local_only" },
     })
 }
 
@@ -3993,19 +4093,22 @@ fn reaper_holds_json(holds: &[ReaperHold]) -> serde_json::Value {
 pub fn run(
     cfg: &Config,
     json: bool,
+    strict: bool,
     full: bool,
     config_path: std::path::PathBuf,
     repo_context: Option<std::path::PathBuf>,
     cli_overrides: &[String],
 ) -> Result<()> {
-    if cfg
+    // `thegn doctor` may refresh the same daily cache; the request is bounded
+    // and failures are intentionally silent. Pass the resolved switch into the
+    // request function too, so no caller can accidentally bypass the opt-out.
+    let update_enabled = cfg
         .update
-        .check_enabled(crate::channel_state::current() == thegn_core::channel::Channel::Dev)
-    {
-        // `thegn doctor` may refresh the same daily cache; the request is
-        // bounded and failures are intentionally silent.
-        let _ = crate::update_notice::check_now();
-    }
+        .check_enabled(crate::channel_state::current() == thegn_core::channel::Channel::Dev);
+    let _ = crate::update_notice::check_now(update_enabled);
+    let ssh_persistence = ssh_persistence_json(cfg);
+    let daemon = daemon_health(cfg);
+    let bridge = crate::bridge_sup::LocalBridgeReport::probe();
     // THE-2682: doctor output gets pasted into issues, so identifying tailnet
     // detail (tailnet name, control URL) is opt-in via `--full`/`--unredacted`.
     let detail = if full {
@@ -4013,9 +4116,41 @@ pub fn run(
     } else {
         IdentityDetail::Redacted
     };
+    let text_strict_report =
+        (strict && !json).then(|| strict_report(cfg, &ssh_persistence, &daemon, &bridge));
+    let mut strict_failed = text_strict_report
+        .as_ref()
+        .is_some_and(|report| strict_exit_code(report) != 0);
+    if let Some(report) = text_strict_report.as_ref() {
+        for violation in report["violations"].as_array().into_iter().flatten() {
+            outln!(
+                "STRICT FAIL  {}: {} — next: {}",
+                violation["check"].as_str().unwrap_or("unknown"),
+                violation["detail"].as_str().unwrap_or("check failed"),
+                violation["next_step"]
+                    .as_str()
+                    .unwrap_or("review doctor output"),
+            );
+        }
+    }
     let health = super::config_health::collect(&config_path, repo_context.as_deref());
     if json {
-        let mut report = doctor_json_with_health_and_overrides(cfg, &health, cli_overrides, detail);
+        let mut report = doctor_json_with_health_and_overrides_and_legacy_and_persistence(
+            cfg,
+            DoctorJsonContext {
+                health: &health,
+                cli_overrides,
+                legacy_state_override: None,
+                detail,
+                ssh_persistence: ssh_persistence.clone(),
+                daemon: daemon.clone(),
+                bridge: bridge.clone(),
+            },
+        );
+        if strict {
+            report["strict"] = strict_report(cfg, &ssh_persistence, &daemon, &bridge);
+            strict_failed = strict_exit_code(&report["strict"]) != 0;
+        }
         report["plugins"] = plugins_trust_json(cfg, &config_path);
         report["voice"] = super::voice::status(&cfg.voice);
         report["batteries"] =
@@ -4024,6 +4159,9 @@ pub fn run(
         report["stage_worker"] = stage_worker_json(cfg);
         report["reaper_holds"] = reaper_holds_json(&reaper_holds());
         outln!("{}", serde_json::to_string_pretty(&report)?);
+        if strict_failed {
+            strict_result(&report["strict"])?;
+        }
         return Ok(());
     }
 
@@ -4039,16 +4177,29 @@ pub fn run(
     let show = |k: &str, v: Option<&String>| {
         outln!("  {k:<13} {}", v.map(String::as_str).unwrap_or("(unset)"));
     };
+    ssh_persistence_report(&ssh_persistence);
     instance_report(cfg);
-    if let Some(notice) = crate::update_notice::cached_notice(
-        cfg.update
-            .check_enabled(crate::channel_state::current() == thegn_core::channel::Channel::Dev),
-    ) {
+    let update_enabled = cfg
+        .update
+        .check_enabled(crate::channel_state::current() == thegn_core::channel::Channel::Dev);
+    let update_notice = crate::update_notice::cached_notice(update_enabled);
+    let update_check_result = crate::update_notice::cached_check_result(update_enabled);
+    outln!("Update check");
+    outln!("  enabled       {}", yn(update_enabled));
+    outln!(
+        "  last result   {}",
+        if update_enabled {
+            update_check_result.unwrap_or("not checked")
+        } else {
+            "disabled"
+        },
+    );
+    if let Some(notice) = update_notice {
         outln!("thegn {} is available", notice.version);
         outln!("  upgrade: {}", notice.command);
     }
     super::doctor_exposure::report(cfg);
-    identification_report(cfg);
+    identification_report_with_daemon(cfg, daemon);
     let voice = super::voice::status(&cfg.voice);
     outln!("Voice");
     outln!(
@@ -4071,6 +4222,25 @@ pub fn run(
         match voice["next_step"].as_str() {
             None => "yes (Alt v); microphone access is checked on first use".to_string(),
             Some(step) => format!("no - {step}"),
+        }
+    );
+    outln!("Session replay");
+    outln!("  enabled       {}", yn(cfg.replay.enabled));
+    outln!(
+        "  caps          {} bytes per pane, {} seconds",
+        cfg.replay.max_bytes_per_pane,
+        cfg.replay.max_duration_secs
+    );
+    outln!("  persisted     {}", yn(cfg.replay.persist));
+    outln!("Usage gauge");
+    outln!("  enabled       {}", yn(cfg.usage.enabled));
+    outln!("  network opt-in {}", yn(cfg.usage.allow_network));
+    outln!(
+        "  network       {}",
+        if cfg.usage.enabled {
+            yn(cfg.usage.allow_network)
+        } else {
+            "not checked while disabled"
         }
     );
     let gate_quarantines = crate::integrate::gate_quarantines();
@@ -4264,7 +4434,7 @@ pub fn run(
     hosts_report(cfg);
 
     outln!("");
-    remote_sandbox_report(cfg);
+    remote_sandbox_report_with_persistence(cfg, &ssh_persistence);
 
     outln!("");
     provider_cache_report(cfg);
@@ -4274,7 +4444,7 @@ pub fn run(
     warm_pool_report(cfg);
 
     outln!("");
-    for line in crate::bridge_sup::LocalBridgeReport::probe().lines() {
+    for line in bridge.lines() {
         outln!("{line}");
     }
 
@@ -4314,7 +4484,354 @@ pub fn run(
     outln!("");
     outln!("Summary");
     outln!("  {}", summary(&resolved));
+    if let Some(report) = text_strict_report.as_ref() {
+        strict_result(report)?;
+    }
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StrictViolation {
+    check: &'static str,
+    detail: String,
+    next_step: &'static str,
+}
+
+fn ssh_persistence_json(cfg: &Config) -> serde_json::Value {
+    let mut rows = Vec::new();
+    for (name, placement) in remote_ssh_placements(cfg) {
+        let mosh_transport = matches!(
+            &placement,
+            Placement::Ssh(p) if p.kind == thegn_core::placement::TransportKind::Mosh
+        );
+        rows.push(ssh_persistence_row(
+            "host",
+            &name,
+            &placement,
+            mosh_transport,
+        ));
+    }
+    for (name, ssh, mosh_transport) in ssh_env_placements(cfg) {
+        rows.push(ssh_persistence_row(
+            "env",
+            &name,
+            &Placement::Ssh(ssh),
+            mosh_transport,
+        ));
+    }
+    if let Some(placement) = sandbox_remote_placement(cfg) {
+        let mosh_transport = matches!(
+            &placement,
+            Placement::Ssh(p) if p.kind == thegn_core::placement::TransportKind::Mosh
+        );
+        rows.push(ssh_persistence_row(
+            "sandbox.remote",
+            "default",
+            &placement,
+            mosh_transport,
+        ));
+    }
+    serde_json::Value::Array(rows)
+}
+
+fn ssh_persistence_unverified(cfg: &Config) -> serde_json::Value {
+    let mut rows = Vec::new();
+    for (name, placement) in remote_ssh_placements(cfg) {
+        let mosh = matches!(
+            &placement,
+            Placement::Ssh(p) if p.kind == thegn_core::placement::TransportKind::Mosh
+        );
+        rows.push(ssh_persistence_unverified_row("host", &name, mosh));
+    }
+    for (name, _, mosh) in ssh_env_placements(cfg) {
+        rows.push(ssh_persistence_unverified_row("env", &name, mosh));
+    }
+    if let Some(placement) = sandbox_remote_placement(cfg) {
+        let mosh = matches!(
+            &placement,
+            Placement::Ssh(p) if p.kind == thegn_core::placement::TransportKind::Mosh
+        );
+        rows.push(ssh_persistence_unverified_row(
+            "sandbox.remote",
+            "default",
+            mosh,
+        ));
+    }
+    serde_json::Value::Array(rows)
+}
+
+fn ssh_persistence_unverified_row(source: &str, name: &str, mosh: bool) -> serde_json::Value {
+    serde_json::json!({
+        "source": source,
+        "name": name,
+        "transport": if mosh { "mosh" } else { "ssh" },
+        "dtach": "unverified",
+        "mosh_server": "unverified",
+        "mosh_client": "unverified",
+        "reachable": null,
+        "verified": false,
+        "status": "unverified",
+    })
+}
+
+fn sandbox_remote_placement(cfg: &Config) -> Option<Placement> {
+    if !cfg.sandbox.remote.is_remote()
+        || thegn_core::config_validate::validate_ssh_host_setting(
+            "sandbox.remote.host",
+            &cfg.sandbox.remote.host,
+        )
+        .is_err()
+    {
+        return None;
+    }
+    Some(thegn_core::sandbox::placement_from_loc(
+        &cfg.sandbox,
+        &thegn_core::remote::GitLoc::Local(std::path::PathBuf::new()),
+    ))
+}
+
+fn ssh_persistence_report(report: &serde_json::Value) {
+    outln!("SSH pane persistence (live probes)");
+    let rows = report.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if rows.is_empty() {
+        outln!("  (no configured SSH targets)");
+        return;
+    }
+    for row in rows {
+        outln!(
+            "  {} `{}`: {} (transport {}, dtach {}, mosh client {}, server {})",
+            row["source"].as_str().unwrap_or("SSH"),
+            row["name"].as_str().unwrap_or("unknown"),
+            row["status"].as_str().unwrap_or("unverified"),
+            row["transport"].as_str().unwrap_or("unknown"),
+            row["dtach"].as_str().unwrap_or("unknown"),
+            row["mosh_client"].as_str().unwrap_or("unknown"),
+            row["mosh_server"].as_str().unwrap_or("unknown"),
+        );
+        if row["status"] == "not_persistent" {
+            let remedy = if row["transport"] == "mosh" {
+                "install dtach, or install the local mosh client and remote mosh-server"
+            } else {
+                "install dtach on the remote host"
+            };
+            outln!("    next step: {remedy}");
+        }
+    }
+}
+
+fn ssh_persistence_row(
+    source: &str,
+    name: &str,
+    placement: &Placement,
+    mosh_transport: bool,
+) -> serde_json::Value {
+    let dtach = placement.probe_runtime("dtach");
+    let mosh = if dtach == RuntimeProbe::Unreachable {
+        RuntimeProbe::Unreachable
+    } else {
+        placement.probe_runtime("mosh-server")
+    };
+    let mosh_client = thegn_core::util::which_path("mosh").is_some();
+    let reachable = dtach != RuntimeProbe::Unreachable;
+    let status = ssh_persistence_status(mosh_transport, dtach, mosh_client, mosh);
+    serde_json::json!({
+        "source": source,
+        "name": name,
+        "transport": if mosh_transport { "mosh" } else { "ssh" },
+        "dtach": probe_word(dtach),
+        "mosh_server": probe_word(mosh),
+        "mosh_client": if mosh_client { "present" } else { "absent" },
+        "reachable": reachable,
+        "verified": status != "unverified",
+        "status": status,
+    })
+}
+
+fn ssh_persistence_status(
+    mosh_transport: bool,
+    dtach: RuntimeProbe,
+    mosh_client: bool,
+    mosh_server: RuntimeProbe,
+) -> &'static str {
+    if dtach == RuntimeProbe::Present {
+        "persistent"
+    } else if dtach == RuntimeProbe::Unreachable {
+        "unverified"
+    } else if !mosh_transport || !mosh_client {
+        "not_persistent"
+    } else if mosh_server == RuntimeProbe::Present {
+        "persistent"
+    } else if mosh_server == RuntimeProbe::Unreachable {
+        "unverified"
+    } else {
+        "not_persistent"
+    }
+}
+
+fn strict_report(
+    cfg: &Config,
+    ssh_persistence: &serde_json::Value,
+    daemon: &(&'static str, Option<String>),
+    bridge: &crate::bridge_sup::LocalBridgeReport,
+) -> serde_json::Value {
+    let backend_report = local_backend_report(cfg);
+    let (selected_backend, actual) = effective_first_ready(cfg, &backend_report);
+    let has_usable_backend = selected_backend != Backend::None;
+    let (daemon_state, daemon_version) = daemon;
+    let bridge_json = bridge.json();
+    let mut violations = strict_violations(
+        cfg,
+        has_usable_backend,
+        actual,
+        daemon_state,
+        daemon_version.as_deref(),
+        ssh_persistence,
+    );
+    let bridge_state = bridge_json["state"].as_str().unwrap_or("unverified");
+    let bridge_required = bridge_required_for_launch(cfg);
+    if let Some(violation) = bridge_violation(bridge_required, bridge_state) {
+        violations.push(violation);
+    }
+    let mut report = strict_json_from_violations(violations);
+    report["daemon"] = serde_json::json!({ "state": daemon_state, "version": daemon_version });
+    report["claims"] = serde_json::json!({
+        "resident_bridge": {
+            "required": bridge_required,
+            "state": bridge_json["state"],
+            "strict": bridge_required,
+        }
+    });
+    report
+}
+
+fn bridge_violation(required: bool, state: &str) -> Option<StrictViolation> {
+    (required && state != "present").then(|| StrictViolation {
+        check: "resident_bridge",
+        detail: format!("bridge is required by a configured remote launch but is {state}"),
+        next_step: "install a full thegn release that includes the resident bridge",
+    })
+}
+
+fn bridge_required_for_launch(cfg: &Config) -> bool {
+    cfg.sandbox.remote.is_remote()
+        || cfg
+            .host
+            .values()
+            .any(|host| host.reach == thegn_core::host_config::HostReach::Ssh)
+        || cfg.env.values().any(|env| {
+            env.placement != thegn_core::config::PlacementMode::Local
+                || !env.provider.provider.trim().is_empty()
+        })
+}
+
+fn strict_violations(
+    cfg: &Config,
+    has_usable_backend: bool,
+    actual: IsolationClass,
+    daemon_state: &str,
+    daemon_version: Option<&str>,
+    ssh_persistence: &serde_json::Value,
+) -> Vec<StrictViolation> {
+    let floor = thegn_core::sandbox_floor::floor_in_force(&cfg.sandbox, false);
+    let mut violations = Vec::new();
+
+    let explicit_host = Backend::from_config(cfg.sandbox.backend) == Some(Backend::None);
+    if cfg.sandbox.enabled && !explicit_host && !has_usable_backend {
+        violations.push(StrictViolation {
+            check: "sandbox_backend",
+            detail: "no configured sandbox backend is usable on this host".into(),
+            next_step: "install or start a backend listed by `thegn doctor`, or choose an intentional \
+                        host launch",
+        });
+    }
+    if let Some(required) = floor.required_rank()
+        && actual.rank().unwrap_or(0) < required
+    {
+        violations.push(StrictViolation {
+            check: "sandbox_floor",
+            detail: format!(
+                "effective isolation `{actual}` is below the configured `{}` floor",
+                floor.as_str()
+            ),
+            next_step: "start a backend that meets the floor or adjust `[sandbox] isolation_floor`",
+        });
+    }
+
+    let client_version = env!("CARGO_PKG_VERSION");
+    if daemon_state == "reachable"
+        && daemon_version.is_some_and(|version| version != client_version)
+    {
+        violations.push(StrictViolation {
+            check: "daemon_version",
+            detail: format!(
+                "running daemon is {}, client is {client_version}",
+                daemon_version.unwrap_or("unknown")
+            ),
+            next_step: "restart the daemon with `thegn daemon stop`, then launch the current client",
+        });
+    }
+    if daemon_state.starts_with("unverified (live daemon endpoint") {
+        violations.push(StrictViolation {
+            check: "daemon_version",
+            detail: "a live daemon endpoint was found, but its version cannot be verified because the state schema differs".into(),
+            next_step: "stop the old daemon and restart it with the current client",
+        });
+    }
+
+    for row in ssh_persistence.as_array().into_iter().flatten() {
+        if row["verified"] == false {
+            continue;
+        }
+        if row["status"] == "not_persistent" {
+            let name = row["name"].as_str().unwrap_or("unknown");
+            let source = row["source"].as_str().unwrap_or("SSH target");
+            let next_step = if row["transport"] == "mosh" {
+                "install dtach, or install the local mosh client and remote mosh-server"
+            } else {
+                "install dtach on the remote host"
+            };
+            violations.push(StrictViolation {
+                check: "ssh_persistence",
+                detail: format!("SSH {source} `{name}` has no usable persistence path for its configured transport"),
+                next_step,
+            });
+        }
+    }
+
+    violations
+}
+
+fn strict_json_from_violations(violations: Vec<StrictViolation>) -> serde_json::Value {
+    let violation_values = violations
+        .into_iter()
+        .map(|violation| {
+            serde_json::json!({
+                "check": violation.check,
+                "detail": violation.detail,
+                "next_step": violation.next_step,
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "ok": violation_values.is_empty(),
+        "violations": violation_values,
+    })
+}
+
+fn strict_exit_code(report: &serde_json::Value) -> i32 {
+    if report["ok"].as_bool() == Some(true) {
+        0
+    } else {
+        1
+    }
+}
+
+fn strict_result(report: &serde_json::Value) -> Result<()> {
+    if strict_exit_code(report) == 0 {
+        Ok(())
+    } else {
+        anyhow::bail!("doctor strict checks failed")
+    }
 }
 
 /// Hosts-as-resources: every [host.*] (config + DB-added), its reach, recorded
@@ -4412,7 +4929,13 @@ fn remote_ssh_placements(cfg: &Config) -> Vec<(String, Placement)> {
 /// an *unreachable* host (ssh failed) — the false-negative that used to strand a
 /// reachable remote on `Backend::None` and ship a `cd <local-path>` to it. Each
 /// probe is `ConnectTimeout=10`-bounded. No-op when no ssh hosts are configured.
+#[cfg(test)]
 fn remote_sandbox_report(cfg: &Config) {
+    let persistence = ssh_persistence_json(cfg);
+    remote_sandbox_report_with_persistence(cfg, &persistence);
+}
+
+fn remote_sandbox_report_with_persistence(cfg: &Config, persistence: &serde_json::Value) {
     // The effective `[remote]` transport tuning every probe below rides.
     let t = cfg.remote.ssh_tune();
     let p = cfg.remote.control_plane_policy();
@@ -4457,16 +4980,15 @@ fn remote_sandbox_report(cfg: &Config) {
             );
         }
     }
-    ssh_env_report(cfg);
+    ssh_env_report(cfg, persistence);
 }
 
 /// Container runtimes probed on each ssh env's host.
 const SSH_ENV_RUNTIMES: [&str; 2] = ["podman", "docker"];
 
-/// Every `[env.X] placement = "ssh"` that carries its own ssh target (not
-/// pinned to a `[host.*]`, which the host probe above already covers), as
-/// `(name, placement, mosh transport)`. `thegn host` is dev-gated on stable, so
-/// without this an ssh env got no preflight at all.
+/// Every `[env.X] placement = "ssh"` as `(name, placement, mosh transport)`.
+/// Named hosts use the same resolved binding as launch; inline targets retain
+/// `[remote]` inheritance.
 fn ssh_env_placements(cfg: &Config) -> Vec<(String, thegn_core::placement::SshPlacement, bool)> {
     use thegn_core::placement::SshPlacement;
     let mut names: Vec<&String> = cfg.env.keys().collect();
@@ -4475,24 +4997,61 @@ fn ssh_env_placements(cfg: &Config) -> Vec<(String, thegn_core::placement::SshPl
         .into_iter()
         .filter_map(|name| {
             let e = &cfg.env[name];
-            if e.placement != thegn_core::config::PlacementMode::Ssh || !e.host.trim().is_empty() {
+            if e.placement != thegn_core::config::PlacementMode::Ssh {
                 return None;
             }
-            let host = e.ssh.host.trim();
-            if host.is_empty() {
+            // Named hosts share the exact resolved SSH placement used by launch.
+            if !e.host.trim().is_empty() {
+                let binding = cfg.resolve_host_binding(name, e)?;
+                return match binding.reach {
+                    thegn_core::host::Reach::Ssh(ssh) => {
+                        let mosh = ssh.kind == thegn_core::placement::TransportKind::Mosh;
+                        Some((name.clone(), ssh, mosh))
+                    }
+                    _ => None,
+                };
+            }
+            let inherited_remote = e.ssh.host.trim().is_empty() && cfg.sandbox.remote.is_remote();
+            let host = if inherited_remote {
+                cfg.sandbox.remote.host.trim()
+            } else {
+                e.ssh.host.trim()
+            };
+            if host.is_empty()
+                || thegn_core::config_validate::validate_ssh_host_setting(
+                    &format!("env.{name}.ssh.host"),
+                    host,
+                )
+                .is_err()
+            {
                 return None;
             }
             let opt = |s: &str| {
                 let t = s.trim();
                 (!t.is_empty()).then(|| t.to_string())
             };
+            let transport = e.ssh.transport;
             Some((
                 name.clone(),
                 SshPlacement {
                     host: host.to_string(),
-                    port: if e.ssh.port == 0 { 22 } else { e.ssh.port },
-                    forward_agent: e.ssh.forward_agent,
-                    kind: if e.ssh.transport == thegn_core::config::RemoteTransport::Mosh {
+                    port: if inherited_remote {
+                        if cfg.sandbox.remote.port == 0 {
+                            22
+                        } else {
+                            cfg.sandbox.remote.port
+                        }
+                    } else if e.ssh.port == 0 {
+                        22
+                    } else {
+                        e.ssh.port
+                    },
+                    forward_agent: if inherited_remote {
+                        cfg.sandbox.remote.forward_agent
+                    } else {
+                        e.ssh.forward_agent
+                    },
+                    kind: if transport == thegn_core::config::RemoteTransport::Mosh {
                         thegn_core::placement::TransportKind::Mosh
                     } else {
                         thegn_core::placement::TransportKind::Ssh
@@ -4502,7 +5061,7 @@ fn ssh_env_placements(cfg: &Config) -> Vec<(String, thegn_core::placement::SshPl
                     identity: opt(&e.ssh.identity),
                     extra_args: e.ssh.extra_args.clone(),
                 },
-                e.ssh.transport == thegn_core::config::RemoteTransport::Mosh,
+                transport == thegn_core::config::RemoteTransport::Mosh,
             ))
         })
         .collect()
@@ -4515,6 +5074,7 @@ fn ssh_env_placements(cfg: &Config) -> Vec<(String, thegn_core::placement::SshPl
 fn ssh_env_lines(
     name: &str,
     mosh_transport: bool,
+    mosh_client: bool,
     none_backend: bool,
     dtach: RuntimeProbe,
     mosh: RuntimeProbe,
@@ -4531,11 +5091,16 @@ fn ssh_env_lines(
     out.push("    reachable   yes".into());
     out.push(format!("    mosh-server {}", probe_word(mosh)));
     out.push(format!("    dtach       {}", probe_word(dtach)));
-    let mosh_keeps_alive = mosh_transport && mosh == RuntimeProbe::Present;
-    if dtach == RuntimeProbe::Absent && !mosh_keeps_alive {
+    let persistence = ssh_persistence_status(mosh_transport, dtach, mosh_client, mosh);
+    if persistence == "not_persistent" {
+        out.push("    refusing to start this ssh pane; no usable persistence path".into());
         out.push(format!(
-            "    {}",
-            thegn_core::placement::dtach_missing_warning()
+            "    next step: {}",
+            if mosh_transport {
+                "install dtach, or install the local mosh client and remote mosh-server"
+            } else {
+                "install dtach on the remote host"
+            }
         ));
     }
     for (bin, probe) in runtimes {
@@ -4554,7 +5119,7 @@ fn ssh_env_lines(
 
 /// Preflight each ssh env with a short bounded ssh probe per binary
 /// (`REMOTE_PROBE_TIMEOUT`); an unreachable host stops after the first probe.
-fn ssh_env_report(cfg: &Config) {
+fn ssh_env_report(cfg: &Config, persistence: &serde_json::Value) {
     let envs = ssh_env_placements(cfg);
     if envs.is_empty() {
         return;
@@ -4564,23 +5129,52 @@ fn ssh_env_report(cfg: &Config) {
         let placement = Placement::Ssh(ssh);
         let none_backend =
             cfg.env[&name].sandbox.backend == Some(thegn_core::config::SandboxBackend::None);
-        let dtach = placement.probe_runtime("dtach");
-        let (mosh, runtimes) = if dtach == RuntimeProbe::Unreachable {
-            (RuntimeProbe::Unreachable, Vec::new())
+        let row = persistence
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|row| row["source"] == "env" && row["name"] == name);
+        let dtach = row
+            .and_then(|row| row["dtach"].as_str())
+            .map(runtime_probe_from_word)
+            .unwrap_or(RuntimeProbe::Unreachable);
+        let mosh = row
+            .and_then(|row| row["mosh_server"].as_str())
+            .map(runtime_probe_from_word)
+            .unwrap_or(RuntimeProbe::Unreachable);
+        let mosh_client = row
+            .and_then(|row| row["mosh_client"].as_str())
+            .is_some_and(|client| client == "present");
+        let runtimes = if dtach == RuntimeProbe::Unreachable {
+            Vec::new()
         } else {
-            let mosh = placement.probe_runtime("mosh-server");
             // Only an OCI runtime holds a remote worktree; a host-toolchain
             // backend (bwrap, nspawn) from the local `[sandbox]` chain is dropped
             // on an ssh placement, so it is not probed here.
-            let runtimes: Vec<(&str, RuntimeProbe)> = SSH_ENV_RUNTIMES
+            SSH_ENV_RUNTIMES
                 .iter()
                 .map(|bin| (*bin, placement.probe_runtime(bin)))
-                .collect();
-            (mosh, runtimes)
+                .collect()
         };
-        for line in ssh_env_lines(&name, mosh_transport, none_backend, dtach, mosh, &runtimes) {
+        for line in ssh_env_lines(
+            &name,
+            mosh_transport,
+            mosh_client,
+            none_backend,
+            dtach,
+            mosh,
+            &runtimes,
+        ) {
             outln!("{line}");
         }
+    }
+}
+
+fn runtime_probe_from_word(word: &str) -> RuntimeProbe {
+    match word {
+        "present" => RuntimeProbe::Present,
+        "absent" => RuntimeProbe::Absent,
+        _ => RuntimeProbe::Unreachable,
     }
 }
 
@@ -5306,10 +5900,25 @@ fn core_deps_report() {
         }
         None => outln!("  gh            absent (optional — GitHub PR/issue features degrade)"),
     }
+    for line in local_tool_lines_with(thegn_core::util::which_path) {
+        outln!("{line}");
+    }
 }
 
-/// The core-dependency surface for `--json`: git presence/version/path and gh
-/// presence/auth/path. Never panics when a binary is absent.
+/// Presence-only inventory of external tools whose absence can otherwise
+/// surface later as a failed sandbox, remote connection, or Nix operation.
+fn local_tool_lines_with(mut find: impl FnMut(&str) -> Option<String>) -> Vec<String> {
+    ["podman", "docker", "bwrap", "systemd-run", "ssh", "nix", "git"]
+        .into_iter()
+        .map(|name| match find(name) {
+            Some(path) => format!("  {name:<13} present — {}", escape_path_display(&path)),
+            None => format!("  {name:<13} MISSING — install `{name}` to use this feature"),
+        })
+        .collect()
+}
+
+/// The core-dependency surface for `--json`: Git and gh details plus local
+/// sandbox/transport tool presence. Never panics when a binary is absent.
 fn core_deps_json() -> serde_json::Value {
     let git_path = thegn_core::util::which_path("git");
     let gh_path = thegn_core::util::which_path("gh");
@@ -5318,6 +5927,19 @@ fn core_deps_json() -> serde_json::Value {
         .as_ref()
         .and_then(|_| cmd_first_line("git", &["--version"]));
     let gh_auth = gh_path.as_ref().map(|_| gh_authenticated());
+    let local_tools = ["podman", "docker", "bwrap", "systemd-run", "ssh", "nix", "git"]
+        .into_iter()
+        .map(|name| {
+            let path = thegn_core::util::which_path(name);
+            (
+                name.to_string(),
+                serde_json::json!({
+                    "present": path.is_some(),
+                    "path": path,
+                }),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
     serde_json::json!({
         "git": {
             "present": git_path.is_some(),
@@ -5329,6 +5951,7 @@ fn core_deps_json() -> serde_json::Value {
             "path": gh_path,
             "authenticated": gh_auth,
         },
+        "local_tools": local_tools,
     })
 }
 
@@ -5756,7 +6379,7 @@ fn current_repo_root() -> Option<std::path::PathBuf> {
 }
 
 /// The top level of the linked worktree containing the current directory.
-/// Distinct from [`current_repo_root`], which deliberately follows the common
+/// Distinct from `current_repo_root`, which deliberately follows the common
 /// git directory back to the main checkout.
 fn current_worktree_root() -> Option<std::path::PathBuf> {
     let cwd = std::env::current_dir().ok()?;
@@ -5997,6 +6620,7 @@ fn reserved_backend_lines<'a>(messages: impl Iterator<Item = &'a str>) -> Vec<St
 /// escape"), and the policy each hardening preset imposes.
 fn sandbox_report(cfg: &Config) {
     outln!("Sandbox boundary");
+    active_escape_hatches_report(cfg);
     if !cfg.sandbox.enabled {
         outln!("  enabled       no  (panes run as plain host processes \u{2014} no containment)");
         stage_worker_access_report(cfg);
@@ -6064,7 +6688,19 @@ fn sandbox_report(cfg: &Config) {
                 backend.label()
             );
         }
-        if let Some(remedy) = &row.remedy {
+        let specific_remedy = if row.backend == Backend::Bwrap
+            && row.state == thegn_core::sandbox_support::BackendState::NotRunning
+        {
+            bwrap_probe_remedy(&thegn_core::sandbox_userns::status())
+        } else if row.backend == Backend::Systemd
+            && row.state == thegn_core::sandbox_support::BackendState::NotRunning
+        {
+            let evidence = thegn_core::sandbox_backend::systemd_probe_failure_evidence();
+            systemd_probe_remedy(evidence.as_deref())
+        } else {
+            None
+        };
+        if let Some(remedy) = specific_remedy.as_ref().or(row.remedy.as_ref()) {
             outln!("    {:<16} {:<11} \u{21b3} {remedy}", "", "");
         }
         // After the remedy: an unverified backend can also be stopped, and the
@@ -6073,6 +6709,12 @@ fn sandbox_report(cfg: &Config) {
             outln!("    {:<16} {:<11} \u{21b3} {caveat}", "", "");
         }
     }
+    let (selected, selected_class) = effective_first_ready(cfg, &report);
+    outln!(
+        "  selected      {} ({})",
+        selected.label(),
+        selected_class.as_str()
+    );
     match thegn_core::sandbox_support::first_ready(&report) {
         Some(r) => outln!("  selected      {} (first usable in the chain)", r.name),
         None => outln!("  selected      (none usable \u{2014} panes run on the host)"),
@@ -6125,6 +6767,87 @@ fn sandbox_report(cfg: &Config) {
     outln!("");
     enforcement_matrix_report(cfg);
     stage_worker_access_report(cfg);
+}
+
+/// Enumerate owner-controlled sandbox settings that reduce or bypass
+/// containment. Repo overlays cannot grant these settings; listing them here
+/// makes the effective owner choices visible during doctor review.
+fn active_escape_hatches(cfg: &Config) -> Vec<String> {
+    let sandbox = &cfg.sandbox;
+    let mut active = Vec::new();
+    if !sandbox.enabled {
+        active.push("sandbox disabled ([sandbox] enabled = false)".to_string());
+    }
+    if sandbox.backend == SandboxBackend::None
+        || sandbox.backend_chain.iter().any(|backend| backend == "none" || backend == "host")
+    {
+        active.push("host backend selected (backend/backend_chain)".to_string());
+    }
+    if sandbox.isolation_floor == Some(IsolationFloor::Off) {
+        active.push("isolation floor disabled (isolation_floor = off)".to_string());
+    }
+    if sandbox.profile == SandboxProfile::Open {
+        active.push("open sandbox profile".to_string());
+    }
+    if !sandbox.mounts.is_empty() {
+        active.push(format!("additional sandbox mounts ({})", sandbox.mounts.len()));
+    }
+    if !sandbox.env_passthrough.is_empty() {
+        active.push(format!(
+            "sandbox environment passthrough ({})",
+            sandbox.env_passthrough.len()
+        ));
+    }
+    let mut envs: Vec<_> = cfg.env.iter().collect();
+    envs.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, env) in envs {
+        let overlay = &env.sandbox;
+        let prefix = format!("[env.{name}.sandbox]");
+        if overlay.enabled == Some(false) {
+            active.push(format!("{prefix} disables the sandbox"));
+        }
+        if overlay.backend == Some(SandboxBackend::None)
+            || overlay.backend_chain.as_ref().is_some_and(|chain| {
+                chain.iter().any(|backend| backend == "none" || backend == "host")
+            })
+        {
+            active.push(format!("{prefix} selects host execution"));
+        }
+        if overlay.isolation_floor == Some(IsolationFloor::Off) {
+            active.push(format!("{prefix} disables the isolation floor"));
+        }
+        if overlay.profile == Some(SandboxProfile::Open) {
+            active.push(format!("{prefix} selects the open profile"));
+        }
+        if overlay.mounts.as_ref().is_some_and(|mounts| !mounts.is_empty()) {
+            active.push(format!("{prefix} adds sandbox mounts"));
+        }
+        if overlay
+            .env_passthrough
+            .as_ref()
+            .is_some_and(|vars| !vars.is_empty())
+        {
+            active.push(format!("{prefix} adds environment passthrough"));
+        }
+    }
+    if let Some(worktree) = current_worktree_root()
+        && crate::agent::force_host_requested(&worktree.to_string_lossy())
+    {
+        active.push(format!("run-on-host session pin ({})", worktree.display()));
+    }
+    active
+}
+
+fn active_escape_hatches_report(cfg: &Config) {
+    outln!("Active sandbox escape hatches");
+    let active = active_escape_hatches(cfg);
+    if active.is_empty() {
+        outln!("  none in the owner configuration");
+    } else {
+        for hatch in active {
+            outln!("  WARNING: {hatch}");
+        }
+    }
 }
 
 /// Report the empty executable-config placeholders currently present under
@@ -6310,21 +7033,25 @@ fn enforcement_matrix_report(cfg: &Config) {
         os.as_str()
     );
     outln!(
-        "  {:<14} {:<10} {:<22} {:<26} {:<26} class",
+        "  {:<14} {:<10} {:<22} {:<26} {:<10} {:<10} {:<26} class",
         "backend",
         "fs",
         "net",
         "ceiling",
+        "memory",
+        "pids",
         "scoping"
     );
     for r in sandbox_matrix::column_for(os) {
         let caveat = if r.verified { "" } else { "  (unverified)" };
         outln!(
-            "  {:<14} {:<10} {:<22} {:<26} {:<26} {}{}",
+            "  {:<14} {:<10} {:<22} {:<26} {:<10} {:<10} {:<26} {}{}",
             r.backend.label(),
             r.fs.as_str(),
             r.net.as_str(),
             r.ceiling_label(Some(probed)),
+            r.memory_label(Some(probed)),
+            r.pids.as_str(),
             r.scoping.as_str(),
             r.class.as_str(),
             caveat,
@@ -6725,22 +7452,120 @@ fn local_backend_report(cfg: &Config) -> Vec<thegn_core::sandbox_support::Backen
     )
 }
 
+/// Remediation for an installed bwrap whose live namespace probe failed.
+/// A PATH hit alone is not enough to make bwrap usable on hosts whose user
+/// namespaces are denied by container policy, sysctl, or AppArmor.
+fn bwrap_probe_remedy(status: &thegn_core::sandbox_userns::UsernsStatus) -> Option<String> {
+    use thegn_core::sandbox_userns::{BwrapFailure, UsernsStatus};
+    match status {
+        UsernsStatus::Available | UsernsStatus::SetuidBwrap => None,
+        UsernsStatus::AppArmorRestricted { .. } => None,
+        UsernsStatus::DisabledSysctl(key) => Some(format!(
+            "bwrap user namespaces are disabled by `{key}`; enable unprivileged user namespaces or use rootless Podman"
+        )),
+        UsernsStatus::Denied(BwrapFailure::UidMapDenied) => Some(
+            "bwrap could not set up its uid map (Permission denied); user namespaces are blocked by host/container policy, so enable them or use rootless Podman".into(),
+        ),
+        UsernsStatus::Denied(BwrapFailure::NoPermissionNs) => Some(
+            "bwrap was denied permission to create user namespaces; check AppArmor/container policy or use rootless Podman".into(),
+        ),
+        UsernsStatus::Denied(BwrapFailure::RtmNewaddr) => Some(
+            "bwrap could not create its network namespace; check host policy or use rootless Podman".into(),
+        ),
+        UsernsStatus::Denied(BwrapFailure::Other(stderr)) => Some(format!(
+            "bwrap namespace probe failed: {}; check host namespace policy or use rootless Podman",
+            sanitize_terminal_detail(stderr, 240)
+        )),
+        UsernsStatus::Unknown(reason) => Some(format!(
+            "bwrap namespace probe could not confirm support ({reason}); retry the probe or use rootless Podman"
+        )),
+    }
+}
+
+/// Explain why an installed systemd-run is unavailable to this login.
+fn systemd_probe_remedy(evidence: Option<&str>) -> Option<String> {
+    let detail = evidence?.to_ascii_lowercase();
+    let user_manager_failure = detail.contains("failed to connect to bus")
+        || detail.contains("no medium found")
+        || (detail.contains("user@") && detail.contains("not found"));
+    user_manager_failure.then(|| {
+        "systemd-run could not reach this login's user manager; start the user manager or use bwrap/rootless Podman".into()
+    })
+}
+
+fn sanitize_terminal_detail(detail: &str, max_chars: usize) -> String {
+    detail
+        .chars()
+        .map(|ch| if ch.is_control() || ch.is_whitespace() { ' ' } else { ch })
+        .filter(|ch| *ch != '\u{1b}')
+        .take(max_chars)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Resolve the backend and class the local shell would actually enter.
 fn effective_first_ready(
     cfg: &Config,
     report: &[thegn_core::sandbox_support::BackendSupport],
 ) -> (Backend, IsolationClass) {
+    effective_first_ready_with(cfg, report, |backend| {
+        backend.accepts_runtime_flag()
+            && cfg_oci_runtime(cfg).is_some_and(
+                |rt| match thegn_core::sandbox_runtime::runtime_req(rt) {
+                    Some(req) => {
+                        thegn_core::util::which_path(req.binary).is_some()
+                            && (!req.needs_kvm || thegn_core::util::kvm_accessible())
+                    }
+                    None => true,
+                },
+            )
+    })
+}
+
+fn effective_first_ready_with(
+    cfg: &Config,
+    report: &[thegn_core::sandbox_support::BackendSupport],
+    runtime_works: impl Fn(Backend) -> bool,
+) -> (Backend, IsolationClass) {
     if !cfg.sandbox.enabled {
         return (Backend::None, IsolationClass::HostProcess);
     }
-    thegn_core::sandbox_support::first_ready(report)
-        .map(|ready| {
-            (
-                ready.backend,
-                ready.isolation.unwrap_or(IsolationClass::HostProcess),
-            )
-        })
-        .unwrap_or((Backend::None, IsolationClass::HostProcess))
+    let floor = thegn_core::sandbox_floor::floor_in_force(&cfg.sandbox, false);
+    let on_miss = thegn_core::sandbox_floor::miss_policy_in_force(&cfg.sandbox);
+    for candidate in thegn_core::launch_backend::candidates(&cfg.sandbox) {
+        let Some(backend) = Backend::from_config(candidate.backend) else {
+            continue;
+        };
+        let ready = report
+            .iter()
+            .find(|row| row.backend == backend)
+            .is_some_and(|row| row.state.usable());
+        let runtime_works = runtime_works(backend);
+        if backend != Backend::None && !ready {
+            continue;
+        }
+        let actual = isolation_of(
+            backend.label(),
+            if runtime_works {
+                cfg_oci_runtime(cfg)
+            } else {
+                None
+            },
+        )
+        .unwrap_or(IsolationClass::HostProcess);
+        let admitted = match thegn_core::sandbox_floor::decide(floor, on_miss, actual, actual) {
+            thegn_core::sandbox_floor::FloorDecision::Ok
+            | thegn_core::sandbox_floor::FloorDecision::BypassProvider
+            | thegn_core::sandbox_floor::FloorDecision::Degrade(_) => true,
+            thegn_core::sandbox_floor::FloorDecision::Fail(_) => false,
+        };
+        if admitted {
+            return (backend, actual);
+        }
+    }
+    (Backend::None, IsolationClass::HostProcess)
 }
 
 /// The human-readable containment state, kept pure for direct formatter tests.
@@ -6819,6 +7644,7 @@ fn cpu_cap_key(m: thegn_core::sandbox_cpucap::CpuCap) -> &'static str {
 /// ceiling or a soft `nice` fallback (or unset). Detection only.
 fn cpu_cap_report(cfg: &Config) {
     let limits = &cfg.sandbox.limits;
+    let host_os = thegn_core::sandbox_backend::host_os();
     // The hardware count, matching what `set_aggregate_caps` would publish.
     let ncpu = thegn_core::sandbox_cpucap::physical_ncpu();
     let per_pane = limits.cpu.as_deref().filter(|s| !s.trim().is_empty());
@@ -6853,7 +7679,11 @@ fn cpu_cap_report(cfg: &Config) {
         outln!(
             "  cpu cap       {}  ({})",
             parts.join(" · "),
-            facts.label_on(thegn_core::sandbox_backend::host_os())
+            if host_os == thegn_core::sandbox_backend::HostOs::MacOs && facts.nice {
+                "soft (nice/QoS)".to_string()
+            } else {
+                facts.label_on(host_os)
+            }
         );
         if let Some(note) = thegn_core::sandbox_cpucap::detected_scope_skipped_note() {
             outln!("  cpu cap note  {note}");
@@ -6863,17 +7693,36 @@ fn cpu_cap_report(cfg: &Config) {
     // things: per-pane is a hard `MemoryMax` (exceed it and the pane's tree is
     // OOM-killed), aggregate is a `MemoryHigh` watermark (exceed it and the
     // slice is throttled and reclaimed, never killed).
-    let mut mem = Vec::new();
-    if let Some(m) = mem_pane {
-        mem.push(format!("{m}/pane hard"));
-    }
-    if let Some(m) = &mem_total {
-        mem.push(format!("{m} total (high-water)"));
-    }
-    if !mem.is_empty() {
-        outln!("  mem cap       {}", mem.join(" · "));
+    if let Some(summary) = memory_cap_summary(mem_pane, mem_total.as_deref(), host_os) {
+        outln!("  mem cap       {summary}");
     }
     slice_live_report(total.as_deref(), mem_total.as_deref());
+}
+
+fn memory_cap_summary(
+    per_pane: Option<&str>,
+    total: Option<&str>,
+    host_os: thegn_core::sandbox_backend::HostOs,
+) -> Option<String> {
+    let macos = host_os == thegn_core::sandbox_backend::HostOs::MacOs;
+    let mut parts = Vec::new();
+    if let Some(memory) = per_pane {
+        if macos {
+            parts.push(format!(
+                "{memory}/pane memory limit not enforceable for local macOS host panes; use apple or podman for a hard ceiling"
+            ));
+        } else {
+            parts.push(format!("{memory}/pane hard"));
+        }
+    }
+    if let Some(memory) = total {
+        if macos {
+            parts.push(format!("{memory} total not enforceable without a cgroup-backed host"));
+        } else {
+            parts.push(format!("{memory} total (high-water)"));
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// Configured-vs-live for the shared slice, plus a drift flag.
@@ -7277,10 +8126,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn macos_doctor_reports_configured_memory_and_unenforced_matrix_cells() {
+        let os = thegn_core::sandbox_backend::HostOs::MacOs;
+        let summary = memory_cap_summary(Some("4g"), None, os).expect("configured memory summary");
+        let facts = thegn_core::sandbox_cpucap::CapFacts {
+            systemd_run: false,
+            cgroup_cpu_delegated: false,
+            user_manager: false,
+            nice: true,
+        };
+        let row = thegn_core::sandbox_matrix::row(thegn_core::sandbox::Backend::None, os);
+        let report = format!(
+            "mem cap {summary}\nCPU {}\nmemory {}\npids {}",
+            row.ceiling_label(Some(facts)),
+            row.memory_label(Some(facts)),
+            row.pids.as_str()
+        );
+
+        assert!(report.contains("4g/pane memory limit not enforceable for local macOS host panes"));
+        assert!(report.contains("CPU soft (nice/QoS)"));
+        assert!(report.contains("memory none"));
+        assert!(report.contains("pids none"));
+    }
+
+    #[test]
+    fn named_host_ssh_env_resolves_launch_placement_and_warns_without_tools() {
+        let cfg: Config = toml::from_str(
+            "[env.builder-env]\nplacement = \"ssh\"\nhost = \"builder\"\n\n\
+             [host.builder]\nreach = \"ssh\"\n\n\
+             [host.builder.ssh]\nhost = \"build@builder.invalid\"\ntransport = \"ssh\"\n",
+        )
+        .expect("named-host SSH config parses");
+        let placements = ssh_env_placements(&cfg);
+        assert_eq!(placements.len(), 1);
+        let (name, ssh, mosh) = &placements[0];
+        assert_eq!(name, "builder-env");
+        assert_eq!(ssh.host, "build@builder.invalid");
+        assert!(!mosh);
+
+        let lines = ssh_env_lines(
+            name,
+            *mosh,
+            false,
+            false,
+            RuntimeProbe::Absent,
+            RuntimeProbe::Absent,
+            &[],
+        );
+        assert!(
+            lines
+                .join("\n")
+                .contains("refusing to start this ssh pane"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
     fn ssh_env_lines_unreachable_stops_after_one_line() {
         let lines = ssh_env_lines(
             "box",
             true,
+            false,
             false,
             RuntimeProbe::Unreachable,
             RuntimeProbe::Unreachable,
@@ -7291,11 +8197,12 @@ mod tests {
     }
 
     #[test]
-    fn ssh_env_lines_without_runtime_names_backend_none() {
+    fn ssh_env_lines_configured_none_backend_suppresses_runtime_recommendation() {
         let lines = ssh_env_lines(
             "box",
             true,
             false,
+            true,
             RuntimeProbe::Present,
             RuntimeProbe::Absent,
             &[
@@ -7307,10 +8214,7 @@ mod tests {
         assert!(text.contains("reachable   yes"), "{text}");
         assert!(text.contains("mosh-server absent"), "{text}");
         assert!(text.contains("dtach       present"), "{text}");
-        assert!(
-            text.contains("[env.box.sandbox] backend = \"none\""),
-            "{text}"
-        );
+        assert!(!text.contains("no container runtime found"), "{text}");
     }
 
     #[test]
@@ -7319,6 +8223,7 @@ mod tests {
             "box",
             true,
             false,
+            false,
             RuntimeProbe::Absent,
             RuntimeProbe::Absent,
             &[],
@@ -7326,16 +8231,17 @@ mod tests {
         let text = lines.join("\n");
         assert!(text.contains("mosh-server absent"), "{text}");
         assert!(text.contains("dtach       absent"), "{text}");
-        assert!(text.contains("pane will END when you detach"), "{text}");
-        assert!(text.contains("brew install dtach"), "{text}");
-        assert!(text.contains("apt install dtach"), "{text}");
+        assert!(text.contains("refusing to start this ssh pane"), "{text}");
         assert!(
-            text.contains("install mosh-server and use mosh transport to keep it alive"),
+            text.contains(
+                "install dtach, or install the local mosh client and remote mosh-server"
+            ),
             "{text}"
         );
 
         let plain_ssh_with_mosh_server = ssh_env_lines(
             "box",
+            false,
             false,
             false,
             RuntimeProbe::Absent,
@@ -7345,12 +8251,13 @@ mod tests {
         assert!(
             plain_ssh_with_mosh_server
                 .join("\n")
-                .contains("pane will END when you detach"),
+                .contains("refusing to start this ssh pane"),
             "{plain_ssh_with_mosh_server:?}"
         );
 
         let mosh_transport_with_server = ssh_env_lines(
             "box",
+            true,
             true,
             false,
             RuntimeProbe::Absent,
@@ -7360,7 +8267,7 @@ mod tests {
         assert!(
             !mosh_transport_with_server
                 .join("\n")
-                .contains("pane will END when you detach"),
+                .contains("refusing to start this ssh pane"),
             "{mosh_transport_with_server:?}"
         );
     }
@@ -7371,6 +8278,7 @@ mod tests {
             "box",
             true,
             false,
+            true,
             RuntimeProbe::Present,
             RuntimeProbe::Absent,
             &[("podman", RuntimeProbe::Present)],
@@ -7379,6 +8287,7 @@ mod tests {
         assert!(ok.join("\n").contains("mosh-server absent"));
         let none = ssh_env_lines(
             "box",
+            true,
             true,
             true,
             RuntimeProbe::Present,
@@ -7952,8 +8861,8 @@ mod tests {
             ("GITHUB_TOKEN", ""),
         ]);
         let cfg = Config::default();
-        assert!(run(&cfg, false, false, Config::path(), None, &[]).is_ok());
-        assert!(run(&cfg, true, false, Config::path(), None, &[]).is_ok());
+        assert!(run(&cfg, false, false, false, Config::path(), None, &[]).is_ok());
+        assert!(run(&cfg, true, false, false, Config::path(), None, &[]).is_ok());
     }
 
     /// THE-70. The three states must read differently — "unknown" in
@@ -8662,6 +9571,39 @@ agent = "plain-agent"
     }
 
     #[test]
+    fn doctor_gives_uid_map_remediation_for_denied_bwrap() {
+        let remedy = bwrap_probe_remedy(&thegn_core::sandbox_userns::UsernsStatus::Denied(
+            thegn_core::sandbox_userns::BwrapFailure::UidMapDenied,
+        ))
+        .expect("denied user namespace has a remedy");
+        assert!(remedy.contains("uid map (Permission denied)"), "{remedy}");
+        assert!(remedy.contains("rootless Podman"), "{remedy}");
+    }
+
+    #[test]
+    fn doctor_sanitizes_other_bwrap_probe_detail_for_terminal_output() {
+        let remedy = bwrap_probe_remedy(&thegn_core::sandbox_userns::UsernsStatus::Denied(
+            thegn_core::sandbox_userns::BwrapFailure::Other(
+                "bad\u{1b}[31m\nsecond line".into(),
+            ),
+        ))
+        .unwrap();
+        assert!(!remedy.contains('\u{1b}'));
+        assert!(!remedy.contains('\n'));
+        assert!(remedy.contains("bad [31m second line"), "{remedy}");
+    }
+
+    #[test]
+    fn doctor_explains_systemd_user_manager_only_for_matching_evidence() {
+        let remedy = systemd_probe_remedy(Some("Failed to connect to bus: No medium found"))
+            .expect("user manager failure evidence has a remedy");
+        assert!(remedy.contains("user manager"), "{remedy}");
+        assert!(remedy.contains("rootless Podman"), "{remedy}");
+        assert_eq!(systemd_probe_remedy(Some("unknown runtime error")), None);
+        assert_eq!(systemd_probe_remedy(None), None);
+    }
+
+    #[test]
     fn doctor_marks_runtime_ignored_for_unsupported_engine() {
         assert_eq!(
             oci_runtime_status(Some(Backend::Apple), "runsc"),
@@ -8874,8 +9816,40 @@ args = ["--verbose"]
             v["gh"]["present"].as_bool().unwrap(),
             !v["gh"]["path"].is_null()
         );
+        for name in ["podman", "docker", "bwrap", "systemd-run", "ssh", "nix", "git"] {
+            assert!(v["local_tools"][name]["present"].is_boolean(), "{name}");
+            assert_eq!(
+                v["local_tools"][name]["present"].as_bool().unwrap(),
+                !v["local_tools"][name]["path"].is_null(),
+                "{name}"
+            );
+        }
         // The human report also runs without panicking.
         core_deps_report();
+    }
+
+    #[test]
+    fn local_tool_rows_name_each_missing_runtime_and_install_hint() {
+        let lines = local_tool_lines_with(|_| None);
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.split_whitespace().next().unwrap_or_default())
+                .collect::<Vec<_>>(),
+            ["podman", "docker", "bwrap", "systemd-run", "ssh", "nix", "git"]
+        );
+        for line in lines {
+            assert!(line.contains("MISSING"), "{line}");
+            assert!(line.contains("install"), "{line}");
+        }
+    }
+
+    #[test]
+    fn local_tool_rows_escape_control_characters_in_present_paths() {
+        let lines = local_tool_lines_with(|_| Some("/tmp/tool\n\t\u{1b}[31m".into()));
+        assert!(lines[0].contains(r"/tmp/tool\n\t\u{1b}[31m"), "{}", lines[0]);
+        assert!(!lines[0].contains('\n'));
+        assert!(!lines[0].contains('\t'));
     }
 
     const ALL_WORKER_READINESS: [thegn_core::sandbox_worker_ready::WorkerReadiness; 8] = {
@@ -9350,6 +10324,39 @@ args = ["--verbose"]
     }
 
     #[test]
+    fn doctor_lists_each_configured_sandbox_escape_hatch() {
+        let cfg: Config = toml::from_str(
+            r#"
+                [sandbox]
+                enabled = false
+                backend = "none"
+                backend_chain = ["none"]
+                isolation_floor = "off"
+                profile = "open"
+                mounts = ["/data:/data:ro"]
+                env_passthrough = ["EXAMPLE_TOKEN"]
+                [env.open.sandbox]
+                profile = "open"
+                backend = "none"
+            "#,
+        )
+        .unwrap();
+        let active = active_escape_hatches(&cfg).join("\n");
+        for hatch in [
+            "sandbox disabled",
+            "host backend selected",
+            "isolation floor disabled",
+            "open sandbox profile",
+            "additional sandbox mounts (1)",
+            "sandbox environment passthrough (1)",
+            "[env.open.sandbox] selects host execution",
+            "[env.open.sandbox] selects the open profile",
+        ] {
+            assert!(active.contains(hatch), "missing {hatch}: {active}");
+        }
+    }
+
+    #[test]
     fn network_rules_line_for_provider_env() {
         use thegn_core::config::{EnvConfig, EnvProviderConfig, PlacementMode, SandboxOverlay};
         // Hostname lists only matter with networking on; networking must be on.
@@ -9819,7 +10826,7 @@ args = ["--verbose"]
         drop(db);
 
         assert_eq!(
-            daemon_health(),
+            daemon_health(&Config::default()),
             ("reachable", Some("9.9.9-hashed".to_string()))
         );
     }
@@ -9854,7 +10861,10 @@ args = ["--verbose"]
     fn doctor_db_sections_never_create_the_state_db() {
         let state = thegn_core::testenv::IsolatedState::new();
 
-        assert_eq!(daemon_health(), ("no daemon registered", None));
+        assert_eq!(
+            daemon_health(&Config::default()),
+            ("no daemon registered", None)
+        );
         assert_eq!(worktree_identity_json()["state_db"], "no database yet");
         assert!(lifecycle_hooks_json(&Config::default()).is_object());
         assert!(toolchain_json(&Config::default()).is_object());
@@ -9877,7 +10887,7 @@ args = ["--verbose"]
         drop(conn);
 
         let report = worktree_identity_json();
-        let _health = daemon_health();
+        let _health = daemon_health(&Config::default());
 
         assert_eq!(
             thegn_core::db::on_disk_schema_version(),
@@ -9967,7 +10977,7 @@ args = ["--verbose"]
         .expect("write daemon row");
 
         assert_eq!(
-            daemon_health().1,
+            daemon_health(&Config::default()).1,
             Some("9.9.9-test".to_string()),
             "doctor must see daemon rows committed only to the live WAL"
         );
@@ -10042,5 +11052,317 @@ args = ["--verbose"]
 
         let clean = path_setting_warnings(&Config::default());
         assert!(clean.is_empty());
+    }
+
+    fn strict_fixture(name: &str) -> &'static str {
+        match name {
+            "healthy" => include_str!("fixtures/doctor-strict-healthy.json"),
+            "no-backend" => include_str!("fixtures/doctor-strict-no-backend.json"),
+            "update-available" => include_str!("fixtures/doctor-strict-update-available.json"),
+            "ssh-no-persistence" => include_str!("fixtures/doctor-strict-ssh-no-persistence.json"),
+            "daemon-mismatch" => include_str!("fixtures/doctor-strict-daemon-mismatch.json"),
+            _ => unreachable!("fixture name is fixed by the test"),
+        }
+    }
+
+    fn assert_strict_fixture(name: &str, report: serde_json::Value, exit_code: i32) {
+        let fixture = strict_fixture(name).replace("__CLIENT_VERSION__", env!("CARGO_PKG_VERSION"));
+        let expected: serde_json::Value =
+            serde_json::from_str(&fixture).expect("strict fixture is valid JSON");
+        assert_eq!(report, expected, "{name}");
+        let strict = report.get("strict").unwrap_or(&report);
+        assert_eq!(strict_exit_code(strict), exit_code, "{name}");
+        assert_eq!(
+            strict_exit_code(strict),
+            if exit_code == 0 {
+                crate::cmd::EXIT_OK
+            } else {
+                crate::cmd::EXIT_ERROR
+            },
+            "{name} command exit mapping"
+        );
+        assert_eq!(strict_result(strict).is_ok(), exit_code == 0, "{name}");
+    }
+
+    #[test]
+    fn strict_healthy_snapshot_exits_zero() {
+        let mut cfg = Config::default();
+        cfg.sandbox.enabled = false;
+        let violations = strict_violations(
+            &cfg,
+            false,
+            IsolationClass::HostProcess,
+            "no daemon registered",
+            None,
+            &serde_json::json!([]),
+        );
+        assert_strict_fixture("healthy", strict_json_from_violations(violations), 0);
+    }
+
+    #[test]
+    fn strict_no_backend_and_floor_miss_snapshot_exits_one() {
+        let mut cfg = Config::default();
+        cfg.sandbox.enabled = true;
+        cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
+        cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::SharedKernel);
+        let violations = strict_violations(
+            &cfg,
+            false,
+            IsolationClass::HostProcess,
+            "no daemon registered",
+            None,
+            &serde_json::json!([]),
+        );
+        assert_strict_fixture("no-backend", strict_json_from_violations(violations), 1);
+    }
+
+    #[test]
+    fn strict_update_available_snapshot_stays_healthy() {
+        let mut cfg = Config::default();
+        cfg.sandbox.enabled = false;
+        let violations = strict_violations(
+            &cfg,
+            false,
+            IsolationClass::HostProcess,
+            "no daemon registered",
+            None,
+            &serde_json::json!([]),
+        );
+        let report = serde_json::json!({
+            "update": {
+                "available": "thegn 9.9.9 is available",
+                "version": "9.9.9",
+                "upgrade": "thegn update",
+            },
+            "strict": strict_json_from_violations(violations),
+        });
+        assert_strict_fixture("update-available", report, 0);
+    }
+
+    #[test]
+    fn strict_ssh_without_dtach_or_mosh_snapshot_exits_one() {
+        let mut cfg = Config::default();
+        cfg.sandbox.enabled = false;
+        let violations = strict_violations(
+            &cfg,
+            false,
+            IsolationClass::HostProcess,
+            "no daemon registered",
+            None,
+            &serde_json::json!([{
+                "source": "env",
+                "name": "example",
+                "transport": "ssh",
+                "dtach": "absent",
+                "mosh_server": "absent",
+                "mosh_client": "absent",
+                "reachable": true,
+                "verified": true,
+                "status": "not_persistent",
+            }]),
+        );
+        assert_strict_fixture(
+            "ssh-no-persistence",
+            strict_json_from_violations(violations),
+            1,
+        );
+    }
+
+    #[test]
+    fn strict_unreachable_ssh_is_unknown_and_does_not_fail() {
+        let mut cfg = Config::default();
+        cfg.sandbox.enabled = false;
+        let violations = strict_violations(
+            &cfg,
+            false,
+            IsolationClass::HostProcess,
+            "no daemon registered",
+            None,
+            &serde_json::json!([{
+                "source": "env",
+                "name": "example-host",
+                "transport": "ssh",
+                "dtach": "unreachable (ssh transport failed)",
+                "mosh_server": "unreachable (ssh transport failed)",
+                "mosh_client": "absent",
+                "reachable": false,
+                "verified": false,
+                "status": "unverified",
+            }]),
+        );
+        assert_strict_fixture("healthy", strict_json_from_violations(violations), 0);
+    }
+
+    #[test]
+    fn strict_daemon_version_mismatch_snapshot_exits_one() {
+        let mut cfg = Config::default();
+        cfg.sandbox.enabled = false;
+        let violations = strict_violations(
+            &cfg,
+            false,
+            IsolationClass::HostProcess,
+            "reachable",
+            Some("0.0.0"),
+            &serde_json::json!([]),
+        );
+        assert_strict_fixture(
+            "daemon-mismatch",
+            strict_json_from_violations(violations),
+            1,
+        );
+    }
+
+    #[test]
+    fn ssh_persistence_uses_transport_and_ssh_fallback() {
+        assert_eq!(
+            ssh_persistence_status(false, RuntimeProbe::Absent, false, RuntimeProbe::Present),
+            "not_persistent",
+            "a remote mosh-server cannot keep a plain SSH pane alive"
+        );
+        assert_eq!(
+            ssh_persistence_status(true, RuntimeProbe::Absent, true, RuntimeProbe::Present),
+            "persistent"
+        );
+        assert_eq!(
+            ssh_persistence_status(true, RuntimeProbe::Absent, false, RuntimeProbe::Present),
+            "not_persistent",
+            "without the local mosh client the pane falls back to SSH, which needs dtach"
+        );
+    }
+
+    #[test]
+    fn unverified_ssh_and_schema_mismatch_are_explicit() {
+        assert_eq!(
+            ssh_persistence_status(
+                true,
+                RuntimeProbe::Unreachable,
+                false,
+                RuntimeProbe::Unreachable
+            ),
+            "unverified"
+        );
+        assert!(daemon_schema_mismatch_state(true).starts_with("unverified (live daemon endpoint"));
+        assert!(
+            daemon_schema_mismatch_state(false).starts_with("unverified (state DB schema differs")
+        );
+        let cfg = Config::default();
+        let violations = strict_violations(
+            &cfg,
+            false,
+            IsolationClass::HostProcess,
+            daemon_schema_mismatch_state(true),
+            None,
+            &serde_json::json!([]),
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.check == "daemon_version")
+        );
+    }
+
+    #[test]
+    fn selected_backend_skips_floor_miss_and_degraded_oci_runtime() {
+        use thegn_core::sandbox_support::{BackendState, BackendSupport};
+        let mut cfg = Config::default();
+        cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
+        cfg.sandbox.backend_chain = vec!["jobobject".into(), "podman".into()];
+        cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::SharedKernel);
+        let report = vec![
+            BackendSupport {
+                backend: Backend::WinJobObject,
+                name: "jobobject".into(),
+                state: BackendState::Ready,
+                isolation: Some(IsolationClass::HostProcess),
+                remedy: None,
+                caveat: None,
+            },
+            BackendSupport {
+                backend: Backend::Podman,
+                name: "podman".into(),
+                state: BackendState::Ready,
+                isolation: Some(IsolationClass::SharedKernel),
+                remedy: None,
+                caveat: None,
+            },
+        ];
+        let (selected, _) = effective_first_ready_with(&cfg, &report, |_| false);
+        assert_eq!(selected, Backend::Podman);
+
+        cfg.sandbox.backend_chain =
+            vec![thegn_core::config::SandboxBackend::Podman.as_str().into()];
+        cfg.sandbox.oci_runtime = "krun".into();
+        cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::GuestKernel);
+        let (selected, actual) = effective_first_ready_with(&cfg, &report[1..], |_| false);
+        assert_eq!(selected, Backend::None);
+        assert_eq!(actual, IsolationClass::HostProcess);
+    }
+
+    #[test]
+    fn default_usage_gauge_is_disabled_without_network_consent() {
+        let cfg = Config::default();
+        assert_eq!(
+            usage_gauge_json(&cfg),
+            serde_json::json!({
+                "enabled": false,
+                "opted_in": false,
+                "allow_network": false,
+                "readiness": "disabled",
+            })
+        );
+        let mut opted_in = cfg;
+        opted_in.usage.enabled = true;
+        opted_in.usage.allow_network = true;
+        assert_eq!(usage_gauge_json(&opted_in)["readiness"], "network_opted_in");
+    }
+
+    #[test]
+    fn legacy_remote_placement_and_bridge_applicability_are_reported() {
+        let mut cfg = Config::default();
+        assert!(!bridge_required_for_launch(&cfg));
+        assert!(bridge_violation(false, "absent").is_none());
+        assert!(sandbox_remote_placement(&cfg).is_none());
+        cfg.sandbox.remote.host = "build-host-1".into();
+        let placement =
+            sandbox_remote_placement(&cfg).expect("legacy remote is a launch placement");
+        assert!(matches!(placement, Placement::Ssh(_)));
+        assert!(bridge_required_for_launch(&cfg));
+        let inherited = thegn_core::config::EnvConfig {
+            placement: thegn_core::config::PlacementMode::Ssh,
+            ..Default::default()
+        };
+        cfg.env.insert("inherited".into(), inherited);
+        let inventory = ssh_persistence_unverified(&cfg);
+        assert!(
+            inventory
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| { row["source"] == "sandbox.remote" && row["name"] == "default" })
+        );
+        assert!(
+            inventory
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| { row["source"] == "env" && row["name"] == "inherited" })
+        );
+        assert_eq!(
+            bridge_violation(true, "absent").map(|v| v.check),
+            Some("resident_bridge")
+        );
+        assert!(bridge_violation(true, "present").is_none());
+    }
+
+    #[test]
+    fn invalid_env_ssh_destination_is_dropped_before_probe_construction() {
+        let mut cfg = Config::default();
+        let mut env = thegn_core::config::EnvConfig {
+            placement: thegn_core::config::PlacementMode::Ssh,
+            ..Default::default()
+        };
+        env.ssh.host = "-oProxyCommand=id".into();
+        cfg.env.insert("bad-target".into(), env);
+        assert!(ssh_env_placements(&cfg).is_empty());
     }
 }

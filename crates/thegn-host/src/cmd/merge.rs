@@ -360,8 +360,12 @@ fn retry(worktree: Option<String>) -> Result<()> {
     let wt = crate::merge_ops::canonical_worktree(&super::resolve_worktree(worktree));
     let wt_s = wt.to_string_lossy().to_string();
     let db = Db::open()?;
-    match retry_message(&wt_s, &db.retry_held_merge_entry(&wt_s)?) {
+    let outcome = db.retry_held_merge_entry(&wt_s)?;
+    match retry_message(&wt_s, &outcome) {
         Ok(message) => outln!("{message}"),
+        Err(message) if matches!(outcome, MergeRetryOutcome::Claimed) => {
+            return Err(anyhow::anyhow!("{message}").context("thegn-refusal:merge-retry-claimed"));
+        }
         Err(message) => anyhow::bail!("{message}"),
     }
     Ok(())
@@ -965,7 +969,8 @@ fn rm(cfg: &Config, worktree: Option<String>) -> Result<()> {
             .chain()
             .any(|cause| cause.is::<thegn_core::store::MergeClaimActive>())
         {
-            anyhow::bail!("{}", rm_claimed_message(&wt_s));
+            return Err(anyhow::anyhow!("{}", rm_claimed_message(&wt_s))
+                .context("thegn-refusal:merge-remove-claimed"));
         }
         return Err(error);
     }
@@ -1241,11 +1246,10 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
         outln!(
             "Draining {} branch(es) into {target}{}…",
             items.len(),
-            match (mq.gate_on, mq.gate_command.is_empty()) {
+            match (mq.gate_on, mq.gate_command.trim().is_empty()) {
                 (true, false) => format!(" (gate: {})", mq.gate_command),
-                // Say "ungated" out loud: an unintentionally ungated drain used
-                // to look identical to a gated one (the suffix was just absent).
-                _ => " (UNGATED — no gate_command)".to_string(),
+                _ => " (no gate — branches will be held unless a trusted attestation matches)"
+                    .to_string(),
             }
         );
         for warning in &provider_warnings {
@@ -1635,6 +1639,7 @@ fn land(cfg: &Config, worktree: Option<String>) -> Result<()> {
             paths,
             submodule_conflicts,
             driver_refusal,
+            ..
         } => {
             lifecycle(LifecycleEvent::Failed);
             let detail =

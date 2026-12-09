@@ -179,7 +179,8 @@ missing or unavailable; presence checks do not cache that result as absent.
 - `[ci]` — cached, bounded CI run/log reads. `log_cache_runs = 0` disables
   persistence; `[ci.autofix] mode = "off"|"suggest"|"auto"` defaults to off
   and reuses the existing trusted PR-queue agent policy.
-- `[merge_queue]`, `[pr_queue]`, `[autopilot]`, `[sandbox]`, `[limits]`,
+- `[merge]` path conflict strategies, `[merge_queue]`, `[pr_queue]`,
+  `[autopilot]`, `[sandbox]`, `[limits]`,
   `[share]`, `[forward]`, `[media]`, `[network]`, `[replay]`, `[lifecycle]` —
   optional feature groups.
 - `[lifecycle.snapshot]` stores hibernation artifacts locally by default or in
@@ -381,8 +382,9 @@ post-create completion gate. It never blocks the compositor event loop.
 Failure defaults are `block` for `pre_create` and `pre_destroy`, and `warn`
 for the other four events. A blocking `pre_create` prevents the git checkout
 and registration. A failed `pre_destroy` leaves a user-requested worktree in
-place; `wt rm --force` reuses the existing force confirmation to skip that
-veto. Unattended merge cleanup and rollback use warn-and-continue semantics.
+place; legacy `wt rm --force` retains its hook-veto override. `wt rm --yes`
+skips only the confirmation prompt. Unattended merge cleanup and rollback use
+warn-and-continue semantics.
 Repo hooks remain warn-only even after trust approval, so a cloned repository
 cannot veto a local operation.
 
@@ -647,7 +649,13 @@ creates one), but if it exists it must be admissible. Values the runtime has
 always clamped or dropped (`metrics`, `preview`, `clipboard`, `bars` display
 settings) still clamp — each named in a warning. `thegn config validate` and
 `thegn doctor` run exactly this admission, so they report what a launch
-would refuse.
+would refuse. Syntax errors, duplicate keys, wrong types, unknown security
+keys and invalid sandbox policy report a source line when TOML can locate the
+problem. An invalid hot reload keeps the last good generation visible, marks
+the configuration degraded, and refuses new launches until a valid reload.
+Config files are read within byte and structure budgets before parsing. A final
+symlink is refused even when it points to an ordinary file, and diagnostics
+show safe error categories and source locations without echoing config values.
 
 Diagnostic and recovery verbs deliberately stay usable when the
 configuration or the state database is what is broken: `config
@@ -690,7 +698,7 @@ not having one.
 Unknown keys depend on where they are. In a **security-relevant** table they
 refuse the launch, because "ignored" there can mean a policy you wrote is
 silently not applied: `[sandbox]` (and everything nested under it),
-`[database]`, `[remote]`, `[network]`, `[merge_queue]`, `[pr_queue]`,
+`[database]`, `[remote]`, `[network]`, `[merge]`, `[merge_queue]`, `[pr_queue]`,
 `[[agents]]`, `[[tools]]`, `[actions]`, `[git_commands]`, `[accounts]`,
 `[identities]`, `[hooks]`, `[lifecycle]`, `[env.*]`, `[host.*]`,
 `[host_discovery]`, `[placement]`, `[plugins]`, `[automations]`,
@@ -742,7 +750,8 @@ rejects. It also exposes `confirmDelete` and the scalar theme options
 It also exposes `sessionScrollbackLines`, `sessionRestoreGraceSecs`,
 `sessionFocusOnCreate` and `sessionResidentPoolLimit` for `[session]`, and
 `clipboardImagePaste`, `clipboardMaxImageBytes`, `clipboardRemoteDir` and
-`clipboardKeepHours` and `clipboardPersistRegisters` for `[clipboard]`.
+`clipboardKeepHours`, `clipboardPersistRegisters` and
+`clipboardAllowPaneWrites` for `[clipboard]`.
 It also exposes `locEnabled`, `locScanIntervalSecs`, `locMaxScanPerRound` and
 `locWatchInvalidateSecs` for `[loc]`, and `replayEnabled`,
 `replayMaxBytesPerPane`, `replayMaxDurationSecs`, `replayKeyframeIntervalMs`,

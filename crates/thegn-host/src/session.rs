@@ -271,6 +271,21 @@ impl Tab {
         if live.contains(&closed) {
             return false;
         }
+        self.pane_cwds.remove(&closed);
+        self.pane_cmds.remove(&closed);
+        self.pane_sessions.remove(&closed);
+        self.pane_scrollback.remove(&closed);
+        self.repair_focus_after_pane_removal(closed, live)
+    }
+
+    /// Repair focus after moving a live pane to another tab. Its persisted
+    /// launch and scrollback hints remain owned by the destination tab.
+    fn after_pane_moved(&mut self, moved: u32) -> bool {
+        let live = self.center.pane_ids();
+        self.repair_focus_after_pane_removal(moved, live)
+    }
+
+    fn repair_focus_after_pane_removal(&mut self, closed: u32, live: Vec<u32>) -> bool {
         self.focus_history
             .retain(|pane| *pane != closed && live.contains(pane));
         // Closing a pane that was not focused leaves focus where it is.
@@ -1407,7 +1422,7 @@ impl Session {
         if !src.center.pane_ids().contains(&pane) || !src.center.remove(pane) {
             return false;
         }
-        src.after_pane_closed(pane);
+        src.after_pane_moved(pane);
         src.grow = crate::center::Grow::Tiled;
         let mut tab = Tab::new((ai + 2).to_string());
         tab.center = CenterTree::Leaf(pane);
@@ -1450,7 +1465,7 @@ impl Session {
         } else {
             (&mut hi[0], &mut lo[di])
         };
-        src.after_pane_closed(pane);
+        src.after_pane_moved(pane);
         src.grow = crate::center::Grow::Tiled;
         dst.grow = crate::center::Grow::Tiled;
         let anchor = dst.focused_pane;
@@ -2072,6 +2087,48 @@ mod tests {
         assert!(tab.remove_pane_and_refocus(2));
         assert_eq!(tab.center.pane_ids(), vec![1, 3]);
         assert_eq!(tab.focused_pane, 3, "MRU survivor, not the first pane");
+    }
+
+    #[test]
+    fn closing_a_pane_releases_its_persisted_metadata() {
+        let mut tab = tab_with_panes(&[1, 2], 2);
+        tab.pane_cwds.insert(2, "/repo/wt".into());
+        tab.pane_cmds.insert(
+            2,
+            PaneCmd {
+                argv: vec!["editor".into()],
+                cwd: Some("/repo/wt".into()),
+            },
+        );
+        tab.pane_sessions.insert(
+            2,
+            ProviderSession {
+                provider: "test".into(),
+                id: "sandbox".into(),
+                session: "session".into(),
+            },
+        );
+        tab.pane_scrollback.insert(2, "recent output".into());
+
+        assert!(tab.remove_pane_and_refocus(2));
+        assert!(!tab.pane_cwds.contains_key(&2));
+        assert!(!tab.pane_cmds.contains_key(&2));
+        assert!(!tab.pane_sessions.contains_key(&2));
+        assert!(!tab.pane_scrollback.contains_key(&2));
+    }
+
+    #[test]
+    fn refusing_to_close_the_last_pane_keeps_its_metadata() {
+        let mut tab = Tab::new("1");
+        tab.center = CenterTree::Leaf(1);
+        tab.focused_pane = 1;
+        tab.pane_scrollback.insert(1, "still live".into());
+
+        assert!(!tab.remove_pane_and_refocus(1));
+        assert_eq!(
+            tab.pane_scrollback.get(&1).map(String::as_str),
+            Some("still live")
+        );
     }
 
     #[test]
@@ -3192,9 +3249,7 @@ mod tests {
     #[test]
     fn break_pane_to_tab_keeps_the_pane_id() {
         let mut s = rearrange_session();
-        s.worktrees[0].tabs[0]
-            .pane_cwds
-            .insert(2, "/tmp/app/sub".into());
+        seed_pane_hints(&mut s.worktrees[0].tabs[0], 2);
         assert!(s.break_pane_to_tab(2));
         assert_eq!(tab_panes(&s), vec![vec![1], vec![2], vec![3], vec![4]]);
         assert_eq!(s.worktrees[0].active_tab, 1);
@@ -3202,6 +3257,27 @@ mod tests {
         assert_eq!(
             s.worktrees[0].tabs[1].pane_cwds.get(&2).map(String::as_str),
             Some("/tmp/app/sub")
+        );
+        assert_eq!(
+            s.worktrees[0].tabs[1]
+                .pane_cmds
+                .get(&2)
+                .and_then(|cmd| cmd.cwd.as_deref()),
+            Some("/tmp/app/sub")
+        );
+        assert_eq!(
+            s.worktrees[0].tabs[1]
+                .pane_sessions
+                .get(&2)
+                .map(|session| session.session.as_str()),
+            Some("session-2")
+        );
+        assert_eq!(
+            s.worktrees[0].tabs[1]
+                .pane_scrollback
+                .get(&2)
+                .map(String::as_str),
+            Some("scrollback-2")
         );
         assert!(s.worktrees[0].tabs[0].pane_cwds.is_empty());
         // A tab's only pane cannot be broken out.
@@ -3211,6 +3287,7 @@ mod tests {
     #[test]
     fn move_pane_to_adjacent_tab_keeps_the_pane_id() {
         let mut s = rearrange_session();
+        seed_pane_hints(&mut s.worktrees[0].tabs[0], 2);
         assert!(
             !s.move_pane_to_adjacent_tab(2, false),
             "no tab before the first"
@@ -3219,10 +3296,56 @@ mod tests {
         assert_eq!(tab_panes(&s), vec![vec![1], vec![3, 2], vec![4]]);
         assert_eq!(s.worktrees[0].active_tab, 1);
         assert_eq!(s.worktrees[0].tabs[1].focused_pane, 2);
+        assert_eq!(
+            s.worktrees[0].tabs[1].pane_cwds.get(&2).map(String::as_str),
+            Some("/tmp/app/sub")
+        );
+        assert_eq!(
+            s.worktrees[0].tabs[1]
+                .pane_cmds
+                .get(&2)
+                .and_then(|cmd| cmd.cwd.as_deref()),
+            Some("/tmp/app/sub")
+        );
+        assert_eq!(
+            s.worktrees[0].tabs[1]
+                .pane_sessions
+                .get(&2)
+                .map(|session| session.session.as_str()),
+            Some("session-2")
+        );
+        assert_eq!(
+            s.worktrees[0].tabs[1]
+                .pane_scrollback
+                .get(&2)
+                .map(String::as_str),
+            Some("scrollback-2")
+        );
         // Moving back left leaves tab 1 with its original pane.
         assert!(s.move_pane_to_adjacent_tab(2, false));
         assert_eq!(tab_panes(&s), vec![vec![1, 2], vec![3], vec![4]]);
         // A tab's last pane stays put.
         assert!(!s.move_pane_to_adjacent_tab(4, false));
+    }
+
+    fn seed_pane_hints(tab: &mut Tab, pane: u32) {
+        tab.pane_cwds.insert(pane, "/tmp/app/sub".into());
+        tab.pane_cmds.insert(
+            pane,
+            PaneCmd {
+                argv: vec!["editor".into()],
+                cwd: Some("/tmp/app/sub".into()),
+            },
+        );
+        tab.pane_sessions.insert(
+            pane,
+            ProviderSession {
+                provider: "test".into(),
+                id: "sandbox".into(),
+                session: format!("session-{pane}"),
+            },
+        );
+        tab.pane_scrollback
+            .insert(pane, format!("scrollback-{pane}"));
     }
 }

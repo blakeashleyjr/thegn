@@ -1,6 +1,28 @@
 use super::*;
 use crate::sandbox_mounts::{host_toolchain_mounts, parse_mount};
 
+#[test]
+fn stable_mount_plan_is_reused_and_changed_inputs_rebuild_it() {
+    let cache = std::sync::Mutex::new(StableMountPlanCache::default());
+    let mut builds = 0;
+    let first = cached_stable_mount_plan(&cache, "home-a|standard".into(), || {
+        builds += 1;
+        vec![]
+    });
+    let warm = cached_stable_mount_plan(&cache, "home-a|standard".into(), || {
+        builds += 1;
+        vec![]
+    });
+    let changed = cached_stable_mount_plan(&cache, "home-b|standard".into(), || {
+        builds += 1;
+        vec![]
+    });
+
+    assert_eq!(first, warm);
+    assert_eq!(warm, changed);
+    assert_eq!(builds, 2, "warm plans reuse work, changed inputs rebuild");
+}
+
 #[cfg(unix)]
 fn private_tempdir() -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
@@ -487,6 +509,21 @@ fn spec(backend: Backend) -> SandboxSpec {
         name: "thegn-repo-feat".into(),
         ..SandboxSpec::default()
     }
+}
+
+#[test]
+fn memory_limit_on_macos_local_host_warns_not_refuses() {
+    // Backend::None is the existing local host path; this tree has no distinct
+    // Seatbelt backend yet. The unavailable availability cap is advisory.
+    let mut s = spec(Backend::None);
+    s.limits.memory = Some("4g".into());
+    s.pids_limit = Some(256);
+    let warnings = local_resource_limit_warnings(&s, crate::sandbox_backend::HostOs::MacOs);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains("memory limit not enforceable"));
+    assert!(warnings[1].contains("pids limit not enforceable"));
+    assert!(warnings[1].contains("use `podman` for a pids ceiling"));
+    assert!(local_resource_limit_warnings(&s, crate::sandbox_backend::HostOs::Linux).is_empty());
 }
 
 #[test]
@@ -8280,7 +8317,7 @@ fn hidden_paths_bwrap_keep_an_explicitly_mounted_path() {
 }
 
 #[test]
-fn hidden_paths_oci_masks_local_podman_only() {
+fn hidden_paths_oci_masks_local_oci_backends() {
     let (_temp, home, sandbox) = hidden_paths_fixture(Backend::Podman);
     let argv = oci_create_opts_in(&sandbox, &[], None).unwrap();
     let h = home.display().to_string();
@@ -8303,6 +8340,24 @@ fn hidden_paths_oci_masks_local_podman_only() {
         TransportKind::Ssh,
     ));
     assert!(oci_hidden_path_args(&remote).is_empty());
+}
+
+#[test]
+fn hidden_paths_oci_masks_local_apple_container() {
+    let (_temp, home, sandbox) = hidden_paths_fixture(Backend::Apple);
+    let argv = oci_create_opts_in(&sandbox, &[], None).unwrap();
+    let h = home.display().to_string();
+    let aws = format!("{h}/.aws");
+    let netrc = format!("/dev/null:{h}/.netrc:ro");
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["--tmpfs", aws.as_str()]),
+        "{argv:?}"
+    );
+    assert!(
+        argv.windows(2).any(|pair| pair == ["-v", netrc.as_str()]),
+        "{argv:?}"
+    );
 }
 
 #[test]
@@ -8652,3 +8707,22 @@ fn legacy_symlinked_hooks_fail_closed_to_a_read_only_common_dir() {
         "{mounts:?}"
     );
 }
+
+#[test]
+fn background_entry_never_requests_a_tty() {
+    let mut oci: Vec<String> = ["docker", "exec", "-it", "--workdir", "/w", "box", "/bin/sh", "-lc", "true"]
+        .map(String::from)
+        .to_vec();
+    super::detach_background_tty(&mut oci);
+    assert_eq!(oci[1..3], ["exec".to_string(), "-i".to_string()]);
+    let mut compose: Vec<String> = ["docker", "compose", "-p", "p", "exec", "-it", "--index", "1", "svc"]
+        .map(String::from)
+        .to_vec();
+    super::detach_background_tty(&mut compose);
+    assert_eq!(compose[4..6], ["exec".to_string(), "-T".to_string()]);
+    let mut bwrap: Vec<String> = ["bwrap", "--ro-bind", "/", "/", "sh"].map(String::from).to_vec();
+    let before = bwrap.clone();
+    super::detach_background_tty(&mut bwrap);
+    assert_eq!(bwrap, before, "non-OCI argv is untouched");
+}
+

@@ -4,6 +4,8 @@
 //! with no daemon running they degrade to a clear message (exit 1), never a
 //! crash — the spec's "No daemon present" scenario.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use std::path::Path;
@@ -138,6 +140,10 @@ pub enum SessionAction {
             conflicts_with_all = ["issue", "resume_work"]
         )]
         track: Option<String>,
+        /// Qualify the tracked roster identity with this configured tracker
+        /// account.
+        #[arg(long, requires = "track")]
+        account: Option<String>,
         /// A `[[pipeline.stages]]` name, with two behaviors. With `--issue`,
         /// the full dispatch: render the stage's prompt template, open the
         /// session headless and write the roster row, in one call — an
@@ -635,25 +641,8 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
             return crate::cmd::session_move::run(cfg, action).await;
         }
         SessionAction::Open {
-            stage,
-            issue,
-            prompt,
-            headless,
-            track,
-            worktree,
-            resume_work: None,
-            ..
-        } => {
-            open_preflight(
-                cfg,
-                stage.as_deref(),
-                issue.as_deref(),
-                track.as_deref(),
-                worktree.as_deref(),
-                resolved_open_prompt.as_deref().unwrap_or(prompt),
-                *headless,
-            )?;
-        }
+            resume_work: None, ..
+        } => open_action_preflight(cfg, &action, resolved_open_prompt.as_deref())?,
         SessionAction::Open {
             resume_work: Some(row_id),
             ..
@@ -762,11 +751,22 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
             owner,
             lease_gen,
             track,
+            account,
             permissions,
             widen_permissions,
             resume_work: resume_row,
             json,
         } => {
+            if let Some(raw_agent) = agent.as_deref() {
+                thegn_core::identity::validate_path_identity_name(raw_agent, "agent name", false)
+                    .map_err(anyhow::Error::new)?;
+                thegn_core::identity::validate_path_identity_name(
+                    raw_agent.trim(),
+                    "agent name",
+                    false,
+                )
+                .map_err(anyhow::Error::new)?;
+            }
             if lease.is_some() && resume_row.is_none() && (stage.is_none() || issue.is_none()) {
                 anyhow::bail!(
                     "--lease applies to a stage dispatch (--stage --issue) or --resume-work"
@@ -826,9 +826,7 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
                         agent: agent.as_deref(),
                         // clap requires --worktree unless --resume-work (and
                         // the two conflict), so this is always Some here.
-                        worktree: worktree
-                            .as_deref()
-                            .expect("clap requires --worktree without --resume-work"),
+                        worktree: required_open_worktree(worktree.as_deref())?,
                         bind,
                         adopt,
                         json,
@@ -838,8 +836,9 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
             } else {
                 // A plain open (THE-57) — the body is `open_plain`, shared with
                 // `thegn agent run` (THE-2005).
-                let launch_prompt =
-                    resolved_open_prompt.expect("plain open prompt was resolved before connect");
+                let launch_prompt = required_resolved_prompt(resolved_open_prompt)?;
+                let tracked_issue =
+                    crate::cmd::session_track::qualify_track_account(track, account);
                 let (info, tracked_row) = open_plain(
                     cfg,
                     &client,
@@ -852,7 +851,7 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
                         headless,
                         bind,
                         adopt,
-                        track: track.as_deref(),
+                        track: tracked_issue.as_deref(),
                         permissions,
                         widen_permissions,
                     },
@@ -861,9 +860,7 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
                 if json {
                     if let Some(row) = tracked_row {
                         let mut value = serde_json::to_value(&info)?;
-                        value
-                            .as_object_mut()
-                            .expect("SessionInfo serializes as a JSON object")
+                        session_info_object(&mut value)?
                             .insert("row".into(), serde_json::json!(row));
                         outln!("{}", terminal_safe_pretty_json(&value)?);
                     } else {
@@ -1307,18 +1304,7 @@ pub(crate) async fn open_plain(
         permissions,
         widen_permissions,
     } = open;
-    let agent = match agent {
-        Some(a) => a,
-        None => {
-            let name = stage
-                .as_deref()
-                .expect("clap requires --agent without --stage");
-            cfg.pipeline
-                .stage(name)
-                .map(|s| s.agent.clone())
-                .expect("open_preflight checked the stage exists")
-        }
-    };
+    let agent = resolve_open_agent(cfg, agent, stage.as_deref())?;
     // Resolve the worktree to an absolute path (the agent launches
     // here; the daemon resolves the sandbox/env from it).
     let wt = crate::cmd::resolve_worktree(worktree)
@@ -1406,6 +1392,9 @@ pub(crate) fn open_preflight(
     prompt: &str,
     headless: bool,
 ) -> Result<()> {
+    if issue.is_some() && worktree.is_none() {
+        return Err(missing_open_worktree_error());
+    }
     if let Some(track_issue) = track {
         if issue.is_some() {
             anyhow::bail!("--track is only available without --issue");
@@ -1434,6 +1423,35 @@ pub(crate) fn open_preflight(
         );
     }
     Ok(())
+}
+
+fn open_action_preflight(
+    cfg: &Config,
+    action: &SessionAction,
+    resolved_prompt: Option<&str>,
+) -> Result<()> {
+    let SessionAction::Open {
+        stage,
+        issue,
+        prompt,
+        headless,
+        track,
+        worktree,
+        resume_work: None,
+        ..
+    } = action
+    else {
+        return Ok(());
+    };
+    open_preflight(
+        cfg,
+        stage.as_deref(),
+        issue.as_deref(),
+        track.as_deref(),
+        worktree.as_deref(),
+        resolved_prompt.unwrap_or(prompt),
+        *headless,
+    )
 }
 
 // `stage_task_vars` (the nine `agent_task::STAGE_VARS` for one stage
@@ -2160,7 +2178,7 @@ async fn publish_opened_dispatch(
 /// Pure over the fetched row so the wording is testable without a client;
 /// returns the stage name to resume.
 fn resume_row_checks(row_id: i64, row: Option<&thegn_core::issue::AgentDispatch>) -> Result<&str> {
-    let row = row.ok_or_else(|| anyhow::anyhow!("no dispatch with id {row_id}"))?;
+    let row = row.ok_or_else(|| missing_dispatch_error(row_id))?;
     // A finished or retired verdict is not a resume point: the Lead already
     // closed the stage (done/merged/landed) or retired it (superseded, keep,
     // abandoned), and
@@ -2377,8 +2395,8 @@ async fn resume_work(
     //    without a daemon; re-read here so the whole composition works from
     //    one consistent snapshot.
     let fetched = db.get_dispatch(row_id)?;
-    let stage_name = resume_row_checks(row_id, fetched.as_ref())?.to_string();
-    let row = fetched.expect("resume_row_checks refused the miss");
+    let row = fetched.ok_or_else(|| missing_dispatch_error(row_id))?;
+    let stage_name = resume_row_checks(row_id, Some(&row))?.to_string();
     let stage = stage_or_bail(cfg, &stage_name)?;
     // 2. The row's agent is the record (clap conflicts an explicit --agent
     //    with --resume-work).
@@ -2544,6 +2562,67 @@ async fn resume_work(
         }
     }
 }
+
+fn required_open_worktree(worktree: Option<&str>) -> Result<&str> {
+    worktree.ok_or_else(missing_open_worktree_error)
+}
+
+fn missing_open_worktree_error() -> anyhow::Error {
+    anyhow::Error::new(SessionRequestError::MissingOpenWorktree)
+}
+
+fn missing_dispatch_error(row_id: i64) -> anyhow::Error {
+    anyhow::Error::new(SessionRequestError::MissingDispatch(row_id))
+}
+
+fn required_resolved_prompt(prompt: Option<String>) -> Result<String> {
+    prompt.ok_or_else(|| anyhow::Error::new(SessionRequestError::PromptNotResolved))
+}
+
+fn resolve_open_agent(cfg: &Config, agent: Option<String>, stage: Option<&str>) -> Result<String> {
+    match agent {
+        Some(agent) => Ok(agent),
+        None => {
+            let name = stage.ok_or_else(|| {
+                anyhow::Error::new(SessionRequestError::MissingAgentAndStage)
+            })?;
+            Ok(stage_or_bail(cfg, name)?.agent.clone())
+        }
+    }
+}
+
+fn session_info_object(
+    value: &mut serde_json::Value,
+) -> Result<&mut serde_json::Map<String, serde_json::Value>> {
+    value
+        .as_object_mut()
+        .ok_or_else(|| anyhow::Error::new(SessionRequestError::SessionInfoNotObject))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SessionRequestError {
+    MissingOpenWorktree,
+    PromptNotResolved,
+    MissingAgentAndStage,
+    SessionInfoNotObject,
+    MissingDispatch(i64),
+}
+
+impl std::fmt::Display for SessionRequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingOpenWorktree => f.write_str("session open requires --worktree"),
+            Self::PromptNotResolved => f.write_str("session open prompt was not resolved"),
+            Self::MissingAgentAndStage => {
+                f.write_str("session open requires --agent unless --stage is provided")
+            }
+            Self::SessionInfoNotObject => f.write_str("session info JSON must be an object"),
+            Self::MissingDispatch(row_id) => write!(f, "no dispatch with id {row_id}"),
+        }
+    }
+}
+
+impl std::error::Error for SessionRequestError {}
 
 /// Refuse an id the daemon does not list (live or tombstone).
 async fn confirm_opened(client: &ControlClient, id: &str) -> Result<()> {
@@ -3026,8 +3105,10 @@ mod session_line_tests {
 #[cfg(test)]
 mod open_stage_tests {
     use super::{
-        IssueFacts, SessionAction, git_text, open_preflight, policy_admission, stage_or_bail,
-        stage_task_vars,
+        IssueFacts, SessionAction, SessionRequestError, git_text, open_action_preflight,
+        open_preflight, policy_admission,
+        required_open_worktree, required_resolved_prompt, resolve_open_agent, session_info_object,
+        stage_or_bail, stage_task_vars,
     };
     use clap::Parser as _;
     use thegn_core::agent_task::render_prompt;
@@ -3092,6 +3173,32 @@ mod open_stage_tests {
         assert!(stage.is_none());
     }
 
+    #[test]
+    fn session_open_accepts_account_qualified_tracking() {
+        let cli = crate::Cli::try_parse_from([
+            "thegn",
+            "session",
+            "open",
+            "--agent",
+            "worker",
+            "--worktree",
+            "/tmp/worktree",
+            "--track",
+            "linear:THE-1",
+            "--account",
+            "a",
+        ])
+        .expect("account-qualified track flags parse");
+        let Some(crate::Command::Session { action }) = cli.command else {
+            panic!("expected session command");
+        };
+        let SessionAction::Open { track, account, .. } = action else {
+            panic!("expected session open");
+        };
+        assert_eq!(track.as_deref(), Some("linear:THE-1"));
+        assert_eq!(account.as_deref(), Some("a"));
+    }
+
     /// THE-440: a stage whose effective allow-list the harness cannot grant
     /// command-scoped is held before the roster claim, with an actionable
     /// message; a grantable list and an empty list are admitted.
@@ -3153,6 +3260,89 @@ mod open_stage_tests {
     }
 
     #[test]
+    fn missing_open_worktree_returns_an_error() {
+        let err = required_open_worktree(None).expect_err("missing CLI value must be refused");
+        assert!(err.to_string().contains("requires --worktree"));
+        assert_eq!(
+            err.downcast_ref::<SessionRequestError>(),
+            Some(&SessionRequestError::MissingOpenWorktree)
+        );
+    }
+
+    #[test]
+    fn malformed_stage_open_is_refused_by_offline_preflight_before_connect_or_provisioning() {
+        let action = SessionAction::Open {
+            agent: None,
+            worktree: None,
+            prompt: String::new(),
+            brief_file: None,
+            vars: Vec::new(),
+            headless: true,
+            bind: false,
+            adopt: false,
+            track: None,
+            account: None,
+            stage: Some("code".into()),
+            permissions: Vec::new(),
+            widen_permissions: false,
+            issue: Some("linear:THE-3002".into()),
+            parent: None,
+            parent_artifact: None,
+            chunk: None,
+            lease: None,
+            owner: None,
+            lease_gen: None,
+            resume_work: None,
+            json: false,
+        };
+        let err = open_action_preflight(&cfg_with_stage(), &action, Some(""))
+            .expect_err("missing dispatch worktree must fail offline");
+        assert_eq!(
+            err.downcast_ref::<SessionRequestError>(),
+            Some(&SessionRequestError::MissingOpenWorktree)
+        );
+        assert_eq!(err.to_string(), "session open requires --worktree");
+    }
+
+    #[test]
+    fn missing_resolved_prompt_returns_an_error() {
+        let err = required_resolved_prompt(None).expect_err("missing prompt must be refused");
+        assert!(err.to_string().contains("prompt was not resolved"));
+        assert_eq!(
+            err.downcast_ref::<SessionRequestError>(),
+            Some(&SessionRequestError::PromptNotResolved)
+        );
+    }
+
+    #[test]
+    fn a_missing_or_unknown_stage_does_not_panic_when_resolving_agent() {
+        let no_stage = resolve_open_agent(&Config::default(), None, None)
+            .expect_err("missing agent and stage must be refused");
+        assert!(no_stage.to_string().contains("requires --agent"));
+        assert_eq!(
+            no_stage.downcast_ref::<SessionRequestError>(),
+            Some(&SessionRequestError::MissingAgentAndStage)
+        );
+
+        let unknown_stage = resolve_open_agent(&Config::default(), None, Some("x\u{1b}bad"))
+            .expect_err("unknown hostile stage must be refused");
+        let message = unknown_stage.to_string();
+        assert!(message.contains("no stages are configured"));
+        assert!(!message.contains('\x1b'), "hostile stage leaked an escape: {message:?}");
+    }
+
+    #[test]
+    fn a_non_object_session_json_value_returns_an_error() {
+        let mut value = serde_json::Value::Null;
+        let err = session_info_object(&mut value).expect_err("wrong JSON shape must be refused");
+        assert!(err.to_string().contains("must be an object"));
+        assert_eq!(
+            err.downcast_ref::<SessionRequestError>(),
+            Some(&SessionRequestError::SessionInfoNotObject)
+        );
+    }
+
+    #[test]
     fn the_stage_lookup_is_answerable_before_connect() {
         // The offline-refusal contract: a config typo is not a daemon problem,
         // so the preflight must refuse without reaching `connect`.
@@ -3193,7 +3383,7 @@ mod open_stage_tests {
             Some("code"),
             Some("linear:X"),
             None,
-            None,
+            Some("/tmp/stage-dispatch"),
             "",
             true,
         )
@@ -3208,7 +3398,7 @@ mod open_stage_tests {
             Some("code"),
             Some("linear:X"),
             None,
-            None,
+            Some("/tmp/stage-dispatch"),
             "hand-written task",
             false,
         )
@@ -3350,8 +3540,9 @@ mod open_stage_tests {
 #[cfg(test)]
 mod resume_work_tests {
     use super::{
-        IssueFacts, ResumePromptInput, claim_resume_dispatch, render_resume_prompt,
-        resume_claim_is_conflict, resume_conflict_payload, resume_row_checks,
+        IssueFacts, ResumePromptInput, SessionRequestError, claim_resume_dispatch,
+        render_resume_prompt, resume_claim_is_conflict, resume_conflict_payload,
+        resume_row_checks,
     };
     use thegn_core::config_pipeline::PipelineStage;
     use thegn_core::db::{Db, LeadLeaseConflict, LeadProof, ResumeDispatchConflict};
@@ -3382,6 +3573,10 @@ mod resume_work_tests {
     fn a_missing_row_is_refused_with_the_set_status_wording() {
         let err = resume_row_checks(7, None).unwrap_err();
         assert_eq!(err.to_string(), "no dispatch with id 7");
+        assert_eq!(
+            err.downcast_ref::<SessionRequestError>(),
+            Some(&SessionRequestError::MissingDispatch(7))
+        );
     }
 
     #[test]
@@ -4088,6 +4283,7 @@ mod issue_snapshot_tests {
             assignees: vec![],
             labels: vec![],
             url: "u".into(),
+            integration_urls: vec![],
             branch_hint: None,
             updated_at_ms: 0,
             project_ids: vec![],
@@ -4337,5 +4533,175 @@ mod stage_refusal_tests {
         assert!(r.parent.is_none() && r.parent_artifact.is_none() && r.chunk.is_none());
         assert!(r.lease.is_none() && r.owner.is_none() && r.lease_gen.is_none());
         assert!(!r.bind && !r.adopt);
+    }
+}
+
+#[cfg(test)]
+mod unwrap_ratchet_tests {
+    fn production_call_count(source: &str) -> usize {
+        let lexical = thegn_core::test_support::ratchet::code_only(source);
+        let mut production = lexical.into_bytes();
+        let mut index = 0;
+        while index < production.len() {
+            if let Some(end) = literal_end(&production, index) {
+                production[index..end].fill(b' ');
+                index = end;
+            } else {
+                index += 1;
+            }
+        }
+        let source = production.clone();
+        let mut search_from = 0;
+        while let Some(relative) = source[search_from..]
+            .windows(b"#[cfg(test)]".len())
+            .position(|window| window == b"#[cfg(test)]")
+        {
+            let attr_end = search_from + relative + b"#[cfg(test)]".len();
+            let Some(item_end) = test_item_end(&source, attr_end) else {
+                search_from = attr_end;
+                continue;
+            };
+            production[search_from + relative..item_end].fill(b' ');
+            search_from = item_end;
+        }
+        let production = String::from_utf8_lossy(&production);
+        let normalized = production.split_whitespace().collect::<String>();
+        [".unwrap(", ".expect(", "::unwrap(", "::expect("]
+            .iter()
+            .map(|needle| normalized.matches(needle).count())
+            .sum()
+    }
+
+    fn test_item_end(source: &[u8], mut index: usize) -> Option<usize> {
+        let mut item_start = None;
+        while index < source.len() {
+            if let Some(end) = literal_end(source, index) {
+                index = end;
+                continue;
+            }
+            match source[index] {
+                b'{' => {
+                    item_start = Some(index);
+                    break;
+                }
+                b';' => return Some(index + 1),
+                _ => index += 1,
+            }
+        }
+        let mut depth = 0usize;
+        let mut index = item_start?;
+        while index < source.len() {
+            if let Some(end) = literal_end(source, index) {
+                index = end;
+                continue;
+            }
+            match source[index] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some(index + 1);
+                    }
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        None
+    }
+
+    fn literal_end(source: &[u8], index: usize) -> Option<usize> {
+        let mut quote = index;
+        if source.get(index) == Some(&b'\'') {
+            quote += 1;
+            if source.get(quote) == Some(&b'\\') {
+                quote += 1;
+                if source.get(quote) == Some(&b'u') && source.get(quote + 1) == Some(&b'{') {
+                    quote = source[quote + 2..]
+                        .iter()
+                        .position(|byte| *byte == b'}')?
+                        + quote
+                        + 3;
+                } else {
+                    quote += 1;
+                }
+            } else {
+                let first = std::str::from_utf8(source.get(quote..)?).ok()?.chars().next()?;
+                quote += first.len_utf8();
+            }
+            return (source.get(quote) == Some(&b'\'')).then_some(quote + 1);
+        }
+        if source.get(index) == Some(&b'r') {
+            quote += 1;
+            while source.get(quote) == Some(&b'#') {
+                quote += 1;
+            }
+            if source.get(quote) != Some(&b'"') {
+                return None;
+            }
+            let hashes = quote - index - 1;
+            let tail = &source[quote + 1..];
+            return tail
+                .windows(hashes + 1)
+                .position(|window| {
+                    window[0] == b'"' && window[1..].iter().all(|byte| *byte == b'#')
+                })
+                .map(|end| quote + 1 + end + hashes + 1);
+        }
+        if source.get(index) == Some(&b'b') && source.get(index + 1) == Some(&b'"') {
+            quote += 1;
+        }
+        if source.get(quote) != Some(&b'"') {
+            return None;
+        }
+        quote += 1;
+        while quote < source.len() {
+            if source[quote] == b'\\' {
+                quote = (quote + 2).min(source.len());
+            } else if source[quote] == b'"' {
+                return Some(quote + 1);
+            } else {
+                quote += 1;
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn session_request_path_has_no_production_unwrap_or_expect() {
+        let count = production_call_count(include_str!("session.rs"));
+        assert_eq!(
+            count, 0,
+            "production session request path unwrap/expect count across all production items"
+        );
+    }
+
+    #[test]
+    fn request_module_panic_allowlists_only_shrink() {
+        // Baseline counts before THE-3002: service 13, dispatch 4, forge native 2.
+        // The invariant-only sites retained in these modules remain explicit ceilings.
+        let cases = [
+            ("daemon/service.rs", include_str!("../daemon/service.rs"), 6),
+            ("cmd/dispatch.rs", include_str!("dispatch.rs"), 1),
+            (
+                "svc/forge/native.rs",
+                include_str!("../../../thegn-svc/src/forge/native.rs"),
+                1,
+            ),
+        ];
+        for (module, source, ceiling) in cases {
+            let count = production_call_count(source);
+            assert!(
+                count <= ceiling,
+                "production unwrap/expect count in {module}: {count}, allowlist ceiling {ceiling}"
+            );
+        }
+    }
+
+    #[test]
+    fn production_call_ratchet_scans_past_test_only_items() {
+        let source = "#[cfg(test)]\nfn helper() { value.expect(\"test\"); }\n\
+            fn production() { value.expect(\"production\"); }";
+        assert_eq!(production_call_count(source), 1);
     }
 }

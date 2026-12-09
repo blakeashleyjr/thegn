@@ -16,5 +16,4 @@ merge_driver.rs
 merge_ops.rs
 platform/sandbox_floor_preflight_tests.rs
 platform/startup_watchdog_tests.rs
-platform/unix.rs
 run_tests.rs

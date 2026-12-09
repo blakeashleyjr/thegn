@@ -4,11 +4,286 @@ use crate::layout;
 use crate::panel::hints::panel_help_pairs;
 use crate::sidebar_view::{build_sidebar, draw_sidebar, hit_rows, row_at, scroll_to_reveal};
 
+#[test]
+fn panel_key_reference_blocks_render_only_on_help_or_an_empty_panel() {
+    let content = crate::panel::PanelUi::default();
+    assert!(!panel_reference_blocks_allowed(&content));
+
+    let help = crate::panel::PanelUi {
+        tab: crate::panel::PanelTab::Help,
+        ..Default::default()
+    };
+    assert!(panel_reference_blocks_allowed(&help));
+
+    let empty = crate::panel::PanelUi {
+        order: Vec::new(),
+        ..Default::default()
+    };
+    assert!(panel_reference_blocks_allowed(&empty));
+
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        cols: 44,
+        rows: 40,
+    };
+    let mut model = layout_hint_model();
+    model.keyhints = vec![
+        ("Alt-1".into(), "next tab".into()),
+        ("Alt-n".into(), "next row".into()),
+    ];
+    model.keyhints.push(("↵".to_string(), "open".to_string()));
+    let mut surface = Surface::new(44, 40);
+    draw_panel(&mut surface, rect, &model, &content);
+    let rendered = surface.screen_chars_to_string();
+    assert!(rendered.contains("NAVIGATE"));
+    assert!(!rendered.contains("PANE KEYS"));
+    assert!(!rendered.contains("LAYOUT KEYS"));
+
+    let mut help_model = model.clone();
+    help_model.panel_focused = false;
+    help_model.center_focused = true;
+    let mut surface = Surface::new(44, 40);
+    draw_panel(&mut surface, rect, &help_model, &content);
+    let rendered = surface.screen_chars_to_string();
+    // Center focused on a content tab: the context block would be PANE KEYS,
+    // which a content tab suppresses; NAVIGATE belongs to a focused panel.
+    assert!(!rendered.contains("NAVIGATE"));
+    assert!(!rendered.contains("PANE KEYS"));
+    assert!(!rendered.contains("LAYOUT KEYS"));
+
+    let mut surface = Surface::new(44, 40);
+    draw_panel(&mut surface, rect, &help_model, &help);
+    let rendered = surface.screen_chars_to_string();
+    assert!(rendered.contains("PANE KEYS"));
+    assert!(rendered.contains("LAYOUT KEYS"));
+
+    let mut surface = Surface::new(44, 40);
+    draw_panel(&mut surface, rect, &help_model, &empty);
+    let rendered = surface.screen_chars_to_string();
+    assert!(rendered.contains("PANE KEYS"));
+    assert!(rendered.contains("LAYOUT KEYS"));
+}
+
 fn lines(s: &Surface) -> Vec<String> {
     s.screen_chars_to_string()
         .lines()
         .map(|l| l.to_string())
         .collect()
+}
+
+#[test]
+fn frame_does_not_panic_for_all_sizes_1_to_40_by_1_to_12() {
+    use unicode_width::UnicodeWidthStr;
+
+    let model = FrameModel {
+        worktree: "界界界界界界界界界界界界界界界界".into(),
+        status: "界界界界界界界界界界界界界界界界".into(),
+        ..FrameModel::default()
+    };
+    let center = crate::center::CenterTree::Leaf(1);
+    let emulator = AlacrittyEmulator::new(12, 40, 0);
+    for cols in 1..=40 {
+        for rows in 1..=12 {
+            let chrome = layout::compute(cols, rows, true, true);
+            let mut surface = Surface::new(cols, rows);
+            render_tab(
+                &mut surface,
+                &chrome,
+                &center,
+                1,
+                &model,
+                &crate::panel::PanelUi::default(),
+                |id| (id == 1).then_some(&emulator as &dyn PaneEmulator),
+                &|_| String::new(),
+                &|_| None,
+            );
+            for (y, line) in lines(&surface).iter().enumerate() {
+                assert_eq!(
+                    UnicodeWidthStr::width(line.as_str()),
+                    cols,
+                    "row {y} at {cols}x{rows}: {line:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn too_small_shows_message() {
+    let center = crate::center::CenterTree::Leaf(1);
+    for (cols, rows, expected) in [(5, 5, "Termi"), (20, 4, "Terminal too small")] {
+        let chrome = layout::compute(cols, rows, true, true);
+        let mut surface = Surface::new(cols, rows);
+        render_tab(
+            &mut surface,
+            &chrome,
+            &center,
+            1,
+            &FrameModel::default(),
+            &crate::panel::PanelUi::default(),
+            |_| None,
+            &|_| String::new(),
+            &|_| None,
+        );
+        assert!(
+            surface.screen_chars_to_string().contains(expected),
+            "fallback at {cols}x{rows}"
+        );
+    }
+
+    let chrome = layout::compute(20, 5, true, true);
+    let mut surface = Surface::new(20, 5);
+    render_tab(
+        &mut surface,
+        &chrome,
+        &center,
+        1,
+        &FrameModel::default(),
+        &crate::panel::PanelUi::default(),
+        |_| None,
+        &|_| String::new(),
+        &|_| None,
+    );
+    let rendered = surface.screen_chars_to_string();
+    assert!(!rendered.contains("Terminal too small"));
+    assert!(
+        rendered.contains("thegn"),
+        "normal chrome at 20x5: {rendered:?}"
+    );
+}
+
+#[test]
+fn pane_and_chrome_clipping_preserve_whole_wide_glyphs_and_edges() {
+    let chrome = layout::compute(24, 8, false, false);
+    let center = crate::center::CenterTree::Leaf(1);
+    let content = center.layout_framed(chrome.center)[0].2;
+    let mut emulator = AlacrittyEmulator::new(chrome.center.rows as u16, 40, 0);
+    let pane_prefix = "A".repeat(content.cols.saturating_sub(1));
+    emulator.advance(format!("{pane_prefix}界").as_bytes());
+    let mut surface = Surface::new(24, 8);
+    render_tab(
+        &mut surface,
+        &chrome,
+        &center,
+        1,
+        &FrameModel::default(),
+        &crate::panel::PanelUi::default(),
+        |id| (id == 1).then_some(&emulator as &dyn PaneEmulator),
+        &|_| String::new(),
+        &|_| None,
+    );
+    let row = surface
+        .screen_chars_to_string()
+        .lines()
+        .nth(content.y)
+        .unwrap()
+        .to_string();
+    assert!(row.contains(&pane_prefix));
+    assert!(
+        !row.contains('界'),
+        "wide pane glyph crossed its clip edge: {row:?}"
+    );
+    assert_eq!(
+        surface.screen_cells()[content.y][chrome.center.x + chrome.center.cols - 1].str(),
+        "│"
+    );
+
+    let mut chrome_surface = Surface::new(5, 1);
+    draw_text(
+        &mut chrome_surface,
+        0,
+        0,
+        "AB界",
+        col(S::Text),
+        col(S::Bg0),
+        3,
+    );
+    draw_text(&mut chrome_surface, 4, 0, "│", col(S::Text), col(S::Bg0), 1);
+    let chrome_row = chrome_surface.screen_chars_to_string();
+    assert!(chrome_row.contains("AB"));
+    assert!(
+        !chrome_row.contains('界'),
+        "wide chrome glyph crossed its clip edge"
+    );
+    assert_eq!(chrome_surface.screen_cells()[0][4].str(), "│");
+}
+
+#[test]
+fn huge_terminal_layout_invariants() {
+    let center = crate::center::CenterTree::Leaf(1);
+    for (cols, rows) in [(80, 24), (120, 40), (200, 60), (400, 120)] {
+        let chrome = layout::compute_full(
+            cols,
+            rows,
+            true,
+            true,
+            false,
+            layout::PanelWidth::Normal,
+            24,
+            true,
+            0.6,
+            0,
+            false,
+        );
+        let within = |rect: Rect| {
+            rect.x <= cols
+                && rect.y <= rows
+                && rect.cols <= cols.saturating_sub(rect.x)
+                && rect.rows <= rows.saturating_sub(rect.y)
+        };
+
+        assert!(within(chrome.masthead));
+        assert!(within(chrome.divider));
+        assert!(within(chrome.statusbar));
+        assert!(within(chrome.center_tabs));
+        assert!(within(chrome.center));
+        assert!(
+            chrome.sidebar.is_some_and(&within),
+            "sidebar missing at {cols}x{rows}"
+        );
+        assert_eq!(
+            chrome.panel.is_some_and(&within),
+            cols >= layout::PANEL_MIN_COLS,
+            "unexpected panel visibility at {cols}x{rows}"
+        );
+        assert!(
+            chrome.strip.is_some_and(&within),
+            "strip missing at {cols}x{rows}"
+        );
+        assert!(chrome.sep_left.is_some_and(|x| x < cols));
+        assert_eq!(
+            chrome.sep_right.is_some_and(|x| x < cols),
+            cols >= layout::PANEL_MIN_COLS,
+            "unexpected right separator visibility at {cols}x{rows}"
+        );
+
+        let frames = center.layout_framed(chrome.center);
+        assert!(!frames.is_empty(), "no pane frame at {cols}x{rows}");
+        for (_, frame, content) in frames {
+            assert!(within(frame), "pane frame outside terminal: {frame:?}");
+            assert!(
+                within(content),
+                "pane content outside terminal: {content:?}"
+            );
+        }
+
+        let mut emulator = AlacrittyEmulator::new(rows as u16, chrome.center.cols as u16, 0);
+        emulator.advance(b"PANE");
+        let mut surface = Surface::new(cols, rows);
+        render_tab(
+            &mut surface,
+            &chrome,
+            &center,
+            1,
+            &FrameModel::default(),
+            &crate::panel::PanelUi::default(),
+            |id| (id == 1).then_some(&emulator as &dyn PaneEmulator),
+            &|_| String::new(),
+            &|_| None,
+        );
+        assert!(surface.screen_chars_to_string().contains("PANE"));
+    }
 }
 
 #[test]
@@ -37,6 +312,229 @@ fn panel_error_keeps_its_last_visible_line_above_the_retry_hint() {
     assert!(painted[4].contains("retry"));
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelGoldenState {
+    Empty,
+    Populated,
+    Error,
+}
+
+fn panel_golden(tab: crate::panel::PanelTab, state: PanelGoldenState) {
+    use crate::panel::{PanelTab, PanelUi, Section};
+    use std::sync::Arc;
+
+    let section = match tab {
+        PanelTab::Git => Section::Changes,
+        PanelTab::Work => Section::Pr,
+        PanelTab::System => Section::Notifications,
+        PanelTab::Help => Section::Help,
+    };
+    for cols in [32, 44] {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols,
+            rows: 18,
+        };
+        let mut ui = PanelUi {
+            tab,
+            open: section,
+            scroll: 0,
+            ..Default::default()
+        };
+        let model = match state {
+            PanelGoldenState::Empty => FrameModel::default(),
+            PanelGoldenState::Populated => {
+                let mut model = panel_model();
+                model.panel.branch = format!("golden-{}", tab.label());
+                match tab {
+                    PanelTab::Git => {
+                        model.panel.changes = (0..6)
+                            .map(|index| crate::panel::ChangeRow {
+                                status: "M".into(),
+                                dir: "src/".into(),
+                                name: format!("change-{index}.rs"),
+                                path: format!("src/change-{index}.rs"),
+                                added: 3,
+                                deleted: 1,
+                                ..Default::default()
+                            })
+                            .collect();
+                    }
+                    PanelTab::Work => {
+                        model.panel.pr = Some(crate::panel::PrSummary {
+                            number: 2925,
+                            title: "Golden pull request".into(),
+                            state: "OPEN".into(),
+                            url: "https://example.test/pr/2925".into(),
+                            is_draft: false,
+                            review_decision: None,
+                        });
+                    }
+                    PanelTab::System => {
+                        model.panel.notifications = vec![thegn_core::notification::Notification {
+                            id: 1,
+                            kind: thegn_core::notification::NotificationKind::AgentFailed,
+                            source_ref: "golden".into(),
+                            message: "Golden note".into(),
+                            created_at_ms: thegn_core::util::now(),
+                            read: false,
+                            worktree_path: String::new(),
+                        }];
+                    }
+                    PanelTab::Help => {
+                        let source = "---\nid: index\ntitle: Golden help\norder: 0\n---\n\n# Golden heading\n\nGolden help row zero.\n\nGolden help row one.\n\nGolden help row two.\n\nGolden help row three.\n";
+                        let (registry, errors) = thegn_core::help::HelpRegistry::build(&[source], &[]);
+                        assert!(errors.is_empty(), "fixture help page must parse: {errors:?}");
+                        ui.help.reg = Some(Arc::new(registry));
+                        ui.scroll = 5;
+                    }
+                }
+                model
+            }
+            PanelGoldenState::Error => FrameModel {
+                panel_error: Some("golden panel failure".into()),
+                ..FrameModel::default()
+            },
+        };
+        let mut surface = Surface::new(rect.cols, rect.rows);
+        draw_panel(&mut surface, rect, &model, &ui);
+        let painted = lines(&surface);
+        let rendered = painted.join("\n");
+
+        match state {
+            PanelGoldenState::Empty => {
+                let expected = match tab {
+                    PanelTab::Git => "working tree clean",
+                    PanelTab::Work => "no pull request",
+                    PanelTab::System => "inbox zero",
+                    PanelTab::Help => "help registry not loaded",
+                };
+                assert!(
+                    painted.iter().any(|row| row.contains(expected)),
+                    "{tab:?} / {cols}: expected rendered text {expected:?}, got {rendered:?}"
+                );
+            }
+            PanelGoldenState::Populated => {
+                let expected = match tab {
+                    // The normal-width change row clips the filename at both
+                    // golden widths, but keeps the distinctive middle intact.
+                    PanelTab::Git => "change-",
+                    PanelTab::Work => "#2925",
+                    // Notifications' body is below the 18-row frame budget;
+                    // its unread summary remains visible in the accordion row.
+                    PanelTab::System => "⚑ 1",
+                    PanelTab::Help => "Golden help row one.",
+                };
+                assert!(
+                    painted.iter().any(|row| row.trim().contains(expected)),
+                    "{tab:?} / {cols}: expected rendered text {expected:?}, got {rendered:?}"
+                );
+                if tab == PanelTab::Help {
+                    assert!(
+                        !rendered.contains("Golden help row zero."),
+                        "scroll 5 must start at the selected Help body row: {rendered:?}"
+                    );
+                }
+            }
+            PanelGoldenState::Error => {
+                let error_row = format!("  {:<width$}", "golden panel failure", width = cols - 2);
+                let retry_row = format!("  {:<width$}", "Switch to retry", width = cols - 2);
+                assert_eq!(painted[1], error_row, "{tab:?} / {cols}: {rendered:?}");
+                assert_eq!(painted[2], retry_row, "{tab:?} / {cols}: {rendered:?}");
+            }
+        }
+    }
+}
+
+macro_rules! panel_golden_cases {
+    ($($name:ident: $tab:ident, $state:ident;)*) => {
+        const REGISTERED_PANEL_GOLDEN_CASES: &[(crate::panel::PanelTab, PanelGoldenState)] = &[
+            $((crate::panel::PanelTab::$tab, PanelGoldenState::$state),)*
+        ];
+        $(
+            #[test]
+            fn $name() {
+                panel_golden(
+                    crate::panel::PanelTab::$tab,
+                    PanelGoldenState::$state,
+                );
+            }
+        )*
+    };
+}
+
+panel_golden_cases! {
+    panel_git_empty: Git, Empty;
+    panel_git_populated: Git, Populated;
+    panel_git_error: Git, Error;
+    panel_work_empty: Work, Empty;
+    panel_work_populated: Work, Populated;
+    panel_work_error: Work, Error;
+    panel_system_empty: System, Empty;
+    panel_system_populated: System, Populated;
+    panel_system_error: System, Error;
+    panel_help_empty: Help, Empty;
+    panel_help_populated: Help, Populated;
+    panel_help_error: Help, Error;
+}
+
+#[test]
+fn panel_golden_cases_cover_the_panel_tab_cycle() {
+    use crate::panel::PanelTab;
+
+    let mut tabs = vec![PanelTab::Git];
+    let mut tab = PanelTab::Git.next();
+    while tab != PanelTab::Git {
+        tabs.push(tab);
+        tab = tab.next();
+    }
+    let mut expected = Vec::new();
+    for tab in tabs {
+        for state in [
+            PanelGoldenState::Empty,
+            PanelGoldenState::Populated,
+            PanelGoldenState::Error,
+        ] {
+            expected.push((tab, state));
+        }
+    }
+    assert_eq!(REGISTERED_PANEL_GOLDEN_CASES, expected.as_slice());
+}
+
+#[test]
+fn panel_help_populated_golden_keeps_a_nonzero_scroll_position() {
+    use crate::panel::{PanelTab, PanelUi, Section};
+    use std::sync::Arc;
+
+    let model = panel_model();
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        cols: 44,
+        rows: 24,
+    };
+    let render = |scroll| {
+        let ui = PanelUi {
+            tab: PanelTab::Help,
+            open: Section::Help,
+            width: crate::layout::PanelWidth::Full,
+            scroll,
+            help: crate::panel::HelpPanelState {
+                reg: Some(Arc::new(crate::help::pages::registry_logged(
+                    &thegn_core::config::Config::default(),
+                ))),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut surface = Surface::new(rect.cols, rect.rows);
+        draw_panel(&mut surface, rect, &model, &ui);
+        surface.screen_chars_to_string()
+    };
+    assert_ne!(render(0), render(2), "scroll offset must move the Help body");
+}
+
 fn has_bidi_control(text: &str) -> bool {
     text.chars().any(|ch| {
         matches!(
@@ -51,7 +549,7 @@ fn draw_text_neutralizes_bidi_controls_before_clipping() {
     let mut s = Surface::new(8, 1);
     draw_text(&mut s, 0, 0, "ab\u{202e}cd", col(S::Text), col(S::Bg1), 4);
     let rendered = lines(&s).remove(0);
-    assert_eq!(rendered, "abcd    ");
+    assert_eq!(rendered, "ab\u{FFFD}c    ");
     assert!(!has_bidi_control(&rendered));
 }
 
@@ -59,6 +557,7 @@ fn draw_text_neutralizes_bidi_controls_before_clipping() {
 fn draw_text_replaces_controls_like_seg() {
     let mut s = Surface::new(8, 2);
     draw_text(&mut s, 0, 0, "ab\ncd", col(S::Text), col(S::Bg1), 8);
+    crate::testkit::frame::assert_frame(&s, "chrome/draw-text-controls.txt");
     let rendered = lines(&s);
     assert!(rendered[0].contains("ab\u{FFFD}cd"), "{rendered:?}");
     assert_eq!(rendered[1], "        ");
@@ -69,12 +568,12 @@ fn draw_text_bold_neutralizes_bidi_controls_before_clipping() {
     let mut s = Surface::new(8, 1);
     draw_text_bold(&mut s, 0, 0, "ab\u{202e}cd", col(S::Text), col(S::Bg1), 4);
     let rendered = lines(&s).remove(0);
-    assert_eq!(rendered, "abcd    ");
+    assert_eq!(rendered, "ab\u{FFFD}c    ");
     assert!(!has_bidi_control(&rendered));
 }
 
 #[test]
-fn seg_labels_neutralize_bidi_controls_without_shifting_the_next_label() {
+fn seg_labels_replace_bidi_controls_before_measuring_the_next_label() {
     let mut s = Surface::new(20, 1);
     let line = crate::seg::Line::segs(vec![
         crate::seg::seg(crate::seg::Tok::Slot(S::Text), "feat/\u{2066}evil\u{2069}"),
@@ -84,7 +583,7 @@ fn seg_labels_neutralize_bidi_controls_without_shifting_the_next_label() {
     crate::seg::draw_line(&mut s, 0, 0, 20, &line, crate::seg::Tok::Slot(S::Bg1));
 
     let rendered = lines(&s).remove(0);
-    assert_eq!(rendered, "feat/evil|next      ");
+    assert_eq!(rendered, "feat/\u{FFFD}evil\u{FFFD}|next    ");
     assert!(!has_bidi_control(&rendered));
 }
 
@@ -152,6 +651,7 @@ fn schema_refusal_banner_owns_statusbar_until_compatible_hydration() {
 /// Build a minimal sidebar row for renderer tests.
 fn row(kind: crate::sidebar::RowKind, label: &str) -> crate::sidebar::SidebarRow {
     crate::sidebar::SidebarRow {
+        folder_gone: false,
         pin_key: label.into(),
         ..crate::sidebar::SidebarRow::base(
             kind,
@@ -159,6 +659,308 @@ fn row(kind: crate::sidebar::RowKind, label: &str) -> crate::sidebar::SidebarRow
             label,
             "app",
         )
+    }
+}
+
+/// Compact committed golden for the sidebar's layout pass. The renderer tests
+/// below pair these placements with draw_sidebar output so geometry and paint
+/// remain covered by the same frame fixture.
+fn sidebar_frame_golden(model: &FrameModel, rect: Rect, scroll: usize) -> String {
+    let frame = build_sidebar(model, rect, scroll);
+    let visible: Vec<_> = model.sidebar_rows.iter().filter(|row| row.visible).collect();
+    frame
+        .rows
+        .iter()
+        .map(|placement| {
+            let row = visible[placement.visible_index];
+            format!(
+                "{}@{}+{}{} {}",
+                placement.visible_index,
+                placement.y,
+                placement.height,
+                if placement.cursor_bar { "*" } else { "" },
+                row.label
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn sidebar_paint_golden(model: &FrameModel, rect: Rect) -> String {
+    let mut surface = Surface::new(rect.cols, rect.rows);
+    draw_sidebar(&mut surface, rect, model);
+    surface.screen_chars_to_string()
+}
+
+#[test]
+fn sidebar_frame_empty() {
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        cols: 20,
+        rows: 4,
+    };
+    let model = FrameModel::default();
+    assert_eq!(sidebar_frame_golden(&model, rect, 0), "");
+    crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Ascii, || {
+        assert_eq!(
+            sidebar_paint_golden(&model, rect),
+            concat!(
+                " WORKSPACES  manual \n",
+                "                    \n                    \n                    \n"
+            )
+        );
+        let one_repo = FrameModel {
+            sidebar_rows: vec![row(crate::sidebar::RowKind::Workspace, "alpha")],
+            ..Default::default()
+        };
+        assert_eq!(
+            sidebar_paint_golden(&one_repo, rect),
+            concat!(
+                " WORKSPACES  manual \n",
+                "                    \n|   v * alpha       \n                    \n"
+            )
+        );
+    });
+}
+
+#[test]
+fn sidebar_folders_collapsed() {
+    use crate::sidebar::RowKind;
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        cols: 28,
+        rows: 8,
+    };
+    let session = crate::session::Session::default();
+    let workspaces = vec![(
+        "alpha".into(),
+        "alpha".into(),
+        "repo".into(),
+        "/repos/alpha".into(),
+    )];
+    let db_worktrees = ["home", "feature", "later", "pinned"]
+        .into_iter()
+        .map(|branch| crate::sidebar::DbWorktree {
+            slug: "alpha".into(),
+            branch: branch.into(),
+            repo_path: "/repos/alpha".into(),
+            tab_name: format!("alpha/{branch}"),
+            path: format!("/wt/{branch}"),
+            folder_id: (branch == "feature").then_some(1),
+            sandbox_backend: None,
+            env_name: None,
+            sandbox_profile: None,
+            env_degraded: false,
+            external: false,
+            folder_gone: false,
+        })
+        .collect::<Vec<_>>();
+    let folders = vec![thegn_core::models::FolderRow {
+        folder_id: 1,
+        repo_path: "/repos/alpha".into(),
+        name: "Backend".into(),
+        position: 0,
+        created_at: 0,
+    }];
+    let mut view = crate::sidebar::ViewState {
+        pins: vec!["alpha/pinned".into()],
+        ..Default::default()
+    };
+    let expanded_rows = crate::sidebar::build_rows(
+        &session,
+        &workspaces,
+        &view,
+        &crate::sidebar::SidebarStatus::default(),
+        &db_worktrees,
+        &folders,
+        &[],
+    );
+    let expanded_model = FrameModel {
+        sidebar_rows: expanded_rows,
+        ..Default::default()
+    };
+    let feature_index = expanded_model
+        .sidebar_rows
+        .iter()
+        .position(|r| r.label == "feature")
+        .unwrap();
+    let folder_index = expanded_model
+        .sidebar_rows
+        .iter()
+        .position(|r| r.kind == RowKind::Folder)
+        .unwrap();
+    assert!(feature_index > folder_index, "filed child remains under its folder");
+    let pinned_index = expanded_model
+        .sidebar_rows
+        .iter()
+        .position(|r| r.label == "pinned")
+        .unwrap();
+    let later_index = expanded_model
+        .sidebar_rows
+        .iter()
+        .position(|r| r.label == "later")
+        .unwrap();
+    assert!(
+        pinned_index < later_index,
+        "view pins reorder later siblings: {:?}",
+        expanded_model
+            .sidebar_rows
+            .iter()
+            .map(|r| &r.label)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        sidebar_frame_golden(&expanded_model, rect, 0),
+        "0@2+1* alpha\n1@3+1 pinned\n2@4+1 home\n3@5+1 later\n4@6+1 Backend\n5@7+1 feature"
+    );
+
+    view.collapsed.insert("alpha/folder:1".into());
+    let collapsed_rows = crate::sidebar::build_rows(
+        &session,
+        &workspaces,
+        &view,
+        &crate::sidebar::SidebarStatus::default(),
+        &db_worktrees,
+        &folders,
+        &[],
+    );
+    let model = FrameModel {
+        sidebar_rows: collapsed_rows,
+        ..Default::default()
+    };
+    assert_eq!(
+        sidebar_frame_golden(&model, rect, 0),
+        // Collapsing the folder frees a row for the always-shown TERMINALS banner.
+        "0@2+1* alpha\n1@3+1 pinned\n2@4+1 home\n3@5+1 later\n4@6+1 Backend\n5@7+1 TERMINALS"
+    );
+    crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Ascii, || {
+        let painted = sidebar_paint_golden(&model, rect);
+        assert!(painted.contains("Backend"));
+        assert!(
+            painted.contains("home") && painted.contains("pinned") && painted.contains("later")
+        );
+        assert!(
+            !painted.contains("feature"),
+            "collapsed folder hides its child: {painted:?}"
+        );
+        assert!(
+            painted.lines().nth(2).unwrap().starts_with("|"),
+            "selection bar: {painted:?}"
+        );
+    });
+}
+
+#[test]
+fn sidebar_selection_scrolled_into_view() {
+    let rect = overflow_rect();
+    let model = FrameModel {
+        sidebar_rows: many_rows(12),
+        sidebar_selected: 12,
+        sidebar_focused: true,
+        ..Default::default()
+    };
+    let geom = crate::sidebar_view::sidebar_geom(&model, rect);
+    let scroll = scroll_to_reveal(&geom.heights, geom.cursor, geom.list_rows, 0);
+    assert_eq!(
+        sidebar_frame_golden(&model, rect, scroll),
+        "9@2+1 wt8\n10@3+1 wt9\n11@4+1 wt10\n12@5+1* wt11"
+    );
+
+    let mut painted_model = model.clone();
+    painted_model.sidebar_scroll = scroll;
+    let painted = sidebar_paint_golden(&painted_model, rect);
+    let selected_row = painted.lines().nth(5).unwrap();
+    assert!(
+        selected_row.starts_with("▐   └   wt11"),
+        "scrolled selection marker and row: {painted:?}"
+    );
+}
+
+#[test]
+fn sidebar_remote_badge() {
+    use crate::sidebar::{ActivityState, RowKind};
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        cols: 40,
+        rows: 7,
+    };
+    let mut remote = row(RowKind::Worktree, "remote-task");
+    remote.env_name = Some("build-host-1".into());
+    remote.sandbox_backend = Some("ssh".into());
+    remote.activity = ActivityState::Active;
+    let model = FrameModel {
+        sidebar_rows: vec![row(RowKind::Workspace, "repo"), remote],
+        sidebar_selected: 1,
+        sidebar_focused: true,
+        ..Default::default()
+    };
+    crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Ascii, || {
+        let painted = sidebar_paint_golden(&model, rect);
+        assert_eq!(
+            painted.lines().nth(3).unwrap(),
+            "|   + * remote-task                     "
+        );
+        let badge_line = painted.lines().nth(4).unwrap();
+        assert!(
+            badge_line.contains("<build-host-1>"),
+            "environment badge delimiters on the selected worktree's detail row: {painted:?}"
+        );
+        assert!(
+            badge_line.contains("(ssh)"),
+            "remote backend badge delimiters on the selected worktree's detail row: {painted:?}"
+        );
+        let row = painted.lines().nth(3).unwrap();
+        assert!(row.starts_with('|'), "selected row bar is painted: {painted:?}");
+        assert!(
+            row.contains("* remote-task"),
+            "activity dot on worktree row: {painted:?}"
+        );
+    });
+}
+
+#[test]
+fn sidebar_truncates_wide_glyph_names_without_splitting_cells() {
+    use crate::sidebar::RowKind;
+    let label = "界界界界界界界界";
+    for width in [20, 28, 40] {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: width,
+            rows: 5,
+        };
+        let model = FrameModel {
+            sidebar_rows: vec![row(RowKind::Workspace, label)],
+            ..Default::default()
+        };
+        crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Full, || {
+            let painted = sidebar_paint_golden(&model, rect);
+            let name_row = painted.lines().nth(2).unwrap();
+            let expected_row = match width {
+                20 => "▐   ▾ ◆ 界界界界界… ",
+                28 => "▐   ▾ ◆ 界界界界界界界界    ",
+                40 => "▐   ▾ ◆ 界界界界界界界界                ",
+                _ => unreachable!(),
+            };
+            assert!(
+                name_row == expected_row,
+                "expected exact glyph prefix and padding at {width}: {name_row:?}"
+            );
+            assert!(
+                !name_row.contains('\u{fffd}'),
+                "no split glyph at width {width}: {name_row:?}"
+            );
+            assert_eq!(unicode_width::UnicodeWidthStr::width(name_row), width);
+            assert!(
+                painted
+                    .lines()
+                    .all(|line| unicode_width::UnicodeWidthStr::width(line) == width),
+                "paint stays inside {width} cells: {painted:?}"
+            );
+        });
     }
 }
 
@@ -974,6 +1776,188 @@ fn sidebar_ascii_caps_render_pure_ascii() {
             assert!(line.is_ascii(), "rail non-ASCII on line {i}: {line:?}");
         }
     });
+}
+
+fn populated_theme_frame(
+    palette: theme::Palette,
+    stats_icons: thegn_core::config::StatsConfig,
+) -> Surface {
+    let cols = 160;
+    let rows = 40;
+    let chrome = layout::compute(cols, rows, true, true);
+    let accent = palette.accent.clone();
+    let model = FrameModel {
+        worktree: "repo/home".into(),
+        tabs: vec!["1".into(), "2".into()],
+        active_tab: 0,
+        sidebar_rows: vec![
+            row(crate::sidebar::RowKind::Workspace, "repo"),
+            row(crate::sidebar::RowKind::Worktree, "feat"),
+        ],
+        panel: crate::panel::PanelData {
+            branch: "feat".into(),
+            ..Default::default()
+        },
+        stats: thegn_metrics::StatsSnapshot {
+            net_bps: Some((1024, 512)),
+            net_medium: thegn_metrics::NetMedium::Wifi,
+            ..Default::default()
+        },
+        bars: thegn_core::config::BarsConfig {
+            top_right: vec!["net".into()],
+            ..Default::default()
+        },
+        stats_icons,
+        accent,
+        status: "ready".into(),
+        ..Default::default()
+    };
+    let mut surface = Surface::new(cols, rows);
+    crate::chrome::with_test_palette(palette, || {
+        draw_chrome(
+            &mut surface,
+            &chrome,
+            &model,
+            &crate::panel::PanelUi::default(),
+        );
+    });
+    surface
+}
+
+fn assert_rendered_pair_meets(
+    surface: &mut Surface,
+    fg: &str,
+    bg: &str,
+    floor: f32,
+) {
+    let expected_fg = theme_color(fg);
+    let expected_bg = theme_color(bg);
+    let present = surface
+        .screen_cells()
+        .into_iter()
+        .flatten()
+        .any(|cell| {
+            cell.attrs().foreground() == expected_fg && cell.attrs().background() == expected_bg
+        });
+    assert!(present, "frame did not render {fg} on {bg}");
+    let ratio = theme::contrast_ratio(fg, bg);
+    assert!(
+        ratio >= floor,
+        "rendered {fg} on {bg} = {ratio:.2}:1, want >= {floor}:1"
+    );
+}
+
+#[test]
+fn ascii_mode_has_no_private_use_glyphs() {
+    let palette = theme::preset("prism").expect("built-in theme");
+    let rendered = crate::caps::test_override::with_unicode(
+        thegn_core::termcaps::UnicodeLevel::Ascii,
+        || {
+            populated_theme_frame(palette, thegn_core::config::StatsConfig::default())
+                .screen_chars_to_string()
+        },
+    );
+
+    assert!(
+        rendered.contains("feat"),
+        "populated chrome rendered: {rendered:?}"
+    );
+    assert!(
+        !rendered.chars().any(|ch| {
+            matches!(
+                ch as u32,
+                0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+            )
+        }),
+        "ASCII chrome contains a private-use glyph: {rendered:?}"
+    );
+    assert!(
+        rendered.contains("w v") && rendered.contains("1K") && rendered.contains("512B"),
+        "ASCII network widget uses its text fallback and shows both rates: {rendered:?}"
+    );
+}
+
+#[test]
+fn every_builtin_theme_renders_a_populated_frame() {
+    for name in theme::PRESETS {
+        let mut palette = theme::preset(name).expect("listed built-in theme");
+        theme::extend_palette(&mut palette);
+        let mut frame = populated_theme_frame(
+            palette.clone(),
+            thegn_core::config::StatsConfig::default(),
+        );
+        let rendered = frame.screen_chars_to_string();
+        assert!(
+            rendered.contains("REPO \u{25b8} home")
+                && rendered.contains("feat")
+                && rendered.contains("ready"),
+            "{name} should render populated chrome: {rendered:?}"
+        );
+        assert!(
+        rendered.contains("\u{f1eb} ↓")
+            && rendered.contains("1K")
+            && rendered.contains("512B"),
+            "{name} paints the Full network icon and both rates"
+        );
+        let text_floor = if *name == "prism" { 7.0 } else { 4.5 };
+        assert_rendered_pair_meets(&mut frame, &palette.text, &palette.panel, text_floor);
+        assert_rendered_pair_meets(&mut frame, &palette.accent, &palette.bg0, 3.0);
+    }
+}
+
+#[test]
+fn basic_unicode_without_nerd_font_uses_plain_text_stats_icons() {
+    let mut palette = theme::preset("prism").expect("built-in theme");
+    theme::extend_palette(&mut palette);
+    let icons = thegn_core::config::StatsConfig {
+        net_icon: "NET".into(),
+        ..Default::default()
+    };
+    let rendered = crate::caps::test_override::with_unicode(
+        thegn_core::termcaps::UnicodeLevel::Basic,
+        || populated_theme_frame(palette, icons).screen_chars_to_string(),
+    );
+    assert!(
+        rendered.contains("NET ↓") && rendered.contains("1K") && rendered.contains("512B"),
+        "plain-text network icon and both rates are visible: {rendered:?}"
+    );
+    assert!(
+        !rendered.chars().any(|ch| {
+            matches!(
+                ch as u32,
+                0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+            )
+        }),
+        "Basic UTF-8 frame without Nerd Font icons contains a private-use glyph: {rendered:?}"
+    );
+}
+
+#[test]
+fn light_and_dark_frames_differ_only_in_style() {
+    let mut dark = theme::preset("storm").expect("built-in dark theme");
+    theme::extend_palette(&mut dark);
+    let mut light = theme::preset("light").expect("built-in light theme");
+    theme::extend_palette(&mut light);
+
+    let mut dark_frame = populated_theme_frame(dark, thegn_core::config::StatsConfig::default());
+    let mut light_frame = populated_theme_frame(light, thegn_core::config::StatsConfig::default());
+    assert_eq!(
+        dark_frame.screen_chars_to_string(),
+        light_frame.screen_chars_to_string(),
+        "light and dark frames keep the same glyphs and content"
+    );
+    assert!(
+        dark_frame
+            .screen_cells()
+            .into_iter()
+            .flatten()
+            .zip(light_frame.screen_cells().into_iter().flatten())
+            .any(|(dark, light)| {
+                dark.attrs().foreground() != light.attrs().foreground()
+                    || dark.attrs().background() != light.attrs().background()
+            }),
+        "light and dark palettes change rendered styles"
+    );
 }
 
 #[test]
@@ -1935,6 +2919,1356 @@ fn center_tabs_show_worktree_label_and_chips() {
     // And the drawn cell at the first span really is the chip text.
     let chip0: String = row.chars().skip(spans[0].0).take(spans[0].1).collect();
     assert_eq!(chip0, " 1 ");
+}
+
+#[test]
+fn tab_strip_click_each_cell_hits_its_tab() {
+    let model = FrameModel {
+        tabs: vec!["editor".into(), "shell".into(), "logs".into()],
+        active_tab: 1,
+        worktree: "example-host/feature".into(),
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 1,
+        cols: 80,
+        rows: 1,
+    };
+    let mut surface = Surface::new(strip.cols, strip.y + strip.rows);
+    draw_center_tabs(&mut surface, strip, &model);
+    let painted = lines(&surface).remove(strip.y);
+    let chips = strip_chip_layout(&model, strip);
+    let spans = strip_chip_spans(&model, strip);
+
+    for chip in &chips {
+        let painted_cells: String = painted.chars().skip(chip.x).take(chip.width).collect();
+        if let Some(index) = chip.tab_index {
+            assert_eq!(painted_cells, format!(" {} ", chip.text));
+            for x in chip.x..chip.x + chip.width {
+                assert_eq!(center_tab_hit(&model, strip, x), Some(index), "x={x}");
+                assert_eq!(
+                    center_tab_action(&model, strip, x, strip.y),
+                    Some(crate::element::ElementAction::SelectTab(index)),
+                    "painted tab action at x={x}"
+                );
+            }
+        } else {
+            assert_eq!(painted_cells, chip.text);
+            for x in chip.x..chip.x + chip.width {
+                assert_eq!(center_tab_hit(&model, strip, x), None, "overflow x={x}");
+                assert_eq!(
+                    center_tab_action(&model, strip, x, strip.y),
+                    Some(crate::element::ElementAction::TabOverflow(
+                        chip.overflow_target.unwrap_or(model.active_tab)
+                    )),
+                    "painted overflow action at x={x}"
+                );
+            }
+        }
+    }
+    assert_eq!(spans.len(), model.tabs.len());
+    let tab_actions: Vec<Option<crate::element::ElementAction>> = (0..strip.cols)
+        .map(|x| {
+            chips.iter().find_map(|chip| {
+                (chip.tab_index.is_some() && x >= chip.x && x < chip.x + chip.width)
+                    .then(|| crate::element::ElementAction::SelectTab(chip.tab_index.unwrap()))
+                    .or_else(|| {
+                        (chip.tab_index.is_none() && x >= chip.x && x < chip.x + chip.width).then(
+                            || {
+                                crate::element::ElementAction::TabOverflow(
+                                    chip.overflow_target.unwrap_or(model.active_tab),
+                                )
+                            },
+                        )
+                    })
+            })
+        })
+        .collect();
+    for (x, expected) in tab_actions.iter().enumerate() {
+        assert_eq!(
+            center_tab_action(&model, strip, x, strip.y),
+            expected.clone(),
+            "x={x}"
+        );
+        let expected_hit = chips.iter().find_map(|chip| {
+            chip.tab_index.filter(|_| {
+                x >= chip.x && x < (chip.x + chip.width + 1).min(strip_chip_end(&model, strip))
+            })
+        });
+        assert_eq!(center_tab_hit(&model, strip, x), expected_hit, "x={x}");
+    }
+    for y in [strip.y.saturating_sub(1), strip.y + strip.rows] {
+        for x in 0..strip.cols {
+            assert_eq!(center_tab_action(&model, strip, x, y), None, "x={x}, y={y}");
+        }
+    }
+    // center_tab_hit intentionally widens tab targets by one spacing column;
+    // that column is not part of the exact action span.
+    for (chip, next) in chips.iter().zip(chips.iter().skip(1)) {
+        let gap = chip.x + chip.width;
+        if gap < next.x {
+            assert_eq!(center_tab_hit(&model, strip, gap), chip.tab_index);
+            assert_eq!(center_tab_action(&model, strip, gap, strip.y), None);
+        }
+    }
+    assert_eq!(center_tab_action(&model, strip, strip.cols, strip.y), None);
+}
+
+#[test]
+fn hit_table_rebuilt_after_resize() {
+    let model = FrameModel {
+        tabs: vec![
+            "a-very-long-tab-title".into(),
+            "another-long-tab-title".into(),
+        ],
+        active_tab: 0,
+        ..Default::default()
+    };
+    let wide = layout::compute(80, 24, false, false);
+    let narrow = layout::compute(20, 24, false, false);
+    assert_ne!(wide.center_tabs.cols, narrow.center_tabs.cols);
+
+    let mut wide_actions = None;
+    for strip in [wide.center_tabs, narrow.center_tabs] {
+        let mut surface = Surface::new(strip.x + strip.cols, strip.y + strip.rows);
+        draw_center_tabs(&mut surface, strip, &model);
+        let painted = surface.screen_chars_to_string();
+        let chips = strip_chip_layout(&model, strip);
+        let row: Vec<char> = painted
+            .lines()
+            .nth(strip.y)
+            .unwrap_or_default()
+            .chars()
+            .collect();
+        let mut expected = vec![None; strip.cols];
+        for chip in &chips {
+            let displayed = if chip.tab_index.is_some() {
+                format!(" {} ", chip.text)
+            } else {
+                chip.text.clone()
+            };
+            assert_eq!(
+                row.get(chip.x..chip.x + chip.width)
+                    .map(|cells| cells.iter().collect::<String>())
+                    .as_deref(),
+                Some(displayed.as_str()),
+                "resized paint at {}..{}",
+                chip.x,
+                chip.x + chip.width
+            );
+            let action = chip.tab_index.map_or_else(
+                || {
+                    crate::element::ElementAction::TabOverflow(
+                        chip.overflow_target.unwrap_or(model.active_tab),
+                    )
+                },
+                crate::element::ElementAction::SelectTab,
+            );
+            expected[chip.x - strip.x..chip.x - strip.x + chip.width].fill(Some(action));
+        }
+        if strip.cols == narrow.center_tabs.cols {
+            assert!(chips.iter().any(|chip| chip.overflow_target.is_some()));
+        }
+        for (offset, action) in expected.iter().enumerate() {
+            let x = strip.x + offset;
+            assert_eq!(
+                center_tab_action(&model, strip, x, strip.y),
+                action.clone(),
+                "x={x}"
+            );
+        }
+        for y in [strip.y.saturating_sub(1), strip.y + strip.rows] {
+            for x in strip.x..strip.x + strip.cols {
+                assert_eq!(center_tab_action(&model, strip, x, y), None, "x={x}, y={y}");
+            }
+        }
+        if strip.cols == wide.center_tabs.cols {
+            wide_actions = Some((strip.x, expected));
+        } else if let Some((previous_x, previous)) = &wide_actions {
+            let start = strip.x.max(*previous_x);
+            let end = (strip.x + strip.cols).min(*previous_x + previous.len());
+            let changed = (start..end)
+                .find(|x| previous[*x - *previous_x] != expected[*x - strip.x])
+                .expect("resize changes a tab action within the narrow strip");
+            assert_eq!(
+                center_tab_action(&model, strip, changed, strip.y),
+                expected[changed - strip.x]
+            );
+        }
+    }
+}
+
+#[test]
+fn tab_layout_keeps_full_titles_when_everything_fits() {
+    let titles = vec!["editor".into(), "shell".into()];
+    let chips = layout_tab_chips(&titles, 0, 17);
+    assert_eq!(
+        chips
+            .iter()
+            .map(|chip| chip.text.as_str())
+            .collect::<Vec<_>>(),
+        ["editor", "shell"]
+    );
+    assert!(chips.iter().all(|chip| chip.tab_index.is_some()));
+}
+
+#[test]
+fn tab_layout_shrinks_longest_titles_first_and_stops_at_minimum_width() {
+    let titles = vec!["thunderbird-mail-bridge".into(), "short-tab-name".into()];
+    let chips = layout_tab_chips(&titles, 1, 36);
+    assert!(
+        UnicodeWidthStr::width(chips[0].text.as_str()) < UnicodeWidthStr::width(titles[0].as_str())
+    );
+    assert_eq!(chips[1].text, titles[1]);
+
+    let long_titles = vec!["abcdefghijklmnopqrst".into(), "zyxwvutsrqponmlkjihg".into()];
+    let minimum = layout_tab_chips(&long_titles, 0, 21);
+    assert_eq!(
+        UnicodeWidthStr::width(minimum[0].text.as_str()),
+        TAB_TITLE_MIN_CELLS
+    );
+    assert_eq!(
+        UnicodeWidthStr::width(minimum[1].text.as_str()),
+        TAB_TITLE_MIN_CELLS
+    );
+}
+
+#[test]
+fn tab_layout_keeps_shortened_titles_distinguishable() {
+    let titles = vec![
+        "abcdefghij".into(),
+        "sameXendz".into(),
+        "sameYendz".into(),
+        "same…ndz".into(),
+    ];
+    let chips = layout_tab_chips(&titles, 0, 46);
+    assert_eq!(chips.len(), 4);
+    assert_ne!(chips[1].text, chips[3].text);
+    assert_ne!(chips[2].text, chips[3].text);
+    assert!(UnicodeWidthStr::width(chips[0].text.as_str()) < 10);
+}
+
+#[test]
+fn tab_layout_uses_active_shrink_when_inactive_shortening_collides() {
+    let titles = vec!["abcdefghij".into(), "sameXendz".into(), "same…ndz".into()];
+    let chips = layout_tab_chips(&titles, 0, 34);
+    assert_eq!(chips.len(), 3);
+    assert!(
+        UnicodeWidthStr::width(chips[0].text.as_str()) < UnicodeWidthStr::width(titles[0].as_str())
+    );
+    assert_eq!(chips[1].text, "sameXendz");
+    assert_eq!(chips[2].text, "same…ndz");
+}
+
+#[test]
+fn tab_layout_window_keeps_shortened_titles_distinguishable() {
+    let titles = vec![
+        "sameXendz".into(),
+        "same…ndz".into(),
+        "abcdefghijk".into(),
+        "mnopqrstuvw".into(),
+    ];
+    let chips = layout_tab_chips(&titles, 2, 36);
+    let visible = chips
+        .iter()
+        .filter(|chip| chip.tab_index.is_some())
+        .map(|chip| chip.text.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        visible
+            .iter()
+            .enumerate()
+            .all(|(index, label)| { visible.iter().skip(index + 1).all(|other| label != other) })
+    );
+    assert!(chips.iter().any(|chip| chip.tab_index == Some(2)));
+    assert!(chips.iter().all(|chip| chip.x + chip.width <= 36));
+}
+
+#[test]
+fn tab_layout_restores_full_active_title_when_window_controls_fit() {
+    let titles = vec!["abcdefghijk".into(), "abcdefgh".into(), "ijklmnop".into()];
+    let chips = layout_tab_chips(&titles, 0, 16);
+    let active = chips.iter().find(|chip| chip.tab_index == Some(0)).unwrap();
+    assert_eq!(active.text, titles[0]);
+    assert!(chips.iter().any(|chip| chip.overflow_target.is_some()));
+}
+
+#[test]
+fn tab_layout_window_keeps_active_tab_visible_past_the_right_edge() {
+    let titles = (0..6)
+        .map(|i| format!("long-tab-title-{i}"))
+        .collect::<Vec<_>>();
+    let chips = layout_tab_chips(&titles, 5, 24);
+    assert!(chips.iter().any(|chip| chip.tab_index == Some(5)));
+    assert!(
+        chips
+            .iter()
+            .any(|chip| chip.tab_index.is_none() && chip.text.starts_with('‹'))
+    );
+}
+
+#[test]
+fn tab_layout_reports_hidden_counts_on_both_sides_of_active_window() {
+    let titles = (0..7)
+        .map(|i| format!("long-tab-title-{i}"))
+        .collect::<Vec<_>>();
+    let chips = layout_tab_chips(&titles, 3, 24);
+    assert!(chips.iter().any(|chip| chip.text == "+5"));
+    assert!(chips.iter().any(|chip| chip.tab_index == Some(2)));
+    assert!(chips.iter().any(|chip| chip.tab_index == Some(3)));
+
+    let chips = layout_tab_chips(&titles, 3, 27);
+    assert!(chips.iter().any(|chip| chip.text == "‹2"));
+    assert!(chips.iter().any(|chip| chip.text == "3›"));
+    assert!(chips.iter().any(|chip| chip.tab_index == Some(2)));
+    assert!(chips.iter().any(|chip| chip.tab_index == Some(3)));
+    assert_eq!(
+        chips
+            .iter()
+            .find(|chip| chip.text == "‹2")
+            .unwrap()
+            .overflow_target,
+        Some(1)
+    );
+    assert_eq!(
+        chips
+            .iter()
+            .find(|chip| chip.text == "3›")
+            .unwrap()
+            .overflow_target,
+        Some(4)
+    );
+    let picker_chips = layout_tab_chips(&titles[..5], 2, 27);
+    let before = picker_chips.iter().find(|chip| chip.text == "‹1").unwrap();
+    let after = picker_chips.iter().find(|chip| chip.text == "2›").unwrap();
+    assert_eq!(before.overflow_target, Some(0));
+    assert_eq!(after.overflow_target, Some(3));
+    assert!(picker_chips.iter().any(|chip| chip.tab_index == Some(2)));
+    assert_eq!(
+        picker_chips.last().unwrap().x + picker_chips.last().unwrap().width,
+        27
+    );
+}
+
+#[test]
+fn tab_layout_measures_cjk_and_emoji_by_terminal_cells() {
+    let titles = vec!["界面🙂工作台-remote".into(), "日本語-🚀-terminal".into()];
+    let chips = layout_tab_chips(&titles, 1, 28);
+    assert!(chips.iter().all(|chip| chip.width <= 28));
+    assert!(chips.iter().all(|chip| chip.x + chip.width <= 28));
+    assert!(chips.iter().any(|chip| chip.text.contains('…')));
+}
+
+#[test]
+fn tab_layout_overflow_widths_use_actual_cells_and_keep_emoji_graphemes() {
+    let titles = vec!["界界界界界界界界界".into(), "👩‍💻abcdefghijk".into()];
+    let chips = layout_tab_chips(&titles, 1, 13);
+    assert!(chips.iter().all(|chip| chip.x + chip.width <= 13));
+    let emoji = chips.iter().find(|chip| chip.tab_index == Some(1)).unwrap();
+    assert!(emoji.text.contains("👩‍💻"), "{:?}", emoji.text);
+    assert_eq!(
+        emoji.width,
+        UnicodeWidthStr::width(emoji.text.as_str()) + if emoji.padded { 2 } else { 0 }
+    );
+}
+
+#[test]
+fn tab_layout_handles_a_very_long_untrusted_title_on_a_narrow_strip() {
+    let title = format!("{}tail", "x".repeat(65_536));
+    let chips = layout_tab_chips(std::slice::from_ref(&title), 0, 12);
+    assert_eq!(chips.len(), 1);
+    assert!(chips[0].width <= 12);
+    assert_ne!(chips[0].text, title);
+}
+
+#[test]
+fn tab_layout_counts_every_overflow_gap_and_uses_compact_narrow_fallback() {
+    let titles = vec![
+        "abcdefghijk".into(),
+        "mnopqrstuvw".into(),
+        "xyzabcdefghi".into(),
+    ];
+    let thirteen = layout_tab_chips(&titles, 1, 13);
+    assert!(thirteen.iter().any(|chip| chip.overflow_target.is_some()));
+    let combined = thirteen.iter().find(|chip| chip.text == "+2").unwrap();
+    assert_eq!(combined.width, 2);
+    let active = thirteen
+        .iter()
+        .find(|chip| chip.tab_index == Some(1))
+        .unwrap();
+    assert_ne!(active.text, titles[1]);
+    assert!(thirteen.last().unwrap().x + thirteen.last().unwrap().width <= 13);
+
+    let twelve = layout_tab_chips(&titles, 1, 12);
+    assert!(twelve.iter().any(|chip| chip.tab_index == Some(1)));
+    assert!(twelve.iter().any(|chip| chip.text == "+2"));
+    let active = twelve.iter().find(|chip| chip.tab_index == Some(1)).unwrap();
+    assert_eq!(UnicodeWidthStr::width(active.text.as_str()), 7);
+    assert!(twelve.last().unwrap().x + twelve.last().unwrap().width <= 12);
+
+    let one = layout_tab_chips(&titles, 1, 1);
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].width, 1);
+    assert!(!one[0].padded);
+}
+
+#[test]
+fn tab_strip_keeps_long_agent_titles_and_active_chip_visible() {
+    let model = FrameModel {
+        tabs: vec![
+            "1 Amazon Abbott settlement claim form · home".into(),
+            "2 Large scanning batch monitoring".into(),
+        ],
+        active_tab: 1,
+        ..FrameModel::default()
+    };
+    let wide = Rect {
+        x: 0,
+        y: 0,
+        cols: 100,
+        rows: 1,
+    };
+    let wide_chips = strip_chip_layout(&model, wide);
+    assert_eq!(
+        wide_chips
+            .iter()
+            .filter_map(|chip| chip.tab_index)
+            .collect::<Vec<_>>(),
+        vec![0, 1],
+        "all registered tabs render at a wide width"
+    );
+
+    let narrow = Rect {
+        x: 0,
+        y: 0,
+        cols: 18,
+        rows: 1,
+    };
+    let mut surface = Surface::new(narrow.cols, narrow.rows);
+    draw_center_tabs(&mut surface, narrow, &model);
+    let chips = strip_chip_layout(&model, narrow);
+    assert!(chips
+        .iter()
+        .any(|chip| chip.text == "+1" && chip.overflow_target == Some(0)));
+    let active = chips
+        .iter()
+        .find(|chip| chip.tab_index == Some(model.active_tab))
+        .unwrap();
+    assert!(lines(&surface)[0].contains(active.text.as_str()));
+}
+
+#[test]
+fn a_long_worktree_label_yields_cells_to_the_active_tab() {
+    let model = FrameModel {
+        worktree: format!(
+            "{}/{}",
+            "long-workspace-name".repeat(4),
+            "long-worktree-name".repeat(4)
+        ),
+        tabs: vec!["1 agent task".into()],
+        active_tab: 0,
+        ..FrameModel::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 24,
+        rows: 1,
+    };
+    let chips = strip_chip_layout(&model, strip);
+    assert!(chips.iter().any(|chip| chip.tab_index == Some(0)));
+    assert!(
+        chips.last().unwrap().x + chips.last().unwrap().width
+            <= strip_chip_end(&model, strip)
+    );
+    let mut surface = Surface::new(strip.cols, strip.rows);
+    draw_center_tabs(&mut surface, strip, &model);
+    assert!(lines(&surface)[0].contains("1 agent task"));
+}
+
+#[test]
+fn tab_layout_overflow_fit_and_position_share_the_exact_gap_budget() {
+    let titles = vec![
+        "abcdefghijk".into(),
+        "mnopqrstuvw".into(),
+        "xyzabcdefghi".into(),
+    ];
+    let at_boundary = layout_tab_chips(&titles, 0, 24);
+    assert_eq!(at_boundary.len(), 3);
+    assert_eq!(
+        at_boundary.last().unwrap().x + at_boundary.last().unwrap().width,
+        24
+    );
+    let one_short = layout_tab_chips(&titles, 0, 23);
+    assert!(one_short.last().unwrap().x + one_short.last().unwrap().width <= 23);
+}
+
+#[test]
+fn tab_overflow_controls_are_actionable_and_respect_reserved_boundaries() {
+    use crate::session::{GroupKind, Session, Tab, WorktreeGroup};
+
+    let model = FrameModel {
+        tabs: (0..6).map(|i| format!("long-title-{i}")).collect(),
+        active_tab: 3,
+        pins: vec![crate::pins::PinChip {
+            index: 1,
+            glyph: 'P',
+            label: "pin".into(),
+        }],
+        ..FrameModel::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 48,
+        rows: 1,
+    };
+    let chips = strip_chip_layout(&model, strip);
+    let control = chips
+        .iter()
+        .find(|chip| chip.overflow_target.is_some())
+        .unwrap();
+    assert_eq!(
+        center_tab_action(&model, strip, control.x, strip.y),
+        Some(crate::element::ElementAction::TabOverflow(
+            control.overflow_target.unwrap()
+        ))
+    );
+    let mut group = WorktreeGroup::new("app/home", GroupKind::Home, "/repo");
+    group.tabs = (0..6)
+        .map(|pane| {
+            let mut tab = Tab::new("tab");
+            tab.center = crate::center::CenterTree::Leaf(pane);
+            tab.focused_pane = pane;
+            tab
+        })
+        .collect();
+    let session = Session {
+        id: "/repo".into(),
+        worktrees: vec![group],
+        active: 0,
+    };
+    assert!(
+        begin_tab_lift(&session, &model, strip, control.x, strip.y, true).is_none(),
+        "overflow controls must not arm a tab drag"
+    );
+    assert_eq!(
+        center_tab_action(&model, strip, strip_chip_end(&model, strip), strip.y),
+        None
+    );
+    assert_eq!(
+        pin_chip_hit(&model, strip, pin_chips_start(&model, strip)),
+        Some(1)
+    );
+    assert_eq!(
+        center_tab_wheel_target(
+            &model,
+            strip,
+            strip_chip_end(&model, strip),
+            strip.y,
+            false,
+            1
+        ),
+        None,
+        "wheel routing stops before the env and pin cells"
+    );
+    assert_eq!(
+        center_tab_wheel_target(&model, strip, control.x, strip.y, false, 2),
+        Some(5)
+    );
+}
+
+#[test]
+fn tab_hover_input_resolves_abbreviated_chip_to_full_title() {
+    let model = FrameModel {
+        tabs: vec![
+            "flash-openwrt-cudy-tr3000".into(),
+            "thunderbird-mail-bridge".into(),
+        ],
+        active_tab: 1,
+        ..FrameModel::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 30,
+        rows: 1,
+    };
+    let chip = strip_chip_layout(&model, strip)
+        .into_iter()
+        .find(|chip| chip.tab_index == Some(1))
+        .unwrap();
+    assert_ne!(chip.text, model.tabs[1]);
+    assert_eq!(
+        center_tab_hover_title(&model, strip, chip.x, strip.y),
+        Some(model.tabs[1].as_str())
+    );
+    assert_eq!(
+        center_tab_hover_title(&model, strip, strip_chip_end(&model, strip), strip.y),
+        None
+    );
+}
+
+#[test]
+fn tab_hover_status_tracks_entries_movements_and_exit_without_clobbering_status() {
+    let mut status = "saved status".to_string();
+    let mut hover = TabHoverState::default();
+    assert!(hover.update(&mut status, Some("long full title")));
+    assert_eq!(status, "long full title");
+    assert!(hover.update(&mut status, Some("another title")));
+    assert_eq!(status, "another title");
+    assert!(hover.update(&mut status, None));
+    assert_eq!(status, "saved status");
+
+    hover.update(&mut status, Some("long full title"));
+    status = "unrelated update".into();
+    hover.update(&mut status, None);
+    assert_eq!(status, "unrelated update");
+}
+
+#[test]
+fn tab_paint_hit_testing_and_drag_spans_share_the_abbreviated_layout() {
+    let model = FrameModel {
+        tabs: vec![
+            "flash-openwrt-cudy-tr3000".into(),
+            "thunderbird-mail-bridge".into(),
+        ],
+        active_tab: 1,
+        ..FrameModel::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 36,
+        rows: 1,
+    };
+    let mut surface = Surface::new(strip.cols, strip.rows);
+    draw_center_tabs(&mut surface, strip, &model);
+    let painted = lines(&surface).remove(0);
+    let chips = strip_chip_layout(&model, strip);
+    let tab_spans = strip_chip_spans(&model, strip);
+
+    assert!(chips.iter().any(|chip| chip.text.contains('…')));
+    assert!(
+        chips
+            .last()
+            .is_some_and(|chip| chip.x + chip.width <= strip_chip_end(&model, strip))
+    );
+    assert_eq!(
+        tab_spans.len(),
+        chips.iter().filter(|chip| chip.tab_index.is_some()).count()
+    );
+    for (x, width, index) in tab_spans {
+        assert_eq!(center_tab_hit(&model, strip, x), Some(index));
+        let chip = chips
+            .iter()
+            .find(|chip| chip.tab_index == Some(index))
+            .unwrap();
+        assert_eq!(chip.width, width);
+        let rendered: String = painted.chars().skip(x).take(width).collect();
+        assert_eq!(rendered, format!(" {} ", chip.text));
+    }
+    draw_center_tab_drag_feedback(&mut surface, strip, &model, 0, Some(1));
+    let dragged = lines(&surface).remove(0);
+    assert!(dragged.contains(chips[0].text.as_str()));
+}
+
+#[test]
+fn center_tab_insertion_hit_testing_covers_edges_gaps_and_outside() {
+    let model = FrameModel {
+        tabs: vec!["1".into(), "2".into(), "3".into()],
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 4,
+        y: 1,
+        cols: 60,
+        rows: 1,
+    };
+    let spans = strip_chip_spans(&model, strip);
+    let first_midpoint = spans[0].0 + spans[0].1 / 2;
+    let second_midpoint = spans[1].0 + spans[1].1 / 2;
+    let after_last = spans[2].0 + spans[2].1 + 1;
+
+    assert_eq!(center_tab_insertion_index(&model, strip, strip.x), Some(0));
+    assert_eq!(
+        center_tab_insertion_index(&model, strip, first_midpoint),
+        Some(1)
+    );
+    assert_eq!(
+        center_tab_insertion_index(&model, strip, second_midpoint),
+        Some(2)
+    );
+    assert_eq!(
+        center_tab_insertion_index(&model, strip, after_last),
+        Some(3)
+    );
+    assert_eq!(
+        center_tab_insertion_index(&model, strip, strip.x + strip.cols),
+        None
+    );
+}
+
+#[test]
+fn center_tab_insertion_includes_clipped_tabs_and_reserved_strip_columns() {
+    let model = FrameModel {
+        tabs: vec!["1".into(), "2".into(), "3".into()],
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 11,
+        rows: 1,
+    };
+    let spans = strip_chip_spans(&model, strip);
+    assert_eq!(
+        spans.len(),
+        2,
+        "window includes two tabs and a trailing count chip"
+    );
+    assert_eq!(center_tab_insertion_index(&model, strip, 0), Some(0));
+    assert_eq!(center_tab_insertion_index(&model, strip, 10), Some(3));
+
+    let reserved = FrameModel {
+        pins: vec![crate::pins::PinChip {
+            index: 1,
+            glyph: 'P',
+            label: "pin".into(),
+        }],
+        ..model
+    };
+    let reserved_strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 40,
+        rows: 1,
+    };
+    assert_eq!(
+        center_tab_insertion_index(
+            &reserved,
+            reserved_strip,
+            reserved_strip.x + reserved_strip.cols - 1,
+        ),
+        Some(3),
+        "reserved pin columns remain inside the strip's end drop slot"
+    );
+    let pin_x = (reserved_strip.x..reserved_strip.x + reserved_strip.cols)
+        .find(|x| pin_chip_hit(&reserved, reserved_strip, *x) == Some(1))
+        .expect("pin chip has a hit cell");
+    assert_eq!(pin_chip_hit(&reserved, reserved_strip, pin_x), Some(1));
+}
+
+#[test]
+fn windowed_tab_drag_preserves_absolute_end_drop_slots_and_reorders() {
+    use crate::session::{GroupKind, Session, Tab, WorktreeGroup};
+
+    let make_session = || {
+        let mut group = WorktreeGroup::new("app/home", GroupKind::Home, "/repo");
+        group.tabs = [10, 20, 30]
+            .into_iter()
+            .map(|pane| {
+                let mut tab = Tab::new("custom title");
+                tab.center = crate::center::CenterTree::Leaf(pane);
+                tab.focused_pane = pane;
+                tab
+            })
+            .collect();
+        Session {
+            id: "/repo".into(),
+            worktrees: vec![group],
+            active: 0,
+        }
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 14,
+        rows: 1,
+    };
+
+    let model = FrameModel {
+        tabs: vec![
+            "long-title-0".into(),
+            "long-title-1".into(),
+            "long-title-2".into(),
+        ],
+        active_tab: 2,
+        ..FrameModel::default()
+    };
+    let spans = strip_chip_spans(&model, strip);
+    assert_eq!(spans[0].2, 2, "window hides the prefix");
+    assert_eq!(center_tab_insertion_index(&model, strip, 0), Some(0));
+    let mut session = make_session();
+    session.worktrees[0].active_tab = 2;
+    let press = termwiz::input::MouseButtons::from(
+        termwiz::escape::csi::MouseButton::Button1Press,
+    );
+    let lift = begin_tab_lift_from_mouse_report(
+        &session,
+        &model,
+        strip,
+        spans[0].0,
+        strip.y,
+        &press,
+    )
+    .unwrap();
+    let mut surface = Surface::new(strip.cols, 1);
+    draw_center_tabs(&mut surface, strip, &model);
+    draw_center_tab_drag_feedback(&mut surface, strip, &model, 2, Some(0));
+    assert!(lines(&surface)[0].contains(crate::caps::active_glyphs().box_v));
+    assert_eq!(
+        release_tab_lift(&mut session, &model, strip, lift, 0, strip.y, true),
+        TabLiftRelease::Moved
+    );
+    assert_eq!(
+        session.worktrees[0]
+            .tabs
+            .iter()
+            .map(|tab| tab.focused_pane)
+            .collect::<Vec<_>>(),
+        [30, 10, 20]
+    );
+
+    let model = FrameModel {
+        active_tab: 0,
+        ..model
+    };
+    let spans = strip_chip_spans(&model, strip);
+    assert_eq!(
+        center_tab_insertion_index(&model, strip, strip.cols - 1),
+        Some(3)
+    );
+    let mut session = make_session();
+    let lift = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y, true).unwrap();
+    assert_eq!(
+        release_tab_lift(&mut session, &model, strip, lift, strip.cols - 1, strip.y, true),
+        TabLiftRelease::Moved
+    );
+    assert_eq!(
+        session.worktrees[0]
+            .tabs
+            .iter()
+            .map(|tab| tab.focused_pane)
+            .collect::<Vec<_>>(),
+        [20, 30, 10]
+    );
+}
+
+#[test]
+fn canceled_tab_lift_discards_held_motion_through_release() {
+    let mut discard_until_release = true;
+    let mut mouse_left_down = true;
+
+    assert!(discard_cancelled_tab_lift_event(
+        &mut discard_until_release,
+        &mut mouse_left_down,
+        true,
+    ));
+    assert!(discard_until_release && mouse_left_down);
+    assert!(discard_cancelled_tab_lift_event(
+        &mut discard_until_release,
+        &mut mouse_left_down,
+        false,
+    ));
+    assert!(!discard_until_release && !mouse_left_down);
+    assert!(!discard_cancelled_tab_lift_event(
+        &mut discard_until_release,
+        &mut mouse_left_down,
+        true,
+    ));
+}
+
+#[test]
+fn clearing_a_tab_drag_hint_preserves_other_status_messages() {
+    let mut unrelated = "pane saved".to_string();
+    clear_tab_drag_hint(&mut unrelated);
+    assert_eq!(unrelated, "pane saved");
+
+    let mut hint = "release to move tab · Esc cancels".to_string();
+    clear_tab_drag_hint(&mut hint);
+    assert!(hint.is_empty());
+}
+
+#[test]
+fn center_tab_click_requires_release_on_the_press_cell_without_motion() {
+    assert_eq!(center_tab_click_target(2, 11, 4, 11, 4, false), Some(2));
+    assert_eq!(center_tab_click_target(2, 11, 4, 12, 4, false), None);
+    assert_eq!(center_tab_click_target(2, 11, 4, 11, 4, true), None);
+}
+
+#[test]
+fn center_tab_drag_feedback_renders_lift_and_insertion_marker() {
+    let model = FrameModel {
+        tabs: vec!["1".into(), "2".into()],
+        active_tab: 0,
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 40,
+        rows: 1,
+    };
+    let spans = strip_chip_spans(&model, strip);
+    let mut surface = Surface::new(40, 1);
+    draw_center_tabs(&mut surface, strip, &model);
+    draw_center_tab_drag_feedback(&mut surface, strip, &model, 0, Some(2));
+
+    let row = &lines(&surface)[0];
+    assert!(row.contains(crate::caps::active_glyphs().box_v), "{row:?}");
+    assert_eq!(
+        surface.screen_cells()[0][spans[0].0].attrs().background(),
+        theme_color(model.accent_or_default())
+    );
+}
+
+#[test]
+fn center_tab_drag_feedback_keeps_lift_outside_and_places_exact_fit_end_marker() {
+    let model = FrameModel {
+        tabs: vec!["1".into(), "2".into()],
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 8,
+        rows: 1,
+    };
+    let spans = strip_chip_spans(&model, strip);
+    assert_eq!(spans.len(), 2);
+    assert_eq!(spans[1].0 + spans[1].1, strip_chip_end(&model, strip));
+
+    let mut surface = Surface::new(strip.cols, 1);
+    draw_center_tabs(&mut surface, strip, &model);
+    draw_center_tab_drag_feedback(&mut surface, strip, &model, 0, Some(2));
+    assert_eq!(
+        lines(&surface)[0]
+            .chars()
+            .nth(strip_chip_end(&model, strip) - 1),
+        crate::caps::active_glyphs().box_v.chars().next()
+    );
+
+    let mut outside = Surface::new(strip.cols, 1);
+    draw_center_tabs(&mut outside, strip, &model);
+    draw_center_tab_drag_feedback(&mut outside, strip, &model, 0, None);
+    assert_eq!(
+        outside.screen_cells()[0][spans[0].0].attrs().background(),
+        theme_color(model.accent_or_default())
+    );
+    let outside_row = lines(&outside);
+    assert!(!outside_row[0].contains(crate::caps::active_glyphs().box_v));
+}
+
+#[test]
+fn tab_drag_production_press_release_moves_tab_to_end() {
+    use crate::session::{GroupKind, Session, Tab, WorktreeGroup};
+
+    let model = FrameModel {
+        tabs: vec!["A".into(), "B".into(), "C".into()],
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 50,
+        rows: 1,
+    };
+    let spans = strip_chip_spans(&model, strip);
+    let after_last = spans[2].0 + spans[2].1 + 1;
+    let mut group = WorktreeGroup::new("app/home", GroupKind::Home, "/repo");
+    group.tabs = vec![10, 20, 30]
+        .into_iter()
+        .map(|pane| {
+            let mut tab = Tab::new("custom title");
+            tab.center = crate::center::CenterTree::Leaf(pane);
+            tab.focused_pane = pane;
+            tab
+        })
+        .collect();
+    let mut session = Session {
+        id: "/repo".into(),
+        worktrees: vec![group],
+        active: 0,
+    };
+
+    let press = termwiz::input::MouseButtons::from(
+        termwiz::escape::csi::MouseButton::Button1Press,
+    );
+    let lift = begin_tab_lift_from_mouse_report(
+        &session,
+        &model,
+        strip,
+        spans[0].0,
+        strip.y,
+        &press,
+    )
+    .unwrap();
+    assert_eq!(
+        session.worktrees[0].active_tab, 0,
+        "press does not switch tabs"
+    );
+    assert_eq!(
+        release_tab_lift(&mut session, &model, strip, lift, after_last, strip.y + 1, true),
+        TabLiftRelease::Cancelled
+    );
+    assert_eq!(session.worktrees[0].tabs[0].focused_pane, 10);
+    assert_eq!(
+        release_tab_lift(&mut session, &model, strip, lift, after_last, strip.y, true),
+        TabLiftRelease::Moved
+    );
+    let panes: Vec<u32> = session.worktrees[0]
+        .tabs
+        .iter()
+        .map(|tab| tab.focused_pane)
+        .collect();
+    assert_eq!(panes, [20, 30, 10]);
+    assert_eq!(session.worktrees[0].active_tab, 2);
+}
+
+#[test]
+fn tab_lift_mouse_reports_keep_press_motion_release_identity() {
+    use termwiz::escape::csi::MouseButton;
+    use termwiz::input::MouseButtons;
+
+    let press = MouseButtons::from(MouseButton::Button1Press);
+    let motion = MouseButtons::from(MouseButton::None);
+    let release = MouseButtons::from(MouseButton::Button1Release);
+    let other_press = MouseButtons::from(MouseButton::Button3Press);
+
+    assert!(press.contains(MouseButtons::PRESS | MouseButtons::LEFT));
+    assert!(motion.is_empty());
+    assert!(is_tab_lift_release_report(&release));
+    assert!(!is_tab_lift_release_report(&other_press));
+}
+
+#[test]
+fn tab_drag_cancels_when_the_tab_layout_changes() {
+    use crate::session::{GroupKind, Session, Tab, WorktreeGroup};
+
+    let mut model = FrameModel {
+        tabs: vec!["A".into(), "B".into(), "C".into()],
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 50,
+        rows: 1,
+    };
+    let spans = strip_chip_spans(&model, strip);
+    let mut group = WorktreeGroup::new("app/home", GroupKind::Home, "/repo");
+    group.tabs = vec![10, 20, 30]
+        .into_iter()
+        .map(|pane| {
+            let mut tab = Tab::new("custom title");
+            tab.center = crate::center::CenterTree::Leaf(pane);
+            tab.focused_pane = pane;
+            tab
+        })
+        .collect();
+    let mut session = Session {
+        id: "/repo".into(),
+        worktrees: vec![group],
+        active: 0,
+    };
+
+    let lift = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y, true).unwrap();
+    let mut pending_lift = Some(lift);
+    session.worktrees[0].active_tab = 2;
+    let _closed = session.close_active_tab();
+    model.tabs = vec!["A".into(), "B".into()];
+    let refreshed_spans = strip_chip_spans(&model, strip);
+    let refreshed_last = refreshed_spans[1].0 + refreshed_spans[1].1 - 1;
+    let mut status = "release to move tab · Esc cancels".to_owned();
+    assert!(cancel_tab_lift_on_transition(&mut pending_lift, &mut status));
+    assert!(pending_lift.is_none());
+    assert!(status.is_empty());
+    assert_eq!(
+        release_tab_lift(&mut session, &model, strip, lift, refreshed_last, strip.y, true),
+        TabLiftRelease::Cancelled
+    );
+    assert_eq!(
+        session.worktrees[0]
+            .tabs
+            .iter()
+            .map(|tab| tab.focused_pane)
+            .collect::<Vec<_>>(),
+        [10, 20]
+    );
+
+    model.tabs = vec!["A".into(), "B".into(), "C".into()];
+    let spans = strip_chip_spans(&model, strip);
+    let after_last = spans[2].0 + spans[2].1 + 1;
+    let mut group = WorktreeGroup::new("app/home", GroupKind::Home, "/repo");
+    group.tabs = vec![10, 20, 30]
+        .into_iter()
+        .map(|pane| {
+            let mut tab = Tab::new("custom title");
+            tab.center = crate::center::CenterTree::Leaf(pane);
+            tab.focused_pane = pane;
+            tab
+        })
+        .collect();
+    let mut session = Session {
+        id: "/repo".into(),
+        worktrees: vec![group],
+        active: 0,
+    };
+    let lift = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y, true).unwrap();
+    session.worktrees[0].add_tab();
+    assert_eq!(
+        release_tab_lift(&mut session, &model, strip, lift, after_last, strip.y, true),
+        TabLiftRelease::Cancelled
+    );
+    assert_eq!(session.worktrees[0].tabs.len(), 4);
+}
+
+#[test]
+fn tab_drag_requires_a_real_press_and_cancels_when_stale() {
+    use crate::session::{GroupKind, Session, Tab, WorktreeGroup};
+
+    let model = FrameModel {
+        tabs: vec!["A".into(), "B".into(), "C".into()],
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 50,
+        rows: 1,
+    };
+    let spans = strip_chip_spans(&model, strip);
+    let mut group = WorktreeGroup::new("app/home", GroupKind::Home, "/repo");
+    group.tabs = vec![10, 20, 30]
+        .into_iter()
+        .map(|pane| {
+            let mut tab = Tab::new("custom title");
+            tab.center = crate::center::CenterTree::Leaf(pane);
+            tab.focused_pane = pane;
+            tab
+        })
+        .collect();
+    let mut session = Session {
+        id: "/repo".into(),
+        worktrees: vec![group],
+        active: 0,
+    };
+
+    assert!(begin_tab_lift(&session, &model, strip, spans[0].0, strip.y, false).is_none());
+    let lift = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y, true).unwrap();
+    assert_eq!(
+        release_tab_lift(&mut session, &model, strip, lift, spans[2].0, strip.y, false),
+        TabLiftRelease::Cancelled
+    );
+    assert_eq!(
+        session.worktrees[0]
+            .tabs
+            .iter()
+            .map(|tab| tab.focused_pane)
+            .collect::<Vec<_>>(),
+        [10, 20, 30]
+    );
+
+    let mut stale = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y, true).unwrap();
+    let now = std::time::Instant::now();
+    stale.last_motion_at = now.checked_sub(std::time::Duration::from_secs(4)).unwrap();
+    assert!(tab_lift_is_stale(stale, now));
+    assert_eq!(
+        release_tab_lift(&mut session, &model, strip, stale, spans[2].0, strip.y, true),
+        TabLiftRelease::Cancelled
+    );
+    assert_eq!(
+        session.worktrees[0]
+            .tabs
+            .iter()
+            .map(|tab| tab.focused_pane)
+            .collect::<Vec<_>>(),
+        [10, 20, 30]
+    );
+}
+
+#[test]
+fn tab_lift_idle_deadline_expires_without_mouse_input_and_motion_extends_it() {
+    use crate::session::{GroupKind, Session, Tab, WorktreeGroup};
+
+    let model = FrameModel {
+        tabs: vec!["A".into(), "B".into(), "C".into()],
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 50,
+        rows: 1,
+    };
+    let spans = strip_chip_spans(&model, strip);
+    let mut group = WorktreeGroup::new("app/home", GroupKind::Home, "/repo");
+    group.tabs = vec![10, 20, 30]
+        .into_iter()
+        .map(|pane| {
+            let mut tab = Tab::new("custom title");
+            tab.center = crate::center::CenterTree::Leaf(pane);
+            tab.focused_pane = pane;
+            tab
+        })
+        .collect();
+    let session = Session {
+        id: "/repo".into(),
+        worktrees: vec![group],
+        active: 0,
+    };
+
+    let now = std::time::Instant::now();
+    let mut lift = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y, true).unwrap();
+    lift.last_motion_at = now;
+    let mut pending = Some(lift);
+    let old_deadline = tab_lift_deadline(lift).unwrap();
+    let mut discard_until_release = true;
+    let mut mouse_left_down = true;
+    let mut status = "release to move tab · Esc cancels".to_owned();
+    assert!(expire_tab_lift(
+        &mut pending,
+        &mut discard_until_release,
+        &mut mouse_left_down,
+        &mut status,
+        old_deadline,
+    ));
+    assert!(pending.is_none());
+    assert!(!discard_until_release && !mouse_left_down && status.is_empty());
+
+    let mut lift = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y, true).unwrap();
+    lift.last_motion_at = now;
+    let old_deadline = tab_lift_deadline(lift).unwrap();
+    let moved_at = now + std::time::Duration::from_secs(2);
+    assert!(record_tab_lift_motion(&mut lift, spans[1].0, strip.y, moved_at));
+    let extended_deadline = tab_lift_deadline(lift).unwrap();
+    assert!(extended_deadline > old_deadline);
+    let mut pending = Some(lift);
+    let mut discard_until_release = false;
+    let mut mouse_left_down = true;
+    let mut status = String::new();
+    assert!(!expire_tab_lift(
+        &mut pending,
+        &mut discard_until_release,
+        &mut mouse_left_down,
+        &mut status,
+        old_deadline,
+    ));
+    assert!(pending.is_some());
+}
+
+#[test]
+fn tab_drag_production_press_release_click_switches_without_reordering() {
+    use crate::session::{GroupKind, Session, Tab, WorktreeGroup};
+
+    let model = FrameModel {
+        tabs: vec!["A".into(), "B".into(), "C".into()],
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 50,
+        rows: 1,
+    };
+    let spans = strip_chip_spans(&model, strip);
+    let mut group = WorktreeGroup::new("app/home", GroupKind::Home, "/repo");
+    group.tabs = vec![10, 20, 30]
+        .into_iter()
+        .map(|pane| {
+            let mut tab = Tab::new("custom title");
+            tab.center = crate::center::CenterTree::Leaf(pane);
+            tab.focused_pane = pane;
+            tab
+        })
+        .collect();
+    let mut session = Session {
+        id: "/repo".into(),
+        worktrees: vec![group],
+        active: 0,
+    };
+
+    let x = spans[1].0;
+    let press = termwiz::input::MouseButtons::from(
+        termwiz::escape::csi::MouseButton::Button1Press,
+    );
+    let lift = begin_tab_lift_from_mouse_report(&session, &model, strip, x, strip.y, &press).unwrap();
+    assert_eq!(
+        session.worktrees[0].active_tab, 0,
+        "press does not switch tabs"
+    );
+    assert_eq!(
+        release_tab_lift(&mut session, &model, strip, lift, x, strip.y, true),
+        TabLiftRelease::Clicked(1)
+    );
+    assert_eq!(session.worktrees[0].active_tab, 1);
+    assert_eq!(
+        session.worktrees[0]
+            .tabs
+            .iter()
+            .map(|tab| tab.focused_pane)
+            .collect::<Vec<_>>(),
+        [10, 20, 30],
+        "a click preserves tab order"
+    );
+}
+
+#[test]
+fn tab_drag_cancels_after_switching_away_and_back_before_release() {
+    use crate::session::{GroupKind, Session, Tab, WorktreeGroup};
+
+    let model = FrameModel {
+        tabs: vec!["A".into(), "B".into(), "C".into()],
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 50,
+        rows: 1,
+    };
+    let spans = strip_chip_spans(&model, strip);
+    let make_group = |name: &str| {
+        let mut group = WorktreeGroup::new(name, GroupKind::Home, "/repo");
+        group.tabs = vec![10, 20, 30]
+            .into_iter()
+            .map(|pane| {
+                let mut tab = Tab::new("custom title");
+                tab.center = crate::center::CenterTree::Leaf(pane);
+                tab.focused_pane = pane;
+                tab
+            })
+            .collect();
+        group
+    };
+    let mut session = Session {
+        id: "/repo".into(),
+        worktrees: vec![make_group("app/home"), make_group("app/other")],
+        active: 0,
+    };
+    let lift = begin_tab_lift(&session, &model, strip, spans[0].0, strip.y, true).unwrap();
+    let mut pending_lift = Some(lift);
+    session.active = 1;
+    let mut status = String::new();
+    assert!(cancel_tab_lift_on_transition(
+        &mut pending_lift,
+        &mut status,
+    ));
+    session.active = 0;
+
+    assert!(pending_lift.is_none());
+    assert_eq!(session.worktrees[0].tabs.len(), 3);
+    assert!(status.is_empty());
+    assert_eq!(
+        session.worktrees[1]
+            .tabs
+            .iter()
+            .map(|tab| tab.focused_pane)
+            .collect::<Vec<_>>(),
+        [10, 20, 30]
+    );
 }
 
 #[test]
@@ -3049,8 +5383,12 @@ fn panel_shows_layout_keys_block_and_follows_a_rebind() {
     };
     let mut model = layout_hint_model();
     model.chord_hints.insert("zoom".into(), "Ctrl-q".into());
+    let ui = crate::panel::PanelUi {
+        tab: crate::panel::PanelTab::Help,
+        ..Default::default()
+    };
     let mut s = Surface::new(44, 30);
-    draw_panel(&mut s, rect, &model, &crate::panel::PanelUi::default());
+    draw_panel(&mut s, rect, &model, &ui);
     let text = s.screen_chars_to_string();
     assert!(text.contains("LAYOUT KEYS"), "title missing: {text:?}");
     assert!(
@@ -3078,8 +5416,12 @@ fn panel_shows_the_focused_panes_keys_below_content_and_skips_layout_dupes() {
         ("chord-zoom".to_string(), "zoom twice".to_string()),
         ("Alt-n".to_string(), "new pane here".to_string()),
     ];
+    let ui = crate::panel::PanelUi {
+        tab: crate::panel::PanelTab::Help,
+        ..Default::default()
+    };
     let mut s = Surface::new(44, 40);
-    draw_panel(&mut s, rect, &model, &crate::panel::PanelUi::default());
+    draw_panel(&mut s, rect, &model, &ui);
     let text = s.screen_chars_to_string();
     assert!(text.contains("PANE KEYS"), "title missing: {text:?}");
     assert!(text.contains("new pane here"), "pane key missing: {text:?}");
@@ -3091,7 +5433,7 @@ fn panel_shows_the_focused_panes_keys_below_content_and_skips_layout_dupes() {
 
     model.context_hints_off = true;
     let mut s = Surface::new(44, 40);
-    draw_panel(&mut s, rect, &model, &crate::panel::PanelUi::default());
+    draw_panel(&mut s, rect, &model, &ui);
     assert!(!s.screen_chars_to_string().contains("PANE KEYS"));
 }
 
@@ -4482,22 +6824,72 @@ fn panel_width_chip_click_expands_and_tab_click_stays_a_tab() {
     };
     let frame =
         crate::panel::frame::build_panel(&model, &ui, rect.cols, rect.rows, model.panel_focused);
+    let mut surface = Surface::new(rect.x + rect.cols, rect.y + rect.rows);
+    draw_panel(&mut surface, rect, &model, &ui);
+    let painted: Vec<char> = surface
+        .screen_chars_to_string()
+        .lines()
+        .nth(rect.y)
+        .unwrap_or_default()
+        .chars()
+        .collect();
     let chip = frame
         .col_hits
         .iter()
         .find(|c| c.row == 0)
         .expect("the tab row carries the width chip");
-    for x in [chip.cols.start, chip.cols.end - 1] {
+    let rendered_row = match &frame.rows[0].line {
+        crate::seg::Line::Segs(segs) => segs
+            .iter()
+            .map(|seg| seg.text.as_str())
+            .collect::<Vec<_>>()
+            .concat(),
+        line => panic!("expected tab row segments, got {line:?}"),
+    };
+    let expected_chip: Vec<char> = rendered_row
+        .chars()
+        .skip(chip.cols.start)
+        .take(chip.cols.end - chip.cols.start)
+        .collect();
+    assert_eq!(
+        painted.get(rect.x + chip.cols.start..rect.x + chip.cols.end),
+        Some(expected_chip.as_slice()),
+        "painted width chip at columns {:?}",
+        chip.cols
+    );
+    for x in chip.cols.start..chip.cols.end {
         assert_eq!(
             panel_hit_at(&model, &ui, rect, rect.x + x, rect.y),
             Some(PanelHit::Expand)
         );
         assert_eq!(panel_tab_hit(&model, &ui, rect, rect.x + x, rect.y), None);
     }
-    let (tab_cols, tab) = frame.tab_spans[1].clone();
-    let x = rect.x + tab_cols.start;
-    assert_eq!(panel_hit_at(&model, &ui, rect, x, rect.y), None);
-    assert_eq!(panel_tab_hit(&model, &ui, rect, x, rect.y), Some(tab));
+    for (tab_cols, tab) in &frame.tab_spans {
+        assert!(
+            painted[rect.x + tab_cols.start..rect.x + tab_cols.end]
+                .iter()
+                .all(|cell| !cell.is_whitespace()),
+            "painted panel tab {tab:?}"
+        );
+        for x in tab_cols.start..tab_cols.end {
+            assert_eq!(panel_hit_at(&model, &ui, rect, rect.x + x, rect.y), None);
+            assert_eq!(
+                panel_tab_hit(&model, &ui, rect, rect.x + x, rect.y),
+                Some(*tab)
+            );
+        }
+    }
+    let covered: Vec<bool> = (0..rect.cols)
+        .map(|x| {
+            frame.tab_spans.iter().any(|(span, _)| span.contains(&x)) || chip.cols.contains(&x)
+        })
+        .collect();
+    for (x, covered) in covered.into_iter().enumerate() {
+        if !covered {
+            assert_eq!(panel_tab_hit(&model, &ui, rect, rect.x + x, rect.y), None);
+            assert_eq!(panel_hit_at(&model, &ui, rect, rect.x + x, rect.y), None);
+        }
+    }
 }
 
 #[test]

@@ -218,6 +218,7 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     ("inbox.*", Restart, H::None),
     ("pr.*", NextUse, H::None),
     ("issues.*", NextUse, H::None),
+    ("merge.*", NextUse, H::None),
     ("ci.*", NextUse, H::None),
     // `ci_every_slots` in `ScheduleConfig::from_config`.
     ("ci.poll_interval_secs", Live, H::Schedule),

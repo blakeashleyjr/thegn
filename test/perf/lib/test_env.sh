@@ -15,6 +15,7 @@ check_env() {
   [[ $PI_CODING_AGENT_DIR == "$PERF_TMP"/* ]]
   [[ $GEMINI_CLI_HOME == "$PERF_TMP"/* ]]
   if [ "$expected_rollups" = true ]; then
+    grep -Fxq 'enabled = true' "$XDG_CONFIG_HOME/thegn/config.toml"
     grep -Fxq 'token_rollups = true' "$XDG_CONFIG_HOME/thegn/config.toml"
   else
     grep -Fxq 'token_rollups = false' "$XDG_CONFIG_HOME/thegn/config.toml"

@@ -660,18 +660,20 @@ fn clipboard_defaults_are_on_with_a_10mib_cap() {
         !c.persist_registers,
         "copied text stays out of the DB by default"
     );
+    assert!(!c.allow_pane_writes, "pane clipboard writes are opt-in");
 }
 
 #[test]
 fn parses_clipboard_table() {
     let cfg: Config = toml::from_str(
-        "[clipboard]\nimage_paste = false\nmax_image_bytes = 2048\nremote_dir = \"/srv/drop\"\nkeep_hours = 6\n",
+        "[clipboard]\nimage_paste = false\nmax_image_bytes = 2048\nremote_dir = \"/srv/drop\"\nkeep_hours = 6\nallow_pane_writes = true\n",
     )
     .unwrap();
     assert!(!cfg.clipboard.image_paste);
     assert_eq!(cfg.clipboard.max_image_bytes, 2048);
     assert_eq!(cfg.clipboard.remote_dir, "/srv/drop");
     assert_eq!(cfg.clipboard.keep_hours, 6);
+    assert!(cfg.clipboard.allow_pane_writes);
     let on: Config = toml::from_str("[clipboard]\npersist_registers = true\n").unwrap();
     assert!(on.clipboard.persist_registers);
 }
@@ -1302,6 +1304,20 @@ fn panel_sections_parse_and_default_empty() {
 }
 
 #[test]
+fn plain_terminal_panel_defaults_hidden_and_parses_modes() {
+    assert_eq!(
+        PanelConfig::default().plain_terminal,
+        PlainTerminalPanel::Hidden
+    );
+    let cfg: Config = toml::from_str("").unwrap();
+    assert_eq!(cfg.panel.plain_terminal, PlainTerminalPanel::Hidden);
+    let cfg: Config = toml::from_str("[panel]\nplain_terminal = \"collapsed\"\n").unwrap();
+    assert_eq!(cfg.panel.plain_terminal, PlainTerminalPanel::Collapsed);
+    let cfg: Config = toml::from_str("[panel]\nplain_terminal = \"shown\"\n").unwrap();
+    assert_eq!(cfg.panel.plain_terminal, PlainTerminalPanel::Shown);
+}
+
+#[test]
 fn panel_layout_hints_defaults_true_and_parses() {
     assert!(PanelConfig::default().layout_hints);
     let cfg: Config = toml::from_str("").unwrap();
@@ -1520,6 +1536,95 @@ fn precedence_default_file_env_flag() {
     assert_eq!(c.picker, Picker::Select);
     // best-effort: test cleanup: scratch removal must never fail the test
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resolve_precedence_matrix() {
+    // Pairwise checks for the preference cascade handled by Config::load_layered:
+    // defaults < file < environment < --set. Repo hints, worktree selection,
+    // and named-environment sandbox overlays have separate execution-resolver
+    // coverage below.
+    let cases = [
+        ("default/file", Some("file/"), None, None, "file/"),
+        ("default/env", None, Some("env/"), None, "env/"),
+        ("default/flag", None, None, Some("flag/"), "flag/"),
+        ("file/env", Some("file/"), Some("env/"), None, "env/"),
+        ("file/flag", Some("file/"), None, Some("flag/"), "flag/"),
+        ("env/flag", None, Some("env/"), Some("flag/"), "flag/"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+
+    for (pair, file_value, env_value, flag_value, expected) in cases {
+        let file_body = file_value
+            .map(|value| format!("branch_prefix = {value:?}\n"))
+            .unwrap_or_default();
+        std::fs::write(&file, file_body).unwrap();
+        let env = env_value
+            .map(|value| map_env(&[("THEGN_BRANCH_PREFIX", value)]))
+            .unwrap_or_default();
+        let flags = flag_value
+            .map(|value| vec![format!("branch_prefix={value}")])
+            .unwrap_or_default();
+
+        let config = Config::load_layered(&env, &flags, Some(file.clone()));
+        assert_eq!(config.branch_prefix, expected, "layer pair {pair}");
+    }
+}
+
+#[test]
+fn resolve_execution_env_repo_hint_worktree_pin_and_named_overlay() {
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(repo.path().join(".thegn.toml"), "env = \"repo\"\n").unwrap();
+    let config: Config = toml::from_str(
+        r#"
+        [sandbox]
+        network = "host"
+        default_env = "global"
+
+        [env.global.sandbox]
+        profile = "standard"
+
+        [env.repo.sandbox]
+        network = "none"
+
+        [env.worktree.sandbox]
+        network = "host"
+        profile = "sealed"
+        "#,
+    )
+    .unwrap();
+    let loc = crate::remote::GitLoc::Local(repo.path().to_path_buf());
+    let approvals = crate::config_resolve::Approvals::deny_all();
+
+    let (repo_selected, _) = config.resolve_env_with(
+        repo.path(),
+        &loc,
+        repo.path(),
+        &crate::sandbox_pin::EnvSelection::none(),
+        &approvals,
+    );
+    assert_eq!(
+        repo_selected.name, "repo",
+        "repo hint overrides global default"
+    );
+    assert_eq!(repo_selected.sandbox.network, Network::None);
+
+    let worktree_pin = crate::sandbox_pin::EnvSelection::named("worktree");
+    let (worktree_selected, _) =
+        config.resolve_env_with(repo.path(), &loc, repo.path(), &worktree_pin, &approvals);
+    assert_eq!(
+        worktree_selected.name, "worktree",
+        "worktree pin overrides repo hint"
+    );
+    assert_eq!(worktree_selected.sandbox.network, Network::Host);
+    assert_eq!(worktree_selected.sandbox.profile, SandboxProfile::Sealed);
+
+    let pinned_profile = worktree_pin.with_profile(SandboxProfile::Open);
+    let (profile_selected, _) =
+        config.resolve_env_with(repo.path(), &loc, repo.path(), &pinned_profile, &approvals);
+    assert_eq!(profile_selected.sandbox.profile, SandboxProfile::Open);
+    assert_eq!(profile_selected.sandbox.network, Network::Host);
 }
 
 #[test]
@@ -1865,6 +1970,7 @@ fn env_overlay_covers_every_knob() {
         ("THEGN_METRICS_MAX_BODY_BYTES", "2048"),
         ("THEGN_LOG_LEVEL", "debug"),
         ("THEGN_LOG_FILE", "true"),
+        ("THEGN_UPDATE_CHECK", "false"),
         ("THEGN_LOG_DIR", "/logs"),
         ("THEGN_LOG_ROTATION_SIZE_MB", "8"),
         ("THEGN_LOG_MAX_FILES", "4"),
@@ -1958,6 +2064,7 @@ fn env_overlay_covers_every_knob() {
     assert_eq!(c.metrics.max_body_bytes, 2048);
     assert_eq!(c.log.level, LogLevel::Debug);
     assert!(c.log.file);
+    assert_eq!(c.update.check, Some(false));
     assert_eq!(c.log.dir, "/logs");
     assert_eq!(c.log.rotation_size_mb, 8);
     assert_eq!(c.log.max_files, 4);
@@ -3515,14 +3622,12 @@ fn validate_str_catches_wholesale_type_error() {
     // load_layered would discard the whole file. validate must report it.
     let body = "[sandbox]\nenabled = \"false\"\n";
     let errs = validate_str(body);
-    assert!(
-        !errs.is_empty(),
-        "type mismatch that breaks load must be reported: {errs:?}"
-    );
-    assert!(
-        errs.iter()
-            .any(|error| error.contains("sandbox.enabled: expected boolean, got string")),
-        "type mismatch should identify its dotted key and types: {errs:?}"
+    assert_eq!(
+        errs,
+        vec![
+            "config would be rejected on load: invalid value type; sandbox.enabled: expected boolean, got string (line 2, column 11)"
+                .to_string()
+        ]
     );
 
     // A clean config still validates.
@@ -3604,6 +3709,31 @@ fn clamp_to_channel_neutralises_experimental_in_stable() {
         graduated.apps.tab_order,
         ["work", "plugin:todoist:workspace"]
     );
+}
+
+#[test]
+fn starter_replay_stays_enabled_when_stable_clamp_removes_dev_only_config() {
+    use crate::channel::{Channel, Feature};
+
+    let starter = include_str!("../../../config/starter.toml");
+    let starter_value: toml::Value = toml::from_str(starter).unwrap();
+    assert_eq!(
+        starter_value
+            .get("replay")
+            .and_then(|replay| replay.get("enabled"))
+            .and_then(toml::Value::as_bool),
+        Some(true),
+        "starter TOML explicitly enables replay"
+    );
+
+    let mut cfg: Config = toml::from_str(starter).unwrap();
+    cfg.lead = Some(crate::config_lead::LeadConfig::default());
+
+    let clamped = cfg.clamp_to_channel(Channel::Stable);
+
+    assert_eq!(clamped, [Feature::Lead]);
+    assert!(cfg.lead.is_none(), "dev-only Lead config is removed on stable");
+    assert!(cfg.replay.enabled, "starter replay remains enabled on stable");
 }
 
 #[test]
@@ -3825,6 +3955,75 @@ fn clamp_keeps_k8s_envs_in_stable() {
     assert!(cfg.env.contains_key("k"));
     assert!(clamped.is_empty(), "{clamped:?}");
     assert!(Feature::Remote.allowed_in(Channel::Stable));
+}
+
+#[test]
+fn placement_channel_clamp() {
+    use crate::channel::{Channel, Feature};
+    use crate::config_placement::{PackStrategy, PlacementModePref};
+    use crate::placement::Placement;
+    use std::path::Path;
+
+    let source = r#"
+        [placement]
+        enabled = true
+        mode = "packed"
+        pack_strategy = "spread"
+        [env.sprites]
+        placement = "provider"
+        [env.sprites.provider]
+        provider = "sprites"
+        [env.vercel]
+        placement = "provider"
+        [env.vercel.provider]
+        provider = "vercel"
+    "#;
+    let mut stable: Config = toml::from_str(source).unwrap();
+    assert!(stable.clamp_to_channel(Channel::Stable).is_empty());
+    assert!(stable.placement.enabled);
+    let worktree = Path::new("/worktrees/feature");
+    let loc = crate::remote::GitLoc::Local(worktree.to_path_buf());
+    for (name, expected_provider) in [("sprites", "sprites"), ("vercel", "vercel")] {
+        let env = stable.env.get(name).expect("provider env survives stable clamp");
+        assert_eq!(env.provider.provider, expected_provider);
+        let placement = crate::envbuild::build_env_placement(
+            env,
+            &stable.sandbox,
+            &loc,
+            worktree,
+            Path::new("/repo"),
+        );
+        let Placement::Provider(placement) = placement else {
+            panic!("{name} should resolve to a provider placement");
+        };
+        assert!(placement.has_transport(), "{name} must have usable transport");
+        let policy = crate::config_placement::resolve_placement(&stable, Some(env), None);
+        assert_eq!(policy.mode, PlacementModePref::Packed);
+        assert_eq!(policy.pack_strategy, PackStrategy::Spread);
+    }
+    assert!(Feature::Placement.allowed_in(Channel::Stable));
+
+    let mut dev: Config = toml::from_str(source).unwrap();
+    assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
+    assert!(dev.placement.enabled);
+    for (name, expected_provider) in [("sprites", "sprites"), ("vercel", "vercel")] {
+        let env = dev.env.get(name).expect("provider env survives dev clamp");
+        assert_eq!(env.provider.provider, expected_provider);
+        let placement = crate::envbuild::build_env_placement(
+            env,
+            &dev.sandbox,
+            &loc,
+            worktree,
+            Path::new("/repo"),
+        );
+        let Placement::Provider(placement) = placement else {
+            panic!("{name} should resolve to a provider placement");
+        };
+        assert!(placement.has_transport(), "{name} must have usable transport");
+        let policy = crate::config_placement::resolve_placement(&dev, Some(env), None);
+        assert_eq!(policy.mode, PlacementModePref::Packed);
+        assert_eq!(policy.pack_strategy, PackStrategy::Spread);
+    }
 }
 
 #[test]
@@ -4105,6 +4304,19 @@ fn require_enqueue_defaults_on_and_a_repo_can_opt_out() {
         }
         .is_empty(),
         "setting it must count as a non-empty overlay"
+    );
+}
+
+#[test]
+fn merge_queue_defaults_enabled_without_a_gate_command() {
+    let config = MergeQueueConfig::default();
+    assert!(
+        config.enabled,
+        "the local merge queue is enabled by default"
+    );
+    assert!(
+        config.gate_command.is_empty(),
+        "queue processing is ungated until gate_command is configured"
     );
 }
 

@@ -36,7 +36,7 @@ fn bootstrap_loser_waits_then_joins_the_created_schema() {
                 );
             }
             BootstrapLease::Exclusive => {
-                let version = query_user_version(&conn);
+                let version = query_user_version(&conn).unwrap();
                 file.unlock().unwrap();
                 assert_eq!(
                     version, SCHEMA_VERSION,

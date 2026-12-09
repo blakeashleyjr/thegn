@@ -381,9 +381,14 @@ fn capture_hosts_from_store(
     install_policy: bool,
 ) -> HostLayer {
     use thegn_core::store::HostStore;
+    let db_admission_t0 = std::time::Instant::now();
     if install_policy
         && let Err(error) = thegn_core::db::install_migration_policy(&cfg.database, actor)
     {
+        crate::perf_timing::early_startup_phase(
+            "db_migration_schema_admission",
+            db_admission_t0.elapsed(),
+        );
         return HostLayer::Unavailable(HostStoreFailure::MigrationPolicy(bounded_detail(
             &error.to_string(),
         )));
@@ -391,6 +396,10 @@ fn capture_hosts_from_store(
     let db = match thegn_core::db::Db::open() {
         Ok(db) => db,
         Err(error) => {
+            crate::perf_timing::early_startup_phase(
+                "db_migration_schema_admission",
+                db_admission_t0.elapsed(),
+            );
             return HostLayer::Unavailable(
                 match error.downcast_ref::<thegn_core::db::MigrationAccessError>() {
                     Some(thegn_core::db::MigrationAccessError::NewerSchema {
@@ -405,7 +414,14 @@ fn capture_hosts_from_store(
             );
         }
     };
-    match db.host_defs_checked() {
+    crate::perf_timing::early_startup_phase(
+        "db_migration_schema_admission",
+        db_admission_t0.elapsed(),
+    );
+    let host_schema_t0 = std::time::Instant::now();
+    let hosts = db.host_defs_checked();
+    crate::perf_timing::early_startup_phase("db_host_schema_check", host_schema_t0.elapsed());
+    match hosts {
         Ok(hosts) => HostLayer::Admitted(hosts),
         Err(error) => HostLayer::Unavailable(HostStoreFailure::Definitions(error)),
     }
@@ -461,10 +477,10 @@ pub(crate) fn admit_process(
     for diagnostic in published.trace().diagnostics() {
         thegn_core::config::config_warn(&diagnostic.message);
     }
-    if let Some(reason) = hosts_note {
-        thegn_core::config::config_warn(&format!(
-            "stored hosts are missing ({reason}); agent and tool launches are refused and env selections that relied on a stored host will degrade until this is fixed"
-        ));
+    if hosts_note.is_some() {
+        thegn_core::config::config_warn(
+            "stored hosts are unavailable; agent and tool launches are refused and env selections that relied on a stored host will degrade; check the host configuration and retry",
+        );
     }
     Ok(published)
 }
@@ -601,9 +617,9 @@ fn failure_category(
     use thegn_core::config_admission::ConfigAdmissionError as E;
     match failure {
         CaptureFailure::Admission(error, _) => error.clone(),
-        CaptureFailure::Source(Read::TooLarge) => E::Oversized,
-        CaptureFailure::Source(Read::Changed) => E::TransientIo,
-        CaptureFailure::Source(_) => E::Unreadable,
+        CaptureFailure::SourceAt(Read::TooLarge, _) => E::Oversized,
+        CaptureFailure::SourceAt(Read::Changed, _) => E::TransientIo,
+        CaptureFailure::SourceAt(_, _) => E::Unreadable,
         CaptureFailure::Input(_) => E::EnvironmentInvalid,
         CaptureFailure::State(_) => E::HostInvalid,
     }

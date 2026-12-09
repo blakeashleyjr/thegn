@@ -520,6 +520,7 @@ pub const CATALOG: &[Slot] = &[
         SourceKind::Reserved(Reserved::Freeform),
     ),
     slot("wt new", "isolation", SourceKind::Structural),
+    slot("wt new", "account", SourceKind::Structural),
     slot("wt new", "batch", SourceKind::Structural),
     slot("sandbox profile show", "worktree", SourceKind::Worktree),
     slot("sandbox profile set", "worktree", SourceKind::Worktree),
@@ -534,6 +535,7 @@ pub const CATALOG: &[Slot] = &[
     ),
     slot("session open", "worktree", SourceKind::Worktree),
     slot("session open", "track", SourceKind::Structural),
+    slot("session open", "account", SourceKind::Structural),
     slot("session open", "brief_file", SourceKind::Structural),
     slot(
         "session open",
@@ -548,7 +550,26 @@ pub const CATALOG: &[Slot] = &[
     slot("agent run", "brief_file", SourceKind::Structural),
     slot("agent run", "var", SourceKind::Structural),
     slot("agent run", "track", SourceKind::Structural),
+    slot("agent run", "account", SourceKind::Structural),
     slot("agent run", "timeout", SourceKind::Structural),
+    slot("fleet lanes add", "brief_file", SourceKind::Structural),
+    slot("fleet lanes add", "issue", SourceKind::Structural),
+    slot("fleet lanes show", "id", SourceKind::Structural),
+    slot(
+        "fleet lanes add",
+        "priority",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "fleet lanes add",
+        "queue",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "fleet lanes list",
+        "queue",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
     slot(
         "agent run",
         "prompt",
@@ -975,9 +996,13 @@ pub const CATALOG: &[Slot] = &[
     // `--config <PATH>`: a path, which the engine completes from the filesystem.
     // A `global = true` arg, so it is classified once at the root.
     slot("", "config", SourceKind::Structural),
+    slot("", "instance", SourceKind::Structural),
     // `config validate --repo <PATH>`: clap owns filesystem path completion.
     slot("config validate", "repo", SourceKind::Structural),
     slot("completions", "shell", SourceKind::Structural),
+    slot("instance env", "instance", SourceKind::Structural),
+    slot("instance exec", "instance", SourceKind::Structural),
+    slot("instance exec", "command", SourceKind::Structural),
     slot("automations test", "fixture", SourceKind::Structural),
     slot("automations add", "file", SourceKind::Structural),
     slot("events tail", "kinds", SourceKind::Structural),
@@ -997,6 +1022,7 @@ pub const CATALOG: &[Slot] = &[
     slot("wt diff", "base", SourceKind::Reserved(Reserved::Branch)),
     slot("wt new", "base", SourceKind::Reserved(Reserved::Branch)),
     slot("wt prune", "target", SourceKind::Reserved(Reserved::Branch)),
+    slot("wt prune", "stale_days", SourceKind::Reserved(Reserved::Freeform)),
     slot("wt folder", "name", SourceKind::Reserved(Reserved::Folder)),
     slot("wt new", "folder", SourceKind::Reserved(Reserved::Folder)),
     slot(

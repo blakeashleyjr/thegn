@@ -13,6 +13,7 @@
 //! viz primitives (blocks, braille, box drawing) are width-1.
 #![allow(dead_code)] // the full mockup style vocabulary (italic/strike/Rgb/underline) — kept whole even where chrome hasn't adopted a token yet
 
+use finl_unicode::grapheme_clusters::Graphemes;
 use termwiz::cell::{CellAttributes, Intensity, Underline};
 use termwiz::color::{ColorAttribute, SrgbaTuple};
 use termwiz::surface::{Change, Position, Surface};
@@ -270,7 +271,7 @@ impl Seg {
         seg(Tok::Slot(S::Text), text).bg(Tok::Slot(S::Raise)).bold()
     }
 
-    fn width(&self) -> usize {
+    pub(crate) fn width(&self) -> usize {
         thegn_core::ui_text::text_cells(&self.text)
     }
 }
@@ -282,12 +283,14 @@ impl Seg {
 /// terminals.
 pub(crate) fn take_cols(s: &str, max: usize) -> &str {
     let mut used = 0usize;
-    for (i, ch) in s.char_indices() {
-        let w = ch.width().unwrap_or(0);
+    let mut start = 0;
+    for grapheme in Graphemes::new(s) {
+        let w = UnicodeWidthStr::width(grapheme);
         if used + w > max {
-            return &s[..i];
+            return &s[..start];
         }
         used += w;
+        start += grapheme.len();
     }
     s
 }
@@ -844,6 +847,7 @@ mod tests {
         // A wide glyph straddling the boundary is dropped, not split.
         assert_eq!(take_cols("\u{4f60}\u{597d}", 2), "\u{4f60}");
         assert_eq!(take_cols("\u{4f60}\u{597d}", 1), ""); // 你 needs 2, won't split
+        assert_eq!(take_cols("👩‍💻x", 2), "👩‍💻");
     }
 
     #[test]
@@ -1209,6 +1213,14 @@ mod tests {
     }
 
     #[test]
+    fn hostile_forge_title_is_sanitized_before_segment_width_is_measured() {
+        let segment = seg(Tok::Slot(S::Text), "title\nforged\u{202e}");
+        assert_eq!(segment.text, "title\u{FFFD}forged\u{FFFD}");
+        assert_eq!(segment.width(), thegn_core::ui_text::text_cells(&segment.text));
+        assert_eq!(segment.width(), 13);
+    }
+
+    #[test]
     fn a_carriage_return_in_a_seg_cannot_repaint_the_line_start() {
         let mut surface = Surface::new(8, 1);
         let line = Line::segs(vec![
@@ -1224,13 +1236,13 @@ mod tests {
     }
 
     #[test]
-    fn chrome_safe_text_drops_invisible_format_controls() {
+    fn chrome_safe_text_replaces_invisible_format_controls() {
         let segment = seg(Tok::Slot(S::Text), "a\u{200B}b\u{2060}c\u{FEFF}d\u{202E}e");
-        assert_eq!(segment.text, "abcde");
+        assert_eq!(segment.text, "a\u{FFFD}b\u{FFFD}c\u{FFFD}d\u{FFFD}e");
     }
 
     #[test]
-    fn chrome_safe_text_strips_every_core_bidi_control() {
+    fn chrome_safe_text_replaces_every_core_bidi_control() {
         for ch in [
             '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
             '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
@@ -1238,7 +1250,7 @@ mod tests {
             let text = format!("a{ch}b");
             assert_eq!(
                 crate::chrome_text::chrome_safe_text(&text),
-                thegn_core::neutralize_bidi_controls(&text),
+                text.replace(ch, "\u{FFFD}"),
                 "chrome policy diverged for U+{:04X}",
                 ch as u32
             );
@@ -1246,18 +1258,20 @@ mod tests {
     }
 
     #[test]
-    fn chrome_safe_text_keeps_joiners_selectors_and_scripts() {
-        // Positive controls: these Unicode sequences are already preserved on main.
+    fn chrome_safe_text_keeps_joiners_and_selectors_but_replaces_tags() {
         for text in [
             "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
             "\u{2764}\u{FE0F}",
             "می\u{200C}روم",
             "\u{05E9}\u{05DC}\u{05D5}\u{05DD}",
             "\u{4f60}\u{597d}",
-            "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
         ] {
             assert_eq!(crate::chrome_text::chrome_safe_text(text), text);
         }
+        assert_eq!(
+            crate::chrome_text::chrome_safe_text("\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}"),
+            "\u{1F3F4}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"
+        );
     }
 
     #[test]

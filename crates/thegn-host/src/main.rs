@@ -395,6 +395,10 @@ use std::path::PathBuf;
     about = "thegn — terminal-native worktree IDE"
 )]
 pub struct Cli {
+    /// Select an installation before any other arguments.
+    #[arg(long, value_enum)]
+    instance: Option<cmd::instance::Instance>,
+
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
 
@@ -420,6 +424,11 @@ pub struct Cli {
 /// `thegn` (no subcommand) launches the interactive compositor.
 #[derive(Subcommand, Clone)]
 pub enum Command {
+    /// Resolve and select a stable or dev installation.
+    Instance {
+        #[command(subcommand)]
+        action: cmd::instance::Action,
+    },
     /// Experimental microphone dictation setup, status, and model store.
     Voice {
         #[command(subcommand)]
@@ -667,8 +676,7 @@ pub enum Command {
         #[command(subcommand)]
         action: cmd::placement::Action,
     },
-    /// Every provider sandbox across the configured envs, joined to its
-    /// worktree (orphans and missing rows), with estimated spend.
+    /// Provider sandbox inventory and the durable agent lane queue.
     Fleet {
         #[command(subcommand)]
         action: cmd::fleet::Action,
@@ -760,6 +768,9 @@ pub enum Command {
         /// Emit machine-readable JSON instead of the text report.
         #[arg(long)]
         json: bool,
+        /// Exit nonzero when a launch-claim precondition is false.
+        #[arg(long)]
+        strict: bool,
         /// Print the tailnet name and control URL verbatim. Doctor redacts them
         /// by default (`***redacted***`) because its output gets pasted into
         /// issues; this flag (alias `--unredacted`) opts into identifying detail.
@@ -769,7 +780,7 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<DoctorAction>,
     },
-    /// Inspect or reclaim unused state database space.
+    /// Inspect or tidy the state database and its recovery copies.
     Db {
         #[command(subcommand)]
         action: cmd::db::Action,
@@ -1111,6 +1122,58 @@ fn is_terminal_hangup(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Keep implementation details from an error chain out of the terminal while
+/// preserving only refusals identified by fixed contexts or typed causes.
+fn user_error_message(error: &anyhow::Error) -> String {
+    let chain = error.chain().map(ToString::to_string).collect::<Vec<_>>();
+    if chain
+        .iter()
+        .any(|cause| cause == "thegn-refusal:browser-bundle-open")
+    {
+        return concat!(
+            "serve.browser_bundle_dir cannot be opened; check the configured ",
+            "browser bundle directory and retry."
+        )
+        .to_string();
+    }
+    if chain
+        .iter()
+        .any(|cause| cause == "thegn-refusal:browser-bundle-not-directory")
+    {
+        return concat!(
+            "serve.browser_bundle_dir must name an existing directory; check the ",
+            "configured browser bundle directory and retry."
+        )
+        .to_string();
+    }
+    if chain
+        .iter()
+        .any(|cause| cause == "thegn-refusal:foreign-daemon-scope")
+    {
+        return "The pane daemon belongs to a different state directory; select the matching state directory and retry.".to_string();
+    }
+    if chain
+        .iter()
+        .any(|cause| cause == "thegn-refusal:merge-remove-claimed")
+    {
+        return "The merge-queue row is being worked by a drain; remove it after the drain finishes.".to_string();
+    }
+    if chain
+        .iter()
+        .any(|cause| cause == "thegn-refusal:merge-retry-claimed")
+    {
+        return "The merge-queue row is being worked by a drain; retry it after the drain finishes.".to_string();
+    }
+    if error
+        .downcast_ref::<crate::merge_ops::ClearKeptClaimed>()
+        .is_some()
+    {
+        return "The merge queue kept rows claimed by an active drain. Clear again after the drain finishes.".to_string();
+    }
+    "The command could not complete. Check the command options and current daemon state, then retry."
+        .to_string()
+}
+
 fn main() -> std::process::ExitCode {
     match run_main() {
         Ok(()) => std::process::ExitCode::from(cmd::EXIT_OK as u8),
@@ -1135,18 +1198,95 @@ fn main() -> std::process::ExitCode {
                 // crash to report: exit cleanly.
                 return std::process::ExitCode::from(cmd::EXIT_OK as u8);
             }
-            thegn_core::msg::error(&format!("{error:#}"));
+            thegn_core::msg::error(&user_error_message(&error));
             std::process::ExitCode::from(code as u8)
         }
     }
 }
 
+#[cfg(test)]
+mod user_error_tests {
+    use super::user_error_message;
+
+    #[test]
+    fn command_error_hides_internal_error_details() {
+        let error = anyhow::anyhow!(
+            "SQL failure for /home/foreign-user/state.db: rusqlite::Error {{ token: SENTINEL_TOKEN }}"
+        );
+
+        let message = user_error_message(&error);
+        assert!(message.contains("Check the command options"));
+        assert!(!message.contains("Error {"));
+        assert!(!message.contains("rusqlite"));
+        assert!(!message.contains("SENTINEL_TOKEN"));
+        assert!(!message.contains("/home/foreign-user"));
+    }
+
+    #[test]
+    fn dynamic_unknown_agent_detail_uses_the_generic_message() {
+        let error = anyhow::anyhow!(
+            "dispatch 42 failed: unknown configured agent `/home/foreign-user/SENTINEL_TOKEN`"
+        );
+        let message = user_error_message(&error);
+        assert!(message.contains("Check the command options"));
+        assert!(!message.contains("unknown configured agent"));
+        assert!(!message.contains("foreign-user"));
+        assert!(!message.contains("SENTINEL_TOKEN"));
+    }
+
+    #[test]
+    fn safe_refusal_causes_are_preserved_without_paths() {
+        for (marker, expected) in [
+            (
+                "thegn-refusal:foreign-daemon-scope",
+                "belongs to a different state directory",
+            ),
+            (
+                "thegn-refusal:merge-remove-claimed",
+                "is being worked by a drain; remove it after the drain finishes",
+            ),
+        ] {
+            let error = anyhow::anyhow!("dynamic detail for /private path").context(marker);
+            let message = user_error_message(&error);
+            assert!(message.contains(expected), "{message}");
+            assert!(!message.contains("/private"), "{message}");
+        }
+    }
+
+    #[test]
+    fn dynamic_error_detail_cannot_select_a_special_refusal_message() {
+        let error = anyhow::anyhow!(
+            "remote diagnostic mentions unknown configured agent and /private/worktree"
+        );
+        let message = user_error_message(&error);
+        assert!(message.contains("Check the command options"));
+        assert!(!message.contains("unknown configured agent"));
+        assert!(!message.contains("/private/worktree"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn hidden_lead_netbridge_entry_dispatches_to_the_platform_runner() {
+        let error = super::dispatch_lead_netbridge(&[]).unwrap_err();
+        assert!(error.to_string().contains("needs -- before its command"));
+    }
+}
+
 fn run_main() -> anyhow::Result<()> {
     run::mark_process_start();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__lead-netbridge")) {
+        let args = std::env::args().skip(2).collect::<Vec<_>>();
+        let code = dispatch_lead_netbridge(&args)?;
+        std::process::exit(code.clamp(0, 255) as i32);
+    }
     // Private worker bypasses normal config/channel/UI startup. Only an
     // explicit parent launch can feed the bounded request on stdin.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--voice-worker")) {
         return voice_worker::run();
+    }
+    if let Some((instance, args)) = cmd::instance::take_selector(std::env::args_os())? {
+        return cmd::instance::exec(instance, args);
     }
     // Cap glibc's per-thread arena count before the runtime spawns any threads,
     // so the host can't sprawl across dozens of never-trimmed arenas (an audit
@@ -1182,7 +1322,12 @@ fn run_main() -> anyhow::Result<()> {
     // Parse through the grouped-help wrapper (cli_help) so top-level --help
     // renders commands under semantic headings; behavior is otherwise
     // identical to `Cli::parse()`.
-    compat::warn_legacy_argv(&std::env::args().collect::<Vec<_>>());
+    let native_argv: Vec<_> = std::env::args_os().collect();
+    let display_argv: Vec<_> = native_argv
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    compat::warn_legacy_argv(&display_argv);
     let matches = cli_help::attach(<Cli as clap::CommandFactory>::command())
         .try_get_matches()
         .unwrap_or_else(|e| e.exit());
@@ -1198,6 +1343,13 @@ fn run_main() -> anyhow::Result<()> {
         command_intent::classify(cli.command.as_ref())
     {
         return command_intent::dispatch_static(intent, cli.config.as_deref());
+    }
+
+    if std::env::var_os("THEGN_INSTANCE_SELECTED").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        cmd::instance::refuse_schema_mismatch(
+            thegn_core::db::on_disk_schema_version(),
+            thegn_core::db::SCHEMA_VERSION,
+        )?;
     }
 
     // One-time superzej → thegn state migration (renames the old state/config/
@@ -1249,6 +1401,7 @@ fn run_main() -> anyhow::Result<()> {
     // A subcommand runs synchronously and exits; no subcommand launches the
     // interactive compositor (the default). `open` is special: with no live
     // instance it falls THROUGH to the interactive launch below.
+    let mut config_admission_started = None;
     if let Some(command) = cli.command.take() {
         let result = if matches!(command, Command::Setup) {
             // Fall through to the interactive launch with the wizard armed.
@@ -1263,7 +1416,9 @@ fn run_main() -> anyhow::Result<()> {
             // `open` may fall through and become the interactive controller,
             // so it admits as the controller; the interactive launch below
             // then reuses this same published generation.
+            let admission_started = std::time::Instant::now();
             let admitted = admit_configuration(&cli, thegn_core::db::MigrationActor::Controller)?;
+            config_admission_started = Some(admission_started);
             let mut cfg = admitted.config().clone();
             let channel = crate::channel_state::resolve_and_install();
             crate::diag::register_identity(channel.as_str());
@@ -1325,7 +1480,7 @@ fn run_main() -> anyhow::Result<()> {
     ) && !thegn_core::profile::active().is_default()
     {
         thegn_core::msg::warn(&format!(
-            "profile {:?} appears to be already running in another window; \
+            "profile {} appears to be already running in another window; \
              continuing (windows share the profile's WAL database)",
             thegn_core::profile::name()
         ));
@@ -1336,16 +1491,16 @@ fn run_main() -> anyhow::Result<()> {
     // hydration is mid-flight (git/tokei/podman subprocesses — easily 100ms+).
     // shutdown_background detaches those; exit is as instant as launch.
     //
-    // Bounded over the `Runtime::new()` default (which sizes the worker pool to
-    // ncpu and lets the blocking pool grow to 512): the host is I/O-bound, not
-    // compute-bound, so a small worker pool keeps latency snappy. The blocking
-    // cap limits concurrency; a 45-second keep-alive avoids churning short-lived
-    // workers between nearby UI reads (each thread has a glibc arena), while
-    // still allowing the pool to shrink after a quiet interval.
+    // Explicit TUI budgets: at most four async workers and eight blocking
+    // workers (twelve runtime threads total). The host is I/O-bound, so this
+    // keeps idle and burst thread counts bounded without starving UI work. A
+    // 45-second keep-alive avoids churning short-lived workers between nearby
+    // UI reads (each thread has a glibc arena), while allowing the pool to
+    // shrink after a quiet interval.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .worker_threads(8)
-        .max_blocking_threads(32)
+        .worker_threads(CLIENT_RUNTIME_WORKER_THREADS)
+        .max_blocking_threads(CLIENT_RUNTIME_MAX_BLOCKING_THREADS)
         .thread_keep_alive(std::time::Duration::from_secs(45))
         .thread_name("thegn-rt")
         .on_thread_start(crate::perf_rt::on_thread_start)
@@ -1356,10 +1511,11 @@ fn run_main() -> anyhow::Result<()> {
     // Admit the configuration before the runtime starts and before the
     // terminal enters the alternate screen, so a refusal is a plain typed
     // error on the user's terminal and nothing authority-bearing has run.
+    let admission_t0 = config_admission_started.unwrap_or_else(std::time::Instant::now);
     let admitted = admit_configuration(&cli, thegn_core::db::MigrationActor::Controller)?;
     // `[sandbox.git]` protects an explicit merge target (see provider_git).
     crate::provider_git::install_merge_target_lookup(admitted.config());
-    let result = rt.block_on(run::main(cli, admitted));
+    let result = rt.block_on(run::main(cli, admitted, admission_t0));
     // Drain queued best-effort DB writes (yank registers, panel ui_state) before
     // exit. The writer is its own std thread, so it outlives the runtime and this
     // catches every quit path with one call.
@@ -1396,6 +1552,11 @@ fn run_main() -> anyhow::Result<()> {
     // down its alternate screen and maps Retryable to exit 2. Returning here
     // also lets the runtime, profile lock, and other guards unwind normally.
     result
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn dispatch_lead_netbridge(args: &[String]) -> anyhow::Result<i32> {
+    platform::run_lead_netbridge(args)
 }
 
 fn background_qos() {
@@ -1494,6 +1655,18 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         && !feat.allowed_in(channel)
     {
         anyhow::bail!("{}", stable_refusal_message(verb, feat.id()));
+    }
+    // Tidy owns its own no-init DB admission: preview must not enter configured
+    // startup (which opens and prunes the writable state store) before choosing
+    // whether it is read-only or taking the maintenance lease.
+    if let Command::Db {
+        action: cmd::db::Action::Tidy { .. },
+    } = &command
+    {
+        return cmd::db::run(match &command {
+            Command::Db { action } => action.clone(),
+            _ => unreachable!(),
+        });
     }
     // Only processes that actually own long-lived shared state are controllers;
     // a worktree-resolved `thegn dispatch report` is always a client.
@@ -1728,6 +1901,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Placement { action } => cmd::placement::run(&cfg, action),
         Command::Fleet { action } => cmd::fleet::run(&cfg, action),
         Command::Job { action } => cmd::job::run(&cfg, action),
+        Command::Instance { action } => cmd::instance::run_action(&action),
         Command::Usage(args) => cmd::usage::run(&cfg, args),
         Command::Info(args) => cmd::info::run(&cfg, args, config_path.clone()),
         Command::Host { action } => cmd::host::run(&cfg, action),
@@ -1742,11 +1916,24 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Logs { action } => cmd::logs::run(&cfg, action),
         Command::Keys { action } => cmd::keys::run(&cfg, &action),
         Command::Db { action } => cmd::db::run(action),
-        Command::Doctor { json, full, action } => match action {
+        Command::Doctor {
+            json,
+            strict,
+            full,
+            action,
+        } => match action {
             Some(DoctorAction::Bundle { args }) => {
                 cmd::bundle::run(&cfg, args, config_path, repo_context.clone())
             }
-            None => cmd::doctor::run(&cfg, json, full, config_path, repo_context, &cli.overrides),
+            None => cmd::doctor::run(
+                &cfg,
+                json,
+                strict,
+                full,
+                config_path,
+                repo_context,
+                &cli.overrides,
+            ),
         },
         // Dispatched before run_subcommand (it falls through to the TUI);
         // unreachable here, kept for match exhaustiveness.
@@ -1889,8 +2076,10 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
                 Ok(spec) => {
                     thegn_core::outln!("{}", spec.argv.join(" "));
                 }
-                Err(e) => {
-                    thegn_core::msg::die(&format!("launch_spec failed: {e:#}"));
+                Err(_error) => {
+                    thegn_core::msg::die(
+                        "Provider launch arguments could not be resolved; check provider configuration and retry.",
+                    );
                 }
             }
             Ok(())
@@ -1925,3 +2114,21 @@ mod stable_refusal_tests {
         assert!(!stable_refusal_message("host", "providers").contains("pair new"));
     }
 }
+
+/// The interactive client is mostly I/O-bound; keep its async scheduler small
+/// and cap blocking work so occasional bursts cannot create dozens of threads.
+const CLIENT_RUNTIME_WORKER_THREADS: usize = 4;
+const CLIENT_RUNTIME_MAX_BLOCKING_THREADS: usize = 8;
+
+#[cfg(test)]
+mod runtime_sizing_tests {
+    use super::{CLIENT_RUNTIME_MAX_BLOCKING_THREADS, CLIENT_RUNTIME_WORKER_THREADS};
+
+    #[test]
+    fn client_runtime_thread_counts_are_bounded_for_a_tui() {
+        assert_eq!(CLIENT_RUNTIME_WORKER_THREADS, 4);
+        assert_eq!(CLIENT_RUNTIME_MAX_BLOCKING_THREADS, 8);
+    }
+}
+
+const _: () = assert!(CLIENT_RUNTIME_WORKER_THREADS + CLIENT_RUNTIME_MAX_BLOCKING_THREADS <= 12);

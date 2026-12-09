@@ -138,7 +138,7 @@ fn executable_identity(
         mode,
         size: metadata.len(),
         mtime_unix_s,
-        sha256: format!("{:x}", sha2::Digest::finalize(hasher)),
+        sha256: thegn_core::util::hex_lower(sha2::Digest::finalize(hasher)),
     })
 }
 
@@ -1901,7 +1901,7 @@ fn enqueue_body(
     }
     let byte_len = format!("Content-Length: {}\r\n\r\n", body.len()).len() + body.len();
     if queued_bytes
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |queued| {
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |queued| {
             queued
                 .checked_add(byte_len)
                 .filter(|total| *total <= limits::MAX_OUTBOUND_QUEUED_BYTES)
@@ -2654,7 +2654,7 @@ impl LspClient {
         self.ensure_open()?;
         let id = self
             .next_id
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |id| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |id| {
                 (id > 0 && id < i64::MAX).then_some(id + 1)
             })
             .map_err(|_| LspError::Bounded("LSP request id space exhausted".into()))?;
@@ -3482,7 +3482,7 @@ mod tests {
         assert_eq!(identity.size, contents.len() as u64);
         assert_eq!(
             identity.sha256,
-            format!("{:x}", sha2::Sha256::digest(contents.as_bytes()))
+            thegn_core::util::hex_lower(sha2::Sha256::digest(contents.as_bytes()))
         );
         if cfg!(unix) {
             assert_eq!(identity.mode, Some(0o750));

@@ -91,8 +91,10 @@ projection mount is acquired.
 On Ubuntu 24.04, AppArmor can block unprivileged user namespaces even when
 `bwrap` is installed. thegn runs a bounded bwrap namespace probe before it
 selects the backend, so a blocked bwrap is reported unavailable instead of
-failing every pane. `thegn doctor` names the probed bwrap executable and, when
-the extra profile is installed but not loaded, recommends:
+failing every pane. `thegn doctor` reports uid-map and permission failures as
+user-namespace restrictions, and recommends rootless Podman when those
+restrictions prevent bwrap from running. It names the probed bwrap executable
+and, when the extra profile is installed but not loaded, recommends:
 
 ```sh
 sudo install -m644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/ && sudo systemctl reload apparmor
@@ -101,24 +103,32 @@ sudo install -m644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc
 Rootless Podman is another option. If neither backend is suitable, lower
 `isolation_floor` only if running with a weaker boundary is acceptable.
 
+The `systemd` backend also requires a working systemd user session. An installed
+`systemd-run` without a user manager is treated as unavailable; start the user
+manager or choose bwrap or rootless Podman.
+
 ## Enforcement matrix
 
 `thegn doctor` renders one **enforcement matrix** for this host: per backend,
 what it actually enforces —
 
-| Cell      | What it means                                                                                                                                                                                                    |
-| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `fs`      | filesystem isolation: a separate root, unit-level protection, or the host fs                                                                                                                                     |
-| `net`     | `netns; rules advisory` (own namespace: `network = "none"` is enforced and reported offline; allow/block lists are not enforced), `only when network=none`, `none (host net)`, or `unverified (no none)` (apple) |
-| `ceiling` | resource cap strength: hard cgroup/VM, soft `nice`, deferred, or none                                                                                                                                            |
-| `scoping` | process-tree scoping: engine lifecycle, pid namespace, unit, job object, pgid                                                                                                                                    |
-| `class`   | the honest isolation class (below) — what would have to fail for an escape                                                                                                                                       |
+| Cell      | What it means                                                                                                                                                                                                                       |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fs`      | filesystem isolation: a separate root, unit-level protection, or the host fs                                                                                                                                                        |
+| `net`     | `netns; rules advisory` (OCI and Linux bwrap sealed request an own namespace; runtime effects are not yet attested; allow/block lists are advisory), `only when network=none`, `none (host net)`, or `unverified (no none)` (apple) |
+| `ceiling` | resource cap strength: hard cgroup/VM, soft `nice`, deferred, or none                                                                                                                                                               |
+| `scoping` | process-tree scoping: engine lifecycle, pid namespace, unit, job object, pgid                                                                                                                                                       |
+| `class`   | the honest isolation class (below) — what would have to fail for an escape                                                                                                                                                          |
 
 Every cell is **derived** from the same predicates the resolver uses, so the
 matrix can never disagree with what actually launches. The ceiling cell reflects
 what is _measured_ on this host — a machine without cgroup cpu delegation shows a
 soft ceiling for the host-toolchain backends, not a hard one. Backends thegn's
 verbs were never checked against a real install are flagged `(unverified)`.
+The `network = "none"` OCI cells describe the engine flags thegn emits; this
+suite does not yet attest their effect from inside each Podman or Docker runtime.
+The Linux bwrap sealed audit runs in `security-e2e`; its runtime effect is not
+claimed here until that audit passes.
 When `systemd-run` and cgroup CPU delegation are available but no systemd user
 manager is reachable, the ceiling uses soft `nice` or no cap if `nice` is
 unavailable. With a CPU cap configured, `thegn doctor` prints a `cpu cap note`;
@@ -235,9 +245,10 @@ enforced. It prints separate `requested`, `resolved`, and `enforced`
 isolation lines, and `thegn doctor --json` includes the same layers in an
 `isolation` object. The floor also applies to standalone terminal tabs. If a
 terminal requests a backend with no runtime, it is refused under the default
-floor or an explicit `fail` floor; an explicit floor with `degrade` launches it
-labelled degraded. Explicit `host`/`none`/empty backend choices and ssh/mosh
-terminals are unchanged. A managed provider
+floor or an explicit `fail` floor with a sandbox-halt modal naming the requested
+backend and available install/start fixes; an explicit floor with `degrade`
+launches it labelled degraded. Explicit `host`/`none`/empty backend choices and
+ssh/mosh terminals are unchanged. A managed provider
 placement is out of scope (reported `provider-managed`, never counted as a
 tier). A repo-root `.thegn.toml` may only **raise** the floor, never lower it.
 Queue agents (merge and PR fixers, CI autofix, headless review and review

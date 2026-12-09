@@ -42,6 +42,7 @@ pub mod brief_render;
 pub mod budget_alert;
 pub mod builder_image;
 pub mod builder_status;
+pub mod builder_tree;
 pub mod bundle;
 pub mod calendar;
 pub mod capabilities;
@@ -80,6 +81,7 @@ pub mod config_jobs;
 pub mod config_lead;
 pub mod config_loc;
 pub mod config_media;
+pub mod config_merge;
 pub mod config_model_proxy;
 pub mod config_network;
 pub mod config_notifications;
@@ -98,6 +100,7 @@ pub mod config_skills;
 pub mod config_theme;
 pub mod config_ui;
 pub mod config_validate;
+mod schema_compat;
 pub mod config_voice;
 pub mod config_vpn;
 pub mod config_workers;
@@ -139,6 +142,7 @@ mod db_hibernate;
 pub mod db_inbox;
 mod db_intent;
 mod db_iroh;
+mod db_lanes;
 pub mod db_merge_landed;
 pub mod db_migrate;
 mod db_model_proxy;
@@ -177,6 +181,7 @@ pub mod devcontainer_overlay;
 pub mod devcontainer_privilege;
 pub mod devcontainer_select;
 pub mod devenv;
+pub mod delivery_registry;
 pub mod diff_highlight;
 pub mod diff_sbs;
 pub mod difft;
@@ -208,6 +213,7 @@ pub mod github;
 pub mod gitrefs;
 pub mod gitviz;
 pub mod grants;
+pub mod palette_search;
 // The one SSH host-key verification policy table (4 connection classes + one
 // argv chokepoint). See the module docs; a shrink-only ratchet keeps host-key
 // literals out of every other call site.
@@ -246,6 +252,7 @@ pub mod inbox;
 pub mod info_facts;
 pub mod info_model;
 pub mod info_resolve;
+pub mod instance;
 pub mod inventory;
 pub mod iroh_wire;
 pub mod issue;
@@ -280,6 +287,7 @@ pub mod merge_guard;
 pub mod merge_identity_drift;
 pub mod merge_lifecycle;
 pub mod merge_queue_view;
+pub mod merge_strategy;
 pub mod merge_sweep;
 pub mod metrics;
 pub mod migrate_brand;
@@ -300,9 +308,10 @@ pub mod push_inbox;
 // instead of thegn guessing from CPU and silence.
 pub mod osc_attention;
 pub mod out;
-pub mod outward_gate;
-// Bounded compilation of caller-supplied `wait --until match:<regex>` patterns.
 pub mod output_match;
+pub mod outward_gate;
+// Pure lane attempt transitions and queue scheduling policy.
+pub mod lanes;
 pub mod overview;
 pub mod pane_memwatch;
 pub mod paste_drop;
@@ -322,6 +331,7 @@ pub mod pipeline_resume;
 pub mod pipeline_run;
 pub mod pipeline_supervise;
 pub mod pipeline_validate;
+pub mod pipeline_verdict;
 pub mod placement;
 #[cfg(test)]
 mod platform_ratchet_tests;
@@ -406,6 +416,8 @@ pub mod scan_sched;
 pub mod scheduler;
 pub mod seam;
 pub mod search;
+pub mod seatbelt_sbpl;
+pub mod seatbelt_sbpl_lint;
 pub mod session_fork;
 pub mod session_migration;
 pub mod skills;
@@ -420,6 +432,8 @@ pub mod secret_store;
 // The typed secret-reference vocabulary (keyring/env/file/literal), parsed once
 // at config load; redacted Debug, no Display/Serialize of a literal value.
 pub mod secretref;
+#[cfg(test)]
+mod secret_test_corpus;
 pub mod semantic;
 pub mod semantic_graph;
 pub mod series;
@@ -443,6 +457,7 @@ pub mod syncstate;
 pub mod tailnet;
 pub mod term_snapshot;
 pub mod termcaps;
+pub mod terminal_text;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_support;
 pub mod ui_text;

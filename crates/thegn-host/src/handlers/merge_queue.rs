@@ -1492,6 +1492,7 @@ fn land_ready(cfg: &thegn_core::config::Config, wt: &str) -> DriveMsg {
             paths,
             submodule_conflicts,
             driver_refusal,
+            ..
         } => {
             let detail =
                 crate::integrate::conflict_details(&paths, &submodule_conflicts).join("\n");
@@ -1518,7 +1519,7 @@ fn land_ready(cfg: &thegn_core::config::Config, wt: &str) -> DriveMsg {
                 write,
             ))
         }
-        AttemptOutcome::GateFailed { log } => {
+        AttemptOutcome::GateFailed { log, .. } => {
             // Keep the gate output on the row: "breaks build" alone never told
             // the user which test failed.
             let detail = if log.trim().is_empty() {

@@ -32,6 +32,7 @@ use super::{
 struct FakeApi {
     calls: Mutex<Vec<String>>,
     issue_patches: Mutex<Vec<thegn_core::issue::IssuePatch>>,
+    fail_issues_list_with_resource_exhausted: std::sync::atomic::AtomicBool,
     events: std::sync::OnceLock<tokio::sync::broadcast::Sender<Arc<EventFrame>>>,
 }
 
@@ -65,9 +66,18 @@ impl ControlApi for FakeApi {
             |repo| format!("issues_list:repo={repo}"),
         ));
         Box::pin(async {
-            Err(super::ControlError::Unimplemented(
-                "recording issue fixture",
-            ))
+            if self
+                .fail_issues_list_with_resource_exhausted
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                Err(super::ControlError::ResourceExhausted(
+                    "recording issue fixture queue is full".into(),
+                ))
+            } else {
+                Err(super::ControlError::Unimplemented(
+                    "recording issue fixture",
+                ))
+            }
         })
     }
 
@@ -107,6 +117,9 @@ impl ControlApi for FakeApi {
         if let Some(account) = account {
             write!(call, ":account={account}").expect("writing to String cannot fail");
         }
+        if let Some(title) = patch.title.as_deref() {
+            write!(call, ":title={title}").expect("writing to String cannot fail");
+        }
         self.record(&call);
         Box::pin(async {
             Err(super::ControlError::Unimplemented(
@@ -118,7 +131,7 @@ impl ControlApi for FakeApi {
     fn issues_comment<'a>(
         &'a self,
         id: &'a str,
-        _body: &'a str,
+        body: &'a str,
         repo: Option<&'a str>,
         account: Option<&'a str>,
     ) -> BoxFuture<'a, ControlResult<()>> {
@@ -129,6 +142,7 @@ impl ControlApi for FakeApi {
         if let Some(account) = account {
             write!(call, ":account={account}").expect("writing to String cannot fail");
         }
+        write!(call, ":body={body}").expect("writing to String cannot fail");
         self.record(&call);
         Box::pin(async {
             Err(super::ControlError::Unimplemented(
@@ -720,6 +734,32 @@ fn rig(local_admin: bool) -> Rig {
     Rig { api, state, db }
 }
 
+#[tokio::test]
+async fn generic_issue_writes_dispatch_account_and_repo_query_params() {
+    let rig = rig(true);
+    for (cap, params) in [
+        (
+            "issues.comment",
+            serde_json::json!({"id":"linear:THE-1","account":"a","repo":"/repo-a","body":"x"}),
+        ),
+        (
+            "issues.update",
+            serde_json::json!({"id":"linear:THE-1","account":"a","repo":"/repo-a","title":"x"}),
+        ),
+    ] {
+        let params = params.as_object().expect("object params").clone();
+        let (method, path, body) = super::routes::build_call(cap, params).expect("route params");
+        let (_status, _value) = dispatch_local(rig.state.clone(), cap, method, &path, body).await;
+    }
+    assert_eq!(
+        rig.api.calls(),
+        vec![
+            "issues_comment:linear:THE-1:repo=/repo-a:account=a:body=x",
+            "issues_update:linear:THE-1:repo=/repo-a:account=a:title=x",
+        ]
+    );
+}
+
 async fn event_server(r: &Rig) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -894,6 +934,202 @@ fn default_body(path: &str) -> &'static str {
     } else {
         "{}"
     }
+}
+
+async fn error_code(response: axum::response::Response) -> (StatusCode, super::ControlErrorCode) {
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let error: super::ErrorBody = serde_json::from_slice(&body).unwrap();
+    (status, error.code)
+}
+
+#[tokio::test]
+async fn control_unauthorized_401() {
+    let r = rig(false);
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/sessions")
+        .body(Body::empty())
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+
+    assert_eq!(
+        error_code(response).await,
+        (StatusCode::UNAUTHORIZED, super::ControlErrorCode::Unauthorized)
+    );
+}
+
+#[tokio::test]
+async fn control_scope_forbidden_403() {
+    let r = rig(false);
+    let no_scopes = token(&r, "");
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/fleet")
+        .header("authorization", format!("Bearer {no_scopes}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+
+    assert_eq!(
+        error_code(response).await,
+        (StatusCode::FORBIDDEN, super::ControlErrorCode::NoScope)
+    );
+    assert!(r.api.calls().is_empty());
+}
+
+#[tokio::test]
+async fn control_malformed_json_400_code() {
+    let r = rig(false);
+    let admin = token(&r, "read,write,git,admin");
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/sessions")
+        .header("authorization", format!("Bearer {admin}"))
+        .header("content-type", "application/json")
+        .body(Body::from("not json"))
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+
+    assert_eq!(
+        error_code(response).await,
+        (StatusCode::BAD_REQUEST, super::ControlErrorCode::BadRequest)
+    );
+    assert!(r.api.calls().is_empty());
+}
+
+#[tokio::test]
+async fn control_oversized_body_413() {
+    let r = rig(false);
+    let admin = token(&r, "read,write,git,admin");
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/sessions")
+        .header("authorization", format!("Bearer {admin}"))
+        .header("content-type", "application/json")
+        .body(Body::from(vec![b' '; 3 * 1024 * 1024]))
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+
+    assert_eq!(
+        error_code(response).await,
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            super::ControlErrorCode::ResourceExhausted
+        )
+    );
+    assert!(r.api.calls().is_empty());
+}
+
+#[tokio::test]
+async fn control_unknown_route_404() {
+    let r = rig(false);
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/not-a-route")
+        .body(Body::empty())
+        .unwrap();
+    let assembled = router(r.state.clone()).merge(
+        tonic::service::Routes::default().into_axum_router(),
+    );
+    let response = super::http::normalize_assembled_router(assembled)
+        .oneshot(request)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        error_code(response).await,
+        (StatusCode::NOT_FOUND, super::ControlErrorCode::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn assembled_control_router_keeps_tonic_fallback() {
+    let r = rig(false);
+    let assembled = router(r.state.clone()).merge(
+        tonic::service::Routes::default().into_axum_router(),
+    );
+    let request = Request::builder()
+        .method("POST")
+        .uri("/unimplemented")
+        .header("content-type", "application/grpc")
+        .body(Body::empty())
+        .unwrap();
+    let response = super::http::normalize_assembled_router(assembled)
+        .oneshot(request)
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/grpc")));
+}
+
+#[tokio::test]
+async fn control_json_rejections_keep_status_code_and_framework_diagnostic() {
+    let r = rig(false);
+    let admin = token(&r, "read,write,git,admin");
+    for (content_type, body, expected_status) in [
+        (Some("application/json"), "{}", StatusCode::UNPROCESSABLE_ENTITY),
+        (None, "{}", StatusCode::UNSUPPORTED_MEDIA_TYPE),
+    ] {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/v1/sessions")
+            .header("authorization", format!("Bearer {admin}"));
+        if let Some(content_type) = content_type {
+            builder = builder.header("content-type", content_type);
+        }
+        let response = router(r.state.clone())
+            .oneshot(builder.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let error: super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+
+        assert_eq!(status, expected_status);
+        assert_eq!(error.code, super::ControlErrorCode::BadRequest);
+        assert!(!error.error.is_empty());
+        assert_ne!(error.error, "malformed request");
+    }
+    assert!(r.api.calls().is_empty());
+}
+
+#[tokio::test]
+async fn authenticated_service_resource_exhausted_keeps_typed_http_envelope() {
+    let r = rig(false);
+    r.api
+        .fail_issues_list_with_resource_exhausted
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let read = token(&r, "read");
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/issues")
+        .header("authorization", format!("Bearer {read}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let error: super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(error.code, super::ControlErrorCode::ResourceExhausted);
+    assert_eq!(
+        error.error,
+        "resource exhausted: recording issue fixture queue is full"
+    );
+    assert_eq!(r.api.calls(), ["issues_list"]);
 }
 
 #[tokio::test]
@@ -1723,8 +1959,8 @@ async fn grpc_agent_write_and_dispatch_handlers_match_http_auth_and_shapes() {
     assert_eq!(
         r.api.calls(),
         [
-            "issues_update:linear:ABC-1:repo=/tmp/repo:account=work",
-            "issues_comment:linear:ABC-1:repo=/tmp/repo:account=work",
+            "issues_update:linear:ABC-1:repo=/tmp/repo:account=work:title=new title",
+            "issues_comment:linear:ABC-1:repo=/tmp/repo:account=work:body=done",
             "dispatches_list:before=Some(7):limit=5",
             "dispatch_put:linear:ABC-1:/tmp/wt:coder:Some(DispatchLeadReq { lease: \"repo:linear:ABC-1\", owner: \"lead\", lease_gen: Some(2) })",
             "dispatch_set_status:42:running",
@@ -2461,7 +2697,7 @@ async fn in_process_dispatch_rechecks_the_admitted_capability_after_routing() {
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
     assert_eq!(
         r.api.calls(),
-        vec!["issues_comment:plugin:demo:ABC".to_string()]
+        vec!["issues_comment:plugin:demo:ABC:body=fixture".to_string()]
     );
 
     let params = serde_json::json!({"id": "plugin:demo:ABC/comment"})
@@ -3097,7 +3333,12 @@ async fn issue_identity_roundtrips_client_encoding_through_real_router() {
                 .unwrap();
             let response = router(r.state.clone()).oneshot(request).await.unwrap();
             assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
-            assert_eq!(r.api.calls(), vec![format!("{operation}:{id}")]);
+            let expected = if operation == "issues_comment" {
+                format!("{operation}:{id}:body=fixture")
+            } else {
+                format!("{operation}:{id}")
+            };
+            assert_eq!(r.api.calls(), vec![expected]);
         }
     }
 }
@@ -3129,7 +3370,7 @@ async fn issue_routes_forward_optional_repo_context() {
             "POST",
             format!("/v1/issues/ABC/comment?repo={encoded_repo}"),
             r#"{"body":"fixture"}"#,
-            "issues_comment:ABC:repo=/tmp/repo with space",
+            "issues_comment:ABC:repo=/tmp/repo with space:body=fixture",
         ),
     ];
     for (method, path, body, call) in cases {
@@ -3167,7 +3408,7 @@ async fn issue_routes_forward_an_account() {
             "POST",
             "/v1/issues/ABC/comment?account=work",
             r#"{"body":"fixture"}"#,
-            "issues_comment:ABC:account=work",
+            "issues_comment:ABC:account=work:body=fixture",
         ),
         (
             "GET",
@@ -3185,7 +3426,7 @@ async fn issue_routes_forward_an_account() {
             "POST",
             "/v1/issues/ABC/comment?repo=%2Ftmp%2Fr&account=work",
             r#"{"body":"fixture"}"#,
-            "issues_comment:ABC:repo=/tmp/r:account=work",
+            "issues_comment:ABC:repo=/tmp/r:account=work:body=fixture",
         ),
     ];
     for (method, path, body, call) in cases {
@@ -3729,7 +3970,7 @@ async fn lead_confined_issue_comment_routes_to_the_confined_method() {
         r.api.calls(),
         [
             format!("issues_comment_confined:linear:THE-1:{LEAD_LABEL}"),
-            "issues_comment:linear:THE-1".to_string(),
+            "issues_comment:linear:THE-1:body=hello".to_string(),
         ]
     );
     // A confined update reaches the defaulted confined method, which fails

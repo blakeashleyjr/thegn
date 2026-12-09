@@ -1014,6 +1014,7 @@ mod tests {
 
     fn wt_row(slug: &str, branch: &str, gi: usize) -> SidebarRow {
         SidebarRow {
+            folder_gone: false,
             tab_target: Some(RowTarget::Tab(gi, 0)),
             worktree_path: Some(format!("/wt/{branch}")),
             pin_key: format!("{slug}/{branch}"),
@@ -1024,6 +1025,7 @@ mod tests {
 
     fn pipeline_wt_row(slug: &str, branch: &str, gi: usize) -> SidebarRow {
         SidebarRow {
+            folder_gone: false,
             tab_target: Some(RowTarget::Tab(gi, 0)),
             worktree_path: Some(format!("/wt/{branch}")),
             pin_key: format!("{slug}/{branch}"),
@@ -1034,6 +1036,7 @@ mod tests {
 
     fn ws_row(slug: &str) -> SidebarRow {
         SidebarRow {
+            folder_gone: false,
             worktree_path: Some(format!("/repos/{slug}")),
             pin_key: slug.into(),
             ..SidebarRow::base(RowKind::Workspace, 0, slug, slug)
@@ -1042,6 +1045,7 @@ mod tests {
 
     fn folder_row(slug: &str, id: i64, name: &str) -> SidebarRow {
         SidebarRow {
+            folder_gone: false,
             pin_key: format!("{slug}/folder:{id}"),
             folder_id: Some(id),
             ..SidebarRow::base(RowKind::Folder, 1, name, slug)
@@ -1415,6 +1419,7 @@ mod tests {
                 .map(|i| {
                     let name = format!("wt{i}");
                     SidebarRow {
+                        folder_gone: false,
                         worktree_path: Some(format!("/wt/{name}")),
                         pin_key: format!("app/{name}"),
                         ..SidebarRow::base(RowKind::Worktree, 1, &name, "app")
@@ -1461,6 +1466,7 @@ mod tests {
 
     fn filed_row(slug: &str, branch: &str, fid: i64, gi: usize) -> SidebarRow {
         SidebarRow {
+            folder_gone: false,
             tab_target: Some(RowTarget::Tab(gi, 0)),
             worktree_path: Some(format!("/wt/{branch}")),
             pin_key: format!("{slug}/{branch}/folder:{fid}"),
@@ -2179,8 +2185,18 @@ mod tests {
     #[test]
     fn clicking_the_header_sort_chip_opens_the_sort_menu() {
         let (mut model, rect) = fixture();
-        let (_, cx, ccols) =
+        let (label, cx, ccols) =
             crate::sidebar_view::sort_chip(&model, rect).expect("chip fits the fixture width");
+        let mut surface = termwiz::surface::Surface::new(rect.x + rect.cols, rect.y + rect.rows);
+        crate::sidebar_view::draw_sidebar(&mut surface, rect, &model);
+        let painted: Vec<char> = surface
+            .screen_chars_to_string()
+            .lines()
+            .nth(rect.y)
+            .unwrap_or_default()
+            .chars()
+            .collect();
+        assert_eq!(painted[cx..cx + ccols].iter().collect::<String>(), label);
 
         let press = |model: &mut crate::chrome::FrameModel, mx: usize, my: usize| {
             on_left_press(
@@ -2196,7 +2212,7 @@ mod tests {
             )
         };
 
-        for mx in [cx, cx + ccols - 1] {
+        for mx in cx..cx + ccols {
             assert!(
                 matches!(
                     press(&mut model, mx, rect.y),
@@ -2254,6 +2270,28 @@ mod tests {
             .layout
             .expect("layout chip fits the fixture width");
         assert_eq!(label, "grouped");
+        let mut surface = termwiz::surface::Surface::new(rect.x + rect.cols, rect.y + rect.rows);
+        crate::sidebar_view::draw_sidebar(&mut surface, rect, &model);
+        let painted: Vec<char> = surface
+            .screen_chars_to_string()
+            .lines()
+            .nth(rect.y)
+            .unwrap_or_default()
+            .chars()
+            .collect();
+        assert_eq!(
+            painted[lx..lx + label.len()].iter().collect::<String>(),
+            label
+        );
+        for x in lx..lx + label.len() {
+            let mut candidate = model.clone();
+            let mut candidate_sidebar = SidebarState::default();
+            press(&mut candidate_sidebar, &mut candidate, x);
+            assert!(
+                candidate_sidebar.view.flat,
+                "layout cell {x} switches to flat"
+            );
+        }
         let out = press(&mut sb, &mut model, lx);
         assert!(!matches!(out, PressOut::Outcome(SidebarOutcome::SortMenu)));
         assert!(sb.view.flat, "a click on `grouped` switches to flat");
@@ -2337,7 +2375,21 @@ mod tests {
             .mode
             .expect("the mode chip fits at 60 columns");
         assert!(label.starts_with("full"), "{label:?}");
-        for x in [mx, mx + mcols - 1] {
+        let mut surface = termwiz::surface::Surface::new(rect.x + rect.cols, rect.y + rect.rows);
+        crate::sidebar_view::draw_sidebar(&mut surface, rect, &model);
+        let painted: Vec<char> = surface
+            .screen_chars_to_string()
+            .lines()
+            .nth(rect.y)
+            .unwrap_or_default()
+            .chars()
+            .collect();
+        assert!(
+            painted[mx..mx + mcols]
+                .iter()
+                .all(|cell| !cell.is_whitespace())
+        );
+        for x in mx..mx + mcols {
             let out = on_left_press(
                 &mut MouseUi::default(),
                 &mut sb,
@@ -2428,6 +2480,7 @@ mod tests {
         model.sidebar_rows.insert(
             4,
             SidebarRow {
+                folder_gone: false,
                 pin_key: crate::sidebar::show_more_key("app"),
                 collapsed: true,
                 child_count: 3,
@@ -2459,6 +2512,7 @@ mod tests {
         model.sidebar_rows.insert(
             4,
             SidebarRow {
+                folder_gone: false,
                 pin_key: "batch:app/b158".into(),
                 collapsed: true,
                 child_count: 3,
@@ -2489,6 +2543,7 @@ mod tests {
         model.sidebar_rows.insert(
             4,
             SidebarRow {
+                folder_gone: false,
                 pin_key: "batch:app/b158".into(),
                 collapsed: true,
                 ..SidebarRow::base(RowKind::BatchGroup, 1, "b158", "app")

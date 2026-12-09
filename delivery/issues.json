@@ -354,7 +354,7 @@
       "issue": "THE-325",
       "project": "Client API & Remote Access",
       "changes": [],
-      "no_spec_rationale": "The delivered subtask (bounded public-share output and redacted diagnostics) archived as bound-public-share-output. The remaining credential-isolation work — keeping secrets out of public-share client argv — is still In Progress and has no proposal yet."
+      "no_spec_rationale": "The delivered subtask (bounded public-share output and redacted diagnostics) archived as bound-public-share-output. The remaining credential-isolation work \u2014 keeping secrets out of public-share client argv \u2014 is still In Progress and has no proposal yet."
     },
     {
       "issue": "THE-375",
@@ -834,6 +834,13 @@
       ]
     },
     {
+      "issue": "THE-2237",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "terminal-search-rendered-history"
+      ]
+    },
+    {
       "issue": "THE-2242",
       "project": "Workspace Product & Observability",
       "changes": [
@@ -870,7 +877,7 @@
     },
     {
       "issue": "THE-2332",
-      "project": "Thegn hosted execution — pools and recovery",
+      "project": "Thegn hosted execution \u2014 pools and recovery",
       "changes": [
         "add-sqlite-attempt-recovery"
       ]
@@ -1326,6 +1333,174 @@
       "project": "Distribution & Release Readiness",
       "changes": [
         "the-2817"
+      ]
+    },
+    {
+      "issue": "THE-2945",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-job-contract-v0"
+      ]
+    },
+    {
+      "issue": "THE-2963",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "durable-agent-lane-queue"
+      ]
+    },
+    {
+      "issue": "THE-2966",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "remote-worktree-command-snapshot"
+      ]
+    },
+    {
+      "issue": "THE-2970",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-merge-conflict-strategies"
+      ]
+    },
+    {
+      "issue": "THE-2977",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "select-installed-instance"
+      ]
+    },
+    {
+      "issue": "THE-2987",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "update-available-notice"
+      ]
+    },
+    {
+      "issue": "THE-2988",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "usage-tracking-opt-in-default"
+      ]
+    },
+    {
+      "issue": "THE-2991",
+      "project": "Sandbox & Remote 01: Truth and fixes",
+      "changes": [
+        "the-2991-remote-launch-persistence"
+      ]
+    },
+    {
+      "issue": "THE-2999",
+      "project": "Cross-Platform Support & Verification",
+      "changes": [
+        "terminal-safe-forge-ci-output"
+      ]
+    },
+    {
+      "issue": "THE-3000",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "validate-path-identities"
+      ]
+    },
+    {
+      "issue": "THE-3012",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [
+        "bound-retention-growth"
+      ]
+    },
+    {
+      "issue": "THE-3014",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "prove-bwrap-userns"
+      ]
+    },
+    {
+      "issue": "THE-3016",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "doctor-launch-preflight"
+      ]
+    },
+    {
+      "issue": "THE-3025",
+      "project": "Sandbox & Remote 05: macOS",
+      "changes": [
+        "add-seatbelt-backend"
+      ]
+    },
+    {
+      "issue": "THE-3038",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "account-qualified-tracker-commands"
+      ]
+    },
+    {
+      "issue": "THE-3045",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "eliminate-idle-event-loop-wakes"
+      ]
+    },
+    {
+      "issue": "THE-3047",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "truthful-git-panel-hydration"
+      ]
+    },
+    {
+      "issue": "THE-3050",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "bound-idle-worktree-refresh"
+      ]
+    },
+    {
+      "issue": "THE-3051",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "the-3051-metrics-demand-cadence"
+      ]
+    },
+    {
+      "issue": "THE-3052",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "bound-daemon-footprint"
+      ]
+    },
+    {
+      "issue": "THE-3055",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "bounded-network-refresh-cadence"
+      ]
+    },
+    {
+      "issue": "THE-3057",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "bound-client-runtime-workers"
+      ]
+    },
+    {
+      "issue": "THE-3058",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "hidden-app-tiles-cost-nothing"
+      ]
+    },
+    {
+      "issue": "THE-3072",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "the-3072-tab-strip-overflow"
       ]
     },
     {

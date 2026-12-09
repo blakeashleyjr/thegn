@@ -160,6 +160,23 @@ pub(crate) struct PtyBacklog {
 }
 
 impl PtyBacklog {
+    /// Release queued output and exit barriers for panes retired by a
+    /// lifecycle action before their reader event reached the loop.
+    fn retain_live(&mut self, live: &HashSet<u32>) {
+        let retired: Vec<u32> = self
+            .per_pane
+            .keys()
+            .chain(self.pending_exits.keys())
+            .copied()
+            .filter(|id| !live.contains(id))
+            .collect();
+        for id in retired {
+            self.retire(id);
+        }
+        self.generations.retain(|id, _| live.contains(id));
+        self.clipboard_ready.retain(|id| live.contains(id));
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.total == 0 && self.pending_exits.is_empty()
     }
@@ -180,13 +197,18 @@ impl PtyBacklog {
     /// identical to the arbitrary chunking the PTY read already imposes — and
     /// it's what gives the drain deadline its granularity (an unsplittable
     /// 64KB chunk would pin one slice at ~16ms of feed).
-    fn take_tagged_slice(&mut self, id: u32, max: usize) -> (u64, Vec<u8>) {
+    fn take_tagged_slice_into(&mut self, id: u32, max: usize, out: &mut Vec<u8>) -> u64 {
+        out.clear();
         let Some(q) = self.per_pane.get_mut(&id) else {
-            return (0, Vec::new());
+            return 0;
         };
         let generation = q.front().map(|(generation, _)| *generation).unwrap_or(0);
         let max = max.max(1);
-        let mut out = Vec::new();
+        // Keep a sole chunk as the slice storage, even when `out` retained
+        // capacity from an earlier coalesced slice. Only multi-chunk slices
+        // need the reusable coalescing buffer.
+        let coalescing = q.front().is_some_and(|(_, chunk)| chunk.len() < max)
+            && q.get(1).is_some_and(|(next, _)| *next == generation);
         while out.len() < max {
             if q.front().is_some_and(|(next, _)| *next != generation) {
                 break;
@@ -200,8 +222,9 @@ impl PtyBacklog {
                 q.push_front((generation, rest));
             }
             self.total -= chunk.len();
-            if out.is_empty() {
-                out = chunk;
+            if !coalescing {
+                *out = chunk;
+                break;
             } else {
                 out.extend_from_slice(&chunk);
             }
@@ -209,6 +232,13 @@ impl PtyBacklog {
         if q.is_empty() {
             self.per_pane.remove(&id);
         }
+        generation
+    }
+
+    #[cfg(test)]
+    fn take_tagged_slice(&mut self, id: u32, max: usize) -> (u64, Vec<u8>) {
+        let mut out = Vec::new();
+        let generation = self.take_tagged_slice_into(id, max, &mut out);
         (generation, out)
     }
 
@@ -508,6 +538,7 @@ fn drain_backlog_work(
 ) -> BacklogDrainSummary {
     let mut out = BacklogDrainSummary::default();
     let mut spent = 0usize;
+    let mut merged = Vec::new();
     while backlog.has_work() {
         if spent >= max_bytes || started.elapsed() >= deadline {
             break;
@@ -526,7 +557,7 @@ fn drain_backlog_work(
             continue;
         }
         let slice = crate::loop_policy::pane_slice(max_bytes - spent, backlog.panes_with_backlog());
-        let (generation, merged) = backlog.take_tagged_slice(id, slice);
+        let generation = backlog.take_tagged_slice_into(id, slice, &mut merged);
         if merged.is_empty() {
             continue;
         }
@@ -561,6 +592,9 @@ pub(crate) fn drain<T: Terminal>(
     // large ready channel cannot reset the parser's wall-clock allowance.
     let started = Instant::now();
     let mut summary = DrainSummary::default();
+    let live_ids: HashSet<u32> = ctx.panes.table.keys().copied().collect();
+    backlog.retain_live(&live_ids);
+    ctx.degraded_at.retain(|id, _| live_ids.contains(id));
 
     // 1. Receive — stash raw chunks, no parsing. Stop at the high-water so the
     // bounded channel backpressures the reader threads (and the child).
@@ -569,6 +603,12 @@ pub(crate) fn drain<T: Terminal>(
     while backlog.total < crate::loop_policy::BACKLOG_HIGH_WATER {
         match rx.try_recv() {
             Ok(PaneEvent::Output(id, chunk)) => {
+                if crate::snapshot::capture_pane_session(ctx.session, ctx.panes, id) {
+                    // The daemon assigns its id asynchronously. Persist this
+                    // association on the first output so a hard-killed UI can
+                    // warm-reattach without waiting for a later layout save.
+                    crate::run::persist_session_layout_cached(ctx.session);
+                }
                 // A pane removed by an earlier lifecycle action has no
                 // consumer left for its bytes. Reader ordering guarantees a
                 // live pane's output precedes its Exit; an already-pending
@@ -583,6 +623,10 @@ pub(crate) fn drain<T: Terminal>(
                 backlog.queue_exit_if_live(id, code, ctx.panes.table.contains_key(&id));
             }
             Ok(PaneEvent::SessionFallback(id)) => {
+                if !ctx.panes.table.contains_key(&id) {
+                    backlog.retire(id);
+                    continue;
+                }
                 backlog.barrier(id);
                 let discarded = ctx
                     .panes
@@ -598,6 +642,10 @@ pub(crate) fn drain<T: Terminal>(
                 fallbacks.push((id, discarded));
             }
             Ok(PaneEvent::Reattached(id)) => {
+                if !ctx.panes.table.contains_key(&id) {
+                    backlog.retire(id);
+                    continue;
+                }
                 backlog.barrier(id);
                 let discarded = ctx
                     .panes
@@ -751,10 +799,11 @@ pub(crate) fn prune_output_degraded(
 }
 
 /// One pane's (possibly coalesced) output buffer: feed the emulator, answer
-/// terminal queries, forward OSC passthrough, route the drawer control
-/// channel, and mark pane damage. Moved verbatim from the run.rs drain
+/// terminal queries, gate pane OSC 52 writes on configured consent, route the
+/// drawer control channel, and mark pane damage. Moved verbatim from the run.rs drain
 /// (adapted to `ctx` borrows; per-chunk work now runs once per merged buffer).
 fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bool) {
+    ctx.panes.record_first_output_proxy(id);
     // First output ⇒ THE-213 retire: the pane's spawn card (and, on the next
     // derive, its sampler target) dies now, so a card can never outlive real
     // content. A single hash lookup per chunk; a miss after the first retire.
@@ -775,19 +824,24 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
         .find(|(_, _, tab)| tab.center.pane_ids().contains(&id))
         .map(|(gi, _, _)| {
             let worktree = ctx.session.worktrees[gi].path.clone();
+            let displayed = ctx
+                .session
+                .active_group()
+                .is_some_and(|group| group.path == worktree);
             let session = ctx.panes.table.get(&id).and_then(|pane| pane.session_id());
             let cols = ctx.panes.table.get(&id).map(|pane| pane.size().1);
-            (worktree, session, cols)
+            (worktree, session, cols, displayed)
         });
-    if let Some((worktree, session, cols)) = preview_meta
+    if let Some((worktree, session, cols, displayed)) = preview_meta
         && !worktree.is_empty()
         && ctx.preview.pane_output(id, &worktree, session, b, cols)
+        && displayed
     {
         *ctx.dirty = true;
     }
     if let Some(p) = ctx.panes.table.get_mut(&id) {
         if admit_generation {
-            p.clipboard.feed(b);
+            feed_pane_clipboard_output(&mut p.clipboard, b, &ctx.current_config.clipboard);
         }
         // First real output ⇒ this worktree's shell is live; drop its loading
         // splash (by owner, so a background worktree that finished while away
@@ -921,11 +975,7 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
                     "dropped a terminal-query reply ({e}); an inner program may hang"
                 );
             }
-            if ctx.visible.contains(&id) {
-                // Pane-content-only damage: recompose just this pane, not the
-                // chrome (see render_plan).
-                ctx.dirty_panes.insert(id);
-            }
+            mark_visible_pane_damage(ctx.visible, ctx.dirty_panes, id);
         }
     }
     // Private drawer→host control channel (OSC 5379): a file manager whose caps
@@ -949,6 +999,26 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
         *ctx.need_relayout = true;
         *ctx.dirty = true;
     }
+}
+
+/// Record output damage only for panes in the current render projection.
+/// Hidden panes still receive their output in `feed`, but do not schedule a
+/// frame until they become visible.
+fn mark_visible_pane_damage(visible: &HashSet<u32>, dirty_panes: &mut HashSet<u32>, id: u32) {
+    if visible.contains(&id) {
+        dirty_panes.insert(id);
+    }
+}
+
+/// Feed pane OSC 52 output using the explicit opt-in in `[clipboard]`.
+/// The default config denies pane writes; host copy actions use their own
+/// explicit user-gesture path.
+fn feed_pane_clipboard_output(
+    clipboard: &mut crate::queries::clipboard::Clipboard,
+    bytes: &[u8],
+    config: &thegn_core::config::ClipboardConfig,
+) {
+    clipboard.feed(bytes, config.allow_pane_writes);
 }
 
 /// Pure exit classification for [`handle_exit`]: an *agent session exit* is a
@@ -1018,6 +1088,9 @@ fn apply_auto_exit_status(
 /// [`DrainSummary::left_for_materialize`]). No spawn — and no sandbox
 /// resolution — happens here on the loop.
 fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool {
+    // Keep the spawn age before removing the pane's bookkeeping below. Exit
+    // classification still needs it for crash detection and terminal cleanup.
+    let pane_age = ctx.panes.pane_age(id).unwrap_or_default();
     // Did this exit follow an `oom_kill` in the pane's scope? Only then does a
     // non-sole pane keep its leaf for respawn, and the agent get relaunched.
     let last_input = ctx
@@ -1079,6 +1152,7 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
     let pooled_drawer = ctx.drawer_runtime.pool.key_for_id(id).is_some();
     let was_drawer = visible_drawer || pooled_drawer;
     ctx.panes.table.remove(&id);
+    ctx.panes.forget_pane_metadata(id);
     // Set only in the sole-pane leave-for-materialize branch below.
     let mut left_for_materialize = false;
     // The visible drawer manager's process ended. Clear it, mark the worktree's
@@ -1215,7 +1289,7 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
     if owner.is_none()
         && let Some(exit) = ctx.workspace_pool.detach_exited_terminal_pane(id)
     {
-        let age = ctx.panes.pane_age(id).unwrap_or_default();
+        let age = pane_age;
         ctx.panes.forget_spawn_time(id);
         let shutting_down = ctx.shutdown.load(std::sync::atomic::Ordering::Relaxed);
         let interactive_close = !shutting_down && age >= CRASH_THRESHOLD;
@@ -1294,7 +1368,7 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
             //  - fast crash (age < CRASH_THRESHOLD): a resurrected terminal whose
             //    sandbox/remote backend is gone at launch exits immediately, and
             //    reaping its row would silently drop a persisted terminal.
-            let age = ctx.panes.pane_age(id).unwrap_or_default();
+            let age = pane_age;
             ctx.panes.forget_spawn_time(id);
             let shutting_down = ctx.shutdown.load(std::sync::atomic::Ordering::Relaxed);
             let interactive_close = !shutting_down && age >= CRASH_THRESHOLD;
@@ -1307,7 +1381,7 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
         // before dying, so output-based detection would mis-classify them as
         // normal exits. Count consecutive fast crashes; reset when a pane
         // lives long enough (normal exit).
-        let age = ctx.panes.pane_age(id).unwrap_or_default();
+        let age = pane_age;
         ctx.panes.forget_spawn_time(id);
         let crash_key = (gi, ti);
         let crashes = update_crash_count(ctx.respawn_crash_count, crash_key, age, CRASH_THRESHOLD);
@@ -1936,6 +2010,42 @@ mod tests {
     use thegn_core::store::NotificationStore;
 
     #[test]
+    fn hidden_pane_output_does_not_schedule_render_damage() {
+        let tree = crate::center::CenterTree::Stack {
+            panes: vec![1, 2],
+            active: 1,
+        };
+        let visible: HashSet<u32> = tree
+            .layout(crate::compositor::Rect::full(80, 24))
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let mut dirty_panes = HashSet::new();
+
+        mark_visible_pane_damage(&visible, &mut dirty_panes, 1);
+        assert!(dirty_panes.is_empty(), "hidden output must not damage the frame");
+
+        mark_visible_pane_damage(&visible, &mut dirty_panes, 2);
+        assert_eq!(dirty_panes, HashSet::from([2]));
+    }
+
+    #[test]
+    fn pane_output_drain_requires_clipboard_write_consent() {
+        let output = b"\x1b]52;c;U0VDUkVU\x07";
+        let mut clipboard = crate::queries::clipboard::Clipboard::default();
+        let denied = thegn_core::config::ClipboardConfig::default();
+        feed_pane_clipboard_output(&mut clipboard, output, &denied);
+        assert!(!clipboard.has_pending(), "default config is not consent");
+
+        let consented = thegn_core::config::ClipboardConfig {
+            allow_pane_writes: true,
+            ..Default::default()
+        };
+        feed_pane_clipboard_output(&mut clipboard, output, &consented);
+        assert!(clipboard.has_pending(), "explicit opt-in admits a valid set");
+    }
+
+    #[test]
     fn clean_rerun_supersedes_failure() {
         let db = Db::open_memory().unwrap();
         db.put_notification("process_failed", "make", "failed", "/wt/a")
@@ -2288,6 +2398,51 @@ mod tests {
     }
 
     #[test]
+    fn backlog_slice_reuses_the_coalescing_buffer_capacity() {
+        let mut b = PtyBacklog::default();
+        let mut scratch = Vec::new();
+        b.push(1, b"first ".to_vec());
+        b.push(1, b"chunk".to_vec());
+        let generation = b.take_tagged_slice_into(1, usize::MAX, &mut scratch);
+        assert_eq!(generation, 0);
+        assert_eq!(scratch, b"first chunk");
+        let capacity = scratch.capacity();
+        let storage = scratch.as_ptr();
+
+        b.push(1, b"next ".to_vec());
+        b.push(1, b"chunk".to_vec());
+        let generation = b.take_tagged_slice_into(1, usize::MAX, &mut scratch);
+        assert_eq!(generation, 0);
+        assert_eq!(scratch, b"next chunk");
+        assert_eq!(scratch.capacity(), capacity, "the next slice reuses storage");
+        assert_eq!(scratch.as_ptr(), storage, "the coalescing allocation is reused");
+    }
+
+    #[test]
+    fn backlog_drain_preserves_later_single_chunk_storage() {
+        let mut backlog = PtyBacklog::default();
+        let first = vec![1u8; 1024];
+        let second = vec![2u8; 8 * 1024];
+        let second_ptr = second.as_ptr();
+        backlog.push(1, first);
+        backlog.push(2, second);
+        let mut seen = Vec::new();
+
+        let pass = drain_backlog_work(
+            &mut backlog,
+            16 * 1024,
+            Duration::from_secs(1),
+            Instant::now(),
+            |id, bytes, _| seen.push((id, bytes.as_ptr(), bytes.len())),
+            || false,
+        );
+
+        assert_eq!(pass.fed_panes, vec![1, 2]);
+        assert_eq!(seen[0].0, 1);
+        assert_eq!(seen[1], (2, second_ptr, 8 * 1024));
+    }
+
+    #[test]
     fn backlog_splits_an_oversized_chunk_at_the_cap() {
         let mut b = PtyBacklog::default();
         b.push(7, vec![0u8; 64 * 1024]);
@@ -2510,7 +2665,7 @@ mod tests {
             fg: (1, 2, 3),
             bg: (4, 5, 6),
         };
-        clipboard.feed(b"\x1b]52;c;eA==\x07\x1b]52;c;");
+        clipboard.feed(b"\x1b]52;c;eA==\x07\x1b]52;c;", true);
         clipboard.submit(Err);
         assert!(
             query_parser
@@ -2529,7 +2684,7 @@ mod tests {
             query_parser.feed(b"\x1b[5n", (4, 9), (24, 80), colors),
             b"\x1b[0n"
         );
-        clipboard.feed(b"eQ==\x07");
+        clipboard.feed(b"eQ==\x07", true);
         let mut stale = Vec::new();
         clipboard.submit(|bytes| {
             stale = bytes;
@@ -2544,10 +2699,10 @@ mod tests {
         assert_eq!(new, 1);
         let current = backlog.generations[&1];
         if old == current {
-            clipboard.feed(&first);
+            clipboard.feed(&first, true);
         }
         if new == current {
-            clipboard.feed(&second);
+            clipboard.feed(&second, true);
         }
         let mut admitted = Vec::new();
         clipboard.submit(|bytes| {
@@ -2875,13 +3030,13 @@ mod tests {
     fn reset_terminal_streams_reports_a_discarded_pending_clipboard_set() {
         let mut clipboard = crate::queries::clipboard::Clipboard::default();
         let mut query_parser = crate::queries::QueryParser::default();
-        clipboard.feed(b"\x1b]52;c;eA==\x07");
+        clipboard.feed(b"\x1b]52;c;eA==\x07", true);
         clipboard.submit(Err);
 
         assert!(reset_terminal_streams(&mut clipboard, &mut query_parser));
         assert!(!reset_terminal_streams(&mut clipboard, &mut query_parser));
 
-        clipboard.feed(b"\x1b]52;c;");
+        clipboard.feed(b"\x1b]52;c;", true);
         assert!(!reset_terminal_streams(&mut clipboard, &mut query_parser));
     }
 

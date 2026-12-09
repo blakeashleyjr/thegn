@@ -1,2616 +1,6 @@
 {
   "$comment": "thegn control API v1 wire contract — generated; regenerate with THEGN_UPDATE_SNAPSHOTS=1 cargo test -p thegn-svc --test control_schema",
-  "definitions": {
-    "AgentLaunch": {
-      "description": "Launch a configured agent in a worktree.\n\nThe point of this type is that a supervisor should say *what it wants*, not reconstruct how thegn launches things. Given an `[[agents]]` name it gets the worktree's sandbox, the bundle/identity environment, the provider credential directory (`CLAUDE_CONFIG_DIR` and friends), the resource cap, and the `worktrees.agent` binding — all the machinery an interactive pane already goes through, none of which a raw `argv` can reach.",
-      "properties": {
-        "agent": {
-          "description": "An `[[agents]]`/`[[tools]]` name, or — when no entry is named that — a provider id from thegn's provider registry (`claude`, `codex`), so a supervisor need not know the operator's entry names. Anything else is an error rather than a guess.",
-          "type": "string"
-        },
-        "backend": {
-          "description": "Name of one configured backend on the selected agent role. When absent, the role's first backend with known usage headroom is selected by the caller; old clients leave this unset and keep the role's primary launch.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "bind_worktree": {
-          "default": false,
-          "description": "Record this agent as the worktree's own (`worktrees.agent`), so resurrection relaunches it and the sidebar attributes its activity.",
-          "type": "boolean"
-        },
-        "continue_last": {
-          "default": false,
-          "description": "Continue the harness's own most recent session in the worktree — the id-free relaunch form the transport-retry observer uses (THE-86). Resolved through [`thegn_core::harness::Harness::continue_command`]; a harness without a continue form refuses, exactly like an unsupported `resume`. Wire-additive with a `false` default: older clients are unaffected.",
-          "type": "boolean"
-        },
-        "fork": {
-          "default": false,
-          "description": "Ask the selected harness to create a native child session rather than resume the source in place. The daemon validates and resolves this operation through the harness seam.",
-          "type": "boolean"
-        },
-        "headless": {
-          "default": null,
-          "description": "Run headlessly (`claude -p …`) rather than as an interactive TUI. Defaults to headless exactly when a prompt is given.",
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "native_session_id": {
-          "description": "Native session id passed to the harness fork operation. It is kept separate from `resume` so a fork cannot silently become an in-place resume when the two launch forms are composed.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "permissions": {
-          "description": "Per-launch permission grants over the agent entry's configured grants. Claude only; by default this can narrow the configured grants, while `widen_permissions` permits a wider launch-specific set.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "prompt": {
-          "default": "",
-          "description": "The task to seed the first turn with. Empty ⇒ launch interactively.",
-          "type": "string"
-        },
-        "resume": {
-          "description": "Resume a prior harness session by id instead of launching cold. The id is untrusted input (it crosses MCP/HTTP/CLI): it is validated against the harness's discovered-id shape and refused if it fails, never interpolated raw. A harness without resume support, or an empty id, launches normally. See [`thegn_core::harness`].",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "stage": {
-          "description": "A `[[pipeline.stages]]` name whose `model` / `env` / `permissions` overrides are layered over the agent entry for this launch — how one entry runs a cheap tier for coders and a strong one for reviewers. Unknown stage ⇒ error. See `thegn_core::agent_task::effective_agent`.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "widen_permissions": {
-          "default": false,
-          "description": "Allow `permissions` to widen the configured grants for this launch.",
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "agent"
-      ],
-      "type": "object"
-    },
-    "AgentSessionsQuery": {
-      "properties": {
-        "harness": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "worktree": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    },
-    "AttachKind": {
-      "description": "How a client attaches. `Observer` never resizes the PTY and never holds the relay lease open (read-mostly thin clients); `Interactive` is the compositor/CLI case — last interactive writer wins resizes.",
-      "enum": [
-        "interactive",
-        "observer"
-      ],
-      "type": "string"
-    },
-    "AttachQuery": {
-      "properties": {
-        "client_id": {
-          "type": "string"
-        },
-        "cols": {
-          "format": "uint16",
-          "minimum": 0.0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "history": {
-          "default": true,
-          "description": "Include the scrollback history tail in the warm-attach snapshot. Defaults to true (a fresh client emulator wants the context); reconnect paths pass `false` so the tail isn't duplicated into scrollback the client already holds.",
-          "type": "boolean"
-        },
-        "observer": {
-          "default": false,
-          "type": "boolean"
-        },
-        "rows": {
-          "format": "uint16",
-          "minimum": 0.0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "client_id"
-      ],
-      "type": "object"
-    },
-    "AutomationOrigin": {
-      "description": "Wire-safe automation ancestry shared by generated sessions and notes.",
-      "properties": {
-        "root_event_id": {
-          "type": "string"
-        },
-        "rule_id": {
-          "type": "string"
-        },
-        "run_id": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "root_event_id",
-        "rule_id",
-        "run_id"
-      ],
-      "type": "object"
-    },
-    "AutomationRuleInfo": {
-      "description": "One trusted automation rule projected for control clients.",
-      "properties": {
-        "action": {
-          "type": "string"
-        },
-        "enabled": {
-          "type": "boolean"
-        },
-        "event": {
-          "type": "string"
-        },
-        "inert_reason": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "name": {
-          "type": "string"
-        },
-        "recent_outcome": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "trusted_layer": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "action",
-        "enabled",
-        "event",
-        "name",
-        "trusted_layer"
-      ],
-      "type": "object"
-    },
-    "AutomationTestReply": {
-      "properties": {
-        "decisions": true,
-        "executed": {
-          "type": "boolean"
-        },
-        "rule": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "decisions",
-        "executed",
-        "rule"
-      ],
-      "type": "object"
-    },
-    "AutomationTestRequest": {
-      "description": "Pure `automations.test` input. `event` is decoded as the core normalized event by the implementation so the transport schema stays substrate-free.",
-      "properties": {
-        "at": {
-          "default": null,
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "event": true,
-        "rule": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "event",
-        "rule"
-      ],
-      "type": "object"
-    },
-    "BridgeCounts": {
-      "properties": {
-        "calls": {
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "cancelled": {
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "closed_wakeups": {
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "late_replies": {
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "malformed": {
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "timed_out": {
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "calls",
-        "cancelled",
-        "closed_wakeups",
-        "late_replies",
-        "malformed",
-        "timed_out"
-      ],
-      "type": "object"
-    },
-    "Busy": {
-      "description": "Free/busy transparency.",
-      "enum": [
-        "busy",
-        "free"
-      ],
-      "type": "string"
-    },
-    "CalEvent": {
-      "description": "One calendar event, as cached and as sent over the plugin wire.\n\n**This struct is the plugin API.** Every field but the four essentials is `#[serde(default)]`, so a plugin emitting only `{uid, title, start, end}` works, and adding a field later breaks no existing plugin. Deliberately no `deny_unknown_fields` — unknown keys are ignored so a *newer* plugin can talk to an older thegn, and [`CalEvent::extra`] carries anything a provider wants to round-trip explicitly.",
-      "properties": {
-        "busy": {
-          "$ref": "#/definitions/Busy",
-          "default": "busy"
-        },
-        "calendar": {
-          "default": "",
-          "description": "Which calendar within the account (a CalDAV collection, an ICS `X-WR-CALNAME`), for display and filtering.",
-          "type": "string"
-        },
-        "category": {
-          "default": "",
-          "type": "string"
-        },
-        "color": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/Hue"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "A *semantic* hue, never RGB — the host resolves it against the active theme, following the `StyleRole` precedent in [`crate::plugin_api`]."
-        },
-        "description": {
-          "default": "",
-          "type": "string"
-        },
-        "end": {
-          "$ref": "#/definitions/EventTime"
-        },
-        "etag": {
-          "default": "",
-          "description": "Provider validator for conditional fetches (an ICS `ETag`).",
-          "type": "string"
-        },
-        "extra": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "default": {},
-          "description": "Provider passthrough. Explicit, so round-tripping unknown data is a deliberate act rather than an accident of the serde config.",
-          "type": "object"
-        },
-        "location": {
-          "default": "",
-          "type": "string"
-        },
-        "organizer": {
-          "default": "",
-          "type": "string"
-        },
-        "recurrence": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/Recurrence"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "The repeat rule, if any. Parsed in full — including `BY*` parts the expander may not act on — so a rule round-trips losslessly."
-        },
-        "recurrence_id": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/EventTime"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "RFC 5545 `RECURRENCE-ID`: which generated occurrence of the series this component overrides."
-        },
-        "reminders": {
-          "default": [],
-          "items": {
-            "format": "uint32",
-            "minimum": 0.0,
-            "type": "integer"
-          },
-          "type": "array"
-        },
-        "source": {
-          "default": "",
-          "type": "string"
-        },
-        "start": {
-          "$ref": "#/definitions/EventTime"
-        },
-        "status": {
-          "$ref": "#/definitions/EventStatus",
-          "default": "confirmed"
-        },
-        "title": {
-          "type": "string"
-        },
-        "uid": {
-          "description": "The provider's native UID. Unique within a source, not globally.",
-          "type": "string"
-        },
-        "updated_at_ms": {
-          "default": 0,
-          "format": "int64",
-          "type": "integer"
-        },
-        "url": {
-          "default": "",
-          "type": "string"
-        }
-      },
-      "required": [
-        "end",
-        "start",
-        "title",
-        "uid"
-      ],
-      "type": "object"
-    },
-    "CalendarIngestBody": {
-      "description": "The ingest body: the same `CalEvent` shape a `command` plugin emits, so one contract serves both a polled plugin and a pushing daemon.",
-      "properties": {
-        "events": {
-          "items": {
-            "$ref": "#/definitions/CalEvent"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "events"
-      ],
-      "type": "object"
-    },
-    "CalendarQuery": {
-      "description": "`?from=2026-08-01&to=2026-08-31` — inclusive ISO dates.",
-      "properties": {
-        "from": {
-          "type": "string"
-        },
-        "to": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "from",
-        "to"
-      ],
-      "type": "object"
-    },
-    "CiLogsReply": {
-      "description": "One cache-first CI log projection. Entries contain only the bounded, redacted cache shape; the response metadata makes a provider fill explicit.",
-      "properties": {
-        "fetched_at": {
-          "format": "int64",
-          "type": "integer"
-        },
-        "job_id": {
-          "type": "string"
-        },
-        "logs": {
-          "items": true,
-          "type": "array"
-        },
-        "redacted": {
-          "type": "boolean"
-        },
-        "redaction_changed": {
-          "default": null,
-          "description": "Whether the redactor changed the served entry text: Some(true) when redactor output is present, Some(false) when it found nothing to change, null for a row cached before schema v103. Metadata only, not proof that every secret shape was recognised.",
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "run_id": {
-          "type": "string"
-        },
-        "source": {
-          "type": "string"
-        },
-        "truncated": {
-          "type": "boolean"
-        },
-        "warnings": {
-          "description": "Provider-fill problems with the run detail (unavailable, incomplete job list, unlisted job); empty on cache hits.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "worktree": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "fetched_at",
-        "job_id",
-        "logs",
-        "redacted",
-        "run_id",
-        "source",
-        "truncated",
-        "worktree"
-      ],
-      "type": "object"
-    },
-    "CiRunsReply": {
-      "description": "Cached CI run history projected through the control plane. `runs` is kept as JSON because the provider-neutral CI model intentionally belongs to `thegn-core` without a control-wire schema dependency; the response still carries its source (`cache`, `provider`, or `stale-cache`) and timestamp explicitly.",
-      "properties": {
-        "discarded_rows": {
-          "default": 0,
-          "description": "Malformed rows discarded from provider output or cached values.",
-          "format": "uint",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "fetched_at": {
-          "format": "int64",
-          "type": "integer"
-        },
-        "runs": true,
-        "source": {
-          "type": "string"
-        },
-        "stale_reason": {
-          "description": "Why a cached list was served after a failed or incomplete provider read (`source == \"stale-cache\"`).",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "worktree": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "fetched_at",
-        "runs",
-        "source",
-        "worktree"
-      ],
-      "type": "object"
-    },
-    "CommentBody": {
-      "properties": {
-        "body": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "body"
-      ],
-      "type": "object"
-    },
-    "CommitBody": {
-      "properties": {
-        "message": {
-          "type": "string"
-        },
-        "worktree": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "message",
-        "worktree"
-      ],
-      "type": "object"
-    },
-    "ControlErrorCode": {
-      "description": "The closed set of machine-readable control-plane error identifiers.",
-      "enum": [
-        "not_found",
-        "no_scope",
-        "conflict",
-        "unimplemented",
-        "internal",
-        "unauthorized",
-        "bad_request",
-        "failed_precondition",
-        "resource_exhausted",
-        "unavailable"
-      ],
-      "type": "string"
-    },
-    "DetachBody": {
-      "properties": {
-        "client_id": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "client_id"
-      ],
-      "type": "object"
-    },
-    "DispatchLeadReq": {
-      "description": "A Lead-lease proof presented with a pipeline mutation (THE-208). Optional on the wire; absent means no proof, so a lease-bound row is refused.",
-      "properties": {
-        "lease": {
-          "type": "string"
-        },
-        "lease_gen": {
-          "description": "The generation returned by `thegn dispatch lease acquire`; when present the proof is fenced.",
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "owner": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "lease",
-        "owner"
-      ],
-      "type": "object"
-    },
-    "DispatchPutReq": {
-      "description": "The `dispatches.put` verb payload (THE-57): one row appended to the roster.\n\nThe four pipeline fields (v56) are optional and default-absent, so a caller written against the three-string version keeps working unchanged. `put` carries them all: the roster gains columns, not verbs — there is deliberately no `dispatches.update`, because a mutable stage field invites thegn to become the thing that advances it.",
-      "properties": {
-        "agent_name": {
-          "type": "string"
-        },
-        "artifact_path": {
-          "default": null,
-          "description": "Path to the handoff artifact committed in the worktree. A pointer, never the payload.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "issue_id": {
-          "type": "string"
-        },
-        "lead": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/DispatchLeadReq"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "parent_id": {
-          "default": null,
-          "description": "The roster row this one was chunked out of (architect → coder fan-out).",
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "session_id": {
-          "default": null,
-          "description": "The daemon session running this dispatch — the row's identity for pane-exit attribution when several stages share one worktree.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "stage": {
-          "default": null,
-          "description": "Which `[[pipeline.stages]]` step this row is. Stored and grouped by; never advanced by thegn.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "worktree_path": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "agent_name",
-        "issue_id",
-        "worktree_path"
-      ],
-      "type": "object"
-    },
-    "DispatchStatusBody": {
-      "properties": {
-        "lead": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/DispatchLeadReq"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "status": {
-          "description": "A member of the closed dispatch-status set (snake_case).",
-          "type": "string"
-        }
-      },
-      "required": [
-        "status"
-      ],
-      "type": "object"
-    },
-    "DispatchesQuery": {
-      "description": "Query params for `dispatches.list`: `limit` rows per page (default 2048, 1..=4096) and `before`, the last row id of the previous page.",
-      "properties": {
-        "before": {
-          "default": null,
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "limit": {
-          "default": null,
-          "format": "uint",
-          "minimum": 0.0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    },
-    "EditorOpenRequest": {
-      "additionalProperties": false,
-      "description": "A safe editor-handoff request (`editor.open`).\n\nThe caller selects only a worktree and an optional relative file location; provider choice, executable argv and environment stay local to the owning compositor. [`EditorOpenRequest::target`] applies the core target policy at every transport boundary before the request reaches [`ControlApi`].",
-      "properties": {
-        "col": {
-          "description": "1-based column number; requires `path` and `line`.",
-          "format": "uint",
-          "minimum": 0.0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "line": {
-          "description": "1-based line number; requires `path`.",
-          "format": "uint",
-          "minimum": 0.0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "path": {
-          "description": "File path relative to `worktree`; omitted to open the project itself.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "worktree": {
-          "description": "Absolute worktree path on the daemon/compositor host.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "worktree"
-      ],
-      "type": "object"
-    },
-    "ErrorBody": {
-      "description": "The additive HTTP error envelope. `error` retains the existing human message; `code` is stable for machine-readable branching.",
-      "properties": {
-        "code": {
-          "$ref": "#/definitions/ControlErrorCode"
-        },
-        "error": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "code",
-        "error"
-      ],
-      "type": "object"
-    },
-    "EventStatus": {
-      "description": "RFC 5545 participation status. Calendar views and consumers apply [`event_status_policy`]; keeping the status also preserves the source data in the cache.",
-      "enum": [
-        "confirmed",
-        "tentative",
-        "cancelled"
-      ],
-      "type": "string"
-    },
-    "EventTime": {
-      "description": "When an event happens.\n\nThree-valued deliberately — collapsing these into one timestamp is *the* classic calendar bug:\n\n- [`EventTime::Date`] is a floating calendar date with no time and no zone (an all-day event; \"Christmas\" is Dec 25 everywhere, not an instant). - [`EventTime::Zoned`] is a wall-clock time in a named zone. This is what recurring events store, so that a weekly 09:00 stays 09:00 across a DST boundary rather than drifting to 08:00 or 10:00. - [`EventTime::Instant`] is a fixed point on the timeline, for providers that hand back an absolute timestamp.",
-      "oneOf": [
-        {
-          "description": "`date` is an ISO 8601 calendar date (`2026-12-25`).",
-          "properties": {
-            "date": {
-              "type": "string"
-            },
-            "kind": {
-              "enum": [
-                "date"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "date",
-            "kind"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "`local` is an ISO 8601 date-time with no offset (`2026-12-25T09:00:00`).",
-          "properties": {
-            "kind": {
-              "enum": [
-                "zoned"
-              ],
-              "type": "string"
-            },
-            "local": {
-              "type": "string"
-            },
-            "zone": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "local",
-            "zone"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "`at` is an RFC 3339 timestamp (`2026-12-25T14:00:00Z`).",
-          "properties": {
-            "at": {
-              "type": "string"
-            },
-            "kind": {
-              "enum": [
-                "instant"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "at",
-            "kind"
-          ],
-          "type": "object"
-        }
-      ]
-    },
-    "EventsQuery": {
-      "description": "The broadcast event feed over WebSocket: one binary message per encoded [`EventFrame`]. Read scope.",
-      "properties": {
-        "kinds": {
-          "description": "Comma-separated [`thegn_core::control_wire::OBSERVER_KINDS`].",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "session": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "signal_lag": {
-          "description": "`1`, `true`, `0`, or `false`; omitted means false.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    },
-    "FeedFilter": {
-      "description": "Per-connection narrowing options for the control event feed.\n\nAn absent `kinds` or `session` field means no narrowing. The transport adapters parse their query/request representation through [`Self::parse`] or [`Self::from_parts`] before creating a subscription.",
-      "properties": {
-        "kinds": {
-          "description": "A subset of [`OBSERVER_KINDS`]. `None` means every observer kind.",
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "session": {
-          "description": "Limit session-keyed frames to this session. Unkeyed frames still pass.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "signal_lag": {
-          "default": false,
-          "description": "Emit [`EventFrame::Lagged`] when the bounded broadcast reports loss.",
-          "type": "boolean"
-        }
-      },
-      "type": "object"
-    },
-    "FolderAssignReq": {
-      "additionalProperties": false,
-      "description": "Assign or clear a worktree's repo-local sidebar folder (`folders.assign`). A name is resolved within the worktree's own repository. Clearing is always explicit (`clear: true`) and never deletes the folder; supplying neither or both of `folder` / `clear` is an invalid argument, so a malformed request can never silently unfile a worktree.",
-      "properties": {
-        "clear": {
-          "default": false,
-          "description": "`true` to unfile the worktree (the folder itself is kept). Mutually exclusive with `folder`.",
-          "type": "boolean"
-        },
-        "folder": {
-          "default": null,
-          "description": "Folder name to assign. Mutually exclusive with `clear`.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "worktree": {
-          "description": "Absolute path to a Git worktree.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "worktree"
-      ],
-      "type": "object"
-    },
-    "ForkSpec": {
-      "description": "Intent for creating a new session from a live daemon or recorded harness session. `harness` discriminates the source: absent means `session` is a live daemon id; present means it is a native id discovered from `agent.sessions`. No process recipe, environment, prompt, or transcript data crosses the control boundary.",
-      "properties": {
-        "adopt": {
-          "default": false,
-          "description": "Ask a connected compositor to adopt the child.",
-          "type": "boolean"
-        },
-        "agent": {
-          "description": "Configured agent name used to resolve the child launch context.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "cwd": {
-          "description": "Optional child working-directory override.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "harness": {
-          "description": "Harness id for a recorded native session source.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "scrollback": {
-          "default": false,
-          "description": "Request a bounded plain-text scrollback handoff file.",
-          "type": "boolean"
-        },
-        "session": {
-          "description": "Live daemon id, or native harness id when `harness` is set.",
-          "type": "string"
-        },
-        "tab": {
-          "default": false,
-          "description": "Adopt the child in a new tab instead of beside the source.",
-          "type": "boolean"
-        },
-        "worktree": {
-          "description": "Optional child worktree override.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "session"
-      ],
-      "type": "object"
-    },
-    "GitFileStatus": {
-      "description": "One changed file in a worktree (the mobile stage/commit contract).",
-      "properties": {
-        "code": {
-          "description": "Porcelain-style two-letter code (`\"M \"`, `\" M\"`, `\"??\"`, …).",
-          "type": "string"
-        },
-        "path": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "code",
-        "path"
-      ],
-      "type": "object"
-    },
-    "Hue": {
-      "description": "The eight semantic hues, addressable by name. Chrome code uses these for status/identity coloring instead of hardcoding RGB.\n\nSerde'd as the lowercase name (`\"teal\"`), so a cached calendar event or a plugin payload names a *role* the active theme resolves — never an RGB value, which would ignore the user's palette and break light mode.",
-      "enum": [
-        "teal",
-        "magenta",
-        "purple",
-        "green",
-        "amber",
-        "red",
-        "blue",
-        "orange"
-      ],
-      "type": "string"
-    },
-    "InputBody": {
-      "properties": {
-        "b64": {
-          "description": "Raw bytes, base64. Exactly one of `b64`/`text` must be present.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "enter": {
-          "default": false,
-          "description": "Append a carriage return (send-and-run).",
-          "type": "boolean"
-        },
-        "text": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    },
-    "IssueBody": {
-      "properties": {
-        "label": {
-          "default": "",
-          "type": "string"
-        },
-        "scope": {
-          "default": "read",
-          "type": "string"
-        },
-        "ttl_secs": {
-          "description": "Code lifetime; `None` ⇒ 15 minutes.",
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    },
-    "IssueRepoQuery": {
-      "additionalProperties": false,
-      "description": "Repo and account context, for `issues.get` / `update` / `comment` — they take no status/limit/project/query filters, so those must not even parse.",
-      "properties": {
-        "account": {
-          "default": null,
-          "description": "Configured tracker account that owns the issue (`[[issues.issue_accounts]]` `name`); routes the call to exactly that account.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "repo": {
-          "default": null,
-          "description": "Filesystem path on the daemon host used to apply a repo's `[issues]` overlay.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    },
-    "IssuesQuery": {
-      "additionalProperties": false,
-      "description": "Query params for `issues.list` — a subset of `IssueFilter` a supervisor filters a batch by, plus optional repo context. Statuses is a comma-separated list of the snake_case status ids (`todo,in_progress`), or `open` for backlog, todo, and in-progress issues. Unknown query parameters and status names are rejected. `repo`, when present, applies that repository's `[issues]` overlay (a filesystem path on the daemon host).",
-      "properties": {
-        "limit": {
-          "default": null,
-          "format": "uint",
-          "minimum": 0.0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "project": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "query": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "repo": {
-          "default": null,
-          "description": "Filesystem path on the daemon host used to apply a repo's `[issues]` overlay.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "status": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    },
-    "LayoutBinding": {
-      "additionalProperties": false,
-      "properties": {
-        "epoch": {
-          "type": "string"
-        },
-        "owner": {
-          "type": "string"
-        },
-        "session_id": {
-          "type": "string"
-        },
-        "workspace": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "epoch",
-        "owner",
-        "session_id",
-        "workspace"
-      ],
-      "type": "object"
-    },
-    "LayoutSnapshot": {
-      "additionalProperties": false,
-      "properties": {
-        "binding": {
-          "$ref": "#/definitions/LayoutBinding"
-        },
-        "panes": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "sequence": {
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "binding",
-        "panes",
-        "sequence"
-      ],
-      "type": "object"
-    },
-    "LayoutUpdate": {
-      "additionalProperties": false,
-      "properties": {
-        "expected_epoch": {
-          "type": "string"
-        },
-        "expected_sequence": {
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "panes": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "session_id": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "expected_epoch",
-        "expected_sequence",
-        "panes",
-        "session_id"
-      ],
-      "type": "object"
-    },
-    "MergeBody": {
-      "description": "POST body for the merge add/clear verbs — scoped to one worktree's repo.",
-      "properties": {
-        "worktree": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "worktree"
-      ],
-      "type": "object"
-    },
-    "OpenSpec": {
-      "description": "What to run when opening a fresh session.\n\n`Default` exists so callers can spread `..Default::default()` and pick up new optional fields without a construction-site sweep — the three added for agent launch cost exactly that sweep, and there will be more.",
-      "properties": {
-        "adopt": {
-          "default": false,
-          "description": "Also file an `adopt_session` intent, so a running compositor grafts this session into a real pane instead of leaving it headless.",
-          "type": "boolean"
-        },
-        "agent": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AgentLaunch"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Launch a configured agent instead of a raw `argv`.\n\nWith this set the daemon resolves the command, the sandbox and the environment itself — the same composition an interactive pane gets — so a caller does not have to know how to build any of it. `argv` is then ignored and may be empty."
-        },
-        "already_capped": {
-          "default": false,
-          "description": "The caller already CPU-capped `argv`.\n\nThe compositor does: it wraps via `sandbox::enter_argv` before building this spec, so the daemon must not wrap a second time. Everyone else leaves this `false` and gets the cap applied for them.",
-          "type": "boolean"
-        },
-        "argv": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "automation_origin": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AutomationOrigin"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Automation ancestry for sessions opened by a rule. Daemons preserve this on activity/exit facts so generated sessions cannot re-trigger their own rule chain."
-        },
-        "cols": {
-          "format": "uint16",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "cwd": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "env": {
-          "default": [],
-          "items": {
-            "items": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "string"
-              }
-            ],
-            "maxItems": 2,
-            "minItems": 2,
-            "type": "array"
-          },
-          "type": "array"
-        },
-        "rows": {
-          "format": "uint16",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "worktree": {
-          "default": null,
-          "description": "Worktree this session belongs to (listing/grouping hint).",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "argv",
-        "cols",
-        "rows"
-      ],
-      "type": "object"
-    },
-    "OpenWorktreeBody": {
-      "properties": {
-        "branch": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "repo": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "repo"
-      ],
-      "type": "object"
-    },
-    "PairBody": {
-      "properties": {
-        "code": {
-          "type": "string"
-        },
-        "label": {
-          "default": "",
-          "type": "string"
-        }
-      },
-      "required": [
-        "code"
-      ],
-      "type": "object"
-    },
-    "PluginStatusRow": {
-      "properties": {
-        "bridge": {
-          "$ref": "#/definitions/BridgeCounts"
-        },
-        "coalesced": {
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "in_flight": {
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "lost": {
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "plugin": {
-          "type": "string"
-        },
-        "queue_drops": {
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "rejected": {
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "sched_overloaded": {
-          "default": 0,
-          "description": "Scheduler ticks deferred to the next interval because the global one-shot in-flight cap was reached.",
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "sched_skipped": {
-          "default": 0,
-          "description": "Scheduler ticks skipped because the plugin's previous one-shot run was still in flight. Absent in snapshots written before the field existed.",
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "timed_out": {
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "bridge",
-        "coalesced",
-        "in_flight",
-        "lost",
-        "plugin",
-        "queue_drops",
-        "rejected",
-        "timed_out"
-      ],
-      "type": "object"
-    },
-    "PluginsStatusReply": {
-      "description": "The `plugins.status` payload.",
-      "properties": {
-        "live": {
-          "description": "The process that wrote it (`pid`) is still running.",
-          "type": "boolean"
-        },
-        "pid": {
-          "default": null,
-          "format": "uint32",
-          "minimum": 0.0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "published": {
-          "description": "A valid snapshot file was found.",
-          "type": "boolean"
-        },
-        "published_at_ms": {
-          "default": null,
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "rows": {
-          "default": [],
-          "items": {
-            "$ref": "#/definitions/PluginStatusRow"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "live",
-        "published"
-      ],
-      "type": "object"
-    },
-    "PrStatusRow": {
-      "description": "One worktree's cached PR facts (the `pr.status` verb). Projected from the daemon's `pr_cache` table — a TTL'd read-through cache of the forge's answer, so `fetched_at` tells the client how stale the row is (the forge itself stays the source of truth).",
-      "properties": {
-        "branch": {
-          "description": "The PR's head branch.",
-          "type": "string"
-        },
-        "fetched_at": {
-          "description": "Unix seconds the cache row was fetched at.",
-          "format": "int64",
-          "type": "integer"
-        },
-        "is_draft": {
-          "default": false,
-          "type": "boolean"
-        },
-        "number": {
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "state": {
-          "description": "Forge state word: `OPEN` | `CLOSED` | `MERGED`.",
-          "type": "string"
-        },
-        "title": {
-          "type": "string"
-        },
-        "url": {
-          "type": "string"
-        },
-        "worktree": {
-          "description": "Absolute worktree path the PR is cached for.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "branch",
-        "fetched_at",
-        "number",
-        "state",
-        "title",
-        "url",
-        "worktree"
-      ],
-      "type": "object"
-    },
-    "PreviewFetchReply": {
-      "description": "The bounded, JSON-safe result of [`PreviewFetchRequest`].",
-      "properties": {
-        "body": {
-          "description": "Lossy UTF-8 rendering of at most `[preview] max_body_bytes` bytes.",
-          "type": "string"
-        },
-        "console_errors": {
-          "default": [],
-          "description": "Bounded, redacted error-shaped lines from the associated dev-server pane.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "content_type": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "diagnostics_source": {
-          "description": "`dev-server-pane` when those diagnostics were available, otherwise `unavailable`.",
-          "type": "string"
-        },
-        "status": {
-          "description": "Origin server HTTP status, preserved as data (including non-2xx).",
-          "format": "uint16",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "truncated": {
-          "type": "boolean"
-        },
-        "url": {
-          "description": "Final URL after validated redirects.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "body",
-        "diagnostics_source",
-        "status",
-        "truncated",
-        "url"
-      ],
-      "type": "object"
-    },
-    "PreviewFetchRequest": {
-      "description": "A bounded, credential-free preview fetch request.",
-      "properties": {
-        "include_console": {
-          "default": false,
-          "description": "Include bounded, redacted dev-server pane error lines. This is not a browser JavaScript-console claim.",
-          "type": "boolean"
-        },
-        "url": {
-          "description": "Absolute `http`/`https` URL. The host applies its loopback policy before connecting and again after every redirect.",
-          "type": "string"
-        },
-        "worktree": {
-          "description": "Optional worktree identity used only to select pane diagnostics.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "url"
-      ],
-      "type": "object"
-    },
-    "PushedNote": {
-      "description": "The `notify.push` verb payload — a desktop-notification-shaped note pushed into the tray over the API (the wire mirror of `thegn notify push`).",
-      "properties": {
-        "automation_origin": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AutomationOrigin"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Automation ancestry for loop prevention; absent for human/API pushes."
-        },
-        "body": {
-          "default": "",
-          "description": "Longer detail, appended to the inbox message when non-empty.",
-          "type": "string"
-        },
-        "source": {
-          "default": null,
-          "description": "Opaque source reference stored on the row; defaults to `\"api\"`.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "title": {
-          "description": "Short summary line (the inbox message when `body` is empty).",
-          "type": "string"
-        },
-        "urgency": {
-          "default": null,
-          "description": "`\"alert\"`/`\"critical\"` raise the red-flag priority; anything else (or absent) lands at the normal notice tier.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "title"
-      ],
-      "type": "object"
-    },
-    "RRule": {
-      "description": "RFC 5545 RRULE value, e.g. `FREQ=WEEKLY;BYDAY=MO`",
-      "type": "string"
-    },
-    "RecordSpec": {
-      "description": "The `sessions.record` request: what to do with a session's recording. The daemon owns the file, so a start returns the path but the caller never receives contents over the wire.",
-      "oneOf": [
-        {
-          "description": "Begin recording this session's PTY output to a fresh `.cast` file.",
-          "properties": {
-            "op": {
-              "enum": [
-                "start"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "op"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Stop and finalize the current recording.",
-          "properties": {
-            "op": {
-              "enum": [
-                "stop"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "op"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Report the recording state without changing it.",
-          "properties": {
-            "op": {
-              "enum": [
-                "status"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "op"
-          ],
-          "type": "object"
-        }
-      ]
-    },
-    "RecordStatus": {
-      "description": "The `sessions.record` response: the recording state after the operation.",
-      "properties": {
-        "bytes": {
-          "description": "Bytes written to the cast file so far.",
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "capped": {
-          "description": "Set when the recording stopped because it reached `[recording] max_bytes` (the file is finalized and valid; the session was unaffected).",
-          "type": "boolean"
-        },
-        "dropped_bytes": {
-          "default": 0,
-          "description": "PTY output bytes dropped under recording overload. Each gap has an `m` marker in the cast; non-zero means the file is valid but incomplete.",
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "path": {
-          "description": "The on-disk path of the (active or just-finalized) `.cast` file, if any. A path is a locator for audit — the contents are never returned.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "recording": {
-          "description": "Whether a recording is currently active.",
-          "type": "boolean"
-        },
-        "stopping": {
-          "default": false,
-          "description": "Admission is closed and the worker has not reported completion; the file is not yet final.",
-          "type": "boolean"
-        },
-        "truncated": {
-          "description": "`Some(reason)` when the recording could NOT be finalized cleanly (the final write or flush failed — a full disk, a quota). The `.cast` at `path` is short of the session's last output, so a client must report it as truncated rather than saved. `None` on every healthy path.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "bytes",
-        "capped",
-        "recording"
-      ],
-      "type": "object"
-    },
-    "Recurrence": {
-      "description": "The full recurrence description attached to an event.",
-      "properties": {
-        "exdates": {
-          "default": [],
-          "description": "Dates to exclude. Matched on the *local* recurrence-id, per RFC 5545.",
-          "items": {
-            "$ref": "#/definitions/EventTime"
-          },
-          "type": "array"
-        },
-        "rdates": {
-          "default": [],
-          "description": "Extra dates to include beyond the rules.",
-          "items": {
-            "$ref": "#/definitions/EventTime"
-          },
-          "type": "array"
-        },
-        "rules": {
-          "default": [],
-          "items": {
-            "$ref": "#/definitions/RRule"
-          },
-          "type": "array"
-        }
-      },
-      "type": "object"
-    },
-    "ResizeBody": {
-      "properties": {
-        "cols": {
-          "format": "uint16",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "rows": {
-          "format": "uint16",
-          "minimum": 0.0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "cols",
-        "rows"
-      ],
-      "type": "object"
-    },
-    "SandboxProfileQuery": {
-      "additionalProperties": false,
-      "description": "Query for `worktrees.sandbox_profile`: which worktree's pin to read. The path is matched exactly as registered (no canonicalization).",
-      "properties": {
-        "worktree": {
-          "description": "Absolute path of a registered worktree, exactly as registered.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "worktree"
-      ],
-      "type": "object"
-    },
-    "SandboxProfileReply": {
-      "description": "A worktree's pinned sandbox profile; `profile` is null when nothing is pinned (the configured policy applies).",
-      "properties": {
-        "profile": {
-          "description": "The pinned profile's wire name, or null when inheriting.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "worktree": {
-          "description": "The worktree path the pin belongs to.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "worktree"
-      ],
-      "type": "object"
-    },
-    "SandboxProfileSetReq": {
-      "additionalProperties": false,
-      "description": "Pin or clear a worktree's sandbox profile (`worktrees.sandbox_profile_set`). Clearing is always explicit (`clear: true`), and unknown keys are refused, so a misspelled `profile` can never silently clear a pin. The path is matched exactly as registered (no canonicalization).",
-      "properties": {
-        "clear": {
-          "default": false,
-          "description": "`true` to clear the pin (the configured policy applies again). Mutually exclusive with `profile`.",
-          "type": "boolean"
-        },
-        "profile": {
-          "default": null,
-          "description": "`standard` or `sealed`. Mutually exclusive with `clear`.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "worktree": {
-          "description": "Absolute path of a registered worktree, exactly as registered.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "worktree"
-      ],
-      "type": "object"
-    },
-    "SessionInfo": {
-      "description": "One daemon-owned session (= one PTY + emulator). The compositor's tab/pane layout stays client-side; the daemon's registry is flat.\n\n`Default` is for construction sites (mostly tests) that care about a few fields — see the note on [`OpenSpec`].",
-      "properties": {
-        "attached_clients": {
-          "format": "uint32",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "cols": {
-          "format": "uint16",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "created_at_ms": {
-          "format": "int64",
-          "type": "integer"
-        },
-        "cwd": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "error_active": {
-          "default": false,
-          "description": "Whether the live session currently has a harness-level error banner. This is included in session listings so a new event subscriber can bootstrap its cache before consuming activity deltas.",
-          "type": "boolean"
-        },
-        "exit_code": {
-          "description": "The finished child's exit code, when it exited and could be reaped.",
-          "format": "int32",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "exited_at_ms": {
-          "description": "Set when this row is a session that has **finished** and is still being held readable (see the daemon's tombstones). `None` means live.\n\nA supervisor polling its fleet needs \"which of my workers are done\" to be answerable in one call, and a worker that exited thirty seconds ago must not simply vanish from the roster — that is the same lost-result race the tombstones exist to close, one level up.",
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "final_state": {
-          "description": "The agent state this session held at the moment it finished (`blocked` · `working` · `done` · `idle`). `None` for a live session — ask `wait`, or read the `Activity` feed, for that.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "forked_from": {
-          "description": "Stable display form of the source session when this session was forked. This is lineage metadata only; no launch recipe is included.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "honoured": {
-          "description": "Security-relevant `OpenSpec` fields the daemon applied to this session's spawn (the open reply only). Empty, and so never serialised, until a field's owner fills it; see [`open_fields`].",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "id": {
-          "type": "string"
-        },
-        "last_output_unix_secs": {
-          "description": "Unix seconds when the session last produced PTY output. `None` when it has produced none yet, or when the daemon predates this field.",
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "lease_expires_at": {
-          "description": "Set while a relay lease is keeping this detached session warm.",
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "pid": {
-          "default": null,
-          "description": "The PTY child's pid on the daemon's host. A same-host compositor uses it for `/proc`-based cwd/foreground-command capture at persist time.",
-          "format": "uint32",
-          "minimum": 0.0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "program": {
-          "type": "string"
-        },
-        "recording": {
-          "description": "Set while (or just after) this session is being recorded as an asciicast: the on-disk path of the `.cast` file. The API returns the path so a client can audit and locate the recording — never its contents. `None` when nothing is being recorded.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "rows": {
-          "format": "uint16",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "worktree": {
-          "description": "Worktree hint (path) when the session was opened for one.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "attached_clients",
-        "cols",
-        "created_at_ms",
-        "id",
-        "program",
-        "rows"
-      ],
-      "type": "object"
-    },
-    "SessionRecord": {
-      "description": "One discovered session, as `agent.sessions` projects it. Assembled by the svc walker from a [`SessionLayout`] match plus a [`SessionSummary`] parse.",
-      "properties": {
-        "harness": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "mtime": {
-          "description": "Last-modified time, Unix seconds.",
-          "format": "int64",
-          "type": "integer"
-        },
-        "summary": {
-          "description": "A truncated one-line summary — never transcript bodies or credentials.",
-          "type": "string"
-        },
-        "unlinked": {
-          "default": false,
-          "description": "`true` when the session's worktree is not one thegn tracks (harness stores are host-wide; toktrack/codeg show the host-wide view is expected).",
-          "type": "boolean"
-        },
-        "worktree": {
-          "description": "The session's worktree/project, when known.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "harness",
-        "id",
-        "mtime",
-        "summary"
-      ],
-      "type": "object"
-    },
-    "SessionSearchHit": {
-      "description": "One bounded terminal-history search hit.",
-      "properties": {
-        "captured_at_ms": {
-          "description": "Unix milliseconds when the history line was captured.",
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "closed_at_ms": {
-          "description": "Unix milliseconds when the session exited, for a tombstone hit.",
-          "format": "uint64",
-          "minimum": 0.0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "line": {
-          "type": "string"
-        },
-        "pane": {
-          "description": "The daemon owns a PTY per session; its stable id is the pane identifier.",
-          "type": "string"
-        },
-        "session_id": {
-          "type": "string"
-        },
-        "worktree": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "line",
-        "pane",
-        "session_id"
-      ],
-      "type": "object"
-    },
-    "SessionSearchQuery": {
-      "additionalProperties": false,
-      "properties": {
-        "query": {
-          "type": "string"
-        },
-        "regex": {
-          "default": false,
-          "type": "boolean"
-        },
-        "scope": {
-          "default": "workspace",
-          "type": "string"
-        },
-        "worktree": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "query"
-      ],
-      "type": "object"
-    },
-    "SessionSearchReply": {
-      "description": "Search output is capped by both hit count and serialized byte size.",
-      "properties": {
-        "hits": {
-          "items": {
-            "$ref": "#/definitions/SessionSearchHit"
-          },
-          "type": "array"
-        },
-        "truncated": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "hits",
-        "truncated"
-      ],
-      "type": "object"
-    },
-    "SkillInfo": {
-      "description": "Metadata-only description of one embedded or configured skill. The control API never returns target paths and never exposes a seed operation.",
-      "properties": {
-        "description": {
-          "type": "string"
-        },
-        "gate": {
-          "type": "string"
-        },
-        "harnesses": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "name": {
-          "type": "string"
-        },
-        "source": {
-          "$ref": "#/definitions/SkillSource"
-        },
-        "when": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "description",
-        "gate",
-        "harnesses",
-        "name",
-        "source",
-        "when"
-      ],
-      "type": "object"
-    },
-    "SkillSource": {
-      "description": "Where a parsed skill came from. The origin is diagnostic metadata only and is never interpreted as a filesystem path by core.",
-      "oneOf": [
-        {
-          "properties": {
-            "kind": {
-              "enum": [
-                "embedded"
-              ],
-              "type": "string"
-            },
-            "origin": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "origin"
-          ],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": {
-              "enum": [
-                "user"
-              ],
-              "type": "string"
-            },
-            "origin": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "origin"
-          ],
-          "type": "object"
-        }
-      ]
-    },
-    "SkillsList": {
-      "description": "The bounded registry projection returned by `GET /v1/skills`.",
-      "properties": {
-        "diagnostics": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "skills": {
-          "items": {
-            "$ref": "#/definitions/SkillInfo"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "diagnostics",
-        "skills"
-      ],
-      "type": "object"
-    },
-    "SplitBody": {
-      "properties": {
-        "argv": {
-          "default": [],
-          "description": "Program for the new pane; a login shell when empty.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "cols": {
-          "default": 0,
-          "format": "uint16",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "cwd": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "dir": {
-          "$ref": "#/definitions/SplitDir",
-          "default": "right"
-        },
-        "env": {
-          "default": [],
-          "items": {
-            "items": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "string"
-              }
-            ],
-            "maxItems": 2,
-            "minItems": 2,
-            "type": "array"
-          },
-          "type": "array"
-        },
-        "rows": {
-          "default": 0,
-          "format": "uint16",
-          "minimum": 0.0,
-          "type": "integer"
-        }
-      },
-      "type": "object"
-    },
-    "SplitDir": {
-      "description": "Where a `split` places the new pane relative to the target session. Mirrors the compositor's `center::Dir`; the wire type lives here so `thegn-svc` does not depend on `thegn-host`.",
-      "oneOf": [
-        {
-          "description": "New pane to the right (vertical divider).",
-          "enum": [
-            "right"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "New pane below (horizontal divider).",
-          "enum": [
-            "down"
-          ],
-          "type": "string"
-        }
-      ]
-    },
-    "StageBody": {
-      "properties": {
-        "paths": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "worktree": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "paths",
-        "worktree"
-      ],
-      "type": "object"
-    },
-    "ToolRunRequest": {
-      "description": "Name-only configured-tool request. The daemon resolves the command, sandbox, environment, and resource limits from its trusted config.",
-      "properties": {
-        "automation_origin": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AutomationOrigin"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "name": {
-          "type": "string"
-        },
-        "worktree": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "name"
-      ],
-      "type": "object"
-    },
-    "WaitBody": {
-      "properties": {
-        "condition": {
-          "$ref": "#/definitions/WaitCondition"
-        },
-        "timeout_ms": {
-          "default": null,
-          "description": "Milliseconds before giving up (`matched=false`). Omit to wait forever.",
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "condition"
-      ],
-      "type": "object"
-    },
-    "WaitCondition": {
-      "description": "A condition for the agent-driving `wait` verb: block until a session reaches a state instead of polling it.\n\nThe activity-derived conditions (`Idle`/`Blocked`/`Done`) are the pane daemon's per-session observer of the activity FSM, projected through `thegn_core::attention::pane_agent_state`; `OutputMatches` scans the session's ANSI-stripped scrollback. **A session that has exited resolves every condition** as `exited` with its code rather than hanging or 404ing — nothing ever waits on a corpse (see the daemon's tombstones).",
-      "oneOf": [
-        {
-          "description": "The session's PTY child exited.",
-          "properties": {
-            "kind": {
-              "enum": [
-                "exited"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "The agent went idle after being active (finished a turn).",
-          "properties": {
-            "kind": {
-              "enum": [
-                "idle"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "The agent is blocked waiting on the user (asked for input).",
-          "properties": {
-            "kind": {
-              "enum": [
-                "blocked"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "The agent reported done.",
-          "properties": {
-            "kind": {
-              "enum": [
-                "done"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "The session's output matched this regex.",
-          "properties": {
-            "kind": {
-              "enum": [
-                "output_matches"
-              ],
-              "type": "string"
-            },
-            "regex": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "regex"
-          ],
-          "type": "object"
-        }
-      ]
-    },
-    "WaitOutcome": {
-      "description": "The result of a `wait`: `matched=false` means the timeout elapsed first.",
-      "properties": {
-        "condition": {
-          "description": "Which condition fired (or the one waited on, if timed out).",
-          "type": "string"
-        },
-        "exit_code": {
-          "description": "The PTY exit code, when the condition was `Exited`.",
-          "format": "int32",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "matched": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "condition",
-        "matched"
-      ],
-      "type": "object"
-    },
-    "WorktreeCreateReq": {
-      "description": "The `worktrees.create` verb payload (THE-57). Creates a worktree, optionally from a tracker issue — deriving the branch from the issue's provider hint and linking the issue to the new worktree — the headless twin of the `D` key's dispatch pipeline, sharing the same branch-derivation rule so the two cannot drift.",
-      "properties": {
-        "branch": {
-          "default": null,
-          "description": "Explicit branch name. Overrides issue-hint derivation when set.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "env_name": {
-          "default": null,
-          "description": "Optional `[env.<name>]` selection recorded on the created worktree.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "issue": {
-          "default": null,
-          "description": "Tracker issue id (`\"<provider>:<key>\"`). When given and `branch` is empty, the branch derives from the issue's `branch_hint` (naming fallback otherwise) and the issue is linked to the new worktree.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "repo": {
-          "default": null,
-          "description": "A path inside the repo to anchor to (any worktree of it). Empty ⇒ the daemon resolves the repo from its own cwd.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    },
-    "WorktreeInfo": {
-      "description": "One worktree registered with thegn (the `worktrees.list` capability). A wire type, not the DB row: clients see what they can act on, not sort keys and tab names.",
-      "properties": {
-        "branch": {
-          "type": "string"
-        },
-        "created_at": {
-          "description": "Unix seconds (the DB's `created_at`).",
-          "format": "int64",
-          "type": "integer"
-        },
-        "location": {
-          "default": "",
-          "description": "Remote-location descriptor (JSON) for a remote worktree; empty = local.",
-          "type": "string"
-        },
-        "path": {
-          "description": "Absolute path (the session `worktree` hint / `open_worktree` argument).",
-          "type": "string"
-        },
-        "repo_root": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "branch",
-        "created_at",
-        "path",
-        "repo_root"
-      ],
-      "type": "object"
-    },
-    "WorktreeQuery": {
-      "properties": {
-        "worktree": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "worktree"
-      ],
-      "type": "object"
-    },
-    "ZoneAssignReply": {
-      "description": "The resulting zone membership after an assignment.",
-      "properties": {
-        "repo": {
-          "type": "string"
-        },
-        "zone": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "repo"
-      ],
-      "type": "object"
-    },
-    "ZoneAssignReq": {
-      "additionalProperties": false,
-      "description": "Assign or clear a repository's zone. A possible policy widening is refused unless the normal picker has obtained explicit confirmation.",
-      "properties": {
-        "clear": {
-          "default": false,
-          "description": "Explicitly remove the repository's zone assignment.",
-          "type": "boolean"
-        },
-        "confirm_widen": {
-          "default": false,
-          "description": "Explicit confirmation for a change that may widen policy.",
-          "type": "boolean"
-        },
-        "repo": {
-          "description": "Absolute repository/worktree path; resolved to its main worktree.",
-          "type": "string"
-        },
-        "zone": {
-          "default": null,
-          "description": "Zone to assign. Mutually exclusive with `clear`.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "repo"
-      ],
-      "type": "object"
-    },
-    "ZoneListReply": {
-      "description": "Available zone choices and the selected repository's current membership.",
-      "properties": {
-        "current": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "zones": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "zones"
-      ],
-      "type": "object"
-    },
-    "ZoneListReq": {
-      "additionalProperties": false,
-      "description": "List configured zones, optionally including one repository's assignment.",
-      "properties": {
-        "repo": {
-          "default": null,
-          "description": "Absolute repository/worktree path whose membership should be returned.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    }
-  },
+  "version": "1",
   "routes": [
     {
       "cap": "me",
@@ -3024,158 +414,8 @@
     }
   ],
   "types": {
-    "AgentSessionsQuery": {
-      "$ref": "#/definitions/AgentSessionsQuery"
-    },
-    "AttachKind": {
-      "$ref": "#/definitions/AttachKind"
-    },
-    "AttachQuery": {
-      "$ref": "#/definitions/AttachQuery"
-    },
-    "AutomationOrigin": {
-      "$ref": "#/definitions/AutomationOrigin"
-    },
-    "AutomationRuleInfo": {
-      "$ref": "#/definitions/AutomationRuleInfo"
-    },
-    "AutomationTestReply": {
-      "$ref": "#/definitions/AutomationTestReply"
-    },
-    "AutomationTestRequest": {
-      "$ref": "#/definitions/AutomationTestRequest"
-    },
-    "CalendarIngestBody": {
-      "$ref": "#/definitions/CalendarIngestBody"
-    },
-    "CalendarQuery": {
-      "$ref": "#/definitions/CalendarQuery"
-    },
-    "CiLogsReply": {
-      "$ref": "#/definitions/CiLogsReply"
-    },
-    "CiRunsReply": {
-      "$ref": "#/definitions/CiRunsReply"
-    },
-    "CommentBody": {
-      "$ref": "#/definitions/CommentBody"
-    },
-    "CommitBody": {
-      "$ref": "#/definitions/CommitBody"
-    },
-    "DetachBody": {
-      "$ref": "#/definitions/DetachBody"
-    },
-    "DispatchPutReq": {
-      "$ref": "#/definitions/DispatchPutReq"
-    },
-    "DispatchStatusBody": {
-      "$ref": "#/definitions/DispatchStatusBody"
-    },
-    "DispatchesQuery": {
-      "$ref": "#/definitions/DispatchesQuery"
-    },
-    "EditorOpenRequest": {
-      "$ref": "#/definitions/EditorOpenRequest"
-    },
-    "ErrorBody": {
-      "$ref": "#/definitions/ErrorBody"
-    },
-    "EventsQuery": {
-      "$ref": "#/definitions/EventsQuery"
-    },
-    "FeedFilter": {
-      "$ref": "#/definitions/FeedFilter"
-    },
-    "FolderAssignReq": {
-      "$ref": "#/definitions/FolderAssignReq"
-    },
-    "ForkSpec": {
-      "$ref": "#/definitions/ForkSpec"
-    },
-    "GitFileStatus": {
-      "$ref": "#/definitions/GitFileStatus"
-    },
-    "InputBody": {
-      "$ref": "#/definitions/InputBody"
-    },
-    "IssueBody": {
-      "$ref": "#/definitions/IssueBody"
-    },
-    "IssueRepoQuery": {
-      "$ref": "#/definitions/IssueRepoQuery"
-    },
-    "IssuesQuery": {
-      "$ref": "#/definitions/IssuesQuery"
-    },
-    "LayoutSnapshot": {
-      "$ref": "#/definitions/LayoutSnapshot"
-    },
-    "LayoutUpdate": {
-      "$ref": "#/definitions/LayoutUpdate"
-    },
-    "MergeBody": {
-      "$ref": "#/definitions/MergeBody"
-    },
-    "OpenSpec": {
-      "$ref": "#/definitions/OpenSpec"
-    },
-    "OpenWorktreeBody": {
-      "$ref": "#/definitions/OpenWorktreeBody"
-    },
-    "PairBody": {
-      "$ref": "#/definitions/PairBody"
-    },
-    "PluginStatusRow": {
-      "$ref": "#/definitions/PluginStatusRow"
-    },
-    "PluginsStatusReply": {
-      "$ref": "#/definitions/PluginsStatusReply"
-    },
-    "PrStatusRow": {
-      "$ref": "#/definitions/PrStatusRow"
-    },
-    "PreviewFetchReply": {
-      "$ref": "#/definitions/PreviewFetchReply"
-    },
-    "PreviewFetchRequest": {
-      "$ref": "#/definitions/PreviewFetchRequest"
-    },
-    "PushedNote": {
-      "$ref": "#/definitions/PushedNote"
-    },
-    "RecordSpec": {
-      "$ref": "#/definitions/RecordSpec"
-    },
-    "RecordStatus": {
-      "$ref": "#/definitions/RecordStatus"
-    },
-    "ResizeBody": {
-      "$ref": "#/definitions/ResizeBody"
-    },
-    "SandboxProfileQuery": {
-      "$ref": "#/definitions/SandboxProfileQuery"
-    },
-    "SandboxProfileReply": {
-      "$ref": "#/definitions/SandboxProfileReply"
-    },
-    "SandboxProfileSetReq": {
-      "$ref": "#/definitions/SandboxProfileSetReq"
-    },
-    "SessionInfo": {
-      "$ref": "#/definitions/SessionInfo"
-    },
-    "SessionRecord": {
-      "$ref": "#/definitions/SessionRecord"
-    },
-    "SessionSearchHit": {
-      "$ref": "#/definitions/SessionSearchHit"
-    },
-    "SessionSearchQuery": {
-      "$ref": "#/definitions/SessionSearchQuery"
-    },
-    "SessionSearchReply": {
-      "$ref": "#/definitions/SessionSearchReply"
+    "WorktreeInfo": {
+      "$ref": "#/definitions/WorktreeInfo"
     },
     "SkillInfo": {
       "$ref": "#/definitions/SkillInfo"
@@ -3183,20 +423,32 @@
     "SkillsList": {
       "$ref": "#/definitions/SkillsList"
     },
-    "SplitBody": {
-      "$ref": "#/definitions/SplitBody"
+    "EditorOpenRequest": {
+      "$ref": "#/definitions/EditorOpenRequest"
     },
-    "SplitDir": {
-      "$ref": "#/definitions/SplitDir"
+    "SessionInfo": {
+      "$ref": "#/definitions/SessionInfo"
     },
-    "StageBody": {
-      "$ref": "#/definitions/StageBody"
+    "SessionSearchHit": {
+      "$ref": "#/definitions/SessionSearchHit"
     },
-    "ToolRunRequest": {
-      "$ref": "#/definitions/ToolRunRequest"
+    "SessionSearchReply": {
+      "$ref": "#/definitions/SessionSearchReply"
     },
-    "WaitBody": {
-      "$ref": "#/definitions/WaitBody"
+    "OpenSpec": {
+      "$ref": "#/definitions/OpenSpec"
+    },
+    "ForkSpec": {
+      "$ref": "#/definitions/ForkSpec"
+    },
+    "AttachKind": {
+      "$ref": "#/definitions/AttachKind"
+    },
+    "PreviewFetchRequest": {
+      "$ref": "#/definitions/PreviewFetchRequest"
+    },
+    "PreviewFetchReply": {
+      "$ref": "#/definitions/PreviewFetchReply"
     },
     "WaitCondition": {
       "$ref": "#/definitions/WaitCondition"
@@ -3204,27 +456,2784 @@
     "WaitOutcome": {
       "$ref": "#/definitions/WaitOutcome"
     },
+    "SplitDir": {
+      "$ref": "#/definitions/SplitDir"
+    },
+    "RecordSpec": {
+      "$ref": "#/definitions/RecordSpec"
+    },
+    "RecordStatus": {
+      "$ref": "#/definitions/RecordStatus"
+    },
+    "GitFileStatus": {
+      "$ref": "#/definitions/GitFileStatus"
+    },
+    "PrStatusRow": {
+      "$ref": "#/definitions/PrStatusRow"
+    },
+    "CiRunsReply": {
+      "$ref": "#/definitions/CiRunsReply"
+    },
+    "CiLogsReply": {
+      "$ref": "#/definitions/CiLogsReply"
+    },
+    "PushedNote": {
+      "$ref": "#/definitions/PushedNote"
+    },
+    "AutomationOrigin": {
+      "$ref": "#/definitions/AutomationOrigin"
+    },
+    "AutomationRuleInfo": {
+      "$ref": "#/definitions/AutomationRuleInfo"
+    },
+    "AutomationTestRequest": {
+      "$ref": "#/definitions/AutomationTestRequest"
+    },
+    "AutomationTestReply": {
+      "$ref": "#/definitions/AutomationTestReply"
+    },
+    "ToolRunRequest": {
+      "$ref": "#/definitions/ToolRunRequest"
+    },
     "WorktreeCreateReq": {
       "$ref": "#/definitions/WorktreeCreateReq"
     },
-    "WorktreeInfo": {
-      "$ref": "#/definitions/WorktreeInfo"
+    "FolderAssignReq": {
+      "$ref": "#/definitions/FolderAssignReq"
     },
-    "WorktreeQuery": {
-      "$ref": "#/definitions/WorktreeQuery"
+    "SandboxProfileQuery": {
+      "$ref": "#/definitions/SandboxProfileQuery"
     },
-    "ZoneAssignReply": {
-      "$ref": "#/definitions/ZoneAssignReply"
+    "SandboxProfileSetReq": {
+      "$ref": "#/definitions/SandboxProfileSetReq"
     },
-    "ZoneAssignReq": {
-      "$ref": "#/definitions/ZoneAssignReq"
+    "SandboxProfileReply": {
+      "$ref": "#/definitions/SandboxProfileReply"
+    },
+    "ZoneListReq": {
+      "$ref": "#/definitions/ZoneListReq"
     },
     "ZoneListReply": {
       "$ref": "#/definitions/ZoneListReply"
     },
-    "ZoneListReq": {
-      "$ref": "#/definitions/ZoneListReq"
+    "ZoneAssignReq": {
+      "$ref": "#/definitions/ZoneAssignReq"
+    },
+    "ZoneAssignReply": {
+      "$ref": "#/definitions/ZoneAssignReply"
+    },
+    "DispatchPutReq": {
+      "$ref": "#/definitions/DispatchPutReq"
+    },
+    "SessionRecord": {
+      "$ref": "#/definitions/SessionRecord"
+    },
+    "ErrorBody": {
+      "$ref": "#/definitions/ErrorBody"
+    },
+    "FeedFilter": {
+      "$ref": "#/definitions/FeedFilter"
+    },
+    "LayoutSnapshot": {
+      "$ref": "#/definitions/LayoutSnapshot"
+    },
+    "LayoutUpdate": {
+      "$ref": "#/definitions/LayoutUpdate"
+    },
+    "PairBody": {
+      "$ref": "#/definitions/PairBody"
+    },
+    "IssueBody": {
+      "$ref": "#/definitions/IssueBody"
+    },
+    "InputBody": {
+      "$ref": "#/definitions/InputBody"
+    },
+    "ResizeBody": {
+      "$ref": "#/definitions/ResizeBody"
+    },
+    "WaitBody": {
+      "$ref": "#/definitions/WaitBody"
+    },
+    "SplitBody": {
+      "$ref": "#/definitions/SplitBody"
+    },
+    "DetachBody": {
+      "$ref": "#/definitions/DetachBody"
+    },
+    "OpenWorktreeBody": {
+      "$ref": "#/definitions/OpenWorktreeBody"
+    },
+    "IssuesQuery": {
+      "$ref": "#/definitions/IssuesQuery"
+    },
+    "IssueRepoQuery": {
+      "$ref": "#/definitions/IssueRepoQuery"
+    },
+    "CommentBody": {
+      "$ref": "#/definitions/CommentBody"
+    },
+    "DispatchStatusBody": {
+      "$ref": "#/definitions/DispatchStatusBody"
+    },
+    "DispatchesQuery": {
+      "$ref": "#/definitions/DispatchesQuery"
+    },
+    "WorktreeQuery": {
+      "$ref": "#/definitions/WorktreeQuery"
+    },
+    "StageBody": {
+      "$ref": "#/definitions/StageBody"
+    },
+    "CommitBody": {
+      "$ref": "#/definitions/CommitBody"
+    },
+    "MergeBody": {
+      "$ref": "#/definitions/MergeBody"
+    },
+    "CalendarQuery": {
+      "$ref": "#/definitions/CalendarQuery"
+    },
+    "CalendarIngestBody": {
+      "$ref": "#/definitions/CalendarIngestBody"
+    },
+    "AgentSessionsQuery": {
+      "$ref": "#/definitions/AgentSessionsQuery"
+    },
+    "EventsQuery": {
+      "$ref": "#/definitions/EventsQuery"
+    },
+    "AttachQuery": {
+      "$ref": "#/definitions/AttachQuery"
+    },
+    "SessionSearchQuery": {
+      "$ref": "#/definitions/SessionSearchQuery"
+    },
+    "PluginsStatusReply": {
+      "$ref": "#/definitions/PluginsStatusReply"
+    },
+    "PluginStatusRow": {
+      "$ref": "#/definitions/PluginStatusRow"
     }
   },
-  "version": "1"
+  "definitions": {
+    "WorktreeInfo": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Absolute path (the session `worktree` hint / `open_worktree` argument)."
+        },
+        "branch": {
+          "type": "string"
+        },
+        "repo_root": {
+          "type": "string"
+        },
+        "location": {
+          "type": "string",
+          "description": "Remote-location descriptor (JSON) for a remote worktree; empty = local.",
+          "default": ""
+        },
+        "created_at": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Unix seconds (the DB's `created_at`)."
+        }
+      },
+      "required": [
+        "path",
+        "branch",
+        "repo_root",
+        "created_at"
+      ],
+      "description": "One worktree registered with thegn (the `worktrees.list` capability). A\nwire type, not the DB row: clients see what they can act on, not sort\nkeys and tab names."
+    },
+    "SkillInfo": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "harnesses": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "gate": {
+          "type": "string"
+        },
+        "when": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "source": {
+          "$ref": "#/definitions/SkillSource"
+        }
+      },
+      "required": [
+        "name",
+        "description",
+        "harnesses",
+        "gate",
+        "when",
+        "source"
+      ],
+      "description": "Metadata-only description of one embedded or configured skill. The control\nAPI never returns target paths and never exposes a seed operation."
+    },
+    "SkillSource": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "embedded"
+            },
+            "origin": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "origin"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "user"
+            },
+            "origin": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "origin"
+          ]
+        }
+      ],
+      "description": "Where a parsed skill came from. The origin is diagnostic metadata only and\nis never interpreted as a filesystem path by core."
+    },
+    "SkillsList": {
+      "type": "object",
+      "properties": {
+        "skills": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/SkillInfo"
+          }
+        },
+        "diagnostics": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "skills",
+        "diagnostics"
+      ],
+      "description": "The bounded registry projection returned by `GET /v1/skills`."
+    },
+    "EditorOpenRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "worktree": {
+          "type": "string",
+          "description": "Absolute worktree path on the daemon/compositor host."
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "File path relative to `worktree`; omitted to open the project itself."
+        },
+        "line": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "description": "1-based line number; requires `path`."
+        },
+        "col": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "description": "1-based column number; requires `path` and `line`."
+        }
+      },
+      "required": [
+        "worktree"
+      ],
+      "description": "A safe editor-handoff request (`editor.open`).\n\nThe caller selects only a worktree and an optional relative file location;\nprovider choice, executable argv and environment stay local to the owning\ncompositor. [`EditorOpenRequest::target`] applies the core target policy at\nevery transport boundary before the request reaches [`ControlApi`]."
+    },
+    "SessionInfo": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Worktree hint (path) when the session was opened for one."
+        },
+        "program": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rows": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "cols": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "created_at_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "attached_clients": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "error_active": {
+          "type": "boolean",
+          "description": "Whether the live session currently has a harness-level error banner.\nThis is included in session listings so a new event subscriber can\nbootstrap its cache before consuming activity deltas.",
+          "default": false
+        },
+        "lease_expires_at": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "description": "Set while a relay lease is keeping this detached session warm."
+        },
+        "pid": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The PTY child's pid on the daemon's host. A same-host compositor uses\nit for `/proc`-based cwd/foreground-command capture at persist time.",
+          "default": null
+        },
+        "exited_at_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "description": "Set when this row is a session that has **finished** and is still being\nheld readable (see the daemon's tombstones). `None` means live.\n\nA supervisor polling its fleet needs \"which of my workers are done\" to\nbe answerable in one call, and a worker that exited thirty seconds ago\nmust not simply vanish from the roster — that is the same lost-result\nrace the tombstones exist to close, one level up."
+        },
+        "exit_code": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32",
+          "description": "The finished child's exit code, when it exited and could be reaped."
+        },
+        "final_state": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The agent state this session held at the moment it finished\n(`blocked` · `working` · `done` · `idle`). `None` for a live session —\nask `wait`, or read the `Activity` feed, for that."
+        },
+        "recording": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Set while (or just after) this session is being recorded as an\nasciicast: the on-disk path of the `.cast` file. The API returns the\npath so a client can audit and locate the recording — never its\ncontents. `None` when nothing is being recorded."
+        },
+        "forked_from": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Stable display form of the source session when this session was forked.\nThis is lineage metadata only; no launch recipe is included."
+        },
+        "last_output_unix_secs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "description": "Unix seconds when the session last produced PTY output. `None` when it\nhas produced none yet, or when the daemon predates this field."
+        },
+        "honoured": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Security-relevant `OpenSpec` fields the daemon applied to this session's\nspawn (the open reply only). Empty, and so never serialised, until a\nfield's owner fills it; see [`open_fields`]."
+        }
+      },
+      "required": [
+        "id",
+        "program",
+        "rows",
+        "cols",
+        "created_at_ms",
+        "attached_clients"
+      ],
+      "description": "One daemon-owned session (= one PTY + emulator). The compositor's tab/pane\nlayout stays client-side; the daemon's registry is flat.\n\n`Default` is for construction sites (mostly tests) that care about a few\nfields — see the note on [`OpenSpec`]."
+    },
+    "SessionSearchHit": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string"
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pane": {
+          "type": "string",
+          "description": "The daemon owns a PTY per session; its stable id is the pane identifier."
+        },
+        "line": {
+          "type": "string"
+        },
+        "captured_at_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Unix milliseconds when the history line was captured."
+        },
+        "closed_at_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Unix milliseconds when the session exited, for a tombstone hit."
+        }
+      },
+      "required": [
+        "session_id",
+        "pane",
+        "line"
+      ],
+      "description": "One bounded terminal-history search hit."
+    },
+    "SessionSearchReply": {
+      "type": "object",
+      "properties": {
+        "hits": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/SessionSearchHit"
+          }
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "hits",
+        "truncated"
+      ],
+      "description": "Search output is capped by both hit count and serialized byte size."
+    },
+    "OpenSpec": {
+      "type": "object",
+      "properties": {
+        "argv": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "maxItems": 2,
+            "minItems": 2,
+            "items": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "default": []
+        },
+        "rows": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "cols": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Worktree this session belongs to (listing/grouping hint).",
+          "default": null
+        },
+        "agent": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AgentLaunch"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Launch a configured agent instead of a raw `argv`.\n\nWith this set the daemon resolves the command, the sandbox and the\nenvironment itself — the same composition an interactive pane gets — so\na caller does not have to know how to build any of it. `argv` is then\nignored and may be empty.",
+          "default": null
+        },
+        "adopt": {
+          "type": "boolean",
+          "description": "Also file an `adopt_session` intent, so a running compositor grafts this\nsession into a real pane instead of leaving it headless.",
+          "default": false
+        },
+        "already_capped": {
+          "type": "boolean",
+          "description": "The caller already CPU-capped `argv`.\n\nThe compositor does: it wraps via `sandbox::enter_argv` before building\nthis spec, so the daemon must not wrap a second time. Everyone else\nleaves this `false` and gets the cap applied for them.",
+          "default": false
+        },
+        "automation_origin": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AutomationOrigin"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Automation ancestry for sessions opened by a rule. Daemons preserve\nthis on activity/exit facts so generated sessions cannot re-trigger\ntheir own rule chain."
+        }
+      },
+      "required": [
+        "argv",
+        "rows",
+        "cols"
+      ],
+      "description": "What to run when opening a fresh session.\n\n`Default` exists so callers can spread `..Default::default()` and pick up\nnew optional fields without a construction-site sweep — the three added for\nagent launch cost exactly that sweep, and there will be more."
+    },
+    "AgentLaunch": {
+      "type": "object",
+      "properties": {
+        "agent": {
+          "type": "string",
+          "description": "An `[[agents]]`/`[[tools]]` name, or — when no entry is named that — a\nprovider id from thegn's provider registry (`claude`, `codex`), so a\nsupervisor need not know the operator's entry names. Anything else is\nan error rather than a guess."
+        },
+        "backend": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Name of one configured backend on the selected agent role. When absent,\nthe role's first backend with known usage headroom is selected by the\ncaller; old clients leave this unset and keep the role's primary launch."
+        },
+        "prompt": {
+          "type": "string",
+          "description": "The task to seed the first turn with. Empty ⇒ launch interactively.",
+          "default": ""
+        },
+        "headless": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Run headlessly (`claude -p …`) rather than as an interactive TUI.\nDefaults to headless exactly when a prompt is given.",
+          "default": null
+        },
+        "bind_worktree": {
+          "type": "boolean",
+          "description": "Record this agent as the worktree's own (`worktrees.agent`), so\nresurrection relaunches it and the sidebar attributes its activity.",
+          "default": false
+        },
+        "resume": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Resume a prior harness session by id instead of launching cold. The id\nis untrusted input (it crosses MCP/HTTP/CLI): it is validated against the\nharness's discovered-id shape and refused if it fails, never interpolated\nraw. A harness without resume support, or an empty id, launches normally.\nSee [`thegn_core::harness`]."
+        },
+        "continue_last": {
+          "type": "boolean",
+          "description": "Continue the harness's own most recent session in the worktree — the\nid-free relaunch form the transport-retry observer uses (THE-86).\nResolved through [`thegn_core::harness::Harness::continue_command`]; a\nharness without a continue form refuses, exactly like an unsupported\n`resume`. Wire-additive with a `false` default: older clients are\nunaffected.",
+          "default": false
+        },
+        "stage": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "A `[[pipeline.stages]]` name whose `model` / `env` / `permissions`\noverrides are layered over the agent entry for this launch — how one\nentry runs a cheap tier for coders and a strong one for reviewers.\nUnknown stage ⇒ error. See `thegn_core::agent_task::effective_agent`."
+        },
+        "permissions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Per-launch permission grants over the agent entry's configured grants.\nClaude only; by default this can narrow the configured grants, while\n`widen_permissions` permits a wider launch-specific set."
+        },
+        "widen_permissions": {
+          "type": "boolean",
+          "description": "Allow `permissions` to widen the configured grants for this launch.",
+          "default": false
+        },
+        "fork": {
+          "type": "boolean",
+          "description": "Ask the selected harness to create a native child session rather than\nresume the source in place. The daemon validates and resolves this\noperation through the harness seam.",
+          "default": false
+        },
+        "native_session_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Native session id passed to the harness fork operation. It is kept\nseparate from `resume` so a fork cannot silently become an in-place\nresume when the two launch forms are composed."
+        }
+      },
+      "required": [
+        "agent"
+      ],
+      "description": "Launch a configured agent in a worktree.\n\nThe point of this type is that a supervisor should say *what it wants*, not\nreconstruct how thegn launches things. Given an `[[agents]]` name it gets the\nworktree's sandbox, the bundle/identity environment, the provider credential\ndirectory (`CLAUDE_CONFIG_DIR` and friends), the resource cap, and the\n`worktrees.agent` binding — all the machinery an interactive pane already\ngoes through, none of which a raw `argv` can reach."
+    },
+    "AutomationOrigin": {
+      "type": "object",
+      "properties": {
+        "root_event_id": {
+          "type": "string"
+        },
+        "rule_id": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "root_event_id",
+        "rule_id",
+        "run_id"
+      ],
+      "description": "Wire-safe automation ancestry shared by generated sessions and notes."
+    },
+    "ForkSpec": {
+      "type": "object",
+      "properties": {
+        "session": {
+          "type": "string",
+          "description": "Live daemon id, or native harness id when `harness` is set."
+        },
+        "harness": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Harness id for a recorded native session source."
+        },
+        "agent": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Configured agent name used to resolve the child launch context."
+        },
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional child working-directory override."
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional child worktree override."
+        },
+        "scrollback": {
+          "type": "boolean",
+          "description": "Request a bounded plain-text scrollback handoff file.",
+          "default": false
+        },
+        "adopt": {
+          "type": "boolean",
+          "description": "Ask a connected compositor to adopt the child.",
+          "default": false
+        },
+        "tab": {
+          "type": "boolean",
+          "description": "Adopt the child in a new tab instead of beside the source.",
+          "default": false
+        }
+      },
+      "required": [
+        "session"
+      ],
+      "description": "Intent for creating a new session from a live daemon or recorded harness\nsession. `harness` discriminates the source: absent means `session` is a\nlive daemon id; present means it is a native id discovered from\n`agent.sessions`. No process recipe, environment, prompt, or transcript\ndata crosses the control boundary."
+    },
+    "AttachKind": {
+      "type": "string",
+      "enum": [
+        "interactive",
+        "observer"
+      ],
+      "description": "How a client attaches. `Observer` never resizes the PTY and never holds the\nrelay lease open (read-mostly thin clients); `Interactive` is the\ncompositor/CLI case — last interactive writer wins resizes."
+    },
+    "PreviewFetchRequest": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "Absolute `http`/`https` URL. The host applies its loopback policy before\nconnecting and again after every redirect."
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional worktree identity used only to select pane diagnostics."
+        },
+        "include_console": {
+          "type": "boolean",
+          "description": "Include bounded, redacted dev-server pane error lines. This is not a\nbrowser JavaScript-console claim.",
+          "default": false
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "description": "A bounded, credential-free preview fetch request."
+    },
+    "PreviewFetchReply": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "Final URL after validated redirects."
+        },
+        "status": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "Origin server HTTP status, preserved as data (including non-2xx)."
+        },
+        "content_type": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "body": {
+          "type": "string",
+          "description": "Lossy UTF-8 rendering of at most `[preview] max_body_bytes` bytes."
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "console_errors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Bounded, redacted error-shaped lines from the associated dev-server pane.",
+          "default": []
+        },
+        "diagnostics_source": {
+          "type": "string",
+          "description": "`dev-server-pane` when those diagnostics were available, otherwise\n`unavailable`."
+        }
+      },
+      "required": [
+        "url",
+        "status",
+        "body",
+        "truncated",
+        "diagnostics_source"
+      ],
+      "description": "The bounded, JSON-safe result of [`PreviewFetchRequest`]."
+    },
+    "WaitCondition": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "exited"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "description": "The session's PTY child exited."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "idle"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "description": "The agent went idle after being active (finished a turn)."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "blocked"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "description": "The agent is blocked waiting on the user (asked for input)."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "done"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "description": "The agent reported done."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "output_matches"
+            },
+            "regex": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "regex"
+          ],
+          "description": "The session's output matched this regex."
+        }
+      ],
+      "description": "A condition for the agent-driving `wait` verb: block until a session reaches\na state instead of polling it.\n\nThe activity-derived conditions (`Idle`/`Blocked`/`Done`) are the pane\ndaemon's per-session observer of the activity FSM, projected through\n`thegn_core::attention::pane_agent_state`; `OutputMatches` scans the\nsession's ANSI-stripped scrollback. **A session that has exited resolves\nevery condition** as `exited` with its code rather than hanging or 404ing —\nnothing ever waits on a corpse (see the daemon's tombstones)."
+    },
+    "WaitOutcome": {
+      "type": "object",
+      "properties": {
+        "matched": {
+          "type": "boolean"
+        },
+        "condition": {
+          "type": "string",
+          "description": "Which condition fired (or the one waited on, if timed out)."
+        },
+        "exit_code": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32",
+          "description": "The PTY exit code, when the condition was `Exited`."
+        }
+      },
+      "required": [
+        "matched",
+        "condition"
+      ],
+      "description": "The result of a `wait`: `matched=false` means the timeout elapsed first."
+    },
+    "SplitDir": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "right",
+          "description": "New pane to the right (vertical divider)."
+        },
+        {
+          "type": "string",
+          "const": "down",
+          "description": "New pane below (horizontal divider)."
+        }
+      ],
+      "description": "Where a `split` places the new pane relative to the target session. Mirrors\nthe compositor's `center::Dir`; the wire type lives here so `thegn-svc` does\nnot depend on `thegn-host`."
+    },
+    "RecordSpec": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "start"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "description": "Begin recording this session's PTY output to a fresh `.cast` file."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "stop"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "description": "Stop and finalize the current recording."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "status"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "description": "Report the recording state without changing it."
+        }
+      ],
+      "description": "The `sessions.record` request: what to do with a session's recording. The\ndaemon owns the file, so a start returns the path but the caller never\nreceives contents over the wire."
+    },
+    "RecordStatus": {
+      "type": "object",
+      "properties": {
+        "recording": {
+          "type": "boolean",
+          "description": "Whether a recording is currently active."
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The on-disk path of the (active or just-finalized) `.cast` file, if any.\nA path is a locator for audit — the contents are never returned."
+        },
+        "bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Bytes written to the cast file so far."
+        },
+        "capped": {
+          "type": "boolean",
+          "description": "Set when the recording stopped because it reached `[recording] max_bytes`\n(the file is finalized and valid; the session was unaffected)."
+        },
+        "truncated": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "`Some(reason)` when the recording could NOT be finalized cleanly (the\nfinal write or flush failed — a full disk, a quota). The `.cast` at\n`path` is short of the session's last output, so a client must report it\nas truncated rather than saved. `None` on every healthy path."
+        },
+        "dropped_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "PTY output bytes dropped under recording overload. Each gap has an `m`\nmarker in the cast; non-zero means the file is valid but incomplete.",
+          "default": 0
+        },
+        "stopping": {
+          "type": "boolean",
+          "description": "Admission is closed and the worker has not reported completion; the file is not yet final.",
+          "default": false
+        }
+      },
+      "required": [
+        "recording",
+        "bytes",
+        "capped"
+      ],
+      "description": "The `sessions.record` response: the recording state after the operation."
+    },
+    "GitFileStatus": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "code": {
+          "type": "string",
+          "description": "Porcelain-style two-letter code (`\"M \"`, `\" M\"`, `\"??\"`, …)."
+        }
+      },
+      "required": [
+        "path",
+        "code"
+      ],
+      "description": "One changed file in a worktree (the mobile stage/commit contract)."
+    },
+    "PrStatusRow": {
+      "type": "object",
+      "properties": {
+        "worktree": {
+          "type": "string",
+          "description": "Absolute worktree path the PR is cached for."
+        },
+        "branch": {
+          "type": "string",
+          "description": "The PR's head branch."
+        },
+        "number": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "title": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string",
+          "description": "Forge state word: `OPEN` | `CLOSED` | `MERGED`."
+        },
+        "url": {
+          "type": "string"
+        },
+        "is_draft": {
+          "type": "boolean",
+          "default": false
+        },
+        "fetched_at": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Unix seconds the cache row was fetched at."
+        }
+      },
+      "required": [
+        "worktree",
+        "branch",
+        "number",
+        "title",
+        "state",
+        "url",
+        "fetched_at"
+      ],
+      "description": "One worktree's cached PR facts (the `pr.status` verb). Projected from the\ndaemon's `pr_cache` table — a TTL'd read-through cache of the forge's\nanswer, so `fetched_at` tells the client how stale the row is (the forge\nitself stays the source of truth)."
+    },
+    "CiRunsReply": {
+      "type": "object",
+      "properties": {
+        "worktree": {
+          "type": "string"
+        },
+        "runs": true,
+        "discarded_rows": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Malformed rows discarded from provider output or cached values.",
+          "default": 0
+        },
+        "source": {
+          "type": "string"
+        },
+        "fetched_at": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "stale_reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why a cached list was served after a failed or incomplete provider read (`source == \"stale-cache\"`)."
+        }
+      },
+      "required": [
+        "worktree",
+        "runs",
+        "source",
+        "fetched_at"
+      ],
+      "description": "Cached CI run history projected through the control plane. `runs` is kept\nas JSON because the provider-neutral CI model intentionally belongs to\n`thegn-core` without a control-wire schema dependency; the response still\ncarries its source (`cache`, `provider`, or `stale-cache`) and timestamp\nexplicitly."
+    },
+    "CiLogsReply": {
+      "type": "object",
+      "properties": {
+        "worktree": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "job_id": {
+          "type": "string"
+        },
+        "logs": {
+          "type": "array",
+          "items": true
+        },
+        "source": {
+          "type": "string"
+        },
+        "fetched_at": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "redacted": {
+          "type": "boolean"
+        },
+        "redaction_changed": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Whether the redactor changed the served entry text: Some(true) when redactor output is present, Some(false) when it found nothing to change, null for a row cached before schema v103. Metadata only, not proof that every secret shape was recognised.",
+          "default": null
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Provider-fill problems with the run detail (unavailable, incomplete job list, unlisted job); empty on cache hits."
+        }
+      },
+      "required": [
+        "worktree",
+        "run_id",
+        "job_id",
+        "logs",
+        "source",
+        "fetched_at",
+        "truncated",
+        "redacted"
+      ],
+      "description": "One cache-first CI log projection. Entries contain only the bounded,\nredacted cache shape; the response metadata makes a provider fill explicit."
+    },
+    "PushedNote": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "description": "Short summary line (the inbox message when `body` is empty)."
+        },
+        "body": {
+          "type": "string",
+          "description": "Longer detail, appended to the inbox message when non-empty.",
+          "default": ""
+        },
+        "urgency": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "`\"alert\"`/`\"critical\"` raise the red-flag priority; anything else (or\nabsent) lands at the normal notice tier.",
+          "default": null
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Opaque source reference stored on the row; defaults to `\"api\"`.",
+          "default": null
+        },
+        "automation_origin": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AutomationOrigin"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Automation ancestry for loop prevention; absent for human/API pushes."
+        }
+      },
+      "required": [
+        "title"
+      ],
+      "description": "The `notify.push` verb payload — a desktop-notification-shaped note pushed\ninto the tray over the API (the wire mirror of `thegn notify push`)."
+    },
+    "AutomationRuleInfo": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "trusted_layer": {
+          "type": "string"
+        },
+        "event": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string"
+        },
+        "inert_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recent_outcome": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "enabled",
+        "trusted_layer",
+        "event",
+        "action"
+      ],
+      "description": "One trusted automation rule projected for control clients."
+    },
+    "AutomationTestRequest": {
+      "type": "object",
+      "properties": {
+        "rule": {
+          "type": "string"
+        },
+        "event": true,
+        "at": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "default": null
+        }
+      },
+      "required": [
+        "rule",
+        "event"
+      ],
+      "description": "Pure `automations.test` input. `event` is decoded as the core normalized\nevent by the implementation so the transport schema stays substrate-free."
+    },
+    "AutomationTestReply": {
+      "type": "object",
+      "properties": {
+        "rule": {
+          "type": "string"
+        },
+        "decisions": true,
+        "executed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "rule",
+        "decisions",
+        "executed"
+      ]
+    },
+    "ToolRunRequest": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "automation_origin": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AutomationOrigin"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "description": "Name-only configured-tool request. The daemon resolves the command,\nsandbox, environment, and resource limits from its trusted config."
+    },
+    "WorktreeCreateReq": {
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "A path inside the repo to anchor to (any worktree of it). Empty ⇒ the\ndaemon resolves the repo from its own cwd.",
+          "default": null
+        },
+        "issue": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Tracker issue id (`\"<provider>:<key>\"`). When given and `branch` is\nempty, the branch derives from the issue's `branch_hint` (naming fallback\notherwise) and the issue is linked to the new worktree.",
+          "default": null
+        },
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Explicit branch name. Overrides issue-hint derivation when set.",
+          "default": null
+        },
+        "env_name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional `[env.<name>]` selection recorded on the created worktree.",
+          "default": null
+        }
+      },
+      "description": "The `worktrees.create` verb payload (THE-57). Creates a worktree, optionally\nfrom a tracker issue — deriving the branch from the issue's provider hint and\nlinking the issue to the new worktree — the headless twin of the `D` key's\ndispatch pipeline, sharing the same branch-derivation rule so the two cannot\ndrift."
+    },
+    "FolderAssignReq": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "worktree": {
+          "type": "string",
+          "description": "Absolute path to a Git worktree."
+        },
+        "folder": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Folder name to assign. Mutually exclusive with `clear`.",
+          "default": null
+        },
+        "clear": {
+          "type": "boolean",
+          "description": "`true` to unfile the worktree (the folder itself is kept). Mutually\nexclusive with `folder`.",
+          "default": false
+        }
+      },
+      "required": [
+        "worktree"
+      ],
+      "description": "Assign or clear a worktree's repo-local sidebar folder (`folders.assign`).\nA name is resolved within the worktree's own repository. Clearing is always\nexplicit (`clear: true`) and never deletes the folder; supplying neither or\nboth of `folder` / `clear` is an invalid argument, so a malformed request can\nnever silently unfile a worktree."
+    },
+    "SandboxProfileQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "worktree": {
+          "type": "string",
+          "description": "Absolute path of a registered worktree, exactly as registered."
+        }
+      },
+      "required": [
+        "worktree"
+      ],
+      "description": "Query for `worktrees.sandbox_profile`: which worktree's pin to read. The\npath is matched exactly as registered (no canonicalization)."
+    },
+    "SandboxProfileSetReq": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "worktree": {
+          "type": "string",
+          "description": "Absolute path of a registered worktree, exactly as registered."
+        },
+        "profile": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "`standard` or `sealed`. Mutually exclusive with `clear`.",
+          "default": null
+        },
+        "clear": {
+          "type": "boolean",
+          "description": "`true` to clear the pin (the configured policy applies again). Mutually\nexclusive with `profile`.",
+          "default": false
+        }
+      },
+      "required": [
+        "worktree"
+      ],
+      "description": "Pin or clear a worktree's sandbox profile (`worktrees.sandbox_profile_set`).\nClearing is always explicit (`clear: true`), and unknown keys are refused, so\na misspelled `profile` can never silently clear a pin. The path is matched\nexactly as registered (no canonicalization)."
+    },
+    "SandboxProfileReply": {
+      "type": "object",
+      "properties": {
+        "worktree": {
+          "type": "string",
+          "description": "The worktree path the pin belongs to."
+        },
+        "profile": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The pinned profile's wire name, or null when inheriting."
+        }
+      },
+      "required": [
+        "worktree"
+      ],
+      "description": "A worktree's pinned sandbox profile; `profile` is null when nothing is\npinned (the configured policy applies)."
+    },
+    "ZoneListReq": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repo": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Absolute repository/worktree path whose membership should be returned.",
+          "default": null
+        }
+      },
+      "description": "List configured zones, optionally including one repository's assignment."
+    },
+    "ZoneListReply": {
+      "type": "object",
+      "properties": {
+        "zones": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "current": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "zones"
+      ],
+      "description": "Available zone choices and the selected repository's current membership."
+    },
+    "ZoneAssignReq": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repo": {
+          "type": "string",
+          "description": "Absolute repository/worktree path; resolved to its main worktree."
+        },
+        "zone": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Zone to assign. Mutually exclusive with `clear`.",
+          "default": null
+        },
+        "clear": {
+          "type": "boolean",
+          "description": "Explicitly remove the repository's zone assignment.",
+          "default": false
+        },
+        "confirm_widen": {
+          "type": "boolean",
+          "description": "Explicit confirmation for a change that may widen policy.",
+          "default": false
+        }
+      },
+      "required": [
+        "repo"
+      ],
+      "description": "Assign or clear a repository's zone. A possible policy widening is refused\nunless the normal picker has obtained explicit confirmation."
+    },
+    "ZoneAssignReply": {
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string"
+        },
+        "zone": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "repo"
+      ],
+      "description": "The resulting zone membership after an assignment."
+    },
+    "DispatchPutReq": {
+      "type": "object",
+      "properties": {
+        "issue_id": {
+          "type": "string"
+        },
+        "worktree_path": {
+          "type": "string"
+        },
+        "agent_name": {
+          "type": "string"
+        },
+        "stage": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Which `[[pipeline.stages]]` step this row is. Stored and grouped by;\nnever advanced by thegn.",
+          "default": null
+        },
+        "parent_id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "description": "The roster row this one was chunked out of (architect → coder fan-out).",
+          "default": null
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The daemon session running this dispatch — the row's identity for\npane-exit attribution when several stages share one worktree.",
+          "default": null
+        },
+        "artifact_path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Path to the handoff artifact committed in the worktree. A pointer, never\nthe payload.",
+          "default": null
+        },
+        "lead": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DispatchLeadReq"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "issue_id",
+        "worktree_path",
+        "agent_name"
+      ],
+      "description": "The `dispatches.put` verb payload (THE-57): one row appended to the roster.\n\nThe four pipeline fields (v56) are optional and default-absent, so a caller\nwritten against the three-string version keeps working unchanged. `put`\ncarries them all: the roster gains columns, not verbs — there is deliberately\nno `dispatches.update`, because a mutable stage field invites thegn to become\nthe thing that advances it."
+    },
+    "DispatchLeadReq": {
+      "type": "object",
+      "properties": {
+        "lease": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        },
+        "lease_gen": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "description": "The generation returned by `thegn dispatch lease acquire`; when present the proof is fenced."
+        }
+      },
+      "required": [
+        "lease",
+        "owner"
+      ],
+      "description": "A Lead-lease proof presented with a pipeline mutation (THE-208). Optional\non the wire; absent means no proof, so a lease-bound row is refused."
+    },
+    "SessionRecord": {
+      "type": "object",
+      "properties": {
+        "harness": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The session's worktree/project, when known."
+        },
+        "mtime": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Last-modified time, Unix seconds."
+        },
+        "summary": {
+          "type": "string",
+          "description": "A truncated one-line summary — never transcript bodies or credentials."
+        },
+        "unlinked": {
+          "type": "boolean",
+          "description": "`true` when the session's worktree is not one thegn tracks (harness\nstores are host-wide; toktrack/codeg show the host-wide view is expected).",
+          "default": false
+        }
+      },
+      "required": [
+        "harness",
+        "id",
+        "mtime",
+        "summary"
+      ],
+      "description": "One discovered session, as `agent.sessions` projects it. Assembled by the\nsvc walker from a [`SessionLayout`] match plus a [`SessionSummary`] parse."
+    },
+    "ErrorBody": {
+      "type": "object",
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "code": {
+          "$ref": "#/definitions/ControlErrorCode"
+        }
+      },
+      "required": [
+        "error",
+        "code"
+      ],
+      "description": "The additive HTTP error envelope. `error` retains the existing human\nmessage; `code` is stable for machine-readable branching."
+    },
+    "ControlErrorCode": {
+      "type": "string",
+      "enum": [
+        "not_found",
+        "no_scope",
+        "conflict",
+        "unimplemented",
+        "internal",
+        "unauthorized",
+        "bad_request",
+        "failed_precondition",
+        "resource_exhausted",
+        "unavailable"
+      ],
+      "description": "The closed set of machine-readable control-plane error identifiers."
+    },
+    "FeedFilter": {
+      "type": "object",
+      "properties": {
+        "kinds": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "A subset of [`OBSERVER_KINDS`]. `None` means every observer kind."
+        },
+        "session": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Limit session-keyed frames to this session. Unkeyed frames still pass."
+        },
+        "signal_lag": {
+          "type": "boolean",
+          "description": "Emit [`EventFrame::Lagged`] when the bounded broadcast reports loss.",
+          "default": false
+        }
+      },
+      "description": "Per-connection narrowing options for the control event feed.\n\nAn absent `kinds` or `session` field means no narrowing. The transport\nadapters parse their query/request representation through [`Self::parse`]\nor [`Self::from_parts`] before creating a subscription."
+    },
+    "LayoutSnapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "binding": {
+          "$ref": "#/definitions/LayoutBinding"
+        },
+        "sequence": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "panes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "binding",
+        "sequence",
+        "panes"
+      ]
+    },
+    "LayoutBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        },
+        "epoch": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "workspace",
+        "owner",
+        "epoch"
+      ]
+    },
+    "LayoutUpdate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string"
+        },
+        "expected_epoch": {
+          "type": "string"
+        },
+        "expected_sequence": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "panes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "session_id",
+        "expected_epoch",
+        "expected_sequence",
+        "panes"
+      ]
+    },
+    "PairBody": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string",
+          "default": ""
+        }
+      },
+      "required": [
+        "code"
+      ]
+    },
+    "IssueBody": {
+      "type": "object",
+      "properties": {
+        "scope": {
+          "type": "string",
+          "default": "read"
+        },
+        "label": {
+          "type": "string",
+          "default": ""
+        },
+        "ttl_secs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "description": "Code lifetime; `None` ⇒ 15 minutes."
+        }
+      }
+    },
+    "InputBody": {
+      "type": "object",
+      "properties": {
+        "b64": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Raw bytes, base64. Exactly one of `b64`/`text` must be present."
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enter": {
+          "type": "boolean",
+          "description": "Append a carriage return (send-and-run).",
+          "default": false
+        }
+      }
+    },
+    "ResizeBody": {
+      "type": "object",
+      "properties": {
+        "rows": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "cols": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        }
+      },
+      "required": [
+        "rows",
+        "cols"
+      ]
+    },
+    "WaitBody": {
+      "type": "object",
+      "properties": {
+        "condition": {
+          "$ref": "#/definitions/WaitCondition"
+        },
+        "timeout_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "description": "Milliseconds before giving up (`matched=false`). Omit to wait forever.",
+          "default": null
+        }
+      },
+      "required": [
+        "condition"
+      ]
+    },
+    "SplitBody": {
+      "type": "object",
+      "properties": {
+        "dir": {
+          "default": "right",
+          "allOf": [
+            {
+              "$ref": "#/definitions/SplitDir"
+            }
+          ]
+        },
+        "argv": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Program for the new pane; a login shell when empty.",
+          "default": []
+        },
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "env": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "maxItems": 2,
+            "minItems": 2,
+            "items": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "default": []
+        },
+        "rows": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "default": 0
+        },
+        "cols": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "default": 0
+        }
+      }
+    },
+    "DetachBody": {
+      "type": "object",
+      "properties": {
+        "client_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "client_id"
+      ]
+    },
+    "OpenWorktreeBody": {
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string"
+        },
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "repo"
+      ]
+    },
+    "IssuesQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "default": null
+        },
+        "project": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "query": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "repo": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Filesystem path on the daemon host used to apply a repo's `[issues]` overlay.",
+          "default": null
+        }
+      },
+      "description": "Query params for `issues.list` — a subset of `IssueFilter` a supervisor\nfilters a batch by, plus optional repo context. Statuses is a\ncomma-separated list of the snake_case status ids (`todo,in_progress`), or\n`open` for backlog, todo, and in-progress issues. Unknown query parameters\nand status names are rejected. `repo`, when present, applies that\nrepository's `[issues]` overlay (a filesystem path on the daemon host)."
+    },
+    "IssueRepoQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "account": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Configured tracker account that owns the issue (`[[issues.issue_accounts]]` `name`);\nroutes the call to exactly that account.",
+          "default": null
+        },
+        "repo": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Filesystem path on the daemon host used to apply a repo's `[issues]` overlay.",
+          "default": null
+        }
+      },
+      "description": "Repo and account context, for `issues.get` / `update` / `comment` — they take no\nstatus/limit/project/query filters, so those must not even parse."
+    },
+    "CommentBody": {
+      "type": "object",
+      "properties": {
+        "body": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "body"
+      ]
+    },
+    "DispatchStatusBody": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "description": "A member of the closed dispatch-status set (snake_case)."
+        },
+        "lead": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DispatchLeadReq"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "status"
+      ]
+    },
+    "DispatchesQuery": {
+      "type": "object",
+      "properties": {
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "default": null
+        },
+        "before": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "default": null
+        }
+      },
+      "description": "Query params for `dispatches.list`: `limit` rows per page (default 2048,\n1..=4096) and `before`, the last row id of the previous page."
+    },
+    "WorktreeQuery": {
+      "type": "object",
+      "properties": {
+        "worktree": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree"
+      ]
+    },
+    "StageBody": {
+      "type": "object",
+      "properties": {
+        "worktree": {
+          "type": "string"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "worktree",
+        "paths"
+      ]
+    },
+    "CommitBody": {
+      "type": "object",
+      "properties": {
+        "worktree": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree",
+        "message"
+      ]
+    },
+    "MergeBody": {
+      "type": "object",
+      "properties": {
+        "worktree": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree"
+      ],
+      "description": "POST body for the merge add/clear verbs — scoped to one worktree's repo."
+    },
+    "CalendarQuery": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": "string"
+        },
+        "to": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "description": "`?from=2026-08-01&to=2026-08-31` — inclusive ISO dates."
+    },
+    "CalendarIngestBody": {
+      "type": "object",
+      "properties": {
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/CalEvent"
+          }
+        }
+      },
+      "required": [
+        "events"
+      ],
+      "description": "The ingest body: the same `CalEvent` shape a `command` plugin emits, so one\ncontract serves both a polled plugin and a pushing daemon."
+    },
+    "CalEvent": {
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "The provider's native UID. Unique within a source, not globally."
+        },
+        "title": {
+          "type": "string"
+        },
+        "start": {
+          "$ref": "#/definitions/EventTime"
+        },
+        "end": {
+          "$ref": "#/definitions/EventTime"
+        },
+        "source": {
+          "default": "",
+          "allOf": [
+            {
+              "$ref": "#/definitions/SourceId"
+            }
+          ]
+        },
+        "description": {
+          "type": "string",
+          "default": ""
+        },
+        "location": {
+          "type": "string",
+          "default": ""
+        },
+        "url": {
+          "type": "string",
+          "default": ""
+        },
+        "status": {
+          "default": "confirmed",
+          "allOf": [
+            {
+              "$ref": "#/definitions/EventStatus"
+            }
+          ]
+        },
+        "busy": {
+          "default": "busy",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Busy"
+            }
+          ]
+        },
+        "calendar": {
+          "type": "string",
+          "description": "Which calendar within the account (a CalDAV collection, an ICS\n`X-WR-CALNAME`), for display and filtering.",
+          "default": ""
+        },
+        "category": {
+          "type": "string",
+          "default": ""
+        },
+        "color": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Hue"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A *semantic* hue, never RGB — the host resolves it against the active\ntheme, following the `StyleRole` precedent in [`crate::plugin_api`].",
+          "default": null
+        },
+        "organizer": {
+          "type": "string",
+          "default": ""
+        },
+        "recurrence": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Recurrence"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The repeat rule, if any. Parsed in full — including `BY*` parts the\nexpander may not act on — so a rule round-trips losslessly."
+        },
+        "recurrence_id": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EventTime"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "RFC 5545 `RECURRENCE-ID`: which generated occurrence of the series\nthis component overrides."
+        },
+        "reminders": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Reminder"
+          },
+          "default": []
+        },
+        "etag": {
+          "type": "string",
+          "description": "Provider validator for conditional fetches (an ICS `ETag`).",
+          "default": ""
+        },
+        "updated_at_ms": {
+          "type": "integer",
+          "format": "int64",
+          "default": 0
+        },
+        "extra": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Provider passthrough. Explicit, so round-tripping unknown data is a\ndeliberate act rather than an accident of the serde config.",
+          "default": {}
+        }
+      },
+      "required": [
+        "uid",
+        "title",
+        "start",
+        "end"
+      ],
+      "description": "One calendar event, as cached and as sent over the plugin wire.\n\n**This struct is the plugin API.** Every field but the four essentials is\n`#[serde(default)]`, so a plugin emitting only `{uid, title, start, end}`\nworks, and adding a field later breaks no existing plugin. Deliberately no\n`deny_unknown_fields` — unknown keys are ignored so a *newer* plugin can\ntalk to an older thegn, and [`CalEvent::extra`] carries anything a provider\nwants to round-trip explicitly."
+    },
+    "EventTime": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "date"
+            },
+            "date": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "date"
+          ],
+          "description": "`date` is an ISO 8601 calendar date (`2026-12-25`)."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "zoned"
+            },
+            "local": {
+              "type": "string"
+            },
+            "zone": {
+              "$ref": "#/definitions/TzRef"
+            }
+          },
+          "required": [
+            "kind",
+            "local",
+            "zone"
+          ],
+          "description": "`local` is an ISO 8601 date-time with no offset (`2026-12-25T09:00:00`)."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "instant"
+            },
+            "at": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "at"
+          ],
+          "description": "`at` is an RFC 3339 timestamp (`2026-12-25T14:00:00Z`)."
+        }
+      ],
+      "description": "When an event happens.\n\nThree-valued deliberately — collapsing these into one timestamp is *the*\nclassic calendar bug:\n\n- [`EventTime::Date`] is a floating calendar date with no time and no zone\n  (an all-day event; \"Christmas\" is Dec 25 everywhere, not an instant).\n- [`EventTime::Zoned`] is a wall-clock time in a named zone. This is what\n  recurring events store, so that a weekly 09:00 stays 09:00 across a DST\n  boundary rather than drifting to 08:00 or 10:00.\n- [`EventTime::Instant`] is a fixed point on the timeline, for providers\n  that hand back an absolute timestamp."
+    },
+    "TzRef": {
+      "type": "string",
+      "description": "A reference to an IANA zone by name.\n\nDeliberately a `String` rather than a resolved [`Tz`]: a zone this build's\nbundled database does not know still round-trips through the cache and the\nplugin wire instead of failing deserialization and poisoning the whole\npayload. Resolution happens at use time via [`TzRef::resolve`]."
+    },
+    "SourceId": {
+      "type": "string",
+      "description": "Which configured account an event came from (`\"<provider>:<account>\"`)."
+    },
+    "EventStatus": {
+      "type": "string",
+      "enum": [
+        "confirmed",
+        "tentative",
+        "cancelled"
+      ],
+      "description": "RFC 5545 participation status. Calendar views and consumers apply\n[`event_status_policy`]; keeping the status also preserves the source data\nin the cache."
+    },
+    "Busy": {
+      "type": "string",
+      "enum": [
+        "busy",
+        "free"
+      ],
+      "description": "Free/busy transparency."
+    },
+    "Hue": {
+      "type": "string",
+      "enum": [
+        "teal",
+        "magenta",
+        "purple",
+        "green",
+        "amber",
+        "red",
+        "blue",
+        "orange"
+      ],
+      "description": "The eight semantic hues, addressable by name. Chrome code uses these for\nstatus/identity coloring instead of hardcoding RGB.\n\nSerde'd as the lowercase name (`\"teal\"`), so a cached calendar event or a\nplugin payload names a *role* the active theme resolves — never an RGB\nvalue, which would ignore the user's palette and break light mode."
+    },
+    "Recurrence": {
+      "type": "object",
+      "properties": {
+        "rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RRule"
+          },
+          "default": []
+        },
+        "rdates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/EventTime"
+          },
+          "description": "Extra dates to include beyond the rules.",
+          "default": []
+        },
+        "exdates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/EventTime"
+          },
+          "description": "Dates to exclude. Matched on the *local* recurrence-id, per RFC 5545.",
+          "default": []
+        }
+      },
+      "description": "The full recurrence description attached to an event."
+    },
+    "RRule": {
+      "type": "string",
+      "description": "RFC 5545 RRULE value, e.g. `FREQ=WEEKLY;BYDAY=MO`"
+    },
+    "Reminder": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "description": "A reminder offset, in minutes *before* the occurrence start."
+    },
+    "AgentSessionsQuery": {
+      "type": "object",
+      "properties": {
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "harness": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      }
+    },
+    "EventsQuery": {
+      "type": "object",
+      "properties": {
+        "kinds": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Comma-separated [`thegn_core::control_wire::OBSERVER_KINDS`]."
+        },
+        "session": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "signal_lag": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "`1`, `true`, `0`, or `false`; omitted means false."
+        }
+      },
+      "description": "The broadcast event feed over WebSocket: one binary message per encoded\n[`EventFrame`]. Read scope."
+    },
+    "AttachQuery": {
+      "type": "object",
+      "properties": {
+        "client_id": {
+          "type": "string"
+        },
+        "observer": {
+          "type": "boolean",
+          "default": false
+        },
+        "rows": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "cols": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "history": {
+          "type": "boolean",
+          "description": "Include the scrollback history tail in the warm-attach snapshot.\nDefaults to true (a fresh client emulator wants the context); reconnect\npaths pass `false` so the tail isn't duplicated into scrollback the\nclient already holds.",
+          "default": true
+        }
+      },
+      "required": [
+        "client_id"
+      ]
+    },
+    "SessionSearchQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string",
+          "default": "workspace"
+        },
+        "regex": {
+          "type": "boolean",
+          "default": false
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "query"
+      ]
+    },
+    "PluginsStatusReply": {
+      "type": "object",
+      "properties": {
+        "published": {
+          "type": "boolean",
+          "description": "A valid snapshot file was found."
+        },
+        "live": {
+          "type": "boolean",
+          "description": "The process that wrote it (`pid`) is still running."
+        },
+        "pid": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "default": null
+        },
+        "published_at_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "default": null
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PluginStatusRow"
+          },
+          "default": []
+        }
+      },
+      "required": [
+        "published",
+        "live"
+      ],
+      "description": "The `plugins.status` payload."
+    },
+    "PluginStatusRow": {
+      "type": "object",
+      "properties": {
+        "plugin": {
+          "type": "string"
+        },
+        "in_flight": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "rejected": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "timed_out": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "lost": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "queue_drops": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "coalesced": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "bridge": {
+          "$ref": "#/definitions/BridgeCounts"
+        },
+        "sched_skipped": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Scheduler ticks skipped because the plugin's previous one-shot run was\nstill in flight. Absent in snapshots written before the field existed.",
+          "default": 0
+        },
+        "sched_overloaded": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Scheduler ticks deferred to the next interval because the global\none-shot in-flight cap was reached.",
+          "default": 0
+        }
+      },
+      "required": [
+        "plugin",
+        "in_flight",
+        "rejected",
+        "timed_out",
+        "lost",
+        "queue_drops",
+        "coalesced",
+        "bridge"
+      ]
+    },
+    "BridgeCounts": {
+      "type": "object",
+      "properties": {
+        "calls": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "timed_out": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cancelled": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "late_replies": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "malformed": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "closed_wakeups": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "calls",
+        "timed_out",
+        "cancelled",
+        "late_replies",
+        "malformed",
+        "closed_wakeups"
+      ]
+    }
+  }
 }

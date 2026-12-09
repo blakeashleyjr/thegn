@@ -6,6 +6,34 @@ use crate::store::{
 };
 use rusqlite::params;
 
+#[test]
+fn current_version_open_rejects_lanes_without_attempt_uniqueness() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing-lane-key.db");
+    drop(Db::open_at(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         DROP TABLE lanes;
+         CREATE TABLE lanes (
+           id INTEGER PRIMARY KEY AUTOINCREMENT, queue TEXT NOT NULL, issue TEXT NOT NULL,
+           model TEXT, reviewer TEXT, base TEXT, worktree TEXT, branch TEXT,
+           state TEXT NOT NULL CHECK(state IN ('queued','running','done','failed','rejected','interrupted')),
+           dispatch_id INTEGER, pgid INTEGER, started_ms INTEGER, ended_ms INTEGER,
+           attempt INTEGER NOT NULL DEFAULT 0 CHECK(attempt >= 0), brief_path TEXT,
+           priority INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL
+         );
+         CREATE INDEX idx_lanes_queue_state_priority ON lanes(queue, state, priority DESC, id ASC);",
+    )
+    .unwrap();
+    drop(conn);
+    let error = match Db::open_at(&path) {
+        Ok(_) => panic!("current schema without lane attempt key must be refused"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("UNIQUE(queue, issue, attempt)"));
+}
+
 static BACKGROUND_WORKER_NAMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 fn record_background_worker_name() {
@@ -342,7 +370,7 @@ fn migration_policy_subprocess_child() {
         }
         "bootstrap" => {
             let db = Db::open().expect("a fresh canonical DB may bootstrap without a controller");
-            assert_eq!(query_user_version(db.conn()), SCHEMA_VERSION);
+            assert_eq!(query_user_version(db.conn()).unwrap(), SCHEMA_VERSION);
             drop(db);
             drop(Db::open().expect("a current canonical DB needs no migration grant"));
             assert_eq!(stored_user_version(&canonical), SCHEMA_VERSION);
@@ -352,6 +380,28 @@ fn migration_policy_subprocess_child() {
             seed_stale_database(&temporary);
             drop(Db::open_at(&temporary).expect("a proven-distinct DB remains frictionless"));
             assert_eq!(stored_user_version(&temporary), SCHEMA_VERSION);
+        }
+        "concurrent-bootstrap" => {
+            install_migration_policy(
+                &crate::config::DatabaseConfig::default(),
+                MigrationActor::Controller,
+            )
+            .unwrap();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+            let workers: Vec<_> = (0..2)
+                .map(|_| {
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        Db::open()
+                    })
+                })
+                .collect();
+            barrier.wait();
+            for worker in workers {
+                drop(worker.join().unwrap().unwrap());
+            }
+            assert_eq!(stored_user_version(&canonical), SCHEMA_VERSION);
         }
         "controller" | "client" | "any" | "disabled" | "pin-match" | "pin-mismatch" => {
             use crate::config::{DatabaseConfig, MigrationAuthority};
@@ -427,6 +477,7 @@ fn canonical_migration_without_policy_is_file_backed_and_fail_closed() {
         "tolerant-api",
         "bootstrap",
         "temporary",
+        "concurrent-bootstrap",
         "controller",
         "client",
         "any",
@@ -3267,6 +3318,70 @@ fn issue_link_ref_records_the_account_and_legacy_links_stay_unbound() {
 }
 
 #[test]
+fn issue_link_inventory_includes_main_checkout_and_skips_bad_rows() {
+    use crate::issue::IssueRef;
+
+    let db = db();
+    db.put_worktree("main", "/repo", "/repo/branch", "feature", None, None)
+        .unwrap();
+    let main = IssueRef::new("linear", "home", "linear:THE-1").unwrap();
+    let sibling = IssueRef::new("linear", "home", "linear:THE-2").unwrap();
+    let unrelated = IssueRef::new("linear", "other", "linear:AGE-1").unwrap();
+    db.link_issue_ref("/repo", &main).unwrap();
+    db.link_issue_ref("/repo/branch", &sibling).unwrap();
+    db.link_issue_ref("/other-repo", &unrelated).unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO issue_links(worktree_path,issue_id,linked_at,provider,account) VALUES('/repo/branch','linear:BAD-1',1,'linear',NULL)",
+            [],
+        )
+        .unwrap();
+
+    let links = db.issue_links_for_repo("/repo", "/repo/branch").unwrap();
+    assert!(links.iter().any(|(path, id, link, _)| {
+        path == "/repo" && id == "linear:THE-1" && link.as_ref() == Some(&main)
+    }));
+    assert!(links.iter().any(|(path, id, link, _)| {
+        path == "/repo/branch" && id == "linear:THE-2" && link.as_ref() == Some(&sibling)
+    }));
+    assert!(!links.iter().any(|(_, id, _, _)| id == "linear:AGE-1"));
+    assert_eq!(links.len(), 2, "the malformed sibling row is isolated");
+}
+
+#[test]
+fn issue_link_identity_writes_compare_the_expected_snapshot() {
+    use crate::issue::IssueRef;
+
+    let db = db();
+    let home = IssueRef::new("linear", "home", "linear:AGE-67").unwrap();
+    let work = IssueRef::new("linear", "work", "linear:AGE-67").unwrap();
+    let replacement = IssueRef::new("linear", "other", "linear:AGE-67").unwrap();
+    db.link_issue_ref("/repo", &home).unwrap();
+
+    assert!(
+        !db.replace_issue_link_ref_if_matches("/repo", &home.id, &replacement, Some(&work))
+            .unwrap()
+    );
+    assert_eq!(
+        db.linked_issue_refs("/repo").unwrap()[0].1,
+        Some(home.clone()),
+        "a stale confirmation must not replace the current account"
+    );
+    assert!(
+        db.replace_issue_link_ref_if_matches("/repo", &home.id, &replacement, Some(&home))
+            .unwrap()
+    );
+    assert!(
+        !db.unlink_issue_ref_if_matches("/repo", &home.id, Some(&home))
+            .unwrap()
+    );
+    assert!(
+        db.unlink_issue_ref_if_matches("/repo", &home.id, Some(&replacement))
+            .unwrap()
+    );
+}
+
+#[test]
 fn issue_link_ref_rejects_corrupt_or_incomplete_stored_account() {
     use crate::issue::IssueRef;
 
@@ -5753,6 +5868,7 @@ fn opening_a_newer_database_fails_with_the_actionable_error() {
         conn.execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION + 5))
             .unwrap();
     }
+    let original = std::fs::read(&path).unwrap();
     // `Db` is not `Debug`, so unwrap the error by hand rather than `expect_err`.
     let error = match Db::open_at(&path) {
         Ok(_) => panic!("a newer on-disk schema must refuse the open"),
@@ -5772,8 +5888,103 @@ fn opening_a_newer_database_fails_with_the_actionable_error() {
         msg.contains(&format!("v{}", SCHEMA_VERSION + 5)),
         "the error must name the on-disk version: {msg}"
     );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
     // best-effort: test cleanup
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opening_a_truncated_database_preserves_it_and_points_to_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thegn.db");
+    let original = b"SQLite format 3\0truncated fixture";
+    std::fs::write(&path, original).unwrap();
+
+    let error = match Db::open_at(&path) {
+        Ok(_) => panic!("a truncated database must not be treated as a fresh database"),
+        Err(error) => error,
+    };
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("corrupt") || message.contains("integrity"),
+        "{message}"
+    );
+    assert!(message.contains("pre-migration backup"), "{message}");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+}
+
+#[test]
+fn opening_a_version_zero_database_with_tables_does_not_reset_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thegn.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE preserved_state(value TEXT); INSERT INTO preserved_state VALUES ('keep');",
+        )
+        .unwrap();
+    }
+    let original = std::fs::read(&path).unwrap();
+
+    let error = match Db::open_at(&path) {
+        Ok(_) => panic!("a schema-less database containing state must not be initialized as fresh"),
+        Err(error) => error,
+    };
+    let message = format!("{error:#}");
+    assert!(message.contains("schema version 0"), "{message}");
+    assert!(
+        message.contains("could discard existing state"),
+        "{message}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+}
+
+#[test]
+fn opening_a_database_with_a_negative_schema_stamp_preserves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thegn.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE preserved_state(value TEXT); INSERT INTO preserved_state VALUES ('keep'); PRAGMA user_version = -1;")
+            .unwrap();
+    }
+    let original = std::fs::read(&path).unwrap();
+
+    let error = match Db::open_at(&path) {
+        Ok(_) => panic!("a negative schema stamp must be rejected"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("invalid negative schema version -1")
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn version_zero_state_on_a_non_utf8_path_is_preserved() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut name = b"state-".to_vec();
+    name.push(0xff);
+    name.extend_from_slice(b".db");
+    let path = dir.path().join(std::ffi::OsString::from_vec(name));
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE preserved_state(value TEXT); INSERT INTO preserved_state VALUES ('keep');")
+            .unwrap();
+    }
+    let original = std::fs::read(&path).unwrap();
+
+    let error = match Db::open_at(&path) {
+        Ok(_) => panic!("a non-UTF-8 version-zero database containing state must be rejected"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("schema version 0"));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
 }
 
 #[test]
@@ -5845,6 +6056,7 @@ fn newer_db_takes_the_tolerant_read_only_path() {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
             .unwrap();
     }
+    let original = std::fs::read(&path).unwrap();
 
     // Reopen under the override: tolerant fast path, reads without writes.
     {
@@ -5864,6 +6076,7 @@ fn newer_db_takes_the_tolerant_read_only_path() {
             "an older build must not write a newer-schema DB"
         );
     }
+    assert_eq!(std::fs::read(&path).unwrap(), original);
 
     // Second reopen: mismatch stays reported and the rejected write did not
     // leave a row behind.
@@ -5881,6 +6094,7 @@ fn newer_db_takes_the_tolerant_read_only_path() {
             .unwrap();
         assert_eq!(ver, SCHEMA_VERSION + 1);
     }
+    assert_eq!(std::fs::read(&path).unwrap(), original);
 
     // best-effort: test cleanup: scratch removal must never fail the test
     let _ = std::fs::remove_dir_all(&dir);
@@ -6501,6 +6715,8 @@ fn my_work_cache_scope_transition_keeps_global_and_originless_tracker_work() {
         note: "source note".into(),
         source_repo: Some(origin.clone()),
         cache_version: 1,
+        issue_scope: None,
+        issue_scope_accounts: Vec::new(),
     };
     db.put_my_work_cache("/repo", &serde_json::to_string(&feed).unwrap())
         .unwrap();
@@ -6523,6 +6739,36 @@ fn my_work_cache_scope_transition_keeps_global_and_originless_tracker_work() {
         ..local
     };
     assert!(legacy.for_scope(None, false).rows.is_empty());
+}
+
+#[test]
+fn my_work_cache_skips_identical_payload_but_replaces_with_empty_feed() {
+    let db = Db::open_memory().unwrap();
+    let feed = crate::work::MyWorkFeed {
+        rows: vec![crate::work::WorkRow {
+            kind: crate::work::WorkKind::Issue,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let populated = serde_json::to_string(&feed).unwrap();
+    db.put_my_work_cache("/repo", &populated).unwrap();
+
+    let changes_before: i64 = db
+        .conn()
+        .query_row("SELECT total_changes()", [], |row| row.get(0))
+        .unwrap();
+    db.put_my_work_cache("/repo", &populated).unwrap();
+    let changes_after: i64 = db
+        .conn()
+        .query_row("SELECT total_changes()", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(changes_after, changes_before);
+
+    let empty_feed = serde_json::to_string(&crate::work::MyWorkFeed::default()).unwrap();
+    db.put_my_work_cache("/repo", &empty_feed).unwrap();
+    let (stored, _) = db.get_my_work_cache("/repo").unwrap().unwrap();
+    assert_eq!(stored, empty_feed);
 }
 
 /// THE-516: two legacy rows that share a slugged tab name (the old

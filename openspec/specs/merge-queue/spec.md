@@ -131,6 +131,20 @@ clobbering uncommitted work.
 - **THEN** the target ref is not advanced and the row is marked `ready` for a
   later explicit land
 
+### Requirement: Queue views prioritize actionable rows
+
+Thegn SHALL order merge-queue view rows by status priority, then by enqueue
+time oldest first within a priority. Blocked rows precede working rows, which
+precede queued or ready rows; landed and unrecognized statuses follow those
+active rows. This view ordering does not change the drain's oldest-queued-first
+processing order.
+
+#### Scenario: Higher-priority rows precede older lower-priority rows
+
+- **WHEN** a queue view contains a newer blocked row and an older ready row
+- **THEN** the blocked row is shown first, with rows of the same priority ordered
+  oldest enqueue time first
+
 ### Requirement: Host-run merge gate results are labeled untrusted
 
 When a merge gate runs without an isolated runner, user-facing gate results
@@ -144,12 +158,19 @@ by default and run host gates only when the user explicitly sets
 - **WHEN** a merge gate runs and no `gate_sandbox` value is configured
 - **THEN** the gate, setup and regeneration commands run in the sealed sandbox
 
+#### Scenario: OCI backend cannot mount a not-yet-created gate workspace
+
+- **WHEN** a sealed gate resolves to a local OCI backend
+- **THEN** it is held as an infrastructure error with guidance to install
+  bubblewrap if needed and configure `[sandbox] backend = "bwrap"`
+
 #### Scenario: No supported local sandbox is available
 
 - **WHEN** a sealed gate cannot resolve or start because no supported local
   runtime is available
 - **THEN** it is held as an infrastructure error with guidance to install
-  Podman or Docker, or explicitly set `gate_sandbox = "off"` to opt out
+  bubblewrap if needed and configure `[sandbox] backend = "bwrap"`, or set
+  `gate_sandbox = "off"` to opt out
 
 #### Scenario: Host-run gate result is labeled
 
@@ -215,22 +236,59 @@ unresolved.
 
 When `conflict_handoff` is `"agent"` and an agent is configured — either as an
 `agent_command` template or as the name of a configured `[[agents]]` entry — the
-driver SHALL dispatch a headless CLI agent to fix a branch that has a textual
-merge conflict or fails the test gate, running the agent in that branch's own
-worktree with a task prompt describing the conflict paths or the gate output.
-The prompt SHALL be rendered from a configurable template for that failure kind,
-defaulting to thegn's built-in instructions when the user has not supplied one.
-After the agent finishes, the driver SHALL re-attempt the fold; it SHALL retry up
-to `agent_max_attempts` and mark the branch `needs_human` if it still cannot
-land. The agent MUST NOT be relied on to merge into the target — thegn performs
-the land itself, so the object-DB coherence guarantee and the merge guard hold.
-Each agent invocation SHALL be bounded by `agent_timeout_secs`.
+driver SHALL admit a headless CLI agent through the configured isolation floor
+to fix a branch that has a textual merge conflict or fails the test gate. The
+agent SHALL run in that branch's own worktree with a task prompt rendered from
+the configurable template for that failure kind, defaulting to thegn's built-in
+instructions when the user has not supplied one. The built-in prompt SHALL
+include the target branch and the target base commit OID used by the failed
+attempt, plus the conflicted paths for a conflict or bounded gate-log tail for
+a red gate. A custom template MAY omit any available field. Gate output is available
+only when the fold succeeds and a gate is enabled; a textual conflict returns
+before gate execution. A sandbox admission refusal SHALL hold the row without
+spending an agent attempt. After the agent finishes, the driver SHALL
+re-attempt the fold and gate;
+it SHALL retry up to `agent_max_attempts` and mark the branch `needs_human` if it
+still cannot land. The agent MUST NOT be relied on to merge into the target —
+thegn performs the land itself, so the object-DB coherence guarantee and the
+merge guard hold. Each agent invocation SHALL be bounded by
+`agent_timeout_secs`.
 
 #### Scenario: The agent resolves a conflict and the branch lands
 
 - **WHEN** a queued branch conflicts with the target and the agent resolves it in
   the worktree
-- **THEN** the driver's re-attempt folds the branch clean and lands it
+- **THEN** the built-in task contains the target branch, target base commit OID,
+  and conflict paths, the driver re-folds the branch, and runs an enabled gate
+  only after a clean fold; the target advances only after the configured gate
+  passes or no gate is enabled
+
+#### Scenario: A gate failure carries its log into the agent task
+
+- **WHEN** a clean fold fails the configured gate and the agent is admitted
+- **THEN** the built-in task contains the target branch, target base commit OID,
+  and bounded gate-log tail, and the fold and enabled gate run again after the
+  agent finishes
+
+#### Scenario: Sandbox admission refuses an agent task
+
+- **WHEN** the configured isolation floor cannot admit the merge-queue agent
+- **THEN** the row is held as `agent_blocked`, no agent starts, and no attempt is
+  spent
+
+#### Scenario: The systemd scope cannot connect to the user bus
+
+- **WHEN** the outer systemd scope wrapper cannot connect to the user bus before
+  the queued agent starts
+- **THEN** the row is held as `agent_blocked` with the wrapper diagnostic, and
+  no fixer attempt is spent
+
+#### Scenario: Sandboxed queue fixer can commit its repair
+
+- **WHEN** an admitted merge-queue fixer resolves a conflict in the queued
+  worktree, including a top-level branch
+- **THEN** it can write the commit and branch metadata needed to land the repair
+  while writes outside its sandbox mounts remain denied
 
 #### Scenario: The agent cannot fix it within the attempt budget
 
@@ -932,6 +990,34 @@ cleanup, success messages, or automatic expiry sweeps.
 - **WHEN** automatic landing is disabled
 - **THEN** automatic attempts remain Ready while explicit manual integration can
   land only after a successful gate and target CAS.
+
+### Requirement: Every landing is gated or attestation-bound
+
+Every merge-queue landing door MUST run the configured gate on the exact folded
+tip before target CAS. A missing gate command or `gate_on = false` MUST hold the
+landing unless the explicit trusted-land path proves an attestation matches the
+source commit and current target tip, and the fold preserves the attested tree.
+The drain MUST pin the verified source tip through gate execution and landing;
+any source movement MUST refuse the landing. Any attestation-based skip MUST be
+labelled in user-visible output and retained in the audit record.
+
+#### Scenario: Gate disabled without a matching attestation
+
+- **WHEN** any landing door is asked to land with no active gate and no matching
+  trusted attestation
+- **THEN** the target remains unchanged and the caller receives a gate refusal
+
+#### Scenario: Source tip moves after verification
+
+- **WHEN** the verified source tip moves before the target CAS
+- **THEN** the target remains unchanged and the landing is refused
+
+#### Scenario: Trusted gate skip matches the current source and target
+
+- **WHEN** an explicit trusted-land request has a commit- and target-bound
+  attestation whose tree is preserved by the fold
+- **THEN** the gate may be skipped and the output and audit trail identify the
+  attestation used
 
 ### Requirement: Queued local branch identity is fenced through drain and lifecycle
 

@@ -932,6 +932,7 @@ mod tests {
             shared_layouts: Arc::new(Mutex::new(HashMap::new())),
             layout_owners: Arc::new(Mutex::new(HashMap::new())),
             actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            shutdown_serial: tokio::sync::Mutex::new(()),
             accepting: AtomicBool::new(true),
             tombs: Arc::new(tokio::sync::Mutex::new(Graveyard::new(
                 MAX_TOMBSTONES,

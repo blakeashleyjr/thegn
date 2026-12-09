@@ -11,6 +11,10 @@
 //! current-thread runtime and one reqwest connection pool; it does not sleep
 //! during backoff. HTTP 5xx and undecodable responses also feed the circuit;
 //! while it is open, issue/search CLI poll operations return its held error.
+//!
+//! This is a GitHub PR data provider, not an analytics client: it only issues
+//! requests as part of the local worktree PR refresh path when a GitHub token
+//! and matching local checkout are present.
 
 use crate::issue::http::{TrackerHttpBudget, TrackerHttpClient};
 use serde_json::Value;
@@ -167,7 +171,10 @@ where
             rows.truncate(wanted);
             return Ok(rows);
         }
-        let next = next.expect("checked above");
+        let Some(next) = next else {
+            rows.truncate(wanted);
+            return Ok(rows);
+        };
         if !seen.insert(next.clone()) {
             return Err(ForgeError::NotConfigured(
                 "repeating GraphQL PR list cursor".into(),
@@ -1113,7 +1120,7 @@ struct TokenPermit(&'static std::sync::atomic::AtomicUsize);
 impl TokenPermit {
     fn acquire(budget: &'static std::sync::atomic::AtomicUsize) -> Option<Self> {
         budget
-            .fetch_update(
+            .try_update(
                 std::sync::atomic::Ordering::AcqRel,
                 std::sync::atomic::Ordering::Acquire,
                 |active| (active < MAX_TOKEN_HELPERS).then_some(active + 1),
@@ -1477,6 +1484,29 @@ mod tests {
             other => panic!("expected Pr, got {other:?}"),
         }
         assert_eq!(panel.fetched_at, 7);
+    }
+
+    #[test]
+    fn graphql_pr_preserves_provider_values_for_identity_and_cache_admission() {
+        let hostile = "title\nforged\u{202e}";
+        let resp = serde_json::json!({
+          "data": { "repository": { "pullRequests": { "nodes": [{
+            "number": 42, "title": hostile, "state": "OPEN",
+            "url": "https://github.com/x/y/pull/42", "isDraft": false,
+            "headRefName": "feat\u{202e}ure", "baseRefName": "main",
+            "headRepository": {"nameWithOwner": "x/y"}
+          }]}}}
+        });
+        let panel = parse_graphql_pr(&resp, "/wt", "feat\nbranch", 7);
+        let PanelState::Pr(pr) = &panel.state else {
+            panic!("expected PR panel");
+        };
+        assert_eq!(pr.title, hostile);
+        assert_eq!(pr.head_ref_name, "feat\u{202e}ure");
+        assert_eq!(panel.branch, "feat\nbranch");
+        let json = serde_json::to_string(&panel).unwrap();
+        assert!(json.contains("\\n"));
+        assert!(json.contains('\u{202e}'));
     }
 
     #[test]

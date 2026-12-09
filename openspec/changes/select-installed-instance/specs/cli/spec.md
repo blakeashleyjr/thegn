@@ -1,0 +1,42 @@
+## MODIFIED Requirements
+
+### Requirement: Select an installed instance
+
+The CLI SHALL accept `thegn --instance stable|dev <command>` alongside the
+existing global options before startup resolves configuration, migration or
+daemon paths. It SHALL reject duplicate selectors before handoff, clear
+inherited instance-routing and credential environment variables, set the
+selected installation's config and state roots, preserve `XDG_RUNTIME_DIR`,
+and preserve native command arguments without shell parsing. The resolver
+SHALL use the host-supplied installation paths. `thegn instance env
+stable|dev [--json] [--unset]` SHALL describe the same environment and redact
+credential-like values. `thegn instance exec stable|dev -- <command...>` SHALL
+run the first operand as the program, pass remaining operands unchanged, and
+preserve the command's exit status. A selected command SHALL refuse a schema
+mismatch before opening a migration path.
+
+#### Scenario: Stable command from a dev shell
+
+- **WHEN** a caller runs `thegn --profile work --instance stable api call
+  issues.list` with dev overrides in its environment
+- **THEN** the stable binary sees stable config and state paths, and none of
+  the inherited instance overrides or credentials
+
+#### Scenario: Hook executes a command without a shell
+
+- **WHEN** a hook runs `thegn instance exec stable -- git push`
+- **THEN** git and its hooks receive the stable environment, preserve argv
+  boundaries, and return the command's exit status unchanged
+
+#### Scenario: Unknown or uninstalled instance
+
+- **WHEN** an unknown instance is selected or its binary is unavailable
+- **THEN** the CLI exits with status 3 and reports known instance names or an
+  installation hint
+
+#### Scenario: Schema mismatch
+
+- **WHEN** a selected instance's database schema does not match the selected
+  binary's supported schema
+- **THEN** the command reports the mismatch and leaves the database version
+  unchanged

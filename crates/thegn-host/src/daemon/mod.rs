@@ -60,6 +60,16 @@ pub(crate) const SESSION_MIGRATION_FENCE_VERSION_SUFFIX: &str = "+session-migrat
 /// [`thegn_svc::control::client::DAEMON_HEARTBEAT_TTL_MS`] as live.
 const HEARTBEAT_SECS: u64 = 15;
 
+/// The daemon mostly multiplexes session actors and control sockets; blocking
+/// filesystem/process work uses Tokio's separate blocking pool. Keep the idle
+/// async worker floor independent of the host's available CPU count.
+const DAEMON_RUNTIME_WORKERS: usize = 4;
+
+/// Bound concurrent blocking jobs as well as async workers. Git, database and
+/// process operations can queue behind this limit instead of creating hundreds
+/// of idle Tokio blocking threads.
+const DAEMON_RUNTIME_BLOCKING_THREADS: usize = 16;
+
 /// Maximum registry rows handled per scope during one startup sweep (THE-295).
 const MAX_SCOPE_REGISTRY_ROWS: usize = 256;
 
@@ -166,13 +176,14 @@ pub(crate) fn compose_guard(
 pub(crate) fn daemon_socket_usable(dcfg: &thegn_core::config::DaemonConfig) -> bool {
     let socket = socket_path(dcfg);
     static PROBES: std::sync::OnceLock<Mutex<HashMap<PathBuf, bool>>> = std::sync::OnceLock::new();
-    let probes = PROBES.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut probes = probes
+    let cache = PROBES.get_or_init(|| Mutex::new(HashMap::new()));
+    let guard = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(usable) = probes.get(&socket) {
+    if let Some(usable) = guard.get(&socket) {
         return *usable;
     }
+    drop(guard);
     let legacy = thegn_core::config_daemon::legacy_socket_path(
         &thegn_core::util::xdg_state_home().join("thegn"),
     );
@@ -200,7 +211,10 @@ pub(crate) fn daemon_socket_usable(dcfg: &thegn_core::config::DaemonConfig) -> b
             legacy_socket_state() != LegacySocketState::Live && socket != legacy
         }
     };
-    probes.insert(socket, usable);
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(socket, usable);
     usable
 }
 
@@ -1183,6 +1197,49 @@ pub(crate) enum LegacySocketState {
     Live,
 }
 
+#[cfg(unix)]
+const LEGACY_CONNECT_DEADLINE: std::time::Duration = std::time::Duration::from_millis(250);
+
+#[cfg(unix)]
+static LEGACY_CONNECT_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+fn legacy_connect_error(path: &std::path::Path) -> Option<std::io::ErrorKind> {
+    use std::sync::mpsc;
+    if LEGACY_CONNECT_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return Some(std::io::ErrorKind::TimedOut);
+    }
+    let path = path.to_path_buf();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let spawned = thegn_core::thread_name::try_spawn_named("thegn-legacy", move || {
+        crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
+        let result = std::os::unix::net::UnixStream::connect(path).map(|_| ());
+        let result = result.map_err(|error| error.kind());
+        // The receiver may have reached its deadline before this probe finished.
+        let _send_result = tx.send(result);
+        LEGACY_CONNECT_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    });
+    if spawned.is_err() {
+        LEGACY_CONNECT_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+        return Some(std::io::ErrorKind::Other);
+    }
+    match rx.recv_timeout(LEGACY_CONNECT_DEADLINE) {
+        Ok(Ok(())) => None,
+        Ok(Err(kind)) => Some(kind),
+        Err(mpsc::RecvTimeoutError::Timeout) => Some(std::io::ErrorKind::TimedOut),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Some(std::io::ErrorKind::Other),
+    }
+}
+
 pub(crate) fn legacy_socket_decision(
     exists: bool,
     error: Option<std::io::ErrorKind>,
@@ -1213,9 +1270,7 @@ pub(crate) fn legacy_socket_state() -> LegacySocketState {
     );
     let exists = std::fs::symlink_metadata(&legacy).is_ok();
     #[cfg(unix)]
-    let connect_error = std::os::unix::net::UnixStream::connect(&legacy)
-        .err()
-        .map(|e| e.kind());
+    let connect_error = legacy_connect_error(&legacy);
     #[cfg(not(unix))]
     let connect_error = Some(std::io::ErrorKind::Other);
     legacy_socket_decision(exists, connect_error)
@@ -1290,9 +1345,7 @@ fn reconcile_legacy_runtime_socket() {
         let exists = metadata.is_ok();
         let is_socket = metadata.as_ref().is_ok_and(|md| md.file_type().is_socket());
         let connect_error = if is_socket {
-            std::os::unix::net::UnixStream::connect(&runtime_legacy)
-                .err()
-                .map(|error| error.kind())
+            legacy_connect_error(&runtime_legacy)
         } else {
             None
         };
@@ -1412,14 +1465,16 @@ fn configured_browser_bundle_dir(configured: &str) -> Result<Option<PathBuf>> {
         return Ok(None);
     }
     let path = std::fs::canonicalize(configured)
-        .with_context(|| format!("serve.browser_bundle_dir cannot be opened: {configured}"))?;
+        .with_context(|| format!("serve.browser_bundle_dir cannot be opened: {configured}"))
+        .map_err(|error| error.context("thegn-refusal:browser-bundle-open"))?;
     let metadata = std::fs::metadata(&path)
         .with_context(|| format!("inspect serve.browser_bundle_dir: {}", path.display()))?;
     if !metadata.is_dir() {
-        anyhow::bail!(
+        return Err(anyhow::anyhow!(
             "serve.browser_bundle_dir must name an existing directory: {}",
             path.display()
-        );
+        )
+        .context("thegn-refusal:browser-bundle-not-directory"));
     }
     Ok(Some(path))
 }
@@ -1490,21 +1545,24 @@ fn direct_control_secret() -> Result<[u8; 32]> {
 /// and serves until shutdown. Exits 0 immediately if another daemon already
 /// owns the socket.
 pub(crate) fn run_blocking(cfg: &Config, socket_override: Option<PathBuf>) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("daemon runtime")?;
+    let rt = daemon_runtime()?;
     rt.block_on(run(cfg, socket_override, None))
 }
 
 /// Entry point for `thegn serve` (foreground): the daemon runtime + a TCP
 /// listener (HTTP/WS + gRPC, bearer-token auth) + a printed pairing URL.
 pub(crate) fn serve_blocking(cfg: &Config, opts: ServeOpts) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let rt = daemon_runtime()?;
+    rt.block_on(run(cfg, None, Some(opts)))
+}
+
+fn daemon_runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(DAEMON_RUNTIME_WORKERS)
+        .max_blocking_threads(DAEMON_RUNTIME_BLOCKING_THREADS)
         .enable_all()
         .build()
-        .context("daemon runtime")?;
-    rt.block_on(run(cfg, None, Some(opts)))
+        .context("daemon runtime")
 }
 
 async fn run(
@@ -1751,6 +1809,7 @@ async fn run(
         shared_layouts: Arc::new(std::sync::Mutex::new(HashMap::new())),
         layout_owners: Arc::new(std::sync::Mutex::new(HashMap::new())),
         actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            shutdown_serial: tokio::sync::Mutex::new(()),
         accepting: std::sync::atomic::AtomicBool::new(true),
         tombs: Arc::new(tokio::sync::Mutex::new(
             thegn_core::graveyard::Graveyard::new(
@@ -1873,6 +1932,7 @@ async fn run(
             tonic::service::Routes::new(thegn_svc::control::grpc::ControlServer::new(local_grpc))
                 .into_axum_router(),
         );
+    let app = thegn_svc::control::http::normalize_assembled_router(app);
 
     // Serve mode: one policy-controlled TCP listener for HTTP/WS/SSE + gRPC,
     // with bearer tokens REQUIRED (never local_admin on TCP). Native transport
@@ -1932,6 +1992,7 @@ async fn run(
                 .into_axum_router(),
         );
         let tcp_app = with_browser_bundle(tcp_app, browser_bundle_dir);
+        let tcp_app = thegn_svc::control::http::normalize_assembled_router(tcp_app);
         #[cfg(feature = "iroh")]
         if opts.iroh_direct {
             let endpoint = thegn_svc::control::iroh::bind_direct(direct_control_secret()?).await?;
@@ -2322,6 +2383,72 @@ fn daemon_busy(sessions: usize, schedule_or_producer_armed: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn assembled_router_normalizes_fallback_and_serves_browser_assets() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt as _;
+
+        let bundle = tempfile::tempdir().unwrap();
+        std::fs::write(bundle.path().join("index.html"), "browser bundle").unwrap();
+        let app = axum::Router::new()
+            .merge(tonic::service::Routes::default().into_axum_router());
+        let app = super::with_browser_bundle(app, Some(bundle.path().to_path_buf()));
+        let app = thegn_svc::control::http::normalize_assembled_router(app);
+
+        let asset = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(asset.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(asset.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), b"browser bundle");
+
+        let unknown = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/not-a-route")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+        let bytes = axum::body::to_bytes(unknown.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let error: thegn_svc::control::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error.code, thegn_svc::control::ControlErrorCode::NotFound);
+
+        let grpc = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/unimplemented")
+                    .header("content-type", "application/grpc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(grpc.status(), StatusCode::OK);
+        assert!(grpc
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("application/grpc")));
+    }
+
+    #[test]
+    fn daemon_runtime_uses_the_configured_async_worker_floor() {
+        let runtime = super::daemon_runtime().expect("build daemon runtime");
+        assert_eq!(runtime.metrics().num_workers(), super::DAEMON_RUNTIME_WORKERS);
+    }
+
     use super::*;
 
     #[cfg(unix)]
@@ -2450,7 +2577,7 @@ mod tests {
             Ok(_) => panic!("CLI connect must refuse a foreign daemon scope"),
             Err(error) => error,
         };
-        assert!(error.to_string().contains("different state directory"));
+        assert!(format!("{error:#}").contains("different state directory"));
         stop_connect_test_daemon(server).await;
 
         let local_socket = state.root().join("local.sock");

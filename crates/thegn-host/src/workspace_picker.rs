@@ -58,6 +58,20 @@ enum DiscoveryEvent {
     },
 }
 
+#[derive(Debug, Clone)]
+enum OfferDestination {
+    Add { label: String, input: String },
+    Create { label: String, input: String },
+    Clone { label: String, input: String },
+}
+
+#[derive(Debug)]
+struct OfferLookupEvent {
+    generation: u64,
+    query: String,
+    destination: Option<OfferDestination>,
+}
+
 static DISCOVERY_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// One current scan plus one retiring scan; the owner may adjust this policy value.
@@ -317,10 +331,14 @@ pub(crate) struct WorkspacePicker {
     mode: PickerMode,
     /// Lifecycle phase (Browse / Cloning / Error).
     phase: Phase,
-    /// Fuzzy-filter field (kept across Tab toggles).
+    /// Fuzzy-filter field; Tab carries its text to the manual field.
     query: TextField,
-    /// Manual-entry field (kept across Tab toggles).
+    /// Manual-entry field; Tab carries its text to the fuzzy field.
     manual: TextField,
+    carry: Option<String>,
+    /// Configured projects directory used to turn a fuzzy create offer into
+    /// the same concrete path accepted by the manual submit flow.
+    projects_dir: String,
     items: Vec<RepoEntry>,
     /// Paths in `items`, so discovery and seed merges dedup in O(1) on the event loop.
     item_paths: HashSet<String>,
@@ -355,6 +373,11 @@ pub(crate) struct WorkspacePicker {
     scan_depth: usize,
     result_tx: tokio::sync::mpsc::Sender<DiscoveryEvent>,
     result_rx: tokio::sync::mpsc::Receiver<DiscoveryEvent>,
+    offer_lookup_tx: tokio::sync::mpsc::UnboundedSender<OfferLookupEvent>,
+    offer_lookup_rx: tokio::sync::mpsc::UnboundedReceiver<OfferLookupEvent>,
+    offer_lookup_generation: u64,
+    offer_lookup: Option<(String, Option<OfferDestination>)>,
+    offer_lookup_waker: Option<TerminalWaker>,
 }
 
 impl Drop for WorkspacePicker {
@@ -377,9 +400,52 @@ fn entry(path: String, identity: Option<String>) -> RepoEntry {
     }
 }
 
+fn resolve_offer_destination(query: &str, projects_dir: &str) -> Option<OfferDestination> {
+    if crate::workspace_create::looks_like_git_url(query) {
+        return Some(OfferDestination::Clone {
+            label: format!("⇣ clone {query}"),
+            input: query.to_string(),
+        });
+    }
+    let expanded = thegn_core::util::expand_tilde(query);
+    let typed_path = std::path::PathBuf::from(&expanded);
+    let bare_name = !expanded.starts_with('~')
+        && typed_path.components().count() == 1
+        && matches!(typed_path.components().next(), Some(std::path::Component::Normal(_)));
+    let path = if bare_name {
+        let root = std::path::PathBuf::from(thegn_core::util::expand_tilde(projects_dir));
+        if root.as_os_str().is_empty() {
+            return None;
+        }
+        root.join(&typed_path)
+    } else if typed_path.is_absolute() {
+        typed_path
+    } else {
+        std::env::current_dir().ok()?.join(typed_path)
+    };
+    if path.is_dir() {
+        return Some(OfferDestination::Add {
+            label: format!("+ add {}", path.display()),
+            input: path.to_string_lossy().into_owned(),
+        });
+    }
+    if !path.exists() && path.parent().is_some_and(std::path::Path::is_dir) {
+        return Some(OfferDestination::Create {
+            label: format!(
+                "+ create new repo \"{}\" in {}",
+                path.file_name()?.to_string_lossy(),
+                path.parent()?.display()
+            ),
+            input: path.to_string_lossy().into_owned(),
+        });
+    }
+    None
+}
+
 impl WorkspacePicker {
     pub(crate) fn new(seed: Vec<String>, excluded: impl Into<PickerExclusions>) -> Self {
         let (result_tx, result_rx) = tokio::sync::mpsc::channel(4);
+        let (offer_lookup_tx, offer_lookup_rx) = tokio::sync::mpsc::unbounded_channel();
         let excluded = excluded.into();
         let items = seed
             .into_iter()
@@ -397,6 +463,8 @@ impl WorkspacePicker {
             phase: Phase::Browse,
             query: TextField::default(),
             manual: TextField::default(),
+            carry: None,
+            projects_dir: String::new(),
             item_paths: items.iter().map(|item| item.path.clone()).collect(),
             item_ids,
             items,
@@ -421,6 +489,11 @@ impl WorkspacePicker {
             scan_depth: 0,
             result_tx,
             result_rx,
+            offer_lookup_tx,
+            offer_lookup_rx,
+            offer_lookup_generation: 0,
+            offer_lookup: None,
+            offer_lookup_waker: None,
         };
         p.recompute();
         p
@@ -432,6 +505,14 @@ impl WorkspacePicker {
     pub(crate) fn start_manual(&mut self, prefill: impl Into<String>) {
         self.mode = PickerMode::Manual;
         self.manual = TextField::new(prefill);
+    }
+
+    pub(crate) fn set_projects_dir(&mut self, projects_dir: impl Into<String>) {
+        self.projects_dir = projects_dir.into();
+    }
+
+    pub(crate) fn set_offer_lookup_waker(&mut self, waker: TerminalWaker) {
+        self.offer_lookup_waker = Some(waker);
     }
 
     pub(crate) fn mark_db_pending(&mut self, key: String, generation: u64) {
@@ -469,6 +550,8 @@ impl WorkspacePicker {
         seed: Vec<String>,
         excluded: impl Into<PickerExclusions>,
     ) {
+        let selected_path = self.selected_path().map(str::to_string);
+        let selected_offer = self.selected >= self.matches.len() && self.create_offer().is_some();
         let excluded = excluded.into();
         let mut items = seed
             .into_iter()
@@ -501,6 +584,7 @@ impl WorkspacePicker {
         self.item_ids = ids;
         self.excluded = excluded;
         self.recompute();
+        self.restore_selection(selected_path.as_deref(), selected_offer);
     }
 
     /// Enter the clone-in-flight phase (the manual `Clone` submit): the picker
@@ -634,6 +718,8 @@ impl WorkspacePicker {
     /// Start a deferred scan when a slot is free and merge finished results.
     /// Returns whether anything changed (→ the caller marks the frame dirty).
     pub(crate) fn drain_discovery(&mut self) -> bool {
+        let selected_path = self.selected_path().map(str::to_string);
+        let selected_offer = self.selected >= self.matches.len() && self.create_offer().is_some();
         let deferred_waker = self
             .deferred_discovery
             .as_ref()
@@ -686,6 +772,7 @@ impl WorkspacePicker {
         }
         if self.items.len() > old_len {
             self.rank_appended(old_len);
+            self.restore_selection(selected_path.as_deref(), selected_offer);
         }
         changed || started
     }
@@ -708,6 +795,107 @@ impl WorkspacePicker {
             .get(self.selected)
             .and_then(|&i| self.items.get(i))
             .map(|e| e.path.as_str())
+    }
+
+    /// The virtual last row that lets the current fuzzy query enter the
+    /// existing manual classification/confirmation flow.
+    fn create_offer(&self) -> Option<(String, String)> {
+        let query = self.query.as_str().trim();
+        if query.is_empty() || self.has_exact_match(query) {
+            return None;
+        }
+        let (cached_query, destination) = self.offer_lookup.as_ref()?;
+        if cached_query != query {
+            return None;
+        }
+        destination.as_ref().map(|destination| match destination {
+            OfferDestination::Add { label, input }
+            | OfferDestination::Create { label, input }
+            | OfferDestination::Clone { label, input } => (label.clone(), input.clone()),
+        })
+    }
+
+    fn request_offer_lookup(&mut self) {
+        self.offer_lookup = None;
+        self.offer_lookup_generation = self.offer_lookup_generation.wrapping_add(1);
+        let query = self.query.as_str().trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let Some(waker) = self.offer_lookup_waker.clone() else {
+            return;
+        };
+        let generation = self.offer_lookup_generation;
+        let projects_dir = self.projects_dir.clone();
+        let tx = self.offer_lookup_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let destination = resolve_offer_destination(&query, &projects_dir);
+            if tx.send(OfferLookupEvent {
+                generation,
+                query,
+                destination,
+            }).is_ok() && let Err(error) = waker.wake()
+            {
+                tracing::debug!(target: "thegn::workspace_picker", %error, "offer lookup wake failed");
+            }
+        });
+    }
+
+    pub(crate) fn drain_offer_lookup(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(event) = self.offer_lookup_rx.try_recv() {
+            if event.generation == self.offer_lookup_generation
+                && event.query == self.query.as_str().trim()
+            {
+                self.offer_lookup = Some((event.query, event.destination));
+                self.clamp_selection_and_scroll();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn restore_selection(&mut self, selected_path: Option<&str>, selected_offer: bool) {
+        if selected_offer && self.create_offer().is_some() {
+            self.selected = self.matches.len();
+        } else if selected_offer {
+            let query = self.query.as_str().trim();
+            if let Some(index) = self.matches.iter().position(|&i| {
+                self.items.get(i).is_some_and(|entry| {
+                    entry.name == query || entry.path == query
+                })
+            }) {
+                self.selected = index;
+            }
+        } else if let Some(path) = selected_path
+            && let Some(index) = self.matches.iter().position(|&i| {
+                self.items.get(i).is_some_and(|entry| entry.path == path)
+            })
+        {
+            self.selected = index;
+        }
+        self.clamp_selection_and_scroll();
+    }
+
+    #[cfg(test)]
+    fn apply_offer_lookup_for_test(
+        &mut self,
+        query: String,
+        destination: Option<OfferDestination>,
+    ) {
+        self.offer_lookup = Some((query, destination));
+    }
+
+    fn has_exact_match(&self, query: &str) -> bool {
+        self.matches.iter().any(|&index| {
+            self.items.get(index).is_some_and(|item| {
+                item.name == query || item.path == query
+            })
+        })
+    }
+
+    fn selectable_count(&self) -> usize {
+        self.matches.len() + usize::from(self.create_offer().is_some())
     }
 
     fn recompute(&mut self) {
@@ -782,15 +970,17 @@ impl WorkspacePicker {
     }
 
     fn clamp_selection_and_scroll(&mut self) {
-        if self.selected >= self.matches.len() {
-            self.selected = self.matches.len().saturating_sub(1);
+        let count = self.selectable_count();
+        if self.selected >= count {
+            self.selected = count.saturating_sub(1);
         }
         self.clamp_scroll();
     }
 
     fn move_down(&mut self) {
-        if !self.matches.is_empty() {
-            self.selected = (self.selected + 1).min(self.matches.len() - 1);
+        let count = self.selectable_count();
+        if count > 0 {
+            self.selected = (self.selected + 1).min(count - 1);
             self.clamp_scroll();
         }
     }
@@ -820,6 +1010,7 @@ impl WorkspacePicker {
     fn on_query_edit(&mut self) {
         self.selected = 0;
         self.scroll_offset = 0;
+        self.request_offer_lookup();
         self.recompute();
     }
 
@@ -875,20 +1066,54 @@ impl WorkspacePicker {
         }
         // Any interaction clears a stale inline error.
         self.phase = Phase::Browse;
-        // Tab flips fuzzy ⇄ manual; both buffers survive the round-trip.
+        // Tab carries the active text into the other field. The field being
+        // switched from wins when both contain different text. An empty source
+        // is meaningful when the destination still has the last carried text.
         if matches!(key, KeyCode::Tab) {
-            self.mode = match self.mode {
-                PickerMode::Fuzzy => PickerMode::Manual,
-                PickerMode::Manual => PickerMode::Fuzzy,
-            };
+            match self.mode {
+                PickerMode::Fuzzy => {
+                    let query = self.query.as_str().to_string();
+                    if !query.is_empty()
+                        || self.manual.is_empty()
+                        || self.carry.as_deref() == Some(self.manual.as_str())
+                    {
+                        self.manual = TextField::new(query);
+                    }
+                    self.carry = Some(self.manual.as_str().to_string());
+                    self.mode = PickerMode::Manual;
+                }
+                PickerMode::Manual => {
+                    let manual = self.manual.as_str().to_string();
+                    if !manual.is_empty()
+                        || self.query.is_empty()
+                        || self.carry.as_deref() == Some(self.query.as_str())
+                    {
+                        self.query = TextField::new(manual);
+                    }
+                    self.carry = Some(self.query.as_str().to_string());
+                    self.mode = PickerMode::Fuzzy;
+                    self.selected = 0;
+                    self.scroll_offset = 0;
+                    self.request_offer_lookup();
+                    self.recompute();
+                }
+            }
             return PickerOutcome::Pending;
         }
         match self.mode {
             PickerMode::Fuzzy => match key {
-                KeyCode::Enter => self
-                    .selected_path()
-                    .map(|p| PickerOutcome::OpenRepo(p.to_string()))
-                    .unwrap_or(PickerOutcome::Pending),
+                KeyCode::Enter => {
+                    if self.selected < self.matches.len() {
+                        self.selected_path()
+                            .map(|p| PickerOutcome::OpenRepo(p.to_string()))
+                            .unwrap_or(PickerOutcome::Pending)
+                    } else {
+                        self.create_offer().map_or(PickerOutcome::Pending, |(_, input)| {
+                            self.manual = TextField::new(self.query.as_str().to_string());
+                            PickerOutcome::Manual(input)
+                        })
+                    }
+                }
                 KeyCode::UpArrow => {
                     self.move_up();
                     PickerOutcome::Pending
@@ -1112,7 +1337,9 @@ impl WorkspacePicker {
             fg: Tok::Slot(S::Ghost3),
         };
         {
-            let shown = self.matches.len().min(MAX_ITEMS);
+            let offer = self.create_offer();
+            let total_rows = self.matches.len() + usize::from(offer.is_some());
+            let shown = total_rows.min(MAX_ITEMS);
             let broad_root = self.broad_roots.first();
             let warning_rows = usize::from(broad_root.is_some());
             let spec = LayerSpec {
@@ -1164,25 +1391,44 @@ impl WorkspacePicker {
             }
 
             let rows_avail = inner.rows.saturating_sub(4 + warning_rows);
+            let visible_start = self
+                .selected
+                .saturating_add(1)
+                .saturating_sub(rows_avail)
+                .min(total_rows.saturating_sub(rows_avail));
             for row in 0..rows_avail {
-                let match_idx = self.scroll_offset + row;
-                let Some(&item_idx) = self.matches.get(match_idx) else {
-                    break;
-                };
-                let Some(item) = self.items.get(item_idx) else {
-                    continue;
-                };
+                let match_idx = visible_start + row;
                 let selected = match_idx == self.selected;
                 let pad = if selected { Tok::SelAccent } else { panel };
-                let name = if selected {
-                    seg(Tok::Slot(S::Text), item.name.clone()).bold()
+                let line = if match_idx < self.matches.len() {
+                    let Some(&item_idx) = self.matches.get(match_idx) else {
+                        break;
+                    };
+                    let Some(item) = self.items.get(item_idx) else {
+                        continue;
+                    };
+                    let name = if selected {
+                        seg(Tok::Slot(S::Text), item.name.clone()).bold()
+                    } else {
+                        seg(Tok::Slot(S::Dim), item.name.clone())
+                    };
+                    Line::split(
+                        vec![sp(1), name],
+                        vec![seg(Tok::Slot(S::Ghost3), item.path.clone()), sp(1)],
+                    )
                 } else {
-                    seg(Tok::Slot(S::Dim), item.name.clone())
+                    let Some((label, _)) = offer.as_ref() else {
+                        break;
+                    };
+                    Line::segs(vec![
+                        sp(1),
+                        seg(
+                            if selected { Tok::Slot(S::Text) } else { Tok::Slot(S::Accent) },
+                            label.clone(),
+                        )
+                        .bold(),
+                    ])
                 };
-                let line = Line::split(
-                    vec![sp(1), name],
-                    vec![seg(Tok::Slot(S::Ghost3), item.path.clone()), sp(1)],
-                );
                 seg::draw_line(
                     surface,
                     inner.x,
@@ -1196,30 +1442,48 @@ impl WorkspacePicker {
             if inner.rows >= 4 {
                 let fy = inner.y + inner.rows - 2;
                 seg::draw_line(surface, inner.x, fy, inner.cols, &rule, panel);
-                let total = self.matches.len();
                 let count_str = if self.truncated {
-                    format!("{total} repos (partial scan)")
+                    format!("{} repos · partial", self.matches.len())
                 } else if self.scanning {
-                    format!("{total} · scanning repo roots…")
-                } else if total > MAX_ITEMS {
-                    let end = (self.scroll_offset + MAX_ITEMS).min(total);
-                    format!("{}-{}/{}", self.scroll_offset + 1, end, total)
+                    format!("{} repos · scanning", self.matches.len())
                 } else {
-                    format!("{total} repos")
+                    format!("{} repos", self.matches.len())
                 };
-                let footer = Line::split(
+                let hints = if offer.is_some() && self.selected >= self.matches.len() {
+                    let action = offer.as_ref().map_or("submit", |(label, _)| {
+                        if label.starts_with("⇣ clone ") {
+                            "clone"
+                        } else if label.starts_with("+ add ") {
+                            "add"
+                        } else {
+                            "create"
+                        }
+                    });
                     vec![
-                        seg(Tok::Slot(S::Ghost2), "↑↓"),
-                        seg(Tok::Slot(S::Ghost), " move   "),
-                        seg(Tok::Slot(S::Ghost2), "↵"),
-                        seg(Tok::Slot(S::Ghost), " open   "),
+                        seg(Tok::Slot(S::Ghost2), "↑↓ move   ↵ "),
+                        seg(Tok::Slot(S::Ghost3), format!("{action}   ")),
                         seg(Tok::Slot(S::Ghost2), "tab"),
                         seg(Tok::Slot(S::Ghost), " manual   "),
                         seg(Tok::Slot(S::Ghost2), "esc"),
                         seg(Tok::Slot(S::Ghost), " dismiss"),
-                    ],
-                    vec![seg(Tok::Slot(S::Ghost3), count_str)],
-                );
+                    ]
+                } else if !self.matches.is_empty() {
+                    vec![
+                        seg(Tok::Slot(S::Ghost2), "↑↓ move   ↵ open   "),
+                        seg(Tok::Slot(S::Ghost2), "tab"),
+                        seg(Tok::Slot(S::Ghost), " manual   "),
+                        seg(Tok::Slot(S::Ghost2), "esc"),
+                        seg(Tok::Slot(S::Ghost), " dismiss"),
+                    ]
+                } else {
+                    vec![
+                        seg(Tok::Slot(S::Ghost2), "tab"),
+                        seg(Tok::Slot(S::Ghost), " manual   "),
+                        seg(Tok::Slot(S::Ghost2), "esc"),
+                        seg(Tok::Slot(S::Ghost), " dismiss"),
+                    ]
+                };
+                let footer = Line::split(hints, vec![seg(Tok::Slot(S::Ghost3), count_str)]);
                 seg::draw_line(surface, inner.x, fy + 1, inner.cols, &footer, panel);
             }
         }
@@ -1304,6 +1568,12 @@ mod tests {
         for c in s.chars() {
             key(p, KeyCode::Char(c));
         }
+    }
+
+    fn cache_offer(p: &mut WorkspacePicker) {
+        let query = p.query.as_str().trim().to_string();
+        let destination = resolve_offer_destination(&query, &p.projects_dir);
+        p.apply_offer_lookup_for_test(query, destination);
     }
 
     #[test]
@@ -1415,27 +1685,328 @@ mod tests {
             key(&mut p, KeyCode::Enter),
             PickerOutcome::OpenRepo("/code/b".into())
         );
-        // No matches → Enter is inert.
+        // An empty query has no offer, so Enter is inert.
         let mut p = picker(&[]);
         assert_eq!(key(&mut p, KeyCode::Enter), PickerOutcome::Pending);
     }
 
     #[test]
-    fn tab_toggles_mode_and_preserves_both_buffers() {
+    fn tab_carries_text_between_modes_and_fuzzy_text_wins_conflicts() {
         let mut p = picker(&["/code/a"]);
-        type_str(&mut p, "abc");
+        type_str(&mut p, "foo");
+        p.manual = TextField::new("older text");
         key(&mut p, KeyCode::Tab);
         assert_eq!(p.mode(), PickerMode::Manual);
-        type_str(&mut p, "/tmp/x");
+        assert_eq!(p.manual.as_str(), "foo");
+        assert_eq!(p.manual.cursor(), "foo".len());
         key(&mut p, KeyCode::Tab);
         assert_eq!(p.mode(), PickerMode::Fuzzy);
-        assert_eq!(p.query.as_str(), "abc");
+        assert_eq!(p.query.as_str(), "foo");
         key(&mut p, KeyCode::Tab);
-        assert_eq!(p.manual.as_str(), "/tmp/x");
+        assert_eq!(p.manual.as_str(), "foo");
         assert_eq!(
             key(&mut p, KeyCode::Enter),
-            PickerOutcome::Manual("/tmp/x".into())
+            PickerOutcome::Manual("foo".into())
         );
+    }
+
+    #[test]
+    fn manual_text_is_carried_back_into_fuzzy_mode_and_wins_conflicts() {
+        let mut p = picker(&["/code/foo", "/code/other"]);
+        type_str(&mut p, "foo");
+        key(&mut p, KeyCode::Tab);
+        p.manual = TextField::new("different path");
+        key(&mut p, KeyCode::Tab);
+        assert_eq!(p.query.as_str(), "different path");
+        assert_eq!(p.query.cursor(), "different path".len());
+        key(&mut p, KeyCode::Tab);
+        assert_eq!(p.manual.as_str(), "different path");
+    }
+
+    #[test]
+    fn tab_carries_deliberate_deletions_in_both_directions() {
+        let mut p = picker(&[]);
+        type_str(&mut p, "foo");
+        key(&mut p, KeyCode::Tab);
+        for _ in 0..3 {
+            key(&mut p, KeyCode::Backspace);
+        }
+        key(&mut p, KeyCode::Tab);
+        assert_eq!(p.query.as_str(), "");
+        assert_eq!(p.query.cursor(), 0);
+
+        type_str(&mut p, "bar");
+        key(&mut p, KeyCode::Tab);
+        for _ in 0..3 {
+            key(&mut p, KeyCode::Backspace);
+        }
+        key(&mut p, KeyCode::Tab);
+        assert_eq!(p.manual.as_str(), "");
+        assert_eq!(p.manual.cursor(), 0);
+    }
+
+    #[test]
+    fn no_match_offer_enters_create_new_submit_plan() {
+        let temp = tempfile::tempdir().unwrap();
+        let projects = temp.path().join("projects");
+        std::fs::create_dir(&projects).unwrap();
+        let mut p = picker(&[]);
+        p.set_projects_dir(projects.to_string_lossy().into_owned());
+        type_str(&mut p, "foo");
+        cache_offer(&mut p);
+        let (label, _) = p.create_offer().expect("non-empty query has an offer");
+        assert!(label.contains("+ create new repo \"foo\" in "));
+        assert_eq!(p.selectable_count(), 1);
+        let mut surface = Surface::new(100, 20);
+        p.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 100,
+                rows: 20,
+            },
+        );
+        assert!(surface
+            .screen_chars_to_string()
+            .contains("↵ create"));
+        let PickerOutcome::Manual(input) = key(&mut p, KeyCode::Enter) else {
+            panic!("offer Enter must use the manual submit path");
+        };
+        let cfg = thegn_core::config::Config {
+            workspaces_dir: projects.to_string_lossy().into_owned(),
+            ..thegn_core::config::Config::default()
+        };
+        assert_eq!(
+            crate::workspace_create::plan_new_workspace_input(&input, &cfg),
+            crate::workspace_create::SubmitPlan::CreateNew {
+                leaf: projects.join("foo")
+            }
+        );
+    }
+
+    #[test]
+    fn fuzzy_offer_uses_clone_and_add_labels_for_urls_and_existing_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let projects = temp.path().join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let cfg = thegn_core::config::Config {
+            workspaces_dir: projects.to_string_lossy().into_owned(),
+            ..thegn_core::config::Config::default()
+        };
+        let mut url_picker = picker(&[]);
+        url_picker.set_projects_dir(projects.to_string_lossy().into_owned());
+        type_str(&mut url_picker, "https://example.com/team/repo.git");
+        cache_offer(&mut url_picker);
+        let (label, _) = url_picker.create_offer().expect("URL offer");
+        assert_eq!(label, "⇣ clone https://example.com/team/repo.git");
+        let PickerOutcome::Manual(clone_input) = key(&mut url_picker, KeyCode::Enter) else {
+            panic!("clone offer Enter must use manual submit path");
+        };
+        assert_eq!(clone_input, "https://example.com/team/repo.git");
+        let mut surface = Surface::new(100, 20);
+        url_picker.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 100,
+                rows: 20,
+            },
+        );
+        assert!(surface.screen_chars_to_string().contains("clone"));
+        let clone_plan = crate::workspace_create::plan_new_workspace_input(
+            &clone_input,
+            &cfg,
+        );
+        assert!(matches!(clone_plan, crate::workspace_create::SubmitPlan::Clone { .. }));
+        let existing = projects.join("present");
+        std::fs::create_dir_all(&existing).unwrap();
+        let mut path_picker = picker(&[]);
+        path_picker.set_projects_dir(projects.to_string_lossy().into_owned());
+        type_str(&mut path_picker, "present");
+        cache_offer(&mut path_picker);
+        let (label, _input) = path_picker.create_offer().expect("existing path offer");
+        assert_eq!(label, format!("+ add {}", existing.display()));
+        let mut surface = Surface::new(100, 20);
+        path_picker.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 100,
+                rows: 20,
+            },
+        );
+        assert!(surface.screen_chars_to_string().contains("↵ add"));
+        let PickerOutcome::Manual(input) = key(&mut path_picker, KeyCode::Enter) else {
+            panic!("add offer Enter must use manual submit path");
+        };
+        assert_eq!(input, existing.to_string_lossy().into_owned());
+        assert_eq!(
+            crate::workspace_create::plan_new_workspace_input(
+                &input,
+                &cfg
+            ),
+            crate::workspace_create::SubmitPlan::Local(input.clone())
+        );
+    }
+
+    #[test]
+    fn explicit_path_offer_uses_manual_resolution_and_missing_parent_has_no_offer() {
+        let temp = tempfile::tempdir().unwrap();
+        let projects = temp.path().join("projects");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let explicit = outside.join("new-repo");
+        let mut p = picker(&[]);
+        p.set_projects_dir(projects.to_string_lossy().into_owned());
+        type_str(&mut p, explicit.to_string_lossy().as_ref());
+        cache_offer(&mut p);
+        let (label, _) = p.create_offer().expect("explicit path offer");
+        assert!(label.contains(&outside.to_string_lossy().to_string()));
+        let PickerOutcome::Manual(input) = key(&mut p, KeyCode::Enter) else {
+            panic!("create offer Enter must use manual submit path");
+        };
+        let cfg = thegn_core::config::Config {
+            workspaces_dir: projects.to_string_lossy().into_owned(),
+            ..thegn_core::config::Config::default()
+        };
+        assert_eq!(
+            crate::workspace_create::plan_new_workspace_input(&input, &cfg),
+            crate::workspace_create::SubmitPlan::CreateNew { leaf: explicit }
+        );
+
+        let missing_parent = outside.join("missing-parent").join("repo");
+        let mut missing = picker(&[]);
+        type_str(&mut missing, missing_parent.to_string_lossy().as_ref());
+        cache_offer(&mut missing);
+        assert!(missing.create_offer().is_none());
+        assert_eq!(missing.selectable_count(), 0);
+    }
+
+    #[test]
+    fn invalid_fuzzy_url_is_carried_into_error_field_for_correction() {
+        let mut p = picker(&[]);
+        let url = "https://example.com/../repo.git";
+        type_str(&mut p, url);
+        cache_offer(&mut p);
+        let PickerOutcome::Manual(input) = key(&mut p, KeyCode::Enter) else {
+            panic!("URL offer Enter must submit");
+        };
+        assert_eq!(input, url);
+        assert!(matches!(
+            crate::workspace_create::plan_new_workspace_input(
+                &input,
+                &thegn_core::config::Config::default()
+            ),
+            crate::workspace_create::SubmitPlan::Invalid(_)
+        ));
+        p.set_error("invalid URL");
+        assert_eq!(p.mode(), PickerMode::Manual);
+        assert_eq!(p.manual.as_str(), url);
+        assert_eq!(p.manual.cursor(), url.len());
+    }
+
+    #[test]
+    fn superseded_offer_lookup_result_is_discarded() {
+        let mut p = picker(&[]);
+        type_str(&mut p, "foo");
+        let stale_generation = p.offer_lookup_generation;
+        for _ in 0..3 {
+            key(&mut p, KeyCode::Backspace);
+        }
+        type_str(&mut p, "bar");
+        p.offer_lookup_tx
+            .send(OfferLookupEvent {
+                generation: stale_generation,
+                query: "foo".into(),
+                destination: Some(OfferDestination::Create {
+                    label: "+ create new repo \"foo\" in /projects".into(),
+                    input: "/projects/foo".into(),
+                }),
+            })
+            .unwrap();
+        assert!(!p.drain_offer_lookup());
+        assert!(p.create_offer().is_none());
+    }
+
+    #[test]
+    fn offer_is_last_after_non_exact_matches_but_hidden_for_exact_match() {
+        let temp = tempfile::tempdir().unwrap();
+        let projects = temp.path().join("projects");
+        std::fs::create_dir(&projects).unwrap();
+        let mut p = picker(&["/code/foo-tool"]);
+        p.set_projects_dir(projects.to_string_lossy().into_owned());
+        type_str(&mut p, "foo");
+        cache_offer(&mut p);
+        assert_eq!(p.selectable_count(), 2);
+        key(&mut p, KeyCode::DownArrow);
+        assert!(matches!(key(&mut p, KeyCode::Enter), PickerOutcome::Manual(_)));
+        p.query = TextField::new("foo-tool");
+        p.recompute();
+        cache_offer(&mut p);
+        assert_eq!(p.selectable_count(), 1);
+    }
+
+    #[test]
+    fn selected_offer_survives_db_seed_merge_and_exact_match_removes_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let projects = temp.path().join("projects");
+        std::fs::create_dir(&projects).unwrap();
+        let mut p = picker(&[]);
+        p.set_projects_dir(projects.to_string_lossy().into_owned());
+        type_str(&mut p, "foo");
+        cache_offer(&mut p);
+        assert_eq!(p.selectable_count(), 1);
+        let generation = p.generation;
+        p.result_tx
+            .try_send(DiscoveryEvent::Batch {
+                generation,
+                paths: vec!["/found/foo-repo".into()],
+                ids: vec![None],
+            })
+            .unwrap();
+        assert!(p.drain_discovery());
+        assert_eq!(p.selected, p.matches.len());
+        assert!(matches!(key(&mut p, KeyCode::Enter), PickerOutcome::Manual(_)));
+
+        p.apply_db_seed(vec!["/other/foo-bar".into()], HashSet::new());
+        assert_eq!(p.selected, p.matches.len());
+        assert!(matches!(key(&mut p, KeyCode::Enter), PickerOutcome::Manual(_)));
+
+        p.apply_db_seed(vec!["/other/foo".into()], HashSet::new());
+        assert_eq!(p.selectable_count(), p.matches.len());
+        assert_eq!(p.selected_path(), Some("/other/foo"));
+    }
+
+    #[test]
+    fn selected_offer_is_visible_in_short_viewport() {
+        let paths: Vec<String> = (0..6).map(|i| format!("/code/foo-{i}")).collect();
+        let mut p = WorkspacePicker::new(paths, HashSet::new());
+        type_str(&mut p, "foo");
+        p.apply_offer_lookup_for_test(
+            "foo".into(),
+            Some(OfferDestination::Create {
+                label: "+ create new repo \"foo\" in /projects".into(),
+                input: "/projects/foo".into(),
+            }),
+        );
+        for _ in 0..6 {
+            key(&mut p, KeyCode::DownArrow);
+        }
+        let mut surface = Surface::new(100, 12);
+        p.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 100,
+                rows: 12,
+            },
+        );
+        assert!(surface.screen_chars_to_string().contains("create new repo"));
     }
 
     #[test]

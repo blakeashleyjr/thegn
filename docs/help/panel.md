@@ -37,6 +37,13 @@ accordion — four tabs, one open section at a time:
 - **help** — this documentation, docked (a scrollable reader alongside the
   `F1` overlay)
 
+Outside a Git work tree, the Git tab is omitted and a remembered Git selection
+falls back to Work. Git rows marked unavailable are reserved for read failures
+inside a repository. The panel starts hidden in plain terminals; use
+`Ctrl-Alt-p` to open it. `[panel] plain_terminal` chooses the default: `hidden`,
+`collapsed` (visible at the resting width), or `shown` (visible at half width).
+An explicit toggle is remembered for that terminal directory across restarts.
+
 When the panel is narrow the tab strip compacts its labels first (`gt wk sy
 hp`, then `g w s h`) and only then hides tabs, marking the hidden ones with a
 trailing `+`. The active tab and `work` are never hidden.
@@ -62,6 +69,8 @@ hides when there is no room. Each row puts a bold action on the left and its
 keybind in a right-aligned keycap; at narrow widths the action shortens first.
 The colors follow the active theme. The sidebar keeps its own footer. Set
 `[panel] context_hints = false` to show only the panel's NAVIGATE block.
+These reference blocks appear only when the panel has no substantive rows or
+when the Help tab is active, so they do not take space from section content.
 
 ## Keys
 
@@ -174,6 +183,8 @@ those workflows.
 - **`[panel] layout_hints`** — show (default) or hide the Layout keys block.
 - **`[panel] context_hints`** — show (default) or hide the focused zone's keys
   in the panel's blank rows.
+- **`[panel] plain_terminal`** — choose whether the panel is hidden, at resting
+  width, or half width when the active terminal is outside a Git work tree.
 - **`[panel] width` / `half_ratio`** — the resting column count and the
   half-screen fraction are configurable (see the configuration reference).
 - **Drag** — at the resting width, drag the panel's left separator to resize;
@@ -278,6 +289,14 @@ Enter opens the linked worktree when present, otherwise the PR view in-app
 for a PR in this repo, otherwise the browser. `b` branches only from issue
 rows and refuses when there is no local checkout, including in all-repos
 scope.
+
+Tracker issues use this repo's effective `[issues]` overlay when configured.
+Otherwise, the section infers exact issue references from linked issues, local
+Git branch refs that match listed tracker issues, and Linear integration
+attachments whose repository identity matches this repo's `origin`. A branch
+prefix by itself does not scope unrelated tracker rows. If there is no evidence,
+it shows issues from all accounts and suggests setting `[issues] accounts` in
+`.thegn.toml`.
 
 {{keys:mine}}
 
@@ -468,8 +487,13 @@ blockers and link, with the description and comments rendered as light
 markdown. The page shows the cached fields at once and fetches the full
 issue from the tracker; a failed fetch says so and keeps the cached fields.
 `↵` again returns to the list, and while the page is open `l`, `o` and `b`
-act on that issue. `l` links or unlinks the issue to the active worktree (a
-`◈` marks linked rows); `o` opens it in the browser.
+act on that issue. `l` asks for confirmation before linking an issue and shows
+its target path, tracker account, and any warning about an account or team with
+no link history in this repository. Team history is kept separate by tracker
+account. The main worktree is identified in the prompt. Issue detail shows the
+stored link account and time, including legacy unscoped links. Press `l` on a
+link from a different account to confirm replacement; `l` on the matching link
+removes it (`◈` marks linked rows). `o` opens the issue in the browser.
 
 {{keys:issues}}
 

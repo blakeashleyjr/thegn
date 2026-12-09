@@ -156,6 +156,9 @@ fn metadata_target(path: &Path) -> Result<Option<File>, Error> {
         local_fs(&child)?;
         let metadata = child.metadata().map_err(|_| Error::Unavailable)?;
         if metadata.file_type().is_symlink() {
+            if steps.is_empty() {
+                return Err(Error::FinalLinkUnsupported);
+            }
             budget.links = budget.links.checked_add(1).ok_or(Error::Unavailable)?;
             if budget.links > MAX_LINKS {
                 return Err(Error::Unavailable);

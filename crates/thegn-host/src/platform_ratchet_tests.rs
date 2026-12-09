@@ -25,6 +25,21 @@ fn platform_cfgs_live_in_platform_modules() {
     );
 }
 
+/// Keep the hostile pane-output corpus present in the emulator test module.
+#[test]
+fn hostile_pane_output_corpus_is_ratchet_pinned() {
+    file_ratchet(
+        MANIFEST,
+        "terminal-hostile-corpus-ratchet.txt",
+        &[],
+        |key, body| {
+            key == "emulator.rs"
+                && body.contains("fn hostile_pane_output_corpus_is_filtered_and_bounded")
+        },
+        "Keep the THE-2996 hostile pane-output corpus regression test; update the ratchet only when an equivalent corpus replaces it.",
+    );
+}
+
 /// Colors are composed in truecolor and quantized once, at `wire.rs`'s
 /// `color_spec`; the theme resolves roles to RGB. A literal anywhere else
 /// bypasses both the theme and the degradation ladder.

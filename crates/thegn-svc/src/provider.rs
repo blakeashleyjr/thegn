@@ -3152,7 +3152,7 @@ pub fn exec_api_by_name(provider: &str) -> bool {
 
 fn sha256_hex(data: &[u8]) -> String {
     use sha2::Digest;
-    format!("{:x}", sha2::Sha256::digest(data))
+    thegn_core::util::hex_lower(sha2::Sha256::digest(data))
 }
 
 const INSTALL_LEASE_TTL_MINUTES: &str = "5";

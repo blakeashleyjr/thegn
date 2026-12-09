@@ -1,4 +1,34 @@
 use super::*;
+use crate::hydrate::load_or_seed_session;
+
+#[test]
+fn host_minimum_frame_survives_damage_and_normal_frame_returns_after_resize() {
+    let mut undersized = Surface::new(12, 6);
+    assert!(render_minimum_size_frame(&mut undersized, 12, 6));
+    undersized.add_change(termwiz::surface::Change::CursorPosition {
+        x: termwiz::surface::Position::Absolute(0),
+        y: termwiz::surface::Position::Absolute(0),
+    });
+    undersized.add_change(termwiz::surface::Change::Text("overlay damage".into()));
+    assert!(render_minimum_size_frame(&mut undersized, 12, 6));
+    assert!(undersized.screen_chars_to_string().contains("Terminal"));
+    assert!(!undersized.screen_chars_to_string().contains("overlay"));
+
+    let mut resized = Surface::new(20, 5);
+    assert!(!render_minimum_size_frame(&mut resized, 20, 5));
+    let rendered = resized.screen_chars_to_string();
+    assert!(!rendered.contains("Terminal too small"));
+    assert!(rendered.trim().is_empty());
+}
+
+#[test]
+fn terminal_input_loss_distinguishes_eof_from_retryable_errors() {
+    let eof = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+    assert!(terminal_input_was_lost(&eof));
+
+    let interrupted = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::Interrupted));
+    assert!(!terminal_input_was_lost(&interrupted));
+}
 
 #[test]
 fn poll_wake_source_distinguishes_terminal_waker_from_input_and_timers() {
@@ -2480,6 +2510,7 @@ fn removing_workspace_drops_its_rows_without_a_hydration() {
         env_degraded: false,
         sandbox_profile: None,
         external: false,
+        folder_gone: false,
     }];
 
     // The synchronous prune the RemoveWorkspace handler performs (same code).
@@ -3352,6 +3383,40 @@ fn collect_window_titles_covers_active_and_parked_workspaces() {
 }
 
 #[test]
+fn title_source_focus_change_refreshes_sidebar_without_osc_event() {
+    let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
+    let mut panes = Panes::new(tx);
+    let mut group = titled_group(&mut panes, "a/home", "/r/a", 1, "first-title");
+    group.tabs.push(group.tabs[0].clone());
+    group.tabs[1].center = CenterTree::Leaf(2);
+    group.tabs[1].focused_pane = 2;
+    panes.insert_test_pane(2);
+    panes
+        .table
+        .get_mut(&2)
+        .expect("just inserted")
+        .repaint_scrollback("\x1b]2;second-title\x07");
+    let session = Session {
+        id: "/r/a".into(),
+        worktrees: vec![group],
+        active: 0,
+    };
+    let pool = WorkspacePool::default();
+
+    let before = collect_window_titles(&session, &pool, &panes);
+    let sources_before = window_title_sources(&session, &pool);
+    assert_eq!(before.get("/r/a").map(String::as_str), Some("first-title"));
+
+    let mut session = session;
+    session.worktrees[0].active_tab = 1;
+    let sources_after = window_title_sources(&session, &pool);
+    assert_ne!(sources_before, sources_after, "selected title source changed");
+    assert!(window_titles_need_refresh(false, sources_before != sources_after));
+    let after = collect_window_titles(&session, &pool, &panes);
+    assert_eq!(after.get("/r/a").map(String::as_str), Some("second-title"));
+}
+
+#[test]
 fn workspace_pool_limit_zero_reaps_on_every_stash() {
     let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
     let mut panes = Panes::new(tx);
@@ -3571,6 +3636,34 @@ fn new_tab_stays_within_the_worktree_and_tabbar_scopes_to_it() {
     refresh_tab_model(&mut model, &session, &mut sb);
     assert_eq!(model.worktree, "app/home");
     assert_eq!(model.active_tab, 1);
+}
+
+#[test]
+fn preset_tab_creation_updates_the_live_tab_strip_before_redraw() {
+    let mut session = two_worktree_session();
+    let mut model = build_initial_model(&session, None);
+    let mut sb = SidebarState::default();
+
+    for _ in 0..3 {
+        add_preset_tab(&mut session, &mut model, &mut sb);
+    }
+
+    assert_eq!(model.worktree, "app/home");
+    assert_eq!(
+        model.tabs,
+        vec![
+            "1".to_string(),
+            "2".to_string(),
+            "3".to_string(),
+            "4".to_string(),
+        ]
+    );
+    assert_eq!(model.active_tab, 3);
+    assert_eq!(
+        session.active_group().unwrap().active_tab,
+        model.active_tab,
+        "the focused live tab is the highlighted tab"
+    );
 }
 
 #[test]

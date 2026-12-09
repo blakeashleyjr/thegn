@@ -1,0 +1,1332 @@
+{
+  "$schema": "./issues-schema.json",
+  "schema_version": 1,
+  "scope": "Reviewed active Linear delivery issues; this is the issue-side source for offline coverage.",
+  "issues": [
+    {
+      "issue": "THE-15",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "add-batteries-included-bundles"
+      ]
+    },
+    {
+      "issue": "THE-21",
+      "project": "Spec & Tracker Reconciliation",
+      "changes": [
+        "add-automation-rules"
+      ]
+    },
+    {
+      "issue": "THE-41",
+      "project": "Client API & Remote Access",
+      "changes": [],
+      "no_spec_rationale": "Tracking epic only: its bounded delivery children THE-98 through THE-101 own the normative OpenSpec changes."
+    },
+    {
+      "issue": "THE-51",
+      "project": "Plugin UI Platform",
+      "changes": [
+        "extend-localization-surfaces"
+      ]
+    },
+    {
+      "issue": "THE-52",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "add-package-manager-releases"
+      ]
+    },
+    {
+      "issue": "THE-97",
+      "project": "Alpha Reliability & State Compatibility",
+      "changes": [
+        "harden-remote-teardown-proof",
+        "self-maintaining-state",
+        "verify-stage-worker-containment"
+      ]
+    },
+    {
+      "issue": "THE-98",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "audit-remote-surface-map"
+      ]
+    },
+    {
+      "issue": "THE-102",
+      "project": "Plugin UI Platform",
+      "changes": [
+        "define-debugger-adapter-surface"
+      ]
+    },
+    {
+      "issue": "THE-107",
+      "project": "Plugin UI Platform",
+      "changes": [
+        "decide-plugin-ui-extension-surfaces"
+      ]
+    },
+    {
+      "issue": "THE-108",
+      "project": "Plugin UI Platform",
+      "changes": [
+        "add-ui-component-contract"
+      ]
+    },
+    {
+      "issue": "THE-110",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "add-remote-provision-hooks"
+      ]
+    },
+    {
+      "issue": "THE-111",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "add-runtime-session-split"
+      ]
+    },
+    {
+      "issue": "THE-112",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "add-skills-registry"
+      ]
+    },
+    {
+      "issue": "THE-113",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "add-sandbox-policy-engine"
+      ]
+    },
+    {
+      "issue": "THE-115",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "add-host-as-resource"
+      ]
+    },
+    {
+      "issue": "THE-117",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-agent-harness-seam"
+      ]
+    },
+    {
+      "issue": "THE-118",
+      "project": "Agent & Workflow Platform",
+      "changes": [],
+      "no_spec_rationale": "Runtime model selection and pipeline-board presentation delivered and archived as add-agent-model-env-selection (2026-10-19). The residual split has no proposal yet."
+    },
+    {
+      "issue": "THE-119",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "add-crash-reporting-and-traceability"
+      ]
+    },
+    {
+      "issue": "THE-120",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "add-oci-runtime-tiers"
+      ]
+    },
+    {
+      "issue": "THE-123",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [],
+      "no_spec_rationale": "Proxy restoration delivered and archived as resurrect-model-proxy (2026-11-16). Remaining work is blocked by THE-180 (live reload) and THE-151 (attribution/budget scopes) and has no proposal yet."
+    },
+    {
+      "issue": "THE-125",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-issue-driven-worktrees"
+      ]
+    },
+    {
+      "issue": "THE-126",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-generic-tracker-model"
+      ]
+    },
+    {
+      "issue": "THE-127",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-issue-autopilot"
+      ]
+    },
+    {
+      "issue": "THE-128",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-pr-review-viewed-stacked"
+      ]
+    },
+    {
+      "issue": "THE-129",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "add-observability-dashboards"
+      ]
+    },
+    {
+      "issue": "THE-132",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "add-multi-repo-projects"
+      ]
+    },
+    {
+      "issue": "THE-133",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-scm-workflow-customization"
+      ]
+    },
+    {
+      "issue": "THE-134",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-scm-workflow-customization"
+      ]
+    },
+    {
+      "issue": "THE-135",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "add-viewers-and-quick-open",
+        "add-workspace-search-replace"
+      ]
+    },
+    {
+      "issue": "THE-136",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-scm-workflow-customization"
+      ]
+    },
+    {
+      "issue": "THE-137",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-scm-workflow-customization"
+      ]
+    },
+    {
+      "issue": "THE-138",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "keep-usage-history-and-discovery-admission",
+        "make-usage-overlay-scannable"
+      ]
+    },
+    {
+      "issue": "THE-139",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "sidebar-short-worktree-list"
+      ]
+    },
+    {
+      "issue": "THE-140",
+      "project": "Cross-Platform Support & Verification",
+      "changes": [
+        "add-windows-ci-distribution"
+      ]
+    },
+    {
+      "issue": "THE-141",
+      "project": "Cross-Platform Support & Verification",
+      "changes": [
+        "audit-sandbox-cross-platform"
+      ]
+    },
+    {
+      "issue": "THE-142",
+      "project": "Cross-Platform Support & Verification",
+      "changes": [
+        "add-vps-providers"
+      ]
+    },
+    {
+      "issue": "THE-145",
+      "project": "Cross-Platform Support & Verification",
+      "changes": [
+        "add-windows-compositor-validation",
+        "add-windows-daemon-ipc",
+        "add-windows-job-objects",
+        "add-windows-native-compile",
+        "add-windows-parity",
+        "smtc-truthful-controls"
+      ]
+    },
+    {
+      "issue": "THE-147",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "expand-media-surfaces"
+      ]
+    },
+    {
+      "issue": "THE-148",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "add-voice-mode"
+      ]
+    },
+    {
+      "issue": "THE-149",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "bind-identity-commit-signing"
+      ]
+    },
+    {
+      "issue": "THE-155",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "harden-remote-exec-and-sync-journal"
+      ]
+    },
+    {
+      "issue": "THE-158",
+      "project": "Plugin UI Platform",
+      "changes": [
+        "disable-unsafe-plugin-merge-add"
+      ]
+    },
+    {
+      "issue": "THE-236",
+      "project": "Client API & Remote Access",
+      "changes": [],
+      "no_spec_rationale": "Bug fix with no OpenSpec change: it corrects behaviour to match an existing contract, recorded in the changelog."
+    },
+    {
+      "issue": "THE-239",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "park-untrusted-pipeline-exit-hints"
+      ]
+    },
+    {
+      "issue": "THE-250",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "the-250c-compose-runtime-attestation"
+      ]
+    },
+    {
+      "issue": "THE-305",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "attest-local-bind-identities",
+        "the-305b-bind-mount-inode"
+      ]
+    },
+    {
+      "issue": "THE-312",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "bound-bridge-proc-list-inputs"
+      ]
+    },
+    {
+      "issue": "THE-319",
+      "project": "Plugin UI Platform",
+      "changes": [],
+      "no_spec_rationale": "Bug fix with no OpenSpec change: it corrects behaviour to match an existing contract, recorded in the changelog."
+    },
+    {
+      "issue": "THE-324",
+      "project": "Plugin UI Platform",
+      "changes": [],
+      "no_spec_rationale": "Bug fix with no OpenSpec change: it corrects behaviour to match an existing contract, recorded in the changelog."
+    },
+    {
+      "issue": "THE-325",
+      "project": "Client API & Remote Access",
+      "changes": [],
+      "no_spec_rationale": "The delivered subtask (bounded public-share output and redacted diagnostics) archived as bound-public-share-output. The remaining credential-isolation work — keeping secrets out of public-share client argv — is still In Progress and has no proposal yet."
+    },
+    {
+      "issue": "THE-375",
+      "project": "Alpha Reliability & State Compatibility",
+      "changes": [
+        "truthful-git-panel-hydration"
+      ]
+    },
+    {
+      "issue": "THE-388",
+      "project": "Alpha Reliability & State Compatibility",
+      "changes": [
+        "undo-redo-worktree-provenance"
+      ]
+    },
+    {
+      "issue": "THE-395",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "harden-remote-exec-and-sync-journal"
+      ]
+    },
+    {
+      "issue": "THE-397",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "gate-workspace-inputs"
+      ]
+    },
+    {
+      "issue": "THE-413",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "harden-local-act-boundary",
+        "pin-ci-bootstrap-inputs"
+      ]
+    },
+    {
+      "issue": "THE-415",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "harden-source-installer-desktop-exec"
+      ]
+    },
+    {
+      "issue": "THE-423",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "add-break-glass-release-retirement"
+      ]
+    },
+    {
+      "issue": "THE-427",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "harden-nix-copy-proxy-lifecycle"
+      ]
+    },
+    {
+      "issue": "THE-438",
+      "project": "Alpha Reliability & State Compatibility",
+      "changes": [
+        "provider-id-migration-marker"
+      ]
+    },
+    {
+      "issue": "THE-442",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [
+        "strengthen-hibernation-generation-identity"
+      ]
+    },
+    {
+      "issue": "THE-494",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "mpris-truthful-capabilities"
+      ]
+    },
+    {
+      "issue": "THE-498",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "gate-unverified-mediaremote-transport"
+      ]
+    },
+    {
+      "issue": "THE-502",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "harden-sandbox-image-publication"
+      ]
+    },
+    {
+      "issue": "THE-504",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "reject-worker-overlap-waivers"
+      ]
+    },
+    {
+      "issue": "THE-508",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "isolate-ssh-projections-by-environment"
+      ]
+    },
+    {
+      "issue": "THE-511",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "theme-identity-collision-safety"
+      ]
+    },
+    {
+      "issue": "THE-516",
+      "project": "Alpha Reliability & State Compatibility",
+      "changes": [],
+      "no_spec_rationale": "Bug fix with no OpenSpec change: it corrects behaviour to match an existing contract, recorded in the changelog."
+    },
+    {
+      "issue": "THE-530",
+      "project": "Client API & Remote Access",
+      "changes": [],
+      "no_spec_rationale": "Bug fix with no OpenSpec change: it corrects behaviour to match an existing contract, recorded in the changelog."
+    },
+    {
+      "issue": "THE-531",
+      "project": "Plugin UI Platform",
+      "changes": [],
+      "no_spec_rationale": "Bug fix with no OpenSpec change: it corrects behaviour to match an existing contract, recorded in the changelog."
+    },
+    {
+      "issue": "THE-533",
+      "project": "Client API & Remote Access",
+      "changes": [],
+      "no_spec_rationale": "Bug fix with no OpenSpec change: it corrects behaviour to match an existing contract, recorded in the changelog."
+    },
+    {
+      "issue": "THE-535",
+      "project": "Plugin UI Platform",
+      "changes": [],
+      "no_spec_rationale": "Bug fix with no OpenSpec change: it corrects behaviour to match an existing contract, recorded in the changelog."
+    },
+    {
+      "issue": "THE-536",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "the-536d-macos-sandbox-exec"
+      ]
+    },
+    {
+      "issue": "THE-588",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "safe-merged-worktree-cleanup"
+      ]
+    },
+    {
+      "issue": "THE-593",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "safe-merged-worktree-cleanup"
+      ]
+    },
+    {
+      "issue": "THE-594",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "safe-merged-worktree-cleanup"
+      ]
+    },
+    {
+      "issue": "THE-596",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "safe-merged-worktree-cleanup"
+      ]
+    },
+    {
+      "issue": "THE-600",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "safe-merged-worktree-cleanup"
+      ]
+    },
+    {
+      "issue": "THE-703",
+      "project": "Alpha Reliability & State Compatibility",
+      "changes": [],
+      "no_spec_rationale": "Phase 1 (classify, approve, plan) archived as add-pipeline-supervisor-policy. Phases 2-4 of the supervisor policy layer are still open and have no proposal yet."
+    },
+    {
+      "issue": "THE-801",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "harden-sprites-credentials-and-git-fence",
+        "provider-native-pane-admission"
+      ]
+    },
+    {
+      "issue": "THE-1510",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "add-voice-mode"
+      ]
+    },
+    {
+      "issue": "THE-1511",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "add-voice-mode"
+      ]
+    },
+    {
+      "issue": "THE-1512",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "add-voice-mode"
+      ]
+    },
+    {
+      "issue": "THE-1513",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "add-voice-mode"
+      ]
+    },
+    {
+      "issue": "THE-1514",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "add-voice-mode"
+      ]
+    },
+    {
+      "issue": "THE-1515",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "add-voice-mode"
+      ]
+    },
+    {
+      "issue": "THE-1672",
+      "project": "Plugin UI Platform",
+      "changes": [],
+      "no_spec_rationale": "Tracking epic only: its four slices THE-1673 through THE-1676 own the OpenSpec changes."
+    },
+    {
+      "issue": "THE-1673",
+      "project": "Plugin UI Platform",
+      "changes": [
+        "add-plugin-app-tabs"
+      ]
+    },
+    {
+      "issue": "THE-1674",
+      "project": "Plugin UI Platform",
+      "changes": [],
+      "no_spec_rationale": "Not started: its proposal follows the add-plugin-app-tabs landing (THE-1673)."
+    },
+    {
+      "issue": "THE-1675",
+      "project": "Plugin UI Platform",
+      "changes": [],
+      "no_spec_rationale": "Not started: its proposal follows the add-plugin-app-tabs landing (THE-1673)."
+    },
+    {
+      "issue": "THE-1676",
+      "project": "Plugin UI Platform",
+      "changes": [],
+      "no_spec_rationale": "Not started: its proposal follows the add-plugin-app-tabs landing (THE-1673)."
+    },
+    {
+      "issue": "THE-2000",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "optimize-pane-damage"
+      ]
+    },
+    {
+      "issue": "THE-2020",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "remote-fleet-control-list"
+      ]
+    },
+    {
+      "issue": "THE-2065",
+      "project": "Sandbox & Remote 06: Windows",
+      "changes": [
+        "fix-windows-backend-gates"
+      ]
+    },
+    {
+      "issue": "THE-2066",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "refactor-sandbox-backend-model"
+      ]
+    },
+    {
+      "issue": "THE-2067",
+      "project": "Sandbox & Remote 01: Truth and fixes",
+      "changes": [
+        "fix-truth-in-reporting"
+      ]
+    },
+    {
+      "issue": "THE-2080",
+      "project": "Sandbox & Remote 00: Shared contracts",
+      "changes": [
+        "add-launch-admission",
+        "add-private-workspaces"
+      ]
+    },
+    {
+      "issue": "THE-2083",
+      "project": "Sandbox & Remote 00: Shared contracts",
+      "changes": [
+        "add-programme-features"
+      ]
+    },
+    {
+      "issue": "THE-2089",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "harden-linux-confinement"
+      ]
+    },
+    {
+      "issue": "THE-2099",
+      "project": "Sandbox & Remote 05: macOS",
+      "changes": [
+        "fix-macos-oci-runtimes"
+      ]
+    },
+    {
+      "issue": "THE-2103",
+      "project": "Sandbox & Remote 00: Shared contracts",
+      "changes": [
+        "add-bounded-argv-template-tokenizer"
+      ]
+    },
+    {
+      "issue": "THE-2108",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "prove-bwrap-userns"
+      ]
+    },
+    {
+      "issue": "THE-2119",
+      "project": "Sandbox & Remote 04",
+      "changes": [
+        "add-network-allowlist-fail-closed"
+      ]
+    },
+    {
+      "issue": "THE-2131",
+      "project": "Sandbox & Remote 05: macOS",
+      "changes": [
+        "fix-macos-oci-runtimes"
+      ]
+    },
+    {
+      "issue": "THE-2142",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "harden-remote-exec-and-sync-journal"
+      ]
+    },
+    {
+      "issue": "THE-2144",
+      "project": "Sandbox & Remote 00: Shared contracts",
+      "changes": [
+        "gate-devcontainer-privileges"
+      ]
+    },
+    {
+      "issue": "THE-2147",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "harden-git-control-pins"
+      ]
+    },
+    {
+      "issue": "THE-2148",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "pin-git-alternates-read-only"
+      ]
+    },
+    {
+      "issue": "THE-2173",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-lead-tab"
+      ]
+    },
+    {
+      "issue": "THE-2178",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-native-inbox"
+      ]
+    },
+    {
+      "issue": "THE-2196",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "fold-autopilot-into-rules"
+      ]
+    },
+    {
+      "issue": "THE-2200",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-sandboxed-merge-gate"
+      ]
+    },
+    {
+      "issue": "THE-2208",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-lead-headless-producers"
+      ]
+    },
+    {
+      "issue": "THE-2214",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-native-inbox"
+      ]
+    },
+    {
+      "issue": "THE-2215",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-native-inbox"
+      ]
+    },
+    {
+      "issue": "THE-2216",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-native-inbox"
+      ]
+    },
+    {
+      "issue": "THE-2221",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "add-lead-tab"
+      ]
+    },
+    {
+      "issue": "THE-2223",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-vercel-sandbox-provider"
+      ]
+    },
+    {
+      "issue": "THE-2233",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "vercel-sandbox-agent-credentials"
+      ]
+    },
+    {
+      "issue": "THE-2234",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "harden-remote-sprites-journey",
+        "remote-daily-loop"
+      ]
+    },
+    {
+      "issue": "THE-2242",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "fix-exact-terminal-search-jumps"
+      ]
+    },
+    {
+      "issue": "THE-2244",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "terminal-search-off-loop"
+      ]
+    },
+    {
+      "issue": "THE-2291",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "qualify-azure-openai-chat"
+      ]
+    },
+    {
+      "issue": "THE-2297",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "qualify-analytics-jsonl"
+      ]
+    },
+    {
+      "issue": "THE-2317",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "capture-local-input-roots"
+      ]
+    },
+    {
+      "issue": "THE-2332",
+      "project": "Thegn hosted execution — pools and recovery",
+      "changes": [
+        "add-sqlite-attempt-recovery"
+      ]
+    },
+    {
+      "issue": "THE-2336",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-command-authority"
+      ]
+    },
+    {
+      "issue": "THE-2351",
+      "project": "Client API & Remote Access",
+      "changes": [],
+      "no_spec_rationale": "Test and documentation work with no OpenSpec change: it adds conformance cases, shared live-check helpers and a contributor page, recorded in the changelog."
+    },
+    {
+      "issue": "THE-2354",
+      "project": "Client API & Remote Access",
+      "changes": [],
+      "no_spec_rationale": "Bug fix with no OpenSpec change: it corrects behaviour to match an existing contract, recorded in the changelog."
+    },
+    {
+      "issue": "THE-2379",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "event-driven-worktree-measurements"
+      ]
+    },
+    {
+      "issue": "THE-2392",
+      "project": "Alpha Reliability & State Compatibility",
+      "changes": [],
+      "no_spec_rationale": "Bug fix with no OpenSpec change: it corrects behaviour to match an existing contract, recorded in the changelog."
+    },
+    {
+      "issue": "THE-2418",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-vercel-selected-runner"
+      ]
+    },
+    {
+      "issue": "THE-2420",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "qualify-stock-session-park-gate"
+      ]
+    },
+    {
+      "issue": "THE-2436",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-bridge-range-reads"
+      ]
+    },
+    {
+      "issue": "THE-2467",
+      "project": "Client API & Remote Access",
+      "changes": [],
+      "no_spec_rationale": "Bug fix with no OpenSpec change: it corrects behaviour to match an existing contract, recorded in the changelog."
+    },
+    {
+      "issue": "THE-2476",
+      "project": "Client API & Remote Access",
+      "changes": [],
+      "no_spec_rationale": "Test fix with no OpenSpec change: it corrects a live-check step to match existing behaviour, recorded in the changelog."
+    },
+    {
+      "issue": "THE-2477",
+      "project": "Client API & Remote Access",
+      "changes": [],
+      "no_spec_rationale": "Bug fix with no OpenSpec change: it corrects behaviour to match an existing contract, recorded in the changelog."
+    },
+    {
+      "issue": "THE-2481",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "the-2481"
+      ]
+    },
+    {
+      "issue": "THE-2486",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "pair-directly-over-iroh"
+      ]
+    },
+    {
+      "issue": "THE-2490",
+      "project": "Alpha Reliability & State Compatibility",
+      "changes": [
+        "fix-macos-process-group-drain"
+      ]
+    },
+    {
+      "issue": "THE-2491",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "file-pipeline-worktrees-by-default"
+      ]
+    },
+    {
+      "issue": "THE-2507",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "expose-zone-configuration-control"
+      ]
+    },
+    {
+      "issue": "THE-2525",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "expose-repo-map-ui"
+      ]
+    },
+    {
+      "issue": "THE-2531",
+      "project": "Cross-Platform Support & Verification",
+      "changes": [
+        "fix-linked-worktree-ref-watch"
+      ]
+    },
+    {
+      "issue": "THE-2536",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "system-diagnostics-discovery"
+      ]
+    },
+    {
+      "issue": "THE-2541",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "existing-scoped-control-origin"
+      ]
+    },
+    {
+      "issue": "THE-2566",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "repair-native-host-sampler-startup"
+      ]
+    },
+    {
+      "issue": "THE-2571",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-bridge-remote-git-owner"
+      ]
+    },
+    {
+      "issue": "THE-2583",
+      "project": "Sandbox & Remote 05: macOS",
+      "changes": [
+        "restore-darwin-pinned-directory-listing"
+      ]
+    },
+    {
+      "issue": "THE-2596",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "the-2596-connection-owner-actions"
+      ]
+    },
+    {
+      "issue": "THE-2599",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [
+        "bare-lane-owner-marker"
+      ]
+    },
+    {
+      "issue": "THE-2612",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "the-2612-docs-help-audit"
+      ]
+    },
+    {
+      "issue": "THE-2667",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "quiet-agent-readonly-sandbox-noise"
+      ]
+    },
+    {
+      "issue": "THE-2683",
+      "project": "Alpha Reliability & State Compatibility",
+      "changes": [
+        "fix-relaunch-duplicate-panes"
+      ]
+    },
+    {
+      "issue": "THE-2692",
+      "project": "Alpha Reliability & State Compatibility",
+      "changes": [
+        "fix-clean-remove-default"
+      ]
+    },
+    {
+      "issue": "THE-2695",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "hide-credentials-in-standard-sandbox"
+      ]
+    },
+    {
+      "issue": "THE-2704",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "dynamic-key-discovery"
+      ]
+    },
+    {
+      "issue": "THE-2705",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "hide-zero-fleet-meter"
+      ]
+    },
+    {
+      "issue": "THE-2707",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "meter-ai-spend-in-fleet-burn"
+      ]
+    },
+    {
+      "issue": "THE-2712",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "remote-sandbox-visibility"
+      ]
+    },
+    {
+      "issue": "THE-2725",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "lead-in-app-setup"
+      ]
+    },
+    {
+      "issue": "THE-2726",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "remote-sandbox-visibility"
+      ]
+    },
+    {
+      "issue": "THE-2736",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "worktree-delete-stops-programs"
+      ]
+    },
+    {
+      "issue": "THE-2739",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "hold-injected-input-while-typing"
+      ]
+    },
+    {
+      "issue": "THE-2741",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "sidebar-finished-pipelines-age-out"
+      ]
+    },
+    {
+      "issue": "THE-2754",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "the-2754-builder-policy"
+      ]
+    },
+    {
+      "issue": "THE-2755",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "add-builder-status-snapshot"
+      ]
+    },
+    {
+      "issue": "THE-2758",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "add-builder-status-panels"
+      ]
+    },
+    {
+      "issue": "THE-2760",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "derive-builder-image"
+      ]
+    },
+    {
+      "issue": "THE-2769",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "agent-account-failover"
+      ]
+    },
+    {
+      "issue": "THE-2772",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "terminal-lane-dispositions"
+      ]
+    },
+    {
+      "issue": "THE-2773",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "bound-idle-worktree-refresh"
+      ]
+    },
+    {
+      "issue": "THE-2775",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "attribute-main-loop-wakeups",
+        "poll-open-pr-feed-once-per-repo-ttl",
+        "share-issue-feed-across-repo-worktrees"
+      ]
+    },
+    {
+      "issue": "THE-2777",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "update-available-notice"
+      ]
+    },
+    {
+      "issue": "THE-2782",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "preserve-last-good-usage",
+        "truthful-usage-account-states",
+        "usage-overlay-actions"
+      ]
+    },
+    {
+      "issue": "THE-2783",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "ignore-thegn-metadata-when-pruning"
+      ]
+    },
+    {
+      "issue": "THE-2784",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "the-2784-perf-harness-host-assumptions"
+      ]
+    },
+    {
+      "issue": "THE-2785",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [
+        "bound-daemon-fallback-probes"
+      ]
+    },
+    {
+      "issue": "THE-2788",
+      "project": "Sandbox & Remote 01: Truth and fixes",
+      "changes": [
+        "provider-exec-owner-disambiguation"
+      ]
+    },
+    {
+      "issue": "THE-2789",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [
+        "stable-ssh-env-host-resolution"
+      ]
+    },
+    {
+      "issue": "THE-2790",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "refuse-logged-out-headless-agent"
+      ]
+    },
+    {
+      "issue": "THE-2792",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "pipeline-stage-exec-env"
+      ]
+    },
+    {
+      "issue": "THE-2796",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "ssh-worktree-visibility"
+      ]
+    },
+    {
+      "issue": "THE-2797",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "the-2797-sprites-cost-fleet-list"
+      ]
+    },
+    {
+      "issue": "THE-2798",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "reject-control-config-inputs"
+      ]
+    },
+    {
+      "issue": "THE-2800",
+      "project": "Sandbox & Remote 01: Truth and fixes",
+      "changes": [
+        "the-2800-provider-provision-failure"
+      ]
+    },
+    {
+      "issue": "THE-2801",
+      "project": "Sandbox & Remote 01: Truth and fixes",
+      "changes": [
+        "fix-shallow-provider-seeding"
+      ]
+    },
+    {
+      "issue": "THE-2810",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "defer-usage-token-rollup"
+      ]
+    },
+    {
+      "issue": "THE-2811",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "fix-launch-perf-harness"
+      ]
+    },
+    {
+      "issue": "THE-2816",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "the-2816-ssh-worktree-session-reap"
+      ]
+    },
+    {
+      "issue": "THE-2817",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "the-2817"
+      ]
+    }
+  ]
+}

@@ -20,6 +20,69 @@ The trace covers the first frame only; it does not show network use after that,
 and it cannot see setuid helpers. So this page does not claim that thegn makes
 no network calls at all.
 
+## Outbound client inventory
+
+The built-in release and usage requests include an unauthenticated release
+lookup to `api.github.com`, enabled on stable builds and disabled by
+`[update] check = false`, and optional AI usage provider requests. Usage
+gathering is disabled by default, and its provider requests are separately
+gated by `[usage] allow_network = true` (also off by default);
+`[usage] enabled = true` enables gathering. The update request is implemented
+in `crates/thegn-host/src/update_notice.rs`; the two
+optional provider requests are implemented in `crates/thegn-svc/src/usage.rs`
+(`api.anthropic.com` and `cloudcode-pa.googleapis.com`). These are the only
+background release and usage requests. There is no analytics SDK or crash-upload
+dependency.
+
+Other network clients belong to enabled features or user-requested operations.
+The destination is fixed for a provider API where shown; otherwise it comes
+from the configured URL, repository remote, provider, host, or local socket.
+Helper processes inherit the destination rules of their command or service.
+
+| Feature / operation | Client and destination | Trigger, normal idle bound, and unchanged-result cost |
+| --- | --- | --- |
+| Release check | `crates/thegn-host/src/update_notice.rs`; `api.github.com` | Stable builds check at startup when the local cache is older than 24 hours; both successful and failed attempts are cached for 24 hours under a state-directory lock. A cached ETag is sent as `If-None-Match`; a `304` preserves the cached version and avoids downloading the release body. `[update] check = false` disables checks. No redirect is followed. |
+| AI usage gauge | `crates/thegn-svc/src/usage.rs`; `api.anthropic.com` and `cloudcode-pa.googleapis.com` | Gathering is off by default. When `[usage] enabled = true`, the default poll is every 300 seconds (up to 12 gather passes per hour), including the startup poll shortly after launch. Claude and Antigravity requests additionally require `[usage] allow_network = true`. Every eligible credential home is fetched on each enabled poll; identity deduplication happens after fetching, so equivalent credentials can still cost multiple requests. No redirect is followed. |
+| GitHub PR branch feed | `crates/thegn-svc/src/forge/native.rs` (GitHub GraphQL), plus `gh` / `glab` helpers | The focused checkout's default safety tick is every 20 seconds, with a 30-second `[pr] ttl_secs` cache (up to 120 passes per hour per checkout). The result is cached per worktree. An unchanged feed still costs the provider operation; one pass can include multiple GraphQL pages. The forge circuit breaker backs off after errors. This feed is separate from My Work's two role searches. |
+| CI run history | `crates/thegn-svc/src/ci.rs`, plus `gh` / `glab` helpers | The focused worktree is polled at the default 30-second `[ci] poll_interval_secs`, with a 30-second `[ci] ttl_secs` (up to 120 passes per hour per focused worktree). Results are cached by repository and branch, so sibling worktrees on that branch share freshness. Unchanged results still cost the provider operation, potentially including pagination; failures back off up to five minutes. |
+| Issue tracker lists and My Work | `crates/thegn-svc/src/issue/` and configured tracker clients | The UI's scheduled tracker refresh runs every 300 seconds (up to 12 passes per hour) while active or idle; it currently has no separate unfocused pause. A pass starts both Issues and My Work. My Work separately lists assigned issues and runs two PR role searches. The 60-second `[issues] ttl_secs` controls cache freshness, not the UI polling interval; an unchanged result can still cost a full provider request and multiple pages. UI request sharing is limited to each refresh coalescer/cache key and does not guarantee one call per account across Issues and My Work. |
+| Armed daemon tracker | `crates/thegn-host/src/daemon/producers/tracker.rs` | When armed, the daemon retains its own 60-second producer cadence, independently of the UI's five-minute interval. Each tick can process up to 32 local repository roots; results are memoized for one tick by account configuration and filter, so equivalent requests across those roots share one provider listing for that tick. Distinct filters, credentials, origins, and repo/query scopes remain separate. |
+| Git operations | system `git` helper | Fetch/push/clone use the remote URL and transport configured for that repository, including SSH hosts or credential helpers. Background fetch is controlled by `[git] auto_fetch`. |
+| Calendars | `crates/thegn-svc/src/calendar/`; configured CalDAV or ICS URL | Polls only configured accounts; the endpoint and any credentials come from each account. |
+| Inbox | `crates/thegn-svc/src/inbox/`; configured CalDAV, ICS, or IMAP URL; Todoist defaults to `api.todoist.com` | Fetches only configured inbox accounts. Todoist can override its base URL; IMAP uses configured host and port. |
+| Cloud, sandbox, VPS, and deployment providers | `crates/thegn-svc/src/host/`, `provider.rs`, `vercel/`, `sprites/`, `vps/`, `fly/`, and `snapshot/s3.rs` | Runs when the matching provider is configured and an operation is requested; destination comes from the provider's configured endpoint/account (for example Vercel, Sprites, Fly, S3, or VPS API). Engine and cloud-init helper commands can make their own requests to configured image/metadata URLs. |
+| Weather | `crates/thegn-svc/src/weather/wttr_in.rs`; `wttr.in` | Polls only when weather is enabled; sends configured location or leaves it empty for IP-based inference. |
+| Media artwork and previews | `crates/thegn-host/src/media_art.rs`, `preview_fetch.rs`; supplied artwork or preview URL | Fetches only the URL supplied by the active media player or user preview action. Address and redirect checks apply to media artwork. |
+| Voice | `crates/thegn-svc/src/voice_http.rs`; configured local HTTP endpoint | Sends audio only when voice is enabled and the configured endpoint passes validation. Model downloads use `crates/thegn-svc/src/voice_models.rs` and `huggingface.co` when the user starts a model pull. |
+| Push, plugin, and model proxy | `crates/thegn-svc/src/push/`, plugin transports, and `crates/thegn-proxy/src/` | Contacts the configured push server, plugin-declared destinations, or model-proxy endpoints when those features are used. Plugins and helper processes are separate programs and may perform their own network calls. |
+| Local daemon and IPC | `crates/thegn-svc/src/control/`, `ipc.rs`, host daemon and bridge modules | Uses Unix sockets or configured loopback/local TCP addresses to communicate with the local daemon, bridge, or forwarded service; these are not public provider destinations. |
+| Remote panes, LSP, SSH, and provider sessions | `crates/thegn-svc/src/provider.rs`, `provider_sessions.rs`, `lsp/`, `revtunnel/`, host SSH/agent modules | Uses the configured host, SSH target, remote service address, or provider endpoint when the user starts/connects to that remote. SSH, `gh`, `glab`, container engines, plugins, and provider helpers may open their own sockets. |
+| Metrics | `crates/thegn-host/src/metrics.rs`, `crates/thegn-metrics/` | Scrapes each configured Prometheus URL or runs the configured command collector. |
+
+The host's and service's TCP/WebSocket transports support local daemon, plugin,
+sandbox, remote-pane, and provider connections. They are not a shared
+background reporting channel. This inventory names the transport call sites
+and explains which configured address supplies each destination; a provider's
+own helper may make additional requests under that provider's address rules.
+
+The UI refresh ticker does not currently distinguish idle, active, focused, or
+unfocused terminals for tracker, My Work, PR, CI, or usage work. Its five-minute
+tracker interval therefore applies continuously. With one focused UI checkout,
+default settings allow up to 12 tracker passes per hour (Issues and My Work
+each run); My Work can issue one assigned-issue list and two PR searches per
+pass, in addition to up to 120 PR-feed and 120 CI passes per hour. Enabled
+network-backed usage adds up to 12 passes per hour per discovered credential
+home. An armed daemon adds up to 60 tracker ticks per hour, each covering up to
+32 repository roots, with one list per distinct account/filter key per tick.
+This aggregate is configuration- and account-dependent, and is not a hard
+request cap when users lower poll intervals or TTLs, explicitly refresh, or use
+provider helpers. Linear and Jira list calls fetch full result pages; the other
+provider operations can also paginate. The release endpoint uses ETags, while
+the tracker, PR, CI, and usage paths do not currently use conditional requests.
+The issue cache's 60-second TTL controls cache freshness and does not change the
+UI or daemon polling intervals. CI, forge, and release failures back off; tracker
+list failures can retry at the next eligible pass.
+
 The first-run trace used to show one TCP connect to the default MPD address
 (`127.0.0.1:6600`). That probe is gone: `[media] backend = "auto"` no longer
 dials it (see [[media]]).
@@ -71,11 +134,22 @@ persist_registers = true` opts in to keeping it across restarts; turning it
 
 ### On by default, when the matching local setup exists
 
-- **Release availability — `[update] check = true`:** a background,
-  unauthenticated request reads the latest public release tag from the GitHub
-  releases API for `blakeashleyjr/thegn`. The result is cached under
-  `$XDG_STATE_HOME/thegn` for one day; no account credentials are sent. Set
-  `[update] check = false` to disable it. Dev-channel builds skip this check unless `check = true` is set explicitly.
+- **Release availability — stable builds by default (`[update] check = true`):** a background,
+  bodyless `GET https://api.github.com/repos/blakeashleyjr/thegn/releases/latest`
+  reads the latest public release tag from the GitHub releases API. The application headers are
+  `Accept: */*` and `User-Agent: thegn/<running version>`; HTTP also includes
+  the destination `Host` header. Redirects, retries and system proxies are
+  disabled, so the request stays a single direct connection to this endpoint.
+  No request body, account credentials, cookies, proxy credentials, or other
+  application data are sent. One five-second deadline covers the request and
+  response body. The result is cached under `$XDG_STATE_HOME/thegn` for one
+  day. Set `[update] check = false` to disable it; `THEGN_UPDATE_CHECK=false`
+  disables it even over `--set update.check=true`. `THEGN_UPDATE_CHECK=true`
+  overrides a file setting, while an explicit `--set` takes precedence over
+  `true`. Stable builds enable checks by default; dev-channel builds disable
+  them unless config or the environment explicitly enables checking. A TUI
+  config change takes effect after restart. `thegn doctor` refreshes the cache
+  synchronously when checking is enabled.
 
 - **Git fetches — `[git] auto_fetch = true`:** thegn runs background
   `git fetch --prune` against remotes already configured in a repository, using

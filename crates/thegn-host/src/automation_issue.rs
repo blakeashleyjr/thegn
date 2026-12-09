@@ -165,6 +165,7 @@ mod tests {
             assignees: Vec::new(),
             labels: labels.iter().map(|label| (*label).into()).collect(),
             url: String::new(),
+            integration_urls: Vec::new(),
             branch_hint: None,
             updated_at_ms: 0,
             project_ids: Vec::new(),

@@ -7,34 +7,47 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.157] — 2026-12-07
+
+Idle thegn is much quieter, remote offload is stable, tabs can be dragged and abbreviate to fit, worktree cleanup commands, and a large sweep of security, reliability and polish fixes from about 250 agent lanes.
+
 ### Added
 
-- `Alt+]` / `Alt+[` rotate the focused pane's split; app-tab cycling now uses
-  `Alt+Shift+]` / `Alt+Shift+[`.
-
-## [0.1.0-alpha.156] — 2026-12-02
-
-Remote offload is stable, a large sweep of security, reliability and polish fixes from about 150 agent lanes, and automatic Homebrew publishing.
+- Drag tabs in the tab strip to reorder them, with live feedback and Esc to cancel.
+- `thegn wt prune` clears stale worktrees (`--contained`, `--missing`, `--wip`), and `thegn db tidy` clears dead worktree rows and old database backups.
+- The sidebar marks worktrees whose folder is gone and forgets them with one key.
+- The add-project picker offers to create a new repository when nothing matches.
+- `Alt+]` / `Alt+[` rotate the focused pane's split; app-tab cycling now uses `Alt+Shift+]` / `Alt+Shift+[`.
 
 ### Changed
 
 - Remote offload (Sprites and Vercel envs, `[placement]`, remote hosts) is stable: it works on the stable channel by default.
+- Idle clients no longer wake ~100 times a second or rewrite the database every few seconds; periodic writers compare before writing, and the render, hydration, metrics, network-refresh and SQLite paths do far less work per tick.
+- The tab strip abbreviates tabs that don't fit, keeps the active tab visible and shows a "+N" chip for the rest.
+- Plain (non-git) terminals hide the Git tab and start with the right panel hidden.
+- The add-project picker keeps the typed text when switching between fuzzy and manual entry.
+- Issues sections scope "this repo" to the repository's Linear team.
 - Releases publish the Homebrew formula automatically.
-- Merge gates run in the sealed sandbox when Podman or Docker is available.
 
 ### Fixed
 
+- Drag-select and scroll no longer flip the app tab: torn mouse reports are no longer read as `Alt+[` / `Alt+]`.
+- The Changes view works in a repository with no commits yet.
+- `wt rm --force` no longer destroys a provider sandbox whose pull failed.
+- The merge-queue conflict fixer can commit to the queued branch again, and a sandbox bring-up failure is reported as an environment problem instead of spending a fixer attempt.
+- Background sandbox entries never request a TTY.
 - Agent runs keep the git author and committer identity in credential-free environments.
 - Warm attach no longer refuses live sessions that have no working directory.
 - Plugin requests accepted by the host now reach the plugin's responder.
 - The merge-gate admission probe no longer re-runs git clean filters.
-- Graph scatter painting no longer allocates on every frame.
 - Many fixes from lane work: devcontainer identity, command authority, lane handoffs outside the checkout, SSH remote shell reaping, issue paging, and others.
 
 ### Security
 
 - Plugins run in an OS sandbox on Linux and macOS.
+- Sealed merge gates refuse Docker and Podman up front with guidance, instead of failing mid-gate.
 - Hooks can't write through the merge queue's git operations.
+- The Issues section no longer links an issue to the current worktree on a single unconfirmed key.
 
 ## [0.1.0-alpha.155] — 2026-12-01
 

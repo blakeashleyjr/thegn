@@ -30,7 +30,7 @@
 
 The Nix package and release tarball put these separate executables on `PATH` for thegn to run. They are not linked into thegn (mere aggregation) and keep their own licences; their sources are available from nixpkgs:
 
-- `git` (GPL-2.0-only), `coreutils` (GPL-3.0-or-later), `bubblewrap` (LGPL-2.0-or-later) and `passt` (GPL-2.0-or-later and BSD-3-Clause) on Linux.
+- `git` (GPL-2.0-only), `coreutils` (GPL-3.0-or-later) and `bubblewrap` (LGPL-2.0-or-later) on Linux.
 - `fzf`, `gum`, `lazygit`, `yazi`, `delta`, `gh` and `gdu`: MIT.
 - The optional `thegn-batteries` wrapper adds `alacritty` (Apache-2.0) and the FiraCode Nerd Font (SIL OFL-1.1, with MIT-licensed patcher components). Obligation: the font's OFL text travels with the font in its Nix store path.
 

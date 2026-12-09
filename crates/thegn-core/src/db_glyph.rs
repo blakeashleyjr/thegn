@@ -32,7 +32,8 @@ impl Db {
         self.conn().execute(
             r#"INSERT INTO glyph_cache(worktree,row_json,fetched_at)
                VALUES(?1,?2,?3)
-               ON CONFLICT(worktree) DO UPDATE SET row_json=?2, fetched_at=?3"#,
+               ON CONFLICT(worktree) DO UPDATE SET row_json=?2, fetched_at=?3
+               WHERE glyph_cache.row_json IS NOT excluded.row_json"#,
             params![worktree, row_json, util::now()],
         )?;
         Ok(())
@@ -76,6 +77,28 @@ mod tests {
         // Upsert replaces the row, not appends.
         db.put_glyph_cache("/wt/a", "[false,0,0,null,\"/repo\"]")
             .unwrap();
-        assert_eq!(db.all_glyph_cache().len(), 2);
+        let all: std::collections::HashMap<_, _> = db.all_glyph_cache().into_iter().collect();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all["/wt/a"], "[false,0,0,null,\"/repo\"]");
+    }
+
+    #[test]
+    fn put_unchanged_row_does_not_write_to_the_database() {
+        let db = Db::open_memory().unwrap();
+        db.put_glyph_cache("/wt/a", "[true,1,0,\"main\",\"/repo\"]")
+            .unwrap();
+        let changes_before: i64 = db
+            .conn()
+            .query_row("SELECT total_changes()", [], |row| row.get(0))
+            .unwrap();
+
+        db.put_glyph_cache("/wt/a", "[true,1,0,\"main\",\"/repo\"]")
+            .unwrap();
+
+        let changes_after: i64 = db
+            .conn()
+            .query_row("SELECT total_changes()", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(changes_after, changes_before);
     }
 }

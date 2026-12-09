@@ -1,6 +1,6 @@
-//! The Cmd-K command palette, rebuilt as a native in-process overlay. It reuses
-//! nucleo (the matcher the original iocraft palette engine used) for fuzzy
-//! ranking and draws a centered box into the back-buffer `Surface`. Action
+//! The Cmd-K command palette, rebuilt as a native in-process overlay. Main
+//! palette search uses core label and hidden-alias ranking; dedicated pickers
+//! keep fuzzy ranking. The overlay draws into the back-buffer `Surface`. Action
 //! dispatch calls host methods directly — no subprocess hop, no plugin round-trip.
 //!
 //! This is the native view + matcher the host drives, populated from host state.
@@ -16,17 +16,19 @@ use crate::seg::{self, Line, Tok, seg, sp};
 use thegn_core::store::WorkspaceStore;
 
 /// A selectable palette row. `key` is the stable dispatch/frecency key; `label`
-/// is what the user sees. Fuzzy matching runs against `label` **plus** `search`
-/// — extra, non-visible terms (synonyms, alternate names, related verbs from an
-/// action's `ActionSpec::keywords`) that widen discoverability without cluttering
-/// the visible row. `search` is matched but never rendered.
+/// is what the user sees. Search ranks the label and also consults `search` as
+/// hidden aliases that widen discoverability without cluttering the row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteItem {
     pub key: String,
     pub label: String,
-    /// Hidden search terms folded into the fuzzy haystack (see the struct doc).
+    /// Hidden search aliases (see the struct doc).
     /// Empty for rows that have no synonyms beyond their label.
     pub search: String,
+    /// Optional explicit source for rows outside the legacy key prefixes.
+    pub source: Option<thegn_core::palette_search::Source>,
+    /// Stable identity for rows whose dispatch keys can repeat.
+    pub identity: Option<String>,
 }
 
 impl PaletteItem {
@@ -35,6 +37,8 @@ impl PaletteItem {
             key: key.into(),
             label: label.into(),
             search: String::new(),
+            source: None,
+            identity: None,
         }
     }
 
@@ -45,7 +49,20 @@ impl PaletteItem {
         self
     }
 
-    /// The fuzzy-match haystack: the visible label plus any hidden search terms.
+    /// Assign an explicit universal-search source to this row.
+    #[must_use]
+    pub fn with_source(mut self, source: thegn_core::palette_search::Source) -> Self {
+        self.source = Some(source);
+        self
+    }
+
+    /// Assign a stable selection identity independent of the visible label.
+    #[must_use]
+    pub fn with_identity(mut self, identity: impl Into<String>) -> Self {
+        self.identity = Some(identity.into());
+        self
+    }
+
     fn haystack(&self) -> String {
         if self.search.is_empty() {
             self.label.clone()
@@ -137,16 +154,28 @@ pub struct Palette {
     scroll_offset: usize,
     /// Indices into `items`, best match first (or original order when empty).
     matches: Vec<usize>,
+    rank_actions: bool,
+    source_filter: Option<thegn_core::palette_search::Source>,
 }
 
 impl Palette {
     pub fn new(items: Vec<PaletteItem>) -> Self {
+        Self::with_action_ranking(items, true)
+    }
+
+    pub(crate) fn new_picker(items: Vec<PaletteItem>) -> Self {
+        Self::with_action_ranking(items, false)
+    }
+
+    fn with_action_ranking(items: Vec<PaletteItem>, rank_actions: bool) -> Self {
         let mut p = Self {
             items,
             query: String::new(),
             selected: 0,
             scroll_offset: 0,
             matches: Vec::new(),
+            rank_actions,
+            source_filter: None,
         };
         p.recompute();
         p
@@ -188,32 +217,64 @@ impl Palette {
         self.scroll_offset
     }
 
+    pub(crate) fn is_main(&self) -> bool {
+        self.rank_actions
+    }
+
     pub fn set_query(&mut self, q: impl Into<String>) {
         self.query = q.into();
+        self.source_filter = None;
+        self.selected = 0;
+        self.scroll_offset = 0;
+        self.recompute();
+    }
+
+    pub(crate) fn set_source_query(
+        &mut self,
+        source: thegn_core::palette_search::Source,
+        q: impl Into<String>,
+    ) {
+        self.query = q.into();
+        self.source_filter = Some(source);
         self.selected = 0;
         self.scroll_offset = 0;
         self.recompute();
     }
 
     /// Replace rows after an off-loop DB read without losing the active query
-    /// or the selected stable key when that key still exists.
+    /// or the selected row identity when that row still exists.
     pub(crate) fn replace_items(&mut self, items: Vec<PaletteItem>) {
-        let selected_key = self.selected_item().map(|item| item.key.clone());
+        let selected_item = self.selected_item().cloned();
+        let previous_row = self.selected.saturating_sub(self.scroll_offset);
         let query = self.query.clone();
+        let source_filter = self.source_filter;
         self.items = items;
         self.query = query;
+        self.source_filter = source_filter;
         self.recompute();
-        if let Some(key) = selected_key
-            && let Some(index) = self
+        if let Some(item) = selected_item {
+            let exact = self.matches.iter().position(|candidate| {
+                let candidate = &self.items[*candidate];
+                candidate.key == item.key
+                    && (matches!(
+                        (&candidate.identity, &item.identity),
+                        (Some(left), Some(right)) if left == right
+                    ) || candidate.label == item.label)
+            });
+            let same_key = self
                 .matches
                 .iter()
-                .position(|index| self.items[*index].key == key)
-        {
-            self.selected = index;
+                .enumerate()
+                .filter(|(_, candidate)| self.items[**candidate].key == item.key)
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>();
+            self.selected = exact
+                .or_else(|| (same_key.len() == 1).then(|| same_key[0]))
+                .unwrap_or(0);
         } else {
             self.selected = 0;
         }
-        self.scroll_offset = self.selected.saturating_sub(MAX_ITEMS - 1);
+        self.scroll_offset = self.selected.saturating_sub(previous_row);
     }
 
     #[allow(dead_code)] // used in tests
@@ -236,14 +297,14 @@ impl Palette {
         if !self.matches.is_empty() {
             self.selected = (self.selected + 1).min(self.matches.len() - 1);
             // Keep the cursor visible: scroll down when it passes the bottom.
-            self.clamp_scroll(MAX_ITEMS);
+            self.clamp_scroll(if self.rank_actions { 8 } else { MAX_ITEMS });
         }
     }
 
     pub fn move_up(&mut self) {
         self.selected = self.selected.saturating_sub(1);
         // Keep the cursor visible: scroll up when it passes the top.
-        self.clamp_scroll(MAX_ITEMS);
+        self.clamp_scroll(if self.rank_actions { 8 } else { MAX_ITEMS });
     }
 
     /// Adjust scroll_offset so `selected` stays within [offset, offset+visible).
@@ -256,19 +317,54 @@ impl Palette {
     }
 
     fn recompute(&mut self) {
-        if self.query.trim().is_empty() {
-            self.matches = (0..self.items.len()).collect();
-            return;
-        }
-        // Rank against label + hidden search terms (synonyms/alternate names), so
-        // e.g. "fullscreen" surfaces "Toggle zoom". Only the label is ever drawn.
-        let haystacks: Vec<String> = self.items.iter().map(|it| it.haystack()).collect();
-        let refs: Vec<&str> = haystacks.iter().map(|s| s.as_str()).collect();
-        // neo_frizbee fuzzy rank (best-first); indices map straight back to items.
-        self.matches = crate::fff_backend::fuzzy_rank(&self.query, &refs)
-            .into_iter()
-            .map(|(i, _)| i)
-            .collect();
+        let query = thegn_core::palette_search::Query::literal(self.query.clone());
+        self.matches = if self.rank_actions {
+            use thegn_core::palette_search::{Budget, SearchProvider, SnapshotProvider, Source};
+            let sources = [
+                Source::Actions,
+                Source::Worktrees,
+                Source::Files,
+                Source::TerminalOutput,
+                Source::PullRequests,
+                Source::Issues,
+                Source::Settings,
+                Source::Help,
+            ];
+            let provider_hits = sources.into_iter().flat_map(|source| {
+                let hits = self
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| palette_item_source(item) == source)
+                    .map(|(index, item)| {
+                        thegn_core::palette_search::Hit::new(
+                            source,
+                            index.to_string(),
+                            item.label.clone(),
+                        )
+                        .with_detail(item.search.clone())
+                    })
+                    .collect();
+                SnapshotProvider::new(source, hits).query(&query, Budget::new(usize::MAX))
+            });
+            let hits = if self.source_filter.is_some() {
+                provider_hits
+                    .filter(|hit| Some(hit.source) == self.source_filter)
+                    .collect::<Vec<_>>()
+            } else {
+                thegn_core::palette_search::merge_hits(&query, provider_hits)
+            };
+            hits.into_iter()
+                .filter_map(|hit| hit.key.parse::<usize>().ok())
+                .collect()
+        } else {
+            let haystacks: Vec<String> = self.items.iter().map(PaletteItem::haystack).collect();
+            let refs: Vec<&str> = haystacks.iter().map(String::as_str).collect();
+            crate::fff_backend::fuzzy_rank(&self.query, &refs)
+                .into_iter()
+                .map(|(index, _)| index)
+                .collect()
+        };
         if self.selected >= self.matches.len() {
             self.selected = self.matches.len().saturating_sub(1);
         }
@@ -369,6 +465,26 @@ impl Palette {
             );
             seg::draw_line(surface, inner.x, fy + 1, inner.cols, &footer, panel);
         }
+    }
+}
+
+pub(crate) fn palette_item_source(item: &PaletteItem) -> thegn_core::palette_search::Source {
+    use thegn_core::palette_search::Source;
+    if let Some(source) = item.source {
+        return source;
+    }
+    if item.key.starts_with("tab:")
+        || item.key.starts_with("wt:")
+        || item.key.starts_with("repo:")
+        || item.key.starts_with("summon-pin-")
+    {
+        Source::Worktrees
+    } else if item.key.starts_with("issue:") {
+        Source::Issues
+    } else if item.key.starts_with("open-file:") || item.key.starts_with("move-to-folder:") {
+        Source::Files
+    } else {
+        Source::Actions
     }
 }
 
@@ -702,7 +818,13 @@ pub(crate) fn build_palette(
     );
     for issue in issues {
         let label = issue_palette_label(issue, &shared);
-        items.push(PaletteItem::new(format!("issue:{}", issue.id), label));
+        items.push(
+            PaletteItem::new(format!("issue:{}", issue.id), label).with_identity(format!(
+                "{}:{}",
+                issue.id,
+                issue.account.as_deref().unwrap_or_default()
+            )),
+        );
     }
 
     // Recent files surfaced in All mode via frecency. Keys: "open-file:{path}:1".
@@ -720,7 +842,7 @@ pub(crate) fn build_palette(
             }
         }
     }
-
+    append_help_topics(&mut items, cfg);
     crate::palette::order_by_frecency(items, &usage)
 }
 
@@ -767,12 +889,29 @@ pub(crate) fn build_palette_seed(
             .map(|issue| (issue.id.as_str(), issue.account.as_deref())),
     );
     for issue in issues {
-        items.push(PaletteItem::new(
-            format!("issue:{}", issue.id),
-            issue_palette_label(issue, &shared),
-        ));
+        items.push(
+            PaletteItem::new(
+                format!("issue:{}", issue.id),
+                issue_palette_label(issue, &shared),
+            )
+            .with_identity(format!(
+                "{}:{}",
+                issue.id,
+                issue.account.as_deref().unwrap_or_default()
+            )),
+        );
     }
+    append_help_topics(&mut items, cfg);
     items
+}
+
+fn append_help_topics(items: &mut Vec<PaletteItem>, cfg: &thegn_core::config::Config) {
+    let (registry, _) = crate::help::pages::build_registry(cfg);
+    items.extend(registry.pages().iter().map(|page| {
+        PaletteItem::new(format!("help:{}", page.meta.id), page.meta.title.clone())
+            .with_search(page.body.clone())
+            .with_source(thegn_core::palette_search::Source::Help)
+    }));
 }
 
 pub(crate) fn build_account_palette_seed(cfg: &thegn_core::config::Config) -> Vec<PaletteItem> {
@@ -1550,6 +1689,150 @@ mod tests {
         assert!(
             !p.matches().is_empty(),
             "subsequence should match something"
+        );
+    }
+
+    #[test]
+    fn action_ranker_puts_new_pane_first_and_matches_split() {
+        let cfg = thegn_core::config::Config::default();
+        let mut palette = Palette::new(build_command_palette_items(&cfg));
+        palette.set_query("new pane");
+        assert_eq!(
+            palette.matches().first().map(|item| item.key.as_str()),
+            Some("new-pane")
+        );
+        palette.set_query("split");
+        assert!(
+            palette
+                .matches()
+                .first()
+                .is_some_and(|item| item.key.starts_with("split-"))
+        );
+    }
+
+    #[test]
+    fn main_palette_ranks_action_ahead_of_an_earlier_matching_tab() {
+        let mut palette = Palette::new(vec![
+            PaletteItem::new("tab:smart-split", "Smart split"),
+            PaletteItem::new("new-pane", "New pane").with_search("smart split"),
+        ]);
+        palette.set_query("smart split");
+        let matches = palette.matches();
+        let keys: Vec<&str> = matches.iter().map(|item| item.key.as_str()).collect();
+        assert_eq!(keys, vec!["new-pane", "tab:smart-split"]);
+    }
+
+    #[test]
+    fn main_palette_keeps_question_mark_literal_until_help_ui_exists() {
+        let mut palette = Palette::new(vec![
+            PaletteItem::new("split-right", "Split right"),
+            PaletteItem::new("help", "Help"),
+        ]);
+        for query in ["?", "?split"] {
+            palette.set_query(query);
+            assert!(
+                palette.matches().is_empty(),
+                "{query:?} is literal at host boundary"
+            );
+        }
+    }
+
+    #[test]
+    fn live_main_model_uses_core_caps_help_suppression_and_help_prefix_results() {
+        use thegn_core::palette_search::Source;
+        let mut rows = (0..7)
+            .map(|index| PaletteItem::new(format!("action-{index}"), "New pane action"))
+            .collect::<Vec<_>>();
+        rows.extend((0..4).map(|index| {
+            PaletteItem::new(format!("help:split-{index}"), "New pane guide")
+                .with_search("split pane documentation")
+                .with_source(Source::Help)
+        }));
+        let mut palette = Palette::new(rows.clone());
+        palette.set_query("new pane");
+        assert_eq!(
+            palette.matches().len(),
+            6,
+            "All mode applies the Actions cap"
+        );
+        assert!(
+            palette
+                .matches()
+                .iter()
+                .all(|item| item.source != Some(Source::Help)),
+            "a strong action match suppresses the competing Help row"
+        );
+
+        palette.set_source_query(Source::Help, "new pane");
+        assert_eq!(
+            palette.matches().len(),
+            4,
+            "Help source mode lifts its All cap"
+        );
+        assert_eq!(
+            palette.selected_item().map(|item| item.key.as_str()),
+            Some("help:split-0")
+        );
+
+        let mut help_rows = Vec::new();
+        append_help_topics(&mut help_rows, &thegn_core::config::Config::default());
+        let mut session = crate::search_everywhere::PaletteSession::new_main(help_rows);
+        for ch in "?split".chars() {
+            session.push_char(ch);
+        }
+        assert_eq!(session.mode, crate::search_everywhere::PaletteMode::Help);
+        assert!(
+            session.visible_count() > 0,
+            "?split resolves real help pages"
+        );
+        assert!(session.selected_key().unwrap().starts_with("help:"));
+    }
+
+    #[test]
+    fn late_section_insert_keeps_selected_identity_and_viewport_row() {
+        use thegn_core::palette_search::Source;
+        let mut items = (0..5)
+            .map(|index| PaletteItem::new(format!("action-{index}"), format!("Action {index}")))
+            .collect::<Vec<_>>();
+        items.extend((0..4).map(|index| {
+            PaletteItem::new(format!("tab:worktree-{index}"), format!("Worktree {index}"))
+        }));
+        items.extend((0..4).map(|index| {
+            PaletteItem::new(format!("open-file:file-{index}:1"), format!("File {index}"))
+        }));
+        items.push(PaletteItem::new("issue:shared", "Issue shared (home)"));
+        let mut palette = Palette::new(items.clone());
+        for _ in 0..13 {
+            palette.move_down();
+        }
+        let selected = palette.selected_item().unwrap().clone();
+        let old_row = palette.selected_idx() - palette.scroll_offset();
+        items.push(PaletteItem::new("late-action", "Late action").with_source(Source::Actions));
+        palette.replace_items(items);
+        assert_eq!(palette.selected_item(), Some(&selected));
+        assert_eq!(palette.selected_idx() - palette.scroll_offset(), old_row);
+    }
+
+    #[test]
+    fn duplicate_issue_keys_restore_the_selected_account_row_by_identity() {
+        let issue_home = PaletteItem::new("issue:shared", "Issue shared (home)")
+            .with_identity("issue:shared:home");
+        let issue_work = PaletteItem::new("issue:shared", "Issue shared (work)")
+            .with_identity("issue:shared:work");
+        let mut palette = Palette::new(vec![issue_home.clone(), issue_work.clone()]);
+        palette.move_down();
+        palette.replace_items(vec![
+            PaletteItem::new("late", "Late action"),
+            PaletteItem::new("issue:shared", "Updated issue (home)")
+                .with_identity("issue:shared:home"),
+            PaletteItem::new("issue:shared", "Updated issue (work)")
+                .with_identity("issue:shared:work"),
+        ]);
+        assert_eq!(
+            palette
+                .selected_item()
+                .and_then(|item| item.identity.as_deref()),
+            issue_work.identity.as_deref()
         );
     }
 

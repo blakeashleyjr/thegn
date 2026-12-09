@@ -11,6 +11,7 @@ use termwiz::surface::{Change, Position, Surface};
 use crate::compositor::{Rect, compose_pane};
 use crate::emulator::PaneEmulator;
 use crate::spawn_progress::SpawnBlock;
+use finl_unicode::grapheme_clusters::Graphemes;
 use thegn_core::theme;
 use unicode_width::UnicodeWidthStr;
 
@@ -32,6 +33,15 @@ static PALETTE: std::sync::LazyLock<std::sync::RwLock<theme::Palette>> =
 /// `"r;g;b"` string and run three integer parses on every call.
 static RESOLVED: std::sync::LazyLock<std::sync::RwLock<[ColorAttribute; S::COUNT]>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(resolve_slots(&theme::Palette::default())));
+
+#[cfg(test)]
+thread_local! {
+    /// A renderer-test palette isolated to the current thread. Unlike
+    /// `set_palette`, this cannot affect parallel tests or live readers.
+    static TEST_PALETTE: std::cell::RefCell<
+        Option<(theme::Palette, [ColorAttribute; S::COUNT])>
+    > = const { std::cell::RefCell::new(None) };
+}
 
 /// The shipped network icon is the sentinel for automatic medium selection.
 /// Resolve it once so rendering the network widget does not build a full
@@ -57,6 +67,12 @@ pub fn set_palette(p: theme::Palette) {
 
 /// Snapshot the palette currently used by chrome.
 pub fn palette_snapshot() -> theme::Palette {
+    #[cfg(test)]
+    if let Some(palette) = TEST_PALETTE.with(|slot| {
+        slot.borrow().as_ref().map(|(palette, _)| palette.clone())
+    }) {
+        return palette;
+    }
     PALETTE.read().expect("palette lock").clone()
 }
 
@@ -79,7 +95,31 @@ pub fn slot_rgb(p: &theme::Palette, s: S) -> &str {
 /// Resolve a palette slot to a termwiz color — an array index into the
 /// pre-resolved cache (rebuilt by [`set_palette`]), not a string parse.
 pub fn col(s: S) -> ColorAttribute {
+    #[cfg(test)]
+    if let Some(color) = TEST_PALETTE.with(|slot| {
+        slot.borrow().as_ref().map(|(_, resolved)| resolved[s as usize])
+    }) {
+        return color;
+    }
     RESOLVED.read().expect("palette lock")[s as usize]
+}
+
+/// Run a renderer test against a palette scoped to this thread.
+#[cfg(test)]
+pub(crate) fn with_test_palette<R>(palette: theme::Palette, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<(theme::Palette, [ColorAttribute; S::COUNT])>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_PALETTE.with(|slot| {
+                slot.replace(self.0.take());
+            });
+        }
+    }
+
+    let resolved = resolve_slots(&palette);
+    let previous = TEST_PALETTE.with(|slot| slot.replace(Some((palette, resolved))));
+    let _restore = Restore(previous);
+    f()
 }
 
 /// A palette slot as an sRGB triple, for the callers that must *compute* with
@@ -102,17 +142,36 @@ pub fn col_rgb(s: S) -> (u8, u8, u8) {
 /// Run `f` with the live palette borrowed (one lock acquisition for a whole
 /// line/frame of seg resolution).
 pub fn with_palette<R>(f: impl FnOnce(&theme::Palette) -> R) -> R {
+    #[cfg(test)]
+    if TEST_PALETTE.with(|slot| slot.borrow().is_some()) {
+        return TEST_PALETTE.with(|slot| {
+            let palette = slot.borrow();
+            f(&palette.as_ref().expect("test palette checked").0)
+        });
+    }
     let p = PALETTE.read().expect("palette lock");
     f(&p)
 }
 
 /// The focus color's "R;G;B" fragment (for `theme::blend` tints).
 pub fn focus_rgb() -> String {
+    #[cfg(test)]
+    if let Some(value) = TEST_PALETTE.with(|slot| {
+        slot.borrow().as_ref().map(|(palette, _)| palette.focus.clone())
+    }) {
+        return value;
+    }
     PALETTE.read().expect("palette lock").focus.clone()
 }
 
 /// The panel surface's "R;G;B" fragment (the base for tints on chrome zones).
 pub fn panel_rgb() -> String {
+    #[cfg(test)]
+    if let Some(value) = TEST_PALETTE.with(|slot| {
+        slot.borrow().as_ref().map(|(palette, _)| palette.panel.clone())
+    }) {
+        return value;
+    }
     PALETTE.read().expect("palette lock").panel.clone()
 }
 
@@ -1002,13 +1061,10 @@ fn pin_chips_start(model: &FrameModel, strip: Rect) -> usize {
     end.saturating_sub(total).max(strip.x)
 }
 
-/// The tab chips' `(x, width, tab index)` spans inside the center tab bar —
-/// the single source of truth consumed by BOTH [`draw_center_tabs`]
-/// (placement) and [`center_tab_hit`] (mouse), so they can never drift apart.
 /// The linked-issue badge painted right after the worktree leaf (` ◈123`), or
-/// `None` when no issue is linked. One source for the painter and for
-/// [`strip_chip_spans`], which must skip its cells — the first tab chip used to
-/// be placed over it, leaving a bare `◈` with the number never visible.
+/// `None` when no issue is linked. Its width is reserved by `strip_chip_layout`
+/// and its text is painted by `draw_center_tabs`, so the first tab chip cannot
+/// cover it and leave a bare `◈` with the number invisible.
 fn issue_badge(model: &FrameModel) -> Option<String> {
     let issue_id = model.panel.tracker_links.first()?;
     let issue = model
@@ -1020,23 +1076,387 @@ fn issue_badge(model: &FrameModel) -> Option<String> {
 }
 
 /// The column at which the tab chips stop: the pin strip's start, less the env
-/// cluster drawn before it. One source for [`strip_chip_spans`] (which stops
-/// placing there) and [`center_tab_hit`] (which clamps its widened hit span
-/// there), so a widened chip can never claim a pin's or the cluster's cell.
+/// cluster drawn before it. The layout and `center_tab_hit` both use this
+/// boundary, so a widened hit span cannot claim a pin's or cluster's cell.
 fn strip_chip_end(model: &FrameModel, strip: Rect) -> usize {
     pin_chips_start(model, strip)
         .saturating_sub(crate::tabbar_env::env_cluster_width(model))
         .max(strip.x)
 }
 
-fn strip_chip_spans(model: &FrameModel, strip: Rect) -> Vec<(usize, usize, usize)> {
-    let mut spans = Vec::new();
+const TAB_TITLE_MIN_CELLS: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TabStripChip {
+    x: usize,
+    width: usize,
+    text: String,
+    tab_index: Option<usize>,
+    overflow_target: Option<usize>,
+    padded: bool,
+}
+
+/// Lay out tab chips within `available` cells. Display strings and widths are
+/// kept together so painting and pointer geometry use identical cell math.
+fn layout_tab_chips(titles: &[String], active: usize, available: usize) -> Vec<TabStripChip> {
+    if titles.is_empty() || available == 0 {
+        return Vec::new();
+    }
+
+    let labels: Vec<String> = titles
+        .iter()
+        .map(|title| crate::chrome_text::chrome_safe_text(title).into_owned())
+        .collect();
+    let clusters: Vec<Vec<(String, usize)>> = labels
+        .iter()
+        .map(|label| {
+            Graphemes::new(label.as_str())
+                .map(|g| (g.to_owned(), UnicodeWidthStr::width(g)))
+                .collect()
+        })
+        .collect();
+    let full_labels = labels.clone();
+    let mut labels = labels;
+    let mut widths: Vec<usize> = clusters
+        .iter()
+        .map(|parts| parts.iter().map(|(_, width)| *width).sum())
+        .collect();
+    let full_widths = widths.clone();
+    let total = |widths: &[usize]| {
+        widths.iter().sum::<usize>() + widths.len() * 2 + widths.len().saturating_sub(1)
+    };
+    if total(&widths) > available {
+        // Reduce one cell at a time from the currently longest title. Equal
+        // lengths rotate by tab order, so long titles share the available room.
+        let active_index = active.min(titles.len() - 1);
+        let mut reductions = 0usize;
+        let reduction_budget = available.saturating_mul(labels.len());
+        while total(&widths) > available && reductions < reduction_budget {
+            let mut candidates: Vec<usize> = (0..labels.len())
+                .filter(|i| widths[*i] > TAB_TITLE_MIN_CELLS)
+                .collect();
+            if candidates.iter().any(|i| *i != active_index) {
+                candidates.retain(|i| *i != active_index);
+            }
+            candidates.sort_by_key(|i| (std::cmp::Reverse(widths[*i]), *i));
+            let Some(index) = candidates.iter().copied().find(|i| {
+                let next_width = widths[*i] - 1;
+                let shortened = middle_ellipsis_parts(&clusters[*i], full_widths[*i], next_width);
+                labels.iter().enumerate().all(|(other, title)| {
+                    other == *i
+                        || shortened.as_str() != title.as_str()
+                            && shortened.as_str() != full_labels[other].as_str()
+                })
+            }) else {
+                // If inactive titles are colliding, shorten the active title
+                // by one cell before giving up on otherwise usable space.
+                let index = active_index;
+                if widths[index] <= TAB_TITLE_MIN_CELLS {
+                    break;
+                }
+                let next_width = widths[index] - 1;
+                let shortened =
+                    middle_ellipsis_parts(&clusters[index], full_widths[index], next_width);
+                if labels.iter().enumerate().any(|(other, label)| {
+                    other != index
+                        && (label == &shortened
+                            || full_labels[other].as_str() == shortened.as_str())
+                }) {
+                    break;
+                }
+                widths[index] = UnicodeWidthStr::width(shortened.as_str());
+                labels[index] = shortened;
+                reductions += 1;
+                continue;
+            };
+            let next_width = widths[index] - 1;
+            labels[index] = middle_ellipsis_parts(&clusters[index], full_widths[index], next_width);
+            widths[index] = UnicodeWidthStr::width(labels[index].as_str());
+            reductions += 1;
+        }
+    }
+
+    if total(&widths) <= available {
+        return position_tab_chips(
+            labels,
+            widths,
+            (0..titles.len()).map(Some).collect(),
+            vec![None; titles.len()],
+            0,
+        );
+    }
+
+    // The minimum-width set still does not fit. Search for the largest
+    // contiguous window containing the active tab, reserving `‹N` / `N›` for
+    // tabs on either side. The active tab is selected first in narrow strips.
+    let active = active.min(titles.len() - 1);
+    let mut best: Option<(usize, usize, bool, bool)> = None;
+    for count in (1..=titles.len()).rev() {
+        for start in 0..=titles.len() - count {
+            let end = start + count;
+            if active < start || active >= end {
+                continue;
+            }
+            let before = start;
+            let after = titles.len() - end;
+            let separate_controls = (if before > 0 {
+                before.to_string().len() + 2 // glyph, count, and the gap before the window
+            } else {
+                0
+            }) + (if after > 0 {
+                after.to_string().len() + 2 // count, glyph, and the gap after the window
+            } else {
+                0
+            });
+            let base_width =
+                widths[start..end].iter().sum::<usize>() + count * 2 + count.saturating_sub(1);
+            let full_active_extra = full_widths[active].saturating_sub(widths[active]);
+            if base_width + full_active_extra + separate_controls <= available {
+                best = Some((start, end, false, true));
+                break;
+            }
+            if base_width + separate_controls <= available {
+                best = Some((start, end, false, false));
+                break;
+            }
+            let combined_control = (before + after).to_string().len() + 2;
+            if before > 0 && after > 0 && base_width + combined_control <= available {
+                best = Some((start, end, true, false));
+                break;
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+
+    let Some((start, end, combined_count, full_active)) = best else {
+        let hidden = titles.len().saturating_sub(1);
+        let overflow_text = format!("+{hidden}");
+        let overflow_width = UnicodeWidthStr::width(overflow_text.as_str());
+        // Keep a compact active chip and an aggregate count when both can
+        // physically fit. The title may go below the normal multi-tab minimum
+        // to preserve the count in very narrow strips.
+        if hidden > 0 && available >= overflow_width + 4 {
+            let title_width = available - overflow_width - 3;
+            let text = middle_ellipsis_parts(&clusters[active], full_widths[active], title_width);
+            let width = UnicodeWidthStr::width(text.as_str());
+            let overflow_target = if active > 0 {
+                active - 1
+            } else {
+                1.min(titles.len() - 1)
+            };
+            return position_tab_chips(
+                vec![text, overflow_text],
+                vec![width, overflow_width],
+                vec![Some(active), None],
+                vec![None, Some(overflow_target)],
+                0,
+            );
+        }
+        let padded = available >= 3;
+        let title_width = if padded { available - 2 } else { available };
+        let text = middle_ellipsis_parts(&clusters[active], full_widths[active], title_width);
+        let width =
+            UnicodeWidthStr::width(text.as_str()).min(available) + if padded { 2 } else { 0 };
+        return vec![TabStripChip {
+            x: 0,
+            width,
+            text,
+            tab_index: Some(active),
+            overflow_target: None,
+            padded,
+        }];
+    };
+    let mut display = Vec::new();
+    let mut display_widths = Vec::new();
+    let mut indexes = Vec::new();
+    let mut overflow_targets = Vec::new();
+    if start > 0 && !combined_count {
+        let text = format!("‹{start}");
+        display_widths.push(UnicodeWidthStr::width(text.as_str()));
+        display.push(text);
+        indexes.push(None);
+        overflow_targets.push(Some(start - 1));
+    }
+    for i in start..end {
+        let target_width = if i == active && full_active {
+            full_widths[i]
+        } else {
+            widths[i]
+        };
+        let w = target_width.min(available.saturating_sub(2));
+        display.push(if w < target_width {
+            middle_ellipsis_parts(&clusters[i], full_widths[i], w)
+        } else if i == active && full_active {
+            full_labels[i].clone()
+        } else {
+            labels[i].clone()
+        });
+        display_widths.push(UnicodeWidthStr::width(
+            display.last().map(String::as_str).unwrap_or(""),
+        ));
+        indexes.push(Some(i));
+        overflow_targets.push(None);
+    }
+    if combined_count {
+        let hidden = start + titles.len() - end;
+        let text = format!("+{hidden}");
+        display_widths.push(UnicodeWidthStr::width(text.as_str()));
+        display.push(text);
+        indexes.push(None);
+        overflow_targets.push(Some(if start > 0 { start - 1 } else { end }));
+    }
+    if end < titles.len() && !combined_count {
+        let hidden = titles.len() - end;
+        let text = format!("{hidden}›");
+        display_widths.push(UnicodeWidthStr::width(text.as_str()));
+        display.push(text);
+        indexes.push(None);
+        overflow_targets.push(Some(end));
+    }
+
+    // Keep the final painted geometry within the same budget used to choose
+    // the window. This also accounts for display-width rounding in shortened
+    // grapheme sequences and the inter-chip gaps around overflow controls.
+    loop {
+        let occupied = display_widths
+            .iter()
+            .enumerate()
+            .map(|(i, width)| *width + if indexes[i].is_some() { 2 } else { 0 })
+            .sum::<usize>()
+            + display.len().saturating_sub(1);
+        if occupied <= available {
+            break;
+        }
+        let over = occupied - available;
+        let index = (0..display.len())
+            .filter(|i| indexes[*i].is_some_and(|tab| tab != active))
+            .chain((0..display.len()).filter(|i| indexes[*i] == Some(active)))
+            .find(|i| {
+                if display_widths[*i] <= TAB_TITLE_MIN_CELLS {
+                    return false;
+                }
+                let tab = indexes[*i].unwrap_or(active);
+                let shortened = middle_ellipsis_parts(
+                    &clusters[tab],
+                    full_widths[tab],
+                    display_widths[*i].saturating_sub(over).max(TAB_TITLE_MIN_CELLS),
+                );
+                display.iter().enumerate().all(|(other, label)| {
+                    other == *i
+                        || indexes[other].is_none()
+                        || (shortened.as_str() != label.as_str()
+                            && shortened.as_str()
+                                != full_labels[indexes[other].unwrap_or(active)].as_str())
+                })
+            });
+        let Some(index) = index else {
+            let padded = available >= 3;
+            let title_width = if padded { available - 2 } else { available };
+            let text = middle_ellipsis_parts(&clusters[active], full_widths[active], title_width);
+            let width = UnicodeWidthStr::width(text.as_str()).min(available)
+                + if padded { 2 } else { 0 };
+            return vec![TabStripChip {
+                x: 0,
+                width,
+                text,
+                tab_index: Some(active),
+                overflow_target: None,
+                padded,
+            }];
+        };
+        let tab = indexes[index].unwrap_or(active);
+        let next_width = display_widths[index]
+            .saturating_sub(over)
+            .max(TAB_TITLE_MIN_CELLS);
+        display[index] = middle_ellipsis_parts(&clusters[tab], full_widths[tab], next_width);
+        display_widths[index] = UnicodeWidthStr::width(display[index].as_str());
+    }
+    position_tab_chips(display, display_widths, indexes, overflow_targets, 0)
+}
+
+fn position_tab_chips(
+    labels: Vec<String>,
+    widths: Vec<usize>,
+    indexes: Vec<Option<usize>>,
+    overflow_targets: Vec<Option<usize>>,
+    start_x: usize,
+) -> Vec<TabStripChip> {
+    let mut x = start_x;
+    labels
+        .into_iter()
+        .zip(widths)
+        .zip(indexes)
+        .zip(overflow_targets)
+        .map(|(((text, title_width), tab_index), overflow_target)| {
+            let width = title_width + if tab_index.is_some() { 2 } else { 0 };
+            let chip = TabStripChip {
+                x,
+                width,
+                text,
+                tab_index,
+                overflow_target,
+                padded: tab_index.is_some(),
+            };
+            x += width + 1;
+            chip
+        })
+        .collect()
+}
+
+fn middle_ellipsis_parts(parts: &[(String, usize)], full_width: usize, max_cells: usize) -> String {
+    if full_width <= max_cells {
+        let mut full = String::new();
+        for (text, _) in parts {
+            full.push_str(text);
+        }
+        return full;
+    }
+    if max_cells == 0 {
+        return String::new();
+    }
+    if max_cells == 1 {
+        return "…".into();
+    }
+    let content = max_cells - 1;
+    let head_cells = content.div_ceil(2);
+    let tail_cells = content / 2;
+    let mut head = String::new();
+    let mut used = 0;
+    for (text, width) in parts {
+        if used + width > head_cells {
+            break;
+        }
+        head.push_str(text);
+        used += width;
+    }
+    let mut tail_parts = Vec::new();
+    used = 0;
+    for (text, width) in parts.iter().rev() {
+        if used + width > tail_cells {
+            break;
+        }
+        tail_parts.push(text.as_str());
+        used += width;
+    }
+    let mut result = head;
+    result.push('…');
+    for part in tail_parts.into_iter().rev() {
+        result.push_str(part);
+    }
+    result
+}
+
+fn strip_chip_layout(model: &FrameModel, strip: Rect) -> Vec<TabStripChip> {
     if strip.rows == 0 || strip.cols == 0 {
-        return spans;
+        return Vec::new();
     }
     let end = strip_chip_end(model, strip);
     let mut x = strip.x + 1;
-    if let Some((ws, leaf)) = worktree_parts(model) {
+    if worktree_label_fits_tab_reservation(model, strip, end)
+        && let Some((ws, leaf)) = worktree_parts(model)
+    {
         if !ws.is_empty() {
             x += UnicodeWidthStr::width(ws.as_str()) + 3; // "WS ▸ "
         }
@@ -1046,32 +1466,521 @@ fn strip_chip_spans(model: &FrameModel, strip: Rect) -> Vec<(usize, usize, usize
         }
         x += 2; // gap
     }
-    for (i, title) in model.tabs.iter().enumerate() {
-        let w = UnicodeWidthStr::width(title.as_str()) + 2; // " {title} "
-        if x + w > end {
-            break;
-        }
-        spans.push((x, w, i));
-        x += w + 1;
+    layout_tab_chips(&model.tabs, model.active_tab, end.saturating_sub(x))
+        .into_iter()
+        .map(|mut chip| {
+            chip.x += x;
+            chip
+        })
+        .collect()
+}
+
+/// Leave enough room for a minimal active chip before painting the worktree
+/// label. At widths below that, the active chip is still laid out by the
+/// narrow-strip fallback when any cells remain.
+fn worktree_label_fits_tab_reservation(model: &FrameModel, strip: Rect, end: usize) -> bool {
+    let Some((ws, leaf)) = worktree_parts(model) else {
+        return true;
+    };
+    let mut label_width = if ws.is_empty() {
+        0
+    } else {
+        UnicodeWidthStr::width(ws.as_str()) + 3
+    };
+    label_width += UnicodeWidthStr::width(leaf.as_str()) + 2;
+    if let Some(badge) = issue_badge(model) {
+        label_width += UnicodeWidthStr::width(badge.as_str());
     }
-    spans
+    let available = end.saturating_sub(strip.x + 1);
+    label_width.saturating_add(3) <= available
+}
+
+fn build_tab_chip_row(model: &FrameModel, strip: Rect) -> crate::element::ChipRow {
+    use crate::element::{ChipRow, ElementAction};
+    use crate::seg::{Tok, seg};
+
+    let chips = strip_chip_layout(model, strip);
+    let start = chips.first().map(|chip| chip.x).unwrap_or_else(|| {
+        let mut x = strip.x + 1;
+        if worktree_label_fits_tab_reservation(model, strip, strip_chip_end(model, strip))
+            && let Some((ws, leaf)) = worktree_parts(model)
+        {
+            if !ws.is_empty() {
+                x += UnicodeWidthStr::width(ws.as_str()) + 3;
+            }
+            x += UnicodeWidthStr::width(leaf.as_str());
+            if let Some(badge) = issue_badge(model) {
+                x += UnicodeWidthStr::width(badge.as_str());
+            }
+            x += 2;
+        }
+        x
+    });
+    let focus = col(S::Focus);
+    let pill = theme_color(&theme::blend_over(&focus_rgb(), &panel_rgb(), 0.28));
+    let mut row = ChipRow::new(start, strip.y);
+    for (position, chip) in chips.iter().enumerate() {
+        if position > 0 {
+            row.push_plain(seg(Tok::Slot(S::Dim), " "));
+        }
+        let (text, fg, bg, action) = if let Some(index) = chip.tab_index {
+            let (fg, bg) = if index == model.active_tab {
+                (Tok::Attr(focus), Tok::Attr(pill))
+            } else {
+                (Tok::Slot(S::Dim), Tok::Slot(S::Panel))
+            };
+            (
+                if chip.padded {
+                    format!(" {} ", chip.text)
+                } else {
+                    chip.text.clone()
+                },
+                fg,
+                bg,
+                ElementAction::SelectTab(index),
+            )
+        } else {
+            (
+                chip.text.clone(),
+                Tok::Slot(S::Dim),
+                Tok::Slot(S::Panel),
+                ElementAction::TabOverflow(chip.overflow_target.unwrap_or(model.active_tab)),
+            )
+        };
+        row.push(seg(fg, text).bg(bg), action);
+    }
+    row
+}
+
+/// Resolve a tab or overflow control from the same element build that paints it.
+pub fn center_tab_action(
+    model: &FrameModel,
+    strip: Rect,
+    x: usize,
+    y: usize,
+) -> Option<crate::element::ElementAction> {
+    if x >= strip_chip_end(model, strip) {
+        return None;
+    }
+    let row = build_tab_chip_row(model, strip);
+    crate::element::hit_at(row.hits(), x, y).cloned()
+}
+
+pub(crate) fn center_tab_wheel_target(
+    model: &FrameModel,
+    strip: Rect,
+    x: usize,
+    y: usize,
+    up: bool,
+    ticks: usize,
+) -> Option<usize> {
+    if !strip.contains(x, y) {
+        return None;
+    }
+    let chips = strip_chip_layout(model, strip);
+    let first = chips.first()?;
+    if x < first.x || x >= strip_chip_end(model, strip) {
+        return None;
+    }
+    let last = model.tabs.len().checked_sub(1)?;
+    Some(if up {
+        model.active_tab.saturating_sub(ticks)
+    } else {
+        model.active_tab.saturating_add(ticks).min(last)
+    })
+}
+
+/// Full title for an abbreviated tab chip under the pointer.
+pub fn center_tab_hover_title(model: &FrameModel, strip: Rect, x: usize, _y: usize) -> Option<&str> {
+    let chip = strip_chip_layout(model, strip).into_iter().find(|chip| {
+        chip.tab_index
+            .is_some_and(|_| x >= chip.x && x < chip.x + chip.width)
+    })?;
+    let index = chip.tab_index?;
+    let title = model.tabs.get(index)?;
+    (crate::chrome_text::chrome_safe_text(title).as_ref() != chip.text.as_str())
+        .then_some(title.as_str())
+}
+
+#[derive(Default)]
+pub(crate) struct TabHoverState {
+    previous_status: Option<String>,
+    displayed: Option<String>,
+}
+
+impl TabHoverState {
+    pub(crate) fn update(&mut self, status: &mut String, title: Option<&str>) -> bool {
+        let next = title.map(str::to_owned);
+        if self.displayed == next {
+            return false;
+        }
+        if let Some(title) = next {
+            if self.displayed.as_deref() != Some(status.as_str()) {
+                self.previous_status = Some(status.clone());
+            }
+            *status = title.clone();
+            self.displayed = Some(title);
+        } else if let Some(displayed) = self.displayed.take() {
+            if *status == displayed {
+                *status = self.previous_status.take().unwrap_or_default();
+            } else {
+                self.previous_status = None;
+            }
+        }
+        true
+    }
+}
+
+fn strip_chip_spans(model: &FrameModel, strip: Rect) -> Vec<(usize, usize, usize)> {
+    strip_chip_layout(model, strip)
+        .into_iter()
+        .filter_map(|chip| chip.tab_index.map(|index| (chip.x, chip.width, index)))
+        .collect()
 }
 
 /// Which tab chip sits at column `x` of the center tab bar (mouse hit-test).
-/// Shares its span math with the renderer via [`strip_chip_spans`].
+/// Shares its geometry with the renderer through the tab-strip layout.
 ///
 /// The hit span is one column wider than the painted chip — `[sx, sx + w + 1)`
 /// — because chips are laid out with a single spacing column after each one
 /// (`x += w + 1`). Claiming it leaves no dead cell between chips: the next chip
 /// starts exactly at `sx + w + 1`, so spans stay non-overlapping and the gap
-/// resolves to the chip on its left. Placement is untouched; the widening is
-/// clamped at [`strip_chip_end`] so it never reaches the env cluster or a pin.
+/// resolves to the chip on its left. The widening is clamped at the chip end
+/// so it never reaches the env cluster or a pin.
 pub fn center_tab_hit(model: &FrameModel, strip: Rect, x: usize) -> Option<usize> {
     let end = strip_chip_end(model, strip);
     strip_chip_spans(model, strip)
         .into_iter()
         .find(|(sx, w, _)| x >= *sx && x < (sx + w + 1).min(end))
         .map(|(_, _, i)| i)
+}
+
+/// Return the tab insertion slot under `x`, using each painted chip's midpoint.
+/// The result ranges from zero (before the first chip) through the tab count
+/// (after the last chip). Columns outside the strip are not drop targets.
+pub fn center_tab_insertion_index(model: &FrameModel, strip: Rect, x: usize) -> Option<usize> {
+    let strip_end = strip.x.saturating_add(strip.cols);
+    if strip.rows == 0 || strip.cols == 0 || x < strip.x || x >= strip_end {
+        return None;
+    }
+    let spans = strip_chip_spans(model, strip);
+    if spans.is_empty() {
+        return None;
+    }
+    let visible_slot = spans
+        .iter()
+        .take_while(|(sx, width, _)| x >= *sx + *width / 2)
+        .count();
+    Some(if visible_slot == 0 && spans[0].2 > 0 {
+        0
+    } else if visible_slot >= spans.len()
+        && spans
+            .last()
+            .is_some_and(|(_, _, index)| *index + 1 < model.tabs.len())
+    {
+        model.tabs.len()
+    } else if visible_slot >= spans.len() {
+        spans.last().map(|(_, _, index)| index + 1)?
+    } else {
+        spans[visible_slot].2
+    })
+}
+
+/// State captured when a tab chip is pressed. The group epoch, tab layout, and
+/// focused pane identify its source and invalidate it after tab-set changes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TabLift {
+    pub(crate) from: usize,
+    pub(crate) press_x: usize,
+    pub(crate) press_y: usize,
+    pub(crate) moved: bool,
+    pub(crate) insertion: Option<usize>,
+    pub(crate) last_x: usize,
+    pub(crate) last_y: usize,
+    group_epoch: u64,
+    tab_pane: u32,
+    tab_layout: u64,
+    pub(crate) last_motion_at: std::time::Instant,
+    mouse_left_down: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabLiftRelease {
+    Clicked(usize),
+    Moved,
+    Cancelled,
+}
+
+const TAB_DRAG_STATUS_HINT: &str = "release to move tab · Esc cancels";
+const TAB_LIFT_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn tab_layout_fingerprint(group: &crate::session::WorktreeGroup) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for tab in &group.tabs {
+        tab.title.hash(&mut hasher);
+        tab.focused_pane.hash(&mut hasher);
+        tab.center.pane_ids().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+pub(crate) fn tab_lift_is_stale(lift: TabLift, now: std::time::Instant) -> bool {
+    now.checked_duration_since(lift.last_motion_at)
+        .is_some_and(|idle| idle >= TAB_LIFT_STALE_AFTER)
+}
+
+pub(crate) fn tab_lift_deadline(lift: TabLift) -> Option<std::time::Instant> {
+    lift.last_motion_at.checked_add(TAB_LIFT_STALE_AFTER)
+}
+
+pub(crate) fn cancel_tab_lift_on_transition(
+    lift: &mut Option<TabLift>,
+    status: &mut String,
+) -> bool {
+    let canceled = lift.take().is_some();
+    clear_tab_drag_hint(status);
+    canceled
+}
+
+pub(crate) fn record_tab_lift_motion(
+    lift: &mut TabLift,
+    x: usize,
+    y: usize,
+    now: std::time::Instant,
+) -> bool {
+    if (x, y) == (lift.last_x, lift.last_y) {
+        return false;
+    }
+    lift.last_x = x;
+    lift.last_y = y;
+    lift.last_motion_at = now;
+    true
+}
+
+pub(crate) fn expire_tab_lift(
+    lift: &mut Option<TabLift>,
+    discard_until_release: &mut bool,
+    mouse_left_down: &mut bool,
+    status: &mut String,
+    now: std::time::Instant,
+) -> bool {
+    if !lift.is_some_and(|lift| tab_lift_is_stale(lift, now)) {
+        return false;
+    }
+    *lift = None;
+    *discard_until_release = false;
+    *mouse_left_down = false;
+    clear_tab_drag_hint(status);
+    true
+}
+
+pub(crate) fn clear_tab_drag_hint(status: &mut String) {
+    if status == TAB_DRAG_STATUS_HINT {
+        status.clear();
+    }
+}
+
+/// Keep consuming the canceled gesture until its left-button release arrives.
+pub(crate) fn discard_cancelled_tab_lift_event(
+    discard_until_release: &mut bool,
+    mouse_left_down: &mut bool,
+    left_is_down: bool,
+) -> bool {
+    if !*discard_until_release {
+        return false;
+    }
+    if !left_is_down {
+        *discard_until_release = false;
+        *mouse_left_down = false;
+    }
+    true
+}
+
+/// Arm the same tab gesture consumed by the mouse event handler.
+pub(crate) fn begin_tab_lift(
+    session: &crate::session::Session,
+    model: &FrameModel,
+    strip: Rect,
+    x: usize,
+    y: usize,
+    mouse_left_down: bool,
+) -> Option<TabLift> {
+    if !mouse_left_down {
+        return None;
+    }
+    let from = center_tab_hit(model, strip, x)?;
+    let group = session.active_group()?;
+    let tab = group.tabs.get(from)?;
+    Some(TabLift {
+        from,
+        press_x: x,
+        press_y: y,
+        moved: false,
+        insertion: center_tab_insertion_index(model, strip, x),
+        last_x: x,
+        last_y: y,
+        group_epoch: group.epoch,
+        tab_pane: tab.focused_pane,
+        tab_layout: tab_layout_fingerprint(group),
+        last_motion_at: std::time::Instant::now(),
+        mouse_left_down,
+    })
+}
+
+pub(crate) fn begin_tab_lift_from_mouse_report(
+    session: &crate::session::Session,
+    model: &FrameModel,
+    strip: Rect,
+    x: usize,
+    y: usize,
+    buttons: &termwiz::input::MouseButtons,
+) -> Option<TabLift> {
+    use termwiz::input::MouseButtons;
+
+    if !buttons.contains(MouseButtons::LEFT | MouseButtons::PRESS) {
+        return None;
+    }
+    begin_tab_lift(session, model, strip, x, y, true)
+}
+
+pub(crate) fn is_tab_lift_release_report(buttons: &termwiz::input::MouseButtons) -> bool {
+    buttons.contains(termwiz::input::MouseButtons::LEFT_RELEASE)
+}
+
+/// Apply a tab gesture release. Both clicks and drops pass through this helper
+/// so tests exercise the production press/release transition.
+pub(crate) fn release_tab_lift(
+    session: &mut crate::session::Session,
+    model: &FrameModel,
+    strip: Rect,
+    lift: TabLift,
+    x: usize,
+    y: usize,
+    mouse_left_down: bool,
+) -> TabLiftRelease {
+    let Some(group) = session.active_group() else {
+        return TabLiftRelease::Cancelled;
+    };
+    if group.epoch != lift.group_epoch
+        || tab_layout_fingerprint(group) != lift.tab_layout
+        || group.tabs.get(lift.from).map(|tab| tab.focused_pane) != Some(lift.tab_pane)
+        || !lift.mouse_left_down
+        || !mouse_left_down
+        || tab_lift_is_stale(lift, std::time::Instant::now())
+    {
+        return TabLiftRelease::Cancelled;
+    }
+
+    let moved = lift.moved || (x, y) != (lift.press_x, lift.press_y);
+    if !moved
+        && center_tab_hit(model, strip, lift.press_x) == Some(lift.from)
+        && center_tab_hit(model, strip, x) == Some(lift.from)
+        && center_tab_click_target(lift.from, lift.press_x, lift.press_y, x, y, false).is_some()
+    {
+        if let Some(group) = session.active_group_mut() {
+            group.active_tab = lift.from;
+            return TabLiftRelease::Clicked(lift.from);
+        }
+        return TabLiftRelease::Cancelled;
+    }
+
+    if moved
+        && strip.contains(x, y)
+        && let Some(insertion) = center_tab_insertion_index(model, strip, x)
+    {
+        let to = if insertion > lift.from {
+            insertion - 1
+        } else {
+            insertion
+        };
+        if session.move_tab_to(lift.from, to) {
+            return TabLiftRelease::Moved;
+        }
+    }
+    TabLiftRelease::Cancelled
+}
+
+/// Resolve a release as a tab click only when it lands on the original press
+/// cell and no pointer movement was observed.
+pub fn center_tab_click_target(
+    from: usize,
+    press_x: usize,
+    press_y: usize,
+    release_x: usize,
+    release_y: usize,
+    moved: bool,
+) -> Option<usize> {
+    (!moved && (press_x, press_y) == (release_x, release_y)).then_some(from)
+}
+
+/// Paint the lifted tab and, for a valid slot, its insertion marker over the
+/// ordinary tab strip. The lifted accent remains while the pointer is outside.
+pub fn draw_center_tab_drag_feedback(
+    surface: &mut Surface,
+    strip: Rect,
+    model: &FrameModel,
+    from: usize,
+    insertion: Option<usize>,
+) {
+    let chips = strip_chip_layout(model, strip);
+    let Some(chip) = chips.iter().find(|chip| chip.tab_index == Some(from)) else {
+        return;
+    };
+    let accent = theme_color(model.accent_or_default());
+    draw_text(
+        surface,
+        chip.x,
+        strip.y,
+        &if chip.padded {
+            format!(" {} ", chip.text)
+        } else {
+            chip.text.clone()
+        },
+        col(S::Bg0),
+        accent,
+        chip.width,
+    );
+    let Some(insertion) = insertion else {
+        return;
+    };
+    let spans: Vec<_> = chips
+        .iter()
+        .filter_map(|chip| chip.tab_index.map(|index| (chip.x, chip.width, index)))
+        .collect();
+    if spans.is_empty() {
+        return;
+    }
+    let first_index = spans[0].2;
+    let (last_x, last_width, last_index) = spans[spans.len() - 1];
+    let marker_x = if insertion <= first_index {
+        spans[0].0
+    } else if insertion > last_index {
+        let end = last_x + last_width;
+        if end >= strip_chip_end(model, strip) {
+            end.saturating_sub(1)
+        } else {
+            end
+        }
+    } else {
+        spans
+            .iter()
+            .find(|(_, _, index)| *index >= insertion)
+            .map(|(x, _, _)| *x)
+            .unwrap_or(last_x + last_width)
+    };
+    if marker_x < strip_chip_end(model, strip) && strip.contains(marker_x, strip.y) {
+        draw_text(
+            surface,
+            marker_x,
+            strip.y,
+            crate::caps::active_glyphs().box_v,
+            accent,
+            col(S::Bg0),
+            1,
+        );
+    }
 }
 
 /// Brand slot widths for the masthead text logo.
@@ -1184,7 +2093,6 @@ fn draw_center_tabs(surface: &mut Surface, strip: Rect, model: &FrameModel) {
         return;
     }
     let accent = theme_color(model.accent_or_default());
-    let dim = col(S::Dim);
     let bg = col(S::Bg0);
     let end = strip.x + strip.cols;
     fill(
@@ -1205,7 +2113,9 @@ fn draw_center_tabs(surface: &mut Surface, strip: Rect, model: &FrameModel) {
     let chips_end = crate::tabbar_env::draw_env_chips(surface, strip, pins_start, model);
 
     let mut x = strip.x + 1;
-    if let Some((ws, leaf)) = worktree_parts(model) {
+    if worktree_label_fits_tab_reservation(model, strip, chips_end)
+        && let Some((ws, leaf)) = worktree_parts(model)
+    {
         if !ws.is_empty() {
             draw_text(
                 surface,
@@ -1239,7 +2149,7 @@ fn draw_center_tabs(surface: &mut Surface, strip: Rect, model: &FrameModel) {
         );
         x += UnicodeWidthStr::width(leaf.as_str());
         // Issue badge: the first linked issue's number next to the active
-        // worktree name. `strip_chip_spans` reserves these cells.
+        // worktree name. `strip_chip_layout` reserves these cells.
         if let Some(badge) = issue_badge(model) {
             let avail = chips_end.saturating_sub(x);
             if avail >= UnicodeWidthStr::width(badge.as_str()) {
@@ -1251,16 +2161,16 @@ fn draw_center_tabs(surface: &mut Surface, strip: Rect, model: &FrameModel) {
     // The chips render as padded pills: the active tab in the focus color on
     // a raised focus tint, inactive tabs quiet on a raised surface — easy to
     // scan, clearly grouped, clearly clickable.
-    let focus = col(S::Focus);
-    let pill = theme_color(&theme::blend_over(&focus_rgb(), &panel_rgb(), 0.28));
-    for (sx, w, i) in strip_chip_spans(model, strip) {
-        let chip = format!(" {} ", model.tabs[i]);
-        let (fg, chip_bg) = if i == model.active_tab {
-            (focus, pill)
-        } else {
-            (dim, col(S::Panel))
-        };
-        draw_text(surface, sx, strip.y, &chip, fg, chip_bg, w);
+    if let Some(first) = strip_chip_layout(model, strip).first() {
+        let row = build_tab_chip_row(model, strip);
+        crate::seg::draw_line(
+            surface,
+            first.x,
+            strip.y,
+            strip_chip_end(model, strip).saturating_sub(first.x),
+            &row.line(),
+            crate::seg::Tok::Slot(S::Bg1),
+        );
     }
 }
 
@@ -2288,6 +3198,10 @@ pub fn draw_statusbar(surface: &mut Surface, rect: Rect, model: &FrameModel) {
     }
 }
 
+fn panel_reference_blocks_allowed(ui: &crate::panel::PanelUi) -> bool {
+    ui.tab == crate::panel::PanelTab::Help || ui.visible_section_count() == 0
+}
+
 /// Draw the right panel: the accordion frame (branch header zone, the
 /// numbered section rows with the open section's content), rendered
 /// row-by-row through the seg layer. `build_panel` is the single source of
@@ -2369,7 +3283,13 @@ pub fn draw_panel(
     // Lead footer, only when a one-row gap above it is free. It takes priority
     // over the NAVIGATE footer, which then stacks above it.
     let free = body.rows.saturating_sub(frame.rows.len());
-    let layout_pairs = crate::panel::layout_hints::rows(model, rect.cols, free.saturating_sub(1));
+    // Keep the reference blocks out of the way when a tab has real content.
+    let reference_blocks_allowed = panel_reference_blocks_allowed(ui);
+    let layout_pairs = if reference_blocks_allowed {
+        crate::panel::layout_hints::rows(model, rect.cols, free.saturating_sub(1))
+    } else {
+        Vec::new()
+    };
     let layout_h = if layout_pairs.is_empty() {
         0
     } else {
@@ -2393,7 +3313,9 @@ pub fn draw_panel(
     // NAVIGATE while the panel has focus, PANE / DRAWER / BAR KEYS otherwise
     // (`[panel] context_hints`). Chords the Layout block already shows are
     // skipped.
-    if let Some(title) = crate::panel::context_hints::title(model) {
+    if let Some(title) = crate::panel::context_hints::title(model)
+        && (reference_blocks_allowed || title.trim() == "NAVIGATE")
+    {
         let avail = body.rows.saturating_sub(frame.rows.len() + layout_h);
         // `avail - 1` keeps a one-row gap between the last panel row and the
         // block, so `hint_h` (title + one row per tip) is always `< avail`.
@@ -3106,6 +4028,12 @@ pub fn render_tab<'a>(
     title_of: &dyn Fn(crate::center::PaneId) -> String,
     relaunch_of: &dyn Fn(crate::center::PaneId) -> Option<String>,
 ) {
+    let cols = chrome.masthead.cols;
+    let rows = chrome.statusbar.y.saturating_add(chrome.statusbar.rows);
+    if cols < crate::layout::MIN_TERMINAL_COLS || rows < crate::layout::MIN_TERMINAL_ROWS {
+        render_too_small_frame(surface, cols, rows);
+        return;
+    }
     render_panes(
         surface,
         chrome,
@@ -3117,6 +4045,21 @@ pub fn render_tab<'a>(
         relaunch_of,
     );
     draw_chrome(surface, chrome, model, panel_ui);
+}
+
+/// Clear and draw the clipped minimum-size fallback in the host's shared frame.
+pub(crate) fn render_too_small_frame(surface: &mut Surface, cols: usize, rows: usize) {
+    clear_frame(surface);
+    let y = rows.saturating_sub(1) / 2;
+    draw_text(
+        surface,
+        0,
+        y,
+        "Terminal too small",
+        col(S::Text),
+        col(S::Bg0),
+        cols,
+    );
 }
 
 #[cfg(test)]

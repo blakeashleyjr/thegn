@@ -6,10 +6,12 @@
   just update stable --rollback                swap the previous stable binary back in
   just update dev [release[=VERSION]|main|checkout|<branch>] [--yes] [--no-launch] [dev_live args]
 
-Stable is the binary at ~/.local/lib/thegn/thegn. It is replaced by an atomic rename,
-so a running stable daemon and open panes keep the old inode until the user restarts
-thegn; this script never stops or signals any process. The dev instance is installed
-by scripts/dev_live.py (`--prebuilt`), which validates the dev config first.
+Stable's managed binary path is `stable_binary` in `instance-layout.txt`; Home
+Manager installations are found through PATH. The managed file is replaced by
+an atomic rename, so a running stable daemon and open panes keep the old inode
+until the user restarts thegn; this script never stops or signals any process.
+The dev instance is installed by scripts/dev_live.py (`--prebuilt`), which
+validates the dev config first. Both scripts consume the shared layout file.
 
 Source builds prefer the remote Mac builder (THEGN_REMOTE_BUILD, default
 ~/.local/share/thegn-devbox/rbuild.sh) and only compile locally after an explicit yes.
@@ -38,12 +40,23 @@ WORKFLOW = "release.yml"
 TARGET = "x86_64-unknown-linux-gnu"
 DEFAULT_REMOTE_BUILD = "/home/user/.local/share/thegn-devbox/rbuild.sh"
 ROOT = Path(__file__).resolve().parent.parent
+INSTANCE_LAYOUT_FILE = ROOT / "instance-layout.txt"
 DEV_LIVE_VALUE_FLAGS = ("--level", "--size-mb", "--files", "--prebuilt")
 LOG_NAME = "update-restart.log"
 
 
 class Refusal(Exception):
     """A visible refusal; the message says what to do instead."""
+
+
+def instance_layout_path(name: str) -> Path:
+    for line in INSTANCE_LAYOUT_FILE.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            key, value = line.split("=", 1)
+            if key == name:
+                return Path(value)
+    raise Refusal(f"instance layout is missing {name!r}")
 
 
 # ---------------------------------------------------------------- versions
@@ -96,15 +109,15 @@ class Ctx:
     # -- paths
     @property
     def stable_bin(self) -> Path:
-        return self.home / ".local" / "lib" / "thegn" / "thegn"
+        return self.home / instance_layout_path("stable_binary")
 
     @property
     def dev_bin(self) -> Path:
-        return self.home / ".thegn-devel" / "bin" / "thegn"
+        return self.home / instance_layout_path("dev_binary")
 
     @property
     def dev_record(self) -> Path:
-        return self.home / ".thegn-devel" / "bin" / "thegn.build.json"
+        return self.dev_bin.with_name("thegn.build.json")
 
     @property
     def remote_build(self) -> Path:
@@ -112,7 +125,7 @@ class Ctx:
 
     @property
     def stable_state(self) -> Path:
-        return self.home / ".local" / "state"
+        return self.home / instance_layout_path("stable_state")
 
     @property
     def dev_state(self) -> Path:

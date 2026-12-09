@@ -9,6 +9,35 @@ gracefully across the available container/sandbox runtimes.
 
 ## Requirements
 
+### Requirement: Escape hatches are owner-controlled and visible
+
+Sandbox weakening settings SHALL be controlled by trusted owner configuration
+or an explicit owner launch choice. Repo overlays SHALL NOT disable the
+sandbox, choose a host backend, lower the isolation floor, select the open
+profile, add environment passthrough, or apply mounts without trust approval.
+Pane process environment overlays SHALL NOT carry `THEGN_SANDBOX_*` controls
+into nested thegn processes. `thegn doctor` and `thegn doctor --json` SHALL
+list active configured escape hatches, and the active tab bar SHALL mark an
+observed host launch as `(host!)` while leaving never-launched panes unknown.
+
+#### Scenario: Repo overlay requests escape hatches
+
+- **WHEN** a repo overlay requests disabled containment, a host backend, a
+  weaker floor/profile, extra mounts, or environment passthrough
+- **THEN** the request is denied or held behind trust approval and does not
+  weaken the trusted sandbox configuration
+
+#### Scenario: Pane environment carries sandbox controls
+
+- **WHEN** a pane launch environment includes a `THEGN_SANDBOX_*` variable
+- **THEN** the PTY spawn boundary removes it before starting the child process
+
+#### Scenario: Owner escape hatch is active
+
+- **WHEN** the owner configuration enables an escape hatch
+- **THEN** doctor identifies the active hatch as a warning, and an observed
+  host launch is shown as `(host!)` in the active tab bar
+
 ### Requirement: Graceful backend selection
 
 The default backend chain SHALL be `podman-rootless` -> `podman-rootful` ->
@@ -43,6 +72,14 @@ entered, never what was requested.
   the opt-outs named: `isolation_floor = "off"`, `enabled = false`,
   `backend = "none"`, or run on host
 
+#### Scenario: Terminal backend miss uses the sandbox halt route
+
+- **WHEN** a standalone terminal requests a sandbox backend but no configured
+  backend is usable, and its floor refuses a host process
+- **THEN** launch preparation returns a typed `SandboxHalt` naming the requested
+  backend and the available install/start fixes
+- **AND** the terminal pane does not receive a host launch spec
+
 #### Scenario: Clean host with no backend names the fix and offers run on host
 
 - **WHEN** a local launch halts because no backend is ready on the host (for
@@ -52,9 +89,25 @@ entered, never what was requested.
   command for each (on macOS `brew install podman && podman machine init &&
 podman machine start`, or Apple `container`), the modal offers `[h] run on
 host` with the caveat that the pane runs with no sandbox, the choice pins
-  only that worktree for the current session, and nothing is persisted
+  that worktree or path-less terminal group for the current session, and nothing
+  is persisted
 - **AND** `thegn doctor` reports the same missing-backend fix on its
   containment row
+
+#### Scenario: Doctor names absent local tools
+
+- **WHEN** `thegn doctor` runs with sandbox runtimes, SSH, or Nix unavailable
+- **THEN** its core dependencies section names each absent local tool — podman,
+  docker, bwrap, systemd-run, ssh, nix, and git — and gives an install hint
+  without exposing a spawn error or panicking
+
+#### Scenario: Required missing launch executable halts with an install hint
+
+- **WHEN** a launch requires a local sandbox runtime, SSH client, or Git for
+  remote worktree sync and that executable is missing
+- **THEN** the launch returns a typed sandbox halt naming the missing executable
+  and an install hint, without exposing a raw spawn error or silently starting
+  an unintended host shell
 
 #### Scenario: SSH env host without a container runtime names backend none
 
@@ -67,13 +120,19 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
 - **AND** `thegn doctor` lists each such ssh env with bounded probes for
   reachability, `mosh-server`, `dtach` and a container runtime
 
-#### Scenario: SSH env without a usable persistence transport warns that panes will end on detach
+#### Scenario: SSH env without a usable persistence transport warns before refusing a pane
 
 - **WHEN** `thegn doctor` probes a reachable SSH env without `dtach`, and the
   env is not configured to use an available `mosh-server`
-- **THEN** doctor warns that the SSH pane will end when detached and names
+- **THEN** doctor warns that the SSH pane will be refused and names
   `brew install dtach`, `apt install dtach`, or installing `mosh-server` and
   setting `transport = "mosh"` as fixes
+
+#### Scenario: SSH pane refuses when neither persistence tool is available
+
+- **WHEN** an SSH pane cannot use `dtach` and cannot start `mosh-server`
+- **THEN** the launch prints an actionable warning and exits before running
+  the remote command
 
 #### Scenario: SSH pane persistence is scoped to its connection target
 
@@ -90,6 +149,26 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
 - **THEN** `thegn doctor --json` includes a `remote_live` row with provider
   `ssh`, and the harness runs its remote commands through that environment's
   configured SSH target without treating it as a provider-ledger sandbox
+
+### Requirement: TUI parity probe reports skipped runs consistently
+
+The remote TUI parity probe SHALL retain JSON status `SKIP` when no known shell
+prompt appears before its deadline or when the prompt appears but the ready
+command does not run. By default, `SKIP` SHALL exit successfully. With
+`--require-prompt`, every `SKIP` SHALL exit nonzero. The JSON status SHALL
+remain `SKIP` in both modes. `PASS` SHALL exit successfully and `FAIL` SHALL
+exit nonzero.
+
+#### Scenario: A no-prompt run is optional by default
+
+- **WHEN** the probe times out before a known shell prompt appears
+- **THEN** its JSON status is `SKIP` and its exit code is zero
+
+#### Scenario: Strict mode rejects every skipped run
+
+- **WHEN** `--require-prompt` is enabled and the probe reports `SKIP`, either
+  because no prompt appeared or because the ready command did not run
+- **THEN** its JSON status remains `SKIP` and its exit code is nonzero
 
 #### Scenario: Chain without host refuses
 
@@ -108,6 +187,27 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
   `off`) and a terminal tab's backend pick cannot be honoured
 - **THEN** the launch is labelled `host`, is flagged as degraded, and carries a warning naming the
   backend that was unavailable
+
+### Requirement: Provider panes need no remote preinstall
+
+Sprites SHALL use the host's bundled static `thegn-musl` resident bridge,
+upload it to a digest-addressed path through a staged file, verify its SHA-256
+before publishing it, and verify it again before every launch. Vercel SHALL
+run its bridge through the host-side `vercel-exec` and provider exec API,
+without installing a resident executable in the sandbox.
+
+#### Scenario: A fresh Sprites sandbox gets a verified bridge on demand
+
+- **WHEN** a Sprites pane opens in a fresh sandbox and the host has the bundled
+  static bridge
+- **THEN** the bridge is uploaded and verified without any manual remote
+  install, and it does not run when its digest does not match
+
+#### Scenario: A fresh Vercel sandbox needs no resident executable
+
+- **WHEN** a pane opens in a fresh Vercel sandbox
+- **THEN** `vercel-exec` uses the provider API without preinstalling or retaining
+  a bridge executable in the sandbox
 
 ### Requirement: Autonomous workers use one credential-free boundary
 
@@ -352,6 +452,15 @@ attach SHALL be refused before provider sync or remote worktree transfer.
 - **THEN** none are readable or copyable into the worktree, the host Git
   configuration remains hidden, and the worktree is usable with repo-local Git
   configuration
+
+#### Scenario: Standard panes hide credentials and sibling repositories
+
+- **WHEN** a standard pane runs with canary files under `~/.ssh`, `~/.aws`,
+  `~/.config/gh`, `~/.gnupg`, `~/.keychain`, other thegn profile directories,
+  and a sibling repository, plus readable canaries in the active thegn and
+  Claude profiles
+- **THEN** those paths are invisible while the active profiles stay readable,
+  writes outside the worktree fail, and writes inside the worktree succeed
 
 #### Scenario: A backend that cannot hide HOME is refused
 
@@ -704,6 +813,10 @@ whose create crashed between the intent write and finalize.
 - **WHEN** a Fly `creating` ledger record is older than the stale-creating grace
   age (the create crashed before finalize)
 - **THEN** the Fly reaper best-effort destroys the app and drops the record
+- **AND** when the create response ID was not persisted, the reaper verifies a
+  sole managed Machine with the expected sandbox name, controller metadata,
+  and provider creation time before cleanup; missing or ambiguous evidence is
+  quarantined without lifecycle calls
 
 ### Requirement: Provider secrets resolve through a layered store
 
@@ -1083,7 +1196,16 @@ The effective sandbox for a worktree SHALL be resolved by clamping the repo-root
 (global config plus the active profile overlay). The repo layer, being the
 least-trusted authorship layer, MAY only _request within_ the trusted bound: a
 constraint field may tighten but never weaken, and a field the repo may not set
-is dropped. Every denial MUST be surfaced (a log line, plus a deduped
+is dropped. Every sandbox overlay key, including environment passthrough,
+egress, nested Git policy and placement selectors, MUST have an explicit
+repo-layer classification; adding a key without a classification MUST fail
+the classification audit. Trusted owner configuration such as
+`[workspace.<slug>]` remains trusted and may grant policy (for example, extra
+workspace mounts); it is not controlled by the repository's `.thegn.*` file.
+The repository's top-level `env` selector MAY name a globally configured
+environment only when its resulting sandbox does not weaken the clamped base;
+otherwise the selector is denied and the configured default is used.
+Every denial MUST be surfaced (a log line, plus a deduped
 notification and status on the launch path) and MUST NOT halt the worktree —
 resolution continues with the clamped sandbox. The named-env `[env.<name>]
 sandbox` overlay is globally defined (trusted) and applies unclamped on top of

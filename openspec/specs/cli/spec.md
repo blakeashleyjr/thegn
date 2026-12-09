@@ -22,9 +22,17 @@ MUST display `?` for rows whose creation time is unknown (`created_at = 0`).
 `wt new` MUST NOT provision sandboxes (the compositor prepares
 lazily), MUST print the created worktree's absolute path as its only plain
 output, and MUST roll back the git worktree if registration fails. `wt rm`
-MUST refuse to remove a main worktree, MUST prompt unless `--force`, and MUST
+MUST refuse to remove a main worktree, MUST prompt unless `--yes`, and MUST
 clean the worktree's DB rows including its tab-group rows so a removed
-worktree is never resurrected at next launch.
+worktree is never resurrected at next launch. `--yes` MUST skip only the
+confirmation prompt. A provider sandbox whose pull fails or has uncommitted
+changes MUST remain with its row unless `--discard-sandbox` is supplied;
+without `--yes`, that flag MUST require an interactive confirmation naming the
+sandbox and possible loss. Deprecated `--force` MUST warn and behave as
+`--yes --discard-sandbox`. The combined flags MUST retain forced removal's
+hook-veto override and offline remote branch resolution for this compatibility
+period. A provider-confirmed not-found sandbox MAY be removed under `--yes` and
+MUST be reported as already gone.
 
 #### Scenario: Headless creation
 
@@ -37,6 +45,33 @@ worktree is never resurrected at next launch.
 
 - **WHEN** `thegn wt list` displays a row with `created_at = 0`
 - **THEN** its AGE column is `?`
+
+#### Scenario: Yes refuses a failed sandbox pull
+
+- **WHEN** `thegn wt rm <path> --yes` cannot pull commits from its provider sandbox
+- **THEN** the sandbox and worktree row remain, and the error names `--discard-sandbox`
+
+#### Scenario: Explicitly discard a sandbox
+
+- **WHEN** `thegn wt rm <path> --yes --discard-sandbox` cannot pull commits or finds uncommitted changes
+- **THEN** the sandbox is destroyed and the warning says that unpulled work is lost
+
+#### Scenario: Already missing sandbox
+
+- **WHEN** `thegn wt rm <path> --yes` finds that the provider sandbox is not found
+- **THEN** the row is removed and the command says the sandbox was already gone
+
+#### Scenario: Legacy force alias
+
+- **WHEN** `thegn wt rm <path> --force` runs
+- **THEN** it warns on stderr and behaves as `--yes --discard-sandbox`
+
+#### Scenario: Missing local folders remain visible in reconciliation output
+
+- **WHEN** a registered local worktree's folder is absent and Git no longer
+  lists that worktree
+- **THEN** `thegn wt list` includes it with `folder_gone: true` in JSON and a
+  `folder gone` marker in human-readable output
 
 #### Scenario: Removal cleans resurrection state
 
@@ -111,6 +146,20 @@ transient/retryable, 3 target not found.
 
 - **WHEN** `thegn open no-such-repo --no-launch` fails to resolve
 - **THEN** the process exits with code 3
+
+### Requirement: Top-level failures hide internal error details
+
+When a command fails, the CLI SHALL print a concise actionable message without
+rendering an error chain, debug dump, SQL, secret, or absolute filesystem path.
+The message SHALL give a safe cause when one is known and a recovery step that
+the caller can perform. It SHALL NOT direct users to diagnostics that the
+current command role cannot retrieve.
+
+#### Scenario: Internal command failure is concise
+
+- **WHEN** a command fails with an internal error containing a path or database
+  detail
+- **THEN** stderr gives the user a concise next step without exposing that detail
 
 ### Requirement: Top-level help renders commands in semantic groups
 
@@ -234,12 +283,63 @@ and `issue list` accepts status and limit filters. List-shaped reads MUST emit
 `--json` through the one-emitter convention under the documented exit-code
 contract, so a supervisor can drive the whole loop with no MCP transport.
 
+When more than one configured tracker account can serve an issue id,
+`wt new --from-issue <id> --account <name>` SHALL fetch through the named
+account. For recognized Linear issue keys, `wt new --from-issue <id>` SHALL
+infer an account only when exactly one eligible account contains the key's team
+prefix and every eligible account lookup succeeds. An unavailable lookup SHALL
+leave account selection unresolved. The selected account SHALL be persisted
+with the worktree's issue link.
+
+`session open --track <id> --account <name>` and `agent run --track <id>
+--account <name>` SHALL qualify the roster identity with the selected account;
+omitting `--account` SHALL preserve the legacy id-only identity.
+
+Generic `issues.comment` and `issues.update` API calls SHALL accept `account`
+and `repo` in `--params`; both values SHALL be routed as query parameters on
+the write request and applied by the issue handler.
+
+#### Scenario: Account-qualified worktree creation
+
+- **WHEN** `thegn wt new --from-issue linear:THE-1 --account a` runs
+- **THEN** it fetches through account `a`, derives the branch from that issue,
+  and persists an account-qualified issue link
+
+#### Scenario: Team-prefix resolution
+
+- **WHEN** an eligible Linear account lookup succeeds and exactly one account
+  contains team prefix `THE`
+- **THEN** `wt new --from-issue linear:THE-1` selects that account
+- **AND** a lookup failure or a second account containing `THE` leaves the
+  selection unresolved
+
+#### Scenario: Account-qualified tracking
+
+- **WHEN** `session open --track linear:THE-1 --account a` or
+  `agent run --track linear:THE-1 --account a` records a roster row
+- **THEN** its identity includes account `a`, allowing the same key on account
+  `b` while refusing another active row for account `a`
+
+#### Scenario: Account-qualified generic writes
+
+- **WHEN** `thegn api call issues.comment --params
+  '{"id":"linear:THE-1","account":"a","repo":"/repo-a","body":"x"}'`
+  is dispatched
+- **THEN** the request applies both account `a` and repo `/repo-a` to the
+  write handler and posts comment `x`
+
 #### Scenario: Opening a worker headlessly
 
 - **WHEN** `thegn session open --agent claude --prompt <p> --worktree <w>
 --headless` runs against the daemon
 - **THEN** the agent launches through the same composition as a TUI launch and
   the session id is printed (JSON when requested)
+
+#### Scenario: Invalid open state returns an error
+
+- **WHEN** session open cannot resolve its required worktree, agent stage, or
+  prompt state
+- **THEN** the command returns a named error instead of panicking
 
 #### Scenario: The roster is scriptable
 
@@ -648,3 +748,34 @@ sandboxes eagerly — panes resolve lazily exactly as interactive launches do.
   `nope`
 - **THEN** the command lists the configured preset names and exits with code
   3, and no intent is enqueued
+
+### Requirement: Select an installed instance
+
+The CLI SHALL accept `thegn --instance stable|dev <command>` with the
+selector first and route to the corresponding managed installation before
+configuration, migration or daemon resolution. It SHALL clear inherited
+instance-routing variables and credential-like environment variables, set
+the account home, and preserve command arguments without shell parsing.
+`thegn instance env stable|dev [--json] [--unset]` SHALL describe the same
+environment and redact credential-like values. `thegn instance exec
+stable|dev -- <command...>` SHALL run the command with that clean environment
+and preserve its exit status.
+
+#### Scenario: Stable command from a dev shell
+
+- **WHEN** a caller runs `thegn --instance stable api call issues.list` with
+  dev overrides in its environment
+- **THEN** the stable binary sees stable config and state paths, and none of
+  the inherited `THEGN_*` instance overrides
+
+#### Scenario: Hook executes a command without a shell
+
+- **WHEN** a hook runs `thegn instance exec stable -- git push`
+- **THEN** git and its hooks receive the stable environment and the command's
+  exit status is returned unchanged
+
+#### Scenario: Unknown or uninstalled instance
+
+- **WHEN** an unknown instance is selected or its binary is unavailable
+- **THEN** the CLI exits with status 3 and reports known instance names or an
+  installation hint

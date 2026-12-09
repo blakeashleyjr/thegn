@@ -582,7 +582,7 @@ fn submit_ci_detail(request: CiDetailRequest) {
 }
 
 fn spawn_ci_detail_worker(mut request: CiDetailRequest) {
-    tokio::task::spawn_blocking(move || {
+    thegn_core::thread_name::spawn_named("thegn-ci-detail", move || {
         loop {
             let _guard = CiDetailFlightGuard {
                 cancel: std::sync::Arc::clone(&request.token.cancel),
@@ -985,10 +985,8 @@ fn proxy_spend_rollup() -> Option<thegn_core::proxy::stats::Rollup> {
 }
 
 /// Project configured model-proxy cap breaches into the common notification
-/// route. This runs only from the usage worker, never from the event loop.
+/// route. This runs only from an off-loop usage or proxy-budget worker.
 fn notify_proxy_budget_breaches(budget: &thegn_core::config::BudgetConfig) {
-    use thegn_core::store::ModelProxyStore;
-
     let db = match thegn_core::db::Db::open() {
         Ok(db) => db,
         Err(error) => {
@@ -1000,6 +998,15 @@ fn notify_proxy_budget_breaches(budget: &thegn_core::config::BudgetConfig) {
             return;
         }
     };
+    notify_proxy_budget_breaches_in(&db, budget);
+}
+
+fn notify_proxy_budget_breaches_in(
+    db: &thegn_core::db::Db,
+    budget: &thegn_core::config::BudgetConfig,
+) {
+    use thegn_core::store::ModelProxyStore;
+
     let rows = match db.model_proxy_budget_states() {
         Ok(rows) => rows,
         Err(error) => {
@@ -1016,7 +1023,7 @@ fn notify_proxy_budget_breaches(budget: &thegn_core::config::BudgetConfig) {
     for fact in &facts {
         let alert = crate::usage_budget::notification(fact);
         if let Err(error) = crate::automation_events::emit_once(
-            &db,
+            db,
             alert.kind,
             &alert.source_ref,
             &alert.message,
@@ -1137,6 +1144,19 @@ pub(crate) fn spawn_usage_with_generation(
     // first minute, leaving the badge blank. Nothing the gauge shows depends on
     // it, so it must never be in front of it.
     spawn_usage_rollup(refresh_tx, waker, cfg_for_rollup, generation);
+}
+
+/// Check proxy budgets on the blocking pool when account usage tracking is
+/// disabled. This path deliberately does not call the account gatherer.
+pub(crate) fn spawn_proxy_budget_notifications(
+    budget: thegn_core::config::BudgetConfig,
+    generation: Option<crate::hydrate_schedule::ScheduleFence>,
+) {
+    tokio::task::spawn_blocking(move || {
+        if crate::hydrate_schedule::generation_is_current(generation.as_ref()) {
+            notify_proxy_budget_breaches(&budget);
+        }
+    });
 }
 
 /// Refresh the host-wide transcript token rollup after startup, at most once
@@ -2809,6 +2829,39 @@ mod tests {
             &children[0].child,
             crate::center::CenterTree::Split { .. }
         ));
+    }
+
+    #[test]
+    fn proxy_budget_breach_is_notified_without_usage_account_gathering() {
+        use thegn_core::store::ModelProxyStore;
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = thegn_core::db::Db::open_at(&temp.path().join("proxy-budget.db")).unwrap();
+        let now = thegn_core::util::now_ms();
+        db.add_model_proxy_spend("global", 10, 0.0, now, 0)
+            .unwrap();
+        let budget = thegn_core::config::BudgetConfig {
+            enabled: true,
+            scopes: std::collections::BTreeMap::from([(
+                "global".into(),
+                thegn_core::config::BudgetLimit {
+                    tokens: Some(5),
+                    cost_usd: None,
+                },
+            )]),
+            ..Default::default()
+        };
+        let breaches = thegn_core::budget_alert::classify_breaches(
+            &budget,
+            &db.model_proxy_budget_states().unwrap(),
+            now,
+        );
+        assert_eq!(breaches.len(), 1);
+        assert_eq!(breaches[0].scope, "global");
+
+        // This worker accepts only proxy state and budget config; it has no
+        // account config or gatherer to call.
+        notify_proxy_budget_breaches_in(&db, &budget);
     }
 
     #[test]

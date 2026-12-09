@@ -9,6 +9,31 @@ keep their existing behavior.
 
 ## Requirements
 
+### Requirement: Known CLI refusals remain actionable without exposing internals
+
+When a command error identifies a recognized refusal with a stable recovery
+step, CLI stderr SHALL preserve that refusal in fixed, path-free text. It SHALL
+not expose arbitrary error chains, local paths, or daemon scope identifiers.
+Unknown errors SHALL retain the generic command failure message.
+
+#### Scenario: A foreign daemon is found
+
+- **WHEN** a session command reaches a daemon from another state directory
+- **THEN** stderr SHALL say the daemon belongs to a different state directory
+  and omit the socket path and reported scope identifier
+
+#### Scenario: A merge row is still being drained
+
+- **WHEN** a merge operation is refused because its row is claimed or folding
+- **THEN** stderr SHALL identify that state and the safe next step without the
+  worktree path
+
+#### Scenario: An invalid browser bundle prevents serve startup
+
+- **WHEN** the configured browser bundle cannot be opened or is not a directory
+- **THEN** stderr SHALL name the config key and corrective action without the
+  configured path
+
 ### Requirement: Doctor makes stable Vercel status and recovery steps clear
 
 Doctor SHALL NOT label stable Sprites or Vercel environments experimental. When
@@ -58,3 +83,26 @@ of the outer layer color default or ambient NO_COLOR environment variable.
 
 - **WHEN** a JSON event is emitted through a color-capable outer layer
 - **THEN** it SHALL remain valid JSON without formatter-generated field styling
+
+### Requirement: Persisted diagnostics redact secret-bearing text
+
+Before writing tracing events or audit records to logs, the diagnostic pipeline
+SHALL redact secret-shaped assignments, authorization headers, URL userinfo,
+and PEM private-key blocks. Crash reports and support bundles SHALL apply the
+same redaction to captured and retained text, including multi-line values.
+Merge gate error details persisted in the state DB SHALL apply the same
+redaction before they are written.
+
+#### Scenario: A log event contains secret-shaped values
+
+- **WHEN** a log event contains an environment assignment, bearer header, URL
+  userinfo, or PEM private key
+- **THEN** persisted logs, crash reports, and support-bundle copies SHALL omit
+  each sentinel secret while retaining surrounding safe text
+
+#### Scenario: A persisted merge diagnostic contains a secret-bearing value
+
+- **WHEN** a merge gate error detail contains a secret-shaped assignment, bearer
+  header, URL userinfo, or PEM private key
+- **THEN** the state DB SHALL omit each sentinel secret while retaining
+  surrounding safe text

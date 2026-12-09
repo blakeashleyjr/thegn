@@ -11,6 +11,24 @@ The TUI is the product; the CLI is the launcher, the remote control, and
 the automation surface. Everything here works from any shell — including
 a pane inside thegn itself.
 
+From a dev shell, run `thegn --instance stable <command>` to use the stable
+binary and paths. The selector can appear with global options before the
+command. `thegn instance env stable
+--unset` prints shell commands to clear inherited instance and secret
+overrides.
+
+A pre-push hook can run its check with the stable environment:
+
+```sh
+#!/bin/sh
+set -eu
+thegn instance exec stable -- just quick thegn-host
+```
+
+After the hook has passed, push from the shell with
+`thegn instance exec stable -- git push`. Keep the push outside the hook so
+the hook does not invoke itself recursively. See [[two-instances]].
+
 `thegn` with no arguments launches the compositor. The short alias `tg`
 works everywhere.
 
@@ -93,6 +111,16 @@ The dry run reads the live database, including changes still in its
 write-ahead log, without writing it; it refuses a non-empty log without its
 `-shm` index.
 
+`thegn db tidy` previews cleanup by default. It lists worktree rows with an
+empty repository path when the local worktree folder is definitely absent and
+no active dispatch still refers to it. Rows with remote locations or failed
+folder lookups are preserved. It also lists `live-backup-*` directories and pre-migration database
+copies older than seven days. It reports backup sizes and keeps the newest
+backup of each kind. Add `--apply` to remove the listed rows and copies; `--json`
+prints the same plan or result as one document. The command takes the state
+database maintenance lock before applying changes and never removes the live
+database or its WAL/SHM files.
+
 Remote offload verbs (`host`, `placement`, `serve --iroh-direct`,
 `pair direct`) are stable along with `serve`, `attach`, `pair`, `session` and
 `events`; see [[release-channels]].
@@ -101,6 +129,9 @@ Remote offload verbs (`host`, `placement`, `serve --iroh-direct`,
 capability (scope, surfaces), `api schema` the control wire contract, and
 `api call <cap> --params '{…}'` performs any routed capability over the
 control socket — a newly routed verb is callable with no CLI change.
+For `issues.comment` and `issues.update`, include `account` and, when needed,
+`repo` in `--params` to select the configured tracker account and repo overlay;
+the client sends both in the route's query string on the POST request.
 For example, `folders.assign` assigns or clears a worktree's repo-local sidebar
 folder (`folder` name, or `clear: true`) through `api call` (Git scope), HTTP,
 gRPC, MCP (`folders_assign`, needs `--scopes git`), or plugin `host.call`.
@@ -161,10 +192,19 @@ read is also reported as a partial account and keeps those rows (reason
 `Jira search response byte cap reached`); if the cap is crossed before any
 rows have been read, the operation returns an error.
 The `issues.get`, `issues.update` and `issues.comment` control API operations
-also accept `account` (HTTP `?account=<name>`) to route an issue to the named
+also accept `account` (HTTP `?account=<name>`) and `repo` (HTTP
+`?repo=<path>`) to route an issue to the named
 `[[issues.issue_accounts]]` entry. With `account`, the id must be
 `<provider>:<key>`; without it, existing prefix routing applies. An unknown or
 invalid account is rejected before any tracker call.
+
+`thegn wt new --from-issue <provider>:<key> --account <name>` fetches through
+that account and stores the selected account with the worktree's issue link.
+For a recognized Linear key, the command infers an account only when exactly
+one eligible account contains its team prefix and all eligible lookups succeed.
+`session open --track <id> --account <name>` and `agent run --track <id>
+--account <name>` include the account in the roster identity; without the flag,
+tracking keeps its legacy id-only identity.
 
 The CLI reaches the same exact-account routing with `thegn issue tracker
 get|update|comment <id> --account <name>` for tracker issues (the id is the
@@ -295,7 +335,7 @@ resolution above.
 ```sh
 wt=$(thegn wt new fix-parser --repo ~/code/app)   # prints the path only
 cd "$wt"
-thegn wt rm fix-parser --force                    # teardown + git + DB
+thegn wt rm fix-parser --yes                      # teardown + git + DB
 ```
 
 `wt new` reuses the TUI wizard's pipeline — branch-name templates, base
@@ -303,9 +343,13 @@ resolution, the git-mutation lock, DB registration — but never provisions
 a sandbox; the compositor prepares that lazily on first open. It runs
 `pre_create` before git and waits for post-create hooks before printing the
 new path. `wt rm` runs `pre_destroy` before teardown, then `git worktree
-remove`, `post_destroy`, and DB cleanup. A failed blocking destroy hook leaves
-the worktree in place and names `--force`; that existing flag is also the
-explicit confirmation and skips the veto. Repo hooks are still warn-only.
+remove`, `post_destroy`, and DB cleanup. `--yes` skips only the confirmation
+prompt. A failed sandbox pull still keeps the sandbox and row; use
+`--discard-sandbox` to explicitly accept losing unpulled commits or uncommitted
+changes. Without `--yes`, that option prompts with the sandbox name and what
+will be lost. Deprecated `--force` aliases `--yes --discard-sandbox` and warns
+on stderr. The combined flags retain the legacy hook-veto override and offline
+remote branch resolution. Repo hooks are still warn-only.
 `<target>` is a path or a branch; a short name such as `fix-parser` also matches the
 branch `<branch_prefix>fix-parser` (for example `tg/fix-parser`) when no branch is literally
 that name, and several matches are refused as ambiguous.
@@ -317,12 +361,22 @@ those facts or read the live branch; a detached HEAD also refuses.
 
 `thegn wt new <name> --exact-branch` uses `<name>` verbatim as the branch (no
 configured prefix or numbering); it conflicts with `--from-issue` and
-`--program`. `thegn wt prune --merged [--cherry] [--target <branch>] [--apply] [--json]`
+`--program`. `thegn wt prune [--merged [--cherry] [--contained]] [--missing] [--target <branch>] [--apply] [--delete-branch] [--wip --stale-days N] [--json]`
 inventories lane branches as `ancestor`, `patch-equivalent`, `empty`, `unique`,
-or `unknown`. By default, `--apply` removes only ancestors. `--cherry` also
-allows patch-equivalent and empty branches. Classification is bounded to 256
+or `unknown`; `--contained` reports branches whose trees are already included
+in a containing ref. By default, `--apply` removes only ancestors and leaves
+branches in place. `--cherry` also
+allows patch-equivalent and empty branches; `--contained` independently allows
+branches whose merged tree matches a containing ref. These modes may be combined.
+Classification is bounded to 256
 branch-only commits; a branch with no merge base or more commits is `unknown`.
-Without `--apply` it is a dry run. See [[workspaces-and-worktrees]].
+Without `--apply` it is a dry run. `--missing` (alias `--orphaned`) removes
+missing local rows, while provider and remote rows are kept. If a Git worktree
+registration survives, `--missing` leaves it and its branch in place. Branches
+are kept unless `--delete-branch` is passed. `--wip --stale-days N` commits old dirty
+worktrees to their own branch as `wip: preserved before prune` before removal;
+that WIP branch is kept even with `--delete-branch` so the commit stays reachable.
+See [[workspaces-and-worktrees]].
 
 `thegn wt disk --lanes [--worktree PATH] [--json]` explains the build lane
 directories under one checkout's `target/lanes/`: apparent bytes, the
@@ -407,6 +461,11 @@ with `--key`.
 seam. The pipeline board itself is structure-only: an external supervisor
 that creates a worktree should use `wt new` or the existing
 `worktrees.create` control operation, both of which run the shared hooks.
+
+`thegn wt new --from-issue linear:TEAM-123 [--account NAME]` creates a lane
+from a tracker issue. `--account` selects one configured account when the id
+is ambiguous; when a Linear team prefix appears in only one account's search
+results, that account is selected automatically.
 
 To move a persisted session presentation between profiles, use the
 admin-only, two-store operation:
@@ -608,6 +667,13 @@ listed". Not-running rows are hidden by default; use `--all` to show those
 rows. The list reports how many it hid. An env whose token does not resolve,
 or whose listing fails or times out (20 s), is shown as unavailable instead
 of failing the command.
+`thegn fleet lanes add ISSUE[:model[:reviewer[:base]]] [--queue NAME]
+[--brief-file FILE] [--priority N]` durably queues an issue for a lane; the
+default queue is `default`, and repeating the same issue in that queue is
+idempotent for its first attempt. `fleet lanes list [--queue NAME] [--json]`
+lists queued and completed attempts, and `fleet lanes show ID [--json]` reads
+one row. Lane queue commands manage agent work and are separate from provider
+sandbox inventory.
 `thegn fleet inspect <sprite> --env <S> [--policy] [--probe] [--json]` reads one sprite;
 `--probe` adds its live health (see [Environments](environments.md)); it also
 works for a non-Sprites env, naming the sandbox by its `fleet list` id.
@@ -669,7 +735,8 @@ Ctrl-C cancels the job: Sprites stops the recipe's process tree, while Vercel
 honours a cancel only before dispatch, so an interrupted Vercel run waits for
 the recipe to end or reach its deadline. The receipt shows the completion, the
 source digest, the duration and an estimated cost from the runner's ledger, and
-the last 16 KiB of output (marked when earlier output was dropped). Exit codes:
+the last 16 KiB of output (marked when the stream ended early or earlier output
+was dropped). Exit codes:
 the recipe's own code, `130` cancelled, `124` deadline, `128 + n` killed by
 signal `n`, and `1` when no outcome was proven or the run was refused; an
 unproven run may have executed, so check the ledger before retrying, while
@@ -871,7 +938,8 @@ dispatch door (`session open --stage --issue`) that creates these rows.
 `thegn dispatch gate <row>` runs the repo's configured `[merge_queue] gate_command`
 through the isolated fold-gate executor and records a trusted attestation bound
 to that worktree's committed HEAD. This explicit Lead-only invocation runs even
-when `[merge_queue] gate_on = false`; that switch controls automatic fold gating.
+when `[merge_queue] gate_on = false`; automatic folds then hold unless the
+explicit trusted-land path matches a commit- and target-bound attestation.
 It is refused under a worker dispatch capability, when no gate is configured,
 or when the row's worktree is missing, detached, or dirty. `dispatch set-status done`
 on an artifact-bearing row, `dispatch reap`, and the daemon's periodic reap require
@@ -929,8 +997,12 @@ background maintenance unless their worktree is still registered, an active
 autopilot run uses them, or a retained child points to them. `thegn db vacuum`
 does not run this prune.
 
-- `thegn doctor` — resolved terminal capabilities, release channel,
-  environment. See [[terminal-compatibility]] and [[debugging]].
+- `thegn doctor [--strict]` — resolved terminal capabilities, release channel,
+  environment, sandbox/replay/usage readiness, and configured SSH persistence.
+  `--strict` exits nonzero only when a sandbox backend/floor, reachable daemon
+  version, or configured SSH persistence precondition fails. Optional features
+  and update notices remain informational. See [[terminal-compatibility]] and
+  [[debugging]].
   Its sandbox section also reports how sandboxed panes see git metadata; the
   same exposure appears in `--json` output. The `host_discovery` row redacts
   the tailnet name and control URL by default; `thegn doctor --full` (alias

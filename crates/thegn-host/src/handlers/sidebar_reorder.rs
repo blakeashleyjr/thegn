@@ -1401,6 +1401,7 @@ mod tests {
             .map(|(label, fid)| crate::sidebar::DbWorktree {
                 slug: "app".into(),
                 branch: (*label).into(),
+                folder_gone: false,
                 repo_path: REPO.into(),
                 tab_name: format!("app/{label}"),
                 path: format!("/tmp/app-{label}"),

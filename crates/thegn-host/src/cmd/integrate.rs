@@ -265,10 +265,10 @@ pub fn run(cfg: &Config, args: &IntegrateArgs) -> Result<()> {
             "Folding"
         },
         cands.branches.len(),
-        if mq.gate_on && !mq.gate_command.is_empty() {
+        if mq.gate_on && !mq.gate_command.trim().is_empty() {
             format!(" (gate: {})", mq.gate_command)
         } else {
-            String::new()
+            " (no gate — branches will be held unless a trusted attestation matches)".to_string()
         }
     );
     for b in &cands.branches {

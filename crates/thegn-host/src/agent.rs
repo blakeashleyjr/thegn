@@ -230,6 +230,106 @@ pub struct SandboxHalt {
     pub sealed_home: bool,
 }
 
+fn local_backend_failure(
+    requested: thegn_core::config::SandboxBackend,
+) -> Option<String> {
+    let backend = thegn_core::sandbox::Backend::from_config(requested)?;
+    match backend {
+        thegn_core::sandbox::Backend::Bwrap => {
+            use thegn_core::sandbox_userns::{BwrapFailure, UsernsStatus};
+            if !thegn_core::sandbox_backend::backend_installed_locally(backend) {
+                return Some(
+                    "bwrap is not installed; install bubblewrap or use systemd/rootless Podman"
+                        .into(),
+                );
+            }
+            match thegn_core::sandbox_userns::status() {
+                UsernsStatus::Available | UsernsStatus::SetuidBwrap => None,
+                UsernsStatus::DisabledSysctl(key) => Some(format!(
+                    "bwrap user namespaces are disabled by `{key}`; enable them or use rootless Podman"
+                )),
+                UsernsStatus::AppArmorRestricted { .. } => Some(
+                    "AppArmor blocks bwrap user namespaces; install the bwrap user namespace profile or use rootless Podman".into(),
+                ),
+                UsernsStatus::Denied(BwrapFailure::UidMapDenied) => Some(
+                    "bwrap could not set up its uid map (Permission denied); user namespaces are blocked by host/container policy, so enable them or use rootless Podman".into(),
+                ),
+                UsernsStatus::Denied(BwrapFailure::NoPermissionNs) => Some(
+                    "bwrap was denied permission to create user namespaces; check AppArmor/container policy or use rootless Podman".into(),
+                ),
+                UsernsStatus::Denied(BwrapFailure::RtmNewaddr) => Some(
+                    "bwrap could not create its network namespace; check host policy or use rootless Podman".into(),
+                ),
+                UsernsStatus::Denied(BwrapFailure::Other(_)) | UsernsStatus::Unknown(_) => Some(
+                    "bwrap namespace probe failed; check host namespace policy or use rootless Podman".into(),
+                ),
+            }
+        }
+        thegn_core::sandbox::Backend::Systemd => {
+            if !thegn_core::sandbox_backend::backend_installed_locally(backend) {
+                return Some(
+                    "systemd-run is not installed; install systemd or use bwrap/rootless Podman"
+                        .into(),
+                );
+            }
+            let evidence = thegn_core::sandbox_backend::systemd_probe_failure_evidence()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if evidence.contains("failed to connect to bus")
+                || evidence.contains("no medium found")
+                || (evidence.contains("user@") && evidence.contains("not found"))
+            {
+                Some("systemd-run cannot reach this login's user manager; start the user manager or use bwrap/rootless Podman".into())
+            } else {
+                Some("systemd-run could not launch a user service; check the systemd user manager or use bwrap/rootless Podman".into())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn missing_ssh_client_halt(
+    env_name: &str,
+    placement: &str,
+    ssh_placement: bool,
+    ssh_available: bool,
+) -> Option<SandboxHalt> {
+    (ssh_placement && !ssh_available).then(|| SandboxHalt {
+        env_name: env_name.to_string(),
+        placement: placement.to_string(),
+        reason: "the local OpenSSH client `ssh` is missing; install an OpenSSH client \
+            (for example, openssh-client on Debian or Ubuntu, or openssh on macOS)"
+            .into(),
+        ask: false,
+        dormant: None,
+        sealed_home: false,
+    })
+}
+
+fn missing_backend_tool_hints(reason: &mut String, tools: &[String]) {
+    if !tools.is_empty() {
+        let hints = tools
+            .iter()
+            .map(|tool| format!("`{tool}` is missing; install {tool}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        reason.push_str(&format!("; {hints}"));
+    }
+}
+
+fn missing_git_sync_halt(env_name: &str, placement: &str, ask: bool) -> SandboxHalt {
+    SandboxHalt {
+        env_name: env_name.to_string(),
+        placement: placement.to_string(),
+        reason: "remote worktree sync requires `git`, but the local Git executable is missing; \
+            install Git and retry"
+            .into(),
+        ask,
+        dormant: None,
+        sealed_home: false,
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct WorktreeIsolationReadFailure {
     halt: SandboxHalt,
@@ -475,6 +575,31 @@ pub fn prepare_sandbox_env_with_selection(
     selection: &thegn_core::sandbox_pin::EnvSelection,
     db: Option<&Db>,
 ) -> anyhow::Result<SandboxOutcome> {
+    prepare_sandbox_env_with_selection_on_host_os(
+        cfg,
+        repo_root,
+        worktree,
+        loc,
+        backend_choice,
+        choice_is_explicit,
+        selection,
+        db,
+        thegn_core::sandbox_backend::host_os(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_sandbox_env_with_selection_on_host_os(
+    cfg: &Config,
+    repo_root: &Path,
+    worktree: &str,
+    loc: &GitLoc,
+    backend_choice: Option<&str>,
+    choice_is_explicit: bool,
+    selection: &thegn_core::sandbox_pin::EnvSelection,
+    db: Option<&Db>,
+    host_os: thegn_core::sandbox_backend::HostOs,
+) -> anyhow::Result<SandboxOutcome> {
     use crate::handlers::repo_trust::resolve_env_trusted;
     let generation =
         crate::config_startup::display().map_or(0, |admitted| admitted.revision().generation);
@@ -580,6 +705,18 @@ pub fn prepare_sandbox_env_with_selection(
     } else {
         None
     };
+    // `Placement::probe_runtime` intentionally folds an ssh spawn failure into
+    // `Unreachable`. Check the local transport first so a missing client gets
+    // an actionable typed halt, including a bare SSH launch that probes no
+    // container runtime at all.
+    if let Some(halt) = missing_ssh_client_halt(
+        &env_name,
+        &placement_label,
+        matches!(&placement, thegn_core::placement::Placement::Ssh(_)),
+        thegn_core::util::which_path("ssh").is_some(),
+    ) {
+        return Err(halt.into());
+    }
     // Set when a provider bring-up failure degrades this open to the host (below),
     // so the outcome can heal a stale remote `worktrees.location` back to local.
     let mut degraded_from_provider = false;
@@ -810,6 +947,8 @@ pub fn prepare_sandbox_env_with_selection(
     // Same, for a sealed profile whose `$HOME` confidentiality no candidate met.
     let mut home_miss: Option<String> = None;
     let mut compose_miss: Option<String> = None;
+    let mut missing_backend_tools = Vec::new();
+    let mut local_runtime_miss: Option<String> = None;
     // A provider placement resolves against its OWN location blob: a stale
     // Local `loc` (a DB row written while the provider had no transport) would
     // otherwise `cd` into the HOST worktree path on the remote.
@@ -833,13 +972,28 @@ pub fn prepare_sandbox_env_with_selection(
         // re-walk every entry — N² probes and N copies of the host-fallback
         // warning for one spawn. The single fallback notice is emitted below,
         // after the last candidate.
-        if let Some(mut spec) = sandbox::resolve_placed_exact(
+        let backend_phase =
+            crate::perf_timing::LaunchPhase::start("pane.sandbox_backend_and_mount_plan");
+        let resolved = sandbox::resolve_placed_exact(
             &candidate,
             loc,
             &cname,
             hardening,
             exec_placement.clone(),
-        ) {
+        );
+        backend_phase.finish();
+        if resolved.is_none() && exec_placement.is_local()
+            && let Some(backend) = sandbox::Backend::from_config(candidate.backend)
+        {
+            let binary = backend.binary();
+            if !binary.is_empty()
+                && thegn_core::util::which_path(binary).is_none()
+                && !missing_backend_tools.iter().any(|missing| missing == binary)
+            {
+                missing_backend_tools.push(binary.to_string());
+            }
+        }
+        if let Some(mut spec) = resolved {
             if spec.backend == sandbox::Backend::None {
                 // Local `none` = run on the host (plain-shell fallback below). A
                 // remote SSH placement degrading to `none` fails loud (no
@@ -951,6 +1105,9 @@ pub fn prepare_sandbox_env_with_selection(
                 recursive_submodules,
                 &mut warnings,
             );
+            if remote_plan.is_some() && thegn_core::util::which_path("git").is_none() {
+                return Err(missing_git_sync_halt(&env_name, &placement_label, ask).into());
+            }
             // Validate the fully composed spec after Ready-host/remote fixups,
             // before VPN attachment or any ensure/secret-file/container effect.
             // A malformed named-volume source is terminal for this launch, not
@@ -1058,6 +1215,10 @@ pub fn prepare_sandbox_env_with_selection(
                     dropped.join(", ")
                 ));
             }
+            warnings.extend(thegn_core::sandbox::local_resource_limit_warnings(
+                &spec,
+                host_os,
+            ));
             if let Some(note) = thegn_core::sandbox::hostname_rules_note(&spec) {
                 warnings.push(note);
             }
@@ -1210,11 +1371,21 @@ pub fn prepare_sandbox_env_with_selection(
         } else if candidate.backend == thegn_core::config::SandboxBackend::None {
             break;
         } else if explicit_choice {
-            anyhow::bail!(
-                "sandbox backend '{}' could not be resolved for {worktree}",
-                candidate.backend
-            );
+            let reason = local_backend_failure(candidate.backend)
+                .unwrap_or_else(|| format!("sandbox backend '{}' is unavailable", candidate.backend));
+            return Err(SandboxHalt {
+                env_name: env_name.clone(),
+                placement: placement_label.clone(),
+                reason: format!("{reason} for {worktree}"),
+                ask,
+                dormant: None,
+                sealed_home: sb.profile.hides_home(),
+            }
+            .into());
         } else if candidate.backend != thegn_core::config::SandboxBackend::Auto {
+            if local_runtime_miss.is_none() {
+                local_runtime_miss = local_backend_failure(candidate.backend);
+            }
             warnings.push(format!("sandbox {} unavailable", candidate.backend));
         }
     }
@@ -1294,7 +1465,10 @@ pub fn prepare_sandbox_env_with_selection(
     // a fallback preference; the floor admission below still applies.
     if !degrade_allowed && !(placement.is_local() && auto_chain_names_host(&sb)) {
         let reachable = sandbox::placement_reachable(&exec_placement, &sb.backend_chain);
-        let mut reason = crate::remote_sync::no_backend_reason(reachable, &warnings);
+        let mut reason = local_runtime_miss
+            .clone()
+            .unwrap_or_else(|| crate::remote_sync::no_backend_reason(reachable, &warnings));
+        missing_backend_tool_hints(&mut reason, &missing_backend_tools);
         // THE-2644: a local host with no ready backend (a clean Mac) names the
         // backends and their install/start fix, and always offers the explicit,
         // session-only `[h] run on host` choice — the same doctrine as the
@@ -1446,6 +1620,14 @@ pub fn prepare_sandbox_env_with_selection(
     }
     if let Some(guard) = provisioned.take() {
         guard.commit();
+    }
+    if exec_placement.is_local() && !env_is_remote {
+        let host_spec = sandbox::SandboxSpec {
+            limits: sandbox::SandboxLimits::from(&sb.limits),
+            pids_limit: sb.profile.pids_limit(),
+            ..Default::default()
+        };
+        warnings.extend(sandbox::local_resource_limit_warnings(&host_spec, host_os));
     }
     Ok(SandboxOutcome {
         spec: None,
@@ -4761,7 +4943,7 @@ fn push_home_closure(cache_url: &str, roots: &[String]) -> anyhow::Result<()> {
     let out = std::process::Command::new("nix")
         .args(&argv)
         .output()
-        .map_err(|e| anyhow::anyhow!("spawn `nix copy`: {e}"))?;
+        .map_err(nix_spawn_error)?;
     if out.status.success() {
         Ok(())
     } else {
@@ -4770,6 +4952,17 @@ fn push_home_closure(cache_url: &str, roots: &[String]) -> anyhow::Result<()> {
             out.status.code().unwrap_or(-1),
             tail_lines(&String::from_utf8_lossy(&out.stderr), 4)
         ))
+    }
+}
+
+fn nix_spawn_error(error: std::io::Error) -> anyhow::Error {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        anyhow::anyhow!(
+            "spawn `nix copy`: `nix` is missing; install Nix to enable \
+             host-parity cache pushes"
+        )
+    } else {
+        anyhow::anyhow!("spawn `nix copy`: {error}")
     }
 }
 
@@ -5621,7 +5814,7 @@ fn auto_provision_sandbox(
 /// Prefers the resident bridge; otherwise runs the clone over the provider API
 /// exec (the same channel provisioning uses), never the vendor CLI (THE-2014).
 /// When neither channel is available the open fails with
-/// [`no_exec_channel_message`](crate::provider_git::no_exec_channel_message)
+/// `no_exec_channel_message`
 /// instead of continuing onto an empty sandbox. A clone that runs and fails
 /// warns and leaves the env as-is.
 // off-loop by contract: runs inside launch_spec_with_key, which is documented
@@ -6903,6 +7096,9 @@ pub fn launch_spec_full(
     daemon_persistent: bool,
     extras: LaunchExtras<'_>,
 ) -> anyhow::Result<LaunchSpec> {
+    let _phase = crate::perf_timing::LaunchPhase::start(
+        "pane.worktree_environment_and_toolchain_resolution",
+    );
     // One state-DB handle for the whole resolution (each open re-runs the
     // pragmas). The location read hands back the handle it opened, so the
     // state reads below reuse it instead of opening SQLite a second time —

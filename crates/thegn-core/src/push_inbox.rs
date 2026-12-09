@@ -58,18 +58,33 @@ pub struct Envelope {
 }
 
 /// The exact bytes the MAC is computed over: `v\nid\nts\ncap\n<params>` where
-/// `<params>` is `serde_json`'s compact serialization of the params value.
-/// `serde_json::Value` maps are `BTreeMap`-backed (no `preserve_order`), so the
-/// output has **sorted keys and no insignificant whitespace** — canonical and
-/// reproducible on any client that serializes the same way.
+/// `<params>` is compact JSON with recursively sorted object keys, so input
+/// insertion order cannot change the signature.
 pub fn canonical_signing_string(v: u32, id: &str, ts: i64, cap: &str, params: &Value) -> String {
-    let params = serde_json::to_string(params).unwrap_or_else(|_| "null".into());
+    let params =
+        serde_json::to_string(&canonical_json_value(params)).unwrap_or_else(|_| "null".into());
     format!("{v}\n{id}\n{ts}\n{cap}\n{params}")
+}
+
+fn canonical_json_value(value: &Value) -> Value {
+    match value {
+        Value::Object(object) => {
+            let mut entries: Vec<_> = object.iter().collect();
+            entries.sort_unstable_by_key(|(key, _)| *key);
+            let mut sorted = serde_json::Map::new();
+            for (key, value) in entries {
+                sorted.insert(key.clone(), canonical_json_value(value));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(values) => Value::Array(values.iter().map(canonical_json_value).collect()),
+        scalar => scalar.clone(),
+    }
 }
 
 /// The hex HMAC-SHA256 of the canonical form under `secret`.
 pub fn sign(secret: &[u8], v: u32, id: &str, ts: i64, cap: &str, params: &Value) -> String {
-    use hmac::Mac;
+    use hmac::{KeyInit, Mac};
     let mut mac = HmacSha256::new_from_slice(secret).expect("hmac accepts any key length");
     mac.update(canonical_signing_string(v, id, ts, cap, params).as_bytes());
     hex(&mac.finalize().into_bytes())
@@ -456,6 +471,20 @@ mod tests {
             "key order must not change the signature"
         );
         assert!(canonical_signing_string(1, "x", 10, "c", &a).ends_with(r#"{"a":1,"b":2}"#));
+
+        let nested_a: Value =
+            serde_json::from_str(r#"{"outer":{"z":0,"a":1},"items":[{"y":2,"b":3}]}"#).unwrap();
+        let nested_b: Value =
+            serde_json::from_str(r#"{"items":[{"b":3,"y":2}],"outer":{"a":1,"z":0}}"#).unwrap();
+        assert_eq!(
+            canonical_signing_string(1, "x", 10, "c", &nested_a),
+            canonical_signing_string(1, "x", 10, "c", &nested_b),
+            "nested object key order must not change the signature"
+        );
+        assert!(
+            canonical_signing_string(1, "x", 10, "c", &nested_a)
+                .ends_with(r#"{"items":[{"b":3,"y":2}],"outer":{"a":1,"z":0}}"#)
+        );
     }
 
     #[test]

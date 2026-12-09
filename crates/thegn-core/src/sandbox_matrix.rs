@@ -47,9 +47,8 @@ pub enum FsIsolation {
 /// Network isolation a backend can provide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetIsolation {
-    /// An own network namespace: `network = "none"` is enforced (reported
-    /// `Offline`); `network_allow` and `network_block` lists are advisory, not
-    /// enforced.
+    /// An own network namespace is requested for `network = "none"` (reported
+    /// `Offline`). `network_allow` and `network_block` lists remain advisory.
     OwnNetns,
     /// A network namespace is unshared **only** under `network = none`; otherwise
     /// the pane shares the host network stack.
@@ -60,19 +59,18 @@ pub enum NetIsolation {
     Unverified,
 }
 
-/// The strength of the resource ceiling a backend gets. For the host-toolchain
-/// backends on Linux the honest answer depends on the *probed*
-/// [`CpuCap`], so this carries `HostProbed` and
+/// The strength of the resource ceiling a backend gets. For host-toolchain
+/// backends the honest CPU answer depends on the *probed* [`CpuCap`], so this
+/// carries `HostProbed` and
 /// doctor overlays the measured mechanism ([`EnforcementRow::ceiling_label`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CeilingStrength {
     /// A real cgroup / VM ceiling: OCI `--cpus`/`--memory`, or a systemd unit's
     /// `CPUQuota`/`MemoryMax`.
     Hard,
-    /// Host-toolchain on Linux: a `systemd-run --scope` `CPUQuota` when cgroup
-    /// `cpu` is delegated, degrading to soft `nice` when it is not — the probed
-    /// [`CpuCap`] decides, so doctor renders the
-    /// measured value.
+    /// Host-toolchain: a `systemd-run --scope` `CPUQuota` when cgroup `cpu` is
+    /// delegated, degrading to soft `nice` when it is not — the probed
+    /// [`CpuCap`] decides, so doctor renders the measured value.
     HostProbed,
     /// Priority only (`nice`/QoS), no hard cap — macOS host panes, where there is
     /// no cgroup equivalent.
@@ -169,6 +167,10 @@ pub struct EnforcementRow {
     pub fs: FsIsolation,
     pub net: NetIsolation,
     pub ceiling: CeilingStrength,
+    /// Memory ceiling strength, reported independently from CPU priority.
+    pub memory: CeilingStrength,
+    /// Process-count ceiling strength, reported independently from CPU.
+    pub pids: CeilingStrength,
     pub scoping: Scoping,
     /// The honest isolation class — the resolver's own
     /// [`Capabilities::from_parts_on`] derivation (baseline, no `oci_runtime`
@@ -185,6 +187,13 @@ impl EnforcementRow {
     /// non-host OS column, or JSON output).
     pub fn ceiling_label(&self, probed: Option<CapFacts>) -> String {
         match (self.ceiling, probed) {
+            (CeilingStrength::HostProbed, Some(facts)) if self.os == HostOs::MacOs => {
+                if facts.nice {
+                    "soft (nice/QoS)".to_string()
+                } else {
+                    "none (no cap mechanism)".to_string()
+                }
+            }
             (CeilingStrength::HostProbed, Some(facts)) => match facts.cap() {
                 CpuCap::ScopeHard => "hard (systemd scope)".to_string(),
                 CpuCap::NiceSoft => match facts.soft_reason() {
@@ -194,6 +203,18 @@ impl EnforcementRow {
                 CpuCap::None => "none (no cap mechanism)".to_string(),
             },
             (strength, _) => strength.as_str().to_string(),
+        }
+    }
+
+    /// Memory enforcement, refined by the host probe for host-toolchain
+    /// backends whose memory cap needs a systemd scope.
+    pub fn memory_label(&self, probed: Option<CapFacts>) -> &'static str {
+        match (self.memory, probed) {
+            (CeilingStrength::HostProbed, Some(facts)) if facts.cap() == CpuCap::ScopeHard => {
+                "hard"
+            }
+            (CeilingStrength::HostProbed, _) => "none",
+            (strength, _) => strength.as_str(),
         }
     }
 }
@@ -210,6 +231,8 @@ pub fn row(backend: Backend, os: HostOs) -> EnforcementRow {
         fs: fs_for(backend),
         net: net_for(backend, os),
         ceiling: ceiling_for(backend, os),
+        memory: memory_for(backend, os),
+        pids: pids_for(backend),
         scoping: scoping_for(backend),
         // The honest class straight from the capabilities derivation — the same
         // source the floor compares over — with no `oci_runtime` raise (that is a
@@ -223,6 +246,42 @@ pub fn row(backend: Backend, os: HostOs) -> EnforcementRow {
             os,
         )
         .isolation,
+    }
+}
+
+/// Memory limits are native on OCI/systemd backends. Host-toolchain panes use
+/// `MemoryMax` only when the probed systemd scope is available.
+fn memory_for(backend: Backend, os: HostOs) -> CeilingStrength {
+    match backend {
+        Backend::Podman
+        | Backend::PodmanRootful
+        | Backend::Docker
+        | Backend::Smol
+        | Backend::Apple
+        | Backend::Wsl
+        | Backend::Systemd => CeilingStrength::Hard,
+        // MemoryMax is coupled to the systemd scope wrapper. This lane does
+        // not have a memory-controller probe, so do not infer memory from the
+        // CPU controller facts.
+        Backend::Bwrap => CeilingStrength::None,
+        Backend::None => match os {
+            HostOs::Linux | HostOs::MacOs | HostOs::Windows | HostOs::Other => {
+                CeilingStrength::None
+            }
+        },
+        Backend::WinJobObject | Backend::WinAppContainer => CeilingStrength::Deferred,
+    }
+}
+
+/// Apple's OCI `container` does not accept a pids flag. Systemd and the other
+/// OCI runtimes enforce their process-count limits natively.
+fn pids_for(backend: Backend) -> CeilingStrength {
+    match backend {
+        Backend::Podman | Backend::PodmanRootful | Backend::Docker | Backend::Smol
+        | Backend::Wsl => CeilingStrength::Hard,
+        Backend::Systemd => CeilingStrength::Hard,
+        Backend::Apple | Backend::Bwrap | Backend::None => CeilingStrength::None,
+        Backend::WinJobObject | Backend::WinAppContainer => CeilingStrength::Deferred,
     }
 }
 
@@ -248,8 +307,8 @@ fn fs_for(backend: Backend) -> FsIsolation {
 
 /// Network isolation, from the backend family and its verified runtime facts —
 /// never from the egress claim. OCI engines give the container its own netns
-/// (`network = "none"` enforced; lists advisory); the host-toolchain
-/// containers only unshare the netns under `network = none`; the host-process
+/// (`network = "none"` requests an own namespace; lists advisory); the
+/// host-toolchain containers only unshare the netns under `network = none`; the host-process
 /// backends share the host stack outright; Apple `container` has no verified
 /// way to express `network = "none"`. Exhaustive, no wildcard. `_os` keeps the
 /// signature stable for the backend manifest (WS02).
@@ -270,9 +329,9 @@ fn net_for(backend: Backend, _os: HostOs) -> NetIsolation {
     }
 }
 
-/// Resource-ceiling strength. OCI/systemd cap natively (hard); the host-toolchain
-/// backends depend on the probed cgroup delegation on Linux (`HostProbed`) and
-/// are soft on macOS; Windows Job Object limits are deferred.
+/// Resource-ceiling strength. OCI/systemd cap natively (hard); host-toolchain
+/// backends depend on the probed mechanism (`HostProbed`); Windows Job Object
+/// limits are deferred.
 fn ceiling_for(backend: Backend, os: HostOs) -> CeilingStrength {
     match backend {
         // Native OCI `--cpus`/`--memory` (inside the VM on macOS/apple, still a
@@ -289,11 +348,11 @@ fn ceiling_for(backend: Backend, os: HostOs) -> CeilingStrength {
         // delegated, else soft `nice` — the probe decides, doctor renders it.
         Backend::Bwrap => CeilingStrength::HostProbed,
         // The plain host pane's cap depends on the OS: Linux joins the slice via a
-        // scope wrap (probe-dependent); macOS has no cgroup, so soft only;
+        // scope wrap (probe-dependent); macOS uses the probed nice fallback;
         // Windows/other have no cap mechanism.
         Backend::None => match os {
             HostOs::Linux => CeilingStrength::HostProbed,
-            HostOs::MacOs => CeilingStrength::Soft,
+            HostOs::MacOs => CeilingStrength::HostProbed,
             HostOs::Windows | HostOs::Other => CeilingStrength::None,
         },
         // Job Object resource limits are deferred (add-windows-parity).
@@ -387,10 +446,10 @@ mod tests {
         }
         // Apple's `container` is a per-container lightweight VM.
         assert_eq!(c(Backend::Apple).class, IsolationClass::GuestKernel);
-        // The plain host has no cgroup equivalent → a SOFT ceiling, and doctor
-        // must say so rather than implying a hard cap.
+        // The plain host's cap is probe-dependent; the structural row stays
+        // HostProbed until doctor has measured the current mechanism.
         let none = c(Backend::None);
-        assert_eq!(none.ceiling, CeilingStrength::Soft);
+        assert_eq!(none.ceiling, CeilingStrength::HostProbed);
         assert_eq!(none.class, IsolationClass::HostProcess);
         // bwrap/systemd cannot run on macOS — declared but unreachable.
         assert!(!c(Backend::Bwrap).reachable);
@@ -514,6 +573,38 @@ mod tests {
         // A native-hard backend ignores the probe entirely.
         let podman = row(Backend::Podman, HostOs::Linux);
         assert_eq!(podman.ceiling_label(Some(no_delegation)), "hard");
+    }
+
+    #[test]
+    fn macos_local_host_reports_no_memory_cap() {
+        let host = row(Backend::None, HostOs::MacOs);
+        let facts = CapFacts {
+            systemd_run: false,
+            cgroup_cpu_delegated: false,
+            user_manager: false,
+            nice: true,
+        };
+        assert_eq!(host.ceiling_label(Some(facts)), "soft (nice/QoS)");
+        assert_eq!(host.memory, CeilingStrength::None);
+        assert_eq!(host.memory_label(Some(facts)), "none");
+    }
+
+    #[test]
+    fn linux_host_toolchain_does_not_infer_memory_from_cpu_probe() {
+        let host = row(Backend::None, HostOs::Linux);
+        let cpu_delegated = CapFacts {
+            systemd_run: true,
+            cgroup_cpu_delegated: true,
+            user_manager: true,
+            nice: true,
+        };
+        assert_eq!(host.memory_label(Some(cpu_delegated)), "none");
+    }
+
+    #[test]
+    fn macos_local_host_reports_no_pids_cap() {
+        let host = row(Backend::None, HostOs::MacOs);
+        assert_eq!(host.pids, CeilingStrength::None);
     }
 
     #[test]

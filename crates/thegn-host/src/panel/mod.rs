@@ -48,6 +48,15 @@ pub enum UpstreamRead {
     Unavailable,
 }
 
+/// Whether this panel's location is a git work tree, outside git, or could not
+/// be classified. Read failures after `Repository` remain visible as unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RepoPresence {
+    #[default]
+    Repository,
+    NotARepo,
+}
+
 /// Zone membership shown in the panel header.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ZoneChip {
@@ -109,6 +118,24 @@ impl PanelTab {
         match self {
             PanelTab::Git => PanelTab::Help,
             PanelTab::Work => PanelTab::Git,
+            PanelTab::System => PanelTab::Work,
+            PanelTab::Help => PanelTab::System,
+        }
+    }
+
+    /// Next tab when Git is unavailable for the focused context.
+    pub fn next_without_git(self) -> PanelTab {
+        match self {
+            PanelTab::Git | PanelTab::Work => PanelTab::System,
+            PanelTab::System => PanelTab::Help,
+            PanelTab::Help => PanelTab::Work,
+        }
+    }
+
+    /// Previous tab when Git is unavailable for the focused context.
+    pub fn prev_without_git(self) -> PanelTab {
+        match self {
+            PanelTab::Git | PanelTab::Work => PanelTab::Help,
             PanelTab::System => PanelTab::Work,
             PanelTab::Help => PanelTab::System,
         }
@@ -731,6 +758,9 @@ pub(crate) enum PendingRead {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PanelData {
+    /// Local cwd classification from hydration. Git read errors inside a repo
+    /// remain represented by the per-field unavailable flags below.
+    pub repo_presence: RepoPresence,
     pub branch: String,
     pub files: Vec<DiffFile>,
     /// `Some` when a PR exists; `None` otherwise (see `pr_note`).
@@ -855,6 +885,12 @@ pub struct PanelData {
     pub tracker_issues: Vec<thegn_core::issue::Issue>,
     /// Issue ids (in `"<provider>:<key>"` form) linked to the current worktree.
     pub tracker_links: Vec<String>,
+    /// Repo-scoped link identity and creation time, including legacy unscoped
+    /// rows. Tuple order is worktree path, issue id, optional exact identity,
+    /// and Unix seconds when linked.
+    pub tracker_link_metadata: Vec<thegn_core::store::RepoIssueLink>,
+    /// Worktree path used to select the current link's metadata in issue detail.
+    pub tracker_link_worktree: String,
     /// Accounts whose latest issue refresh stopped early (bounded listing): their rows are the last good ones. Empty when every account's cache is complete.
     pub tracker_partial: Vec<thegn_core::issue::IssueCachePartial>,
     /// Whether any `[issues]` provider is configured for this repo. Distinguishes
@@ -1278,6 +1314,7 @@ impl FilePreview {
 #[derive(Debug, Clone)]
 pub struct IssueDetailLoad {
     pub id: String,
+    pub account: Option<String>,
     pub detail: Result<thegn_core::issue::IssueDetail, String>,
 }
 
@@ -1378,6 +1415,8 @@ pub struct PanelUi {
     /// Id of the issue whose detail page is open in the Issues section (`↵`
     /// toggles). `None` = the list.
     pub issues_detail: Option<String>,
+    /// Account paired with `issues_detail`; IDs can collide across accounts.
+    pub issues_detail_account: Option<String>,
     /// The API fetch for `issues_detail` (description + comments). `None`
     /// while it is in flight; a load for another id is ignored.
     pub issues_detail_loaded: Option<IssueDetailLoad>,
@@ -1447,6 +1486,7 @@ impl Default for PanelUi {
             issues_project_filter: None,
             issues_team: None,
             issues_detail: None,
+            issues_detail_account: None,
             issues_detail_loaded: None,
             notifications_cursor: 0,
             notifications_expanded: None,
@@ -1536,6 +1576,13 @@ impl PanelUi {
         self.recall_width();
     }
 
+    /// Keep a remembered Git tab usable when the active context has no repo.
+    pub fn fallback_from_git(&mut self, git_available: bool) {
+        if !git_available && self.tab == PanelTab::Git {
+            self.switch_tab(PanelTab::Work);
+        }
+    }
+
     /// Record the current width as the open section's preference (called on
     /// every width change so the memory tracks what the user last chose).
     pub fn remember_width(&mut self) {
@@ -1621,6 +1668,33 @@ impl PanelUi {
         }
         secs[(self.open_index() + secs.len() - 1) % secs.len()]
     }
+}
+
+/// Apply the panel's Tab / Shift+Tab keyboard path. Returns true when the key
+/// was consumed, so the event loop can persist and redraw the changed panel.
+pub(crate) fn handle_tab_key(
+    ui: &mut PanelUi,
+    key: &KeyCode,
+    mods: Modifiers,
+    repo: RepoPresence,
+) -> bool {
+    let tab = if *key == KeyCode::Tab && mods.is_empty() {
+        if repo == RepoPresence::NotARepo {
+            ui.tab.next_without_git()
+        } else {
+            ui.tab.next()
+        }
+    } else if *key == KeyCode::Tab && mods == Modifiers::SHIFT {
+        if repo == RepoPresence::NotARepo {
+            ui.tab.prev_without_git()
+        } else {
+            ui.tab.prev()
+        }
+    } else {
+        return false;
+    };
+    ui.switch_tab(tab);
+    true
 }
 
 /// Join porcelain status with the diffstat into display-ordered change rows:
@@ -1962,6 +2036,49 @@ mod tests {
     }
 
     #[test]
+    fn panel_tab_switch_updates_render_state() {
+        let mut ui = PanelUi::default();
+        let model = crate::chrome::FrameModel::default();
+        assert!(handle_tab_key(
+            &mut ui,
+            &KeyCode::Tab,
+            Modifiers::NONE,
+            RepoPresence::Repository,
+        ));
+        assert_eq!(ui.tab, PanelTab::Work);
+        assert_eq!(
+            ui.open.tab(),
+            ui.tab,
+            "the rendered section follows the tab"
+        );
+        let work_frame = frame::build_panel(&model, &ui, 80, 24, true);
+        assert!(work_frame.tab_spans.iter().any(|(_, tab)| *tab == ui.tab));
+        assert!(
+            work_frame
+                .rows
+                .iter()
+                .any(|row| row.hit == Some(PanelHit::OpenSection(ui.open)))
+        );
+
+        assert!(handle_tab_key(
+            &mut ui,
+            &KeyCode::Tab,
+            Modifiers::SHIFT,
+            RepoPresence::Repository,
+        ));
+        assert_eq!(ui.tab, PanelTab::Git);
+        assert_eq!(ui.open.tab(), ui.tab);
+        let git_frame = frame::build_panel(&model, &ui, 80, 24, true);
+        assert!(git_frame.tab_spans.iter().any(|(_, tab)| *tab == ui.tab));
+        assert!(
+            git_frame
+                .rows
+                .iter()
+                .any(|row| row.hit == Some(PanelHit::OpenSection(ui.open)))
+        );
+    }
+
+    #[test]
     fn default_change_row_count_is_exact_zero() {
         assert_eq!(
             ChangeRow::default().count,
@@ -2004,12 +2121,12 @@ mod tests {
     #[test]
     fn resolve_order_reorders_hides_and_survives_junk() {
         let mut cfg = thegn_core::config::Config::default();
-        // The gated default omits disabled PrQueue, while Media is enabled
-        // in the default config and remains in the built-in order.
+        // The gated default omits disabled PrQueue and Usage, while Media is
+        // enabled in the default config and remains in the built-in order.
         let expected: Vec<_> = SECTION_ORDER
             .iter()
             .copied()
-            .filter(|section| *section != Section::PrQueue)
+            .filter(|section| !matches!(section, Section::PrQueue | Section::Usage))
             .collect();
         assert_eq!(
             resolve_order_in(&cfg, thegn_core::channel::Channel::Dev),
@@ -2745,6 +2862,10 @@ mod tests {
                 enabled: true,
                 ..Default::default()
             },
+            usage: thegn_core::config::UsageConfig {
+                enabled: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let order = resolve_order_in(&cfg, Channel::Dev);
@@ -2803,6 +2924,10 @@ mod tests {
                 ..Default::default()
             },
             pr_queue: thegn_core::config::PrQueueConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            usage: thegn_core::config::UsageConfig {
                 enabled: true,
                 ..Default::default()
             },

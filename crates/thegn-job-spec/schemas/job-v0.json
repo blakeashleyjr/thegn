@@ -2,39 +2,63 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "JobSpec",
   "type": "object",
-  "required": [
-    "apiVersion",
-    "environment",
-    "kind",
-    "metadata"
-  ],
   "properties": {
     "apiVersion": {
       "$ref": "#/definitions/Version"
     },
-    "artifacts": {
-      "default": [],
-      "type": "array",
-      "items": {
-        "type": "string"
-      }
+    "kind": {
+      "$ref": "#/definitions/Kind"
     },
-    "caches": {
-      "default": [],
-      "type": "array",
-      "items": {
-        "$ref": "#/definitions/Cache"
-      }
+    "metadata": {
+      "$ref": "#/definitions/Metadata"
     },
-    "env": {
-      "default": {},
-      "type": "object",
-      "additionalProperties": {
-        "type": "string"
-      }
+    "runner": {
+      "description": "Explicit owner-selected runner alias. Used only by typed recipes; it is\nindependent of the worktree's interactive placement.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "recipe": {
+      "description": "A small, closed set of build/test operations with fixed argv. A spec\nthat names a recipe carries no command steps and must be dispatched only\nthrough the typed selected-runner route; generic executors must reject\nit.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Recipe"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "source": {
+      "default": {
+        "snapshot": "auto",
+        "exclude": []
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/Source"
+        }
+      ]
     },
     "environment": {
       "$ref": "#/definitions/Environment"
+    },
+    "resources": {
+      "default": {
+        "cpu": null,
+        "memory": null,
+        "shm": null,
+        "disk": null,
+        "arch": "any"
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/Resources"
+        }
+      ]
     },
     "isolation": {
       "anyOf": [
@@ -46,18 +70,12 @@
         }
       ]
     },
-    "kind": {
-      "$ref": "#/definitions/Kind"
-    },
-    "metadata": {
-      "$ref": "#/definitions/Metadata"
-    },
     "placement": {
       "default": {
-        "affinity": [],
         "providers": null,
         "regions": null,
-        "spot": "allowed"
+        "spot": "allowed",
+        "affinity": []
       },
       "allOf": [
         {
@@ -65,32 +83,51 @@
         }
       ]
     },
-    "recipe": {
-      "description": "A small, closed set of build/test operations with fixed argv. A spec that names a recipe carries no command steps and must be dispatched only through the typed selected-runner route; generic executors must reject it.",
-      "default": null,
-      "anyOf": [
-        { "$ref": "#/definitions/Recipe" },
-        { "type": "null" }
-      ]
-    },
-    "resources": {
-      "default": {
-        "arch": "any",
-        "cpu": null,
-        "disk": null,
-        "memory": null,
-        "shm": null
+    "services": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Service"
       },
-      "allOf": [
-        {
-          "$ref": "#/definitions/Resources"
-        }
-      ]
+      "default": []
+    },
+    "caches": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Cache"
+      },
+      "default": []
+    },
+    "env": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {}
+    },
+    "secrets": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Step"
+      },
+      "default": []
+    },
+    "shards": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 1,
+      "default": 1
     },
     "results": {
       "default": {
-        "cargo": false,
-        "junit": null
+        "junit": null,
+        "cargo": false
       },
       "allOf": [
         {
@@ -98,15 +135,22 @@
         }
       ]
     },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
     "retry": {
       "default": {
-        "escalate": null,
+        "onPreempt": {
+          "max": 2
+        },
         "onFailure": {
           "max": 0
         },
-        "onPreempt": {
-          "max": 2
-        }
+        "escalate": null
       },
       "allOf": [
         {
@@ -114,189 +158,23 @@
         }
       ]
     },
-    "runner": {
-      "description": "Explicit owner-selected runner alias. Used only by typed recipes; it is independent of the worktree's interactive placement.",
-      "default": null,
-      "type": ["string", "null"]
-    },
-    "secrets": {
-      "default": [],
-      "type": "array",
-      "items": {
-        "type": "string"
-      }
-    },
-    "services": {
-      "default": [],
-      "type": "array",
-      "items": {
-        "$ref": "#/definitions/Service"
-      }
-    },
-    "shards": {
-      "default": 1,
-      "type": "integer",
-      "format": "uint32",
-      "minimum": 1.0
-    },
-    "source": {
-      "default": {
-        "exclude": [],
-        "snapshot": "auto"
-      },
-      "allOf": [
-        {
-          "$ref": "#/definitions/Source"
-        }
-      ]
-    },
-    "steps": {
-      "default": [],
-      "type": "array",
-      "items": {
-        "$ref": "#/definitions/Step"
-      }
-    },
     "timeout": {
-      "default": "60m",
-      "type": "string"
+      "type": "string",
+      "default": "60m"
     }
   },
   "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "metadata",
+    "environment"
+  ],
   "definitions": {
-    "Affinity": {
+    "Version": {
       "type": "string",
       "enum": [
-        "cache",
-        "latency",
-        "cost"
-      ]
-    },
-    "Arch": {
-      "type": "string",
-      "enum": [
-        "any",
-        "x86_64",
-        "aarch64"
-      ]
-    },
-    "Auto": {
-      "type": "string",
-      "enum": [
-        "auto"
-      ]
-    },
-    "Cache": {
-      "anyOf": [
-        {
-          "type": "object",
-          "required": [
-            "key",
-            "paths"
-          ],
-          "properties": {
-            "key": {
-              "type": "string"
-            },
-            "paths": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
-            "restoreKeys": {
-              "default": [],
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            }
-          },
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "required": [
-            "tool"
-          ],
-          "properties": {
-            "tool": {
-              "$ref": "#/definitions/CacheTool"
-            }
-          },
-          "additionalProperties": false
-        }
-      ]
-    },
-    "CacheTool": {
-      "type": "string",
-      "enum": [
-        "sccache",
-        "nix"
-      ]
-    },
-    "Digest": {
-      "type": "object",
-      "required": [
-        "hash",
-        "sizeBytes"
-      ],
-      "properties": {
-        "hash": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
-        },
-        "sizeBytes": {
-          "type": "integer",
-          "format": "int64",
-          "minimum": 0.0
-        }
-      },
-      "additionalProperties": false
-    },
-    "Environment": {
-      "anyOf": [
-        {
-          "type": "object",
-          "required": [
-            "image"
-          ],
-          "properties": {
-            "image": {
-              "type": "string"
-            }
-          },
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "required": [
-            "nix"
-          ],
-          "properties": {
-            "nix": {
-              "$ref": "#/definitions/NixEnv"
-            }
-          },
-          "additionalProperties": false
-        }
-      ]
-    },
-    "Escalation": {
-      "type": "string",
-      "enum": [
-        "on-demand"
-      ]
-    },
-    "Isolation": {
-      "type": "string",
-      "enum": [
-        "none",
-        "process",
-        "container",
-        "gvisor",
-        "microvm",
-        "dedicated-host"
+        "thegn.dev/jobs/v0"
       ]
     },
     "Kind": {
@@ -307,227 +185,49 @@
     },
     "Metadata": {
       "type": "object",
-      "required": [
-        "name"
-      ],
       "properties": {
-        "labels": {
-          "default": {},
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          }
-        },
         "name": {
           "type": "string",
           "minLength": 1
-        }
-      },
-      "additionalProperties": false
-    },
-    "Never": {
-      "type": "string",
-      "enum": [
-        "never"
-      ]
-    },
-    "NixEnv": {
-      "type": "object",
-      "required": [
-        "flake"
-      ],
-      "properties": {
-        "flake": {
-          "type": "string"
-        }
-      },
-      "additionalProperties": false
-    },
-    "Parsers": {
-      "type": "object",
-      "properties": {
-        "cargo": {
-          "default": false,
-          "type": "boolean"
         },
-        "junit": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "additionalProperties": false
-    },
-    "Placement": {
-      "type": "object",
-      "properties": {
-        "affinity": {
-          "default": [],
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/Affinity"
-          }
-        },
-        "providers": {
-          "description": "Absent means unrestricted within trusted policy. An explicit empty list admits no candidate.",
-          "default": null,
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "type": "string"
-          }
-        },
-        "regions": {
-          "default": null,
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "type": "string"
-          }
-        },
-        "spot": {
-          "default": "allowed",
-          "allOf": [
-            {
-              "$ref": "#/definitions/Spot"
-            }
-          ]
-        }
-      },
-      "additionalProperties": false
-    },
-    "Recipe": {
-      "description": "Build/test commands admitted for explicit project-runner dispatch. These values never contain command text or shell fragments.",
-      "type": "string",
-      "enum": ["cargo-build", "cargo-test"]
-    },
-    "Resources": {
-      "type": "object",
-      "properties": {
-        "arch": {
-          "default": "any",
-          "allOf": [
-            {
-              "$ref": "#/definitions/Arch"
-            }
-          ]
-        },
-        "cpu": {
-          "default": null,
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint32",
-          "minimum": 1.0
-        },
-        "disk": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "memory": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "shm": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "additionalProperties": false
-    },
-    "Retry": {
-      "type": "object",
-      "properties": {
-        "escalate": {
-          "default": null,
-          "anyOf": [
-            {
-              "$ref": "#/definitions/Escalation"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "onFailure": {
-          "default": {
-            "max": 0
-          },
-          "allOf": [
-            {
-              "$ref": "#/definitions/RetryLimit"
-            }
-          ]
-        },
-        "onPreempt": {
-          "default": {
-            "max": 2
-          },
-          "allOf": [
-            {
-              "$ref": "#/definitions/RetryLimit"
-            }
-          ]
-        }
-      },
-      "additionalProperties": false
-    },
-    "RetryLimit": {
-      "anyOf": [
-        {
-          "type": "object",
-          "required": [
-            "max"
-          ],
-          "properties": {
-            "max": {
-              "type": "integer",
-              "format": "uint32",
-              "minimum": 0.0
-            }
-          },
-          "additionalProperties": false
-        },
-        {
-          "$ref": "#/definitions/Never"
-        }
-      ]
-    },
-    "Service": {
-      "type": "object",
-      "required": [
-        "image",
-        "name"
-      ],
-      "properties": {
-        "env": {
-          "default": {},
+        "labels": {
           "type": "object",
           "additionalProperties": {
             "type": "string"
-          }
+          },
+          "default": {}
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ]
+    },
+    "Recipe": {
+      "description": "Build/test commands admitted for explicit project-runner dispatch. These\nvalues never contain command text or shell fragments.",
+      "type": "string",
+      "enum": [
+        "cargo-build",
+        "cargo-test"
+      ]
+    },
+    "Source": {
+      "type": "object",
+      "properties": {
+        "snapshot": {
+          "default": "auto",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Snapshot"
+            }
+          ]
         },
-        "image": {
-          "type": "string"
-        },
-        "name": {
-          "type": "string"
+        "exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "additionalProperties": false
@@ -542,23 +242,172 @@
         }
       ]
     },
-    "Source": {
+    "Auto": {
+      "type": "string",
+      "enum": [
+        "auto"
+      ]
+    },
+    "Digest": {
       "type": "object",
       "properties": {
-        "exclude": {
-          "default": [],
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
         },
-        "snapshot": {
-          "default": "auto",
+        "sizeBytes": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "hash",
+        "sizeBytes"
+      ]
+    },
+    "Environment": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "image": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "image"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "nix": {
+              "$ref": "#/definitions/NixEnv"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "nix"
+          ]
+        }
+      ]
+    },
+    "NixEnv": {
+      "type": "object",
+      "properties": {
+        "flake": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "flake"
+      ]
+    },
+    "Resources": {
+      "type": "object",
+      "properties": {
+        "cpu": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1,
+          "default": null
+        },
+        "memory": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "shm": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "disk": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "arch": {
+          "default": "any",
           "allOf": [
             {
-              "$ref": "#/definitions/Snapshot"
+              "$ref": "#/definitions/Arch"
             }
           ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Arch": {
+      "type": "string",
+      "enum": [
+        "any",
+        "x86_64",
+        "aarch64"
+      ]
+    },
+    "Isolation": {
+      "type": "string",
+      "enum": [
+        "none",
+        "process",
+        "container",
+        "gvisor",
+        "microvm",
+        "dedicated-host"
+      ]
+    },
+    "Placement": {
+      "type": "object",
+      "properties": {
+        "providers": {
+          "description": "Absent means unrestricted within trusted policy. An explicit empty list\nadmits no candidate.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "default": null
+        },
+        "regions": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "default": null
+        },
+        "spot": {
+          "default": "allowed",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Spot"
+            }
+          ]
+        },
+        "affinity": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Affinity"
+          },
+          "default": []
         }
       },
       "additionalProperties": false
@@ -571,12 +420,98 @@
         "forbidden"
       ]
     },
+    "Affinity": {
+      "type": "string",
+      "enum": [
+        "cache",
+        "latency",
+        "cost"
+      ]
+    },
+    "Service": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "image": {
+          "type": "string"
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "image"
+      ]
+    },
+    "Cache": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "paths": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "restoreKeys": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": []
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "key",
+            "paths"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "tool": {
+              "$ref": "#/definitions/CacheTool"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "tool"
+          ]
+        }
+      ]
+    },
+    "CacheTool": {
+      "type": "string",
+      "enum": [
+        "sccache",
+        "nix"
+      ]
+    },
     "Step": {
       "type": "object",
-      "required": [
-        "name"
-      ],
       "properties": {
+        "name": {
+          "type": "string"
+        },
+        "run": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "argv": {
           "type": [
             "array",
@@ -592,15 +527,6 @@
             "null"
           ]
         },
-        "name": {
-          "type": "string"
-        },
-        "run": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "timeout": {
           "type": [
             "string",
@@ -608,12 +534,96 @@
           ]
         }
       },
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ]
+    },
+    "Parsers": {
+      "type": "object",
+      "properties": {
+        "junit": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "cargo": {
+          "type": "boolean",
+          "default": false
+        }
+      },
       "additionalProperties": false
     },
-    "Version": {
+    "Retry": {
+      "type": "object",
+      "properties": {
+        "onPreempt": {
+          "default": {
+            "max": 2
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/RetryLimit"
+            }
+          ]
+        },
+        "onFailure": {
+          "default": {
+            "max": 0
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/RetryLimit"
+            }
+          ]
+        },
+        "escalate": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Escalation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "RetryLimit": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "max": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "max"
+          ]
+        },
+        {
+          "$ref": "#/definitions/Never"
+        }
+      ]
+    },
+    "Never": {
       "type": "string",
       "enum": [
-        "thegn.dev/jobs/v0"
+        "never"
+      ]
+    },
+    "Escalation": {
+      "type": "string",
+      "enum": [
+        "on-demand"
       ]
     }
   }

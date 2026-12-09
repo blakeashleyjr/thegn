@@ -110,6 +110,9 @@ pub(crate) async fn spawn_session(
     };
     // Insert before spawning: actor teardown removes its own entry, so an
     // instantly-exiting child must never race registration and leave a phantom.
+    // Hold the registry lock until both the session and its join receipt exist;
+    // shutdown takes the same lock before snapshotting either collection.
+    let mut actor_tasks = service.actor_tasks.lock().await;
     let mut sessions = service.sessions.lock().await;
     if !service.accepting.load(std::sync::atomic::Ordering::Acquire) {
         drop(sessions);
@@ -143,7 +146,6 @@ pub(crate) async fn spawn_session(
         },
     );
     drop(sessions);
-    let mut actor_tasks = service.actor_tasks.lock().await;
     actor_tasks.retain(|task| !task.is_finished());
     let task = tokio::spawn(actor.run(pane_rx, msg_rx));
     actor_tasks.push(task);
@@ -160,6 +162,12 @@ pub(crate) fn run<'a>(
     spec: ForkSpec,
 ) -> BoxFuture<'a, ControlResult<SessionInfo>> {
     Box::pin(async move {
+        if let Some(agent) = spec.agent.as_deref() {
+            thegn_core::identity::validate_path_identity_name(agent, "agent name", false)
+                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+            thegn_core::identity::validate_path_identity_name(agent.trim(), "agent name", false)
+                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+        }
         let (source, source_tx, source_geometry) = if let Some(harness) = spec.harness.clone() {
             (
                 thegn_core::session_fork::ForkSource::HarnessSession {

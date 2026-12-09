@@ -15,14 +15,13 @@
   gdu,
   coreutils,
   bubblewrap,
-  passt,
   yaziDeps ? [],
   archive,
   src,
   version,
 }: let
   runtimeDeps = [git fzf gum lazygit yazi delta gh gdu coreutils] ++ yaziDeps;
-  sandboxDeps = lib.optionals stdenv.hostPlatform.isLinux [bubblewrap passt];
+  sandboxDeps = lib.optionals stdenv.hostPlatform.isLinux [bubblewrap];
   sandboxArgs =
     lib.optionalString (sandboxDeps != [])
     " --suffix PATH : ${lib.makeBinPath sandboxDeps}";

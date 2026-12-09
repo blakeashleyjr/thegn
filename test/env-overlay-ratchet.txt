@@ -69,8 +69,6 @@
 # Voice is an explicit, structured consent surface. In particular, argv
 # arrays are config-only so a launcher cannot silently redirect microphone
 # audio or transcription through an environment alias.
-# update.check is a user preference for a once-daily network check, not a
-# launcher override that should vary between invocations.
 
 accounts.dir
 accounts.name
@@ -150,6 +148,8 @@ ci.max_runs
 ci.poll_interval_secs
 ci.provider
 ci.ttl_secs
+# clipboard.allow_pane_writes is a local-only safety choice and has no env override.
+clipboard.allow_pane_writes
 clipboard.image_paste
 clipboard.keep_hours
 clipboard.max_image_bytes
@@ -350,6 +350,10 @@ panel.collapse_on_escape
 panel.context_hints
 panel.half_ratio
 panel.layout_hints
+# panel.plain_terminal is a local UI default. The explicit per-cwd preference
+# is persisted by the panel toggle, so inheriting this through the environment
+# would override a user's runtime choice.
+panel.plain_terminal
 panel.sections
 panel.width
 pins.args
@@ -584,7 +588,6 @@ ui.sidebar_terminals_section
 ui.sidebar_wide_ratio
 ui.sidebar_width
 ui.tab_title_from_terminal
-update.check
 usage.allow_network
 usage.crit_percent
 usage.discover_profiles

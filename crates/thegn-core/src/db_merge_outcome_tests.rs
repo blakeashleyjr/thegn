@@ -75,6 +75,39 @@ fn claim_aware_persist_writes_without_claim_columns() {
     assert_eq!(row(&db).status, "landed");
 }
 
+#[test]
+fn persisted_gate_outcome_redacts_error_detail() {
+    let db = Db::open_memory().unwrap();
+    registered(&db);
+    let observed = db.observe_merge_outcome(WORKTREE).unwrap();
+    let sentinel = "merge-outcome-secret-sentinel";
+    let raw = format!(
+        "gate failed TOKEN={sentinel} https://user:{sentinel}@build-host-1.example/path"
+    );
+    let outcome = MergeFinalOutcome {
+        worktree: WORKTREE,
+        branch: "feature",
+        repo_root: REPO,
+        target_branch: "main",
+        location: "",
+        status: MergeFinalStatus::GateError,
+        operation: MergeOutcomeOperation::Land,
+        result_oid: None,
+        conflict_paths: None,
+        error_detail: Some(&raw),
+        isolated: false,
+        provenance: None,
+    };
+
+    assert_eq!(
+        db.persist_merge_outcome(&observed, &outcome).unwrap(),
+        MergeOutcomeWrite::Written
+    );
+    let detail = row(&db).error_detail.expect("gate error detail was saved");
+    assert!(detail.contains("gate failed"), "{detail}");
+    assert!(!detail.contains(sentinel), "{detail}");
+}
+
 fn forbid_queued(db: &Db) {
     db.conn()
         .execute_batch(

@@ -9,6 +9,12 @@
 //!   `/`     Content   — grep-searcher streaming, 20-result batches
 //!   `@`     Git       — branches, commits (recent), stashes, tags
 //!   `#`     Symbols   — pattern grep filtered by language extension
+//!   `:`     Actions   — actions only
+//!   `?`     Help      — help topics only
+//!   `=`     Settings  — settings only
+//!   `^`     PRs / CI  — pull requests and CI only
+//!   `&`     Issues    — issues only
+//!   `|`     Terminal  — terminal output only
 //!
 //! Tab cycles modes. A mode chip appears in the header.
 //!
@@ -22,6 +28,7 @@ use thegn_svc::lsp::CancelToken;
 
 /// Maximum visible rows for async-mode result lists (Files/Content/Git/Symbols).
 const MAX_ASYNC_ITEMS: usize = 8;
+const FILE_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
 
 use termwiz::surface::Surface;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -49,6 +56,18 @@ pub enum PaletteMode {
     Problems,
     /// `%` — discovered tests (item 523).
     Tests,
+    /// `:` — palette actions only.
+    Actions,
+    /// `?` — help topics only.
+    Help,
+    /// `=` — settings only.
+    Settings,
+    /// `^` — pull requests and CI only.
+    PullRequests,
+    /// `&` — issues only.
+    Issues,
+    /// `|` — terminal output only.
+    TerminalOutput,
 }
 
 impl PaletteMode {
@@ -63,6 +82,12 @@ impl PaletteMode {
             Some('!') => (PaletteMode::Tasks, raw[1..].trim_start()),
             Some('$') => (PaletteMode::Problems, raw[1..].trim_start()),
             Some('%') => (PaletteMode::Tests, raw[1..].trim_start()),
+            Some(':') => (PaletteMode::Actions, raw[1..].trim_start()),
+            Some('?') => (PaletteMode::Help, raw[1..].trim_start()),
+            Some('=') => (PaletteMode::Settings, raw[1..].trim_start()),
+            Some('^') => (PaletteMode::PullRequests, raw[1..].trim_start()),
+            Some('&') => (PaletteMode::Issues, raw[1..].trim_start()),
+            Some('|') => (PaletteMode::TerminalOutput, raw[1..].trim_start()),
             _ => (PaletteMode::All, raw),
         }
     }
@@ -78,26 +103,68 @@ impl PaletteMode {
             PaletteMode::Tasks => "!",
             PaletteMode::Problems => "$",
             PaletteMode::Tests => "%",
+            PaletteMode::Actions => ":",
+            PaletteMode::Help => "?",
+            PaletteMode::Settings => "=",
+            PaletteMode::PullRequests => "^",
+            PaletteMode::Issues => "&",
+            PaletteMode::TerminalOutput => "|",
         }
     }
 
-    pub fn chip_label(self) -> &'static str {
+    fn source(self) -> Option<thegn_core::palette_search::Source> {
+        use thegn_core::palette_search::Source;
         match self {
-            PaletteMode::All => " all ",
-            PaletteMode::Worktrees => " worktrees ",
-            PaletteMode::Files => " files ",
-            PaletteMode::Content => " content ",
-            PaletteMode::Git => " git ",
-            PaletteMode::Symbols => " symbols ",
-            PaletteMode::Tasks => " tasks ",
-            PaletteMode::Problems => " problems ",
-            PaletteMode::Tests => " tests ",
+            PaletteMode::Actions => Some(Source::Actions),
+            PaletteMode::Help => Some(Source::Help),
+            PaletteMode::Settings => Some(Source::Settings),
+            PaletteMode::PullRequests => Some(Source::PullRequests),
+            PaletteMode::Issues => Some(Source::Issues),
+            PaletteMode::TerminalOutput => Some(Source::TerminalOutput),
+            _ => None,
+        }
+    }
+
+    pub fn chip_label(self) -> String {
+        match self {
+            PaletteMode::Actions => format!(
+                " {} ",
+                crate::i18n_surface::palette(crate::i18n_surface::PaletteText::ModeActions)
+            ),
+            PaletteMode::Help => format!(
+                " {} ",
+                crate::i18n_surface::palette(crate::i18n_surface::PaletteText::ModeHelp)
+            ),
+            PaletteMode::Settings => format!(
+                " {} ",
+                crate::i18n_surface::palette(crate::i18n_surface::PaletteText::ModeSettings)
+            ),
+            PaletteMode::PullRequests => format!(
+                " {} ",
+                crate::i18n_surface::palette(crate::i18n_surface::PaletteText::ModePullRequests)
+            ),
+            PaletteMode::Issues => format!(
+                " {} ",
+                crate::i18n_surface::palette(crate::i18n_surface::PaletteText::ModeIssues)
+            ),
+            PaletteMode::TerminalOutput => format!(
+                " {} ",
+                crate::i18n_surface::palette(crate::i18n_surface::PaletteText::ModeTerminalOutput)
+            ),
+            PaletteMode::All => " all ".into(),
+            PaletteMode::Worktrees => " worktrees ".into(),
+            PaletteMode::Files => " files ".into(),
+            PaletteMode::Content => " content ".into(),
+            PaletteMode::Git => " git ".into(),
+            PaletteMode::Symbols => " symbols ".into(),
+            PaletteMode::Tasks => " tasks ".into(),
+            PaletteMode::Problems => " problems ".into(),
+            PaletteMode::Tests => " tests ".into(),
         }
     }
 
     /// Whether this mode's results are filled synchronously from in-memory
-    /// state (tasks/tests/problems from panel state, worktrees from the
-    /// palette's own item list) rather than via the async workers.
+    /// state or a palette snapshot rather than via async workers.
     pub fn is_local(self) -> bool {
         matches!(
             self,
@@ -105,13 +172,20 @@ impl PaletteMode {
                 | PaletteMode::Tasks
                 | PaletteMode::Problems
                 | PaletteMode::Tests
+                | PaletteMode::Actions
+                | PaletteMode::Help
+                | PaletteMode::Settings
+                | PaletteMode::PullRequests
+                | PaletteMode::Issues
+                | PaletteMode::TerminalOutput
         )
     }
 
     #[must_use]
     pub fn cycle(self) -> Self {
         match self {
-            PaletteMode::All => PaletteMode::Worktrees,
+            PaletteMode::All => PaletteMode::Actions,
+            PaletteMode::Actions => PaletteMode::Worktrees,
             PaletteMode::Worktrees => PaletteMode::Files,
             PaletteMode::Files => PaletteMode::Content,
             PaletteMode::Content => PaletteMode::Git,
@@ -119,7 +193,12 @@ impl PaletteMode {
             PaletteMode::Symbols => PaletteMode::Tasks,
             PaletteMode::Tasks => PaletteMode::Tests,
             PaletteMode::Tests => PaletteMode::Problems,
-            PaletteMode::Problems => PaletteMode::All,
+            PaletteMode::Problems => PaletteMode::Help,
+            PaletteMode::Help => PaletteMode::Settings,
+            PaletteMode::Settings => PaletteMode::PullRequests,
+            PaletteMode::PullRequests => PaletteMode::Issues,
+            PaletteMode::Issues => PaletteMode::TerminalOutput,
+            PaletteMode::TerminalOutput => PaletteMode::All,
         }
     }
 }
@@ -227,6 +306,10 @@ pub enum AsyncSearchResult {
         sg: u64,
         matches: Vec<FileMatch>,
     },
+    ProviderPartial {
+        sg: u64,
+        source: thegn_core::palette_search::Source,
+    },
     ContentMatches {
         sg: u64,
         matches: Vec<ContentMatch>,
@@ -247,6 +330,7 @@ pub enum AsyncSearchResult {
 #[derive(Default)]
 pub struct AsyncResults {
     pub files: Vec<FileMatch>,
+    pub partial_sources: Vec<thegn_core::palette_search::Source>,
     pub content: Vec<ContentMatch>,
     pub content_done: bool,
     pub git: Vec<GitRefMatch>,
@@ -262,6 +346,7 @@ pub struct AsyncResults {
 impl AsyncResults {
     pub fn clear(&mut self) {
         self.files.clear();
+        self.partial_sources.clear();
         self.content.clear();
         self.content_done = false;
         self.git.clear();
@@ -295,6 +380,7 @@ pub struct PaletteSession {
     pub result_tx: UnboundedSender<AsyncSearchResult>,
     pub search_gen: u64,
     pub(crate) symbol_search: CancelOnDrop,
+    pub(crate) file_search: CancelOnDrop,
     pub searching: bool,
     pub(crate) db_pending: bool,
     pub(crate) db_key: Option<String>,
@@ -304,6 +390,10 @@ pub struct PaletteSession {
     /// until the loop installs it, so without this flag every keystroke typed
     /// during a cold build re-spawns another scan of the same root.
     index_building: bool,
+    /// Absolute deadline captured when the current file query is dispatched.
+    /// Cold index preparation and time spent queued count against this budget.
+    file_deadline: Option<std::time::Instant>,
+    focused_file_root: Option<PathBuf>,
     /// Set by `kick_palette_search` so `drain_results` can pulse the loop after
     /// re-queueing a `FileIndexReady` it can't apply itself (the loop owns
     /// `file_index`). Without a wake the re-queued event would sit in the
@@ -329,11 +419,32 @@ impl Drop for CancelOnDrop {
 
 impl PaletteSession {
     pub fn new(items: Vec<PaletteItem>) -> Self {
+        Self::new_with_ranking(items, false)
+    }
+
+    pub fn new_main(items: Vec<PaletteItem>) -> Self {
+        Self::new_with_ranking(items, true)
+    }
+
+    pub(crate) fn file_index_ready_for_focused_root(&mut self, root: &std::path::Path) -> bool {
+        self.index_building = false;
+        self.focused_file_root.as_deref() == Some(root)
+    }
+
+    pub(crate) fn file_search_deadline(&self) -> Option<std::time::Instant> {
+        self.file_deadline
+    }
+
+    fn new_with_ranking(items: Vec<PaletteItem>, rank_actions: bool) -> Self {
         let (tx, rx) = unbounded_channel();
         PaletteSession {
             raw_query: String::new(),
             mode: PaletteMode::All,
-            palette: crate::palette::Palette::new(items),
+            palette: if rank_actions {
+                crate::palette::Palette::new(items)
+            } else {
+                crate::palette::Palette::new_picker(items)
+            },
             async_results: AsyncResults::default(),
             selected: 0,
             profile_reorder: false,
@@ -342,11 +453,14 @@ impl PaletteSession {
             result_tx: tx,
             search_gen: 0,
             symbol_search: CancelOnDrop(CancelToken::new()),
+            file_search: CancelOnDrop(CancelToken::new()),
             searching: false,
             db_pending: false,
             db_key: None,
             db_generation: 0,
             index_building: false,
+            file_deadline: None,
+            focused_file_root: None,
             waker: None,
         }
     }
@@ -401,9 +515,29 @@ impl PaletteSession {
         self.apply_query()
     }
 
+    pub fn escape_empty_prefix(&mut self) -> Option<(PaletteMode, String)> {
+        (self.mode != PaletteMode::All && self.raw_query == self.mode.prefix())
+            .then(|| self.backspace())
+    }
+
     /// Cycle to the next mode, updating the raw_query prefix.
     pub fn cycle_mode(&mut self) -> (PaletteMode, String) {
-        let next = self.mode.cycle();
+        let next = if self.palette.is_main() {
+            self.mode.cycle()
+        } else {
+            match self.mode {
+                PaletteMode::All => PaletteMode::Worktrees,
+                PaletteMode::Worktrees => PaletteMode::Files,
+                PaletteMode::Files => PaletteMode::Content,
+                PaletteMode::Content => PaletteMode::Git,
+                PaletteMode::Git => PaletteMode::Symbols,
+                PaletteMode::Symbols => PaletteMode::Tasks,
+                PaletteMode::Tasks => PaletteMode::Tests,
+                PaletteMode::Tests => PaletteMode::Problems,
+                PaletteMode::Problems => PaletteMode::All,
+                _ => PaletteMode::All,
+            }
+        };
         // Strip the old prefix and prepend the new one.
         let (_, inner) = PaletteMode::parse(&self.raw_query);
         self.raw_query = format!("{}{}", next.prefix(), inner);
@@ -411,7 +545,12 @@ impl PaletteSession {
     }
 
     fn apply_query(&mut self) -> (PaletteMode, String) {
-        let (mode, inner) = PaletteMode::parse(&self.raw_query);
+        let (parsed_mode, parsed_inner) = PaletteMode::parse(&self.raw_query);
+        let (mode, inner) = if parsed_mode.source().is_some() && !self.palette.is_main() {
+            (PaletteMode::All, self.raw_query.as_str())
+        } else {
+            (parsed_mode, parsed_inner)
+        };
         if mode != self.mode {
             self.mode = mode;
             self.async_results.clear();
@@ -419,6 +558,12 @@ impl PaletteSession {
         self.selected = 0;
         self.scroll_offset = 0;
         self.search_gen += 1;
+        self.async_results.files.clear();
+        self.async_results.partial_sources.retain(|source| {
+            *source != thegn_core::palette_search::Source::Files
+        });
+        self.file_search.0.cancel();
+        self.file_deadline = None;
         // The spinner is only for the async workers. `All` resolves in-place
         // here; the local providers (tasks/tests/problems) resolve synchronously
         // in `kick_palette_search`, which always runs this turn — so neither
@@ -427,12 +572,15 @@ impl PaletteSession {
         if mode == PaletteMode::All {
             self.palette.set_query(inner.to_string());
             self.searching = false;
+        } else if let Some(source) = mode.source() {
+            self.palette.set_source_query(source, inner.to_string());
+            self.searching = false;
         }
         (mode, inner.to_string())
     }
 
     pub fn move_up(&mut self) {
-        if self.mode == PaletteMode::All {
+        if self.mode == PaletteMode::All || self.mode.source().is_some() {
             // Delegate to inner palette so selected_item() stays in sync.
             self.palette.move_up();
             self.selected = self.palette.selected_idx();
@@ -443,7 +591,7 @@ impl PaletteSession {
     }
 
     pub fn move_down(&mut self) {
-        if self.mode == PaletteMode::All {
+        if self.mode == PaletteMode::All || self.mode.source().is_some() {
             // Delegate to inner palette so selected_item() stays in sync.
             self.palette.move_down();
             self.selected = self.palette.selected_idx();
@@ -464,9 +612,15 @@ impl PaletteSession {
         }
     }
 
-    fn visible_count(&self) -> usize {
+    pub(crate) fn visible_count(&self) -> usize {
         match self.mode {
-            PaletteMode::All => self.palette.matches().len(),
+            PaletteMode::All
+            | PaletteMode::Actions
+            | PaletteMode::Help
+            | PaletteMode::Settings
+            | PaletteMode::PullRequests
+            | PaletteMode::Issues
+            | PaletteMode::TerminalOutput => self.palette.matches().len(),
             PaletteMode::Worktrees => self.async_results.worktrees.len(),
             PaletteMode::Files => self.async_results.files.len(),
             PaletteMode::Content => self.async_results.content.len(),
@@ -481,7 +635,13 @@ impl PaletteSession {
     /// The dispatch key for the currently selected item, or `None`.
     pub fn selected_key(&self) -> Option<String> {
         match self.mode {
-            PaletteMode::All => self.palette.selected_item().map(|i| i.key.clone()),
+            PaletteMode::All
+            | PaletteMode::Actions
+            | PaletteMode::Help
+            | PaletteMode::Settings
+            | PaletteMode::PullRequests
+            | PaletteMode::Issues
+            | PaletteMode::TerminalOutput => self.palette.selected_item().map(|i| i.key.clone()),
             PaletteMode::Worktrees => self
                 .async_results
                 .worktrees
@@ -589,6 +749,17 @@ impl PaletteSession {
                 }
                 AsyncSearchResult::FileMatches { sg: g, matches } if g == sg => {
                     self.async_results.files = matches;
+                    self.async_results.partial_sources.retain(|source| {
+                        *source != thegn_core::palette_search::Source::Files
+                    });
+                    self.file_search.0.cancel();
+                    self.searching = false;
+                    dirty = true;
+                }
+                AsyncSearchResult::ProviderPartial { sg: g, source } if g == sg => {
+                    if !self.async_results.partial_sources.contains(&source) {
+                        self.async_results.partial_sources.push(source);
+                    }
                     self.searching = false;
                     dirty = true;
                 }
@@ -635,14 +806,51 @@ impl PaletteSession {
         const COLS: usize = 72;
         const MAX_ITEMS: usize = 8;
         let shown = self.visible_count().min(MAX_ITEMS);
+        let sectioned = self.mode == PaletteMode::All && self.palette.is_main();
+        let all_sections = if sectioned {
+            let matches = self.palette.matches();
+            let sources = [
+                thegn_core::palette_search::Source::Actions,
+                thegn_core::palette_search::Source::Worktrees,
+                thegn_core::palette_search::Source::Files,
+                thegn_core::palette_search::Source::TerminalOutput,
+                thegn_core::palette_search::Source::PullRequests,
+                thegn_core::palette_search::Source::Issues,
+                thegn_core::palette_search::Source::Settings,
+                thegn_core::palette_search::Source::Help,
+            ];
+            sources
+                .into_iter()
+                .filter_map(|source| {
+                    let rows = matches
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .filter(|(_, item)| crate::palette::palette_item_source(item) == source)
+                        .collect::<Vec<_>>();
+                    (!rows.is_empty()).then_some((source, rows))
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         // Two-line modes need 2 rows per item.
         let item_rows = match self.mode {
             PaletteMode::Content | PaletteMode::Symbols => shown * 2,
+            PaletteMode::All if sectioned => shown + all_sections.len(),
+            PaletteMode::Files
+                if self
+                    .async_results
+                    .partial_sources
+                    .contains(&thegn_core::palette_search::Source::Files) =>
+            {
+                (shown + 1).max(2)
+            }
             _ => shown,
         };
         let spec = LayerSpec {
             title: "jump".into(),
-            badge: Some(self.mode.chip_label().into()),
+            badge: Some(self.mode.chip_label()),
             cols: COLS,
             rows: item_rows + 4, // prompt + rule + items + rule + footer
             anchor: Anchor::TopThird,
@@ -705,27 +913,102 @@ impl PaletteSession {
 
         let rows_avail = inner.rows.saturating_sub(4);
         let mut row_y = inner.y + 2;
+        let mut rendered_hit_count = 0usize;
+        let mut all_offset = self.palette.scroll_offset();
+        if sectioned && rows_avail > 0 {
+            let selected = self.palette.selected_idx();
+            loop {
+                let visible_end = selected
+                    .saturating_add(1)
+                    .min(all_offset.saturating_add(MAX_ITEMS));
+                let visible_headers = all_sections
+                    .iter()
+                    .filter(|(_, rows)| {
+                        rows.iter()
+                            .any(|(index, _)| *index >= all_offset && *index < visible_end)
+                    })
+                    .count();
+                let needed_rows = visible_end
+                    .saturating_sub(all_offset)
+                    .saturating_add(visible_headers);
+                if needed_rows <= rows_avail || all_offset >= selected {
+                    break;
+                }
+                all_offset += 1;
+            }
+        }
 
         match self.mode {
-            PaletteMode::All => {
-                // All-mode: inner Palette manages its own scroll_offset and selected.
-                let offset = self.palette.scroll_offset();
-                let all_matches = self.palette.matches();
-                for row in 0..rows_avail {
-                    let match_idx = offset + row;
-                    let Some(item) = all_matches.get(match_idx) else {
+            PaletteMode::All if sectioned => {
+                // Headers are presentation rows only; selection remains indexed
+                // over Palette matches so navigation never lands on a header.
+                let selected_idx = self.palette.selected_idx();
+                let offset = all_offset;
+                'sections: for (source, rows) in &all_sections {
+                    let visible_rows = rows
+                        .iter()
+                        .filter(|(match_idx, _)| *match_idx >= offset)
+                        .collect::<Vec<_>>();
+                    if visible_rows.is_empty() {
+                        continue;
+                    }
+                    if rendered_hit_count >= MAX_ITEMS || row_y + 1 >= inner.y + 2 + rows_avail {
                         break;
-                    };
-                    let selected = match_idx == self.palette.selected_idx();
+                    }
+                    let title = palette_section_label(*source);
+                    let header = seg(Tok::Slot(S::Ghost2), title).bold();
+                    seg::draw_line(
+                        surface,
+                        inner.x,
+                        row_y,
+                        inner.cols,
+                        &Line::segs(vec![sp(1), header]),
+                        panel,
+                    );
+                    row_y += 1;
+                    for (match_idx, item) in visible_rows {
+                        if rendered_hit_count >= MAX_ITEMS || row_y >= inner.y + 2 + rows_avail {
+                            break 'sections;
+                        }
+                        draw_single_line_item(
+                            surface,
+                            inner.x,
+                            row_y,
+                            inner.cols,
+                            &item.label,
+                            *match_idx == selected_idx,
+                        );
+                        row_y += 1;
+                        rendered_hit_count += 1;
+                    }
+                }
+            }
+            PaletteMode::All
+            | PaletteMode::Actions
+            | PaletteMode::Help
+            | PaletteMode::Settings
+            | PaletteMode::PullRequests
+            | PaletteMode::Issues
+            | PaletteMode::TerminalOutput => {
+                let offset = self.palette.scroll_offset();
+                for (row, item) in self
+                    .palette
+                    .matches()
+                    .into_iter()
+                    .enumerate()
+                    .skip(offset)
+                    .take(rows_avail)
+                {
                     draw_single_line_item(
                         surface,
                         inner.x,
                         row_y,
                         inner.cols,
                         &item.label,
-                        selected,
+                        row == self.palette.selected_idx(),
                     );
                     row_y += 1;
+                    rendered_hit_count += 1;
                 }
             }
             PaletteMode::Worktrees => {
@@ -756,13 +1039,17 @@ impl PaletteSession {
             }
             PaletteMode::Files => {
                 let offset = self.scroll_offset;
+                let partial = self
+                    .async_results
+                    .partial_sources
+                    .contains(&thegn_core::palette_search::Source::Files);
                 for (row, m) in self
                     .async_results
                     .files
                     .iter()
                     .enumerate()
                     .skip(offset)
-                    .take(rows_avail)
+                    .take(rows_avail.saturating_sub(if partial { 1 } else { 0 }))
                 {
                     let selected = row == self.selected;
                     draw_single_line_item(surface, inner.x, row_y, inner.cols, &m.path, selected);
@@ -770,6 +1057,20 @@ impl PaletteSession {
                 }
                 if self.async_results.files.is_empty() && !self.searching {
                     let msg = seg(Tok::Slot(S::Ghost2), "No files matched");
+                    seg::draw_line(
+                        surface,
+                        inner.x,
+                        row_y,
+                        inner.cols,
+                        &Line::segs(vec![sp(1), msg]),
+                        panel,
+                    );
+                    if partial {
+                        row_y += 1;
+                    }
+                }
+                if partial {
+                    let msg = seg(Tok::Slot(S::Ghost2), "partial");
                     seg::draw_line(
                         surface,
                         inner.x,
@@ -977,13 +1278,25 @@ impl PaletteSession {
             let fy = inner.y + inner.rows - 2;
             seg::draw_line(surface, inner.x, fy, inner.cols, &rule, panel);
             let total = self.visible_count();
-            let count_str = if total > MAX_ASYNC_ITEMS {
-                let offset = if self.mode == PaletteMode::All {
-                    self.palette.scroll_offset()
+            let count_str = if sectioned {
+                let offset = all_offset;
+                let end = (offset + rendered_hit_count).min(total);
+                if rendered_hit_count == 0 {
+                    if total == 0 {
+                        "0 matches".to_string()
+                    } else {
+                        format!("0/{total}")
+                    }
+                } else {
+                    format!("{}-{}/{}", offset + 1, end, total)
+                }
+            } else if total > MAX_ASYNC_ITEMS {
+                let offset = if self.mode == PaletteMode::All || self.mode.source().is_some() {
+                    all_offset
                 } else {
                     self.scroll_offset
                 };
-                let end = (offset + MAX_ASYNC_ITEMS).min(total);
+                let end = (offset + rendered_hit_count).min(total);
                 format!("{}-{}/{}", offset + 1, end, total)
             } else if self.mode == PaletteMode::Content && !self.async_results.content_done {
                 format!("{total}+ matches")
@@ -1006,6 +1319,32 @@ impl PaletteSession {
             seg::draw_line(surface, inner.x, fy + 1, inner.cols, &footer, panel);
         }
     }
+}
+
+fn palette_section_label(source: thegn_core::palette_search::Source) -> String {
+    let text = match source {
+        thegn_core::palette_search::Source::Actions => {
+            crate::i18n_surface::PaletteText::SectionActions
+        }
+        thegn_core::palette_search::Source::Worktrees => {
+            crate::i18n_surface::PaletteText::SectionWorktrees
+        }
+        thegn_core::palette_search::Source::Files => crate::i18n_surface::PaletteText::SectionFiles,
+        thegn_core::palette_search::Source::TerminalOutput => {
+            crate::i18n_surface::PaletteText::SectionTerminalOutput
+        }
+        thegn_core::palette_search::Source::PullRequests => {
+            crate::i18n_surface::PaletteText::SectionPullRequests
+        }
+        thegn_core::palette_search::Source::Issues => {
+            crate::i18n_surface::PaletteText::SectionIssues
+        }
+        thegn_core::palette_search::Source::Settings => {
+            crate::i18n_surface::PaletteText::SectionSettings
+        }
+        thegn_core::palette_search::Source::Help => crate::i18n_surface::PaletteText::SectionHelp,
+    };
+    crate::i18n_surface::palette(text)
 }
 
 fn draw_single_line_item(
@@ -1071,24 +1410,134 @@ pub fn spawn_file_index_build(
     });
 }
 
-pub fn spawn_file_search(
-    root: PathBuf,
-    query: String,
-    sg: u64,
-    max_results: usize,
-    tx: UnboundedSender<AsyncSearchResult>,
+pub(crate) fn spawn_file_search_cancellable(
+    job: FileSearchJob,
     waker: termwiz::terminal::TerminalWaker,
 ) {
-    tokio::task::spawn_blocking(move || {
-        let matches = crate::fff_backend::file_search(&root, &query, max_results)
-            .into_iter()
-            .map(|hit| FileMatch {
-                path: hit.path.into(),
-                score: hit.score,
+    spawn_file_search_with(
+        job,
+        move || {
+            let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+        },
+        |root, query, max| {
+            crate::fff_backend::file_search(&root, &query, max)
+                .into_iter()
+                .map(|hit| FileMatch {
+                    path: hit.path.into(),
+                    score: hit.score,
+                })
+                .collect()
+        },
+    );
+}
+
+fn spawn_file_deadline<W>(
+    deadline: std::time::Instant,
+    sg: u64,
+    tx: UnboundedSender<AsyncSearchResult>,
+    wake: W,
+    cancel: CancelToken,
+) where
+    W: Fn() + Send + 'static,
+{
+    tokio::spawn(async move {
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        if cancel
+            .on_cancel(move || {
+                // Best effort: the receiver may already have completed.
+                let _ = cancel_tx.send(());
             })
-            .collect();
-        let _ = tx.send(AsyncSearchResult::FileMatches { sg, matches }); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
-        let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+            .is_err()
+        {
+            return;
+        }
+        tokio::select! {
+            () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                cancel.cancel();
+                let _ = tx.send(AsyncSearchResult::ProviderPartial {
+                    sg,
+                    source: thegn_core::palette_search::Source::Files,
+                });
+                wake();
+            }
+            _ = cancel_rx => {}
+        }
+    });
+}
+
+pub(crate) struct FileSearchJob {
+    pub(crate) root: PathBuf,
+    pub(crate) query: String,
+    pub(crate) sg: u64,
+    pub(crate) max_results: usize,
+    pub(crate) tx: UnboundedSender<AsyncSearchResult>,
+    pub(crate) cancel: CancelToken,
+    pub(crate) deadline: std::time::Instant,
+}
+
+fn spawn_file_search_with<F, W>(job: FileSearchJob, wake: W, search: F)
+where
+    F: FnOnce(PathBuf, String, usize) -> Vec<FileMatch> + Send + 'static,
+    W: Fn() + Send + 'static,
+{
+    spawn_file_search_with_wake(job, wake, search);
+}
+
+fn spawn_file_search_with_wake<F, W>(job: FileSearchJob, wake: W, search: F)
+where
+    F: FnOnce(PathBuf, String, usize) -> Vec<FileMatch> + Send + 'static,
+    W: Fn() + Send + 'static,
+{
+    let FileSearchJob {
+        root,
+        query,
+        sg,
+        max_results,
+        tx,
+        cancel,
+        deadline,
+    } = job;
+    let worker_cancel = cancel.clone();
+    let worker = tokio::task::spawn_blocking(move || {
+        if worker_cancel.is_cancelled() {
+            return None;
+        }
+        let matches = search(root, query, max_results);
+        (!worker_cancel.is_cancelled()).then_some(matches)
+    });
+    tokio::spawn(async move {
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        if cancel
+            .on_cancel(move || {
+                // Best effort: the receiver may already have completed.
+                let _ = cancel_tx.send(());
+            })
+            .is_err()
+        {
+            return;
+        }
+        let completed = tokio::select! {
+            result = tokio::time::timeout(
+                deadline.saturating_duration_since(std::time::Instant::now()),
+                worker,
+            ) => Some(result),
+            _ = cancel_rx => None,
+        };
+        let Some(completed) = completed else {
+            return;
+        };
+        let result = match completed {
+            Ok(Ok(Some(matches))) => AsyncSearchResult::FileMatches { sg, matches },
+            _ => {
+                cancel.cancel();
+                AsyncSearchResult::ProviderPartial {
+                    sg,
+                    source: thegn_core::palette_search::Source::Files,
+                }
+            }
+        };
+        let _ = tx.send(result); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+        wake();
     });
 }
 
@@ -1499,10 +1948,9 @@ fn test_state_str(s: &crate::panel::TestState) -> &'static str {
 }
 
 /// Dispatch a search query to the right provider based on the current palette
-/// mode. All-mode is synchronous (nucleo on pre-built items); the local
-/// providers (worktrees/tasks/problems/tests) fill synchronously from
-/// in-memory state; the rest spawn a `spawn_blocking` worker and wake the loop
-/// on completion. (Extracted from `run.rs` — god-file ratchet.)
+/// mode. Local tasks/problems/tests remain synchronous; All, worktrees and
+/// other providers dispatch bounded workers that wake the loop on completion.
+/// (Extracted from `run.rs` — god-file ratchet.)
 #[allow(clippy::too_many_arguments)]
 pub fn kick_palette_search(
     session: &mut PaletteSession,
@@ -1530,10 +1978,21 @@ pub fn kick_palette_search(
     if mode != PaletteMode::Symbols {
         session.symbol_search.0.cancel();
     }
+    if mode != PaletteMode::Files {
+        session.file_search.0.cancel();
+    }
 
     match mode {
         PaletteMode::All => {
             // Already updated synchronously in apply_query; nothing to do.
+        }
+        PaletteMode::Actions
+        | PaletteMode::Help
+        | PaletteMode::Settings
+        | PaletteMode::PullRequests
+        | PaletteMode::Issues
+        | PaletteMode::TerminalOutput => {
+            // These modes filter the main palette's in-memory source snapshot.
         }
         // The frecency opener: filled synchronously from the palette's own
         // frecency-ordered item list — no I/O, no worker.
@@ -1544,11 +2003,39 @@ pub fn kick_palette_search(
             if query.is_empty() {
                 return;
             }
+            let deadline = std::time::Instant::now() + FILE_SEARCH_TIMEOUT;
+            session.file_deadline = Some(deadline);
+            session.focused_file_root = Some(worktree_root.clone());
+            let cancel = session.file_search.replace();
+            let deadline_waker = waker.clone();
+            spawn_file_deadline(
+                deadline,
+                sg,
+                tx.clone(),
+                move || {
+                    let _ = deadline_waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+                },
+                cancel.clone(),
+            );
+            session.async_results.partial_sources.retain(|source| {
+                *source != thegn_core::palette_search::Source::Files
+            });
             match file_index {
                 Some(_idx) => {
                     // The path snapshot is ready; file_search rebuilds if its
                     // cache does not contain the current root.
-                    spawn_file_search(worktree_root, query, sg, max_file, tx, waker.clone());
+                    spawn_file_search_cancellable(
+                        FileSearchJob {
+                            root: worktree_root,
+                            query,
+                            sg,
+                            max_results: max_file,
+                            tx,
+                            cancel,
+                            deadline,
+                        },
+                        waker.clone(),
+                    );
                 }
                 None if session.index_building => {
                     // A build is already in flight; the FileIndexReady handler
@@ -1706,24 +2193,128 @@ mod tests {
     }
 
     #[test]
+    fn mode_parse_table_covers_all_prefixes_and_literal_leading_text() {
+        let cases = [
+            ("~value", PaletteMode::Worktrees, "value"),
+            (">value", PaletteMode::Files, "value"),
+            ("/ value", PaletteMode::Content, "value"),
+            ("@value", PaletteMode::Git, "value"),
+            ("#value", PaletteMode::Symbols, "value"),
+            ("!value", PaletteMode::Tasks, "value"),
+            ("$value", PaletteMode::Problems, "value"),
+            ("%value", PaletteMode::Tests, "value"),
+            (":value", PaletteMode::Actions, "value"),
+            ("?value", PaletteMode::Help, "value"),
+            ("=value", PaletteMode::Settings, "value"),
+            ("^value", PaletteMode::PullRequests, "value"),
+            ("&value", PaletteMode::Issues, "value"),
+            ("|value", PaletteMode::TerminalOutput, "value"),
+        ];
+        for (raw, expected_mode, expected_query) in cases {
+            assert_eq!(
+                PaletteMode::parse(raw),
+                (expected_mode, expected_query),
+                "{raw}"
+            );
+            assert_eq!(
+                PaletteMode::parse(&format!("{}{}", expected_mode.prefix(), expected_query)).0,
+                expected_mode
+            );
+        }
+        assert_eq!(PaletteMode::parse(" :value"), (PaletteMode::All, " :value"));
+        assert_eq!(PaletteMode::parse("*value"), (PaletteMode::All, "*value"));
+    }
+
+    #[test]
+    fn every_palette_mode_prefix_is_documented_ratchet() {
+        let docs = include_str!("../../../docs/help/command-palette.md");
+        let (_, body) =
+            thegn_core::help::frontmatter::parse(docs).expect("valid help frontmatter");
+        let blocks = thegn_core::help::markdown::parse(body);
+        let rows = blocks
+            .iter()
+            .find_map(|block| match block {
+                thegn_core::help::Block::Table { rows, .. } => Some(rows),
+                _ => None,
+            })
+            .expect("prefix table parses as embedded help Markdown");
+        let modes = [
+            PaletteMode::All,
+            PaletteMode::Actions,
+            PaletteMode::Worktrees,
+            PaletteMode::Files,
+            PaletteMode::Content,
+            PaletteMode::Git,
+            PaletteMode::Symbols,
+            PaletteMode::Tasks,
+            PaletteMode::Problems,
+            PaletteMode::Tests,
+            PaletteMode::Help,
+            PaletteMode::Settings,
+            PaletteMode::PullRequests,
+            PaletteMode::Issues,
+            PaletteMode::TerminalOutput,
+        ];
+        for mode in modes {
+            let expected_prefix = match mode {
+                PaletteMode::All => "",
+                PaletteMode::Actions => ":",
+                PaletteMode::Worktrees => "~",
+                PaletteMode::Files => ">",
+                PaletteMode::Content => "/",
+                PaletteMode::Git => "@",
+                PaletteMode::Symbols => "#",
+                PaletteMode::Tasks => "!",
+                PaletteMode::Problems => "$",
+                PaletteMode::Tests => "%",
+                PaletteMode::Help => "?",
+                PaletteMode::Settings => "=",
+                PaletteMode::PullRequests => "^",
+                PaletteMode::Issues => "&",
+                PaletteMode::TerminalOutput => "|",
+            };
+            let prefix = mode.prefix();
+            assert_eq!(prefix, expected_prefix, "update this ratchet for {mode:?}");
+            let expected_cell = if prefix.is_empty() {
+                thegn_core::help::Inline::Italic("(none)".to_string())
+            } else {
+                thegn_core::help::Inline::Code(prefix.to_string())
+            };
+            let documented = rows.iter().any(|row| {
+                row.first()
+                    .is_some_and(|cell| cell.as_slice() == std::slice::from_ref(&expected_cell))
+            });
+            assert!(
+                documented,
+                "palette prefix {prefix:?} for {mode:?} is missing from command-palette.md"
+            );
+        }
+    }
+
+    #[test]
     fn mode_cycle() {
-        // The frecency opener sits right after All.
-        assert_eq!(PaletteMode::All.cycle(), PaletteMode::Worktrees);
+        // Actions follow All, then the frecency worktree opener.
+        assert_eq!(PaletteMode::All.cycle(), PaletteMode::Actions);
+        assert_eq!(PaletteMode::Actions.cycle(), PaletteMode::Worktrees);
         assert_eq!(PaletteMode::Worktrees.cycle(), PaletteMode::Files);
         // Symbols leads into the local providers before wrapping to All.
         assert_eq!(PaletteMode::Symbols.cycle(), PaletteMode::Tasks);
         assert_eq!(PaletteMode::Tasks.cycle(), PaletteMode::Tests);
         assert_eq!(PaletteMode::Tests.cycle(), PaletteMode::Problems);
-        assert_eq!(PaletteMode::Problems.cycle(), PaletteMode::All);
+        assert_eq!(PaletteMode::Problems.cycle(), PaletteMode::Help);
+        assert_eq!(PaletteMode::TerminalOutput.cycle(), PaletteMode::All);
         // The full cycle visits every mode exactly once and returns home.
         let mut seen = vec![PaletteMode::All];
         let mut m = PaletteMode::All;
-        for _ in 0..9 {
+        for _ in 0..15 {
             m = m.cycle();
             seen.push(m);
         }
         assert_eq!(seen.first(), seen.last());
-        assert_eq!(seen.len(), 10, "9 modes + wrap");
+        assert_eq!(seen.len(), 16, "15 modes + wrap");
+        for (index, mode) in seen[..15].iter().enumerate() {
+            assert!(!seen[..index].contains(mode), "duplicate mode {mode:?}");
+        }
     }
 
     #[test]
@@ -1842,8 +2433,49 @@ mod tests {
     }
 
     #[test]
+    fn escape_and_backspace_on_prefix_only_restore_all_before_dismissal() {
+        let mut session = PaletteSession::new_main(vec![crate::palette::PaletteItem::new(
+            "new-pane", "New pane",
+        )]);
+        session.push_char('?');
+        assert_eq!(
+            session.escape_empty_prefix(),
+            Some((PaletteMode::All, String::new()))
+        );
+        assert_eq!(session.mode, PaletteMode::All);
+
+        session.push_char(':');
+        assert_eq!(session.backspace(), (PaletteMode::All, String::new()));
+        assert_eq!(session.mode, PaletteMode::All);
+        assert_eq!(session.escape_empty_prefix(), None);
+    }
+
+    #[test]
+    fn source_prefix_lifts_all_mode_section_cap() {
+        let items = (0..7)
+            .map(|index| {
+                crate::palette::PaletteItem::new(format!("action-{index}"), "Needle action")
+            })
+            .collect();
+        let mut session = PaletteSession::new_main(items);
+        for ch in "needle".chars() {
+            session.push_char(ch);
+        }
+        assert_eq!(session.visible_count(), 6);
+        session.raw_query.insert(0, ':');
+        session.apply_query();
+        assert_eq!(session.mode, PaletteMode::Actions);
+        assert_eq!(session.visible_count(), 7);
+        session.move_down();
+        assert_eq!(session.selected_key().as_deref(), Some("action-1"));
+    }
+
+    #[test]
     fn palette_session_cycle_mode_updates_prefix() {
-        let mut s = PaletteSession::new(vec![]);
+        let mut s = PaletteSession::new_main(vec![]);
+        let (mode, _) = s.cycle_mode();
+        assert_eq!(mode, PaletteMode::Actions);
+        assert!(s.raw_query.starts_with(':'));
         let (mode, _) = s.cycle_mode();
         assert_eq!(mode, PaletteMode::Worktrees);
         assert!(s.raw_query.starts_with('~'));
@@ -1954,6 +2586,134 @@ mod tests {
     }
 
     #[test]
+    fn drain_discards_stale_provider_timeout_and_marks_current_timeout_partial() {
+        let mut session = PaletteSession::new(vec![]);
+        session.search_gen = 2;
+        session.searching = true;
+        session
+            .result_tx
+            .send(AsyncSearchResult::ProviderPartial {
+                sg: 1,
+                source: thegn_core::palette_search::Source::Files,
+            })
+            .unwrap();
+        assert!(!session.drain_results());
+        assert!(session.async_results.partial_sources.is_empty());
+        session
+            .result_tx
+            .send(AsyncSearchResult::ProviderPartial {
+                sg: 2,
+                source: thegn_core::palette_search::Source::Files,
+            })
+            .unwrap();
+        assert!(session.drain_results());
+        assert_eq!(
+            session.async_results.partial_sources,
+            vec![thegn_core::palette_search::Source::Files]
+        );
+        assert!(!session.searching);
+    }
+
+    #[test]
+    fn editing_a_file_query_clears_previous_rows_and_partial_state() {
+        let mut session = PaletteSession::new(vec![]);
+        session.mode = PaletteMode::Files;
+        session.raw_query = ">previous".into();
+        let old_generation = session.search_gen;
+        session
+            .result_tx
+            .send(AsyncSearchResult::FileMatches {
+                sg: old_generation,
+                matches: vec![FileMatch {
+                    path: "src/previous.rs".into(),
+                    score: 1,
+                }],
+            })
+            .unwrap();
+        assert!(session.drain_results());
+        assert_eq!(session.async_results.files.len(), 1);
+        session.push_char('x');
+        assert!(session.async_results.files.is_empty());
+        assert!(session.async_results.partial_sources.is_empty());
+        session
+            .result_tx
+            .send(AsyncSearchResult::ProviderPartial {
+                sg: session.search_gen,
+                source: thegn_core::palette_search::Source::Files,
+            })
+            .unwrap();
+        assert!(session.drain_results());
+        assert!(session.async_results.files.is_empty());
+        assert_eq!(
+            session.async_results.partial_sources,
+            vec![thegn_core::palette_search::Source::Files]
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_file_index_budget_expires_before_index_readiness() {
+        let (tx, mut rx) = unbounded_channel();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(10);
+        spawn_file_deadline(
+            deadline,
+            7,
+            tx,
+            || {},
+            CancelToken::new(),
+        );
+        let result = tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
+            .await
+            .expect("cold index deadline should expire")
+            .expect("provider result channel stays open");
+        assert!(matches!(
+            result,
+            AsyncSearchResult::ProviderPartial {
+                sg: 7,
+                source: thegn_core::palette_search::Source::Files,
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn slow_file_provider_does_not_delay_action_rows_and_times_out_partial() {
+        let session = PaletteSession::new_main(vec![crate::palette::PaletteItem::new(
+            "new-pane", "New pane",
+        )]);
+        let (tx, mut rx) = unbounded_channel();
+        let started = std::time::Instant::now();
+        spawn_file_search_with_wake(
+            FileSearchJob {
+                root: PathBuf::from("/repo"),
+                query: "needle".into(),
+                sg: 0,
+                max_results: 8,
+                tx,
+                cancel: CancelToken::new(),
+                deadline: std::time::Instant::now() + FILE_SEARCH_TIMEOUT,
+            },
+            || {},
+            |_root, _query, _max| {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                Vec::new()
+            },
+        );
+
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        assert_eq!(session.visible_count(), 1, "the action row is ready immediately");
+        let result = tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv())
+            .await
+            .expect("provider timeout should arrive")
+            .expect("provider result channel stays open");
+        assert!(matches!(
+            result,
+            AsyncSearchResult::ProviderPartial {
+                source: thegn_core::palette_search::Source::Files,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn cold_index_build_spawns_once_across_keystrokes() {
         // Regression: with a cold picker (`file_index == None`), each keystroke
         // used to spawn another full worktree scan. The in-flight guard must let
@@ -1985,6 +2745,20 @@ mod tests {
     }
 
     #[test]
+    fn a_file_index_for_an_old_root_does_not_restart_the_focused_query() {
+        let mut session = PaletteSession::new(vec![]);
+        session.focused_file_root = Some(PathBuf::from("/repo/focused"));
+        session.index_building = true;
+
+        assert!(!session.file_index_ready_for_focused_root(std::path::Path::new("/repo/old")));
+        assert!(
+            !session.index_building,
+            "an old-root completion must release the single-build guard"
+        );
+        assert!(session.file_index_ready_for_focused_root(std::path::Path::new("/repo/focused")));
+    }
+
+    #[test]
     fn render_does_not_panic_on_small_surface() {
         let mut s = PaletteSession::new(vec![]);
         s.push_char('>');
@@ -1999,6 +2773,152 @@ mod tests {
             },
         );
         // no panic = pass
+    }
+
+    #[test]
+    fn all_mode_renders_only_hit_sections_in_source_order() {
+        let session = PaletteSession::new_main(vec![
+            crate::palette::PaletteItem::new("issue:THE-1", "THE-1 Fix palette"),
+            crate::palette::PaletteItem::new("open-file:src/main.rs:1", "📄 src/main.rs"),
+            crate::palette::PaletteItem::new("repo:/repo", "✦ repo"),
+            crate::palette::PaletteItem::new("new-pane", "New pane"),
+        ]);
+        let mut surface = Surface::new(90, 30);
+        session.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 90,
+                rows: 30,
+            },
+        );
+
+        let text = surface.screen_chars_to_string();
+        let actions = text.find("Actions").expect("actions section rendered");
+        let worktrees = text
+            .find("Worktrees and tabs")
+            .expect("worktrees section rendered");
+        let files = text.find("Files").expect("files section rendered");
+        let issues = text.find("Issues").expect("issues section rendered");
+        assert!(
+            actions < worktrees && worktrees < files && files < issues,
+            "{text}"
+        );
+        assert!(
+            !text.contains("Terminal output"),
+            "empty sections are omitted: {text}"
+        );
+        assert!(
+            !text.contains("Settings"),
+            "empty sections are omitted: {text}"
+        );
+        assert!(!text.contains("Help"), "empty sections are omitted: {text}");
+    }
+
+    #[test]
+    fn all_mode_scrolls_hits_across_sections_without_orphan_headers() {
+        let mut items = (0..6)
+            .map(|index| {
+                crate::palette::PaletteItem::new(
+                    format!("action-{index}"),
+                    format!("Action {index}"),
+                )
+            })
+            .collect::<Vec<_>>();
+        items.extend((0..4).map(|index| {
+            crate::palette::PaletteItem::new(
+                format!("tab:worktree-{index}"),
+                format!("Worktree {index}"),
+            )
+        }));
+        items.extend((0..4).map(|index| {
+            crate::palette::PaletteItem::new(
+                format!("open-file:file-{index}:1"),
+                format!("File {index}"),
+            )
+        }));
+        let mut session = PaletteSession::new_main(items);
+        for _ in 0..8 {
+            session.move_down();
+        }
+        assert_eq!(session.selected_key().as_deref(), Some("tab:worktree-2"));
+        let mut surface = Surface::new(90, 30);
+        session.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 90,
+                rows: 30,
+            },
+        );
+        let text = surface.screen_chars_to_string();
+        assert!(
+            text.contains("Worktree 2"),
+            "selected row is in the viewport: {text}"
+        );
+
+        for _ in 0..5 {
+            session.move_down();
+        }
+        assert_eq!(
+            session.selected_key().as_deref(),
+            Some("open-file:file-3:1")
+        );
+        let mut surface = Surface::new(90, 30);
+        session.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 90,
+                rows: 30,
+            },
+        );
+        let text = surface.screen_chars_to_string();
+        assert!(
+            text.contains("File 3"),
+            "selected dispatch row is rendered: {text}"
+        );
+        assert!(
+            !text.contains("Actions"),
+            "fully scrolled sections have no orphan header: {text}"
+        );
+    }
+
+    #[test]
+    fn dedicated_picker_keeps_mixed_source_draw_and_selection_order() {
+        let mut session = PaletteSession::new(vec![
+            crate::palette::PaletteItem::new("profile:first", "First profile"),
+            crate::palette::PaletteItem::new("tab:second", "Second worktree"),
+            crate::palette::PaletteItem::new("open-file:third.rs:1", "Third file"),
+        ]);
+        assert_eq!(session.selected_key().as_deref(), Some("profile:first"));
+        session.move_down();
+        assert_eq!(session.selected_key().as_deref(), Some("tab:second"));
+        let mut surface = Surface::new(90, 24);
+        session.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 90,
+                rows: 24,
+            },
+        );
+        let text = surface.screen_chars_to_string();
+        let first = text
+            .find("First profile")
+            .expect("first picker row rendered");
+        let second = text
+            .find("Second worktree")
+            .expect("second picker row rendered");
+        let third = text.find("Third file").expect("third picker row rendered");
+        assert!(
+            first < second && second < third,
+            "picker keeps its original order: {text}"
+        );
     }
 
     #[test]
@@ -2024,6 +2944,63 @@ mod tests {
         assert_eq!(session.palette.query(), "a");
         assert_eq!(session.palette.selected_item().unwrap().key, selected);
         assert!(!session.db_pending);
+    }
+
+    #[test]
+    fn late_main_palette_source_keeps_selected_row_and_visible_position() {
+        let mut items = (0..5)
+            .map(|index| {
+                crate::palette::PaletteItem::new(
+                    format!("action-{index}"),
+                    format!("Action {index}"),
+                )
+            })
+            .collect::<Vec<_>>();
+        items.extend((0..4).map(|index| {
+            crate::palette::PaletteItem::new(
+                format!("tab:worktree-{index}"),
+                format!("Worktree {index}"),
+            )
+        }));
+        items.extend((0..4).map(|index| {
+            crate::palette::PaletteItem::new(
+                format!("open-file:file-{index}:1"),
+                format!("File {index}"),
+            )
+        }));
+        items.push(crate::palette::PaletteItem::new(
+            "issue:selected",
+            "Selected issue",
+        ));
+        let mut session = PaletteSession::new_main(items.clone());
+        for _ in 0..13 {
+            session.move_down();
+        }
+        let selected_key = session.selected_key();
+        let visible_row = session.palette.selected_idx() - session.palette.scroll_offset();
+        session.mark_db_pending("main".into(), 2);
+        items.push(crate::palette::PaletteItem::new(
+            "late-action",
+            "Late action",
+        ));
+        assert!(session.apply_db_items("main", 2, items));
+        assert_eq!(session.selected_key(), selected_key);
+        assert_eq!(
+            session.palette.selected_idx() - session.palette.scroll_offset(),
+            visible_row
+        );
+    }
+
+    #[test]
+    fn dedicated_picker_keeps_legacy_fuzzy_order_for_equal_rows() {
+        let mut session = PaletteSession::new(vec![
+            crate::palette::PaletteItem::new("tab:first", "New pane"),
+            crate::palette::PaletteItem::new("new-pane", "New pane"),
+        ]);
+        for ch in "new pane".chars() {
+            session.push_char(ch);
+        }
+        assert_eq!(session.selected_key().as_deref(), Some("tab:first"));
     }
 
     #[test]

@@ -17,6 +17,10 @@ flow or replace useful cached state with fabricated zeros and empty lists.
 - Shared branch and panel header caches adopt only successful observations;
   failed reads retain last-known values and show a dim stale or unavailable
   marker.
+- Last-known panel caches are bounded by worktree count and per-worktree row
+  count, use per-entry eviction under rotation, and are evicted synchronously
+  when a worktree closes. Registry pruning remains the fallback for external
+  removals.
 
 ## Impact
 

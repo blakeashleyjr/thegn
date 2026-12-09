@@ -434,6 +434,10 @@ impl AgentRunVerdict {
             Self::Exited(_) | Self::Interrupted(_) => None,
         }
     }
+
+    fn is_infrastructure(&self) -> bool {
+        matches!(self, Self::Interrupted(_) | Self::NotStarted(_))
+    }
 }
 
 /// Give each queue agent a thegn-owned OCI name derived from its full worktree
@@ -580,7 +584,7 @@ fn strip_credential_mounts(
 /// Provision a resolved dispatch target before a queue can claim its work.
 /// VPN attachment is not yet supported for queued agents, so a requested VPN
 /// fails closed instead of entering a sandbox without its required network.
-fn provision_dispatch(
+pub(crate) fn provision_dispatch(
     dispatch: AgentDispatch,
     provision: &dyn Fn(&thegn_core::sandbox::SandboxSpec) -> Result<Option<String>, String>,
 ) -> AgentDispatch {
@@ -616,6 +620,25 @@ fn provision_dispatch(
         (Some(warning), None) => AgentDispatch::RunDegraded(Some(spec), warning),
         (None, Some(warning)) => AgentDispatch::RunDegraded(Some(spec), warning),
         (None, None) => AgentDispatch::Run(Some(spec)),
+    }
+}
+
+/// Apply a resolver-specific refusal after floor admission but before a
+/// dispatch can provision its sandbox or run a preflight.
+pub(crate) fn check_dispatch_before_provision(
+    dispatch: AgentDispatch,
+    check: impl FnOnce(&thegn_core::sandbox::SandboxSpec) -> Option<String>,
+) -> AgentDispatch {
+    match dispatch {
+        AgentDispatch::Run(Some(spec)) => match check(&spec) {
+            Some(reason) => AgentDispatch::InfraHold(reason),
+            None => AgentDispatch::Run(Some(spec)),
+        },
+        AgentDispatch::RunDegraded(Some(spec), warning) => match check(&spec) {
+            Some(reason) => AgentDispatch::InfraHold(reason),
+            None => AgentDispatch::RunDegraded(Some(spec), warning),
+        },
+        other => other,
     }
 }
 
@@ -713,14 +736,19 @@ pub(crate) fn agent_floor_gate(
     floor: thegn_core::config::IsolationFloor,
     on_miss: thegn_core::config::OnFloorMiss,
 ) -> AgentDispatch {
-    agent_floor_gate_with_profile(
-        full,
-        worktree,
-        sandbox_on,
-        floor,
-        on_miss,
-        Some(thegn_core::config::SandboxProfile::Sealed),
-    )
+    if !sandbox_on {
+        return agent_floor_gate_with_profile(
+            full,
+            worktree,
+            false,
+            floor,
+            on_miss,
+            Some(thegn_core::config::SandboxProfile::Sealed),
+        );
+    }
+    let effective = effective_queue_fixer_sandbox(full, worktree)
+        .map(|sandbox| require_sandbox_profile(sandbox, Some(thegn_core::config::SandboxProfile::Sealed)));
+    agent_floor_gate_with_effective_check(full, worktree, floor, on_miss, effective, |_| None)
 }
 
 /// Resolve a queued agent sandbox while requiring a particular profile. Used
@@ -734,6 +762,29 @@ pub(crate) fn agent_floor_gate_with_profile(
     on_miss: thegn_core::config::OnFloorMiss,
     required_profile: Option<thegn_core::config::SandboxProfile>,
 ) -> AgentDispatch {
+    agent_floor_gate_with_profile_check(
+        full,
+        worktree,
+        sandbox_on,
+        floor,
+        on_miss,
+        required_profile,
+        |_| None,
+    )
+}
+
+/// Resolve a queued sandbox and run `check` after its isolation floor passes,
+/// but before provisioning or preflight. Merge gates use this to reject
+/// backends they cannot safely use before those backends can create resources.
+pub(crate) fn agent_floor_gate_with_profile_check(
+    full: &thegn_core::config::Config,
+    worktree: &str,
+    sandbox_on: bool,
+    floor: thegn_core::config::IsolationFloor,
+    on_miss: thegn_core::config::OnFloorMiss,
+    required_profile: Option<thegn_core::config::SandboxProfile>,
+    check: impl FnOnce(&thegn_core::sandbox::SandboxSpec) -> Option<String>,
+) -> AgentDispatch {
     if !sandbox_on {
         let (effective, profile_known) = match effective_uncontained_agent_sandbox(full, worktree) {
             Ok(effective) => effective,
@@ -743,7 +794,7 @@ pub(crate) fn agent_floor_gate_with_profile(
     }
     let effective = effective_agent_sandbox(full, worktree)
         .map(|effective| require_sandbox_profile(effective, required_profile));
-    agent_floor_gate_with_effective(full, worktree, floor, on_miss, effective)
+    agent_floor_gate_with_effective_check(full, worktree, floor, on_miss, effective, check)
 }
 
 fn require_sandbox_profile(
@@ -895,12 +946,51 @@ fn effective_agent_sandbox_at(
     Ok(env.sandbox)
 }
 
+/// Resolve the queue fixer's sandbox. The Git write exception is applied only
+/// to this dispatch path; panes and sealed gates retain the configured policy.
+fn effective_queue_fixer_sandbox(
+    full: &thegn_core::config::Config,
+    worktree: &str,
+) -> Result<thegn_core::config::SandboxConfig, String> {
+    let worktree_path = std::path::Path::new(worktree);
+    let repo_root = crate::merge_ops::repo_root_of(worktree_path)
+        .ok_or_else(|| format!("could not resolve the repository root for {worktree}"))?;
+    effective_queue_fixer_sandbox_at(full, &repo_root, worktree_path)
+}
+
+fn effective_queue_fixer_sandbox_at(
+    full: &thegn_core::config::Config,
+    repo_root: &std::path::Path,
+    worktree: &std::path::Path,
+) -> Result<thegn_core::config::SandboxConfig, String> {
+    let mut sandbox = effective_agent_sandbox_at(full, repo_root, worktree)?;
+    // Queue fixers commit the repair on the queued branch themselves. Keep
+    // the repo's sandbox placement, profile, network and other policy, while
+    // allowing this worker to update git metadata (including top-level refs).
+    sandbox.git.mode = thegn_core::config::SandboxGitMode::Full;
+    sandbox.git.credential = thegn_core::config::GitCredential::None;
+    sandbox.git.deploy_key.clear();
+    Ok(sandbox)
+}
+
+#[cfg(test)]
 fn agent_floor_gate_with_effective(
     full: &thegn_core::config::Config,
     worktree: &str,
     floor: thegn_core::config::IsolationFloor,
     on_miss: thegn_core::config::OnFloorMiss,
     effective: Result<thegn_core::config::SandboxConfig, String>,
+) -> AgentDispatch {
+    agent_floor_gate_with_effective_check(full, worktree, floor, on_miss, effective, |_| None)
+}
+
+fn agent_floor_gate_with_effective_check(
+    full: &thegn_core::config::Config,
+    worktree: &str,
+    floor: thegn_core::config::IsolationFloor,
+    on_miss: thegn_core::config::OnFloorMiss,
+    effective: Result<thegn_core::config::SandboxConfig, String>,
+    check: impl FnOnce(&thegn_core::sandbox::SandboxSpec) -> Option<String>,
 ) -> AgentDispatch {
     use thegn_core::sandbox_floor::{AgentGate, queue_agent_gate};
     let effective = match effective {
@@ -965,6 +1055,7 @@ fn agent_floor_gate_with_effective(
         AgentGate::RunDegraded(w) => AgentDispatch::RunDegraded(Some(spec), w),
         AgentGate::InfraHold(r) => AgentDispatch::InfraHold(r),
     };
+    let dispatch = check_dispatch_before_provision(dispatch, check);
     hold_unready_worker(provision_dispatch(dispatch, &|spec| {
         let report =
             thegn_core::sandbox::ensure_attested(spec, &crate::daemon::compose_guard(&full.daemon))
@@ -1100,9 +1191,12 @@ pub(crate) fn run_outcome_cancellable(
     // one thing on the box with no ceiling. When the queue opted into the sandbox
     // (floor already cleared by `agent_floor_gate`), run the command INSIDE the
     // resolved sandbox first, then join the slice on top.
-    let (inner_argv, _secret_env_file) = match &task.sandbox {
+    let (inner_argv, _secret_env_file, scrubbed_bus) = match &task.sandbox {
         Some(spec) => match thegn_core::sandbox::enter_argv_guarded_background(spec, &command) {
-            Ok(guarded) => guarded.into_parts(),
+            Ok(guarded) => {
+                let (argv, env_file) = guarded.into_parts();
+                (argv, env_file, true)
+            }
             Err(error) => {
                 let reason = format!(
                     "{}; refusing queued agent sandbox launch ({error})",
@@ -1119,16 +1213,19 @@ pub(crate) fn run_outcome_cancellable(
         None => (
             vec![util::shell(), "-lc".to_string(), command.clone()],
             None,
+            false,
         ),
     };
     // Keep a secret env-file until the bounded runner has waited for the child.
-    let argv = thegn_core::sandbox_cpucap::wrap_background_argv_tagged(
-        inner_argv,
-        &thegn_core::sandbox_cpucap::ScopeTag {
-            kind: thegn_core::sandbox_cpucap::ScopeKind::Agent,
-            worktree: task.worktree.to_string(),
-        },
-    );
+    let tag = thegn_core::sandbox_cpucap::ScopeTag {
+        kind: thegn_core::sandbox_cpucap::ScopeKind::Agent,
+        worktree: task.worktree.to_string(),
+    };
+    let argv = if scrubbed_bus {
+        thegn_core::sandbox_cpucap::wrap_background_argv_tagged_scrubbed(inner_argv, &tag)
+    } else {
+        thegn_core::sandbox_cpucap::wrap_background_argv_tagged(inner_argv, &tag)
+    };
 
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
@@ -1192,6 +1289,12 @@ pub(crate) fn run_outcome_cancellable(
         }
         _ => None,
     };
+    let verdict = bounded::verdict_for_run(
+        &argv,
+        outcome,
+        &result.stderr.bytes,
+        task.sandbox.is_some(),
+    );
     match outcome {
         bounded::AgentRunOutcome::TimedOut
         | bounded::AgentRunOutcome::Unsettled
@@ -1201,7 +1304,7 @@ pub(crate) fn run_outcome_cancellable(
             kind = %task.kind,
             outcome = ?outcome,
             error = error.as_deref().unwrap_or(""),
-            infrastructure = outcome.is_infrastructure(),
+            infrastructure = verdict.is_infrastructure(),
             stdout_bytes = result.stdout.total,
             stdout_truncated = result.stdout.truncated,
             stderr_bytes = result.stderr.total,
@@ -1214,7 +1317,7 @@ pub(crate) fn run_outcome_cancellable(
             kind = %task.kind,
             outcome = ?outcome,
             error = error.as_deref().unwrap_or(""),
-            infrastructure = outcome.is_infrastructure(),
+            infrastructure = verdict.is_infrastructure(),
             stdout_bytes = result.stdout.total,
             stdout_truncated = result.stdout.truncated,
             stderr_bytes = result.stderr.total,
@@ -1223,7 +1326,7 @@ pub(crate) fn run_outcome_cancellable(
             "agent run finished"
         ),
     }
-    bounded::verdict(&result.outcome, task.sandbox.is_some())
+    verdict
 }
 
 /// Run the agent to completion and preserve whether it started, exited, or was interrupted.
@@ -1328,6 +1431,7 @@ pub(crate) mod bounded {
 
         /// Not a verdict on the agent's work: the run was cut short, or could
         /// not be supervised. Callers must re-check the world, not blame code.
+        #[cfg(test)]
         pub(crate) fn is_infrastructure(&self) -> bool {
             !matches!(self, Self::Exited(_))
         }
@@ -1358,6 +1462,60 @@ pub(crate) mod bounded {
                 AgentRunVerdict::Interrupted(format!("could not reap: {error}"))
             }
         }
+    }
+
+    /// A systemd user-scope bus failure happens before the agent starts, so it
+    /// is an infrastructure hold even though `systemd-run` exits nonzero.
+    pub(crate) fn scope_bus_failure(
+        argv: &[String],
+        outcome: &AgentRunOutcome,
+        stderr: &[u8],
+    ) -> Option<String> {
+        let status = match outcome {
+            AgentRunOutcome::Exited(status) if !status.success() => status,
+            _ => return None,
+        };
+        let wrapper = argv
+            .iter()
+            .position(|word| word == "systemd-run")
+            .is_some_and(|index| {
+                (argv[..index]
+                    .iter()
+                    .any(|word| word.starts_with("XDG_RUNTIME_DIR="))
+                    || argv[..index]
+                        .iter()
+                        .any(|word| word.starts_with("DBUS_SESSION_BUS_ADDRESS=")))
+                    && argv[index..].iter().any(|word| word == "--scope")
+            });
+        let stderr = String::from_utf8_lossy(stderr);
+        let wrapper_error = [
+            "Failed to connect to bus:",
+            "Failed to start transient scope unit:",
+            "Failed to start scope:",
+        ]
+        .iter()
+        .any(|diagnostic| stderr.contains(diagnostic));
+        if !wrapper || !wrapper_error {
+            return None;
+        }
+        Some(format!(
+            "systemd scope could not start the agent (exit {}): {}",
+            status
+                .code()
+                .map_or_else(|| "signal".to_string(), |code| code.to_string()),
+            stderr.trim()
+        ))
+    }
+
+    pub(crate) fn verdict_for_run(
+        argv: &[String],
+        outcome: &AgentRunOutcome,
+        stderr: &[u8],
+        sandboxed: bool,
+    ) -> super::AgentRunVerdict {
+        scope_bus_failure(argv, outcome, stderr)
+            .map(super::AgentRunVerdict::NotStarted)
+            .unwrap_or_else(|| verdict(outcome, sandboxed))
     }
 
     #[derive(Debug)]
@@ -1543,6 +1701,60 @@ pub(crate) mod bounded {
                 verdict(&AgentRunOutcome::Spawn(std::io::Error::other("x")), false),
                 super::super::AgentRunVerdict::NotStarted(_)
             ));
+        }
+
+        #[test]
+        fn systemd_bus_bringup_failure_is_infrastructure() {
+            let status = std::process::ExitStatus::from_raw(1 << 8);
+            let outcome = AgentRunOutcome::Exited(status);
+            let argv = [
+                "env",
+                "XDG_RUNTIME_DIR=/runtime/test",
+                "DBUS_SESSION_BUS_ADDRESS=unix:path=/runtime/test/bus",
+                "systemd-run",
+                "--user",
+                "--scope",
+                "--",
+                "env",
+                "-u",
+                "XDG_RUNTIME_DIR",
+                "-u",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "bwrap",
+            ]
+            .map(str::to_owned);
+            let verdict = verdict_for_run(
+                &argv,
+                &outcome,
+                b"Failed to connect to bus: No medium found\n",
+                true,
+            );
+            let reason = verdict.not_started().expect("scope setup failure is held");
+            assert!(reason.contains("Failed to connect to bus"), "{reason}");
+            assert_eq!(
+                verdict.not_started(),
+                Some("systemd scope could not start the agent (exit 1): Failed to connect to bus: No medium found")
+            );
+            let refused = verdict_for_run(
+                &argv,
+                &outcome,
+                b"Failed to start transient scope unit: unit refused\n",
+                true,
+            );
+            assert!(refused.not_started().is_some_and(|why| why.contains("unit refused")));
+            assert!(matches!(
+                verdict_for_run(
+                    &["agent".into()],
+                    &outcome,
+                    b"Failed to connect to bus: No medium found\n",
+                    true,
+                ),
+                super::super::AgentRunVerdict::Exited(Some(1))
+            ));
+            assert!(
+                scope_bus_failure(&["agent".into()], &outcome, b"Failed to connect to bus")
+                    .is_none()
+            );
         }
 
         const MIB2: usize = 2 << 20;
@@ -2152,6 +2364,43 @@ mod tests {
             dispatch,
             AgentDispatch::InfraHold(reason) if reason.contains("requires a sandbox that hides $HOME")
         ));
+    }
+
+    #[test]
+    fn queue_fixer_git_exception_uses_trusted_config_and_keeps_repo_network_policy() {
+        let _state = crate::testenv::IsolatedState::new();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(
+            repo.path().join(".thegn.toml"),
+            "[sandbox]\nnetwork = \"none\"\n",
+        )
+        .unwrap();
+        let full: thegn_core::config::Config = toml::from_str(
+            r#"
+                [sandbox]
+                enabled = true
+                backend = "none"
+                network = "nat"
+                [sandbox.git]
+                mode = "commit-only"
+                credential = "deploy-key"
+                deploy_key = "~/.ssh/id_ed25519"
+            "#,
+        )
+        .unwrap();
+
+        let effective = effective_queue_fixer_sandbox_at(&full, repo.path(), repo.path()).unwrap();
+
+        assert_eq!(effective.network, thegn_core::config::Network::None);
+        assert_eq!(
+            effective.git.mode,
+            thegn_core::config::SandboxGitMode::Full
+        );
+        assert_eq!(
+            effective.git.credential,
+            thegn_core::config::GitCredential::None
+        );
+        assert!(effective.git.deploy_key.is_empty());
     }
 
     #[test]

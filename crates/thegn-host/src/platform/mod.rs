@@ -18,6 +18,121 @@ mod unix;
 #[cfg(unix)]
 pub use unix::*;
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::*;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "../lead/netbridge.rs"]
+mod lead_netbridge;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn run_lead_netbridge(args: &[String]) -> anyhow::Result<i32> {
+    lead_netbridge::run_from_args(args)
+}
+
+pub(crate) fn lead_sandbox_available() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    let (bwrap, seatbelt) = (thegn_core::lead_sandbox::bwrap_available(), false);
+    #[cfg(target_os = "macos")]
+    let (bwrap, seatbelt) = (false, unix::seatbelt_available());
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let (bwrap, seatbelt) = (false, false);
+    thegn_core::lead_sandbox::sandbox_available_for(std::env::consts::OS, bwrap, seatbelt)
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn symlink_dir_for_test(
+    target: &std::path::Path,
+    link: &std::path::Path,
+) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn symlink_dir_for_test(
+    target: &std::path::Path,
+    link: &std::path::Path,
+) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_dir(target, link)
+}
+
+pub(crate) fn unix_socket_live(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        unix::unix_socket_live(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+pub(crate) fn terminal_input_error_is_lost(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        unix::terminal_input_error_is_lost(error)
+    }
+    #[cfg(windows)]
+    {
+        windows::terminal_input_error_is_lost(error)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        error.kind() == std::io::ErrorKind::UnexpectedEof
+    }
+}
+
+pub(crate) fn create_private_file_new(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        unix::create_private_file_new(path)
+    }
+    #[cfg(windows)]
+    {
+        windows::create_private_file_new(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only Linux proc metadata helper runs off the event loop"
+)]
+pub(crate) fn proc_process_metadata(
+    pid: u32,
+) -> Option<(std::process::Output, std::process::Output)> {
+    #[cfg(target_os = "linux")]
+    {
+        let cmdline = std::process::Command::new("cat")
+            .arg(format!("/proc/{pid}/cmdline"))
+            .output()
+            .ok()?;
+        let environ = std::process::Command::new("cat")
+            .arg(format!("/proc/{pid}/environ"))
+            .output()
+            .ok()?;
+        Some((cmdline, environ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+#[cfg(test)]
+pub(crate) const PROC_PROCESS_METADATA_SUPPORTED: bool = cfg!(target_os = "linux");
+
 /// Mark an extracted agent hook executable without leaking OS-specific mode
 /// handling into host provisioning. Windows relies on its native file policy.
 pub(crate) fn set_owner_executable(_path: &std::path::Path) -> std::io::Result<()> {
@@ -119,26 +234,171 @@ pub(crate) fn exec_tool(
     path: &std::ffi::OsStr,
     fallback_code: i32,
 ) -> anyhow::Result<()> {
+    let mut command = std::process::Command::new(real);
+    command.args(args).env("PATH", path);
+    exec_command(command, fallback_code)
+}
+
+/// Hand off the current CLI process to a command and preserve its exit status.
+pub(crate) fn exec_command(
+    mut command: std::process::Command,
+    fallback_code: i32,
+) -> anyhow::Result<()> {
     use anyhow::Context;
+    let program = command.get_program().to_string_lossy().into_owned();
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         let _ = fallback_code;
-        // CLI verb, never on the compositor loop: exec replaces this process.
-        let err = std::process::Command::new(real)
-            .args(args)
-            .env("PATH", path)
-            .exec();
-        Err(err).with_context(|| format!("cannot run {}", real.display()))
+        Err(command.exec()).with_context(|| format!("cannot run {program}"))
     }
     #[cfg(not(unix))]
     {
-        let status = std::process::Command::new(real)
-            .args(args)
-            .env("PATH", path)
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "CLI handoff runs before the event loop starts"
+        )]
+        let status = command
             .status()
-            .with_context(|| format!("cannot run {}", real.display()))?;
+            .with_context(|| format!("cannot run {program}"))?;
         std::process::exit(status.code().unwrap_or(fallback_code));
+    }
+}
+
+/// Execute without the platform's implicit text-script or command-shell fallback.
+pub(crate) fn exec_command_noshell(
+    command: std::process::Command,
+    fallback_code: i32,
+) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let _ = fallback_code;
+
+        let program = command.get_program();
+        let program_c = CString::new(program.as_bytes())?;
+        let mut args = vec![program_c.clone()];
+        args.extend(
+            command
+                .get_args()
+                .map(|arg| CString::new(arg.as_bytes()))
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+        let argv: Vec<_> = args
+            .iter()
+            .map(|arg| arg.as_ptr())
+            .chain(std::iter::once(std::ptr::null()))
+            .collect();
+        let mut environment: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> =
+            std::env::vars_os().collect();
+        for (key, value) in command.get_envs() {
+            if let Some(value) = value {
+                environment.insert(key.to_owned(), value.to_owned());
+            } else {
+                environment.remove(key);
+            }
+        }
+        let env: Vec<CString> = environment
+            .iter()
+            .map(|(key, value)| {
+                let mut pair = key.as_os_str().as_bytes().to_vec();
+                pair.push(b'=');
+                pair.extend_from_slice(value.as_os_str().as_bytes());
+                CString::new(pair)
+            })
+            .collect::<Result<_, _>>()?;
+        let envp: Vec<_> = env
+            .iter()
+            .map(|value| value.as_ptr())
+            .chain(std::iter::once(std::ptr::null()))
+            .collect();
+        let has_separator = program.as_bytes().contains(&b'/');
+        let path = environment
+            .get(std::ffi::OsStr::new("PATH"))
+            .cloned()
+            .unwrap_or_default();
+        let candidates: Vec<std::path::PathBuf> = if has_separator {
+            vec![program.into()]
+        } else {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(program))
+                .collect()
+        };
+        let mut last_error = None;
+        for candidate in candidates {
+            let Ok(candidate) = CString::new(candidate.as_os_str().as_bytes()) else {
+                continue;
+            };
+            // Direct execve deliberately returns ENOEXEC for scripts without a
+            // shebang; it never asks a shell to interpret the file.
+            let result = unsafe { libc::execve(candidate.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+            if result == -1 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ENOENT) {
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error
+            .unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("{} not found", program.to_string_lossy()),
+                )
+            })
+            .into())
+    }
+    #[cfg(not(unix))]
+    {
+        let program = std::path::Path::new(command.get_program());
+        let path = command
+            .get_envs()
+            .find_map(|(key, value)| {
+                (key == std::ffi::OsStr::new("PATH")).then(|| value.map(std::ffi::OsStr::to_owned))
+            })
+            .flatten()
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
+        let mut candidates = vec![program.to_path_buf()];
+        if program.extension().is_none() {
+            for dir in std::env::split_paths(&path) {
+                candidates.extend([
+                    dir.join(program).with_extension("bat"),
+                    dir.join(program).with_extension("cmd"),
+                ]);
+            }
+        }
+        let shell_script = candidates.iter().find(|candidate| candidate.is_file());
+        if let Some(candidate) = shell_script {
+            let ext = candidate
+                .extension()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or_default();
+            anyhow::ensure!(
+                !ext.eq_ignore_ascii_case("bat") && !ext.eq_ignore_ascii_case("cmd"),
+                "refusing implicit command-shell execution for {}",
+                candidate.display()
+            );
+        }
+        exec_command(command, fallback_code)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn write_instance_fixture(path: &std::path::Path) -> std::io::Result<bool> {
+    std::fs::create_dir_all(path.parent().unwrap_or_else(|| std::path::Path::new(".")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, b"#!/bin/sh\nprintf '%s\\n' \"$HOME\" \"$THEGN_BIN\" \"${THEGN_CONFIG_DIR-}\" \"${THEGN_CONTROL_SOCKET-}\" \"${XDG_STATE_HOME-}\" \"${THEGN_CHANNEL-}\" \"${THEGN_DIR-}\" \"$1\"\nexit 19\n")?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(false)
     }
 }
 
@@ -190,12 +450,6 @@ pub(crate) fn account_home() -> Option<std::path::PathBuf> {
     None
 }
 
-/// The real `(uid, gid)` of this process. `None` where unavailable.
-#[cfg(unix)]
-pub(crate) fn current_ids() -> Option<(u32, u32)> {
-    unix::current_ids()
-}
-
 /// Stable account identity for local audit records.
 #[cfg(unix)]
 pub(crate) fn current_actor_identity() -> Option<String> {
@@ -210,11 +464,6 @@ pub(crate) fn current_actor_identity() -> Option<String> {
 
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn current_actor_identity() -> Option<String> {
-    None
-}
-
-#[cfg(not(unix))]
-pub(crate) fn current_ids() -> Option<(u32, u32)> {
     None
 }
 
@@ -280,6 +529,59 @@ pub(crate) fn open_cleanup_file_at(
 
 pub(crate) fn cleanup_file_identity(file: &std::fs::File) -> std::io::Result<CleanupFileIdentity> {
     platform_cleanup_file_identity(file)
+}
+
+/// Stable identity for a state backup candidate, when this platform exposes
+/// device and inode metadata.
+pub(crate) fn state_backup_identity(metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
+/// Refuse cleanup when a backup contains a hard link to the live state DB.
+pub(crate) fn contains_live_state_alias(
+    path: &std::path::Path,
+    state_dir: &std::path::Path,
+) -> anyhow::Result<bool> {
+    #[cfg(unix)]
+    {
+        fn visit(path: &std::path::Path, live: &[std::fs::Metadata]) -> anyhow::Result<bool> {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::symlink_metadata(path)?;
+            if live.iter().any(|candidate| {
+                candidate.dev() == metadata.dev() && candidate.ino() == metadata.ino()
+            }) {
+                return Ok(true);
+            }
+            if metadata.is_dir() {
+                for entry in std::fs::read_dir(path)? {
+                    if visit(&entry?.path(), live)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
+
+        let live = ["thegn.db", "thegn.db-wal", "thegn.db-shm"]
+            .into_iter()
+            .filter_map(|name| std::fs::metadata(state_dir.join(name)).ok())
+            .collect::<Vec<_>>();
+        visit(path, &live)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, state_dir);
+        Ok(false)
+    }
 }
 
 /// Remove the already-revalidated entry without resolving a fresh parent
@@ -839,11 +1141,6 @@ pub(crate) fn test_spawn_silent_socket(path: &std::path::Path) -> std::io::Resul
         ))
     }
 }
-
-#[cfg(windows)]
-mod windows;
-#[cfg(windows)]
-pub use windows::*;
 
 /// A child output pipe with the platform operations needed by bounded gate
 /// capture. Implementations live beside the OS handle APIs so capture code

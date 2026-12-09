@@ -2,12 +2,21 @@
 id: search
 title: Search
 order: 9
-actions: [search-pane, search-global, palette-files, palette-content]
+actions:
+  [
+    search-pane,
+    search-global,
+    palette-files,
+    palette-content,
+    search-replace-open,
+  ]
 ---
 
 # Search
 
-Four search surfaces, one habit: type, arrow, `↵`.
+Start at the [[command-palette]] (`Ctrl-Space`) for actions, files, file
+contents, and other searchable sections. Other search surfaces have their own
+keys:
 
 | Key               | Searches                                  |
 | ----------------- | ----------------------------------------- |
@@ -15,6 +24,8 @@ Four search surfaces, one habit: type, arrow, `↵`.
 | `Ctrl-/`          | every pane in the **active worktree**     |
 | palette, `/` mode | **file contents** in the focused worktree |
 | palette, `>` mode | **file names** — fuzzy-open a file        |
+| `Ctrl-Shift-H`    | **Search & Replace** across the workspace |
+| `F1`, then `/`    | search the help pages                     |
 
 ## Terminal search
 
@@ -84,10 +95,12 @@ focused worktree; `>` fuzzy-matches **paths**. Both open what you pick in
 the drawer or an editor pane.
 
 The IDE presets map their file keys onto those modes. With `keymap_preset =
-"vscode"`, `Ctrl-P` opens the palette in `>` mode (go to file), and
-`Ctrl-Shift-F` opens it in `/` mode (find in path). With `"jetbrains"`,
-`Ctrl-Shift-F` is the same find in path, and `Ctrl-E` opens the palette's
-recent files. The file picker only lists paths once you type a query.
+"vscode"`, `Ctrl-P` opens `>` mode (go to file), `Ctrl-Shift-P` opens the
+universal palette, and `Ctrl-Shift-F` opens `/` mode (find in files). With
+`"jetbrains"`, `Ctrl-Shift-A` opens the universal palette, `Ctrl-Shift-F`
+opens `/` mode (find in path), and `Ctrl-E` opens All mode. Recent files
+appear in its Files section, after Actions and Worktrees when those sections
+have hits. The file picker only lists paths once you type a query.
 
 Content search matches the query as literal text, ignoring case unless the
 query contains an uppercase letter. It honours `.gitignore`, includes dotfiles,

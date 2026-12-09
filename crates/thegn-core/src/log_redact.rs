@@ -145,7 +145,65 @@ pub fn redact_text_line(line: &str) -> String {
         cursor = end;
     }
     out.push_str(&line[cursor..]);
-    redact_delimited_fields(&out)
+    redact_delimited_fields(&redact_url_userinfo(&out))
+}
+
+/// Redact a multi-line diagnostic, including PEM private-key blocks. An
+/// unterminated `BEGIN ... PRIVATE KEY` block redacts every following line.
+/// Call this at storage boundaries where a message may contain embedded newlines.
+pub fn redact_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_private_key = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if in_private_key {
+            if trimmed.starts_with("-----END ") && trimmed.ends_with(" PRIVATE KEY-----") {
+                in_private_key = false;
+            }
+            out.push_str(REDACTED);
+            if line.ends_with('\n') {
+                out.push('\n');
+            }
+            continue;
+        }
+        if trimmed.starts_with("-----BEGIN ") && trimmed.ends_with(" PRIVATE KEY-----") {
+            in_private_key = true;
+            out.push_str(REDACTED);
+            if line.ends_with('\n') {
+                out.push('\n');
+            }
+            continue;
+        }
+        out.push_str(&redact_text_line(line));
+    }
+    out
+}
+
+/// Remove URL userinfo while retaining the scheme and host. This intentionally
+/// masks both username and password because either can be an account secret.
+fn redact_url_userinfo(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut remaining = line;
+    while let Some(scheme_end) = remaining.find("://") {
+        let authority_start = scheme_end + 3;
+        let authority_end = remaining[authority_start..]
+            .find(|ch: char| ch.is_whitespace() || "/?#\"'<>".contains(ch))
+            .map(|end| authority_start + end)
+            .unwrap_or(remaining.len());
+        let authority = &remaining[authority_start..authority_end];
+        if let Some(at) = authority.rfind('@') {
+            out.push_str(&remaining[..authority_start]);
+            out.push_str(REDACTED);
+            out.push('@');
+            out.push_str(&authority[at + 1..]);
+            remaining = &remaining[authority_end..];
+        } else {
+            out.push_str(&remaining[..authority_end]);
+            remaining = &remaining[authority_end..];
+        }
+    }
+    out.push_str(remaining);
+    out
 }
 
 /// Redact sensitive values in the colon-delimited forms commonly found in
@@ -164,8 +222,9 @@ fn redact_delimited_fields(line: &str) -> String {
         let delimiter_len = delimiter.len_utf8();
         let before = &line[..delimiter_start];
         let field_start = before
-            .rfind(|ch: char| ch.is_whitespace() || "{[(,?&#;".contains(ch))
-            .map_or(0, |idx| idx + 1);
+            .char_indices()
+            .rfind(|(_, ch)| ch.is_whitespace() || "{[(,?&#;".contains(*ch))
+            .map_or(0, |(idx, ch)| idx + ch.len_utf8());
         let raw_key = before[field_start..].trim();
         let key = raw_key.trim_matches(|ch: char| ch == '"' || ch == '\'');
         if !is_sensitive_key(key) {
@@ -386,6 +445,14 @@ mod tests {
     }
 
     #[test]
+    fn text_line_redacts_secret_after_multibyte_whitespace() {
+        let line = "failed\u{2003}TOKEN=panic-secret-sentinel";
+        let redacted = redact_text_line(line);
+        assert!(redacted.contains("TOKEN=***redacted***"), "{redacted:?}");
+        assert!(!redacted.contains("panic-secret-sentinel"), "{redacted:?}");
+    }
+
+    #[test]
     fn text_line_leaves_unstructured_positional_secret_unchanged() {
         let line = "mytool sk-positional-secret safe text";
         assert_eq!(redact_text_line(line), line);
@@ -417,6 +484,127 @@ mod tests {
             redact_text_line("GET https://example.test/?token=url-secret&ok=yes"),
             "GET https://example.test/?token=***redacted***&ok=yes"
         );
+    }
+
+    #[test]
+    fn text_line_redacts_url_userinfo_and_preserves_host_and_path() {
+        assert_eq!(
+            redact_text_line("GET https://user:pass@build-host-1.example/path?q=safe"),
+            "GET https://***redacted***@build-host-1.example/path?q=safe"
+        );
+    }
+
+    #[test]
+    fn multiline_text_redacts_private_key_blocks_and_file_secret_refs() {
+        let input = concat!(
+            "secret=file:secret-sentinel-8f2\n",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+            "ssh-key-sentinel-2a9\n",
+            "-----END OPENSSH PRIVATE KEY-----\n",
+            "safe=visible\n",
+        );
+        let output = redact_text(input);
+        assert!(output.contains("secret=***redacted***"), "{output}");
+        assert!(!output.contains("file:secret-sentinel-8f2"), "{output}");
+        assert!(!output.contains("ssh-key-sentinel-2a9"), "{output}");
+        assert!(output.contains("safe=visible"), "{output}");
+    }
+
+    #[test]
+    fn redacts_each_token_format() {
+        for credential in crate::secret_test_corpus::CREDENTIALS {
+            let input = match credential.name {
+                "jwt" => format!("Authorization: Bearer {}", credential.value),
+                "ssh" => credential.value.to_string(),
+                _ => format!("{}={}", credential.key, credential.value),
+            };
+            let output = if credential.name == "ssh" {
+                redact_text(&input)
+            } else {
+                redact_text_line(&input)
+            };
+            assert!(
+                !output.contains(credential.value),
+                "leaked {}: {output}",
+                credential.name
+            );
+            assert!(
+                output.contains(REDACTED),
+                "{} was not masked: {output}",
+                credential.name
+            );
+            match credential.name {
+                "jwt" => assert!(
+                    output.contains(&format!("Authorization: Bearer {REDACTED}")),
+                    "{output}"
+                ),
+                "ssh" => assert!(
+                    !output.contains("FAKE_SSH_PRIVATE_KEY_MATERIAL"),
+                    "{output}"
+                ),
+                _ => assert!(
+                    output.contains(&format!("{}={REDACTED}", credential.key)),
+                    "{output}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn leaves_lookalikes() {
+        let input = concat!(
+            "PATH=/usr/bin ",
+            "AWS_ACCESS_KEY_ID=AKIAFAKEEXAMPLE ",
+            "GITHUB_REPOSITORY=example/project ",
+            "GITHUB_LABEL=ghp_FAKE0123456789abcdef0123456789abcdef ",
+            "VERCEL_PROJECT=vcp_FAKE0123456789abcdef0123456789 ",
+            "MODEL_ID=sk-proj-FAKE0123456789abcdef ",
+            "PUBLIC_NOTE=eyJhbGciOiJub25lIn0.eyJzdWIiOiJmYWtlIn0.FAKE_SIGNATURE ",
+            "SSH_PUBLIC_BLOB=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFAKEPUBLICKEY build-host-1 ",
+            "OPENAI_MODEL=gpt-test ",
+            "VERCEL_PROJECT=demo"
+        );
+        assert_eq!(redact_text_line(input), input);
+    }
+
+    #[test]
+    fn redaction_idempotent() {
+        let mut input = String::new();
+        for credential in crate::secret_test_corpus::CREDENTIALS {
+            match credential.name {
+                "jwt" => input.push_str(&format!(
+                    "Authorization: Bearer {}\n",
+                    credential.value
+                )),
+                "ssh" => input.push_str(&format!("{}\n", credential.value)),
+                _ => input.push_str(&format!("{}={}\n", credential.key, credential.value)),
+            }
+        }
+        let once = redact_text(&input);
+        for credential in crate::secret_test_corpus::CREDENTIALS {
+            assert!(!once.contains(credential.value), "{}", credential.name);
+            match credential.name {
+                "jwt" => assert!(
+                    once.contains(&format!("Authorization: Bearer {REDACTED}")),
+                    "{}",
+                    credential.name
+                ),
+                "ssh" => {
+                    assert!(once.contains(REDACTED), "{}", credential.name);
+                    assert!(
+                        !once.contains("FAKE_SSH_PRIVATE_KEY_MATERIAL"),
+                        "{}",
+                        credential.name
+                    );
+                }
+                _ => assert!(
+                    once.contains(&format!("{}={REDACTED}", credential.key)),
+                    "{}",
+                    credential.name
+                ),
+            }
+        }
+        assert_eq!(redact_text(&once), once);
     }
 
     #[test]

@@ -190,6 +190,27 @@ pub const DEFAULT_CRASH_RETENTION: usize = 10;
 static CRASH_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static CRASH_RETENTION: AtomicUsize = AtomicUsize::new(DEFAULT_CRASH_RETENTION);
 
+#[cfg(test)]
+thread_local! {
+    static REPORT_PERMISSION_FAILURE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn restrict_report_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if REPORT_PERMISSION_FAILURE.get() == Some(true) {
+        return Err(std::io::Error::other("injected directory privacy failure"));
+    }
+    crate::fsperm::restrict_dir_to_owner(dir)
+}
+
+fn restrict_report_file(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if REPORT_PERMISSION_FAILURE.get() == Some(false) {
+        return Err(std::io::Error::other("injected file privacy failure"));
+    }
+    crate::fsperm::restrict_to_owner(path)
+}
+
 /// Configure crash reporting from `[diagnostics]` (host, at startup). `enabled`
 /// off makes the panic hook skip the report file entirely; `retain` bounds the
 /// crash dir.
@@ -221,7 +242,7 @@ pub fn report_panic(panic_line: &str) -> Option<PathBuf> {
         identity: identity(),
         run_id: run_id().to_string(),
         proc_kind: proc_kind(),
-        thread,
+        thread: crate::log_redact::redact_text_line(&thread),
         panic_line: panic_line.to_string(),
         backtrace: std::backtrace::Backtrace::force_capture().to_string(),
         ring_tail: ring_snapshot(),
@@ -262,9 +283,10 @@ impl CrashReport {
         writeln!(s, "process:   {}", self.proc_kind.as_str())
             .expect("writing to String cannot fail");
         writeln!(s, "run:       {}", self.run_id).expect("writing to String cannot fail");
-        writeln!(s, "thread:    {}", self.thread).expect("writing to String cannot fail");
+        let thread = crate::log_redact::redact_text_line(&self.thread);
+        writeln!(s, "thread:    {thread}").expect("writing to String cannot fail");
         s.push('\n');
-        let panic_line = crate::log_redact::redact_text_line(&self.panic_line);
+        let panic_line = crate::log_redact::redact_text(&self.panic_line);
         s.push_str(&panic_line);
         if !panic_line.ends_with('\n') {
             s.push('\n');
@@ -279,7 +301,7 @@ impl CrashReport {
             s.push_str("(none)\n");
         } else {
             for line in &self.ring_tail {
-                s.push_str(&crate::log_redact::redact_text_line(line));
+                s.push_str(&crate::log_redact::redact_text(line));
                 s.push('\n');
             }
         }
@@ -298,81 +320,36 @@ impl CrashReport {
 ///
 /// **Permissions contract** — what is actually guaranteed, in order:
 ///
-/// 1. The crash dir is created, then restricted to the owner (`0700`).
-/// 2. The report file is created **empty** and restricted (`0600`).
-/// 3. Only then is the report body written into it.
-///
-/// So no crash text ever exists at the umask default: a file whose own chmod
-/// failed is still shielded by the `0700` directory around it. If the
-/// *directory* restriction is what failed, the report is still written —
-/// losing crash data is worse than a loosely-permissioned crash dir — but the
-/// degradation is recorded **inside the report text**, where whoever reads it
-/// will see it (see the note at the call site for why not a `tracing::warn!`).
+/// The crash directory and empty report file are restricted to the owner
+/// before any report content is written. If either privacy step fails, no
+/// report body is persisted.
 pub fn write_crash_report(report: &CrashReport, retain: usize) -> Option<PathBuf> {
     write_crash_report_to_dir(&crash_dir(), report, retain)
 }
 
-/// The dir-explicit core of [`write_crash_report`], so the create/restrict/write
-/// ordering is unit-testable against a temp dir without touching the process
-/// environment (same split as `handlers/paste_image.rs::write_drop_to_dir`).
+/// Dir-explicit core used by tests without changing process environment.
 fn write_crash_report_to_dir(dir: &Path, report: &CrashReport, retain: usize) -> Option<PathBuf> {
     std::fs::create_dir_all(dir).ok()?;
-    // `create_dir_all` accepts an existing symlink. Do not write reports into
-    // an attacker-selected directory when the state tree has been tampered
-    // with or its permissions are degraded.
     if !std::fs::symlink_metadata(dir)
         .map(|m| m.file_type().is_dir())
         .unwrap_or(false)
     {
         return None;
     }
-    // Directory first: `fsperm` tightens perms *after* creation, so anything
-    // created before this line would sit at the umask default for a moment.
-    // Same ordering as `handlers/paste_image.rs::write_drop_to_dir`.
-    let dir_err = crate::fsperm::restrict_dir_to_owner(dir).err();
-    let name = report.file_name(chrono::Utc::now());
-    let path = dir.join(&name);
-    // Create empty + restrict, then write the body — so the report text is
-    // never on disk at a wider mode than intended, not even briefly.
-    let (mut report_file, file_err) = match create_report_file(&path) {
-        Ok(file) => (Some(file), crate::fsperm::restrict_to_owner(&path).err()),
-        // The body write below fails for the same reason and returns `None`.
-        Err(e) => (None, Some(e)),
-    };
-
-    let mut body = report.render();
-    // The degradation is noted in the report itself rather than logged. This
-    // module IS the backing store for the WARN ring, and the caller is the
-    // panic hook: this report's `ring_tail` was snapshotted before we were
-    // called, so a `tracing::warn!` here could not appear in it anyway — while
-    // emitting into the tracing stack mid-panic risks re-entering the very
-    // layer that feeds this ring. The in-report note reaches the same reader
-    // with none of that risk.
-    if let Some(e) = &dir_err {
-        writeln!(
-            body,
-            "\n! degraded: could not restrict {} to owner-only ({e}) — \
-             this report may be readable by other users of this machine",
-            dir.display()
-        )
-        .expect("writing to String cannot fail");
+    restrict_report_dir(dir).ok()?;
+    let path = dir.join(report.file_name(chrono::Utc::now()));
+    let mut report_file = create_report_file(&path).ok()?;
+    if restrict_report_file(&path).is_err() {
+        drop(report_file);
+        let _ = std::fs::remove_file(&path);
+        return None;
     }
-    if let Some(e) = &file_err {
-        writeln!(
-            body,
-            "\n! degraded: could not restrict this report file to owner-only ({e})"
-        )
-        .expect("writing to String cannot fail");
-    }
-
-    report_file.as_mut()?.write_all(body.as_bytes()).ok()?;
+    report_file.write_all(report.render().as_bytes()).ok()?;
     prune_reports(dir, retain.max(1));
     Some(path)
 }
 
-/// Create a report without following or overwriting a pre-existing path. The
-/// crash directory normally prevents other users from planting entries, but
-/// the writer deliberately continues after a failed directory restriction.
+/// Create an empty report without following or overwriting an existing path.
 fn create_report_file(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new()
         .write(true)
@@ -583,6 +560,35 @@ mod tests {
     }
 
     #[test]
+    fn render_redacts_url_userinfo_and_multiline_ssh_keys() {
+        let mut r = sample_report();
+        r.panic_line = concat!(
+            "panic at https://user:crash-url-sentinel@build-host-1.example/path\n",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+            "crash-ssh-sentinel\n",
+            "-----END OPENSSH PRIVATE KEY-----",
+        )
+        .into();
+
+        let rendered = r.render();
+        assert!(!rendered.contains("crash-url-sentinel"), "{rendered}");
+        assert!(!rendered.contains("crash-ssh-sentinel"), "{rendered}");
+        assert!(rendered.contains("https://***redacted***@build-host-1.example/path"));
+    }
+
+    #[test]
+    fn render_redacts_thread_name() {
+        let mut r = sample_report();
+        r.thread = "worker TOKEN=panic-secret-sentinel".into();
+        let out = r.render();
+        assert!(
+            out.contains("thread:    worker TOKEN=***redacted***"),
+            "{out}"
+        );
+        assert!(!out.contains("panic-secret-sentinel"), "{out}");
+    }
+
+    #[test]
     fn file_name_is_timestamped_and_sortable() {
         let r = sample_report();
         let ts = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
@@ -639,13 +645,31 @@ mod tests {
             !body.contains("! degraded:"),
             "a healthy write must not claim degradation: {body}"
         );
-        if let Ok(Some(mode)) = crate::fsperm::mode_bits(&dir) {
+        if let Some(mode) = crate::fsperm::mode_bits(&dir).expect("crash dir metadata") {
             assert_eq!(mode, 0o700, "crash dir must be owner-only");
         }
-        if let Ok(Some(mode)) = crate::fsperm::mode_bits(&path) {
+        if let Some(mode) = crate::fsperm::mode_bits(&path).expect("report metadata") {
             assert_eq!(mode, 0o600, "crash report must be owner-only");
         }
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    #[test]
+    fn report_write_stops_when_owner_only_setup_fails() {
+        let dir =
+            std::env::temp_dir().join(format!("tg-crash-private-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for fail_directory in [true, false] {
+            REPORT_PERMISSION_FAILURE.set(Some(fail_directory));
+            assert!(write_crash_report_to_dir(&dir, &sample_report(), 5).is_none());
+            REPORT_PERMISSION_FAILURE.set(None);
+            let files = std::fs::read_dir(&dir)
+                .expect("crash directory exists")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("directory entries readable");
+            assert!(files.is_empty(), "report content survived privacy failure");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

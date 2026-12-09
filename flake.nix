@@ -947,10 +947,9 @@
           # below. Linux-only in nixpkgs — gate it so the shell evaluates on
           # macOS (where the default ld64 is used instead).
           ++ pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.mold]
-          # Sandbox helpers thegn shells out to at runtime (`just live` runs
-          # the dev instance's binary with this shell's PATH): `bwrap` for sandboxed panes and
-          # `pasta` (passt) for the Lead's isolated network. Linux-only.
-          ++ pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.bubblewrap pkgs.passt]
+          # Sandbox helper thegn shells out to at runtime (`just live` runs
+          # the dev instance's binary with this shell's PATH): `bwrap`.
+          ++ pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.bubblewrap]
           # Exact idle child-process counting for the Linux soak harness.
           ++ pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.strace]
           # prek + the hook binaries (see `preCommit` above). ONLY the default

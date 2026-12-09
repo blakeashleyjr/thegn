@@ -497,6 +497,36 @@ pub struct Mount {
     pub cache: bool,
 }
 
+// Host toolchain/cache mounts are reusable across a launch burst, but the
+// underlying directories can appear or disappear while the compositor runs.
+const STABLE_MOUNT_PLAN_TTL: Duration = Duration::from_secs(30);
+type StableMountPlanCache = std::collections::HashMap<String, (std::time::Instant, Vec<Mount>)>;
+
+fn cached_stable_mount_plan(
+    cache: &std::sync::Mutex<StableMountPlanCache>,
+    key: String,
+    build: impl FnOnce() -> Vec<Mount>,
+) -> Vec<Mount> {
+    let now = std::time::Instant::now();
+    if let Ok(entries) = cache.lock()
+        && let Some((at, plan)) = entries.get(&key)
+        && now.saturating_duration_since(*at) < STABLE_MOUNT_PLAN_TTL
+    {
+        return plan.clone();
+    }
+    let plan = build();
+    if let Ok(mut entries) = cache.lock() {
+        if entries.len() >= 32 {
+            entries.clear();
+        }
+        entries.insert(key, (now, plan.clone()));
+    }
+    plan
+}
+
+static STABLE_MOUNT_PLAN_CACHE: std::sync::OnceLock<std::sync::Mutex<StableMountPlanCache>> =
+    std::sync::OnceLock::new();
+
 /// Resolved per-pane / aggregate ceilings for a spec. See
 /// [`crate::sandbox_cpucap`] for how each field maps onto the backend argv.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -624,7 +654,7 @@ pub struct SandboxSpec {
     pub seal_home: Option<String>,
     /// Canonical host paths the `standard` profile hides from its read-only
     /// `$HOME` (THE-2695): credential locations, private `~/.ssh` entries and
-    /// sibling git repositories ([`crate::sandbox_hidden::standard_hidden_paths`]).
+    /// sibling git repositories (`crate::sandbox_hidden::standard_hidden_paths`).
     /// bwrap and local podman/docker mask each one exposed by a bind; systemd
     /// makes it inaccessible. Empty for every other profile and placement.
     pub hidden_paths: Vec<String>,
@@ -2584,13 +2614,31 @@ fn resolve_placed_with(
     let seal_home: Option<String> = profile
         .hides_home()
         .then(|| std::env::var("HOME").unwrap_or_default());
-    let host_toolchain = || {
-        if seal_home.is_some() {
-            crate::sandbox_mounts::host_toolchain_mounts_sealed_home()
-        } else {
-            host_toolchain_mounts_ro_home(home_ro)
-        }
-    };
+    let stable_mount_key = format!(
+        "toolchain|{}|{:?}|{:?}|{}|{}|{}",
+        std::env::var("HOME").unwrap_or_default(),
+        backend,
+        profile,
+        home_ro,
+        seal_home.is_some(),
+        inject_host_toolchain
+    );
+    let host_toolchain_mounts = cached_stable_mount_plan(
+        STABLE_MOUNT_PLAN_CACHE.get_or_init(Default::default),
+        stable_mount_key,
+        || {
+            if inject_host_toolchain {
+                if seal_home.is_some() {
+                    crate::sandbox_mounts::host_toolchain_mounts_sealed_home()
+                } else {
+                    host_toolchain_mounts_ro_home(home_ro)
+                }
+            } else {
+                Vec::new()
+            }
+        },
+    );
+    let host_toolchain = || host_toolchain_mounts.clone();
 
     // Emit the host-toolchain substrate (ro $HOME) BEFORE the worktree/caches so
     // the read-write worktree, git dir, and caches — which live *under* $HOME —
@@ -2617,7 +2665,12 @@ fn resolve_placed_with(
             }
             add_worktree_mounts(&mut mounts);
             if cfg.auto_caches {
-                mounts.extend(auto_cache_mounts());
+                let cache_key = format!("auto-cache|{}", std::env::var("HOME").unwrap_or_default());
+                mounts.extend(cached_stable_mount_plan(
+                    STABLE_MOUNT_PLAN_CACHE.get_or_init(Default::default),
+                    cache_key,
+                    auto_cache_mounts,
+                ));
             }
         }
         FileAccess::Custom => add_worktree_mounts(&mut mounts),
@@ -2812,7 +2865,6 @@ fn resolve_placed_with(
     let hidden_paths = if hides_credentials
         && placement.is_local()
         && !loc.is_remote()
-        && (inject_host_toolchain || backend.profile().family == BackendFamily::Systemd)
         && matches!(
             cfg.file_access,
             FileAccess::Worktree | FileAccess::WorktreePlusCaches
@@ -2820,8 +2872,13 @@ fn resolve_placed_with(
         let home = std::env::var("HOME").unwrap_or_default();
         crate::sandbox_hidden::standard_hidden_paths(
             std::path::Path::new(&home),
+            crate::sandbox_backend::host_os(),
             &worktree,
             git_common.as_deref(),
+            std::env::var("THEGN_PROFILE").ok().as_deref(),
+            std::env::var_os("CLAUDE_CONFIG_DIR")
+                .as_deref()
+                .map(std::path::Path::new),
         )
     } else {
         Vec::new()
@@ -4428,6 +4485,9 @@ fn enter_argv_guarded_role(
     } else {
         backend_enter_argv_guarded(spec, &script)?
     };
+    if background {
+        detach_background_tty(&mut entered.argv);
+    }
     // Cap the pane's CPU on host-toolchain backends (no-op unless configured; see
     // [`crate::sandbox_cpucap`]). OCI/Systemd cap inline in their backend argv.
     entered.argv = if background {
@@ -4712,6 +4772,18 @@ fn backend_enter_argv(spec: &SandboxSpec, script: &str) -> Result<Vec<String>, E
     )
 }
 
+/// A background entry (sealed gate, stage executor, queue agent) has no
+/// terminal: `docker exec -it` refuses with "the input device is not a TTY",
+/// and `docker compose exec` allocates a TTY unless told `-T`. Demote the
+/// first `exec -it` to `-i` (plain OCI) or `-T` (Compose); every other
+/// backend's argv is left untouched.
+fn detach_background_tty(argv: &mut [String]) {
+    let compose = argv.iter().any(|arg| arg == "compose");
+    if let Some(index) = argv.windows(2).position(|w| w[0] == "exec" && w[1] == "-it") {
+        argv[index + 1] = if compose { "-T" } else { "-i" }.to_string();
+    }
+}
+
 fn backend_enter_argv_guarded(spec: &SandboxSpec, script: &str) -> Result<EnterArgv, EnterError> {
     backend_enter_argv_guarded_with_env(
         spec,
@@ -4836,9 +4908,6 @@ fn backend_enter_argv_guarded_with_env(
                     "--tmpfs".into(),
                     "/tmp".into(),
                 ]);
-            }
-            if spec.file_access != FileAccess::None {
-                v.extend(["--chdir".into(), wt]);
             }
             // Sealed: a private tmpfs `$HOME` BEFORE any mount, so the allowlist,
             // worktree and caches (all path-preserving, mostly under `$HOME`)
@@ -5139,6 +5208,9 @@ fn backend_enter_argv_guarded_with_env(
                                 std::path::Path::new(value).starts_with(control_dir)
                             })
                         });
+            }
+            if spec.file_access != FileAccess::None {
+                v.extend(["--chdir".into(), wt]);
             }
             v.push("--unshare-pid".into());
             // `--die-with-parent` kills the sandbox (bwrap is PID 1 of the
@@ -6298,15 +6370,15 @@ fn oci_runtime_escape_args(
     )
 }
 
-/// The local podman/docker args masking the paths a `standard` spec hides
-/// (THE-2695) wherever a bind exposes them. Same scope as
-/// `oci_runtime_escape_args`: local podman/docker only.
+/// The local OCI args masking the paths a `standard` spec hides (THE-2695)
+/// wherever a bind exposes them. Local Apple, podman and docker containers
+/// support the `--tmpfs` and `-v` forms emitted here.
 fn oci_hidden_path_args(spec: &SandboxSpec) -> Vec<String> {
     if spec.hidden_paths.is_empty()
         || !spec.placement.is_local()
         || !matches!(
             spec.backend,
-            Backend::Podman | Backend::PodmanRootful | Backend::Docker
+            Backend::Podman | Backend::PodmanRootful | Backend::Docker | Backend::Apple
         )
     {
         return Vec::new();
@@ -6496,6 +6568,35 @@ pub fn unsupported_hardening(spec: &SandboxSpec) -> Vec<&'static str> {
         out.push("pids-limit");
     }
     out
+}
+
+/// Resource-limit warnings for a local host process on macOS. `Backend::None`
+/// is the concrete host path in this tree; there is no `Seatbelt` backend yet.
+/// This is advisory because the missing caps protect availability, not integrity.
+pub fn local_resource_limit_warnings(
+    spec: &SandboxSpec,
+    os: crate::sandbox_backend::HostOs,
+) -> Vec<String> {
+    if spec.backend != Backend::None
+        || !spec.placement.is_local()
+        || os != crate::sandbox_backend::HostOs::MacOs
+    {
+        return Vec::new();
+    }
+    let mut warnings = Vec::new();
+    if spec.limits.memory.is_some() {
+        warnings.push(
+            "memory limit not enforceable for local host panes on macOS; use `apple` or `podman` for a hard ceiling"
+                .to_string(),
+        );
+    }
+    if spec.pids_limit.is_some() {
+        warnings.push(
+            "pids limit not enforceable for local host panes on macOS; RLIMIT_NPROC is per-user; use `podman` for a pids ceiling"
+                .to_string(),
+        );
+    }
+    warnings
 }
 
 /// Warn that `oci_runtime` was configured on an engine whose create command has

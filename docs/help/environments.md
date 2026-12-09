@@ -12,10 +12,13 @@ contexts: [panel:environments]
 
 Part of [[sandboxing]]. Named environments, worktree toolchains, lifecycle hooks and remote worktrees.
 
-Sprites and Vercel panes push a static `thegn-musl` bridge into the sandbox. Release
-archives and Homebrew ship it next to `thegn` and the host finds it automatically;
-set `THEGN_BRIDGE_BINARY` to override, and run `thegn doctor` if it reports
-`artifact none`.
+Sprites use a static `thegn-musl` resident bridge. Release archives and
+Homebrew ship it next to `thegn`, and the host finds it automatically; set
+`THEGN_BRIDGE_BINARY` to override. The bridge is uploaded on demand into a
+digest-addressed path and checked before it runs, so a fresh sprite needs no
+manual preinstall. Vercel does not install a resident binary: `vercel-exec`
+runs its bridge through Vercel's exec API, so a fresh sandbox also needs no
+manual preinstall.
 
 Sprites and [[vercel-sandbox]] environments are supported on the stable
 channel, including `thegn fleet list`, `cost` and `inspect` for them and the
@@ -503,8 +506,8 @@ cases remain called out below where they have not been exercised.
   example `sprite out of memory: kernel killed rustc 3.7 GB`, and a lifetime
   under an hour. With `--json` the same report is the `health` object.
 - **Background health sampler.** While thegn runs, it probes each running
-  provider sandbox that belongs to a worktree about once a minute (every
-  5 minutes after a failed or timed-out probe). A sandbox the provider reports
+  provider sandbox that belongs to a worktree about once every 5 minutes
+  (including after a failed or timed-out probe). A sandbox the provider reports
   cold, warm or stopped is never probed, since that would wake and bill it. A
   changed boot id raises one notification naming the cause (`sprite restarted:
 likely out of memory (3.7 GB of 4.0 GB used before the restart)`, `it slept
@@ -535,8 +538,10 @@ while idle`, or `it reached its maximum lifetime`), a new kernel OOM kill
   not probed (a probe would wake and bill it); its health shows `unknown` with
   that reason. `--watch` refreshes every 5 s (`--interval`, at least 1) and
   prints a line when a restart or an out-of-memory kill is detected between
-  two probes. The same report is served read-only as `GET /v1/env/status` and
-  the MCP tool `env_status` (read scope; both take an optional `worktree`).
+  two probes. Within a running host process, SSH and mosh status reuses the
+  host/tool observation for up to five minutes across watch, control API and
+  fleet reports. The same report is served read-only as `GET /v1/env/status`
+  and the MCP tool `env_status` (read scope; both take an optional `worktree`).
 - **Provision field.** `thegn agent run --json` and a headless `session open`
   carry `provision`: `none` (not a provider env, or already provisioned),
   `claimed_spare` or `provisioned`.
@@ -885,6 +890,9 @@ default for experimental providers.
   only after the pane shows the probe's known shell prompt. It fails when the
   pane reports this machine's hostname (a silent local fallback) and refuses
   to drive a TUI if any config or state path escapes the throwaway directory.
+  A probe `SKIP` exits successfully by default; `--require-prompt` makes every
+  `SKIP` exit nonzero, including when the ready command does not run after a
+  prompt appears. The JSON status remains `SKIP` in either mode.
 
 Latency and throughput are measured and printed, not held to fixed budgets.
 
@@ -892,12 +900,12 @@ Latency and throughput are measured and printed, not held to fixed budgets.
 
 Every command that would destroy, recycle or release a provider sandbox first
 pulls its commits home, and refuses when the pull fails or the sandbox holds
-uncommitted or untracked paths (any `git status --porcelain` line). Force skips
-only the refusal and says what is lost.
+uncommitted or untracked paths (any `git status --porcelain` line). Each command
+documents its explicit loss override.
 
 | command                         | behaviour                                                                                                                                                                                              | instead                                                                      |
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------- |
-| `wt rm`, TUI delete             | pulls first; refuses on a failed pull or a dirty sandbox. `--force` (and the TUI force delete) destroys anyway. With `--delete-branch`, a branch that received sandbox commits is kept, with a warning | commit inside the sandbox and retry, or `--force`                            |
+| `wt rm`, TUI delete             | pulls first; refuses on a failed pull or a dirty sandbox. `wt rm --yes` skips only the prompt; `--discard-sandbox` allows loss after an explicit confirmation, and deprecated `--force` aliases both. TUI force delete retains its existing behavior. With `--delete-branch`, a branch that received sandbox commits is kept, with a warning | commit inside the sandbox and retry, or `wt rm --yes --discard-sandbox`    |
 | `env down`                      | refuses a dirty sandbox or a failed pull: `could not pull back from sandbox <id>: ...; nothing was destroyed. Re-run with --force to destroy anyway`. `--stop` never refuses                           | `env down --force`, or `env down --stop` to park it                          |
 | `env deprovision <id>`          | never destroys a sandbox bound to a registered worktree; `--all` skips those and refuses when a binding cannot be resolved                                                                             | `env down --worktree <wt>` or `wt rm <wt>` first                             |
 | `env rm`                        | refuses while a registered worktree resolves to that env with a provider sandbox                                                                                                                       | `env down --worktree <wt>`, `wt rm <wt>`, or `env set <env> --worktree <wt>` |
@@ -958,21 +966,24 @@ work (git reads, container lifecycle) always uses ssh; the interactive
 pane uses mosh by default, so it survives network changes. `[remote]`
 tunes keepalives, timeouts, and retry backoff for flaky links.
 
-**Persistence needs dtach or mosh-server on the remote.** A pane survives a
-detach only if the remote has `dtach` (plain ssh panes) or `mosh-server` (mosh
-panes). Without either, the remote shell ends when the client detaches or is
-killed, and relaunching opens a fresh shell. thegn prints a one-line warning
-in the pane at launch when `dtach` is missing (or unusable) over ssh,
-and `thegn doctor` reports it (below). Fix: `brew install
-dtach` (macOS) or `apt install dtach` (Debian/Ubuntu), or install
-`mosh-server` and set `transport = "mosh"` for the env.
+**SSH panes require a persistence transport before launch.** Plain SSH panes
+start only when usable `dtach` is available. Mosh panes start with
+`mosh-server`; if mosh cannot start and the pane falls back to SSH, that
+fallback also requires usable `dtach`. A working mosh path also needs the
+local `mosh` client to start the remote server. If a required tool is absent or
+unusable, the pane prints a warning and exits before running the command. In
+that case, the shell will not survive detach and relaunching opens a fresh
+shell. `thegn doctor` reports the persistence status (below). Fix plain SSH or
+SSH fallback with `brew install dtach` (macOS) or `apt install dtach`
+(Debian/Ubuntu), or install `mosh-server`, install the local `mosh` client,
+and set `transport = "mosh"` for the env.
 
 `thegn doctor` preflights each `[env.<name>] placement = "ssh"` with its own
 ssh target over a short, bounded ssh probe: whether the host is reachable, and
-whether `mosh-server`, `dtach`, `podman` and `docker` are present. When `dtach`
-is absent and the env is not configured to use an available `mosh-server`,
-doctor warns that panes end on detach and names the install commands above. If
-no container runtime is found, the launch
+whether `mosh-server`, `dtach`, `podman` and `docker` are present. When the
+configured pane transport has no usable persistence tool, doctor warns that
+the pane will be refused and names the install commands above. Named-host SSH
+envs use the same host connection settings as launch. If no container runtime is found, the launch
 halts and names the fix: install podman or docker there, or set
 `[env.<name>.sandbox] backend = "none"`
 to run bare on that host with no sandbox. The halt also offers
@@ -981,9 +992,10 @@ machine) for this session only; nothing is remembered.
 
 If the remote host has no `mosh-server`, the pane prints mosh's error and a
 one-line notice saying how to install mosh (or set `transport = "ssh"`), then
-continues over plain ssh. The same happens when mosh cannot start a server for
-another reason. A pane that keeps crashing reports its last real error line,
-not the ssh login banner.
+tries plain SSH. That fallback starts only when usable `dtach` is available;
+otherwise it prints the SSH persistence warning and refuses to start the pane.
+The same happens when mosh cannot start a server for another reason. A pane
+that keeps crashing reports its last real error line, not the ssh login banner.
 
 > Remote worktrees over SSH/mosh are supported on the stable channel. Kubernetes
 > and cloud providers other than Sprites and Vercel are not live-verified and
@@ -994,15 +1006,15 @@ Daytona is in maintenance: thegn drives its REST API; interactive panes need
 the ssh gateway (planned). `thegn doctor` marks a Daytona env experimental and
 `live_verified: false`, like Hetzner.
 
-The bridge helper is uploaded to a staged file and checked by SHA-256 before
-it is moved into place. If the install cannot be verified, the bridge
-connection is skipped.
-The helper lives at `/var/tmp/thegn-bridge/<sha256>/thegn`, outside the
-worktree. Its digest is re-checked before thegn starts it through a provider's
-native exec API or for a reverse tunnel.
-A provider launch through its control command, such as a vendor CLI or SSH,
-checks the digest again before running the helper; changed bytes are refused
-with `thegn: resident bridge digest mismatch`.
+For Sprites, the static bridge is uploaded to a staged file and checked by
+SHA-256 before it is moved into place. If the install cannot be verified, the
+bridge connection is skipped. It lives at
+`/var/tmp/thegn-bridge/<sha256>/thegn`, outside the worktree. Its digest is
+re-checked before thegn starts it through the provider's native exec API or
+for a reverse tunnel. A provider launch through its control command, such as a
+vendor CLI, checks the digest again before running the helper; changed bytes
+are refused with `thegn: resident bridge digest mismatch`. Vercel uses its
+host-side `vercel-exec` bridge and does not upload or retain this helper.
 When a provider's `exec_command` uses `ssh` with a host, its checked bridge
 launch is passed to the remote shell as one quoted word.
 The resident bridge scrubs secret-shaped text, including tokens, credentials in

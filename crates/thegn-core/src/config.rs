@@ -256,23 +256,21 @@ macro_rules! config_enum {
         // macro defines is strict-checked by `config validate` by
         // construction, no hand-maintained key list.
         impl schemars::JsonSchema for $name {
-            fn schema_name() -> String {
+            fn schema_name() -> std::borrow::Cow<'static, str> {
                 stringify!($name).into()
             }
             fn json_schema(
-                _: &mut schemars::r#gen::SchemaGenerator,
-            ) -> schemars::schema::Schema {
-                let mut obj = schemars::schema::SchemaObject {
-                    instance_type: Some(schemars::schema::InstanceType::String.into()),
-                    enum_values: Some(vec![$( serde_json::Value::from($canon) ),+]),
-                    ..Default::default()
-                };
+                _: &mut schemars::SchemaGenerator,
+            ) -> schemars::Schema {
                 // Every spelling (canonical + aliases) of each reserved
                 // variant, so the strict walker can reject an alias of a
                 // reserved kind too.
                 let mut reserved: Vec<&'static str> = Vec::new();
                 $( if false $(|| $res)? { reserved.push($canon); $( reserved.push($alias); )* } )+
-                obj.extensions.insert(
+                let mut schema = serde_json::Map::new();
+                schema.insert("type".to_string(), serde_json::Value::from("string"));
+                schema.insert("enum".to_string(), serde_json::json!([$($canon),+]));
+                schema.insert(
                     crate::config_validate::ENUM_MARKER.to_string(),
                     serde_json::json!({
                         "kind": $kind,
@@ -282,7 +280,7 @@ macro_rules! config_enum {
                         "reserved": reserved,
                     }),
                 );
-                schemars::schema::Schema::Object(obj)
+                schema.into()
             }
         }
 
@@ -859,8 +857,9 @@ pub struct MergeQueueConfig {
     pub remote_mode: MergeRemoteMode,
     /// Branch the fold advances. `"auto"` resolves it per repo (HEAD/default).
     pub target_branch: String,
-    /// Shell command gating the CAS-advance. Empty disables it. Keep it lean
-    /// (e.g. `just test`): pre-push already ran clippy + test before enqueue.
+    /// Shell command gating the CAS-advance. An empty command holds landing
+    /// unless a commit- and target-bound trusted gate attestation matches.
+    /// Keep it lean (e.g. `just test`): pre-push already ran clippy + test before enqueue.
     ///
     /// It runs in a **bare checkout of the folded tip with no dependencies
     /// installed** — no `node_modules`, no virtualenv, no `.direnv`. A command
@@ -891,7 +890,9 @@ pub struct MergeQueueConfig {
     /// (`gate_error`), never a red build attributed to the branch.
     /// Filesystem calls and uninterruptible process I/O cannot be preempted.
     pub gate_timeout_secs: u64,
-    /// Whether to run `gate_command` at all.
+    /// Whether to run `gate_command` automatically. Disabling it does not
+    /// authorize an ungated landing; only a matching trusted attestation can
+    /// take the gate-skip path.
     pub gate_on: bool,
     /// Where the gate's commands run: `"off"` (default) on the host, or
     /// `"sealed"` inside the repo's sealed sandbox (network `none`, no
@@ -1666,6 +1667,10 @@ pub struct ClipboardConfig {
     /// any register rows left by an earlier build are deleted at startup. Copied
     /// text can carry secrets, so retention on disk is opt-in.
     pub persist_registers: bool,
+    /// Allow pane OSC 52 sets to write the outer terminal clipboard. Default
+    /// `false`: enabling this is explicit user consent for pane output to
+    /// change the clipboard; OSC 52 reads remain unsupported.
+    pub allow_pane_writes: bool,
 }
 
 impl Default for ClipboardConfig {
@@ -1676,6 +1681,7 @@ impl Default for ClipboardConfig {
             remote_dir: "~/.cache/thegn/paste".to_string(),
             keep_hours: 24,
             persist_registers: false,
+            allow_pane_writes: false,
         }
     }
 }
@@ -1813,8 +1819,9 @@ impl Default for MediaConfig {
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct UsageConfig {
-    /// Master switch. `false` ⇒ no badge, no panel section, no gathering, and
-    /// the `open-usage` overlay reports the feature off.
+    /// Master switch. Off by default; set to `true` to opt into usage tracking.
+    /// `false` ⇒ no badge, no panel section, no gathering, and the
+    /// `open-usage` overlay reports the feature off.
     pub enabled: bool,
     /// Allow the outward-facing live fetches (Claude `/api/oauth/usage`,
     /// Antigravity quota summary) using the on-disk OAuth token.
@@ -1872,7 +1879,7 @@ pub struct UsageConfig {
 impl Default for UsageConfig {
     fn default() -> Self {
         UsageConfig {
-            enabled: true,
+            enabled: false,
             allow_network: false,
             hidden: Vec::new(),
             statusbar: true,
@@ -2549,30 +2556,23 @@ pub struct KeybindConfig {
     pub emacs: BTreeMap<String, String>,
 }
 
-// Schemars 0.8 loses the flattened map's additionalProperties when it
-// coexists with named mode maps. Describe the actual serde shape explicitly.
+// Schemars loses the flattened map's additionalProperties when it coexists
+// with named mode maps. Describe the actual serde shape explicitly.
 impl schemars::JsonSchema for KeybindConfig {
-    fn schema_name() -> String {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
         "KeybindConfig".into()
     }
 
-    fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
-        use schemars::schema::{InstanceType, ObjectValidation, SchemaObject};
-        let chord = generator.subschema_for::<String>();
-        let mode = generator.subschema_for::<BTreeMap<String, String>>();
-        SchemaObject {
-            instance_type: Some(InstanceType::Object.into()),
-            object: Some(Box::new(ObjectValidation {
-                properties: ["vim_normal", "vim_insert", "emacs"]
-                    .into_iter()
-                    .map(|name| (name.to_string(), mode.clone()))
-                    .collect(),
-                additional_properties: Some(Box::new(chord)),
-                ..Default::default()
-            })),
-            ..Default::default()
-        }
-        .into()
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "object",
+            "properties": {
+                "vim_normal": { "type": "object", "additionalProperties": { "type": "string" } },
+                "vim_insert": { "type": "object", "additionalProperties": { "type": "string" } },
+                "emacs": { "type": "object", "additionalProperties": { "type": "string" } }
+            },
+            "additionalProperties": { "type": "string" }
+        })
     }
 }
 
@@ -2702,6 +2702,9 @@ pub struct WorkspaceConfig {
     /// the command-shaped keys can be set without an approval step.
     #[serde(skip_serializing_if = "MergeQueueOverlay::is_empty")]
     pub merge_queue: MergeQueueOverlay,
+    /// Trusted per-repository path merge strategies (`[workspace.<slug>.merge]`).
+    #[serde(skip_serializing_if = "crate::config_merge::MergeConfig::is_empty")]
+    pub merge: crate::config_merge::MergeConfig,
     /// Per-repo `[pr_queue]`. A repo's review rules, merge method, and base
     /// conventions are repository facts, exactly like the merge queue's gate.
     #[serde(skip_serializing_if = "PrQueueOverlay::is_empty")]
@@ -3844,37 +3847,23 @@ impl AppsConfig {
 struct AppTabId;
 
 impl schemars::JsonSchema for AppTabId {
-    fn schema_name() -> String {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
         "AppTabId".into()
     }
 
-    // Schemars 0.8 spells "inline me rather than emit a `$ref`" as
-    // `is_referenceable() -> false`; `inline_schema` is the 1.x name and is not a
-    // member of this trait (E0407).
-    fn is_referenceable() -> bool {
-        false
+    // Keep this tiny schema inline at each use site, as it was before the
+    // Schemars 1.x API migration.
+    fn inline_schema() -> bool {
+        true
     }
 
-    fn json_schema(_: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
-        schemars::schema::Schema::Object(schemars::schema::SchemaObject {
-            instance_type: Some(schemars::schema::InstanceType::String.into()),
-            subschemas: Some(Box::new(schemars::schema::SubschemaValidation {
-                any_of: Some(vec![
-                    schemars::schema::Schema::Object(schemars::schema::SchemaObject {
-                        enum_values: Some(vec!["work".into(), "observe".into()]),
-                        ..Default::default()
-                    }),
-                    schemars::schema::Schema::Object(schemars::schema::SchemaObject {
-                        string: Some(Box::new(schemars::schema::StringValidation {
-                            pattern: Some("^plugin:[A-Za-z0-9._-]+:[A-Za-z0-9._-]+$".into()),
-                            ..Default::default()
-                        })),
-                        ..Default::default()
-                    }),
-                ]),
-                ..Default::default()
-            })),
-            ..Default::default()
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "anyOf": [
+                { "enum": ["work", "observe"] },
+                { "pattern": "^plugin:[A-Za-z0-9._-]+:[A-Za-z0-9._-]+$" }
+            ]
         })
     }
 }
@@ -3968,7 +3957,9 @@ pub struct DiagnosticsConfig {
 pub struct UpdateConfig {
     /// Check GitHub once per day for a newer release and show a notice.
     /// Unset: on for stable builds, off for dev builds. An explicit `true` or
-    /// `false` applies on every channel.
+    /// `false` applies on every channel. `THEGN_UPDATE_CHECK=false` is a final
+    /// opt-out, including over `--set`; `true` overrides the file, while an
+    /// explicit `--set` takes precedence over `true`.
     pub check: Option<bool>,
 }
 
@@ -5372,10 +5363,21 @@ impl Default for PaletteConfig {
     }
 }
 
-/// `[panel]` — the right accordion panel.
+config_enum! {
+    /// `[panel] plain_terminal` controls a local UI default, so it is a file-only
+    /// setting; per-cwd explicit toggles remain runtime state.
+    pub enum PlainTerminalPanel: "panel plain_terminal" {
+        Hidden = "hidden",
+        Collapsed = "collapsed",
+        Shown = "shown",
+    } default = Hidden;
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct PanelConfig {
+    /// Default right-panel visibility when the active terminal is outside git.
+    pub plain_terminal: PlainTerminalPanel,
     /// Section display order, by key (`"changes"`, `"git"`, `"files"`,
     /// `"tests"`, `"debug"`, `"sandbox"`, `"db"`, `"telemetry"`, `"keys"`).
     /// Sections omitted from the list are hidden; an empty list (the default)
@@ -5408,6 +5410,7 @@ pub struct PanelConfig {
 impl Default for PanelConfig {
     fn default() -> Self {
         Self {
+            plain_terminal: PlainTerminalPanel::default(),
             sections: Vec::new(),
             collapse_on_escape: true,
             width: None,
@@ -5621,6 +5624,8 @@ pub struct Config {
     /// registration, or an enqueue being forwarded to another host before a repo
     /// root exists).
     pub merge_queue: MergeQueueConfig,
+    /// `[merge]` — per-path append-only conflict resolution strategies.
+    pub merge: crate::config_merge::MergeConfig,
     /// `[pr_queue]` — watch queued pull requests on the forge, optionally fix
     /// blockers with an agent, and merge them once green. Off by default (it is
     /// the one part of the shell that makes network writes).
@@ -5850,6 +5855,7 @@ impl Default for Config {
             daemon: DaemonConfig::default(),
             serve: ServeConfig::default(),
             merge_queue: MergeQueueConfig::default(),
+            merge: crate::config_merge::MergeConfig::default(),
             pr_queue: PrQueueConfig::default(),
             autopilot: AutopilotConfig::default(),
             jobs: JobsConfig::default(),
@@ -5972,6 +5978,7 @@ pub struct ConfigOverlay {
     pub diagnostics_crash_reports: Option<bool>,
     pub diagnostics_crash_retention: Option<usize>,
     pub diagnostics_ring_size: Option<usize>,
+    pub update_check: Option<bool>,
     pub database_migration_authority: Option<MigrationAuthority>,
     pub database_migration_executable: Option<String>,
     pub serve_browser_bundle_dir: Option<String>,
@@ -6077,6 +6084,9 @@ impl ConfigOverlay {
             self.diagnostics_crash_retention
         );
         set!(base.diagnostics.ring_size, self.diagnostics_ring_size);
+        if let Some(v) = self.update_check {
+            base.update.check = Some(v);
+        }
         set!(
             base.database.migration_authority,
             self.database_migration_authority
@@ -6366,6 +6376,11 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
         o.diagnostics_ring_size = parse_num(v, "THEGN_DIAGNOSTICS_RING_SIZE").map(|n| n as usize);
     }
 
+    // [update] — explicit opt-out for the release availability request.
+    if let Some(v) = env.get("THEGN_UPDATE_CHECK") {
+        o.update_check = parse_bool(&v, "THEGN_UPDATE_CHECK");
+    }
+
     // [database] — startup-only schema ownership. The executable pin is an
     // especially useful launcher override for dev/live recipes.
     if let Some(v) = env.get("THEGN_DATABASE_MIGRATION_AUTHORITY") {
@@ -6638,8 +6653,11 @@ pub(crate) fn apply_env_overlay_checked(cfg: &mut Config, mut overlay: ConfigOve
     overlay.apply(cfg);
 }
 
-fn apply_env_duration_checked(cfg: &mut Config, env: &dyn EnvSource) {
-    apply_env_overlay_checked(cfg, env_overlay(env));
+fn apply_env_duration_checked(cfg: &mut Config, env: &dyn EnvSource) -> Option<bool> {
+    let overlay = env_overlay(env);
+    let update_check = overlay.update_check;
+    apply_env_overlay_checked(cfg, overlay);
+    update_check
 }
 
 impl Config {
@@ -6733,7 +6751,7 @@ impl Config {
             config_warn(&format!("profile config {}: {e}", pfile.display()));
         }
 
-        apply_env_duration_checked(&mut cfg, env);
+        let update_check_env = apply_env_duration_checked(&mut cfg, env);
 
         // Apply dot-notation overrides
         for ov in cli_overrides {
@@ -6742,6 +6760,9 @@ impl Config {
             {
                 config_warn(&format!("--set {key}={val} failed: {e}"));
             }
+        }
+        if update_check_env == Some(false) {
+            cfg.update.check = Some(false);
         }
 
         if let Some(warning) = cfg.sandbox.warm_direnv.deprecation_warning() {
@@ -6764,11 +6785,14 @@ impl Config {
             Err(e) => {
                 config_warn(&format!("parse error: {e}; using defaults"));
                 let mut cfg = Config::default();
-                apply_env_duration_checked(&mut cfg, env);
+                let update_check_env = apply_env_duration_checked(&mut cfg, env);
                 for ov in cli_overrides {
                     if let Some((key, val)) = ov.split_once('=') {
                         let _ = Self::apply_override_str(&mut cfg, key, val); // best-effort: the parse-error path was already surfaced via config_warn; overrides still apply so env/THEGN_* win
                     }
+                }
+                if update_check_env == Some(false) {
+                    cfg.update.check = Some(false);
                 }
                 if let Some(warning) = cfg.sandbox.warm_direnv.deprecation_warning() {
                     config_warn(warning);
@@ -7360,6 +7384,55 @@ impl Config {
         issues
     }
 
+    /// Whether this repo supplies an explicit tracker scope, which takes
+    /// precedence over scope inferred from branch and issue-link history.
+    pub fn repo_has_explicit_issue_scope(&self, repo_root: &std::path::Path) -> bool {
+        self.repo_has_explicit_issue_selection(repo_root)
+            || !self.repo_explicit_issue_scope_accounts(repo_root).is_empty()
+    }
+
+    /// Whether the repo overlay explicitly selects providers or accounts.
+    pub fn repo_has_explicit_issue_selection(&self, repo_root: &std::path::Path) -> bool {
+        load_repo_overlay(repo_root).is_some_and(|overlay| {
+            overlay.issues.accounts.is_some() || overlay.issues.providers.is_some()
+        })
+    }
+
+    /// Account names where an overlay pin survived the same restrict-only
+    /// resolution used by `repo_issues`.
+    pub fn repo_explicit_issue_scope_accounts(
+        &self,
+        repo_root: &std::path::Path,
+    ) -> std::collections::HashSet<String> {
+        let Some(overlay) = load_repo_overlay(repo_root) else {
+            return std::collections::HashSet::new();
+        };
+        let scope = overlay.issues;
+        let effective = self.repo_issues(Some(repo_root));
+        effective
+            .active_accounts()
+            .into_iter()
+            .filter(|account| match account.provider {
+                crate::config_issues::IssueProviderKind::Linear => scope
+                    .linear
+                    .team_id
+                    .as_ref()
+                    .is_some_and(|pin| &account.team_id == pin),
+                crate::config_issues::IssueProviderKind::Jira => scope
+                    .jira
+                    .project_key
+                    .as_ref()
+                    .is_some_and(|pin| &account.project_key == pin),
+                crate::config_issues::IssueProviderKind::Kaneo => {
+                    scope.kaneo.project_id.as_ref().is_some_and(|pin| &account.project_id == pin)
+                        || scope.kaneo.workspace_id.as_ref().is_some_and(|pin| &account.workspace_id == pin)
+                }
+                _ => false,
+            })
+            .map(|account| account.name)
+            .collect()
+    }
+
     /// The effective sandbox config for a worktree's repo: global `[sandbox]` +
     /// profile overlay, with the repo `.thegn.*` overlay **clamped** and
     /// `[workspace.<slug>]` mounts extended. Fail-closed (gated requests denied);
@@ -7415,6 +7488,18 @@ impl Config {
         }
         mq.heavy_gate = (&self.sandbox.limits).into();
         mq
+    }
+
+    /// Effective merge strategies for a repository, with its trusted workspace
+    /// rules overriding profile-wide rules of the same path pattern.
+    pub fn repo_merge(&self, repo_root: &Path) -> crate::config_merge::MergeConfig {
+        let mut merge = self.merge.clone();
+        if let crate::workspace_overlay::WorkspaceOverlay::Selected { overlay, .. } =
+            self.workspace_overlay(repo_root)
+        {
+            overlay.merge.clone().apply(&mut merge);
+        }
+        merge
     }
 
     /// The trusted `[workspace.<key>]` overlay for a repository ROOT — the
@@ -8101,14 +8186,32 @@ mod usage_default_tests {
     use super::*;
 
     #[test]
-    fn usage_network_polling_is_opt_in() {
+    fn usage_is_opt_in_by_default_on_stable() {
         let cfg = UsageConfig::default();
+        assert!(!cfg.enabled, "fresh stable config does not gather usage");
         assert!(
             !cfg.allow_network,
             "no credentialed fetch until the user opts in"
         );
-        // Offline sources (Codex rollups) and the feature itself stay on.
-        assert!(cfg.enabled);
+        let mut stable = Config {
+            usage: cfg,
+            ..Config::default()
+        };
+        assert!(stable
+            .clamp_to_channel(crate::channel::Channel::Stable)
+            .is_empty());
+        assert!(!stable.usage.enabled);
+
+        let mut shipped: Config = toml::from_str(include_str!(
+            "../../../config/config.toml.example"
+        ))
+        .expect("shipped example config parses");
+        let clamp_notes = shipped.clamp_to_channel(crate::channel::Channel::Stable);
+        assert!(
+            clamp_notes.iter().all(|feature| feature.id() != "usage"),
+            "usage is not a channel-gated feature"
+        );
+        assert!(!shipped.usage.enabled, "fresh installs keep usage disabled");
     }
 
     #[test]

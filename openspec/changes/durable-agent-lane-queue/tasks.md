@@ -1,0 +1,9 @@
+- [x] Add pure lane state, slot admission, and queued selection policy.
+- [x] Add the v124 lane and lane-event database schema.
+- [x] Add idempotent lane insertion and row reads.
+- [x] Add `fleet lanes add|list|show` and CLI documentation.
+- [x] Add pure policy, lane spec, and migration regression tests.
+- [ ] Add the runner and start pacing.
+- [ ] Add drain, stop, resize, process placement, and config.
+- [ ] Add restart and daemon re-adoption.
+- [ ] Add control API and MCP projections.

@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::config_capture::ConfigSourceReader;
 use thegn_core::config_repo::RepoOverlayDiscovery;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,24 +137,36 @@ fn validate_toml_file(health: &mut ConfigHealth, layer: Layer, path: &Path) {
         }
         Layer::Repo => thegn_core::config_validate::UnknownKeys::Reject,
     };
-    let body = match std::fs::read_to_string(path) {
-        Ok(body) => {
-            if layer == Layer::Main {
-                health.main_present = true;
+    let body = match crate::platform::config_file_capture::startup_reader().read_bounded(
+        path,
+        thegn_core::config_budget::MAX_SOURCE_BYTES,
+    ) {
+        Ok(Some(bytes)) => match String::from_utf8(bytes) {
+            Ok(body) => {
+                if layer == Layer::Main {
+                    health.main_present = true;
+                }
+                body
             }
-            body
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => {
+                if layer == Layer::Main {
+                    health.main_present = true;
+                }
+                add_problem(
+                    health,
+                    layer,
+                    path,
+                    "configuration source is not valid UTF-8".into(),
+                );
+                return;
+            }
+        },
+        Ok(None) => return,
         Err(error) => {
             if layer == Layer::Main {
                 health.main_present = true;
             }
-            add_problem(
-                health,
-                layer,
-                path,
-                format!("cannot read configuration: {error}"),
-            );
+            add_problem(health, layer, path, format!("cannot read configuration: {error}"));
             return;
         }
     };
@@ -305,6 +318,32 @@ pub(crate) fn render_findings(health: &ConfigHealth) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_config_is_reported_with_its_source_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oversized-config.toml");
+        std::fs::write(
+            &path,
+            vec![b' '; thegn_core::config_budget::MAX_SOURCE_BYTES + 1],
+        )
+        .unwrap();
+        let mut health = ConfigHealth {
+            main_path: path.clone(),
+            profile_path: None,
+            repo_path: None,
+            main_present: false,
+            findings: Vec::new(),
+            main_problems: 0,
+            profile_problems: 0,
+            repo_problems: 0,
+            warnings: 0,
+        };
+        validate_toml_file(&mut health, Layer::Main, &path);
+        assert_eq!(health.main_problems, 1);
+        assert_eq!(health.findings[0].path, path);
+        assert!(health.findings[0].message.contains("byte limit"));
+    }
 
     #[test]
     fn doctor_reports_control_characters_in_path_and_host_settings() {

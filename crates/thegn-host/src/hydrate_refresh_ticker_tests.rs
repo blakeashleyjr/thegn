@@ -14,6 +14,8 @@ struct Observations {
     daemon: Vec<u64>,
     containers: Vec<u64>,
     container_wakes: Vec<bool>,
+    stats: Vec<u64>,
+    stats_wakes: usize,
 }
 
 struct FixtureIo {
@@ -22,6 +24,7 @@ struct FixtureIo {
     finished: mpsc::SyncSender<()>,
     observed: Arc<Mutex<Observations>>,
     demand: Arc<std::sync::atomic::AtomicU8>,
+    stats_demand: Arc<std::sync::atomic::AtomicBool>,
     container_changed: Arc<std::sync::atomic::AtomicBool>,
     tick: u64,
 }
@@ -70,8 +73,14 @@ impl TickerIo for FixtureIo {
     fn connection_recovery_due(&self) -> bool {
         false
     }
+    fn stats_demand(&self) -> bool {
+        self.stats_demand.load(Ordering::Relaxed)
+    }
     fn send_stats_if_due(&mut self) -> Result<bool, ()> {
-        Ok(false)
+        let mut observed = self.observed.lock().unwrap();
+        observed.stats.push(self.tick);
+        observed.stats_wakes = observed.stats_wakes.saturating_add(1);
+        Ok(true)
     }
     fn container_demand(&self) -> ContainerDemand {
         ContainerDemand::from_signal(self.demand.load(Ordering::Relaxed))
@@ -102,6 +111,7 @@ struct Fixture {
     observed: Arc<Mutex<Observations>>,
     wakes: Arc<std::sync::atomic::AtomicUsize>,
     demand: Arc<std::sync::atomic::AtomicU8>,
+    stats_demand: Arc<std::sync::atomic::AtomicBool>,
     container_changed: Arc<std::sync::atomic::AtomicBool>,
     events: Vec<(u64, &'static str)>,
     tick: u64,
@@ -115,6 +125,7 @@ impl Fixture {
         let observed = Arc::new(Mutex::new(Observations::default()));
         let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let demand = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let stats_demand = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let container_changed = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let notify = wakes.clone();
         // Exactly the config-to-effective-cadence projection used by the live
@@ -129,6 +140,7 @@ impl Fixture {
                 finished,
                 observed: observed.clone(),
                 demand: demand.clone(),
+                stats_demand: stats_demand.clone(),
                 container_changed: container_changed.clone(),
                 tick: 0,
             },
@@ -145,6 +157,7 @@ impl Fixture {
             observed,
             wakes,
             demand,
+            stats_demand,
             container_changed,
             events: Vec::new(),
             tick: 0,
@@ -485,6 +498,19 @@ fn identical_container_snapshot_does_not_wake_but_a_change_does() {
 }
 
 #[test]
+fn idle_tick_schedules_no_new_wake() {
+    let mut fixture = Fixture::start(&configured());
+    fixture.advance_to(1);
+
+    assert!(fixture.events.is_empty(), "an idle slot schedules no refresh");
+    assert_eq!(
+        fixture.wakes.load(Ordering::Relaxed),
+        0,
+        "an idle slot does not pulse the event-loop waker"
+    );
+}
+
+#[test]
 fn adversarial_cadences_keep_the_running_shared_ticker_delivering_unrelated_work() {
     for value in [1u64 << 61, u64::MAX] {
         for family in [
@@ -567,7 +593,7 @@ fn disabled_optional_cadences_remain_silent_in_the_running_shared_ticker() {
     }
     assert_eq!(ticker.ticks("pr"), [40, 80, 120]);
     assert_eq!(ticker.ticks("clock"), [120]);
-    assert_eq!(ticker.ticks("issues"), [120]);
+    assert!(ticker.ticks("issues").is_empty());
     ticker.finish();
 }
 
@@ -582,7 +608,7 @@ fn startup_and_periodic_requests_coalesce_in_the_running_shared_ticker() {
     assert!(!ticker.ticks("fetch").contains(&STARTUP_FETCH_SLOT));
     assert_eq!(ticker.ticks("prq"), [30, 60, 90, 120]);
     assert_eq!(ticker.ticks("calendar"), [120]);
-    assert_eq!(ticker.ticks("issues"), [120]);
+    assert!(ticker.ticks("issues").is_empty());
     assert_eq!(ticker.ticks("usage"), [USAGE_FIRST_SLOT, 120]);
     assert!(!ticker.ticks("model").contains(&120));
     assert_eq!(ticker.ticks("pr"), [40, 80, 120]);
@@ -657,6 +683,7 @@ fn live_owner_reloads_every_ticker_class_through_the_event_envelope() {
             finished,
             observed,
             demand: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            stats_demand: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             container_changed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tick: 0,
         },
@@ -1021,6 +1048,38 @@ fn pr_cadence_follows_the_watch_interval() {
 }
 
 #[test]
+fn stats_worker_stays_idle_without_consumers_and_resumes_on_demand() {
+    let cfg = configured();
+    let mut ticker = Fixture::start(&cfg);
+    ticker.advance_to(4);
+    {
+        let observed = ticker.observed.lock().unwrap();
+        assert!(observed.stats.is_empty());
+        assert_eq!(observed.stats_wakes, 0);
+    }
+
+    ticker.stats_demand.store(true, Ordering::Relaxed);
+    ticker.advance_to(6);
+    {
+        let observed = ticker.observed.lock().unwrap();
+        assert_eq!(observed.stats, [5, 6]);
+        assert_eq!(observed.stats_wakes, 2);
+    }
+    ticker.finish();
+}
+
+#[test]
+fn idle_issue_refresh_cadence_is_bounded_to_twelve_passes_per_hour() {
+    let mut ticker = Fixture::start(&configured());
+    ticker.advance_to(7_200);
+    assert_eq!(
+        ticker.ticks("issues"),
+        (1..=12).map(|pass| pass * 600).collect::<Vec<_>>()
+    );
+    ticker.finish();
+}
+
+#[test]
 fn fleet_and_pr_slots_follow_a_live_reconfigure() {
     let base = ScheduleConfig::from_config(&configured());
     let armed = ScheduleConfig {
@@ -1046,6 +1105,7 @@ fn fleet_and_pr_slots_follow_a_live_reconfigure() {
             finished,
             observed: Arc::new(Mutex::new(Observations::default())),
             demand: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            stats_demand: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             container_changed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tick: 0,
         },

@@ -64,6 +64,7 @@ const ROOT_COVERAGE: &[(&str, &str)] = &[
     ("db", "internal: state maintenance"),
     ("setup", "THE-2512 / THE-2525"),
     ("completions", "shell integration: completion setup"),
+    ("instance", "THE-2525"),
 ];
 
 #[cfg(test)]

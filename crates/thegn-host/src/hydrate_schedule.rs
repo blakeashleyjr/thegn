@@ -201,10 +201,18 @@ impl ScheduleConfig {
                     500,
                 )
             }),
-            usage_every_slots: cfg.usage.enabled.then(|| {
-                thegn_core::time_policy::cadence_slots(cfg.usage.effective_poll_secs(), 60, 500)
+            // Proxy budget alerts share the off-loop usage poll cadence but do
+            // not require account tracking to be enabled.
+            usage_every_slots: (cfg.usage.enabled
+                || (cfg.model_proxy.enabled && cfg.model_proxy.budget.enabled))
+                .then(|| {
+                    thegn_core::time_policy::cadence_slots(
+                        cfg.usage.effective_poll_secs(),
+                        60,
+                        500,
+                    )
                     .get()
-            }),
+                }),
             weather_every_slots: cfg.weather.poll_secs().map(|secs| {
                 thegn_core::time_policy::cadence_slots(
                     secs,
@@ -266,6 +274,9 @@ impl ScheduleOwner {
         daemon_slot: crate::snapshot_slot::SnapshotSlot<crate::chrome::DaemonStatus>,
         stats_interval_ms: Arc<AtomicU64>,
         stats_live: Arc<std::sync::atomic::AtomicBool>,
+        stats_demand: Arc<std::sync::atomic::AtomicBool>,
+        base_stats_demand: Arc<std::sync::atomic::AtomicBool>,
+        process_stats_live: Arc<std::sync::atomic::AtomicBool>,
         containers_live: Arc<std::sync::atomic::AtomicBool>,
         container_demand: Arc<std::sync::atomic::AtomicU8>,
         disk_path: std::path::PathBuf,
@@ -282,6 +293,9 @@ impl ScheduleOwner {
             daemon_slot,
             stats_interval_ms,
             stats_live,
+            stats_demand,
+            base_stats_demand,
+            process_stats_live,
             containers_live,
             container_demand,
             disk_path,
@@ -466,6 +480,16 @@ mod tests {
             projected.fleet_every_slots,
             projected.pr_every_slots,
         );
+    }
+
+    #[test]
+    fn proxy_budget_poll_remains_armed_when_usage_tracking_is_off() {
+        let mut cfg = Config::default();
+        cfg.usage.enabled = false;
+        cfg.model_proxy.enabled = true;
+        cfg.model_proxy.budget.enabled = true;
+        let schedule = ScheduleConfig::from_config(&cfg);
+        assert!(schedule.usage_every_slots.is_some());
     }
 
     #[test]

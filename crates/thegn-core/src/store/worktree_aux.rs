@@ -7,6 +7,10 @@ use crate::models::ContainerEvent;
 use crate::models::ShareOwner;
 use anyhow::Result;
 
+/// A stored issue-link row: worktree path, issue id, scoped identity, and
+/// Unix-second creation time.
+pub type RepoIssueLink = (String, String, Option<crate::issue::IssueRef>, i64);
+
 pub const MERGE_CLAIM_MAX_LEASE_MS: i64 = 5 * 60 * 1000;
 pub const MERGE_CLAIM_OWNER_HINT_MAX: usize = 64;
 pub const MERGE_CLAIM_LOST: &str = "merge claim lost";
@@ -748,6 +752,9 @@ pub trait WorktreeAuxStore {
     /// Associate `issue_id` (in `"<provider>:<key>"` form) with a worktree path.
     fn link_issue(&self, worktree_path: &str, issue_id: &str) -> Result<()>;
 
+    /// Insert a legacy unscoped link only when no row exists.
+    fn link_issue_if_absent(&self, worktree_path: &str, issue_id: &str) -> Result<bool>;
+
     /// Remove a worktree↔issue association.
     fn unlink_issue(&self, worktree_path: &str, issue_id: &str) -> Result<()>;
 
@@ -761,11 +768,53 @@ pub trait WorktreeAuxStore {
     fn link_issue_ref(&self, worktree_path: &str, issue_ref: &crate::issue::IssueRef)
     -> Result<()>;
 
+    /// Insert a scoped link only when no row exists for this worktree and issue.
+    fn link_issue_ref_if_absent(
+        &self,
+        worktree_path: &str,
+        issue_ref: &crate::issue::IssueRef,
+    ) -> Result<bool>;
+
+    /// Replace a stored row only when its current scoped identity (or legacy
+    /// unscoped state) still matches the confirmation snapshot.
+    fn replace_issue_link_ref_if_matches(
+        &self,
+        worktree_path: &str,
+        issue_id: &str,
+        issue_ref: &crate::issue::IssueRef,
+        expected: Option<&crate::issue::IssueRef>,
+    ) -> Result<bool>;
+
+    /// Replace a row with an unscoped link only while its stored identity matches.
+    fn replace_issue_link_legacy_if_matches(
+        &self,
+        worktree_path: &str,
+        issue_id: &str,
+        expected: Option<&crate::issue::IssueRef>,
+    ) -> Result<bool>;
+
+    /// Delete a stored row only while its current identity still matches.
+    fn unlink_issue_ref_if_matches(
+        &self,
+        worktree_path: &str,
+        issue_id: &str,
+        expected: Option<&crate::issue::IssueRef>,
+    ) -> Result<bool>;
+
     /// All issue ids and any valid stored account references, newest first.
     fn linked_issue_refs(
         &self,
         worktree_path: &str,
     ) -> Result<Vec<(String, Option<crate::issue::IssueRef>)>>;
+
+    /// Issue links for worktrees recorded under `repo_root`, plus the repo-root
+    /// checkout and supplied active worktree. Includes identity and Unix-second
+    /// creation time for the Issues panel's confirmation and detail views.
+    fn issue_links_for_repo(
+        &self,
+        repo_root: &str,
+        active_worktree: &str,
+    ) -> Result<Vec<RepoIssueLink>>;
 
     /// Record a reset target we are about to create, pruning each worktree's
     /// mark set to the freshest 100 (the undo planner only reads ~100 reflog

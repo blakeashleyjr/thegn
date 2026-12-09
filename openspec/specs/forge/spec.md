@@ -6,6 +6,35 @@ The forge seam: pull requests, reviews, checks, issues and caller identity on a 
 
 ## Requirements
 
+### Requirement: Forge text is safe at terminal and JSON boundaries
+
+Untrusted PR titles, branch names, issue titles, issue URLs, issue authors,
+issue bodies, notification text, and other forge supplied fields SHALL pass
+through the shared terminal text policy at human output boundaries. Single-line
+fields SHALL not add rows; issue bodies MAY retain their ordinary line layout
+while controls and bidi/invisible formatting are neutralized. `--json` output
+SHALL retain the original parsed values and SHALL encode terminal-sensitive
+characters as JSON escapes before writing bytes to the terminal. Provider
+models SHALL preserve exact refs, OIDs, and URLs for identity and cache checks.
+Desktop notifications SHALL pass text as data to a fixed platform script.
+
+#### Scenario: A PR title or ref contains control and bidi characters
+
+- **WHEN** a forge returns a PR title or branch with control or bidi characters
+- **THEN** human output has safe single-line text and stable display width
+- **AND** JSON contains lossless escaped values that parse back to the original
+
+#### Scenario: An issue body contains hostile text
+
+- **WHEN** a forge issue body contains bidi controls or terminal controls
+- **THEN** human issue output preserves ordinary body line breaks and neutralizes
+  the hostile characters
+
+#### Scenario: A notification contains a quote delimiter
+
+- **WHEN** provider text includes an apostrophe or quote delimiter
+- **THEN** the platform notification script treats it only as notification data
+
 ### Requirement: One forge trait
 
 Every forge operation (pull-request status, list, search, create, merge, draft/auto-merge toggles, reviews, comments, review threads, conversation, diff, checks re-run, issue list/get/create/comment, mention notifications, browser open, caller identity) SHALL go through the object-safe `thegn_core::forge::Forge` trait. Optional operations MUST be declared by a `ForgeCaps` bit and MUST default to `Err(ForgeError::Unsupported)`. Host code MUST obtain a forge from the `ForgeSet` and MUST NOT call the GitHub CLI layer directly; `just lint`'s `forge-leak` ratchet enforces this with an allowlist containing only the forge implementation files.

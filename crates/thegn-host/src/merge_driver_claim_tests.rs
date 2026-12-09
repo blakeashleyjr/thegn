@@ -347,7 +347,10 @@ fn budget_is_consumed_through_the_claim() {
                     "UPDATE merge_queue SET agent_attempts = 2 WHERE worktree = ?1",
                     [&attempt_worktree],
                 )?;
-                Ok(AttemptOutcome::GateFailed { log: "red".into() })
+                Ok(AttemptOutcome::GateFailed {
+                    base: "target-base".into(),
+                    log: "red".into(),
+                })
             },
             floor: |_: &str| crate::agent_run::AgentDispatch::Run(None),
             runner: move |_: &str,

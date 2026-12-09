@@ -43,6 +43,199 @@ fn sandbox_pin_resolution_honours_the_worktree_pin() {
 }
 
 #[test]
+fn untrusted_repo_overlay_cannot_loosen_trusted_sandbox_or_git_policy() {
+    let cfg: Config = toml::from_str(
+        r#"
+[sandbox]
+profile = "sealed"
+network = "none"
+env_passthrough = ["SAFE_NAME"]
+network_allow = ["safe.example"]
+
+[sandbox.git]
+mode = "read-only"
+"#,
+    )
+    .unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(
+        repo.path().join(".thegn.toml"),
+        r#"
+[sandbox]
+enabled = false
+backend = "none"
+profile = "open"
+network = "host"
+env_passthrough = ["GITHUB_TOKEN"]
+network_allow = ["evil.example"]
+
+[sandbox.git]
+mode = "full"
+credential = "user-token"
+"#,
+    )
+    .unwrap();
+
+    let resolved = crate::config_resolve::resolve_repo_sandbox(
+        &cfg,
+        repo.path(),
+        &crate::config_resolve::Approvals::deny_all(),
+    );
+    assert!(resolved.sandbox.enabled, "the repo cannot disable sandboxing");
+    assert_eq!(resolved.sandbox.profile, SandboxProfile::Sealed);
+    assert_eq!(resolved.sandbox.network, crate::config::Network::None);
+    assert_eq!(
+        resolved.sandbox.env_passthrough,
+        vec!["SAFE_NAME".to_string()]
+    );
+    assert_eq!(
+        resolved.sandbox.network_allow,
+        vec!["safe.example".to_string()]
+    );
+    assert!(resolved.sandbox.network_block.iter().any(|entry| entry == "*"));
+    assert_eq!(resolved.sandbox.git.mode, crate::config::SandboxGitMode::ReadOnly);
+    assert!(!resolved.sandbox.git.admits_git_token());
+    assert!(resolved
+        .events
+        .iter()
+        .any(|event| event.key == "sandbox.git"));
+    assert!(resolved.events.iter().any(|event| event.key == "sandbox.backend"));
+    assert!(resolved.events.iter().any(|event| event.key == "sandbox.profile"));
+    assert!(resolved.events.iter().any(|event| event.key == "sandbox.network"));
+}
+
+#[test]
+fn approving_gated_repo_requests_does_not_unlock_owner_only_policy() {
+    let cfg: Config = toml::from_str(
+        r#"
+[sandbox]
+profile = "sealed"
+network = "none"
+env_passthrough = ["SAFE_NAME"]
+network_allow = ["safe.example"]
+
+[sandbox.git]
+mode = "read-only"
+"#,
+    )
+    .unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(
+        repo.path().join(".thegn.toml"),
+        r#"
+[sandbox]
+enabled = false
+backend = "none"
+profile = "open"
+network = "host"
+env_passthrough = ["GITHUB_TOKEN"]
+network_allow = ["evil.example"]
+image = "example-image"
+mounts = ["/repo-data:/data:ro"]
+volumes = { named-volume = "/data" }
+
+[sandbox.git]
+mode = "full"
+credential = "user-token"
+"#,
+    )
+    .unwrap();
+    let denied = crate::config_resolve::resolve_repo_sandbox(
+        &cfg,
+        repo.path(),
+        &crate::config_resolve::Approvals::deny_all(),
+    );
+    let approvals = crate::config_resolve::Approvals::from_canonical(
+        denied
+            .pending
+            .iter()
+            .map(crate::config_resolve::GatedRequest::canonical),
+    );
+    let approved = crate::config_resolve::resolve_repo_sandbox(&cfg, repo.path(), &approvals);
+
+    assert!(approved.pending.is_empty());
+    assert_eq!(approved.sandbox.image, "example-image");
+    assert!(approved
+        .sandbox
+        .mounts
+        .iter()
+        .any(|mount| mount == "/repo-data:/data:ro"));
+    assert!(approved.sandbox.volumes.contains_key("named-volume"));
+    assert!(approved.sandbox.enabled);
+    assert_eq!(approved.sandbox.profile, SandboxProfile::Sealed);
+    assert_eq!(approved.sandbox.network, crate::config::Network::None);
+    assert_eq!(
+        approved
+            .sandbox
+            .env_passthrough
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["SAFE_NAME"]
+    );
+    assert_eq!(
+        approved.sandbox.network_allow,
+        vec!["safe.example".to_string()]
+    );
+    assert_eq!(approved.sandbox.git.mode, crate::config::SandboxGitMode::ReadOnly);
+    assert!(!approved.sandbox.git.admits_git_token());
+    for key in [
+        "sandbox.enabled",
+        "sandbox.backend",
+        "sandbox.profile",
+        "sandbox.network",
+        "sandbox.env_passthrough",
+        "sandbox.network_allow",
+        "sandbox.git",
+    ] {
+        assert!(
+            approved.events.iter().any(|event| event.key == key),
+            "missing denial for {key}"
+        );
+    }
+}
+
+#[test]
+fn trusted_workspace_mounts_extend_repo_sandbox_mounts() {
+    let repo = tempfile::tempdir().unwrap();
+    let name = crate::repo::repo_name(repo.path());
+    let slug = crate::util::slugify(&name);
+    let mut cfg = Config::default();
+    cfg.sandbox.mounts = vec!["/srv/global".to_string()];
+    cfg.workspace.insert(
+        slug,
+        crate::config::WorkspaceConfig {
+            repo_path: Some(repo.path().to_string_lossy().into_owned()),
+            sandbox_mounts: vec!["/srv/workspace:ro".to_string()],
+            ..Default::default()
+        },
+    );
+    std::fs::write(
+        repo.path().join(".thegn.toml"),
+        "[sandbox]\nmounts = ['/repo-data:ro']\n",
+    )
+    .unwrap();
+
+    let resolved = crate::config_resolve::resolve_repo_sandbox(
+        &cfg,
+        repo.path(),
+        &crate::config_resolve::Approvals::deny_all(),
+    );
+    assert!(resolved
+        .sandbox
+        .mounts
+        .iter()
+        .any(|mount| mount == "/srv/global"));
+    assert!(resolved
+        .sandbox
+        .mounts
+        .iter()
+        .any(|mount| mount == "/srv/workspace:ro"));
+    assert!(!resolved.sandbox.mounts.iter().any(|mount| mount == "/repo-data:ro"));
+    assert!(resolved.pending.iter().any(|request| request.key == "sandbox.mounts"));
+}
+
+#[test]
 fn sandbox_pin_explanations_match_profile_facts() {
     let standard = explain(SandboxProfile::Hardened);
     let sealed = explain(SandboxProfile::Sealed);

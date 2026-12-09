@@ -9,7 +9,7 @@
 //! [`CacheStore`] against Postgres for shared, multi-user cache state.
 
 use anyhow::Result;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use crate::db::Db;
 use crate::store::CacheStore;
@@ -45,7 +45,8 @@ impl CacheStore for Db {
         self.conn().execute(
             r#"INSERT INTO pr_cache(worktree,branch,json,fetched_at)
                VALUES(?1,?2,?3,?4)
-               ON CONFLICT(worktree) DO UPDATE SET branch=?2, json=?3, fetched_at=?4"#,
+               ON CONFLICT(worktree) DO UPDATE SET branch=?2, json=?3, fetched_at=?4
+               WHERE pr_cache.branch IS NOT excluded.branch OR pr_cache.json IS NOT excluded.json"#,
             params![worktree, branch, json, util::now()],
         )?;
         Ok(())
@@ -70,7 +71,8 @@ impl CacheStore for Db {
             )?,
             Some((old_json, old_at)) => self.conn().execute(
                 r#"UPDATE pr_cache SET branch=?1, json=?2, fetched_at=?3
-                   WHERE worktree=?4 AND json=?5 AND fetched_at=?6"#,
+                   WHERE worktree=?4 AND json=?5 AND fetched_at=?6
+                     AND (branch IS NOT ?1 OR json IS NOT ?2)"#,
                 params![branch, json, util::now(), worktree, old_json, old_at],
             )?,
         };
@@ -141,7 +143,8 @@ impl CacheStore for Db {
         self.conn().execute(
             r#"INSERT INTO ci_runs_cache(worktree,branch,json,fetched_at)
                VALUES(?1,?2,?3,?4)
-               ON CONFLICT(worktree) DO UPDATE SET branch=?2, json=?3, fetched_at=?4"#,
+               ON CONFLICT(worktree) DO UPDATE SET branch=?2, json=?3, fetched_at=?4
+               WHERE ci_runs_cache.branch IS NOT excluded.branch OR ci_runs_cache.json IS NOT excluded.json"#,
             params![worktree, branch, json, util::now()],
         )?;
         Ok(())
@@ -188,7 +191,8 @@ impl CacheStore for Db {
         self.conn().execute(
             r#"INSERT INTO pr_branch_cache(repo_root,json,fetched_at)
                VALUES(?1,?2,?3)
-               ON CONFLICT(repo_root) DO UPDATE SET json=?2, fetched_at=?3"#,
+               ON CONFLICT(repo_root) DO UPDATE SET json=?2, fetched_at=?3
+               WHERE pr_branch_cache.json IS NOT excluded.json"#,
             params![repo_root, json, util::now()],
         )?;
         Ok(())
@@ -275,7 +279,8 @@ impl CacheStore for Db {
         self.conn().execute(
             r#"INSERT INTO issue_cache(repo_root,provider,account,json,fetched_at)
                VALUES(?1,?2,?3,?4,?5)
-               ON CONFLICT(repo_root,provider,account) DO UPDATE SET json=?4, fetched_at=?5"#,
+               ON CONFLICT(repo_root,provider,account) DO UPDATE SET json=?4, fetched_at=?5
+               WHERE issue_cache.json IS NOT excluded.json"#,
             params![repo_root, provider, account, json, util::now()],
         )?;
         Ok(())
@@ -297,7 +302,8 @@ impl CacheStore for Db {
         self.conn().execute(
             r#"INSERT INTO my_work_cache(scope,json,fetched_at)
                VALUES(?1,?2,?3)
-               ON CONFLICT(scope) DO UPDATE SET json=?2, fetched_at=?3"#,
+               ON CONFLICT(scope) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at
+               WHERE my_work_cache.json IS NOT excluded.json"#,
             params![scope, json, util::now()],
         )?;
         Ok(())
@@ -319,7 +325,8 @@ impl CacheStore for Db {
         self.conn().execute(
             r#"INSERT INTO diff_cache(worktree,files,fetched_at)
                VALUES(?1,?2,?3)
-               ON CONFLICT(worktree) DO UPDATE SET files=?2, fetched_at=?3"#,
+               ON CONFLICT(worktree) DO UPDATE SET files=?2, fetched_at=?3
+               WHERE diff_cache.files IS NOT excluded.files"#,
             params![worktree, files, util::now()],
         )?;
         Ok(())
@@ -341,7 +348,8 @@ impl CacheStore for Db {
         self.conn().execute(
             r#"INSERT INTO commit_cache(worktree,json,fetched_at)
                VALUES(?1,?2,?3)
-               ON CONFLICT(worktree) DO UPDATE SET json=?2, fetched_at=?3"#,
+               ON CONFLICT(worktree) DO UPDATE SET json=?2, fetched_at=?3
+               WHERE commit_cache.json IS NOT excluded.json"#,
             params![worktree, json, util::now()],
         )?;
         Ok(())
@@ -363,7 +371,8 @@ impl CacheStore for Db {
         self.conn().execute(
             r#"INSERT INTO test_cache(worktree,json,fetched_at)
                VALUES(?1,?2,?3)
-               ON CONFLICT(worktree) DO UPDATE SET json=?2, fetched_at=?3"#,
+               ON CONFLICT(worktree) DO UPDATE SET json=?2, fetched_at=?3
+               WHERE test_cache.json IS NOT excluded.json"#,
             params![worktree, json, util::now()],
         )?;
         Ok(())
@@ -409,6 +418,25 @@ impl CacheStore for Db {
     }
 
     fn put_pr_review_cache(&self, snapshot: &crate::review::PrReviewSnapshot) -> Result<()> {
+        let existing_json: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT json FROM pr_review_cache WHERE worktree=?1",
+                params![snapshot.worktree_key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if let Some(existing_json) = existing_json
+            && let Ok(mut existing) =
+                serde_json::from_str::<crate::review::PrReviewSnapshot>(&existing_json)
+        {
+            let mut incoming = snapshot.clone();
+            existing.fetched_at = 0;
+            incoming.fetched_at = 0;
+            if existing == incoming {
+                return Ok(());
+            }
+        }
         let fetched_at = util::now();
         let mut cached = snapshot.clone();
         cached.fetched_at = fetched_at;
@@ -417,7 +445,11 @@ impl CacheStore for Db {
             r#"INSERT INTO pr_review_cache(worktree,branch,pr_number,head_oid,json,fetched_at)
                VALUES(?1,?2,?3,?4,?5,?6)
                ON CONFLICT(worktree) DO UPDATE SET
-                 branch=?2, pr_number=?3, head_oid=?4, json=?5, fetched_at=?6"#,
+                 branch=?2, pr_number=?3, head_oid=?4, json=?5, fetched_at=?6
+               WHERE pr_review_cache.branch IS NOT excluded.branch
+                  OR pr_review_cache.pr_number IS NOT excluded.pr_number
+                  OR pr_review_cache.head_oid IS NOT excluded.head_oid
+                  OR pr_review_cache.json IS NOT excluded.json"#,
             params![
                 cached.worktree_key,
                 cached.branch,
@@ -447,7 +479,9 @@ impl CacheStore for Db {
         self.conn().execute(
             r#"INSERT INTO loc_cache(worktree,loc,report_json,fetched_at)
                VALUES(?1,?2,?3,?4)
-               ON CONFLICT(worktree) DO UPDATE SET loc=?2, report_json=?3, fetched_at=?4"#,
+               ON CONFLICT(worktree) DO UPDATE SET loc=?2, report_json=?3, fetched_at=?4
+               WHERE loc_cache.loc IS NOT excluded.loc
+                  OR loc_cache.report_json IS NOT excluded.report_json"#,
             params![worktree, total as i64, report_json, util::now()],
         )?;
         Ok(())
@@ -497,6 +531,37 @@ mod tests {
         assert_eq!(got.pr_number, snapshot.pr_number);
         assert_eq!(got.head_oid, snapshot.head_oid);
         assert!(got.fetched_at > 0);
+    }
+
+    #[test]
+    fn unchanged_review_snapshot_keeps_its_write_stamp() {
+        let db = Db::open_memory().unwrap();
+        let snapshot = crate::review::PrReviewSnapshot {
+            worktree_key: "/wt/review".into(),
+            branch: "feature".into(),
+            pr_number: 27,
+            head_oid: "abc".into(),
+            ..Default::default()
+        };
+        db.put_pr_review_cache(&snapshot).unwrap();
+        db.conn()
+            .execute(
+                "UPDATE pr_review_cache SET fetched_at=-123 WHERE worktree='/wt/review'",
+                [],
+            )
+            .unwrap();
+
+        db.put_pr_review_cache(&snapshot).unwrap();
+
+        let stamp: i64 = db
+            .conn()
+            .query_row(
+                "SELECT fetched_at FROM pr_review_cache WHERE worktree='/wt/review'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stamp, -123);
     }
 
     #[test]
@@ -577,6 +642,18 @@ mod tests {
         let (json, at) = db.get_pr_cache("/wt/a").unwrap().unwrap();
         assert_eq!(json, "{\"n\":2}");
         assert!(at > 100, "the winning write restamps fetched_at");
+    }
+
+    #[test]
+    fn put_pr_cache_if_skips_an_unchanged_payload() {
+        let db = Db::open_memory().unwrap();
+        db.put_pr_cache("/wt/a", "br", "{\"n\":1}").unwrap();
+        pin_pr_cache_at(&db, "/wt/a", 100);
+
+        assert!(!db
+            .put_pr_cache_if("/wt/a", "br", "{\"n\":1}", Some(("{\"n\":1}", 100)))
+            .unwrap());
+        assert_eq!(db.get_pr_cache("/wt/a").unwrap().unwrap().1, 100);
     }
 
     #[test]
@@ -706,5 +783,62 @@ mod tests {
     fn ci_runs_cache_entry_missing_row_is_none() {
         let db = Db::open_memory().unwrap();
         assert!(db.get_ci_cache_entry("/wt/missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn unchanged_periodic_cache_values_keep_their_write_stamps() {
+        let db = Db::open_memory().unwrap();
+        let cases: &[(&str, &str, &str)] = &[
+            ("pr_cache", "worktree", "/wt/pr"),
+            ("ci_runs_cache", "worktree", "/wt/ci"),
+            ("pr_branch_cache", "repo_root", "/repo/pr"),
+            ("issue_cache", "repo_root", "/repo/issues"),
+            ("my_work_cache", "scope", "scope-a"),
+            ("diff_cache", "worktree", "/wt/diff"),
+            ("commit_cache", "worktree", "/wt/commits"),
+            ("test_cache", "worktree", "/wt/tests"),
+            ("loc_cache", "worktree", "/wt/loc"),
+        ];
+
+        db.put_pr_cache("/wt/pr", "main", "[]").unwrap();
+        db.put_ci_cache("/wt/ci", "main", "[]").unwrap();
+        db.put_pr_branch_cache("/repo/pr", "[]").unwrap();
+        db.put_issue_cache("/repo/issues", "linear", "default", "{}").unwrap();
+        db.put_my_work_cache("scope-a", "{}").unwrap();
+        db.put_diff_cache("/wt/diff", "[]").unwrap();
+        db.put_commit_cache("/wt/commits", "[]").unwrap();
+        db.put_test_cache("/wt/tests", "{}").unwrap();
+        db.put_loc_cache("/wt/loc", 1, "{}").unwrap();
+
+        for (table, key_column, key) in cases {
+            db.conn()
+                .execute(
+                    &format!("UPDATE {table} SET fetched_at=-123 WHERE {key_column}=?1"),
+                    [key],
+                )
+                .unwrap();
+        }
+
+        db.put_pr_cache("/wt/pr", "main", "[]").unwrap();
+        db.put_ci_cache("/wt/ci", "main", "[]").unwrap();
+        db.put_pr_branch_cache("/repo/pr", "[]").unwrap();
+        db.put_issue_cache("/repo/issues", "linear", "default", "{}").unwrap();
+        db.put_my_work_cache("scope-a", "{}").unwrap();
+        db.put_diff_cache("/wt/diff", "[]").unwrap();
+        db.put_commit_cache("/wt/commits", "[]").unwrap();
+        db.put_test_cache("/wt/tests", "{}").unwrap();
+        db.put_loc_cache("/wt/loc", 1, "{}").unwrap();
+
+        for (table, key_column, key) in cases {
+            let stamp: i64 = db
+                .conn()
+                .query_row(
+                    &format!("SELECT fetched_at FROM {table} WHERE {key_column}=?1"),
+                    [key],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(stamp, -123, "{table} rewrote an unchanged cache row");
+        }
     }
 }

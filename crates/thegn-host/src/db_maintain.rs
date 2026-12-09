@@ -526,15 +526,14 @@ fn convert_round(
     busy: Duration,
     convert: impl FnOnce(&Db, Duration) -> anyhow::Result<thegn_core::ConvertOutcome>,
 ) {
-    let attempt =
-        match state
-            .attempts
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                (current < MAX_AUTO_ATTEMPTS).then_some(current + 1)
-            }) {
-            Ok(previous) => previous + 1,
-            Err(_) => return,
-        };
+    let attempt = match state
+        .attempts
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            (current < MAX_AUTO_ATTEMPTS).then_some(current + 1)
+        }) {
+        Ok(previous) => previous + 1,
+        Err(_) => return,
+    };
     let before_mb = space.file_bytes().div_ceil(MIB);
     // Announce only the first attempt: a busy retry every pass must not
     // become a toast storm.
@@ -565,6 +564,29 @@ fn convert_round(
         }
         Err(error) => {
             state.attempts.store(MAX_AUTO_ATTEMPTS, Ordering::Release);
+            let remedy = match error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<rusqlite::Error>())
+            {
+                Some(rusqlite::Error::SqliteFailure(code, _)) => match code.code {
+                    rusqlite::ErrorCode::DiskFull => {
+                        " Free disk space and retry with 'thegn db vacuum'."
+                    }
+                    rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase => {
+                        " Preserve the database and restore a verified pre-migration backup."
+                    }
+                    rusqlite::ErrorCode::ReadOnly
+                    | rusqlite::ErrorCode::CannotOpen
+                    | rusqlite::ErrorCode::PermissionDenied => {
+                        " Check that the state directory and database are writable."
+                    }
+                    _ => " See docs/help/upgrading-and-uninstalling.md for recovery steps.",
+                },
+                _ => " See docs/help/upgrading-and-uninstalling.md for recovery steps.",
+            };
+            toast(format!(
+                "State database compaction stopped: {error}.{remedy}"
+            ));
             tracing::warn!(%error, "could not convert state database to incremental auto-vacuum");
         }
     }
@@ -1012,6 +1034,31 @@ mod tests {
             },
         );
         assert_eq!(drain_toasts(&mut rx).len(), 2);
+    }
+
+    #[test]
+    fn failed_conversion_does_not_assume_disk_full_or_corruption() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let (_dir, db) = temp_db();
+        let space = db.space().unwrap();
+        let mut rx = install_test_notice();
+        convert_round(&db, space, &PassState::new(), Duration::ZERO, |_, _| {
+            Err(anyhow::anyhow!("disk full"))
+        });
+        let toasts = drain_toasts(&mut rx);
+        assert_eq!(toasts.len(), 2, "start and failure notices: {toasts:?}");
+        assert!(toasts[1].contains("disk full"), "{}", toasts[1]);
+        assert!(!toasts[1].contains("Free disk space"), "{}", toasts[1]);
+        assert!(
+            !toasts[1].contains("verified pre-migration backup"),
+            "{}",
+            toasts[1]
+        );
+        assert!(
+            toasts[1].contains("upgrading-and-uninstalling.md"),
+            "{}",
+            toasts[1]
+        );
     }
 
     #[test]

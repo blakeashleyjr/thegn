@@ -65,9 +65,10 @@ Schema bump and migration land with the slice that adds the table.
 
 ## Polling cadence and cost budget
 
-- Background sampler: one probe per running remote sandbox every 60 s while a
-  thegn client is attached, 300 s otherwise; never probes a sandbox the
-  provider reports cold or stopped (a probe would wake and bill it).
+- Background sampler: hydration calls `tick` while a thegn client is attached;
+  the fixed 300 s gate schedules one probe per running remote sandbox. The
+  sampler never probes a sandbox the provider reports cold or stopped (a probe
+  would wake and bill it). No detached-client tick is wired here.
 - Concurrency: one probe in flight per provider account (shares the provider
   control gate); a probe that times out backs the sandbox off to 5 min.
 - Exec stream end: when an exec ends without an exit status, the host runs
@@ -75,6 +76,18 @@ Schema bump and migration land with the slice that adds the table.
   restart warning (THE-2710 consumes this).
 - Probe cost: one short exec, < 4 KiB of output; provider API reads reuse the
   fleet listing already fetched for `thegn fleet`.
+- SSH/mosh status: `env status`, its control API/MCP report, and fleet SSH rows
+  share a process-local observation per SSH placement, refreshed at most once
+  every 300 s. The default five-second `env status --watch` therefore launches
+  at most 12 status probes per placement per idle hour. A cached result keeps
+  the requested worktree path in each report.
+- SSH Git polling has a separate budget: the background auto-fetcher attempts
+  one fetch per SSH repository on its configured interval (300 s by default),
+  subject to its configured minimum interval (60 s by default) and failure
+  backoff. At the default cadence that is at most 12 idle fetch cycles per
+  repository per hour; each cycle may also run remote Git metadata commands
+  through SSH. Startup and worktree-switch fetches share the same
+  per-repository minimum-interval gate.
 
 ## Failure modes
 

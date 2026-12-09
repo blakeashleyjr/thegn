@@ -12,7 +12,10 @@ actions: [open-usage]
 thegn can track how much of each AI coding account's rate limit you have spent,
 when it resets, and warn you before you run out. It reads state the harnesses
 already wrote to disk — **thegn never asks for, stores, or transmits an API
-key.** Turn the whole thing off with `[usage] enabled = false`.
+key.** Usage tracking is off by default, including on the stable channel. Set
+`[usage] enabled = true` to opt in; while it is off, thegn does not poll, scan
+transcripts, or read credential files. You can turn it off again with
+`[usage] enabled = false`.
 
 Three surfaces show the same data, and the same `[usage] warn_percent` /
 `crit_percent` thresholds colour all three — a window that is amber on the
@@ -282,6 +285,23 @@ worktree-bound route tokens, so an MCP caller needs `git`. A Lead never gets
 either: it lands only through a rule's land step or an owner approval, so a
 Lead-confined `merge_add` or `merge_drain` is refused whatever its scopes.
 Rules the Lead writes may only notify or open sessions.
+
+### Worktrees and merge queue
+
+The regular `thegn mcp serve` endpoint also exposes these tools when their
+scope is granted. `worktrees_create`, `merge_add`, and `merge_drain` require
+`git`; a server's configured scope ceiling and the `--scopes` argument both
+apply, so a caller cannot grant itself more authority by changing a tool call.
+
+| Tool                        | Scope  | What it does                                      |
+| --------------------------- | ------ | ------------------------------------------------- |
+| `worktrees_list`            | `read`  | List registered worktrees                         |
+| `worktrees_sandbox_profile` | `read`  | Read a worktree's pinned sandbox profile           |
+| `worktrees_open`            | `write` | Queue a focus request for a workspace              |
+| `worktrees_create`          | `git`   | Create a worktree through the daemon               |
+| `merge_list`                | `read`  | List the merge queue for a worktree's repository   |
+| `merge_add`                 | `git`   | Enqueue a worktree's branch                        |
+| `merge_drain`               | `git`   | Start the merge-queue drain for a repository       |
 
 ### The overview reply
 

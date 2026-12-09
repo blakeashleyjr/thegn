@@ -300,6 +300,8 @@ pub struct SidebarRow {
     /// The env is a managed provider but content resolved local (degraded to the
     /// host) — renders the `«env»` badge as `«env ✗»`.
     pub env_degraded: bool,
+    /// Hydration found no checkout here (including a `.git`-less remnant).
+    pub folder_gone: bool,
     /// Read-only devcontainer variant/provider status from hydration.
     pub devcontainer_status: Option<String>,
     pub activity: ActivityState,
@@ -409,6 +411,7 @@ impl SidebarRow {
             env_name: None,
             sandbox_profile: None,
             env_degraded: false,
+            folder_gone: false,
             devcontainer_status: None,
             activity: ActivityState::None,
             visible: true,
@@ -713,6 +716,8 @@ pub struct DbWorktree {
     pub slug: String,
     /// Branch label shown in the tree.
     pub branch: String,
+    /// Whether hydration found no checkout here (including a `.git`-less remnant).
+    pub folder_gone: bool,
     /// The workspace's repo path (the switch target).
     pub repo_path: String,
     /// Full `{slug}/{branch}` group name.
@@ -910,6 +915,7 @@ struct Group {
     /// The env is a provider but content is local (degraded) — drives the `✗` on
     /// the env badge. See [`DbWorktree::env_degraded`].
     env_degraded: bool,
+    folder_gone: bool,
     folder_id: Option<i64>,
     /// A worktree thegn did not create ([`DbWorktree::external`]); placed per
     /// `[ui] sidebar_external_worktrees`.
@@ -1022,6 +1028,7 @@ fn push_lead_section(
     }
     let active = live.is_some_and(|i| i == session.active);
     rows.push(SidebarRow {
+        folder_gone: false,
         tab_target: Some(if disabled_reason.is_some() {
             RowTarget::Workspace {
                 repo_path: "terminal".into(),
@@ -1056,6 +1063,7 @@ fn push_lead_setup_section(rows: &mut Vec<SidebarRow>, disabled_reason: Option<&
     );
     rows.push(SidebarRow::base(RowKind::SectionHeading, 0, "LEAD", "lead"));
     rows.push(SidebarRow {
+        folder_gone: false,
         tab_target: Some(RowTarget::Workspace {
             repo_path: "terminal".into(),
             group: Some(LEAD_GROUP_NAME.into()),
@@ -1365,6 +1373,7 @@ pub fn build_rows(
     for (repo_slug, display, kind, repo_path) in if view.flat { Vec::new() } else { workspaces } {
         let collapsed = view.collapsed.contains(repo_slug);
         rows.push(SidebarRow {
+            folder_gone: false,
             // Workspace rows carry the repo path (not a worktree path) so the
             // remove-workspace action can resolve its DB target without a
             // slug→path lookup. Empty for live fallbacks with no DB row yet.
@@ -1425,7 +1434,7 @@ pub fn build_rows(
         // "Other" row emitted after the folders, `hide` drops them. The active
         // worktree is never hidden: under `hide` it stays inline.
         let external_mode = view.display.external_worktrees;
-        let inline = |g: &Group| match external_mode {
+        let inline = |g: &Group| g.folder_gone || match external_mode {
             ExternalWorktrees::Show => true,
             ExternalWorktrees::Group => !g.external,
             ExternalWorktrees::Hide => !g.external || g.active,
@@ -1465,7 +1474,8 @@ pub fn build_rows(
         let loose: Vec<&Group> = groups
             .iter()
             .filter(|g| {
-                g.folder_id
+                !g.folder_gone
+                    && g.folder_id
                     .is_none_or(|fid| !rendered_folder_ids.contains(&fid))
                     && inline(g)
             })
@@ -1501,7 +1511,10 @@ pub fn build_rows(
         let filed_in_folders: std::collections::BTreeMap<i64, Vec<&Group>> = {
             let mut map: std::collections::BTreeMap<i64, Vec<&Group>> =
                 std::collections::BTreeMap::new();
-            for g in groups.iter().filter(|g| g.folder_id.is_some()) {
+            for g in groups
+                .iter()
+                .filter(|g| g.folder_id.is_some() && !g.folder_gone)
+            {
                 if let Some(fid) = g.folder_id {
                     map.entry(fid).or_default().push(g);
                 }
@@ -1538,6 +1551,7 @@ pub fn build_rows(
                 }
             }
             rows.push(SidebarRow {
+                folder_gone: false,
                 pin_key: folder_key.clone(),
                 visible: !collapsed,
                 collapsed: folder_collapsed,
@@ -1556,7 +1570,7 @@ pub fn build_rows(
             // a collapsed workspace.
             for gr in groups
                 .iter()
-                .filter(|g| g.folder_id == Some(folder.folder_id))
+                .filter(|g| g.folder_id == Some(folder.folder_id) && !g.folder_gone)
             {
                 // Same `{slug}/{label}` key as the loose and flat placements —
                 // the key is the row's IDENTITY (pins, marks, menu targets,
@@ -1599,6 +1613,13 @@ pub fn build_rows(
                     status,
                 },
             );
+        }
+
+        // Gone rows always live at the repository tail, regardless of their
+        // old folder, external classification, sort mode, or pin state.
+        for gr in groups.iter().filter(|group| group.folder_gone) {
+            let pin_key = format!("{repo_slug}/{}", gr.label);
+            rows.push(mk_row(gr, 1, pin_key));
         }
     }
 
@@ -1662,6 +1683,7 @@ pub fn build_rows(
             };
 
             rows.push(SidebarRow {
+                folder_gone: false,
                 collapsed,
                 terminal_connection: Some(rep_conn),
                 ..SidebarRow::base(RowKind::TerminalHost, 1, label.clone(), slug.clone())
@@ -1682,6 +1704,7 @@ pub fn build_rows(
                     .map(|i| RowTarget::Tab(i, session.worktrees[i].active_tab));
 
                 rows.push(SidebarRow {
+                    folder_gone: false,
                     tab_target: target.or_else(|| {
                         Some(RowTarget::Workspace {
                             repo_path: "terminal".into(),
@@ -1831,6 +1854,7 @@ fn push_other_group(
         .unwrap_or(!view.display.other_group_collapsed);
     let group_collapsed = !open && !holds_active;
     rows.push(SidebarRow {
+        folder_gone: false,
         pin_key: other_group_key(repo_slug),
         visible: !parent_collapsed,
         collapsed: group_collapsed,
@@ -1915,6 +1939,7 @@ fn push_pipeline_group(
     });
     let group_collapsed = context.view.collapsed.contains(&group_key) && !holds_active;
     rows.push(SidebarRow {
+        folder_gone: false,
         pin_key: group_key,
         collapsed: group_collapsed,
         visible: !context.parent_collapsed,
@@ -1948,6 +1973,7 @@ fn push_pipeline_group(
         });
         let lane_collapsed = context.view.collapsed.contains(&lane_key) && !lane_holds_active;
         rows.push(SidebarRow {
+            folder_gone: false,
             pin_key: lane_key,
             collapsed: lane_collapsed,
             visible: !context.parent_collapsed && !group_collapsed,
@@ -1976,6 +2002,7 @@ fn push_pipeline_group(
         });
         let collapsed = context.view.collapsed.contains(&key) && !holds_active;
         rows.push(SidebarRow {
+            folder_gone: false,
             pin_key: key,
             collapsed,
             visible: !context.parent_collapsed && !group_collapsed,
@@ -2032,8 +2059,13 @@ fn push_pipeline_leaf(
             )
         });
     row.kind = RowKind::PipelineWorktree;
-    row.pin_key = format!("{}/{}", context.group_slug, row.label);
-    row.label = label.to_string();
+    let pin_label = row.label.strip_suffix(" [folder gone]").unwrap_or(&row.label);
+    row.pin_key = format!("{}/{}", context.group_slug, pin_label);
+    row.label = if row.folder_gone {
+        format!("{label} [folder gone]")
+    } else {
+        label.to_string()
+    };
     row.visible = visible;
     row.worktree_path = Some(wt.path.clone());
     row.tab_target = hit.map(|(_, target)| target.clone());
@@ -2112,6 +2144,7 @@ fn gather_groups(
             env_name: dbw.and_then(|w| w.env_name.clone()),
             sandbox_profile: dbw.and_then(|w| w.sandbox_profile.clone()),
             env_degraded: dbw.is_some_and(|w| w.env_degraded),
+            folder_gone: dbw.is_some_and(|w| w.folder_gone),
             activity: activity.get(&g.name).copied().unwrap_or_default(),
             folder_id: dbw.and_then(|w| w.folder_id),
             external: dbw.is_some_and(|w| w.external),
@@ -2153,6 +2186,7 @@ fn gather_groups(
                 env_name: db_home.and_then(|w| w.env_name.clone()),
                 sandbox_profile: db_home.and_then(|w| w.sandbox_profile.clone()),
                 env_degraded: db_home.is_some_and(|w| w.env_degraded),
+                folder_gone: db_home.is_some_and(|w| w.folder_gone),
                 // Keyed by tab name, same source the live rows use — so a
                 // workspace you switched away from keeps its activity dot.
                 activity: activity.get(home_tab.as_str()).copied().unwrap_or_default(),
@@ -2189,6 +2223,7 @@ fn gather_groups(
                 env_name: w.env_name.clone(),
                 sandbox_profile: w.sandbox_profile.clone(),
                 env_degraded: w.env_degraded,
+                folder_gone: w.folder_gone,
                 activity: activity
                     .get(w.tab_name.as_str())
                     .copied()
@@ -2279,6 +2314,7 @@ fn worktree_row(
         worktree_path: wt_path,
         pin_key,
         branch: Some(live_branch.unwrap_or_else(|| gr.label.clone())),
+        folder_gone: gr.folder_gone,
         branch_meta,
         git,
         sandbox_backend: gr.sandbox_backend.clone(),
@@ -2297,7 +2333,11 @@ fn worktree_row(
         ..SidebarRow::base(
             RowKind::Worktree,
             depth,
-            gr.label.clone(),
+            if gr.folder_gone {
+                format!("{} [folder gone]", gr.label)
+            } else {
+                gr.label.clone()
+            },
             repo_slug.to_string(),
         )
     }
@@ -2410,6 +2450,7 @@ fn sort_groups_flat(
             });
         }
     }
+    pool.sort_by_key(|item| item.2.folder_gone);
 }
 
 fn sort_groups(groups: &mut [Group], sort: SortMode, keys: &crate::sidebar_freeze::SortKeys<'_>) {
@@ -2482,6 +2523,7 @@ fn sort_groups(groups: &mut [Group], sort: SortMode, keys: &crate::sidebar_freez
             });
         }
     }
+    groups.sort_by_key(|group| group.folder_gone);
 }
 
 /// Float pinned blocks to the top of their sibling level, in `pins` order.
@@ -2526,7 +2568,10 @@ fn reorder_level(run: Vec<SidebarRow>, pins: &[String]) -> Vec<SidebarRow> {
 
     let mut pinned: Vec<Vec<SidebarRow>> = Vec::new();
     for key in pins {
-        if let Some(pos) = blocks.iter().position(|(k, _)| k == key) {
+        if let Some(pos) = blocks
+            .iter()
+            .position(|(k, block)| k == key && !block[0].folder_gone)
+        {
             pinned.push(blocks.remove(pos).1);
         }
     }
@@ -3262,6 +3307,7 @@ mod tests {
             sandbox_profile: None,
             env_degraded: false,
             external: false,
+            folder_gone: false,
         }];
         let rows = build_rows(
             &s,
@@ -3581,6 +3627,7 @@ mod tests {
             env_degraded: false,
             sandbox_profile: None,
             external: false,
+            folder_gone: false,
         }
     }
 
@@ -3598,6 +3645,31 @@ mod tests {
             .filter(|r| r.kind == RowKind::Worktree)
             .map(|r| (r.label, r.depth))
             .collect()
+    }
+
+    #[test]
+    fn folder_gone_rows_render_with_a_badge_after_live_rows() {
+        let s = session(vec![tab("app/home", "/repos/app")], 0);
+        let mut gone = db_row("app", "lost");
+        gone.folder_gone = true;
+        let mut view = ViewState::default();
+        view.pins.push("app/lost".into());
+        let rows = build_rows(
+            &s,
+            &app_workspace(),
+            &view,
+            &no_activity(),
+            &[gone, db_row("app", "live")],
+            &[],
+            &[],
+        );
+        let worktrees: Vec<_> = rows
+            .iter()
+            .filter(|row| row.kind == RowKind::Worktree)
+            .collect();
+        assert!(worktrees.last().unwrap().label.ends_with(" [folder gone]"));
+        assert_eq!(row_display_branch(worktrees.last().unwrap()), "lost");
+        assert_eq!(worktrees.last().unwrap().pin_key, "app/lost");
     }
 
     fn ghost_fixture() -> (Session, Vec<DbWorktree>) {
@@ -3903,7 +3975,7 @@ mod tests {
             "app".to_string(),
             "app".to_string(),
             "repo".to_string(),
-            String::new(),
+            "/repos/app".to_string(),
         )];
         let mut status = no_activity();
         for (p, t) in [
@@ -4291,6 +4363,7 @@ mod tests {
             DbWorktree {
                 slug: "app".into(),
                 branch: "zebra".into(),
+                folder_gone: false,
                 repo_path: "/repos/app".into(),
                 tab_name: "app/zebra".into(),
                 path: "/wt/zebra".into(),
@@ -4304,6 +4377,7 @@ mod tests {
             DbWorktree {
                 slug: "app".into(),
                 branch: "alpha".into(),
+                folder_gone: false,
                 repo_path: "/repos/app".into(),
                 tab_name: "app/alpha".into(),
                 path: "/wt/alpha".into(),
@@ -4674,6 +4748,7 @@ mod tests {
             sandbox_profile: None,
             env_degraded: false,
             external: false,
+            folder_gone: false,
         }];
         let folders = vec![thegn_core::models::FolderRow {
             folder_id: 1,
@@ -4855,6 +4930,7 @@ mod tests {
             env_degraded: false,
             sandbox_profile: None,
             external: false,
+            folder_gone: false,
         };
         let live = session(
             vec![
@@ -4923,6 +4999,7 @@ mod tests {
             sandbox_profile: None,
             env_degraded: false,
             external: false,
+            folder_gone: false,
         }];
         (ws, dbw, FOREIGN)
     }
@@ -5157,6 +5234,7 @@ mod tests {
             env_degraded: false,
             sandbox_profile: None,
             external: false,
+            folder_gone: false,
         };
         let dbw = vec![mk("zebra", "/wt/zebra"), mk("alpha", "/wt/alpha")];
         let view = ViewState {
@@ -5438,6 +5516,7 @@ mod tests {
             sandbox_profile: None,
             env_degraded: false,
             external: false,
+            folder_gone: false,
         }];
         // Filed worktree → both its workspace and its folder key.
         assert_eq!(
@@ -5542,7 +5621,7 @@ mod tests {
             "app".to_string(),
             "app".to_string(),
             "repo".to_string(),
-            String::new(),
+            "/repos/app".to_string(),
         )]
     }
 
@@ -6168,6 +6247,7 @@ mod tests {
             sandbox_profile: None,
             env_degraded: false,
             external: false,
+            folder_gone: false,
         }];
         let rows = build_rows(
             &s,
@@ -6205,6 +6285,7 @@ mod tests {
             sandbox_profile: None,
             env_degraded: false,
             external: false,
+            folder_gone: false,
         };
         let rows = build_rows(
             &s,
@@ -6695,6 +6776,7 @@ mod tests {
             sandbox_profile: None,
             env_degraded: false,
             external: false,
+            folder_gone: false,
         }];
         let rows = build_rows(
             &s,
@@ -6793,10 +6875,12 @@ mod tests {
     fn folder_of(n: usize) -> Vec<SidebarRow> {
         let mut rows = vec![
             SidebarRow {
+                folder_gone: false,
                 pin_key: "app".into(),
                 ..SidebarRow::base(RowKind::Workspace, 0, "app", "app")
             },
             SidebarRow {
+                folder_gone: false,
                 pin_key: "app/folder:1".into(),
                 folder_id: Some(1),
                 child_count: n,
@@ -6805,6 +6889,7 @@ mod tests {
         ];
         for i in 0..n {
             rows.push(SidebarRow {
+                folder_gone: false,
                 pin_key: format!("app/wt{i}"),
                 ..SidebarRow::base(RowKind::Worktree, 2, format!("wt{i}"), "app")
             });
@@ -6948,16 +7033,19 @@ mod tests {
     #[test]
     fn row_limit_toggle_sits_before_following_folder() {
         let mut rows = vec![SidebarRow {
+            folder_gone: false,
             pin_key: "app".into(),
             ..SidebarRow::base(RowKind::Workspace, 0, "app", "app")
         }];
         for i in 0..20 {
             rows.push(SidebarRow {
+                folder_gone: false,
                 pin_key: format!("app/wt{i}"),
                 ..SidebarRow::base(RowKind::Worktree, 1, format!("wt{i}"), "app")
             });
         }
         rows.push(SidebarRow {
+            folder_gone: false,
             pin_key: "app/folder:1".into(),
             folder_id: Some(1),
             ..SidebarRow::base(RowKind::Folder, 1, "wip", "app")

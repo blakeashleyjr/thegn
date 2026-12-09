@@ -25,6 +25,9 @@ pub struct Issue {
     #[serde(default)]
     pub labels: Vec<String>,
     pub url: String,
+    /// Repository URLs attached by the tracker integration, when available.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub integration_urls: Vec<String>,
     /// Provider-suggested branch name for this issue (e.g. `"abc-123-fix-foo"`).
     #[serde(default)]
     pub branch_hint: Option<String>,

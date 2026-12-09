@@ -79,3 +79,99 @@ fn unknown_key_in_the_starter_is_rejected() {
             && diagnostic.message.contains("unknown key")
     }));
 }
+
+#[test]
+fn validation_errors_locate_syntax_unknown_keys_and_wrong_types() {
+    let cases = [
+        (
+            "sandbox.enabled = @\n",
+            "TOML syntax error at line 1",
+            "line 1",
+        ),
+        (
+            "first = 1\n[sandbox]\nenabled = true\nenabled = false\n",
+            "TOML syntax error at line 4",
+            "line 4",
+        ),
+        ("[sandbox]\nunknown_policy = true\n", "unknown key", "line 2"),
+        (
+            "# leading comment\nsandbox.enabled = \"false\"\n",
+            "config would be rejected on load",
+            "line 2",
+        ),
+    ];
+    for (body, category, location) in cases {
+        let errors = thegn_core::config_validate::validate_str(body);
+        assert!(
+            errors.iter().any(|error| error.contains(category) && error.contains(location)),
+            "expected {category} at {location} for {body:?}: {errors:?}"
+        );
+    }
+    let comment_header = "[sandbox] # retain the header's source line\nno_such_key = true\n";
+    let errors = thegn_core::config_validate::validate_str(comment_header);
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("unknown key") && error.contains("line 2")),
+        "{errors:?}"
+    );
+
+    let inline = "sandbox = { enabled = true, no_such_key = true }\n";
+    let errors = thegn_core::config_validate::validate_str(inline);
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("unknown key") && error.contains("line 1")),
+        "{errors:?}"
+    );
+
+    for spelling in ["projects_dir", "workspaces_dir"] {
+        let legacy = format!("# the legacy spelling stays locatable\n{spelling} = 17\n");
+        let errors = thegn_core::config_validate::validate_str(&legacy);
+        assert!(
+            errors.iter().any(|error| {
+                error.contains("config would be rejected on load") && error.contains("line 2")
+            }),
+            "{spelling}: {errors:?}"
+        );
+    }
+
+    let repeated = "[sandbox.git]\ndeny_refs = [\n  \"refs/heads/ok\",\n  \"heads/main\",\n]\n";
+    let errors = thegn_core::config_validate::validate_str(repeated);
+    assert!(
+        errors.iter().any(|error| {
+            error.contains("sandbox.git.deny_refs[1]") && error.contains("line 4")
+        }),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn ignorable_unknown_key_does_not_hide_deserialization_rejection() {
+    let body = "future_top_level_key = true\n[stats]\nbattery_warn = 256\n";
+    let diagnostics = thegn_core::config_validate::validate_diagnostics_with_policy(
+        body,
+        thegn_core::config_validate::UnknownKeys::RejectSecurityRelevant,
+    );
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic.severity == thegn_core::config_validate::ValidationSeverity::Warning
+            && diagnostic.message.contains("unknown key")
+    }), "{diagnostics:?}");
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic.severity == thegn_core::config_validate::ValidationSeverity::Error
+            && diagnostic.message.contains("config would be rejected on load")
+    }), "{diagnostics:?}");
+}
+
+#[test]
+fn validation_refuses_oversized_source_before_toml_parse() {
+    let body = " ".repeat(thegn_core::config_budget::MAX_SOURCE_BYTES + 1);
+    let diagnostics = thegn_core::config_validate::validate_diagnostics(&body);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(
+        diagnostics[0].severity,
+        thegn_core::config_validate::ValidationSeverity::Error
+    );
+    assert!(diagnostics[0].message.contains("source exceeds the byte limit"));
+    assert!(diagnostics[0].message.lines().count() == 1);
+}

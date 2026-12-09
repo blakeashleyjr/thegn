@@ -565,6 +565,7 @@ fn new_lane_options(
         env: exec_env.map(str::to_string),
         profile: None,
         from_issue: issue_id,
+        account: None,
         exact_branch: false,
         folder: None,
     }

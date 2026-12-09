@@ -205,10 +205,12 @@ fn push_note(out: &mut Vec<PanelRow>, ctx: &SectionCtx) {
     if note.is_empty() {
         return;
     }
-    out.push(PanelRow::plain(Line::segs(vec![
-        seg(hue(thegn_core::theme::Hue::Amber), "⚠ ".to_string()),
-        seg(g2(), display_clip(note, ctx.cols.saturating_sub(2))),
-    ])));
+    for part in note.split(" · ") {
+        out.push(PanelRow::plain(Line::segs(vec![
+            seg(hue(thegn_core::theme::Hue::Amber), "⚠ ".to_string()),
+            seg(g2(), display_clip(part, ctx.cols.saturating_sub(2))),
+        ])));
+    }
 }
 
 fn empty_rows(ctx: &SectionCtx) -> Vec<PanelRow> {
@@ -403,6 +405,65 @@ mod spec {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(!rendered.contains("(work)"), "{rendered}");
+    }
+
+    #[test]
+    fn issue_scope_notice_has_its_own_line_after_pr_warning() {
+        for pr_note in [
+            "no `origin` remote — PR search needs it for repo scope (a = all repos)",
+            "PR search failed: unavailable",
+        ] {
+            let model = crate::chrome::FrameModel {
+                panel: PanelData {
+                    my_work_note: format!(
+                        "{pr_note} · issues from all accounts · set [issues] accounts in .thegn.toml"
+                    ),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let ui = crate::panel::PanelUi {
+                open: Section::Mine,
+                width: crate::layout::PanelWidth::Half,
+                ..Default::default()
+            };
+            let rows = content(&SectionCtx {
+                model: &model,
+                ui: &ui,
+                cols: 75,
+                rows: 24,
+            });
+            let lines = rows
+                .iter()
+                .filter_map(|row| match &row.line {
+                    Line::Segs(segs) => Some(
+                        segs.iter()
+                            .map(|segment| segment.text.as_str())
+                            .collect::<String>(),
+                    ),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let pr_fragment = if pr_note.starts_with("no `origin`") {
+                "no `origin` remote"
+            } else {
+                "PR search failed"
+            };
+            assert!(lines.iter().any(|line| line.contains(pr_fragment)), "{lines:?}");
+            assert!(
+                lines.iter().any(|line| line.contains("[issues] accounts")),
+                "{lines:?}"
+            );
+            let pr_line = lines
+                .iter()
+                .position(|line| line.contains(pr_fragment))
+                .unwrap();
+            let issue_line = lines
+                .iter()
+                .position(|line| line.contains("[issues] accounts"))
+                .unwrap();
+            assert!(pr_line < issue_line, "{lines:?}");
+        }
     }
 
     #[test]

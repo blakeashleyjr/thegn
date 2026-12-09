@@ -218,8 +218,26 @@ pub(crate) fn render_test(
             (Output::Lines(out), true)
         }
         Err(e) => {
-            let class = format!("{:?}", e.class()).to_lowercase();
-            let msg = scrub(&e.to_string());
+            let class = match e.class() {
+                thegn_svc::inbox::InboxErrorClass::Config => "config",
+                thegn_svc::inbox::InboxErrorClass::Transient => "transient",
+                thegn_svc::inbox::InboxErrorClass::Auth => "auth",
+                thegn_svc::inbox::InboxErrorClass::Permanent => "permanent",
+            };
+            let msg = match e.class() {
+                thegn_svc::inbox::InboxErrorClass::Config => {
+                    "Inbox configuration is invalid; check the account settings and retry."
+                }
+                thegn_svc::inbox::InboxErrorClass::Transient => {
+                    "The inbox request could not complete; check connectivity and retry."
+                }
+                thegn_svc::inbox::InboxErrorClass::Auth => {
+                    "Inbox authentication failed; refresh the configured credentials and retry."
+                }
+                thegn_svc::inbox::InboxErrorClass::Permanent => {
+                    "The inbox provider refused the request; check provider settings and retry."
+                }
+            };
             if json {
                 let v = serde_json::json!({"kind": kind, "error_class": class, "error": msg});
                 (Output::Json(v), false)
@@ -450,6 +468,28 @@ mod tests {
                 .to_string()
                 .contains("disabled")
         );
+    }
+
+    #[test]
+    fn test_error_json_keeps_public_class_without_internal_details() {
+        let error = thegn_svc::inbox::InboxError::Api(
+            "SQL /home/foreign-user/state.db SENTINEL_TOKEN".into(),
+        );
+        let (output, ok) = render_test(
+            "imap",
+            &Err(error),
+            true,
+        );
+        assert!(!ok);
+        let Output::Json(value) = output else {
+            panic!("expected JSON output");
+        };
+        assert_eq!(value["error_class"], "permanent");
+        let output = value.to_string();
+        assert!(output.contains("retry"));
+        assert!(!output.contains("SQL"));
+        assert!(!output.contains("foreign-user"));
+        assert!(!output.contains("SENTINEL_TOKEN"));
     }
 
     fn note(db: &thegn_core::db::Db, kind: &str, account: &str, id: &str, msg: &str) -> i64 {

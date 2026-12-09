@@ -160,6 +160,64 @@ mod unix {
         assert_eq!(COUNTER.load(Ordering::Acquire), 0);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timed_out_capability_child_is_killed_and_reaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let mut command = private_shell(
+            dir.path(),
+            "printf '%s' \"$$\" > \"$1\"; exec \"$2\" infinity",
+        );
+        command.arg(&pid_file).arg(fixture_tool("sleep"));
+        let started = Instant::now();
+        let error = crate::bounded_git_probe::capture_capability(
+            command,
+            Duration::from_millis(100),
+            16 * 1024,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), crate::bounded_git_probe::ProbeErrorKind::Timeout);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let pid: u32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+        let proc_entry = PathBuf::from(format!("/proc/{pid}"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while proc_entry.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!proc_entry.exists(), "timed-out child {pid} was not reaped");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timed_out_ssh_child_is_typed_killed_and_reaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("ssh-child.pid");
+        let sh = fixture_tool("sh");
+        let started = Instant::now();
+        let result = crate::ssh_probe::run_probe(
+            &[
+                sh.to_string_lossy().into_owned(),
+                "-c".into(),
+                "printf '%s' \"$$\" > \"$1\"; exec \"$2\" infinity".into(),
+                "probe".into(),
+                pid_file.to_string_lossy().into_owned(),
+                fixture_tool("sleep").to_string_lossy().into_owned(),
+            ],
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        assert_eq!(result.0, crate::ssh_probe::SshProbeResult::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let pid: u32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+        let proc_entry = PathBuf::from(format!("/proc/{pid}"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while proc_entry.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!proc_entry.exists(), "timed-out SSH child {pid} was not reaped");
+    }
+
     #[test]
     fn grandchild_holding_the_pipe_does_not_hang_past_the_bound() {
         static CAPABILITY: AtomicUsize = AtomicUsize::new(0);

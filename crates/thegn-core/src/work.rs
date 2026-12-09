@@ -88,6 +88,9 @@ pub struct WorkRow {
     /// `None` for PRs, notifications and older caches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// Tracker integration URLs attached to this issue (for repo inference).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub integration_urls: Vec<String>,
 }
 
 impl WorkRow {
@@ -115,6 +118,12 @@ pub struct MyWorkFeed {
     /// rows that never recorded repository provenance.
     #[serde(default)]
     pub cache_version: u8,
+    /// Exact tracker rows supported by local repo evidence.
+    #[serde(default)]
+    pub issue_scope: Option<Vec<crate::issue::IssueRef>>,
+    /// Accounts whose effective repo pin already defines their scope.
+    #[serde(default)]
+    pub issue_scope_accounts: Vec<String>,
 }
 
 impl MyWorkFeed {
@@ -129,10 +138,45 @@ impl MyWorkFeed {
         if all {
             return self;
         }
-        if self.cache_version != 1 || self.source_repo.as_ref() != origin {
+        if self.cache_version == 0 || self.source_repo.as_ref() != origin {
             self.rows.clear();
             self.note.clear();
         } else {
+            if self.cache_version == 1 && self.issue_scope.is_none() {
+                self.note = append_note(
+                    &self.note,
+                    "issues from all teams · set [issues.linear] team_id in .thegn.toml",
+                );
+            }
+            if let Some(issue_refs) = &self.issue_scope {
+                let issue_scope_accounts = &self.issue_scope_accounts;
+                self.rows.retain(|row| {
+                    row.kind != WorkKind::Issue
+                        || row.provider == "github"
+                        || row.account.as_ref().is_some_and(|account| {
+                            row.issue_id.as_ref().is_some_and(|id| {
+                                issue_refs.iter().any(|issue_ref| {
+                                    issue_ref.provider == row.provider.as_str()
+                                        && issue_ref.account == account.as_str()
+                                        && issue_ref.id == id.as_str()
+                                })
+                            })
+                        })
+                        || row.account.as_ref().is_some_and(|account| {
+                            issue_scope_accounts.contains(account)
+                        })
+                        || origin.is_some_and(|origin| {
+                            row.integration_urls.iter().any(|url| {
+                                crate::forge::model::repo_identity_from_pr_url(url)
+                                    .or_else(|| {
+                                        crate::forge::model::repo_identity_from_remote_url(url)
+                                    })
+                                    .is_some_and(|linked| linked.matches(origin))
+                            })
+                        })
+                });
+                self.note = append_note(&self.note, "issues scoped by repository history");
+            }
             self.rows.retain(|row| {
                 row.kind != WorkKind::Pr
                     || origin.is_some_and(|expected| {
@@ -156,7 +200,17 @@ impl MyWorkFeed {
                 note: String::new(),
                 source_repo: None,
                 cache_version: 0,
+                issue_scope: None,
+                issue_scope_accounts: Vec::new(),
             })
+    }
+}
+
+fn append_note(current: &str, addition: &str) -> String {
+    if current.is_empty() {
+        addition.to_string()
+    } else {
+        format!("{current} · {addition}")
     }
 }
 
@@ -238,6 +292,7 @@ mod spec {
             worktree_path: Some("/tmp/wt".into()),
             repo_root: Some("/tmp/repo".into()),
             account: None,
+            integration_urls: Vec::new(),
         };
         let json = serde_json::to_string(&row).unwrap();
         let back: WorkRow = serde_json::from_str(&json).unwrap();
@@ -299,6 +354,8 @@ mod spec {
             note: "repo scope unavailable".into(),
             source_repo: None,
             cache_version: 0,
+            issue_scope: None,
+            issue_scope_accounts: Vec::new(),
         };
         let json = serde_json::to_string(&feed).unwrap();
         assert_eq!(MyWorkFeed::from_cache_json(&json), Some(feed));
@@ -312,6 +369,162 @@ mod spec {
 
         // Garbage parses to None, not a panic.
         assert_eq!(MyWorkFeed::from_cache_json("not json"), None);
+    }
+
+    #[test]
+    fn repo_scope_filters_tracker_accounts_by_exact_inferred_issue_refs() {
+        let origin = crate::forge::model::repo_identity_from_remote_url(
+            "https://github.com/acme/repo",
+        )
+        .unwrap();
+        let row = |account: &str, number: &str| WorkRow {
+            kind: WorkKind::Issue,
+            provider: "linear".into(),
+            number: number.into(),
+            issue_id: Some(format!("linear:{number}")),
+            account: Some(account.into()),
+            ..Default::default()
+        };
+        let scope = vec![crate::issue::IssueRef::new(
+            "linear",
+            "blakeashleyjr",
+            "linear:THE-3036",
+        )
+        .unwrap()];
+        let feed = MyWorkFeed {
+            rows: vec![row("blakeashleyjr", "THE-3036"), row("ageless", "AGE-22")],
+            source_repo: Some(origin.clone()),
+            cache_version: 1,
+            issue_scope: Some(scope),
+            ..Default::default()
+        };
+
+        let scoped = feed.clone().for_scope(Some(&origin), false);
+        assert_eq!(scoped.rows.len(), 1);
+        assert_eq!(scoped.rows[0].account.as_deref(), Some("blakeashleyjr"));
+        assert!(scoped.note.contains("repository history"));
+        assert_eq!(feed.for_scope(Some(&origin), true).rows.len(), 2);
+    }
+
+    #[test]
+    fn explicit_account_scope_survives_other_account_inferred_evidence() {
+        let origin = crate::forge::model::repo_identity_from_remote_url(
+            "https://github.com/acme/repo",
+        )
+        .unwrap();
+        let make_row = |account: &str, key: &str| WorkRow {
+            kind: WorkKind::Issue,
+            provider: "linear".into(),
+            number: key.into(),
+            issue_id: Some(format!("linear:{key}")),
+            account: Some(account.into()),
+            ..Default::default()
+        };
+        let feed = MyWorkFeed {
+            rows: vec![make_row("the-account", "THE-1"), make_row("age-account", "AGE-1")],
+            source_repo: Some(origin.clone()),
+            cache_version: 2,
+            issue_scope: Some(vec![
+                crate::issue::IssueRef::new("linear", "the-account", "linear:THE-1").unwrap(),
+            ]),
+            issue_scope_accounts: vec!["age-account".into()],
+            ..Default::default()
+        };
+        let scoped = feed.for_scope(Some(&origin), false);
+        assert_eq!(scoped.rows.len(), 2);
+        assert!(scoped.rows.iter().any(|row| row.account.as_deref() == Some("age-account")));
+    }
+
+    #[test]
+    fn version_one_cache_without_issue_scope_gets_unscoped_notice() {
+        let origin = crate::forge::model::repo_identity_from_remote_url(
+            "https://github.com/acme/repo",
+        )
+        .unwrap();
+        let json = serde_json::json!({
+            "rows": [{
+                "group": "assigned",
+                "kind": "issue",
+                "provider": "linear",
+                "number": "THE-1",
+                "title": "",
+                "url": "https://linear.app/acme/issue/THE-1"
+            }],
+            "note": "",
+            "source_repo": origin,
+            "cache_version": 1
+        })
+        .to_string();
+        let feed = MyWorkFeed::from_cache_json(&json).unwrap();
+        let scoped = feed.for_scope(Some(&origin), false);
+        assert_eq!(scoped.rows.len(), 1);
+        assert!(scoped.note.contains("issues from all teams"));
+        assert!(scoped.note.contains("[issues.linear] team_id"));
+    }
+
+    #[test]
+    fn repo_scope_keeps_linked_numeric_issue_and_rejects_other_provider_prefix_collision() {
+        let origin = crate::forge::model::repo_identity_from_remote_url(
+            "https://github.com/acme/repo",
+        )
+        .unwrap();
+        let linked = WorkRow {
+            kind: WorkKind::Issue,
+            provider: "kaneo".into(),
+            number: "42".into(),
+            issue_id: Some("kaneo:42".into()),
+            account: Some("tasks".into()),
+            ..Default::default()
+        };
+        let collision = WorkRow {
+            kind: WorkKind::Issue,
+            provider: "jira".into(),
+            number: "THE-3036".into(),
+            issue_id: Some("jira:THE-3036".into()),
+            account: Some("jira".into()),
+            ..Default::default()
+        };
+        let scope = vec![crate::issue::IssueRef::new("kaneo", "tasks", "kaneo:42").unwrap()];
+        let feed = MyWorkFeed {
+            rows: vec![linked, collision],
+            source_repo: Some(origin.clone()),
+            cache_version: 2,
+            issue_scope: Some(scope),
+            ..Default::default()
+        };
+        let scoped = feed.for_scope(Some(&origin), false);
+        assert_eq!(scoped.rows.len(), 1);
+        assert_eq!(scoped.rows[0].number, "42");
+    }
+
+    #[test]
+    fn repo_scope_matches_linear_integration_urls_to_origin_identity() {
+        let origin = crate::forge::model::repo_identity_from_remote_url(
+            "https://github.com/acme/repo",
+        )
+        .unwrap();
+        let row = WorkRow {
+            kind: WorkKind::Issue,
+            provider: "linear".into(),
+            number: "THE-7".into(),
+            issue_id: Some("linear:THE-7".into()),
+            account: Some("work".into()),
+            integration_urls: vec!["https://github.com/acme/repo/pull/7".into()],
+            ..Default::default()
+        };
+        let feed = MyWorkFeed {
+            rows: vec![row],
+            source_repo: Some(origin.clone()),
+            cache_version: 2,
+            issue_scope: Some(Vec::new()),
+            ..Default::default()
+        };
+        assert_eq!(feed.clone().for_scope(Some(&origin), false).rows.len(), 1);
+        let other = crate::forge::model::repo_identity_from_remote_url(
+            "https://github.com/acme/other",
+        )
+        .unwrap();
+        assert!(feed.for_scope(Some(&other), false).rows.is_empty());
     }
 
     #[test]

@@ -22,6 +22,18 @@
   ],
   "entries": [
     {
+      "change": "account-qualified-tracker-commands",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3038",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Account-qualified worktree creation, tracking identity and generic tracker writes are specified; end-to-end two-account dispatch coverage remains open."
+    },
+    {
       "change": "add-agent-harness-seam",
       "lifecycle": "proposed",
       "disposition": "strategic-unstarted",
@@ -276,8 +288,12 @@
       "change": "add-job-contract-v0",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
-      "owners": [],
-      "untracked_rationale": "The 18 November architecture handoff and roadmap BC 764 own this increment. No Linear issue was supplied for the Jobs contract.",
+      "owners": [
+        {
+          "issue": "THE-2945",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
       "summary": "Shared input, result, directory, lease and handshake fixtures land first. Durable queue and executor conformance remain open."
     },
     {
@@ -348,6 +364,18 @@
         "openspec/changes/extend-localization-surfaces/"
       ],
       "archive_path": "openspec/changes/archive/2026-10-12-add-localization/"
+    },
+    {
+      "change": "add-merge-conflict-strategies",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2970",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Pure append-only text and JSON array merge strategies plus path-rule config are implemented; integrate wiring and lane workflows remain."
     },
     {
       "change": "add-merge-queue-tui",
@@ -604,6 +632,18 @@
         }
       ],
       "summary": "Background signing safety is delivered; four bounded SCM workflow capabilities remain deferred."
+    },
+    {
+      "change": "add-seatbelt-backend",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3025",
+          "project": "Sandbox & Remote 05: macOS"
+        }
+      ],
+      "summary": "Add a pure shared SBPL writer, then lower pane policies after the Seatbelt primitive evidence is recorded."
     },
     {
       "change": "add-selected-runner-routing",
@@ -1001,6 +1041,19 @@
       "summary": "Bound proc.list path vectors to keep process scans and responses within the bridge frame budget."
     },
     {
+      "change": "bound-client-runtime-workers",
+      "lifecycle": "delivered-awaiting-archive",
+      "delivered_at": "2026-12-04",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3057",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "Bound the interactive client runtime, move long-lived clone and CI detail supervisors off its blocking pool, and use readiness/completion notifications for daemon startup and clipboard helpers."
+    },
+    {
       "change": "bound-daemon-fallback-probes",
       "lifecycle": "active",
       "disposition": "verification-gated",
@@ -1011,6 +1064,18 @@
         }
       ],
       "summary": "Bounded nonblocking fallback socket probes remove an unbounded allocator-lock wait; native macOS first-launch race verification remains open."
+    },
+    {
+      "change": "bound-daemon-footprint",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3052",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Bound and document daemon idle resources, with PTY thread and descriptor recovery after session teardown."
     },
     {
       "change": "bound-devcontainer-reference-inputs",
@@ -1053,9 +1118,13 @@
         {
           "issue": "THE-2773",
           "project": "Workspace Product & Observability"
+        },
+        {
+          "issue": "THE-3050",
+          "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "Bound idle git status refresh and focus CI polling for large worktree registries."
+      "summary": "Bound idle Git status and branch refresh for large worktree registries, using change signals and shared snapshots."
     },
     {
       "change": "bound-public-share-output",
@@ -1071,6 +1140,18 @@
       "archive_path": "openspec/changes/archive/2026-09-30-bound-public-share-output/"
     },
     {
+      "change": "bound-retention-growth",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-3012",
+          "project": "Host Lifecycle & Reliability"
+        }
+      ],
+      "summary": "Finite storage retention across replay, state tables, logs, caches, and live terminal cells; runner evidence remains outstanding."
+    },
+    {
       "change": "bound-shared-framed-protocols",
       "archive_path": "openspec/changes/archive/2026-10-21-bound-shared-framed-protocols/",
       "lifecycle": "archived",
@@ -1082,6 +1163,18 @@
         }
       ],
       "summary": "Bound and amortize shared framed decoding and close failed transports coherently."
+    },
+    {
+      "change": "bounded-network-refresh-cadence",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3055",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Bound idle tracker refresh cadence and document background network refresh costs."
     },
     {
       "change": "cache-demanded-devcontainer-probes",
@@ -1250,6 +1343,30 @@
       "summary": "Plugin merge.add is refused before dispatch until daemon authorization is bound to the target branch; canonical branch binding remains open."
     },
     {
+      "change": "doctor-launch-preflight",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3016",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Doctor reports launch preconditions in text and JSON, with strict failures limited to sandbox, daemon-version, and SSH-persistence claims."
+    },
+    {
+      "change": "durable-agent-lane-queue",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2963",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Deliver a durable agent lane queue and fleet controls in staged slices."
+    },
+    {
       "change": "dynamic-key-discovery",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -1260,6 +1377,18 @@
         }
       ],
       "summary": "Panel blank rows teach the focused zone's live keys (slice 1 shipped); finer contexts, fading learned chords and a which-key overlay remain."
+    },
+    {
+      "change": "eliminate-idle-event-loop-wakes",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3045",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Audit idle event-loop wake sources and share expiry deadlines; retryable host healing must be demand scheduled."
     },
     {
       "change": "event-driven-worktree-measurements",
@@ -1720,6 +1849,18 @@
       "summary": "Sprites model_credentials grant, destroy proof, exec deadline, close snapshot and literal search default; live checks open."
     },
     {
+      "change": "hidden-app-tiles-cost-nothing",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3058",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "THE-3058 keeps hidden Observe and plugin app work parked; production idle wake comparison and show/resume coverage remain open."
+    },
+    {
       "change": "hide-credentials-in-standard-sandbox",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -2145,6 +2286,10 @@
         {
           "issue": "THE-2108",
           "project": "Runtime Security & Host Architecture"
+        },
+        {
+          "issue": "THE-3014",
+          "project": "Runtime Security & Host Architecture"
         }
       ],
       "summary": "Prove local bwrap user namespace support with a bounded probe, classify failures, and explain Ubuntu AppArmor remediation."
@@ -2369,6 +2514,18 @@
         }
       ],
       "summary": "Live health, restart/OOM classification and events for every remote sandbox."
+    },
+    {
+      "change": "remote-worktree-command-snapshot",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2966",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Slice 1 snapshot capture and pin contract are in progress; later remote execution and job control deliverables remain pending."
     },
     {
       "change": "repair-kitty-stream-parser",
@@ -2625,6 +2782,18 @@
       "summary": "Discover without mutation, then snapshot only selected confirmed local worktrees; prove native outcome and no-sweep behavior privately."
     },
     {
+      "change": "select-installed-instance",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2977",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Select stable or dev installations before startup and run commands with isolated paths, credentials and native argv."
+    },
+    {
       "change": "self-maintaining-state",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -2846,6 +3015,18 @@
       "summary": "Record terminal lane dispositions and protect explicitly kept lanes during worktree pruning."
     },
     {
+      "change": "terminal-safe-forge-ci-output",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2999",
+          "project": "Cross-Platform Support & Verification"
+        }
+      ],
+      "summary": "Sanitize forge and CI text at terminal output boundaries while preserving provider identity and lossless JSON values."
+    },
+    {
       "change": "terminal-search-off-loop",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -2856,6 +3037,18 @@
         }
       ],
       "summary": "Terminal history search scores an owned snapshot on a worker with generation-safe results, deferred Enter and failure fallback; live frame-time check open."
+    },
+    {
+      "change": "terminal-search-rendered-history",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2237",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Terminal history overlay searches rendered emulator text so cursor movement and overwrites do not create false hits."
     },
     {
       "change": "the-2481",
@@ -2982,6 +3175,31 @@
       "delivered_at": "2026-11-30"
     },
     {
+      "change": "the-2991-remote-launch-persistence",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2991",
+          "project": "Sandbox & Remote 01: Truth and fixes"
+        }
+      ],
+      "summary": "Refuse SSH panes without a usable persistence transport, resolve named-host preflights through launch configuration, and parse complete quoted SSH probe records; provider lifecycle verification remains open."
+    },
+    {
+      "change": "the-3051-metrics-demand-cadence",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3051",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Gate base metrics on visible or armed consumers, keep targeted process readings alive at consumer cadence, and reuse targeted PID and cgroup-slice read storage.",
+      "delivered_at": "2026-12-04"
+    },
+    {
       "change": "the-305b-bind-mount-inode",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -2992,6 +3210,18 @@
         }
       ],
       "summary": "Sandbox mount policy is bound to the inode the backend mounts."
+    },
+    {
+      "change": "the-3072-tab-strip-overflow",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3072",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Make crowded tab strips fully reachable through aligned overflow controls, wheel navigation and full-title hover; centralized compile and test evidence remain."
     },
     {
       "change": "the-536d-macos-sandbox-exec",
@@ -3026,9 +3256,13 @@
         {
           "issue": "THE-375",
           "project": "Alpha Reliability & State Compatibility"
+        },
+        {
+          "issue": "THE-3047",
+          "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "Git panel read failures remain distinguishable from empty state; remote Rust verification remains."
+      "summary": "Git panel reads retain bounded last-known values with per-worktree eviction on close; remote Rust verification remains."
     },
     {
       "change": "truthful-usage-account-states",
@@ -3062,9 +3296,13 @@
         {
           "issue": "THE-2777",
           "project": "Distribution & Release Readiness"
+        },
+        {
+          "issue": "THE-2987",
+          "project": "Distribution & Release Readiness"
         }
       ],
-      "summary": "Check stable GitHub releases daily and show a dismissible, install-specific upgrade notice."
+      "summary": "Check the ten-release GitHub list daily, select the newest applicable semantic version by build policy, retain both selections and ETag state, and report release found, no release found, or request error in doctor."
     },
     {
       "change": "usage-overlay-actions",
@@ -3077,6 +3315,30 @@
         }
       ],
       "summary": "THE-2782 adds confirmed live-fetch opt-in, session-only hidden-account reveal, hidden account filtering, and clear single-provider usage badges; remote Mac gates remain unchecked."
+    },
+    {
+      "change": "usage-tracking-opt-in-default",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2988",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Usage polling defaults off, credential and provider I/O require opt-in, and proxy budget checks stay independent of account gathering."
+    },
+    {
+      "change": "validate-path-identities",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3000",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Reject unsafe worktree, branch, environment, and agent names before normalization or process launch."
     },
     {
       "change": "validate-sandbox-volume-sources",

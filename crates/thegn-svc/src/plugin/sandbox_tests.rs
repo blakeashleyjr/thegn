@@ -163,18 +163,18 @@ fn sandbox_exec_profile_limits_paths_exec_and_network() {
     assert!(!profile.contains("network-inbound"), "{profile}");
     // Signals never reach a host process.
     assert!(
-        profile.contains("(allow signal (target same-sandbox))"),
+        profile.contains("(allow signal\n    (target same-sandbox)\n)"),
         "{profile}"
     );
     assert!(!profile.contains("(allow signal)"), "{profile}");
 
     let network = sandbox_exec_profile(&[], &[], true).unwrap();
     assert!(
-        network.contains("(allow network-outbound (remote ip \"*:*\"))"),
+        network.contains("(allow network-outbound\n    (remote ip \"*:*\")\n)"),
         "{network}"
     );
     assert!(
-        network.contains("(allow network-inbound (local ip \"*:*\"))"),
+        network.contains("(allow network-inbound\n    (local ip \"*:*\")\n)"),
         "{network}"
     );
     // network:any is IP only: no blanket grant that would reach the daemon's
@@ -182,6 +182,25 @@ fn sandbox_exec_profile_limits_paths_exec_and_network() {
     assert!(!network.contains("(allow network-outbound)"), "{network}");
     assert!(!network.contains("(allow network*)"), "{network}");
     assert_eq!(profile_block(&network, "file-write*"), "", "{network}");
+}
+
+#[test]
+fn sandbox_exec_profile_matches_complete_core_writer_goldens() {
+    let readable = [PathBuf::from("/tmp/a\"b\\c")];
+    let writable = [PathBuf::from("/tmp/write grant")];
+    let without_network = sandbox_exec_profile(&readable, &writable, false).unwrap();
+    assert_eq!(
+        without_network,
+        include_str!("golden/seatbelt-plugin-no-network.sbpl")
+    );
+    assert!(thegn_core::seatbelt_sbpl_lint::lint(&without_network).is_ok());
+
+    let with_network = sandbox_exec_profile(&readable, &writable, true).unwrap();
+    assert_eq!(
+        with_network,
+        include_str!("golden/seatbelt-plugin-network.sbpl")
+    );
+    assert!(thegn_core::seatbelt_sbpl_lint::lint(&with_network).is_ok());
 }
 
 #[test]

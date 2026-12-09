@@ -2543,6 +2543,7 @@ mod tests {
     #[test]
     fn status_strip_shows_jj_notice_only_for_active_colocated_worktree() {
         let row = crate::sidebar::SidebarRow {
+            folder_gone: false,
             active: true,
             worktree_path: Some("/repo/wt".into()),
             ..crate::sidebar::SidebarRow::base(crate::sidebar::RowKind::Worktree, 1, "wt", "repo")

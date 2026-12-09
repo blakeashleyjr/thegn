@@ -26,6 +26,8 @@
 #                 [--worktrees N] [--dirty N] [--settle-ms MS] [--window-ms MS]
 #                 [--ceiling CORES] [--record] [--json] [--baseline-dir DIR]
 #                 [--wake-ceiling WAKES_PER_S]
+#                 [--context-switch-ceiling SWITCHES_PER_S]
+#                 [--db-write-ceiling WAL_UPDATES_PER_WINDOW]
 #                 [--zombie-ceiling N] [--child-growth-ceiling N]
 #                 [--fd-growth-ceiling N] [--thread-growth-ceiling N]
 #                 [--syscr-rate-ceiling N] [--db-fd-ceiling N]
@@ -87,6 +89,8 @@ WINDOW_MS=8000 # long enough to average the dashboard's 4s sysinfo cadence
 # 0.5-1.5 cores, far past this. Tighten once the dashboard poll is visibility-gated.
 CEILING=0.12
 WAKE_CEILING=""
+CONTEXT_SWITCH_CEILING=""
+DB_WRITE_CEILING=""
 # Resource ceilings. FIXED guards like CEILING, never baseline-derived: a
 # regressed baseline must not be able to raise the bar on a leak.
 #
@@ -186,6 +190,14 @@ while [ $# -gt 0 ]; do
     ;;
   --wake-ceiling)
     WAKE_CEILING="$2"
+    shift 2
+    ;;
+  --context-switch-ceiling)
+    CONTEXT_SWITCH_CEILING="$2"
+    shift 2
+    ;;
+  --db-write-ceiling)
+    DB_WRITE_CEILING="$2"
     shift 2
     ;;
   --zombie-ceiling)
@@ -293,6 +305,10 @@ release) BUILD=release ;;
 debug) BUILD=debug ;;
 *) BUILD=unknown ;;
 esac
+if { [ -n "$CONTEXT_SWITCH_CEILING" ] || [ -n "$DB_WRITE_CEILING" ]; } && [ "$SAMPLER" != proc ]; then
+  echo 'FAIL: context-switch and WAL write gates require Linux procfs' >&2
+  exit 1
+fi
 
 CLK_TCK="$(getconf CLK_TCK 2>/dev/null || echo 100)"
 GIT_SHA="$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo unknown)"
@@ -952,7 +968,19 @@ if [ "$SAMPLER" = proc ]; then
     rss_peak_sampler "$DPID" "$RSS_SAMPLES" "$PERF_TMP/rss.daemon.peak" &
     RSS_DAEMON_JOB=$!
   fi
+  IDLE_IO_JSON='null'
+  if [ -n "$CONTEXT_SWITCH_CEILING" ] || [ -n "$DB_WRITE_CEILING" ]; then
+    python3 "$HERE/idle-io-sample.py" "$PID" "$XDG_STATE_HOME/thegn/thegn.db" "$WINDOW_S" \
+      >"$PERF_TMP/idle-io.json" &
+    IDLE_IO_JOB=$!
+  fi
   sleep "$WINDOW_S"
+  if [ -n "${IDLE_IO_JOB:-}" ]; then
+    wait "$IDLE_IO_JOB"
+    IDLE_IO_JSON="$(cat "$PERF_TMP/idle-io.json")"
+    CONTEXT_SWITCH_RATE="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["context_switches_per_s"])' <<<"$IDLE_IO_JSON")"
+    DB_WRITE_COUNT="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["wal_updates"])' <<<"$IDLE_IO_JSON")"
+  fi
   # A process that died inside the window measured nothing: its counters read
   # back as zero/negative and would pass every ceiling. Fail every scenario, not
   # only the spawn-rate one.
@@ -1200,6 +1228,9 @@ RESULT="{\"scenario\":\"$SCENARIO\",\"build\":\"$BUILD\",\"worktrees\":$WORKTREE
 if [ -n "$WAKE_CEILING" ]; then
   RESULT="${RESULT%\}} ,\"wakes_per_s_max\":$WAKE_RATE_MAX,\"wake_rollups\":$WAKE_ROLLUPS,\"wake_ceiling\":$WAKE_CEILING}"
 fi
+if [ -n "$CONTEXT_SWITCH_CEILING" ] || [ -n "$DB_WRITE_CEILING" ]; then
+  RESULT="${RESULT%\}} ,\"context_switches_per_s\":$CONTEXT_SWITCH_RATE,\"wal_updates\":$DB_WRITE_COUNT}"
+fi
 
 BASELINE="$BASELINE_DIR/$HOST_TAG.$SCENARIO.json"
 if [ "$RECORD" = 1 ]; then
@@ -1216,6 +1247,9 @@ else
   echo "cores_total=$CORES_TOTAL  (host=$HOST_TAG sha=$GIT_SHA)"
   if [ -n "$WAKE_CEILING" ]; then
     echo "wakes_per_s_max=$WAKE_RATE_MAX rollups=$WAKE_ROLLUPS ceiling=$WAKE_CEILING"
+  fi
+  if [ -n "$CONTEXT_SWITCH_CEILING" ] || [ -n "$DB_WRITE_CEILING" ]; then
+    echo "context_switches_per_s=$CONTEXT_SWITCH_RATE ceiling=${CONTEXT_SWITCH_CEILING:-unset}; wal_updates=$DB_WRITE_COUNT ceiling=${DB_WRITE_CEILING:-unset}"
   fi
   echo "top threads (cores comm tid):"
   if [ -n "$THREAD_TABLE" ]; then
@@ -1272,6 +1306,15 @@ if [ -n "$WAKE_CEILING" ] && [ "$BUILD" != debug ]; then
     echo "FAIL: idle wakes_per_s_max=$WAKE_RATE_MAX exceeds ceiling=$WAKE_CEILING" >&2
     exit 2
   fi
+fi
+if [ -n "$CONTEXT_SWITCH_CEILING" ] && [ "$BUILD" != debug ] && \
+  awk "BEGIN{exit !($CONTEXT_SWITCH_RATE > $CONTEXT_SWITCH_CEILING)}"; then
+  echo "FAIL: client context switches/s=$CONTEXT_SWITCH_RATE exceeds ceiling=$CONTEXT_SWITCH_CEILING" >&2
+  exit 2
+fi
+if [ -n "$DB_WRITE_CEILING" ] && [ "$BUILD" != debug ] && [ "$DB_WRITE_COUNT" -gt "$DB_WRITE_CEILING" ]; then
+  echo "FAIL: WAL updates=$DB_WRITE_COUNT exceeds settled-window ceiling=$DB_WRITE_CEILING" >&2
+  exit 2
 fi
 
 # Resource ceilings. These assert on every procfs scenario, not just `idle`: a

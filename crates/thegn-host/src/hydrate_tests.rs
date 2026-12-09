@@ -4,6 +4,24 @@ use crate::session::{GroupKind, Session, WorktreeGroup};
 use std::fmt::Write as _;
 
 #[test]
+fn local_repo_presence_recognizes_nested_worktrees_and_plain_directories() {
+    let root = tempfile::tempdir().unwrap();
+    let nested = root.path().join("pane");
+    std::fs::create_dir(&nested).unwrap();
+    assert!(!local_repo_presence(&nested));
+
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir(repo.path().join(".git")).unwrap();
+    let repo_nested = repo.path().join("pane");
+    std::fs::create_dir(&repo_nested).unwrap();
+    assert!(local_repo_presence(&repo_nested));
+
+    let linked = tempfile::tempdir().unwrap();
+    std::fs::write(linked.path().join(".git"), "gitdir: /some/worktree").unwrap();
+    assert!(local_repo_presence(linked.path()));
+}
+
+#[test]
 fn config_source_path_is_none_until_set() {
     assert!(super::config_source_path().is_none());
 }
@@ -1390,21 +1408,21 @@ fn cached_pr_applies_only_to_the_same_worktree_branch_and_repo() {
         origin: repo("user/fork"),
         base: repo("acme/sage"),
         head: repo("user/fork"),
-        branch: "feat".into(),
+        branch: "feat\u{202e}ure".into(),
     };
     let mut row = PrPanel::from_result(
         Ok(PrStatus {
             number: 12,
             url: "https://github.com/acme/sage/pull/12".into(),
-            head_ref_name: "feat".into(),
+            head_ref_name: "feat\u{202e}ure".into(),
             ..Default::default()
         }),
         "/wt/a".into(),
-        "feat".into(),
+        "feat\u{202e}ure".into(),
     );
     row.source_scope = Some(scope.clone());
     let applies = |row: &PrPanel, scope: Option<&ForgeCheckoutScope>| {
-        cached_pr_applies(row, "/wt/a", "/wt/a", "feat", scope)
+        cached_pr_applies(row, "/wt/a", "/wt/a", "feat\u{202e}ure", scope)
     };
     assert!(
         applies(&row, Some(&scope)),
@@ -1645,7 +1663,7 @@ fn remote_placement_worktrees_survive_missing_local_dir() {
 }
 
 #[test]
-fn db_worktree_list_keeps_missing_ssh_and_kubernetes_rows_but_reaps_exact_local_pin() {
+fn db_worktree_list_marks_missing_local_rows_but_never_marks_remote_rows() {
     use thegn_core::config::{Config, EnvConfig, PlacementMode};
     use thegn_core::store::WorkspaceStore;
 
@@ -1698,22 +1716,24 @@ fn db_worktree_list_keeps_missing_ssh_and_kubernetes_rows_but_reaps_exact_local_
         },
     );
 
-    // All three paths are absent and Git never listed them. The exact row
-    // placement keeps SSH/Kubernetes rows visible; the explicitly local pin
-    // remains eligible for dormant-local cleanup even beside remote envs.
+    // All three paths are absent and Git never listed them. Remote rows stay
+    // unmarked, while the local row remains visible with a gone marker.
     assert!(!std::path::Path::new(&ssh).exists());
     assert!(!std::path::Path::new(&kubernetes).exists());
     assert!(!std::path::Path::new(&dormant_local).exists());
     let listed = db_worktree_list(&db, &cfg);
     let mut listed_paths: Vec<_> = listed.iter().map(|row| row.path.as_str()).collect();
     listed_paths.sort_unstable();
-    let mut expected_paths = vec![ssh.as_str(), kubernetes.as_str()];
+    let mut expected_paths = vec![ssh.as_str(), kubernetes.as_str(), dormant_local.as_str()];
     expected_paths.sort_unstable();
     assert_eq!(listed_paths, expected_paths);
     let rows = db.worktrees().unwrap();
     assert!(rows.iter().any(|row| row.worktree == ssh));
     assert!(rows.iter().any(|row| row.worktree == kubernetes));
-    assert!(!rows.iter().any(|row| row.worktree == dormant_local));
+    assert!(rows.iter().any(|row| row.worktree == dormant_local));
+    assert!(listed.iter().find(|row| row.path == dormant_local).unwrap().folder_gone);
+    assert!(!listed.iter().find(|row| row.path == ssh).unwrap().folder_gone);
+    assert!(!listed.iter().find(|row| row.path == kubernetes).unwrap().folder_gone);
 }
 
 #[test]
@@ -2075,8 +2095,8 @@ fn prune_keeps_a_git_listed_group_whose_dir_is_gone() {
         "the git-listed registry row must NOT be deleted"
     );
     assert!(
-        !rows.iter().any(|w| w.worktree == ghost_s),
-        "the row git never listed is still reaped"
+        rows.iter().any(|w| w.worktree == ghost_s),
+        "session cleanup preserves the registry row for sidebar Forget"
     );
 
     drop(_env);
@@ -2171,7 +2191,7 @@ fn prune_reaps_a_branch_group_whose_dir_is_a_dot_git_less_remnant() {
         1
     );
     assert!(session.worktrees.is_empty());
-    assert!(db.worktrees().unwrap().is_empty());
+    assert_eq!(db.worktrees().unwrap().len(), 1, "the gone registry row remains available for explicit Forget");
 
     let _ = std::fs::remove_dir_all(&base); // best-effort: test cleanup: scratch removal must never fail the test
 }
@@ -2210,7 +2230,7 @@ fn prune_keeps_the_home_group_of_a_plain_dir_workspace() {
 }
 
 #[test]
-fn db_worktree_list_reaps_a_remnant_registry_row_git_no_longer_lists() {
+fn db_worktree_list_marks_a_missing_local_registry_row_git_no_longer_lists() {
     let base =
         std::env::temp_dir().join(format!("tg-the73-db-remnant-gone-{}", std::process::id()));
     let state_home = base.join("state");
@@ -2226,17 +2246,16 @@ fn db_worktree_list_reaps_a_remnant_registry_row_git_no_longer_lists() {
         .unwrap()
         .success();
     assert!(ok, "git worktree remove");
-    std::fs::create_dir_all(&far).unwrap();
-    std::fs::write(far.join("leftover"), b"remnant").unwrap();
-
     let db = thegn_core::db::Db::open_memory().unwrap();
     db.put_worktree("repo/feat", &root_s, &far_s, "feat", None, None)
         .unwrap();
 
     let _env =
         crate::testenv::EnvVarGuard::set(&[("XDG_STATE_HOME", state_home.to_str().unwrap())]);
-    assert!(db_worktree_list(&db, &thegn_core::config::Config::default()).is_empty());
-    assert!(db.worktrees().unwrap().is_empty());
+    let listed = db_worktree_list(&db, &thegn_core::config::Config::default());
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].folder_gone);
+    assert_eq!(db.worktrees().unwrap().len(), 1);
 
     let _ = std::fs::remove_dir_all(&base); // best-effort: test cleanup: scratch removal must never fail the test
 }
@@ -2259,6 +2278,7 @@ fn db_worktree_list_keeps_a_remnant_row_git_still_lists() {
     let listed = db_worktree_list(&db, &thegn_core::config::Config::default());
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].path, far_s);
+    assert!(listed[0].folder_gone, "a .git-less remnant is not a live checkout");
     assert_eq!(db.worktrees().unwrap().len(), 1);
 }
 
@@ -2521,6 +2541,7 @@ fn db_wt(slug: &str, repo_path: &str) -> crate::sidebar::DbWorktree {
         env_degraded: false,
         sandbox_profile: None,
         external: false,
+        folder_gone: false,
     }
 }
 
@@ -3097,11 +3118,11 @@ fn warm_hydration_of_local_rows_spawns_no_git_subprocess() {
     );
     assert_eq!(
         observed[&linked_s],
-        crate::worktree_snapshot::BranchObservation::Branch("moved".into()),
-        "the stale registry branch must be reconciled in-process"
+        crate::worktree_snapshot::BranchObservation::Unavailable,
+        "uncached rows are not read during sidebar hydration"
     );
     let shown = listed.iter().find(|w| w.path == linked_s).unwrap();
-    assert_eq!(shown.branch, "moved");
+    assert_eq!(shown.branch, "created", "registry label is the fallback");
     assert_eq!(
         observed[remote_path],
         crate::worktree_snapshot::BranchObservation::Unavailable,
@@ -3898,4 +3919,10 @@ fn workspace_list_gives_the_sessions_own_fallback_its_root() {
     assert_eq!(app.3, "/r/app");
     let beta = list.iter().find(|w| w.0 == "beta").unwrap();
     assert_eq!(beta.3, "/r/beta");
+}
+#[test]
+fn my_work_branch_evidence_requires_a_matching_tracker_issue_key() {
+    assert!(super::branch_names_issue("the-3036-fix", "THE-3036"));
+    assert!(!super::branch_names_issue("release-2026.12", "RELEASE-2026"));
+    assert!(!super::branch_names_issue("the-3036-fix", "THE-3037"));
 }

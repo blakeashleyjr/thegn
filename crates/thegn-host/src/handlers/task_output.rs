@@ -29,25 +29,40 @@ pub(crate) fn safe_task_filename(name: &str) -> String {
 }
 
 /// Per-user private scratch dir for task-output dumps, under XDG state (not the
-/// world-writable `/tmp` symlink/clobber vector). Created 0700 so another local
-/// user can't pre-plant a symlink at our target path.
+/// world-writable `/tmp` symlink/clobber vector).
 pub(crate) fn task_output_dir() -> std::path::PathBuf {
-    let dir = thegn_core::util::xdg_state_home().join("thegn/task-output");
+    task_output_dir_at(&thegn_core::util::xdg_state_home())
+}
+
+fn task_output_dir_at(state_home: &std::path::Path) -> std::path::PathBuf {
+    state_home.join("thegn/task-output")
+}
+
+/// Create the private scratch dir. Call from the blocking file writer, never
+/// from the key handler that only needs its path.
+pub(crate) fn ensure_task_output_dir(dir: &std::path::Path) -> std::io::Result<()> {
     #[cfg(test)]
-    crate::testenv::refuse_real_state_write(&dir, "task output dir");
-    // best-effort: create the private dir; the caller's write surfaces failures.
-    let _ = std::fs::create_dir_all(&dir);
+    crate::testenv::refuse_real_state_write(dir, "task output dir");
+    std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)); // best-effort: hardening: a failed chmod must never block the caller
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    dir
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_output_path_lookup_does_not_touch_the_filesystem() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = task_output_dir_at(temp.path());
+        assert_eq!(dir, temp.path().join("thegn/task-output"));
+        assert!(!temp.path().join("thegn").exists());
+    }
 
     #[test]
     fn safe_task_filename_neutralizes_traversal_and_metachars() {

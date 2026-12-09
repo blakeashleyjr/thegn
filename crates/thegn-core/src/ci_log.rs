@@ -23,65 +23,10 @@ pub const HARD_MAX_LOG_LINES: usize = 100_000;
 /// rows are re-redacted on their next read.
 pub const REDACTION_POLICY_VERSION: u32 = 2;
 
-/// Render terminal control characters as inert, visible text.
-///
-/// Newlines and tabs remain usable formatting.  CRLF is preserved as-is so a
-/// provider log does not change line-ending bytes merely by being displayed.
-/// ESC and DEL use the familiar caret forms; the remaining C0/C1 controls use
-/// lowercase Unicode escape notation.  A clean string is borrowed, keeping
-/// the common ANSI-free path byte-identical and allocation-free.
+/// Sanitize CI log text through the shared terminal text policy while
+/// preserving line formatting.
 pub fn inert_controls(input: &str) -> Cow<'_, str> {
-    let mut output = None::<String>;
-    let mut copied_until = 0;
-    let mut chars = input.char_indices().peekable();
-
-    while let Some((byte_index, character)) = chars.next() {
-        let is_crlf = character == '\r' && chars.peek().is_some_and(|(_, next)| *next == '\n');
-        let replacement = match character {
-            '\u{1b}' => Some("^["),
-            '\u{7f}' => Some("^?"),
-            _ => None,
-        };
-
-        if character.is_control() && !matches!(character, '\n' | '\t') && !is_crlf {
-            let escaped =
-                output.get_or_insert_with(|| String::with_capacity(input.len().saturating_add(8)));
-            escaped.push_str(&input[copied_until..byte_index]);
-            match replacement {
-                Some(value) => escaped.push_str(value),
-                None => {
-                    escaped.push_str("\\u{");
-                    let mut digits = [0u8; 8];
-                    let mut value = character as u32;
-                    let mut count = 0;
-                    loop {
-                        digits[count] = (value & 0xf) as u8;
-                        count += 1;
-                        value >>= 4;
-                        if value == 0 {
-                            break;
-                        }
-                    }
-                    for digit in digits[..count].iter().rev() {
-                        escaped.push(char::from(match *digit {
-                            0..=9 => b'0' + *digit,
-                            _ => b'a' + *digit - 10,
-                        }));
-                    }
-                    escaped.push('}');
-                }
-            }
-            copied_until = byte_index + character.len_utf8();
-        }
-    }
-
-    match output {
-        Some(mut output) => {
-            output.push_str(&input[copied_until..]);
-            Cow::Owned(output)
-        }
-        None => Cow::Borrowed(input),
-    }
+    crate::terminal_text::log_text(input)
 }
 
 /// A redacted, bounded log entry suitable for persistence or transport.
@@ -874,6 +819,7 @@ mod tests {
             inert_controls("split starts\u{1b}\n[2J remains text"),
             "split starts^[\n[2J remains text"
         );
+        assert_eq!(inert_controls("one\rtwo"), "one\\u{d}two");
     }
 
     #[test]

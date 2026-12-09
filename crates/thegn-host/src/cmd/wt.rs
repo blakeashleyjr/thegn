@@ -137,6 +137,9 @@ pub enum Action {
         /// the headless twin of the panel's `s`/`D` keys (THE-57).
         #[arg(long, conflicts_with = "exact_branch")]
         from_issue: Option<String>,
+        /// Select a named tracker account when the issue id matches multiple accounts.
+        #[arg(long, requires = "from_issue", conflicts_with_all = ["batch", "program"])]
+        account: Option<String>,
         /// Use `name` verbatim as the full branch name, skipping the configured
         /// prefix and numbering scheme. Refuses an invalid ref name or a branch
         /// that already exists.
@@ -167,7 +170,13 @@ pub enum Action {
         /// Also delete the branch (`git branch -D`).
         #[arg(long)]
         delete_branch: bool,
-        /// Skip the confirmation prompt (teardown still runs). A provider sandbox's commits are still pulled first; with --force it is destroyed even when that pull fails or it has uncommitted changes.
+        /// Skip the confirmation prompt only. A provider sandbox is kept if its pull fails.
+        #[arg(short = 'y', long, conflicts_with = "force")]
+        yes: bool,
+        /// Allow destroying a provider sandbox when its pull fails or it has uncommitted changes.
+        #[arg(long)]
+        discard_sandbox: bool,
+        /// Deprecated: same as --yes --discard-sandbox.
         #[arg(long)]
         force: bool,
     },
@@ -205,6 +214,7 @@ pub fn run_with_config(cfg: &Config, action: Action, config_path: &std::path::Pa
             program,
             repos,
             from_issue,
+            account,
             exact_branch,
             json,
             folder,
@@ -241,6 +251,7 @@ pub fn run_with_config(cfg: &Config, action: Action, config_path: &std::path::Pa
                         env,
                         profile,
                         from_issue,
+                        account,
                         exact_branch,
                         folder,
                     },
@@ -257,8 +268,24 @@ pub fn run_with_config(cfg: &Config, action: Action, config_path: &std::path::Pa
         Action::Rm {
             target,
             delete_branch,
+            yes,
+            discard_sandbox,
             force,
-        } => rm(cfg, &target, delete_branch, force),
+        } => {
+            if force {
+                tracing::warn!(message = %rm_force_warning());
+            }
+            let (yes, discard_sandbox, legacy_force) =
+                rm_action_policy(yes, discard_sandbox, force);
+            rm(
+                cfg,
+                &target,
+                delete_branch,
+                yes,
+                discard_sandbox,
+                legacy_force,
+            )
+        }
         Action::Diff(a) => {
             super::diff::run(cfg, a.target.worktree, a.base, a.stat, a.file, a.structural)
         }
@@ -273,6 +300,18 @@ pub fn run_with_config(cfg: &Config, action: Action, config_path: &std::path::Pa
         Action::Prune(a) => super::wt_prune::run(cfg, a),
         Action::Reopen { path } => reopen(&path),
     }
+}
+
+fn rm_action_policy(yes: bool, discard_sandbox: bool, force: bool) -> (bool, bool, bool) {
+    (
+        yes || force,
+        discard_sandbox || force,
+        force || (yes && discard_sandbox),
+    )
+}
+
+fn rm_force_warning() -> &'static str {
+    "warning: wt rm --force is deprecated; use --yes --discard-sandbox"
 }
 
 /// `wt new` — the TUI wizard's creation pipeline (wizard.rs `run_worker`)
@@ -308,6 +347,7 @@ pub(crate) struct NewOptions {
     pub(crate) env: Option<String>,
     pub(crate) profile: Option<String>,
     pub(crate) from_issue: Option<String>,
+    pub(crate) account: Option<String>,
     pub(crate) exact_branch: bool,
     pub(crate) folder: Option<String>,
 }
@@ -325,9 +365,23 @@ pub(crate) fn new_core(
         env,
         profile,
         from_issue,
+        account,
         exact_branch,
         folder,
     } = options;
+    if let Some(env_name) = env.as_deref() {
+        thegn_core::identity::validate_path_identity_name(env_name, "execution env name", false)
+            .map_err(anyhow::Error::new)?;
+    }
+    if from_issue.is_none()
+        && let Some(raw_name) = name.as_deref()
+    {
+        thegn_core::identity::validate_path_identity_name(raw_name, "worktree name", true)
+            .map_err(anyhow::Error::new)?;
+    }
+    if let Some(base) = base.as_deref() {
+        thegn_core::git_operand::revision(base).map_err(anyhow::Error::new)?;
+    }
     let profile = profile
         .as_deref()
         .map(thegn_core::sandbox_pin::parse_pin)
@@ -346,10 +400,17 @@ pub(crate) fn new_core(
     // the issue after registration, so the three doors cannot drift. It ignores
     // any positional `name`.
     let issue_id = from_issue.filter(|s| !s.trim().is_empty());
-    let issue_branch = match &issue_id {
-        Some(id) => Some(resolve_issue_branch(cfg, &root, id, config_dir)?),
+    let issue_resolution = match &issue_id {
+        Some(id) => Some(resolve_issue_branch(
+            cfg,
+            &root,
+            id,
+            account.as_deref(),
+            config_dir,
+        )?),
         None => None,
     };
+    let issue_branch = issue_resolution.as_ref().map(|(branch, _)| branch.clone());
 
     // A --env must name a defined environment (or the implicit "default").
     if let Some(e) = env.as_deref()
@@ -375,7 +436,8 @@ pub(crate) fn new_core(
         None => worktree::branch_name_checked(&root, name.as_deref(), cfg)
             .map_err(anyhow::Error::msg)?,
     };
-    let base = match base.filter(|b| !b.trim().is_empty()) {
+    thegn_core::git_operand::branch_name(&branch).map_err(anyhow::Error::new)?;
+    let base = match base {
         Some(base) => base,
         None => worktree::resolve_base_checked(&root, cfg).map_err(anyhow::Error::msg)?,
     };
@@ -400,9 +462,10 @@ pub(crate) fn new_core(
 
     // Link the issue so the tab carries its badge — the same link the `D` key
     // records (best-effort: the worktree is already registered).
-    if let Some(id) = &issue_id {
+    if let Some((_, issue_ref)) = &issue_resolution {
         use thegn_core::store::WorktreeAuxStore;
-        let _ = db.link_issue(&path_s, id); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+        // Best-effort cache write; git/forge stays the source of truth.
+        let _ = db.link_issue_ref(&path_s, issue_ref);
     }
 
     Ok((
@@ -1138,6 +1201,15 @@ fn new_batched(
             "a --program feature needs a name: `thegn wt new <name> --program {program_name}`"
         );
     };
+    thegn_core::identity::validate_path_identity_name(&feature, "worktree name", true)
+        .map_err(anyhow::Error::new)?;
+    if let Some(env_name) = env.as_deref() {
+        thegn_core::identity::validate_path_identity_name(env_name, "execution env name", false)
+            .map_err(anyhow::Error::new)?;
+    }
+    if let Some(base) = base.as_deref() {
+        thegn_core::git_operand::revision(base).map_err(anyhow::Error::new)?;
+    }
     let folder = folder.as_deref().map(validate_folder_name).transpose()?;
 
     // A --env must name a defined environment (or the implicit "default").
@@ -1355,9 +1427,10 @@ fn resolve_issue_branch(
     cfg: &Config,
     root: &std::path::Path,
     issue_id: &str,
+    account: Option<&str>,
     config_dir: &std::path::Path,
-) -> Result<String> {
-    resolve_issue_branch_lazy(cfg, root, issue_id, || {
+) -> Result<(String, thegn_core::issue::IssueRef)> {
+    resolve_issue_branch_lazy(cfg, root, issue_id, account, || {
         crate::cmd::issue::skipped_plugin_issue_providers(cfg, config_dir)
     })
 }
@@ -1367,17 +1440,20 @@ fn resolve_issue_branch_with(
     cfg: &Config,
     root: &std::path::Path,
     issue_id: &str,
+    account: Option<&str>,
     skipped: &[String],
 ) -> Result<String> {
-    resolve_issue_branch_lazy(cfg, root, issue_id, || skipped.to_vec())
+    resolve_issue_branch_lazy(cfg, root, issue_id, account, || skipped.to_vec())
+        .map(|(branch, _)| branch)
 }
 
 fn resolve_issue_branch_lazy(
     cfg: &Config,
     root: &std::path::Path,
     issue_id: &str,
+    account: Option<&str>,
     skipped: impl Fn() -> Vec<String>,
-) -> Result<String> {
+) -> Result<(String, thegn_core::issue::IssueRef)> {
     // Repo-resolved so the repo overlay's restrictions/pins (account filter,
     // team id) apply; the overlay can only narrow, never add accounts.
     let router = thegn_svc::issue::IssueRouter::from_config(&cfg.repo_issues(Some(root)));
@@ -1385,23 +1461,56 @@ fn resolve_issue_branch_lazy(
         anyhow::bail!("{}", crate::cmd::issue::no_tracker_message(&skipped()));
     }
     let rt = tokio::runtime::Runtime::new()?;
-    let detail = rt.block_on(router.get_issue(issue_id)).map_err(|e| {
-        anyhow::anyhow!(
-            "{}",
-            fetch_issue_error_message(issue_id, &e.to_string(), &skipped())
-        )
-    })?;
+    let detail = rt
+        .block_on(async {
+            if let Some(account) = account {
+                return router.get_issue_for_account(issue_id, account).await;
+            }
+            if let Some((provider, key)) = issue_id.split_once(':')
+                && provider.eq_ignore_ascii_case("linear")
+                && is_linear_issue_key(key)
+                && let Some((team, _)) = key.split_once('-')
+            {
+                return router.get_issue_for_unique_team(issue_id, team).await;
+            }
+            router.get_issue(issue_id).await
+        })
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "{}",
+                fetch_issue_error_message(issue_id, &e.to_string(), &skipped())
+            )
+        })?;
     let seed = thegn_core::issue::issue_branch_seed(
         detail.issue.branch_hint.as_deref(),
         &detail.issue.number,
     );
     let taken = worktree::BranchSet::load_checked(root).map_err(anyhow::Error::msg)?;
-    Ok(worktree::dedupe(&seed, &taken))
+    let issue_ref = thegn_core::issue::IssueRef::of(&detail.issue)
+        .ok_or_else(|| anyhow::anyhow!("tracker did not identify the selected issue account"))?;
+    Ok((worktree::dedupe(&seed, &taken), issue_ref))
+}
+
+fn is_linear_issue_key(key: &str) -> bool {
+    let Some((team, number)) = key.split_once('-') else {
+        return false;
+    };
+    !team.is_empty()
+        && team.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        && !number.is_empty()
+        && number.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn fetch_issue_error_message(issue_id: &str, error: &str, skipped: &[String]) -> String {
+    let account_hint = if error.contains("ambiguous across accounts")
+        || error.contains("AmbiguousAccount")
+    {
+        "; rerun with --account <name>"
+    } else {
+        ""
+    };
     format!(
-        "fetch issue {issue_id}: {error}{}",
+        "fetch issue {issue_id}: {error}{account_hint}{}",
         crate::cmd::issue::plugin_fetch_hint(skipped)
     )
 }
@@ -1481,8 +1590,9 @@ fn delete_branch_guard_inputs(root: &std::path::Path) -> Result<(String, Option<
 /// Whether `base` names a commit in `root`. `git rev-parse --verify --quiet` exits 1 (empty stderr) when it
 /// does not; any other failure is an error, not "no commits".
 pub(crate) fn base_has_commits(root: &std::path::Path, base: &str) -> Result<bool> {
+    thegn_core::git_operand::revision(base).map_err(anyhow::Error::new)?;
     let loc = thegn_core::remote::GitLoc::Local(root.to_path_buf());
-    match loc.git_text(&["rev-parse", "--verify", "--quiet", base]) {
+    match loc.git_text(&["rev-parse", "--verify", "--quiet", "--end-of-options", base]) {
         Ok(_) => Ok(true),
         Err(error) if base_is_absent(&error) => Ok(false),
         Err(error) => Err(anyhow::anyhow!(
@@ -1547,8 +1657,15 @@ fn branch_for_delete(
 
 /// `wt rm` — the TUI's `delete_groups` pipeline, synchronous: resolve →
 /// confirm → provider/sandbox teardown → `git worktree remove` → DB cleanup.
-pub(super) fn rm(cfg: &Config, target: &str, delete_branch: bool, force: bool) -> Result<()> {
-    rm_with(cfg, target, delete_branch, force, true)
+pub(super) fn rm(
+    cfg: &Config,
+    target: &str,
+    delete_branch: bool,
+    yes: bool,
+    discard_sandbox: bool,
+    legacy_force: bool,
+) -> Result<()> {
+    rm_with(cfg, target, delete_branch, yes, discard_sandbox, legacy_force, true)
 }
 
 fn should_observe_remote_rows(force: bool, local_hit: bool) -> bool {
@@ -1574,7 +1691,9 @@ pub(super) fn rm_with(
     cfg: &Config,
     target: &str,
     mut delete_branch: bool,
-    force: bool,
+    yes: bool,
+    discard_sandbox: bool,
+    legacy_force: bool,
     announce: bool,
 ) -> Result<()> {
     let db = Db::open()?;
@@ -1582,7 +1701,7 @@ pub(super) fn rm_with(
 
     // Resolve by exact path first, then by Git's current worktree snapshot.
     // `WorktreeRow.branch` is creation metadata; it selects a remote target only
-    // under `--force`, when a live branch read is deliberately skipped.
+    // under legacy `--force`, when a live branch read is deliberately skipped.
     let target_path = std::fs::canonicalize(target)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| target.to_string());
@@ -1648,7 +1767,7 @@ pub(super) fn rm_with(
             !is_remote(row)
                 && observations.get(&row.worktree).and_then(|o| o.branch()) == Some(target)
         });
-    if should_observe_remote_rows(force, local_hit) && !remote_rows.is_empty() {
+    if should_observe_remote_rows(legacy_force, local_hit) && !remote_rows.is_empty() {
         observations.extend(crate::worktree_snapshot::observe_rows(
             &*crate::git_handle::get(),
             &remote_rows,
@@ -1670,7 +1789,7 @@ pub(super) fn rm_with(
                     target,
                     &prefixed_target,
                     live_branch(row).as_deref(),
-                    force && is_remote(row),
+                    legacy_force && is_remote(row),
                 )
             })
             .collect();
@@ -1791,24 +1910,67 @@ pub(super) fn rm_with(
     if root_s == path {
         anyhow::bail!("refusing to remove the main worktree: {path}");
     }
-    if !force {
+    if !yes {
+        let prompted_binding = if discard_sandbox {
+            let binding = match crate::provider_git::bound_offline(cfg, &path) {
+                Ok(crate::provider_git::OfflineBinding::Bound { sandbox }) => Some(sandbox),
+                Ok(crate::provider_git::OfflineBinding::Unbound) => None,
+                Ok(crate::provider_git::OfflineBinding::BoundUnknown) => anyhow::bail!(
+                    "cannot name the provider sandbox for {path}; pass --yes to confirm its discard"
+                ),
+                Err(error) => anyhow::bail!(
+                    "cannot resolve the provider sandbox for {path} ({error:#}); pass --yes to confirm its discard"
+                ),
+            };
+            Some(binding)
+        } else {
+            None
+        };
+        let sandbox_loss = prompted_binding
+            .as_ref()
+            .and_then(Option::as_deref)
+            .map(|name| {
+                format!(
+                    "; discard sandbox {name} and lose any unpulled commits or uncommitted changes"
+                )
+            })
+            .unwrap_or_default();
         let prompt = format!(
-            "remove worktree {path} (branch {branch}{})?",
+            "remove worktree {path} (branch {branch}{}){}?",
             if delete_branch {
                 ", branch deleted"
             } else {
                 ""
-            }
+            },
+            sandbox_loss
         );
         // Without a TTY there's no way to answer the prompt — refuse (non-zero)
         // rather than silently no-op on a piped/scripted invocation that forgot
-        // --force; an interactive decline is a clean abort.
-        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            anyhow::bail!("{prompt} refusing without a TTY — pass --force to confirm");
-        }
+        // --yes; an interactive decline is a clean abort.
+        require_rm_confirmation_tty(
+            std::io::IsTerminal::is_terminal(&std::io::stdin()),
+            &prompt,
+        )?;
         if !super::confirm(&prompt) {
             outln!("aborted");
             return Ok(());
+        }
+        if let Some(expected) = prompted_binding {
+            let current = match crate::provider_git::bound_offline(cfg, &path) {
+                Ok(crate::provider_git::OfflineBinding::Bound { sandbox }) => Some(sandbox),
+                Ok(crate::provider_git::OfflineBinding::Unbound) => None,
+                Ok(crate::provider_git::OfflineBinding::BoundUnknown) => anyhow::bail!(
+                    "provider sandbox binding changed after confirmation; refusing removal"
+                ),
+                Err(error) => anyhow::bail!(
+                    "cannot verify the provider sandbox binding after confirmation ({error:#}); refusing removal"
+                ),
+            };
+            if current != expected {
+                anyhow::bail!(
+                    "provider sandbox binding changed after confirmation; refusing removal"
+                );
+            }
         }
     }
 
@@ -1816,10 +1978,10 @@ pub(super) fn rm_with(
     // also namespaces their persisted context, so a basename fallback must
     // not stand in for the DB-assigned identity when the slug store is broken.
     let workspace = removal_workspace_slug(&db, &root)?;
-    // Keep the CLI and TUI on the same transaction. This is synchronous so a
-    // CLI exit cannot orphan provider resources, while `--force` selects the
-    // explicit non-blocking hook policy.
-    let (removed, message) = crate::worktree_lifecycle::destroy_one(
+    // `--yes` controls only confirmation. Legacy `--force` retains its former
+    // hook policy while sandbox loss requires the explicit discard choice.
+    let mode = crate::worktree_lifecycle::mode_for_user(legacy_force, false);
+    let (removed, message) = crate::worktree_lifecycle::destroy_one_with_loss(
         cfg,
         &root,
         std::path::Path::new(&path),
@@ -1827,11 +1989,13 @@ pub(super) fn rm_with(
         &workspace,
         false,
         delete_branch,
-        crate::worktree_lifecycle::mode_for_user(force, false),
+        mode,
+        discard_sandbox,
         Some(&db),
     );
     if !removed {
-        anyhow::bail!("{message}; retry with --force");
+        let recovery = rm_recovery_suffix(&message, yes, discard_sandbox);
+        anyhow::bail!("{message}{recovery}");
     }
 
     // DB cleanup (best-effort: the DB is a cache; git above was the truth).
@@ -1847,9 +2011,47 @@ pub(super) fn rm_with(
     let _ = db.delete_tab_groups_for_worktree(&root_s, &path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
 
     if announce {
-        outln!("removed {path}");
+        outln!("{}", rm_success_line(&path, &message));
     }
     Ok(())
+}
+
+fn require_rm_confirmation_tty(has_tty: bool, prompt: &str) -> Result<()> {
+    if !has_tty {
+        anyhow::bail!("{prompt} refusing without a TTY — pass --yes to confirm");
+    }
+    Ok(())
+}
+
+fn rm_recovery_suffix(message: &str, yes: bool, discard_sandbox: bool) -> String {
+    if discard_sandbox || !rm_refusal_needs_discard(message) {
+        return String::new();
+    }
+    if yes {
+        "; to accept sandbox loss, retry with --discard-sandbox".to_string()
+    } else {
+        "; to accept sandbox loss, retry with --discard-sandbox and confirm, or pass --yes --discard-sandbox".to_string()
+    }
+}
+
+fn rm_success_line(path: &str, teardown_message: &str) -> String {
+    if teardown_message.contains("already gone") {
+        let details = teardown_message
+            .strip_prefix("removed; ")
+            .unwrap_or(teardown_message);
+        format!("removed {path}; {details}")
+    } else {
+        format!("removed {path}")
+    }
+}
+
+fn rm_refusal_needs_discard(message: &str) -> bool {
+    message.contains("sandbox")
+        && (message.contains("pull")
+            || message.contains("uncommitted")
+            || message.contains("dirty-state")
+            || message.contains("cleanliness")
+            || message.contains("cannot tell whether"))
 }
 
 fn removal_workspace_slug(db: &Db, root: &std::path::Path) -> Result<String> {
@@ -1919,6 +2121,46 @@ mod dev_env_daemon_tests {
 #[cfg(test)]
 mod rm_tests {
     use super::*;
+
+    #[test]
+    fn rm_recovery_advice_preserves_the_refusal_and_matches_the_flags() {
+        let refusal = "could not pull sandbox sandbox-a; nothing was destroyed";
+        assert_eq!(
+            rm_recovery_suffix(refusal, true, false),
+            "; to accept sandbox loss, retry with --discard-sandbox"
+        );
+        assert_eq!(
+            rm_recovery_suffix(refusal, false, false),
+            "; to accept sandbox loss, retry with --discard-sandbox and confirm, or pass --yes --discard-sandbox"
+        );
+        assert!(rm_recovery_suffix("pre-destroy hook failed", true, false).is_empty());
+        assert!(rm_recovery_suffix(refusal, true, true).is_empty());
+    }
+
+    #[test]
+    fn rm_force_alias_preserves_legacy_forced_removal_behavior() {
+        assert_eq!(rm_action_policy(true, false, false), (true, false, false));
+        assert_eq!(rm_action_policy(true, true, false), (true, true, true));
+        assert_eq!(rm_action_policy(false, false, true), (true, true, true));
+        assert!(rm_force_warning().contains("--yes --discard-sandbox"));
+    }
+
+    #[test]
+    fn wt_rm_no_tty_no_force_exits_nonzero() {
+        let error = require_rm_confirmation_tty(false, "remove worktree /srv/work/feature?")
+            .expect_err("wt rm without --force must refuse without a TTY");
+        assert!(error.to_string().contains("refusing without a TTY"));
+        assert!(error.to_string().contains("pass --yes to confirm"));
+    }
+
+    #[test]
+    fn rm_success_reports_provider_confirmed_absence() {
+        assert_eq!(
+            rm_success_line("/wt/a", "removed; sandbox sprite-a is already gone; nothing was lost"),
+            "removed /wt/a; sandbox sprite-a is already gone; nothing was lost"
+        );
+        assert_eq!(rm_success_line("/wt/a", "removed"), "removed /wt/a");
+    }
 
     #[test]
     fn removal_identity_fails_closed_when_slug_store_is_unavailable() {
@@ -2164,7 +2406,7 @@ mod rm_tests {
 
 #[cfg(test)]
 mod from_issue_tests {
-    use super::{fetch_issue_error_message, resolve_issue_branch_with};
+    use super::{fetch_issue_error_message, is_linear_issue_key, resolve_issue_branch_with};
     use thegn_core::config::Config;
 
     #[test]
@@ -2174,6 +2416,7 @@ mod from_issue_tests {
             &Config::default(),
             root.path(),
             "THE-1",
+            None,
             &["demo (Demo)".to_owned()],
         )
         .unwrap_err()
@@ -2190,7 +2433,7 @@ mod from_issue_tests {
     #[test]
     fn from_issue_without_tracker_or_plugins_keeps_the_old_refusal() {
         let root = tempfile::tempdir().unwrap();
-        let error = resolve_issue_branch_with(&Config::default(), root.path(), "THE-1", &[])
+        let error = resolve_issue_branch_with(&Config::default(), root.path(), "THE-1", None, &[])
             .unwrap_err()
             .to_string();
 
@@ -2209,6 +2452,25 @@ mod from_issue_tests {
     }
 
     #[test]
+    fn only_linear_team_number_keys_use_team_inference() {
+        assert!(is_linear_issue_key("THE-123"));
+        assert!(is_linear_issue_key("team9-12"));
+        assert!(!is_linear_issue_key("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(!is_linear_issue_key("THE-one"));
+    }
+
+    #[test]
+    fn ambiguous_fetch_error_suggests_account_selection() {
+        assert_eq!(
+            fetch_issue_error_message("linear:THE-1", "issue id ambiguous across accounts", &[]),
+            concat!(
+                "fetch issue linear:THE-1: issue id ambiguous across accounts; ",
+                "rerun with --account <name>"
+            )
+        );
+    }
+
+    #[test]
     fn from_issue_fetch_failure_names_skipped_plugin_providers() {
         let error = fetch_issue_error_message(
             "THE-1",
@@ -2221,14 +2483,33 @@ mod from_issue_tests {
             "fetch issue THE-1: offline; plugin issue provider(s) demo (Demo), multi (First) are only available in the running thegn UI"
         );
     }
+
+    #[test]
+    fn from_issue_accepts_an_explicit_account() {
+        use clap::Parser;
+
+        assert!(
+            crate::Cli::try_parse_from([
+                "thegn",
+                "wt",
+                "new",
+                "--from-issue",
+                "linear:THE-1",
+                "--account",
+                "work",
+            ])
+            .is_ok()
+        );
+    }
 }
 
 #[cfg(test)]
 mod folder_tests {
     use super::{
-        FolderSource, WorktreeCreateOptions, check_folder_fileable, clear_folder_if_registered,
-        create_and_register, effective_folder, exact_branch_name, file_registered_worktree,
-        register_and_file_worktree, retry_creation_folder_filing, validate_folder_name,
+        FolderSource, NewOptions, WorktreeCreateOptions, check_folder_fileable,
+        clear_folder_if_registered, create_and_register, effective_folder, exact_branch_name,
+        file_registered_worktree, new_core, register_and_file_worktree,
+        retry_creation_folder_filing, validate_folder_name,
     };
     use thegn_core::config::Config;
     use thegn_core::db::Db;
@@ -2338,6 +2619,93 @@ mod folder_tests {
         assert!(exact_branch_name(Some("-x"), |_| false).is_err());
         let e = exact_branch_name(Some("tg/x"), |b| b == "tg/x").unwrap_err();
         assert!(e.to_string().contains("conflicts with an existing branch"));
+    }
+
+    #[test]
+    fn wt_new_rejects_unsafe_environment_name_before_repository_lookup() {
+        let error = new_core(
+            &Config::default(),
+            NewOptions {
+                name: Some("feature".into()),
+                repo: None,
+                base: None,
+                env: Some("../outside".into()),
+                profile: None,
+                from_issue: None,
+                account: None,
+                exact_branch: false,
+                folder: None,
+            },
+            std::path::Path::new("/"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("execution env name"));
+    }
+
+    #[test]
+    fn wt_new_rejects_raw_names_and_base_options_before_repository_lookup() {
+        for options in [
+            NewOptions {
+                name: Some("../topic".into()),
+                repo: Some("/".into()),
+                base: None,
+                env: None,
+                profile: None,
+                from_issue: None,
+                account: None,
+                exact_branch: false,
+                folder: None,
+            },
+            NewOptions {
+                name: Some("topic".into()),
+                repo: Some("/".into()),
+                base: Some("--upload-pack=evil".into()),
+                env: None,
+                profile: None,
+                from_issue: None,
+                account: None,
+                exact_branch: false,
+                folder: None,
+            },
+        ] {
+            let error =
+                new_core(&Config::default(), options, std::path::Path::new(".")).unwrap_err();
+            assert!(
+                error.to_string().contains("worktree name")
+                    || error.to_string().contains("revision"),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn program_new_rejects_raw_feature_before_database_lookup() {
+        let error = super::new_batched(
+            &Config::default(),
+            Some("../topic".into()),
+            "missing",
+            None,
+            None,
+            Some("../build".into()),
+            None,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("worktree name"));
+        let error = super::new_batched(
+            &Config::default(),
+            Some("topic".into()),
+            "missing",
+            None,
+            Some("--upload-pack=evil".into()),
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("revision"));
     }
 
     #[test]
@@ -2557,17 +2925,9 @@ mod folder_tests {
             )
             .unwrap()
         };
-        let create_started_at = thegn_core::util::now();
         let (first_path, filing_error) = create(&first_repo, "tg/default-one", None);
         assert!(filing_error.is_none());
         let first_record = db.worktree_record(&first_path).unwrap().unwrap();
-        let checked_at = thegn_core::util::now();
-        assert!(first_record.created_at > 0, "created_at should be recorded");
-        assert!(
-            first_record.created_at >= create_started_at && first_record.created_at <= checked_at,
-            "created_at should fall within create: {} (started {create_started_at}, checked {checked_at})",
-            first_record.created_at,
-        );
         let first_folder_id = first_record.folder_id.expect("configured default applied");
 
         let (repeat_path, filing_error) = create(&first_repo, "tg/default-two", None);
@@ -2625,6 +2985,48 @@ mod folder_tests {
                 .unwrap()
                 .folder_id,
             None
+        );
+
+        let _ = std::fs::remove_dir_all(scratch); // best-effort: test tmp cleanup
+    }
+
+    #[test]
+    fn wt_create_records_created_at() {
+        let scratch =
+            std::env::temp_dir().join(format!("tg-wt-created-at-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch); // best-effort: test tmp cleanup
+        std::fs::create_dir_all(&scratch).unwrap();
+        let repo = temp_repo(&scratch, "repo");
+        let db = db();
+        db.put_workspace(&repo.to_string_lossy(), "repo", "repo")
+            .unwrap();
+        let cfg = Config {
+            worktrees_dir: scratch.join("checkouts").to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+
+        let create_started_at = thegn_core::util::now();
+        let (path, filing_error) = create_and_register(
+            &cfg,
+            &repo,
+            "tg/created-at",
+            "main",
+            WorktreeCreateOptions {
+                env: None,
+                profile: None,
+                folder: None,
+            },
+            &db,
+        )
+        .unwrap();
+        let checked_at = thegn_core::util::now();
+        assert!(filing_error.is_none(), "{filing_error:?}");
+        let record = db.worktree_record(&path).unwrap().unwrap();
+        assert!(record.created_at > 0, "created_at should be recorded");
+        assert!(
+            record.created_at >= create_started_at && record.created_at <= checked_at,
+            "created_at should fall within create: {} (started {create_started_at}, checked {checked_at})",
+            record.created_at,
         );
 
         let _ = std::fs::remove_dir_all(scratch); // best-effort: test tmp cleanup

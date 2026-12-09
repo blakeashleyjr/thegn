@@ -12,6 +12,19 @@ remote sessions warm across disconnects.
 
 ## Requirements
 
+### Requirement: Internal daemon errors have safe client messages
+
+HTTP and gRPC responses for internal daemon failures SHALL use a concise,
+actionable message and MUST NOT expose error chains, debug dumps, SQL, secrets,
+or absolute filesystem paths.
+
+#### Scenario: Internal failure reply omits implementation details
+
+- **WHEN** a control request fails because of an internal error containing a
+  path or database detail
+- **THEN** the reply preserves its internal-error status and code while hiding
+  those details and gives a recovery step available to the caller
+
 ### Requirement: Expired daemon registry rows are swept in bounded batches
 
 Daemon startup SHALL purge up to 256 rows per state-scope alias whose heartbeat
@@ -53,6 +66,16 @@ Daemon routing SHALL be the default for local center-tree panes (`[daemon] enabl
 
 - **WHEN** the user quits the compositor while daemon-backed center-tree panes are running
 - **THEN** those sessions detach and keep running, and relaunching `thegn` warm-reattaches to them
+
+#### Scenario: Terminal loss detaches center-tree panes
+
+- **WHEN** terminal output fails or terminal input reports EOF or EIO because the client terminal disappeared
+- **THEN** the compositor persists pane state and detaches daemon-backed center-tree sessions so they remain alive and warm-reattachable
+
+#### Scenario: Newly opened daemon panes are discoverable after a hard client exit
+
+- **WHEN** a daemon-backed pane announces its session during normal operation
+- **THEN** the pane-to-session association is persisted so a fresh UI launch warm-reattaches without a prior graceful shutdown
 
 #### Scenario: Ephemeral panes stay in-process
 
@@ -579,6 +602,20 @@ SHALL remain projections of that same taxonomy.
 - **THEN** its HTTP body includes `code: "no_scope"` without removing the
   existing error message
 
+#### Scenario: HTTP framework rejects malformed or unknown requests
+
+- **WHEN** an HTTP request has malformed JSON, exceeds the body limit, or
+  targets an unknown route
+- **THEN** its response keeps the corresponding 400, 413, or 404 status and
+  includes a stable `bad_request`, `resource_exhausted`, or `not_found` code
+
+#### Scenario: JSON extractor rejection keeps its diagnostic
+
+- **WHEN** a JSON request is missing its content type or fails schema
+  deserialization
+- **THEN** its response keeps the framework's 415 or 422 status, includes the
+  `bad_request` code, and retains the safe framework diagnostic as its message
+
 ### Requirement: CLI tails the observer feed
 
 `thegn events tail` SHALL stream the observer feed with kind and session
@@ -746,7 +783,9 @@ within the freshness window and `id` has not been seen (replay protection);
 are refused unconditionally, regardless of config). Execution MUST route
 through the same capability-catalog dispatch as the control API — the inbox
 is a projection of the one catalog, never a second policy table and never a
-shell command. Failed verification, replays, and refused capabilities SHALL
+shell command. Canonical JSON SHALL sort object keys recursively so equivalent
+parameter objects produce the same signed bytes regardless of insertion order.
+Failed verification, replays, and refused capabilities SHALL
 be dropped with counters visible to doctor/logs; replies to an optional reply
 topic MUST be truncated to a fixed size cap.
 
@@ -983,6 +1022,37 @@ treated as stale.
   connection before the probe deadline
 - **THEN** daemon allocation proceeds after the bounded probe and preserves the
   candidate as potentially live
+
+### Requirement: Startup and request probes have bounded waits and owned cleanup
+
+Startup discovery, configured and legacy daemon socket probes, daemon health and
+scope checks, Git and Nix metadata probes, SSH and runtime capability probes, and
+the bubblewrap availability cache SHALL have finite wait budgets. A timeout or
+incomplete daemon discovery MUST preserve an occupied endpoint as unverified and
+MUST NOT trigger a duplicate daemon spawn. A daemon child launched by a client
+SHALL remain owned by startup until readiness; if it misses the readiness budget,
+that attempt SHALL terminate and reap it. Subprocess probe timeouts SHALL retain
+a typed timeout outcome and terminate/reap the supervised child before releasing
+their admission slot. Shared probe-cache locks MUST NOT be held across filesystem
+or subprocess work, and callers MUST bound lock contention.
+
+#### Scenario: Registry discovery is delayed
+
+- **WHEN** registry discovery exceeds its startup budget while the configured
+  daemon endpoint is assessed
+- **THEN** the endpoint is still assessed, discovery remains inconclusive, and
+  startup refuses to spawn a second daemon
+
+#### Scenario: A healthy daemon withholds its scope reply
+
+- **WHEN** a listener answers health but times out on the scope route
+- **THEN** startup treats the endpoint as unverified and does not spawn beside it
+
+#### Scenario: A launched daemon misses readiness
+
+- **WHEN** the child launched by a startup attempt does not become ready before
+  the readiness deadline
+- **THEN** the attempt terminates and reaps that child before returning
 
 ### Requirement: Token-required portability mode is explicit
 

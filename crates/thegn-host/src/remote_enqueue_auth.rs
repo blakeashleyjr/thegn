@@ -51,7 +51,7 @@ fn ssh_owner_label(target: &SshTarget, worktree: &str) -> String {
     // this tuple. The worktree is included here as well as in the authorization
     // binding so two worktrees sharing one SSH account cannot rotate each other.
     let connection = serde_json::to_vec(target).expect("ssh route owner serializes");
-    let digest = format!("{:x}", Sha256::digest(connection));
+    let digest = thegn_core::util::hex_lower(Sha256::digest(connection));
     serde_json::to_string(&(
         "ssh",
         target.host.trim(),
@@ -66,7 +66,7 @@ pub(crate) fn credential_path(worktree: &str) -> String {
     // An unmanaged SSH account can host many thegn worktrees in one $HOME.
     // One global file would make the last launch steal every other worktree's
     // credential, so use a stable opaque per-worktree name.
-    let digest = format!("{:x}", Sha256::digest(worktree.as_bytes()));
+    let digest = thegn_core::util::hex_lower(Sha256::digest(worktree.as_bytes()));
     format!("{CREDENTIAL_DIR}/{digest}.env")
 }
 
@@ -89,7 +89,7 @@ fn credential_locks(owner: Option<&str>, worktree: Option<&str>) -> Result<Vec<s
     credential_lock_keys(owner, worktree)
         .into_iter()
         .map(|stable_key| {
-            let digest = format!("{:x}", Sha256::digest(stable_key.as_bytes()));
+            let digest = thegn_core::util::hex_lower(Sha256::digest(stable_key.as_bytes()));
             let file = std::fs::OpenOptions::new()
                 .create(true)
                 .read(true)

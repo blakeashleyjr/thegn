@@ -17,6 +17,19 @@ thegn doctor
 thegn doctor --json
 ```
 
+Use `thegn doctor --strict` in a launch preflight. It exits nonzero when no
+usable sandbox backend is available for the configured isolation, the effective
+sandbox misses its configured isolation floor, a reachable daemon runs a
+different version, a live daemon endpoint is found but its version cannot be
+verified, an SSH pane has no persistence path for its configured transport, or
+a remote launch requires an unavailable resident bridge. Unreachable SSH
+targets and daemon identities that cannot be checked are marked unverified.
+Mosh persistence requires a local `mosh` client and remote `mosh-server`; if
+either is missing, the SSH fallback needs remote `dtach`. An available update
+and optional features that are off do not fail strict mode. With `--json`, the
+`strict` object lists each violation and its next step, plus daemon and bridge
+claim states.
+
 The text report is the first pass for terminal capabilities, the resolved
 channel and build, daemon reachability, log sinks, crash reports, and other
 local diagnostics. `--json` emits the same kind of report as one
@@ -114,9 +127,10 @@ The command prints a manifest and writes a local gzip archive containing the
 extended doctor report, `config.redacted.toml`, retained crash reports, and
 bounded tails of existing `thegn.log`, `thegn-daemon.log`,
 `thegn-stderr.log`, and `audit.log` files. Secret scalar values in the
-effective config and log text are redacted; each log tail is limited to the
-most recent 500 lines. The archive also includes the WARN+ diagnostics ring
-from the current bundle process.
+effective config and log text are redacted, including URL userinfo and PEM
+private-key blocks; each log tail is limited to the most recent 500 lines. The
+archive also includes the WARN+ diagnostics ring from the current bundle
+process.
 
 That ring is deliberately labeled current-process data: `doctor bundle` is a
 separate CLI process, so it cannot take a live ring snapshot from an already

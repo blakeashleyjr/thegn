@@ -4,6 +4,23 @@ The TUI is the product; the CLI is the launcher, the remote control, and the
 automation surface. This page is the stable contract scripts and agents can
 rely on.
 
+## Select an installation
+
+Use `--instance stable` or `--instance dev` with the global options. For
+example, `thegn --profile work --instance stable api call issues.list` runs
+the stable installation with its config, state and daemon paths. `--instance
+dev` selects the installation managed by `just live`.
+
+`thegn instance env stable|dev [--json] [--unset]` prints the selected
+environment. Scripts can use `--unset` to remove inherited instance and
+secret overrides before applying the exported values. `thegn instance exec
+stable -- git push` runs a command directly with that clean environment and
+returns its exit status; no shell parses the command arguments.
+
+For hooks, run a check through `instance exec` inside the pre-push hook. Run
+`thegn instance exec stable -- git push` from the shell after the hook has
+passed; do not put the push command in the hook itself.
+
 ## Grammar
 
 Noun-verb namespaces mirror the domain model (repo → workspace → worktree):
@@ -12,10 +29,10 @@ Noun-verb namespaces mirror the domain model (repo → workspace → worktree):
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
 | Workspace     | `wt list\|new\|rm\|diff\|disk\|clean` · `repo list\|recent\|trust\|provenance\|forget` · `program` — Manage programs (multi-repo groups — grouping only, no policy; alias: `project`; `list\|create\|rename\|rm\|assign`) · `open <repo>` · `map` · `land` · `integrate` · `merge` · `release prepare --bump <alpha\|beta\|rc\|patch>` · `search <pattern> [--regex\|--structural] [--replace <tpl> [--apply]]` — workspace find & replace (read/write scoped)                                                                                                                                                                        | stable                                                                          |
 | Forge         | `pr` · `issue` · `dispatch` · `supervise` · `kaneo` · `ci` · `autopilot` — Opt-in issue-to-PR supervisor; `status` is read-only and never starts work                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | stable                                                                          |
-| Environments  | `env` · `zone` · `host` · `placement` · `fleet` · `job` · `sandbox` · `debug` · `mcp` · `plugin`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | stable; `host`, `placement` and `fleet` are dev; `sandbox` remote parts are dev |
+| Environments  | `env` · `zone` · `host` · `placement` · `fleet` — provider sandbox inventory (`list\|cost\|inspect\|remotes`) and durable agent lane queue (`lanes add\|list\|show`) · `job` · `sandbox` · `debug` · `mcp` · `plugin`                                                                                                                                                                                                                                                                                                                                                                                                      | stable; `host`, `placement` and `fleet` are dev; `sandbox` remote parts are dev |
 | Session       | `session list\|open\|fork\|close\|send\|snapshot\|attach\|wait\|record\|search` · `notify` · `automations` — Inspect trusted automation rules, dry-run an event fixture, or manage stored rules (`list\|test\|add\|rm\|runs\|pause\|resume`) · `lead` — The Lead kill switch (`pause [--keep-sessions]\|resume\|status [--json]\|login [--mcp <server>]`) · `inbox` — The native inbox, mail, Todoist or any command (`list [--account <a>] [--unread] [--json]\|test <account> [--json]\|status [--json]`) · `logs` · `share` · `forward` · `sandbox-argv` · `events` — Stream the daemon's filtered live event feed (`events tail`) | stable                                                                          |
 | Control plane | `serve` · `session` · `attach` · `pair` · `api` · `proxy` — Model proxy: status/stats (read), start/stop (admin) (`status\|stats\|start\|stop`) · `agent`                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | stable                                                                          |
-| Meta          | `voice setup\|status\|model list\|model pull\|model rm` · `config` · `usage` — Per-account AI usage windows as a table or JSON · `secret` — Credential broker: store/remove/list/migrate/audit secrets, rotate SSH keys (`set\|rm\|list\|migrate\|audit\|ssh rotate`) · `keys` — Inspect and check keybindings: `list`, `validate`, `hints` · `theme` · `skills` · `doctor` · `db` — Inspect or reclaim unused state database space (`vacuum`) · `setup` · `completions`                                                                                                                                                              | stable; `voice` is dev                                                          |
+| Meta          | `instance env` · `instance exec` — Select an installation environment · `voice setup\|status\|model list\|model pull\|model rm` · `config` · `usage` — Per-account AI usage windows as a table or JSON · `secret` — Credential broker: store/remove/list/migrate/audit secrets, rotate SSH keys (`set\|rm\|list\|migrate\|audit\|ssh rotate`) · `keys` — Inspect and check keybindings: `list`, `validate`, `hints` · `theme` · `skills` · `doctor` · `db` — Inspect or reclaim unused state database space (`vacuum`, `tidy`) · `setup` · `completions`                                                                                                                                                              | stable; `voice` is dev                                                          |
 
 The gRPC control service also exposes `AgentSessions`, `SessionsRecord` and
 `WorktreesCreate`; their capability ids and request/response details are in the
@@ -160,7 +177,7 @@ and `notes`.
 ```sh
 wt=$(thegn wt new fix-parser --repo ~/code/app)   # prints the path only
 cd "$wt"
-thegn wt rm fix-parser --force                    # teardown + git + DB
+thegn wt rm fix-parser --yes                      # teardown + git + DB
 ```
 
 `wt new` reuses the TUI wizard's pipeline (branch naming templates, base
@@ -174,26 +191,39 @@ Inspect it with `thegn sandbox profile show`; change it with
 `thegn sandbox profile set <standard|sealed>` or remove the override with
 `thegn sandbox profile clear` to inherit again. Each profile command accepts
 `--worktree <path>`.
-`wt rm` runs provider/sandbox teardown synchronously and refuses to delete
-when it cannot confirm the sandbox is gone (it names the sandbox and the two
-ways out; see the environments help page), then
-`git worktree remove`, then cleans every DB row (including tab groups, so a
-removed worktree is never resurrected at the next launch).
+`wt rm` runs provider/sandbox teardown synchronously. `--yes` skips only the
+confirmation prompt; a failed sandbox pull still refuses removal and keeps the
+sandbox and worktree row. `--discard-sandbox` permits losing unpulled or
+uncommitted sandbox work and prompts with the sandbox name unless paired with
+`--yes`. Deprecated `--force` aliases `--yes --discard-sandbox` and warns on
+stderr. The combined flags keep the legacy forced-removal behavior for
+blocking hooks and offline remote branch resolution. A provider-confirmed
+not-found sandbox is reported as already gone and does not block removal. Git
+removes the worktree before the command cleans every DB row, including tab
+groups, so a removed worktree is never resurrected at the next launch.
 
 ### `wt prune`
 
 ```sh
-thegn wt prune --merged [--cherry] [--target BRANCH] [--apply] [--json]
+thegn wt prune [--merged [--cherry] [--contained]] [--missing] [--target BRANCH] [--apply] [--delete-branch] [--wip --stale-days N] [--json]
 ```
 
 The command classifies each candidate branch as `ancestor`,
 `patch-equivalent`, `empty`, `unique`, or `unknown`. By default, `--apply`
-removes clean, idle ancestor worktrees and their branches. `--cherry` also
+removes clean, idle ancestor worktrees and keeps their branches. `--cherry` also
 allows patch-equivalent branches and branches whose tip equals the target.
+`--contained` also allows a branch whose merged tree matches the target or a
+local branch already merged into it, and reports the containing ref. These
+modes combine: `--cherry` and `--contained` add eligible classes to `--merged`.
 Patch classification is limited to 256 branch-only commits; a branch without
 a merge base or above the limit is `unknown`. Without `--apply`, the command
-only reports what it would remove. Each removal rechecks the classification,
-branch tip, and safety guards.
+only reports what it would remove. `--missing` removes only stale local database
+rows whose folders are confirmed absent; it leaves any Git worktree registration
+and branch untouched. Provider and remote rows are kept. `--delete-branch` opts
+into branch deletion. With `--wip --stale-days N`, a dirty worktree at least N
+days old is committed as `wip: preserved before prune`; its branch is kept even
+when `--delete-branch` is also given so the commit remains reachable. Each
+removal rechecks identity, classification, branch tip, and safety guards.
 
 `wt new --batch FILE` creates one lane for each non-comment, non-blank line in
 the file. Each line is `<name>` or `<name> <base>`; a per-line base overrides

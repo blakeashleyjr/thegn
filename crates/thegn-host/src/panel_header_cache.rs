@@ -17,9 +17,17 @@
 //! Failed list reads retain their last successful rows and expose unavailable flags.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
 use thegn_svc::git::{FileStatus, LogRow, MergeInfo};
+
+/// Each process-global panel cache keeps at most this many worktree entries.
+const CACHE_CAPACITY: usize = 64;
+/// Bound retained row count inside one worktree entry as well as key count.
+const MAX_STATUS_ROWS: usize = 2_000;
+const MAX_LOG_ROWS: usize = 500;
+const MAX_INCOMING_ROWS: usize = 2_000;
 
 /// One worktree's last-known-good header fields.
 #[derive(Clone, Default)]
@@ -59,6 +67,30 @@ fn list_cache() -> &'static Mutex<HashMap<String, ListRow>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Discard cached panel state for worktrees removed from the registry.
+pub(crate) fn retain_registered_worktrees(keep: &HashSet<String>) {
+    cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|path, _| keep.contains(path));
+    list_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|path, _| keep.contains(path));
+}
+
+/// Evict the last-known panel values synchronously when a worktree closes.
+pub(crate) fn remove_worktree(path: &str) {
+    cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(path);
+    list_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(path);
+}
+
 pub(crate) struct MergedLists {
     pub status: Vec<FileStatus>,
     pub status_unavailable: bool,
@@ -78,29 +110,45 @@ pub(crate) fn merge_lists(
 ) -> MergedLists {
     let mut map = list_cache().lock().unwrap_or_else(|e| e.into_inner());
     let prior = map.get(path).cloned().unwrap_or_default();
+    let any_success =
+        status.is_ok() || log.as_ref().is_some_and(|result| result.is_ok()) || incoming.is_ok();
     let log_requested = log.is_some();
-    let (status, status_unavailable) = match status {
+    let (mut status, status_unavailable) = match status {
         Ok(value) => (value, false),
         Err(()) => (prior.status.clone(), true),
     };
-    let (log, log_unavailable) = match log {
+    let (mut log, log_unavailable) = match log {
         Some(Ok(value)) => (value, false),
         Some(Err(())) => (prior.log.clone(), true),
         None => (Vec::new(), false),
     };
-    let (incoming, incoming_unavailable) = match incoming {
+    let (mut incoming, incoming_unavailable) = match incoming {
         Ok(value) => (value, false),
         Err(()) => (prior.incoming.clone(), true),
     };
-    let row = map.entry(path.to_string()).or_default();
-    if !status_unavailable {
-        row.status.clone_from(&status);
+    status.truncate(MAX_STATUS_ROWS);
+    log.truncate(MAX_LOG_ROWS);
+    if incoming.len() > MAX_INCOMING_ROWS {
+        incoming = incoming.into_iter().take(MAX_INCOMING_ROWS).collect();
     }
-    if log_requested && !log_unavailable {
-        row.log.clone_from(&log);
+    if !map.contains_key(path)
+        && map.len() >= CACHE_CAPACITY
+        && any_success
+        && let Some(oldest) = map.keys().next().cloned()
+    {
+        map.remove(&oldest);
     }
-    if !incoming_unavailable {
-        row.incoming.clone_from(&incoming);
+    if any_success {
+        let row = map.entry(path.to_string()).or_default();
+        if !status_unavailable {
+            row.status.clone_from(&status);
+        }
+        if log_requested && !log_unavailable {
+            row.log.clone_from(&log);
+        }
+        if !incoming_unavailable {
+            row.incoming.clone_from(&incoming);
+        }
     }
     MergedLists {
         status,
@@ -131,6 +179,7 @@ pub(crate) fn merge_header(
     use crate::panel::UpstreamRead;
     let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
     let prior = map.get(path).cloned().unwrap_or_default();
+    let any_success = branch.is_ok() || ahead_behind.is_ok() || merge.is_ok();
 
     let branch = match branch {
         Ok(b) => b,
@@ -147,15 +196,24 @@ pub(crate) fn merge_header(
         Err(()) => prior.merge.clone(),
     };
 
-    map.insert(
-        path.to_string(),
-        HeaderRow {
-            branch: branch.clone(),
-            ahead_behind,
-            ahead_behind_known: known,
-            merge: merge.clone(),
-        },
-    );
+    if !map.contains_key(path)
+        && map.len() >= CACHE_CAPACITY
+        && any_success
+        && let Some(oldest) = map.keys().next().cloned()
+    {
+        map.remove(&oldest);
+    }
+    if any_success {
+        map.insert(
+            path.to_string(),
+            HeaderRow {
+                branch: branch.clone(),
+                ahead_behind,
+                ahead_behind_known: known,
+                merge: merge.clone(),
+            },
+        );
+    }
     HeaderMerge {
         branch,
         ahead_behind,
@@ -210,6 +268,21 @@ mod tests {
         assert_eq!(b, "main", "branch must not collapse to em-dash");
         assert_eq!(ab, Some((0, 3)));
         assert!(m.is_none());
+    }
+
+    #[test]
+    fn invalidated_panel_header_uses_the_new_header() {
+        let path = "/wt/panel-header-invalidation";
+        merge_header(path, Ok("old-branch".into()), Ok(None), Ok(None));
+        remove_worktree(path);
+
+        let cold = merge_header(path, Err(()), Err(()), Err(()));
+        assert_eq!(cold.branch, "—", "an invalidated entry must not survive a failed read");
+
+        merge_header(path, Ok("new-branch".into()), Ok(None), Ok(None));
+        let header = merge_header(path, Err(()), Err(()), Err(()));
+
+        assert_eq!(header.branch, "new-branch");
     }
 
     #[test]
@@ -369,5 +442,85 @@ mod tests {
         let failed = merge_lists(p, Ok(Vec::new()), None, Err(()));
         assert!(failed.incoming.contains("src/incoming.rs"));
         assert!(failed.incoming_unavailable);
+    }
+
+    #[test]
+    fn panel_caches_are_bounded_and_registry_cleanup_evicts_removed_worktrees() {
+        cache().lock().unwrap().clear();
+        list_cache().lock().unwrap().clear();
+        for index in 0..(CACHE_CAPACITY + 1) {
+            let path = format!("/panel-cache-bound/{index}");
+            merge_header(&path, Ok("main".into()), Ok(None), Ok(None));
+            merge_lists(&path, Ok(Vec::new()), None, Ok(Default::default()));
+        }
+        assert!(cache().lock().unwrap().len() <= CACHE_CAPACITY);
+        assert!(list_cache().lock().unwrap().len() <= CACHE_CAPACITY);
+    }
+
+    #[test]
+    fn registry_cleanup_keeps_and_removes_entries_below_capacity() {
+        cache().lock().unwrap().clear();
+        list_cache().lock().unwrap().clear();
+        merge_header(
+            "/panel-registry/kept",
+            Ok("main".into()),
+            Ok(None),
+            Ok(None),
+        );
+        merge_lists(
+            "/panel-registry/kept",
+            Ok(Vec::new()),
+            None,
+            Ok(Default::default()),
+        );
+        merge_header(
+            "/panel-registry/closed",
+            Ok("topic".into()),
+            Ok(None),
+            Ok(None),
+        );
+        merge_lists(
+            "/panel-registry/closed",
+            Ok(Vec::new()),
+            None,
+            Ok(Default::default()),
+        );
+
+        retain_registered_worktrees(&HashSet::from(["/panel-registry/kept".to_string()]));
+
+        assert!(cache().lock().unwrap().contains_key("/panel-registry/kept"));
+        assert!(
+            !cache()
+                .lock()
+                .unwrap()
+                .contains_key("/panel-registry/closed")
+        );
+        assert!(
+            list_cache()
+                .lock()
+                .unwrap()
+                .contains_key("/panel-registry/kept")
+        );
+        assert!(
+            !list_cache()
+                .lock()
+                .unwrap()
+                .contains_key("/panel-registry/closed")
+        );
+    }
+
+    #[test]
+    fn failed_new_path_at_capacity_does_not_evict_last_known_header() {
+        cache().lock().unwrap().clear();
+        for index in 0..CACHE_CAPACITY {
+            let path = format!("/panel-overflow/{index}");
+            merge_header(&path, Ok(format!("branch-{index}")), Ok(None), Ok(None));
+        }
+        let kept = cache().lock().unwrap().keys().next().cloned().unwrap();
+        let stale = merge_header(&kept, Err(()), Err(()), Err(()));
+        assert_eq!(stale.branch, cache().lock().unwrap()[&kept].branch);
+        let before = cache().lock().unwrap().len();
+        merge_header("/panel-overflow/failed", Err(()), Err(()), Err(()));
+        assert_eq!(cache().lock().unwrap().len(), before);
     }
 }

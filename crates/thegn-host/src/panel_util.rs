@@ -161,6 +161,15 @@ pub(crate) fn persist_panel_state(panel_ui: &crate::panel::PanelUi) {
     });
 }
 
+/// Persist an explicit plain-terminal panel toggle under its cwd context.
+pub(crate) fn persist_plain_panel_visibility(path: &std::path::Path, visible: bool) {
+    let key = path.to_string_lossy().into_owned();
+    let value = if visible { "1" } else { "0" };
+    crate::db_task::persist(move |db| {
+        let _ = db.set_ui_state("panel.plain", &key, value); // best-effort: UI preference cache
+    });
+}
+
 pub(crate) fn persist_help_state(page: &str, scroll: usize) {
     let page = page.to_string();
     let scroll = scroll.to_string();

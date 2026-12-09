@@ -20,6 +20,10 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::RwLock;
 
 use thegn_core::lead_sandbox::{self, LeadMountPlan};
+use thegn_core::seatbelt_sbpl::{
+    Action as SbplAction, Filter as SbplFilter, IpHost, Op as SbplOp, Profile as SbplProfile,
+    Rule as SbplRule, render,
+};
 
 use super::{LoadedPlugin, PLUGIN_STATE_DIR_ENV, SpecProblem};
 
@@ -418,6 +422,7 @@ pub fn mount_plan(
         die_with_parent: true,
         sandbox_ids: None,
         unset_env: Vec::new(),
+        set_env: Vec::new(),
         isolate_net: !needs.network,
         new_session: true,
     })
@@ -428,43 +433,6 @@ pub fn wrap_argv(bwrap: &Path, plan: &LeadMountPlan, inner: &[String]) -> Vec<St
     let mut argv = lead_sandbox::bwrap_argv(plan, inner);
     argv[0] = bwrap.display().to_string();
     argv
-}
-
-fn sbpl_quote(path: &Path) -> Result<String, String> {
-    let Some(path_str) = path.to_str() else {
-        return Err(format!(
-            "plugin sandbox path is not valid UTF-8: {}",
-            path.display()
-        ));
-    };
-    let mut quoted = String::from("\"");
-    for ch in path_str.chars() {
-        match ch {
-            '\\' => quoted.push_str("\\\\"),
-            '"' => quoted.push_str("\\\""),
-            c if c.is_control() => {
-                return Err(format!(
-                    "plugin sandbox path contains a control character: {}",
-                    path.display()
-                ));
-            }
-            c => quoted.push(c),
-        }
-    }
-    quoted.push('"');
-    Ok(quoted)
-}
-
-fn sbpl_paths(operations: &str, paths: &[PathBuf]) -> Result<String, String> {
-    let entries = paths
-        .iter()
-        .map(|path| Ok(format!("    (subpath {})", sbpl_quote(path)?)))
-        .collect::<Result<Vec<_>, String>>()?;
-    if entries.is_empty() {
-        Ok(String::new())
-    } else {
-        Ok(format!("(allow {operations}\n{}\n)\n", entries.join("\n")))
-    }
 }
 
 /// Read-only, executable system paths of a macOS plugin sandbox: what a
@@ -489,38 +457,6 @@ pub const SANDBOX_EXEC_SYSTEM_PATHS: &[&str] = &[
     "/System/Volumes/Preboot/Cryptexes/OS",
     "/private/var/db/dyld",
 ];
-
-/// The fixed part of every macOS plugin profile: deny by default, keep
-/// signals and process inspection inside the sandbox, and allow the device
-/// nodes and the `/bin/sh` selector a process needs.
-const SANDBOX_EXEC_BASE: &str = r#"(version 1)
-(deny default)
-(allow process-fork)
-(allow signal (target same-sandbox))
-(allow process-info* (target same-sandbox))
-(allow sysctl-read)
-(allow file-read* file-write-data
-    (literal "/dev/null")
-    (literal "/dev/zero")
-)
-(allow file-read*
-    (literal "/")
-    (literal "/dev/random")
-    (literal "/dev/urandom")
-    (literal "/private/var/select/sh")
-)
-"#;
-
-/// The network part of a `network:any` profile: IP traffic and name
-/// resolution only. Unix-domain sockets stay denied, so the daemon control
-/// socket is unreachable even with network access.
-const SANDBOX_EXEC_NETWORK: &str = r#"(allow network-outbound (remote ip "*:*"))
-(allow network-inbound (local ip "*:*"))
-(allow network-bind (local ip "*:*"))
-(allow system-socket)
-(allow network-outbound (literal "/private/var/run/mDNSResponder"))
-(allow mach-lookup (global-name "com.apple.dnssd.service"))
-"#;
 
 /// Generate the Seatbelt (`sandbox-exec`) profile of one plugin from its
 /// already-validated mount plan paths: `readable` (its own paths and `fs:`
@@ -557,16 +493,94 @@ pub fn sandbox_exec_profile(
     let mut writable = writable;
     writable.sort();
     writable.dedup();
-    let mut profile = String::from(SANDBOX_EXEC_BASE);
-    profile.push_str(&sbpl_paths(
-        "file-read* file-map-executable process-exec",
-        &granted,
-    )?);
-    profile.push_str(&sbpl_paths("file-write*", &writable)?);
-    if network {
-        profile.push_str(SANDBOX_EXEC_NETWORK);
+    let mut profile = SbplProfile::default();
+    let mut push_rule = |ops: Vec<SbplOp>, filters: Vec<SbplFilter>| {
+        profile.rules.push(SbplRule {
+            action: SbplAction::Allow,
+            ops,
+            filters,
+            tagged: false,
+        });
+    };
+    push_rule(vec![SbplOp::ProcessFork], Vec::new());
+    push_rule(vec![SbplOp::Signal], vec![SbplFilter::TargetSameSandbox]);
+    push_rule(
+        vec![SbplOp::ProcessInfoAll],
+        vec![SbplFilter::TargetSameSandbox],
+    );
+    push_rule(vec![SbplOp::SysctlRead], Vec::new());
+    push_rule(
+        vec![SbplOp::FileReadAll, SbplOp::FileWriteData],
+        ["/dev/null", "/dev/zero"]
+            .into_iter()
+            .map(|path| SbplFilter::Literal(path.to_owned()))
+            .collect(),
+    );
+    push_rule(
+        vec![SbplOp::FileReadAll],
+        ["/", "/dev/random", "/dev/urandom", "/private/var/select/sh"]
+            .into_iter()
+            .map(|path| SbplFilter::Literal(path.to_owned()))
+            .collect(),
+    );
+    push_rule(
+        vec![
+            SbplOp::FileReadAll,
+            SbplOp::FileMapExecutable,
+            SbplOp::ProcessExec,
+        ],
+        granted
+            .iter()
+            .map(|path| {
+                path.to_str()
+                    .map(|s| SbplFilter::Subpath(s.to_owned()))
+                    .ok_or_else(|| {
+                        format!("plugin sandbox path is not valid UTF-8: {}", path.display())
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    );
+    if !writable.is_empty() {
+        push_rule(
+            vec![SbplOp::FileWriteAll],
+            writable
+                .iter()
+                .map(|path| {
+                    path.to_str()
+                        .map(|s| SbplFilter::Subpath(s.to_owned()))
+                        .ok_or_else(|| {
+                            format!("plugin sandbox path is not valid UTF-8: {}", path.display())
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        );
     }
-    Ok(profile)
+    if network {
+        push_rule(
+            vec![SbplOp::NetworkOutbound],
+            vec![SbplFilter::RemoteIp(IpHost::Any)],
+        );
+        push_rule(
+            vec![SbplOp::NetworkInbound],
+            vec![SbplFilter::LocalIp(IpHost::Any)],
+        );
+        push_rule(
+            vec![SbplOp::NetworkBind],
+            vec![SbplFilter::LocalIp(IpHost::Any)],
+        );
+        push_rule(vec![SbplOp::SystemSocket], Vec::new());
+        push_rule(
+            vec![SbplOp::NetworkOutbound],
+            vec![SbplFilter::Literal(
+                "/private/var/run/mDNSResponder".to_owned(),
+            )],
+        );
+        push_rule(
+            vec![SbplOp::MachLookup],
+            vec![SbplFilter::GlobalName("com.apple.dnssd.service".to_owned())],
+        );
+    }
+    render(&profile).map_err(|error| error.to_string())
 }
 
 /// The `sandbox-exec` argv: the profile inline and the plugin program by

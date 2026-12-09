@@ -65,32 +65,90 @@ pub fn backup_before_migration(
     from_version: i64,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<PathBuf> {
+    backup_before_migration_with(conn, db_file, from_version, now, |conn, temporary| {
+        let temporary_text = temporary
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("backup path {} is not UTF-8", temporary.display()))?;
+        conn.execute("VACUUM INTO ?1", [temporary_text])
+            .with_context(|| format!("write backup {}", temporary.display()))?;
+        Ok(())
+    })
+}
+
+fn backup_before_migration_with(
+    conn: &Connection,
+    db_file: &Path,
+    from_version: i64,
+    now: chrono::DateTime<chrono::Utc>,
+    write: impl FnOnce(&Connection, &Path) -> Result<()>,
+) -> Result<PathBuf> {
     let dir = db_file
         .parent()
         .ok_or_else(|| anyhow::anyhow!("database {} has no parent directory", db_file.display()))?;
     let stamp = now.format("%Y%m%dT%H%M%SZ").to_string();
     let dest = dir.join(backup_file_name(&stamp, from_version));
     if dest.exists() {
-        return Ok(dest);
+        if verify(&dest, from_version).is_ok() {
+            return Ok(dest);
+        }
+        std::fs::remove_file(&dest)
+            .with_context(|| format!("remove invalid existing backup {}", dest.display()))?;
     }
-    let dest_text = dest
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("backup path {} is not UTF-8", dest.display()))?;
-    conn.execute("VACUUM INTO ?1", [dest_text])
-        .with_context(|| format!("write backup {}", dest.display()))?;
-    if let Err(error) = verify(&dest, from_version) {
-        if let Err(error) = std::fs::remove_file(&dest) {
-            // A failed copy must not count toward retention; removal is best-effort.
-            tracing::debug!(%error, path = %dest.display(), "could not remove a failed database backup");
+    let temporary_dir = temporary_backup_dir(dir, &stamp, from_version)?;
+    let temporary = temporary_dir.join("backup.db");
+    let result = (|| {
+        write(conn, &temporary)?;
+        crate::fsperm::restrict_to_owner(&temporary)
+            .with_context(|| format!("restrict backup {} to its owner", temporary.display()))?;
+        verify(&temporary, from_version)?;
+        std::fs::rename(&temporary, &dest)
+            .with_context(|| format!("publish verified backup {}", dest.display()))?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if let Err(cleanup_error) = std::fs::remove_file(&temporary)
+            && cleanup_error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(%cleanup_error, path = %temporary.display(), "could not remove a failed database backup");
+        }
+        if let Err(cleanup_error) = std::fs::remove_dir_all(&temporary_dir) {
+            tracing::debug!(%cleanup_error, path = %temporary_dir.display(), "could not remove a failed database backup directory");
         }
         return Err(error);
     }
-    if let Err(error) = crate::fsperm::restrict_to_owner(&dest) {
-        // Hardening only: a failed chmod must never block the migration.
-        tracing::debug!(%error, "could not restrict the database backup to its owner");
-    }
+    std::fs::remove_dir(&temporary_dir).with_context(|| {
+        format!(
+            "remove temporary backup directory {}",
+            temporary_dir.display()
+        )
+    })?;
     rotate(dir, KEEP)?;
     Ok(dest)
+}
+
+fn temporary_backup_dir(dir: &Path, stamp: &str, from_version: i64) -> Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..16 {
+        let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(
+            ".{PREFIX}{stamp}-v{from_version}-{}-{nonce}.tmp",
+            std::process::id()
+        ));
+        match crate::fsperm::create_owner_only_dir_exclusive(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("create temporary backup directory {}", path.display())
+                });
+            }
+        }
+    }
+    anyhow::bail!(
+        "could not allocate a unique temporary backup directory in {}",
+        dir.display()
+    )
 }
 
 fn verify(dest: &Path, expected_version: i64) -> Result<()> {
@@ -182,5 +240,64 @@ mod tests {
         let first = backup_before_migration(&conn, &db_file, 3, now).unwrap();
         let second = backup_before_migration(&conn, &db_file, 3, now).unwrap();
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn invalid_same_second_backup_is_replaced_by_a_verified_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_file = dir.path().join("thegn.db");
+        let conn = Connection::open(&db_file).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t(x); INSERT INTO t VALUES (19); PRAGMA user_version = 3;",
+        )
+        .unwrap();
+        let now = chrono::Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap();
+        let destination = dir.path().join(backup_file_name("20261101T000000Z", 3));
+        std::fs::write(&destination, b"incomplete backup").unwrap();
+
+        let backup = backup_before_migration(&conn, &db_file, 3, now).unwrap();
+        assert_eq!(backup, destination);
+        verify(&backup, 3).unwrap();
+        let copy = Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+        assert_eq!(
+            copy.query_row("SELECT x FROM t", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            19
+        );
+    }
+
+    #[test]
+    fn failed_backup_write_is_cleaned_before_a_restorable_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_file = dir.path().join("thegn.db");
+        let conn = Connection::open(&db_file).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t(x); INSERT INTO t VALUES (23); PRAGMA user_version = 3;",
+        )
+        .unwrap();
+        let now = chrono::Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap();
+
+        let error = backup_before_migration_with(&conn, &db_file, 3, now, |_, temporary| {
+            std::fs::write(temporary, b"partial output")?;
+            anyhow::bail!("injected backup write failure")
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("injected backup write failure"));
+        let published = dir.path().join(backup_file_name("20261101T000000Z", 3));
+        assert!(
+            !published.exists(),
+            "failed output must not get the final name"
+        );
+
+        let backup = backup_before_migration(&conn, &db_file, 3, now).unwrap();
+        verify(&backup, 3).unwrap();
+        let copy = Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+        assert_eq!(
+            copy.query_row("SELECT x FROM t", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            23
+        );
     }
 }

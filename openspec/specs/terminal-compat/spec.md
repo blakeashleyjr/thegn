@@ -85,19 +85,34 @@ The host MAY query the outer terminal (Device Attributes + XTVERSION) before the
 - **WHEN** `thegn doctor` runs
 - **THEN** it prints the detected environment, the resolved capabilities, and which features are enabled vs degraded
 
-### Requirement: Set-only bounded pane clipboard admission
+### Requirement: Pane OSC 52 writes require configured consent
 
-Pane OSC 52 passthrough SHALL accept only a complete bounded validated clipboard set and SHALL reject reads before writer admission.
+Pane OSC 52 reads SHALL never reach the outer terminal or return clipboard
+data. Pane writes SHALL be denied by default and SHALL be admitted only when
+`[clipboard] allow_pane_writes = true` explicitly opts in. Admitted writes
+remain complete, bounded, validated sets; the existing generation barriers and
+writer FIFO ownership rules still apply. Host copy actions retain their own
+explicit user-gesture path.
 
-#### Scenario: Clipboard read or malformed set
+#### Scenario: Pane clipboard query
 
-- **WHEN** a pane emits a query, empty/default or multiple selector, empty payload, invalid base64 or oversized sequence
-- **THEN** no such command SHALL reach the outer writer or replace a retained valid set
+- **WHEN** a pane emits an OSC 52 read query
+- **THEN** the query SHALL receive no clipboard data and SHALL NOT reach the outer writer
 
-#### Scenario: Split input and backpressure
+#### Scenario: Pane clipboard write without configured consent
 
-- **WHEN** a valid set spans arbitrary PTY reads or writer admission is refused
-- **THEN** the pane SHALL retain bounded state, preserving the latest validated write for wake-driven retry
+- **WHEN** `[clipboard] allow_pane_writes` is unset or `false` and a pane emits a valid OSC 52 write
+- **THEN** no clipboard command SHALL reach the outer writer
+
+#### Scenario: Explicitly consented pane clipboard write
+
+- **WHEN** `[clipboard] allow_pane_writes = true` and a pane emits a complete valid bounded set
+- **THEN** the set SHALL be admitted for writer submission
+
+#### Scenario: Split input and writer backpressure
+
+- **WHEN** an opted-in valid set spans arbitrary PTY reads or writer admission is refused
+- **THEN** the pane SHALL retain bounded parser state and the latest validated write for wake-driven retry
 
 #### Scenario: Session generation barrier
 
@@ -106,8 +121,13 @@ Pane OSC 52 passthrough SHALL accept only a complete bounded validated clipboard
 
 #### Scenario: Writer ownership
 
-- **WHEN** a valid set is accepted by the bounded clipboard queue
+- **WHEN** an opted-in valid set is accepted by the bounded clipboard queue
 - **THEN** it SHALL preserve FIFO ordering with previously accepted output and SHALL NOT be included in frame-completion metrics
+
+#### Scenario: Host copy action
+
+- **WHEN** the user invokes a host copy action
+- **THEN** the host MAY send its own bounded OSC 52 clipboard write
 
 ### Requirement: Bounded linear corner APC framing
 

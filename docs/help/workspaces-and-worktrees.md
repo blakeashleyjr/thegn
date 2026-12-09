@@ -49,6 +49,10 @@ does not infer removals.
 
 - `Alt-W` — **new project**: pick a repo from your scanned roots
   (`repo_roots` in the config) or paste a git URL to clone and open.
+  In the fuzzy picker, a non-exact query also offers a final row to create a
+  new repo under `projects_dir`, add an existing path, or clone a URL. Press
+  `Tab` to edit the same text in manual mode; Enter on a create offer uses the
+  usual project creation confirmation.
   Nothing is scanned until you choose the roots: first-run setup asks
   (prefilled with `~/code` and `~/src`) and saves the answer as `repo_roots`;
   until then only repositories you opened explicitly appear.
@@ -225,6 +229,15 @@ are refused before anything is stopped or closed. The status line gives the
 reason and, for a locked worktree, the `git worktree unlock` command to run.
 The same refusal applies to `thegn wt rm`.
 
+For `thegn wt rm`, `--yes` skips only the confirmation prompt. If pulling a
+provider sandbox fails or it has uncommitted changes, the command keeps both
+the sandbox and its worktree row. Add `--discard-sandbox` to allow that loss;
+without `--yes`, the confirmation names the sandbox and the work that may be
+lost. Deprecated `--force` acts as `--yes --discard-sandbox` and prints a
+warning. The combined flags retain the legacy hook-veto override and offline
+remote branch resolution. If the provider confirms that the sandbox is already
+gone, `--yes` can remove the row and reports that there was nothing to lose.
+
 Closing a worktree keeps its checkout but records a suppression entry, so a
 later hydration does not immediately rediscover it. Use `thegn wt reopen
 <path>` to clear that record and re-register the worktree; reopening does not
@@ -273,7 +286,8 @@ for every knob.
 
 `thegn wt prune --merged` inventories lane worktrees against the target and
 classifies each branch as `ancestor`, `patch-equivalent`, `empty`, `unique`, or
-`unknown`. It removes ancestor branches by default. Add `--cherry` to also allow
+`unknown`. It removes ancestor worktrees by default and leaves their branches.
+Add `--cherry` to also allow
 patch-equivalent branches (all branch-only commits have equivalent patches in
 the target) and empty branches (the branch tip equals the target). Cherry
 classification is limited to 256 branch-only commits; branches without a merge
@@ -292,6 +306,19 @@ skipped if it changed meanwhile. A removal that fails is reported and the rest
 continue; the exit status is non-zero if any failed.
 Git-registered worktrees whose directories are already gone are skipped with
 reason `missing` and do not stop the command.
+
+Add `--contained` to include branches whose changes are already present in the
+target tree or in a local branch merged into the target; the inventory names
+the containing ref. Add `--missing` (alias `--orphaned`) to remove stale local
+database rows for missing worktree folders. Remote and provider rows are kept
+with an explanatory reason. `--delete-branch` opts into deleting branches;
+otherwise pruning only removes the worktree or stale row. With `--wip
+--stale-days N`, a dirty worktree recorded at least N days old is committed to
+its own branch as `wip: preserved before prune` before removal. This option
+requires `--wip` and only writes the commit when `--apply` is also set.
+The WIP branch remains reachable even if `--delete-branch` is also supplied.
+For `--missing`, prune removes only the absent local database row and
+path-keyed caches; a surviving Git worktree registration and its branch remain.
 
 ## Info screen
 

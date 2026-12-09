@@ -1,13 +1,14 @@
 //! Export a pane's time-travel replay ring as an asciicast `.cast` file — the
-//! `export-cast` palette action and the replay overlay's `e` key. Both call
-//! [`export_pane_cast`], which reuses the pure [`thegn_core::asciicast`] writer
-//! (via [`crate::replay::Recording::export_cast`]) and writes owner-only under
+//! `export-cast` palette action and the replay overlay's `e` key. Both dispatch
+//! `export_recording` to a blocking worker, which reuses the pure asciicast writer
+//! through the recording's cast export method and writes owner-only under
 //! the same per-profile recordings dir the daemon recorder uses. The export is
 //! a *tail* — only what the `[replay]` budget still holds. When earlier history
 //! has been evicted or truncated, the returned message calls that out as partial.
 
 use std::io::BufWriter;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use thegn_core::config::Config;
@@ -21,6 +22,15 @@ pub(crate) fn export_pane_cast(panes: &Panes, pane_id: u32, cfg: &Config) -> Str
     let Some(rec) = panes.table.get(&pane_id).and_then(|p| p.recording()) else {
         return "Replay is disabled ([replay] enabled = false) — nothing to export".to_string();
     };
+    export_recording(rec.clone(), pane_id, cfg)
+}
+
+/// Write a cloned recording on a blocking worker.
+pub(crate) fn export_recording(
+    rec: crate::replay::Recording,
+    pane_id: u32,
+    cfg: &Config,
+) -> String {
     if rec.is_empty() {
         return "Replay: nothing recorded for this pane yet".to_string();
     }
@@ -29,9 +39,8 @@ pub(crate) fn export_pane_cast(panes: &Panes, pane_id: u32, cfg: &Config) -> Str
         return format!("Export failed: could not create {}: {e}", dir.display());
     }
     crate::platform::restrict_dir_owner_only(&dir);
-    let path = dir.join(format!("pane{pane_id}_{}.cast", now_ms()));
-    let file = match crate::platform::create_private_file(&path) {
-        Ok(f) => f,
+    let (path, file) = match create_export_file(&dir, pane_id) {
+        Ok(file) => file,
         Err(e) => return format!("Export failed: {e}"),
     };
     match rec.export_cast(BufWriter::new(file)) {
@@ -63,6 +72,31 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn create_export_file(
+    dir: &Path,
+    pane_id: u32,
+) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
+    static NEXT_EXPORT: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..32 {
+        let sequence = NEXT_EXPORT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(
+            "pane{pane_id}_{}_{}_{}.cast",
+            now_ms(),
+            std::process::id(),
+            sequence
+        ));
+        match crate::platform::create_private_file_new(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique cast filename",
+    ))
+}
+
 /// Compact human duration for the export toast (e.g. `2m03s`, `12s`, `340ms`).
 fn fmt_span(ms: u64) -> String {
     let s = ms / 1000;
@@ -79,7 +113,7 @@ fn fmt_span(ms: u64) -> String {
 mod tests {
     use std::time::Duration;
 
-    use super::{export_message, fmt_span};
+    use super::{create_export_file, export_message, fmt_span};
     use crate::replay::Recording;
     use thegn_core::config::ReplayConfig;
 
@@ -123,5 +157,16 @@ mod tests {
             )
             .contains("partial history")
         );
+    }
+
+    #[test]
+    fn cast_export_files_are_created_exclusively_with_distinct_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first_path, _first) = create_export_file(dir.path(), 7).unwrap();
+        let (second_path, _second) = create_export_file(dir.path(), 7).unwrap();
+
+        assert_ne!(first_path, second_path);
+        assert!(first_path.exists());
+        assert!(second_path.exists());
     }
 }

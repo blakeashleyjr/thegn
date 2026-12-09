@@ -129,7 +129,7 @@ pub fn required() -> Required {
     let schema = schemars::schema_for!(thegn_core::config::Config);
     let root = serde_json::to_value(&schema).expect("schema to json");
     let defs = root
-        .get("definitions")
+        .get("$defs")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();

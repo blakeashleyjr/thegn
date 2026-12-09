@@ -1157,7 +1157,7 @@ fn lifecycle(cfg: &Config, worktree: Option<String>, action: Lifecycle) -> Resul
                     .into_owned();
                 return down_provider(cfg, &env, &p.id, &wt, opts);
             }
-            if let thegn_core::placement::Placement::Ssh(ssh) = &env.placement {
+            if let thegn_core::placement::Placement::Ssh(_) = &env.placement {
                 if opts.mode == DownMode::Stop {
                     anyhow::bail!(
                         "env down --stop cannot park SSH worktrees; {} is {}",
@@ -1170,8 +1170,8 @@ fn lifecycle(cfg: &Config, worktree: Option<String>, action: Lifecycle) -> Resul
                     .into_owned();
                 let loc = GitLoc::for_worktree_op(Path::new(&wt), "env down")
                     .map_err(anyhow::Error::msg)?;
-                if let GitLoc::Remote { path, .. } = loc {
-                    return down_ssh(cfg, &env, &wt, ssh, &path);
+                if let GitLoc::Remote { ssh: remote_ssh, path } = loc {
+                    return down_ssh(cfg, &env, &wt, &remote_ssh, &path);
                 }
             }
             if opts.mode == DownMode::Stop {
@@ -1196,16 +1196,11 @@ fn down_ssh(
     cfg: &Config,
     env: &thegn_core::env::Environment,
     wt: &str,
-    ssh: &thegn_core::placement::SshPlacement,
+    ssh: &thegn_core::remote::SshTarget,
     path: &str,
 ) -> Result<()> {
-    let (report, dirty) = crate::provider_git::pull_back_ssh(
-        cfg,
-        wt,
-        &env.name,
-        &crate::ssh_seed::ssh_target(ssh),
-        path,
-    )?;
+    let (report, dirty) =
+        crate::provider_git::pull_back_ssh(cfg, wt, &env.name, ssh, path)?;
     outln!("pull-back: {}", report.summary());
     if dirty != Some(0) {
         let reason = match dirty {
@@ -1226,7 +1221,16 @@ fn down_ssh(
             )
         }
     }
-    let transport = crate::ssh_seed::SshSeed::new(crate::ssh_seed::ssh_target(ssh));
+    if let Err(error) = crate::worktree_lifecycle::reap_ssh_worktree_sessions_with_program(
+        ssh,
+        path,
+        "ssh",
+    ) {
+        msg::warn(&format!(
+            "could not reap remote SSH sessions for {path}: {error}"
+        ));
+    }
+    let transport = crate::ssh_seed::SshSeed::new(ssh.clone());
     let removed = transport.remove_worktree(path)?;
     let db = Db::open().context("open the state DB to clear the removed SSH worktree location")?;
     db.set_worktree_location(wt, "local")
@@ -2339,6 +2343,17 @@ fn set(
     workspace: bool,
     yes: bool,
 ) -> Result<()> {
+    if !name.is_empty() {
+        thegn_core::identity::validate_path_identity_name(name, "execution env name", false)
+            .map_err(anyhow::Error::new)?;
+        if name.trim().is_empty() {
+            anyhow::bail!(
+                "execution env name must not be empty (use `thegn env clear` to clear it)"
+            );
+        }
+        thegn_core::identity::validate_path_identity_name(name.trim(), "execution env name", false)
+            .map_err(anyhow::Error::new)?;
+    }
     let name = name.trim();
     if !name.is_empty() && name != "default" && !cfg.env.contains_key(name) {
         msg::warn(&format!(
@@ -3873,7 +3888,7 @@ mod down_tests {
 
 #[cfg(test)]
 mod env_safety_tests {
-    use super::{env_changed, owner_of, rm_refusal, set_notice};
+    use super::{env_changed, owner_of, rm_refusal, set, set_notice};
     use crate::provider_git::OfflineBinding;
 
     #[test]
@@ -3920,6 +3935,18 @@ mod env_safety_tests {
         );
         assert!(!refusal.contains("/six"), "{refusal}");
         assert!(rm_refusal("sprites", &[]).is_none());
+    }
+
+    #[test]
+    fn env_set_rejects_a_configured_unsafe_name_before_persisting() {
+        let _state = crate::testenv::IsolatedState::new();
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.env.insert("../build".into(), Default::default());
+        cfg.env.insert("-evil".into(), Default::default());
+        let error = set(&cfg, "../build", None, false, true).unwrap_err();
+        assert!(error.to_string().contains("execution env name"));
+        let error = set(&cfg, " -evil", None, false, true).unwrap_err();
+        assert!(error.to_string().contains("execution env name"));
     }
 
     #[test]
@@ -4106,7 +4133,10 @@ mod ssh_down_tests {
         let ssh = bin.join("ssh");
         std::fs::write(
             &ssh,
-            "#!/bin/sh\nfor arg do remote=$arg; done\nexec /bin/sh -c \"$remote\"\n",
+            format!(
+                "#!/bin/sh\nfor arg do previous=$remote; remote=$arg; done\nprintf '%s\\n' \"$previous\" >> {}\nexec /bin/sh -c \"$remote\"\n",
+                thegn_core::util::sh_quote(&root.join("ssh.log").to_string_lossy())
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -4118,7 +4148,7 @@ mod ssh_down_tests {
     }
 
     fn placement() -> SshPlacement {
-        SshPlacement::plain("127.0.0.1".into(), 22, false, TransportKind::Ssh)
+        SshPlacement::plain("changed-config-host.invalid".into(), 2200, false, TransportKind::Ssh)
     }
 
     fn environment() -> thegn_core::env::Environment {
@@ -4146,10 +4176,13 @@ mod ssh_down_tests {
             &Config::default(),
             &environment(),
             local.to_str().unwrap(),
-            &placement(),
+            &SshTarget::plain("127.0.0.1".into(), 22, false),
             remote.to_str().unwrap(),
         )
         .unwrap();
+        let ssh_log = std::fs::read_to_string(root.path().join("ssh.log")).unwrap();
+        assert!(ssh_log.contains("127.0.0.1"), "{ssh_log}");
+        assert!(!ssh_log.contains("changed-config-host.invalid"), "{ssh_log}");
         assert_eq!(git(&local, &["rev-parse", "HEAD"]), remote_head);
         assert!(!remote.exists());
         assert_eq!(
@@ -4174,7 +4207,7 @@ mod ssh_down_tests {
             &Config::default(),
             &environment(),
             local.to_str().unwrap(),
-            &placement(),
+            &SshTarget::plain("127.0.0.1".into(), 22, false),
             remote.to_str().unwrap(),
         )
         .unwrap_err();

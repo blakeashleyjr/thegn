@@ -12,8 +12,10 @@ actions: [integrate, merge-drain, open-merge-queue, sweep-merged]
 A **local** merge queue: finished branches queue up, and a fold-actor
 lands them on `main` one by one — fold, gate, advance the ref — without
 ever checking `main` out. It is on by default (`[merge_queue] enabled = true`);
-set `enabled = false` to turn it off. With no `gate_command`, clean queued
-branches can still land, but no automated check runs before the target advances.
+set `enabled = false` to turn it off. A landing requires a successful
+`gate_command` on the folded tip. If the command is empty or `gate_on = false`,
+the queue holds the branch; `thegn land --trust-gate` can skip the run only when
+a trusted attestation matches both the branch commit and current target tip.
 Set `gate_command` to run a check on each folded tip before it lands.
 
 ## Queueing
@@ -46,14 +48,22 @@ branch, when that history should be landed.
 ## Landing
 
 - **Integrate** (palette, or the section's key) drains the queue once:
-  each queued branch is folded into `main`; when `gate_command` is set, it
-  runs before the ref advances. Without a gate command, clean branches land
-  ungated; conflicted branches stay queued.
+  each queued branch is folded into `main` and the configured gate must pass
+  before the ref advances. Without an enabled gate command, clean branches
+  stay queued with a gate setup error.
 - **Drain warning.** A drain prints one line (and adds it to `--json`
   `warnings`) for each queued worktree on a provider env, since commits inside
   the sandbox are not in the drain until pulled. It still drains them.
-- **Drain (agent autopilot)** hands conflicts to a coding agent to
-  resolve, then continues.
+- **Drain (agent autopilot)** hands a textual conflict or red gate to a coding
+  agent admitted by the configured isolation floor, then retries the fold and
+  gate. The built-in task prompt includes the target branch and base commit OID,
+  plus conflicted paths or the bounded gate-log tail; a custom prompt controls
+  which of its available fields are included. Gate output is available only
+  when the fold succeeds and a gate is enabled. A textual conflict stops before
+  the gate runs, so that task has conflict details rather than gate output. The
+  agent works in the queued branch's worktree, while the merge queue still
+  performs the final fold and target advance. A sandbox refusal holds the row without
+  spending an attempt; exhausting `agent_max_attempts` marks it `needs_human`.
   Each eligible row is claimed by the drain working it, so a concurrent drain
   skips that row with a warning; an expired claim on a still-claimable row can
   be taken over after about five minutes.
@@ -442,36 +452,56 @@ so a drain says so out loud when `agent` names nothing that exists.
 **Write placeholders bare.** Values are shell-quoted for you, so
 `-p {prompt}` is right and `-p "{prompt}"` hands the agent a prompt
 wrapped in literal quote characters. `thegn config validate` catches it.
+POSIX shell brace groups such as `{ printf '%s' {branch}; }` are supported in
+command templates. The outer braces remain shell syntax and bare placeholders
+inside the group are validated and substituted as usual; unknown placeholders
+remain errors.
 
 `{prompt_file}` (for example, `my-agent --prompt-file {prompt_file}`) passes
-the agent an owner-only file under the worktree's git directory instead of
-putting the prompt on the command line or in `$THEGN_TASK_PROMPT`. thegn deletes
-the file when the run ends; a remote sandbox placement refuses the run. A
-prompt file left by an interrupted run is removed when a later local agent run
-prepares that directory, if the regular `prompt-*` file is over 30 days old.
-Without `{prompt_file}`, an oversized prompt is shortened to fit (about
-100 KiB) with a `... task data omitted ...` marker. The
-`$THEGN_TASK_PROMPT` and `$THEGN_MERGE_PROMPT` copies have the same limit,
-so a large prompt does not prevent the agent from starting.
+the agent an owner-only file under the worktree's git directory. Its contents
+are kept out of the rendered command and `$THEGN_TASK_PROMPT`; the file path
+itself is visible in the command line. thegn deletes the file when the run
+ends; a remote sandbox placement refuses the run. A prompt file left by an
+interrupted run is removed when a later local agent run prepares that
+directory, if the regular `prompt-*` file is over 30 days old. Without
+`{prompt_file}`, an oversized prompt is shortened to fit (about 100 KiB) with
+a `... task data omitted ...` marker. The `$THEGN_TASK_PROMPT` and
+`$THEGN_MERGE_PROMPT` copies have the same limit, so a large prompt does not
+prevent the agent from starting.
+
+Headless agent launches do not hide process metadata from other processes.
+Depending on host permissions, `/proc/<pid>/cmdline` or `/proc/<pid>/environ`
+may expose command arguments or environment values. In particular, `{prompt}`
+puts prompt text in the shell command line, and credentials supplied through
+environment variables remain in the child environment. Use `{prompt_file}` to
+keep prompt contents out of argv and environment; use credential homes for
+provider authentication, while remembering that their paths can still appear
+in process metadata. Owner-only file permissions protect the prompt file from
+other users, not other processes running as the same user; a same-user process
+that can read its visible path can read the prompt while the run is active.
 
 If a queue agent is refused at sandbox entry, it is not started and its row
 records the refusal class and fix; merge-queue rows stay
 `agent_blocked`, while PR-queue rows need `needs_human`. Autopilot records the
-same refusal hint in its failure state.
+same refusal hint in its failure state. A systemd user-scope wrapper that
+cannot connect to the user bus is also held as infrastructure before an agent
+attempt is spent, with the wrapper diagnostic recorded on the row.
 
 What the agent is _told_ is yours to change. Leave a prompt empty for
 thegn's built-in instructions, or override one per blocker kind:
 
 ```toml
 [merge_queue.prompts]
-conflict = "Fix {branch} for {target}. Conflicts:\n{paths}"
-# gate_failure gets {log} instead of {paths}
+conflict = "Fix {branch} for {target} at {target_base}. Conflicts:\n{paths}"
+# gate_failure also gets {target_base} and {log}
 ```
 
 Placeholders are checked against the kind (`conflict` gets `{branch}`,
-`{target}`, `{worktree}`, `{paths}`, and `{submodule_conflicts}`;
-`gate_failure` swaps the conflict fields for `{log}`) — a typo is a config
-error, never a blank sent to the agent.
+`{target}`, `{target_base}`, `{worktree}`, `{paths}`, and
+`{submodule_conflicts}`; `gate_failure` gets `{branch}`, `{target}`,
+`{target_base}`, `{worktree}`, and `{log}`) — a typo is a config error, never a
+blank sent to the agent. The target base is the OID of the target commit used for that
+fold attempt.
 A repo can carry its own via `[project.<slug>.merge_queue.prompts]`,
 merged key by key with your global ones.
 

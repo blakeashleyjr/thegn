@@ -286,7 +286,7 @@ fn synth_hash(packages: &[String]) -> String {
         digest.update((field.len() as u64).to_be_bytes());
         digest.update(field);
     }
-    format!("v3-{:x}", digest.finalize())
+    format!("v3-{}", crate::util::hex_lower(digest.finalize()))
 }
 
 /// The in-sandbox `/bin/sh` script that materializes + warms the synthesized
@@ -656,7 +656,7 @@ mod tests {
             hasher.update((field.len() as u64).to_be_bytes());
             hasher.update(field);
         }
-        let expected = format!("v3-{:x}", hasher.finalize());
+        let expected = format!("v3-{}", crate::util::hex_lower(hasher.finalize()));
         assert_eq!(dir, format!("$HOME/.thegn/synth/{expected}"));
         let digest = dir.rsplit('/').next().unwrap();
         assert_eq!(digest.len(), 67);
@@ -800,8 +800,8 @@ mod tests {
         let lock = b"{\"nodes\":{}}\n";
         std::fs::write(dir.join("flake.nix"), flake).expect("flake");
         std::fs::write(dir.join("flake.lock"), lock).expect("lock");
-        let flake_hash = format!("{:x}", Sha256::digest(flake));
-        let lock_hash = format!("{:x}", Sha256::digest(lock));
+        let flake_hash = crate::util::hex_lower(Sha256::digest(flake));
+        let lock_hash = crate::util::hex_lower(Sha256::digest(lock));
         std::fs::write(
             dir.join(".thegn-ready"),
             format!("{} {flake_hash} {lock_hash}", synth_hash(&packages)),

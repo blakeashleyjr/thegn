@@ -26,9 +26,9 @@ use std::path::{Path, PathBuf};
 struct Guard {
     pid: libc::pid_t,
     active: bool,
-    /// The leader's status once [`own_group_live`] reaped it early (THE-1996).
+    /// The leader's status once `own_group_live` reaped it early (THE-1996).
     /// From then on its pid no longer pins the pgid, so destructive signals go
-    /// through [`signal_group`].
+    /// through `signal_group`.
     reaped: Option<Leader>,
 }
 
@@ -444,7 +444,7 @@ fn group_confirmed_after_reap(pid: libc::pid_t) -> bool {
     session >= 0 && group_confirmed_in(Path::new("/proc"), pid, session)
 }
 
-/// Non-Linux never reaps the leader early (see [`own_group_live`]); refuse
+/// Non-Linux never reaps the leader early (see `own_group_live`); refuse
 /// rather than signal an unpinned pgid should that ever change.
 #[cfg(not(target_os = "linux"))]
 fn group_confirmed_after_reap(_pid: libc::pid_t) -> bool {
@@ -590,13 +590,13 @@ fn wait_leader(child: &mut Child) -> Leader {
 ///
 /// - Leader alive: the group is live; no `/proc` read.
 /// - Linux leader exited: reap it now (its status is kept in `guard.reaped` and
-///   returned by [`reap_after`] unchanged), then probe at once with
+///   returned by `reap_after` unchanged), then probe at once with
 ///   `killpg(pgid, 0)`: `ESRCH` proves the group empty, success means members
 ///   remain. An unreaped zombie leader would keep that probe succeeding,
 ///   which is what forced the old global `/proc` walk.
 /// - Accepted risk: once the group drains, its pgid could in principle be
 ///   recycled before the next probe. A post-reap probe therefore only answers
-///   "keep waiting?"; destructive signals go through [`signal_group`], which
+///   "keep waiting?"; destructive signals go through `signal_group`, which
 ///   re-confirms the group first.
 /// - Reaping impossible (`waitid`/`waitpid` fails, i.e. the leader is not our
 ///   waitable child): the cached global `/proc` scan answers instead, as it
@@ -792,8 +792,8 @@ fn send_group_signal(pid: libc::pid_t, signal: Signal) {
 
 /// Send a destructive signal to the run's group. While the leader is unreaped
 /// its pid pins the pgid (the pre-THE-1996 identity guarantee, kept). Once
-/// [`own_group_live`] has reaped it, the signal is sent only after
-/// [`group_confirmed_after_reap`] re-confirms the group, never on the strength
+/// `own_group_live` has reaped it, the signal is sent only after
+/// `group_confirmed_after_reap` re-confirms the group, never on the strength
 /// of a post-reap `killpg(pgid, 0)` alone.
 fn signal_group(guard: &Guard, signal: Signal) {
     if guard.reaped.is_some() && !group_confirmed_after_reap(guard.pid) {
@@ -1388,19 +1388,21 @@ mod tests {
         cmd
     }
 
-    fn proc_state_gone_or_zombie(pid: u32) -> bool {
-        if !Path::new("/proc/self/stat").exists() {
-            return true;
-        }
+    fn proc_state_gone_or_zombie(pid: u32) -> io::Result<bool> {
         let stat_path = PathBuf::from(format!("/proc/{pid}/stat"));
         match fs::read_to_string(stat_path) {
-            Ok(stat) => stat.rsplit(')').next().is_none_or(|tail| {
-                tail.trim_start()
-                    .chars()
+            Ok(stat) => {
+                let state = stat
+                    .rsplit(')')
                     .next()
-                    .is_none_or(|state| matches!(state, 'Z' | 'X' | 'x'))
-            }),
-            Err(_error) => true,
+                    .and_then(|tail| tail.trim_start().chars().next())
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "missing /proc state")
+                    })?;
+                Ok(matches!(state, 'Z' | 'X' | 'x'))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error),
         }
     }
 
@@ -1417,17 +1419,37 @@ mod tests {
     }
 
     #[test]
-    fn deadline_kills_group_and_reaps_the_leader() {
+    #[cfg(target_os = "linux")]
+    fn timeout_kills_group() {
         let dir = Scripts::new();
-        let script = dir.write("deadline.sh", "sleep 30 & wait\n");
+        let pid_file = dir.path().join("descendant.pid");
+        let script = "trap 'wait \"$child\"; exit 0' TERM\n\
+                      sleep 2 & child=$!\n\
+                      printf '%s\\n' \"$child\" > \"$1\"\n\
+                      wait\n";
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script, "timeout-kills-group"]);
+        cmd.arg(&pid_file);
         let result = run(
-            &mut command(&script),
-            &limits(Duration::from_millis(250)),
+            &mut cmd,
+            &limits(Duration::from_secs(1)),
             &AtomicBool::new(false),
         );
         assert!(matches!(&result.end, End::TimedOut));
         assert_eq!(result.group, GroupState::Terminated);
         assert!(matches!(result.leader, Leader::Reaped(_)));
+        let descendant = fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while matches!(proc_state_gone_or_zombie(descendant), Ok(false))
+            && Instant::now() < deadline
+        {
+            thread::sleep(POLL_INTERVAL);
+        }
+        assert!(proc_state_gone_or_zombie(descendant).unwrap());
     }
 
     #[test]
@@ -1760,7 +1782,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_program_is_spawn_not_found() {
+    fn spawn_failure_error_kind() {
         let mut cmd = Command::new("/no/such/thegn-proc-program");
         let result = run(
             &mut cmd,
@@ -1771,6 +1793,44 @@ mod tests {
             matches!(&result.end, End::Spawn(error) if error.kind() == io::ErrorKind::NotFound)
         );
         assert_eq!(result.group, GroupState::Unknown);
+    }
+
+    #[test]
+    fn signal_exit_mapped() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "kill -TERM $$"]);
+        let result = run(
+            &mut cmd,
+            &Limits::silent(Duration::from_secs(2)),
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(&result.end, End::LeaderExited));
+        assert!(matches!(
+            result.error(),
+            Some(crate::ProcError::NonZero(status))
+                if status.code().is_none() && status.signal() == Some(libc::SIGTERM)
+        ));
+    }
+
+    #[test]
+    fn output_bound_truncates_and_flags() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf 'abcdef'; printf 'uvwxyz' >&2"]);
+        let configured = Limits {
+            stdout: Stream::Head { cap: 3 },
+            stderr: Stream::Head { cap: 3 },
+            ..Limits::silent(Duration::from_secs(2))
+        };
+        let result = run(&mut cmd, &configured, &AtomicBool::new(false));
+        assert!(result.success());
+        assert_eq!(result.stdout.bytes, b"abc");
+        assert_eq!(result.stderr.bytes, b"uvw");
+        assert!(result.stdout.truncated);
+        assert!(result.stderr.truncated);
+        assert_eq!(result.stdout.total, 6);
+        assert_eq!(result.stderr.total, 6);
     }
 
     #[test]
@@ -1839,7 +1899,7 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        assert!(proc_state_gone_or_zombie(pid));
+        assert!(proc_state_gone_or_zombie(pid).unwrap());
     }
 
     #[test]
@@ -2354,7 +2414,7 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        assert!(proc_state_gone_or_zombie(pid));
+        assert!(proc_state_gone_or_zombie(pid).unwrap());
         let settle = Instant::now() + Duration::from_secs(2);
         while group_live(pid as libc::pid_t) && Instant::now() < settle {
             thread::sleep(Duration::from_millis(10));

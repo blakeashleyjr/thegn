@@ -71,11 +71,12 @@ impl TaskKind {
             TaskKind::MergeConflict => &[
                 "branch",
                 "target",
+                "target_base",
                 "worktree",
                 "paths",
                 "submodule_conflicts",
             ],
-            TaskKind::GateFailure => &["branch", "target", "worktree", "log"],
+            TaskKind::GateFailure => &["branch", "target", "target_base", "worktree", "log"],
             TaskKind::PrCiFailure => &[
                 "branch",
                 "base",
@@ -256,21 +257,40 @@ enum Piece {
 fn parse(template: &str) -> Result<Vec<Piece>, TemplateError> {
     let mut out = Vec::new();
     let mut lit = String::new();
-    let mut chars = template.chars().peekable();
-    while let Some(c) = chars.next() {
+    let chars: Vec<char> = template.chars().collect();
+    let mut index = 0;
+    let mut shell_group = false;
+    while index < chars.len() {
+        let c = chars[index];
+        index += 1;
         match c {
-            '{' if chars.peek() == Some(&'{') => {
-                chars.next();
+            '{' if chars.get(index) == Some(&'{') => {
+                index += 1;
                 lit.push('{');
             }
-            '}' if chars.peek() == Some(&'}') => {
-                chars.next();
+            '}' if chars.get(index) == Some(&'}') => {
+                index += 1;
+                lit.push('}');
+            }
+            '{' if !shell_group
+                && chars.get(index).is_some_and(|c| c.is_whitespace())
+                && chars[index..].windows(3).any(|triple| {
+                    triple[0] == ';' && triple[1].is_whitespace() && triple[2] == '}'
+                }) =>
+            {
+                shell_group = true;
+                lit.push('{');
+            }
+            '}' if shell_group => {
+                shell_group = false;
                 lit.push('}');
             }
             '{' => {
                 let mut name = String::new();
                 let mut closed = false;
-                for c in chars.by_ref() {
+                while index < chars.len() {
+                    let c = chars[index];
+                    index += 1;
                     if c == '}' {
                         closed = true;
                         break;
@@ -525,8 +545,8 @@ pub fn default_prompt(kind: TaskKind) -> &'static str {
 
 const DEFAULT_MERGE_CONFLICT: &str = concat!(
     "You are resolving a merge-queue blocker for the git branch `{branch}`, \
-     which must land onto `{target}`. You are already checked out in this \
-     branch's worktree.\n\n",
+     which must land onto `{target}` (target base `{target_base}`). \
+     You are already checked out in this branch's worktree.\n\n",
     "Rebasing `{branch}` onto `{target}` produces merge conflicts in:\n",
     "{paths}",
     "\nRebase this branch onto the latest `{target}` and resolve every \
@@ -540,8 +560,8 @@ const DEFAULT_MERGE_CONFLICT: &str = concat!(
 
 const DEFAULT_GATE_FAILURE: &str = concat!(
     "You are resolving a merge-queue blocker for the git branch `{branch}`, \
-     which must land onto `{target}`. You are already checked out in this \
-     branch's worktree.\n\n",
+     which must land onto `{target}` (target base `{target_base}`). \
+     You are already checked out in this branch's worktree.\n\n",
     "Merging `{branch}` onto `{target}` is clean, but the merged result \
      fails the test gate. Gate output (tail):\n\n{log}\n\n\
      Fix the branch so the gate passes.\n",
@@ -1189,6 +1209,7 @@ mod tests {
         TaskVars::new()
             .set("branch", "tg/fix")
             .set("target", "main")
+            .set("target_base", "0123456789abcdef")
             .set("worktree", "/w/fix")
             .set("paths", format_paths(&["a.rs".into(), "b/c.rs".into()]))
     }
@@ -1717,6 +1738,35 @@ mod tests {
     }
 
     #[test]
+    fn shell_brace_group_remains_literal_in_command_templates() {
+        let group = "{ if printf pwned; then echo succeeded; else echo denied; fi; }";
+        assert_eq!(
+            substitute_command(group, "prompt", &TaskVars::new()).unwrap(),
+            group
+        );
+    }
+
+    #[test]
+    fn shell_brace_group_parses_placeholders_in_its_body() {
+        let template = "{ printf '%s' {branch}; }";
+        let vars = TaskVars::new().set("branch", "tg/fix");
+        assert_eq!(
+            substitute_command(template, "prompt", &vars).unwrap(),
+            "{ printf '%s' tg/fix; }"
+        );
+        assert_eq!(template_vars(template).unwrap(), vec!["branch"]);
+        assert!(validate_template(template, &["branch"], true).is_ok());
+    }
+
+    #[test]
+    fn prompt_template_still_rejects_unknown_placeholders() {
+        assert!(matches!(
+            render_prompt("{branch; }", &TaskVars::new()),
+            Err(TemplateError::UnknownVar { name, .. }) if name == "branch;"
+        ));
+    }
+
+    #[test]
     fn unknown_placeholder_is_an_error_not_an_empty_expansion() {
         let vars = TaskVars::new().set("branch", "topic");
         let err = render_prompt("{branchh}", &vars).unwrap_err();
@@ -1865,14 +1915,13 @@ mod tests {
 
     // --- built-in prompts ---------------------------------------------------
 
-    /// The behavior-preservation gate for the refactor that made prompts
-    /// configurable: these are byte-for-byte what `merge_driver::build_prompt`
-    /// produced before, so an unset `[merge_queue.prompts]` changes nothing.
+    /// Pin the built-in prompt text, including the attempt's target base OID.
     #[test]
-    fn default_conflict_prompt_matches_the_pre_refactor_text() {
+    fn default_conflict_prompt_includes_target_base() {
         let got = render_prompt(default_prompt(TaskKind::MergeConflict), &merge_vars()).unwrap();
         let want = "You are resolving a merge-queue blocker for the git branch `tg/fix`, \
-             which must land onto `main`. You are already checked out in this \
+             which must land onto `main` (target base `0123456789abcdef`). \
+             You are already checked out in this \
              branch's worktree.\n\n\
              Rebasing `tg/fix` onto `main` produces merge conflicts in:\n\
              \x20 - a.rs\n\
@@ -1888,15 +1937,17 @@ mod tests {
     }
 
     #[test]
-    fn default_gate_prompt_matches_the_pre_refactor_text() {
+    fn default_gate_prompt_includes_target_base() {
         let vars = TaskVars::new()
             .set("branch", "tg/fix")
             .set("target", "main")
+            .set("target_base", "0123456789abcdef")
             .set("worktree", "/w/fix")
             .set("log", "error[E0308]: mismatched types");
         let got = render_prompt(default_prompt(TaskKind::GateFailure), &vars).unwrap();
         let want = "You are resolving a merge-queue blocker for the git branch `tg/fix`, \
-             which must land onto `main`. You are already checked out in this \
+             which must land onto `main` (target base `0123456789abcdef`). \
+             You are already checked out in this \
              branch's worktree.\n\n\
              Merging `tg/fix` onto `main` is clean, but the merged result \
              fails the test gate. Gate output (tail):\n\n\

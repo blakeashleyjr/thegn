@@ -263,10 +263,41 @@ remains configurable regardless of what thegn knows about it.
 - **WHEN** both a command template and a named agent are configured
 - **THEN** the command template is used verbatim and the named agent is ignored
 
+#### Scenario: A shell brace group remains literal in a command template
+
+- **WHEN** a command template contains a POSIX shell brace group such as
+  `{ printf '%s' {branch}; }`
+- **THEN** the outer braces remain shell syntax, the bare `{branch}` is
+  validated and substituted, and an unknown placeholder inside the group is
+  still reported
+
 #### Scenario: Neither configured means no agent
 
 - **WHEN** neither a command template nor a named agent is configured
 - **THEN** no agent is dispatched and the task falls back to notifying
+
+### Requirement: Prompt files keep prompt contents out of process metadata
+
+When a headless command template uses `{prompt_file}`, the runner SHALL write
+the prompt to an owner-only file and SHALL NOT add its contents to the rendered
+command or task-prompt environment variables. The path remains part of the
+rendered command. The runner SHALL remove the file when the run ends and sweep
+stale prompt files when preparing the directory for a later run.
+
+#### Scenario: A sibling pane reads a prompt-file launch through procfs
+
+- **WHEN** a headless agent runs with a `{prompt_file}` template
+- **THEN** the prompt contents are absent from the readable command line and
+  environment, although the prompt-file path may be visible
+
+Headless agent launches do not protect argv or environment values from other
+processes. A `{prompt}` template places prompt contents in the shell command
+line, and credentials supplied through environment variables remain there.
+Credential homes are selected per account, but process metadata may reveal
+their paths. Users who need prompt contents kept out of argv and environment
+must configure `{prompt_file}`; no procfs privacy guarantee is made. Owner-only
+file permissions do not prevent other processes running as the same user from
+reading a prompt file whose path they can access.
 
 ### Requirement: A configured agent launches by name through the control plane
 

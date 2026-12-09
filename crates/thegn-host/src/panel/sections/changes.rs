@@ -1376,6 +1376,7 @@ mod tests {
                 ..Default::default()
             };
             model.sidebar_rows = vec![crate::sidebar::SidebarRow {
+                folder_gone: false,
                 active: true,
                 worktree_path: Some("/repo/wt".into()),
                 ..crate::sidebar::SidebarRow::base(

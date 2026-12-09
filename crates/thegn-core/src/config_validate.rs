@@ -15,7 +15,7 @@
 
 use std::sync::OnceLock;
 
-use schemars::schema::{InstanceType, RootSchema, Schema, SchemaObject, SingleOrVec};
+use crate::schema_compat::{InstanceType, RootSchema, Schema, SchemaObject, SingleOrVec};
 
 use crate::config::Config;
 
@@ -27,7 +27,7 @@ pub const ENUM_MARKER: &str = "x-thegn-enum";
 /// for schema metadata; these are not installed as an effective Config.
 fn config_schema() -> &'static RootSchema {
     static SCHEMA: OnceLock<RootSchema> = OnceLock::new();
-    SCHEMA.get_or_init(|| schemars::schema_for!(Config))
+    SCHEMA.get_or_init(RootSchema::for_type::<Config>)
 }
 
 /// Strictly validate a raw `config.toml` body, collecting human-readable errors
@@ -39,6 +39,15 @@ pub fn validate_str(body: &str) -> Vec<String> {
         .filter(|diagnostic| diagnostic.severity == ValidationSeverity::Error)
         .map(|diagnostic| diagnostic.message)
         .collect()
+}
+
+/// Stable comparison key for diagnostics whose rendered source location moves
+/// when an unrelated assignment is inserted above them.
+pub fn diagnostic_identity(message: &str) -> &str {
+    message
+        .rsplit_once(" (line ")
+        .filter(|(_, suffix)| suffix.ends_with(')'))
+        .map_or(message, |(identity, _)| identity)
 }
 
 /// Severity is data, never inferred from a human-readable message prefix.
@@ -136,6 +145,8 @@ const SECURITY_RELEVANT_ROOTS: &[&str] = &[
     "mcp_servers",
     // Player control commands plus a remote library (url + token).
     "media",
+    // Conflict resolution can automatically choose content for a path.
+    "merge",
     "merge_queue",
     "metrics",
     "model_proxy",
@@ -274,12 +285,32 @@ pub fn validate_diagnostics_with_policy(
     body: &str,
     policy: UnknownKeys,
 ) -> Vec<ValidationDiagnostic> {
+    if let Err(error) = crate::config_budget::scan(body.as_bytes()) {
+        return vec![ValidationDiagnostic {
+            severity: ValidationSeverity::Error,
+            message: format!("TOML source refused: {error}"),
+        }];
+    }
+    // TOML's deserializer carries a byte span for syntax and duplicate-key
+    // failures. Preserve it here: admission and `config validate` share this
+    // diagnostic path, so neither should turn a located parser error into a
+    // source-free category.
+    if let Err(error) = toml::from_str::<toml::Value>(body) {
+        let location = error.span().map(|span| source_location(body, span.start));
+        return vec![ValidationDiagnostic {
+            severity: ValidationSeverity::Error,
+            message: match location {
+                Some(location) => format!("TOML syntax error at {location}: invalid TOML syntax"),
+                None => "TOML syntax error: invalid TOML syntax".to_string(),
+            },
+        }];
+    }
     let normalized = match crate::config_compat::normalize(body) {
         Ok(value) => value,
-        Err(error) => {
+        Err(_) => {
             return vec![ValidationDiagnostic {
                 severity: ValidationSeverity::Error,
-                message: format!("TOML syntax error: {error}"),
+                message: "TOML syntax error: invalid TOML syntax".to_string(),
             }];
         }
     };
@@ -288,7 +319,7 @@ pub fn validate_diagnostics_with_policy(
         .iter()
         .map(|message| ValidationDiagnostic {
             severity: ValidationSeverity::Warning,
-            message: message.clone(),
+            message: locate_compat_diagnostic(body, message.clone()),
         })
         .collect();
     let (errors, ignorable) = split_unknown_keys(validate_normalized(&normalized.body), policy);
@@ -298,7 +329,7 @@ pub fn validate_diagnostics_with_policy(
     }));
     diagnostics.extend(errors.into_iter().map(|message| ValidationDiagnostic {
         severity: ValidationSeverity::Error,
-        message,
+        message: locate_diagnostic(body, message),
     }));
     if let Ok(mut cfg) = toml::from_str::<Config>(&normalized.body) {
         if let Ok(raw) = toml::from_str::<serde_json::Value>(&normalized.body) {
@@ -409,6 +440,12 @@ pub fn validate_diagnostics_with_policy(
                 message,
             }
         }));
+        for message in invalid_deny_ref_patterns(&cfg) {
+            diagnostics.push(ValidationDiagnostic {
+                severity: ValidationSeverity::Error,
+                message: locate_diagnostic(body, message),
+            });
+        }
         diagnostics.extend(network_audit_warnings(&cfg).into_iter().map(|message| {
             ValidationDiagnostic {
                 severity: ValidationSeverity::Warning,
@@ -426,6 +463,204 @@ pub fn validate_diagnostics_with_policy(
         );
     }
     diagnostics
+}
+
+fn invalid_deny_ref_patterns(cfg: &Config) -> Vec<String> {
+    let mut invalid = Vec::new();
+    let mut check = |path: &str, patterns: &[String]| {
+        for (index, pattern) in patterns.iter().enumerate() {
+            if crate::config_sandbox::git_policy::ref_glob_error(pattern).is_some() {
+                invalid.push(format!("{path}[{index}]: contains an invalid ref glob"));
+            }
+        }
+    };
+    check("sandbox.git.deny_refs", &cfg.sandbox.git.deny_refs);
+    for (name, profile) in &cfg.profiles {
+        if let Some(git) = &profile.sandbox.git
+            && let Some(patterns) = &git.deny_refs
+        {
+            check(&format!("profiles.{name}.sandbox.git.deny_refs"), patterns);
+        }
+    }
+    for (name, env) in &cfg.env {
+        if let Some(git) = &env.sandbox.git
+            && let Some(patterns) = &git.deny_refs
+        {
+            check(&format!("env.{name}.sandbox.git.deny_refs"), patterns);
+        }
+    }
+    invalid
+}
+
+fn source_location(body: &str, offset: usize) -> String {
+    let prefix = &body[..offset.min(body.len())];
+    let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
+    let column = prefix
+        .rsplit('\n')
+        .next()
+        .map_or(1, |line| line.chars().count() + 1);
+    format!("line {line}, column {column}")
+}
+
+/// Attach a schema diagnostic to the value span in the original TOML syntax
+/// tree. This preserves locations through compatibility normalization and
+/// distinguishes repeated array elements.
+fn locate_diagnostic(body: &str, message: String) -> String {
+    let diagnostic = message
+        .split_once("config would be rejected on load: ")
+        .map_or(message.as_str(), |(_, detail)| {
+            detail.split_once("; ").map_or(detail, |(_, raw)| raw)
+        });
+    let Some((path, _)) = diagnostic.split_once(": ") else {
+        return message;
+    };
+    let Ok(document) = toml_edit::Document::<&str>::parse(body) else {
+        return message;
+    };
+    let mut candidates = vec![path.to_string()];
+    for (canonical, legacy) in [
+        ("projects_dir", "workspaces_dir"),
+        ("ui.confirm_delete_project", "ui.confirm_delete_workspace"),
+        ("ui.sidebar_project_sort", "ui.sidebar_workspace_sort"),
+    ] {
+        if path == canonical {
+            candidates.push(legacy.to_string());
+        }
+        if path == legacy {
+            candidates.push(canonical.to_string());
+        }
+    }
+    if let Some(rest) = path.strip_prefix("project.") {
+        candidates.push(format!("workspace.{rest}"));
+    } else if let Some(rest) = path.strip_prefix("workspace.") {
+        candidates.push(format!("project.{rest}"));
+    }
+    let offset = candidates
+        .iter()
+        .filter_map(|candidate| {
+            let parts = diagnostic_path_parts(candidate)?;
+            table_span_at_path(document.as_table(), &parts).map(|span| span.start)
+        })
+        .next();
+    match offset {
+        Some(offset) => format!("{message} ({})", source_location(body, offset)),
+        None => message,
+    }
+}
+
+/// Attach a compatibility warning to the original legacy key's value span.
+fn locate_compat_diagnostic(body: &str, message: String) -> String {
+    let Some((_, remainder)) = message.split_once("deprecated config key `") else {
+        return message;
+    };
+    let Some((path, _)) = remainder.split_once('`') else {
+        return message;
+    };
+    let Ok(document) = toml_edit::Document::<&str>::parse(body) else {
+        return message;
+    };
+    let Some(parts) = diagnostic_path_parts(path) else {
+        return message;
+    };
+    let Some(offset) = table_span_at_path(document.as_table(), &parts).map(|span| span.start)
+    else {
+        return message;
+    };
+    format!("{message} ({})", source_location(body, offset))
+}
+
+#[derive(Clone, Copy)]
+enum DiagnosticPathPart<'a> {
+    Key(&'a str),
+    Index(usize),
+}
+
+fn diagnostic_path_parts(path: &str) -> Option<Vec<DiagnosticPathPart<'_>>> {
+    let bytes = path.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'.' => {
+                if start < index {
+                    parts.push(DiagnosticPathPart::Key(&path[start..index]));
+                }
+                index += 1;
+                start = index;
+            }
+            b'[' => {
+                if start < index {
+                    parts.push(DiagnosticPathPart::Key(&path[start..index]));
+                }
+                let close = path[index + 1..].find(']')? + index + 1;
+                parts.push(DiagnosticPathPart::Index(
+                    path[index + 1..close].parse().ok()?,
+                ));
+                index = close + 1;
+                if bytes.get(index) == Some(&b'.') {
+                    index += 1;
+                }
+                start = index;
+            }
+            _ => index += 1,
+        }
+    }
+    if start < bytes.len() {
+        parts.push(DiagnosticPathPart::Key(&path[start..]));
+    }
+    Some(parts)
+}
+
+fn item_span_at_path(
+    item: &toml_edit::Item,
+    parts: &[DiagnosticPathPart<'_>],
+) -> Option<std::ops::Range<usize>> {
+    let Some((part, rest)) = parts.split_first() else {
+        return item.span();
+    };
+    match (part, item) {
+        (DiagnosticPathPart::Key(key), toml_edit::Item::Table(table)) => {
+            item_span_at_path(table.get(key)?, rest)
+        }
+        (DiagnosticPathPart::Key(key), toml_edit::Item::Value(value)) => {
+            value_span_at_path(value.as_inline_table()?.get(key)?, rest)
+        }
+        (DiagnosticPathPart::Index(index), toml_edit::Item::ArrayOfTables(tables)) => {
+            table_span_at_path(tables.get(*index)?, rest)
+        }
+        (DiagnosticPathPart::Index(index), toml_edit::Item::Value(value)) => {
+            value_span_at_path(value.as_array()?.get(*index)?, rest)
+        }
+        _ => None,
+    }
+}
+
+fn table_span_at_path(
+    table: &toml_edit::Table,
+    parts: &[DiagnosticPathPart<'_>],
+) -> Option<std::ops::Range<usize>> {
+    let Some((DiagnosticPathPart::Key(key), rest)) = parts.split_first() else {
+        return table.span();
+    };
+    item_span_at_path(table.get(key)?, rest)
+}
+
+fn value_span_at_path(
+    value: &toml_edit::Value,
+    parts: &[DiagnosticPathPart<'_>],
+) -> Option<std::ops::Range<usize>> {
+    let Some((part, rest)) = parts.split_first() else {
+        return value.span();
+    };
+    match part {
+        DiagnosticPathPart::Key(key) => {
+            value_span_at_path(value.as_inline_table()?.get(key)?, rest)
+        }
+        DiagnosticPathPart::Index(index) => {
+            value_span_at_path(value.as_array()?.get(*index)?, rest)
+        }
+    }
 }
 
 /// `network_audit` subscribes the podman `network` event stream (container
@@ -534,7 +769,7 @@ fn mount_exposure_warnings(
 
 fn validate_normalized(body: &str) -> Vec<String> {
     let mut errs = Vec::new();
-    let val: toml::Value = match body.parse() {
+    let val: toml::Value = match toml::from_str(body) {
         Ok(v) => v,
         Err(e) => return vec![format!("TOML syntax error: {e}")],
     };
@@ -543,31 +778,38 @@ fn validate_normalized(body: &str) -> Vec<String> {
     // This catches shape/type errors; the schema walk below catches the
     // warn-and-default enum values `Deserialize` never rejects.
     let load_error = match toml::from_str::<Config>(body) {
-        Err(e) => Some(e),
+        Err(_) => true,
         // Templates are strings as far as the schema is concerned, so their
         // placeholders can only be checked once the file has deserialized.
         Ok(cfg) => {
             errs.extend(typed_semantic_errors(&cfg, SemanticMode::AllDiagnostics));
-            None
+            false
         }
     };
     let val = serde_json::to_value(val).expect("TOML values are JSON-compatible");
     let root = config_schema();
     let before_schema = errs.len();
     walk_object(&root.schema, root, &val, "", &mut errs, true);
-    if let Some(error) = load_error {
-        let type_errors: Vec<String> = errs[before_schema..]
+    if load_error {
+        let schema_errors = &errs[before_schema..];
+        let unknown_key_errors: Vec<String> = schema_errors
+            .iter()
+            .filter(|message| message.contains(": unknown key"))
+            .cloned()
+            .collect();
+        let type_errors: Vec<String> = schema_errors
             .iter()
             .filter(|message| message.contains(": expected "))
             .cloned()
             .collect();
         errs.truncate(before_schema);
+        errs.extend(unknown_key_errors);
         if type_errors.is_empty() {
-            errs.push(format!("config would be rejected on load: {error}"));
+            errs.push("config would be rejected on load: invalid value type".to_string());
         } else {
             errs.push(format!(
-                "config would be rejected on load: {error}; {}",
-                type_errors.join("; ")
+                "config would be rejected on load: invalid value type; {}",
+                type_errors[0]
             ));
         }
     }
@@ -1089,7 +1331,7 @@ pub(crate) mod semantic_observation {
 pub(crate) fn validate_schema_value<T: schemars::JsonSchema>(
     value: &serde_json::Value,
 ) -> Vec<String> {
-    let root = schemars::schema_for!(T);
+    let root = RootSchema::for_type::<T>();
     validate_schema_value_with_root(value, &root)
 }
 
@@ -1370,6 +1612,12 @@ fn walk_object(
                     let child_path = join_key(path, key);
                     if let Some(prop) = ov.properties.get(key) {
                         walk_schema(prop, root, child, &child_path, errs, check_types);
+                    } else if path == "inbox" {
+                        // `InboxConfig` denies unknown fields at deserialize
+                        // time, but schemars exposes an open object here. Keep
+                        // the security-relevant account root strict in the
+                        // admitted-layer schema walk as well.
+                        errs.push(format!("{child_path}: unknown key"));
                     } else if let Some(additional) = &ov.additional_properties {
                         // Map tables: `[env.<name>]`, `[host.<name>]`, …
                         walk_schema(additional, root, child, &child_path, errs, check_types);
@@ -2030,7 +2278,7 @@ mod tests {
         // (ExternalWorktrees) — group/show/hide for worktrees thegn did not
         // create.
         // 106 → 107 (THE-2220): `[lead] network` (LeadNetwork) — the Lead
-        // sandbox's network namespace (isolated via pasta, or host).
+        // sandbox's network namespace (isolated, or a refused legacy host mode).
         // 107 → 108 (THE-2233): `[env.<name>.provider] model_credentials`
         // (ModelCredentials) — the Vercel credential mode.
         // 108 → 109 (THE-2200): `[merge_queue] gate_sandbox` (GateSandbox) —
@@ -2044,9 +2292,14 @@ mod tests {
         // 112 → 114 (THE-2874): `[workers] route` and `default_effort`.
         // (THE-2291 added `azure-openai` as a `ModelProviderKind` variant, not
         // a new enum, so it did not change the definition count.)
+        // 114 → 115 (THE-2970): `[merge.strategies]` strategy
+        // (MergeStrategyKind) — pure append-only conflict resolution for
+        // configured paths.
+        // 115 → 116: `[panel] plain_terminal` (PlainTerminalPanel) — the local
+        // terminal panel default; explicit visibility is persisted per cwd.
         assert_eq!(
             defs.len(),
-            114,
+            116,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );
@@ -2154,13 +2407,13 @@ mod tests {
             ..Default::default()
         };
         let one_of = SchemaObject {
-            subschemas: Some(Box::new(schemars::schema::SubschemaValidation {
+            subschemas: Some(Box::new(crate::schema_compat::SubschemaValidation {
                 one_of: Some(vec![Schema::Object(string), Schema::Object(object)]),
                 ..Default::default()
             })),
             ..Default::default()
         };
-        let root = schemars::schema_for!(StrictStringDocument);
+        let root = RootSchema::for_type::<StrictStringDocument>();
         let mut errs = Vec::new();
         walk_object(
             &one_of,
@@ -2199,7 +2452,7 @@ pre_create = [
     #[test]
     fn app_tabs_are_schema_listed_and_unknown_ids_are_actionable() {
         let schema = serde_json::to_value(schemars::schema_for!(Config)).unwrap();
-        let apps = &schema["definitions"]["AppsConfig"];
+        let apps = &schema["$defs"]["AppsConfig"];
         for id_schema in [
             &apps["properties"]["default_tab"],
             &apps["properties"]["tab_order"]["items"],
@@ -2388,7 +2641,7 @@ template = "image:registry.example/dev:1"
 
     #[test]
     fn schema_marker_lists_reserved_spellings() {
-        let root = schemars::schema_for!(crate::config::Config);
+        let root = RootSchema::for_type::<crate::config::Config>();
         let def = root
             .definitions
             .get("CiProviderKind")
@@ -2444,17 +2697,20 @@ template = "image:registry.example/dev:1"
     }
 
     #[test]
-    fn unknown_keys_fail_strict_validation_with_a_hint() {
-        let errs = validate_str("[sandbox]\nenabeld = true\n");
-        assert_eq!(errs.len(), 1, "{errs:?}");
-        assert!(
-            errs[0].starts_with("sandbox.enabeld: unknown key"),
-            "{errs:?}"
+    fn unknown_key_suggests_nearest() {
+        assert_eq!(
+            validate_str("[sandbox]\nenabeld = true\n"),
+            vec![
+                "sandbox.enabeld: unknown key (did you mean `enabled`?) (line 2, column 11)"
+                    .to_string()
+            ]
         );
-        assert!(errs[0].contains("did you mean `enabled`"), "{errs:?}");
         // Top level, no close match.
         let errs = validate_str("zzz_not_a_key = 1\n");
-        assert_eq!(errs, vec!["zzz_not_a_key: unknown key".to_string()]);
+        assert_eq!(
+            errs,
+            vec!["zzz_not_a_key: unknown key (line 1, column 17)".to_string()]
+        );
         // Map tables accept any name (the name IS the key) — and their
         // children are still checked.
         assert!(validate_str("[env.anything]\nhost = \"box\"\n").is_empty());
@@ -2472,6 +2728,44 @@ template = "image:registry.example/dev:1"
             Some("worktrees_dir")
         );
         assert_eq!(nearest_key("totally", ["worktrees_dir"].into_iter()), None);
+    }
+
+    #[test]
+    fn wrong_type_names_key_and_line() {
+        assert_eq!(
+            validate_str("[sandbox]\nenabled = \"false\"\n"),
+            vec![
+                "config would be rejected on load: invalid value type; sandbox.enabled: expected boolean, got string (line 2, column 11)"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn deprecated_key_warning_keeps_legacy_value_location() {
+        let body = "# retained legacy setting\n\nworkspaces_dir = \"/legacy\"\n";
+        assert_eq!(
+            validate_diagnostics(body),
+            vec![ValidationDiagnostic {
+                severity: ValidationSeverity::Warning,
+                message: format!(
+                    "deprecated config key `workspaces_dir`; use `projects_dir` (accepted for {} stable releases; removal: {}) (line 3, column 18)",
+                    crate::config_compat::LEGACY_RELEASE_WINDOW,
+                    crate::config_compat::LEGACY_REMOVAL_RELEASE
+                ),
+            }]
+        );
+    }
+
+    #[test]
+    fn out_of_range_names_key_and_line() {
+        assert_eq!(
+            validate_str("[activity]\nquiet_grace_secs = 315360001\n"),
+            vec![
+                "activity.quiet_grace_secs: duration must be in 0..=315360000 in the field's documented units (got 315360001) (line 2, column 20)"
+                    .to_string()
+            ]
+        );
     }
 
     #[test]
@@ -3299,7 +3593,7 @@ on_blocked = "escalate"
     /// Rust variant identifiers.
     #[test]
     fn published_schema_advertises_canonical_strings() {
-        let picker = schemars::schema_for!(crate::config::Picker);
+        let picker = RootSchema::for_type::<crate::config::Picker>();
         let values: Vec<&str> = picker
             .schema
             .enum_values
@@ -3309,7 +3603,7 @@ on_blocked = "escalate"
             .collect();
         assert_eq!(values, ["auto", "gum", "fzf", "select"]);
 
-        let wm = schemars::schema_for!(crate::config::WorktreeMode);
+        let wm = RootSchema::for_type::<crate::config::WorktreeMode>();
         let values: Vec<&str> = wm
             .schema
             .enum_values

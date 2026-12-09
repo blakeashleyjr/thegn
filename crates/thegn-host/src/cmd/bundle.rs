@@ -166,11 +166,7 @@ fn redacted_tail(path: &std::path::Path, n: usize) -> String {
     };
     let lines: Vec<&str> = content.lines().collect();
     let start = lines.len().saturating_sub(n);
-    lines[start..]
-        .iter()
-        .map(|line| thegn_core::log_redact::redact_text_line(line))
-        .collect::<Vec<_>>()
-        .join("\n")
+    thegn_core::log_redact::redact_text(&lines[start..].join("\n"))
 }
 
 /// Render the WARN ring captured by this bundle process. A bundle command is a
@@ -184,7 +180,7 @@ fn current_process_ring_log(lines: &[String]) -> String {
         out.push_str("(none)\n");
     } else {
         for line in lines {
-            out.push_str(&thegn_core::log_redact::redact_text_line(line));
+            out.push_str(&thegn_core::log_redact::redact_text(line));
             out.push('\n');
         }
     }
@@ -195,10 +191,7 @@ fn current_process_ring_log(lines: &[String]) -> String {
 /// UTF-8 is replaced rather than copied verbatim: crash reports are text and
 /// no report bytes should bypass the final redaction boundary.
 fn redacted_report_text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes)
-        .split_inclusive('\n')
-        .map(thegn_core::log_redact::redact_text_line)
-        .collect()
+    thegn_core::log_redact::redact_text(&String::from_utf8_lossy(bytes))
 }
 
 /// Read a retained report only while it is still a regular file. The metadata
@@ -404,10 +397,22 @@ mod tests {
 
     #[test]
     fn historical_crash_report_is_redacted_before_bundle_copy() {
-        let old = b"panic: --token old-secret\nTOKEN=older-secret safe\n";
+        let old = concat!(
+            "panic: --token old-secret\n",
+            "TOKEN=older-secret safe\n",
+            "Authorization: Bearer bearer-sentinel-4c1\n",
+            "GET https://user:url-sentinel-8d2@build-host-1.example/path\n",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+            "bundle-ssh-sentinel-6f3\n",
+            "-----END OPENSSH PRIVATE KEY-----\n",
+        )
+        .as_bytes();
         let sanitized = redacted_report_text(old);
         assert!(!sanitized.contains("old-secret"));
         assert!(!sanitized.contains("older-secret"));
+        assert!(!sanitized.contains("bearer-sentinel-4c1"));
+        assert!(!sanitized.contains("url-sentinel-8d2"));
+        assert!(!sanitized.contains("bundle-ssh-sentinel-6f3"));
         assert!(sanitized.contains("safe"));
     }
 
@@ -563,5 +568,63 @@ mod tests {
             Some("***redacted***")
         );
         assert_eq!(v["share"]["frp"]["token"].as_str(), Some("***redacted***"));
+    }
+
+    #[test]
+    fn usage_credential_sentinel_never_enters_debug_bundle() {
+        let state = thegn_core::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = "usage-token-bundle-sentinel";
+        let log_dir = state.root().join("fixture-logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let fixture_log = concat!(
+            "DEBUG thegn::usage: usage account gathered ",
+            "account=fixture reason=ConsentOff\n"
+        );
+        std::fs::write(log_dir.join("thegn.log"), fixture_log).unwrap();
+        let home = dir.path().join("claude-home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join(".credentials.json"),
+            format!(r#"{{"claudeAiOauth":{{"accessToken":"{sentinel}"}}}}"#),
+        )
+        .unwrap();
+        let archive = dir.path().join("bundle.tar.gz");
+        let cfg = Config {
+            log: thegn_core::config::LogConfig {
+                dir: log_dir.display().to_string(),
+                ..Default::default()
+            },
+            usage: thegn_core::config::UsageConfig {
+                enabled: true,
+                allow_network: true,
+                accounts: vec![thegn_core::usage::UsageAccount {
+                    name: "fixture".into(),
+                    provider: "claude".into(),
+                    dir: home.display().to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        run(
+            &cfg,
+            BundleArgs {
+                out: Some(archive.clone()),
+            },
+            dir.path().join("config.toml"),
+            None,
+        )
+        .unwrap();
+
+        let compressed = std::fs::read(archive).unwrap();
+        let mut decoder = flate2::read::GzDecoder::new(compressed.as_slice());
+        let mut contents = Vec::new();
+        decoder.read_to_end(&mut contents).unwrap();
+        let bundle = String::from_utf8_lossy(&contents);
+        assert!(bundle.contains("usage account gathered account=fixture"));
+        assert!(!bundle.contains(sentinel));
     }
 }

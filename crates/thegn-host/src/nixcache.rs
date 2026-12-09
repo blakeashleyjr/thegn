@@ -192,16 +192,27 @@ async fn narinfo_text(
     path: &std::path::Path,
     key_name: &str,
 ) -> anyhow::Result<String> {
-    let out = Command::new("nix")
-        .args(["--extra-experimental-features", "nix-command"])
-        .arg("path-info")
-        .arg("--json")
-        .arg(path)
-        .output()
-        .await?;
+    let path = path.to_path_buf();
+    let probe_path = path.clone();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(6), tokio::task::spawn_blocking(move || {
+        let mut command = std::process::Command::new("nix");
+        command
+            .args(["--extra-experimental-features", "nix-command"])
+            .arg("path-info")
+            .arg("--json")
+            .arg(probe_path);
+        crate::bounded_git_probe::capture_capability(
+            command,
+            std::time::Duration::from_secs(5),
+            256 * 1024,
+        )
+    }))
+    .await
+    .map_err(|_| anyhow::anyhow!("nix path-info probe queue timed out"))?
+    .map_err(anyhow::Error::from)??;
     anyhow::ensure!(out.status.success(), "nix path-info exited nonzero");
     let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
-    narinfo_for(path, hash, &v, key_name).map_err(anyhow::Error::msg)
+    narinfo_for(&path, hash, &v, key_name).map_err(anyhow::Error::msg)
 }
 
 #[derive(Debug, PartialEq, Eq)]

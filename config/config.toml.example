@@ -2615,6 +2615,10 @@ visible = true
 # as aliases for "pr" and "jobs".
 # Unknown keys are ignored; reloads apply live.
 [panel]
+# Plain terminal (outside a Git work tree): "hidden" keeps the panel closed,
+# "collapsed" shows it at its resting width, and "shown" opens it at half width.
+# An explicit panel toggle takes precedence for that terminal context.
+# plain_terminal = "hidden"
 # sections = ["changes", "pr", "files", "tests", "telemetry", "keys"]
 # When Esc returns focus to the center terminal from any chrome zone (sidebar,
 # panel, a bar, the drawer), snap the right panel back to its default width and
@@ -4713,6 +4717,17 @@ enabled = true      # preserve automatic seeding on worktree create/startup
 user_dirs = []      # e.g. ["~/.config/thegn/skills", "./team-skills"]
 exclude = []        # path-safe skill names to withhold, e.g. ["mq"]
 
+# Append-only path conflict strategies for integrate/merge operations.
+# Detailed JSON rules name the governed array with array_path. identity_key and
+# sort_key are dotted paths within each entry. sort_order = "issue-number"
+# sorts THE-N values numerically. Registry JSON renders with two-space indent,
+# preserving object member order and ending in one newline.
+[merge.strategies]
+"delivery/*.json" = "json-array-union"
+"delivery/index.json" = { strategy = "json-array-union", array_path = "entries", identity_key = "change", sort_key = "change" }
+"delivery/issues.json" = { strategy = "json-array-union", array_path = "issues", identity_key = "issue", sort_key = "issue", sort_order = "issue-number" }
+"CHANGELOG.md" = "union"
+
 [merge_queue]
 enabled = true
 remote_mode = "route_to_host" # how a REMOTE-host (sprite) worktree lands onto the target;
@@ -5137,6 +5152,7 @@ max_image_bytes = 10485760     # refuse clipboard images larger than this (10 Mi
 remote_dir = "~/.cache/thegn/paste"  # confined remote drop dir (0700); leading ~ expands via the remote $HOME
 keep_hours = 24                # sweep drops older than this on the next paste (age-based; no reaper thread)
 persist_registers = false      # true ⇒ yanked text is kept in thegn.db across restarts; default keeps it in memory only
+allow_pane_writes = false      # true ⇒ pane OSC 52 sets may write the outer terminal clipboard; reads remain disabled
 
 # ── Media player control (optional) ────────────────────────────────────────
 # Drive your music/media player from thegn: play/pause, next/previous,
@@ -5213,7 +5229,7 @@ poll_interval_secs = 3
 # mcp_profile = "lead"              # [mcp_proxy.profiles] entry exposing the Lead's own MCP servers
 # skill = "lead"                    # skill seeded into the notes dir
 # notes_dir = "~/.local/state/thegn/lead"  # the Lead's only writable directory (default $XDG_STATE_HOME/thegn/lead)
-# network = "isolated"             # own netns via pasta; no pasta = no Lead
+# network = "isolated"             # private netns with the host's restricted HTTP proxy
 # Legacy network = "host" is refused because it exposes host loopback and abstract sockets.
 # token_ttl_secs = 43200            # Lead token lifetime (300..604800); slides on use, capped at 7 days from minting
 # outward_allow = []                # outward caps ("issues.comment", "issues.update") allowed without a per-call owner approval
@@ -5264,7 +5280,9 @@ vocabulary = []
 # a "resets in …" countdown, modeled on orca. Strictly additive — the AI-free
 # shell never depends on it. It only READS credentials the harnesses already
 # wrote locally; thegn never asks for or stores an API key.
-enabled = true
+# Opt in to gathering usage. Off by default, including on the stable channel;
+# while off, no usage polls, transcript scans, or credential reads occur.
+enabled = false
 # Allow the outward-facing live fetches. Only Codex persists its rate-limit
 # snapshot to disk (read offline from ~/.codex/sessions/); Claude and Antigravity
 # don't, so their windows require a lightweight authenticated request using the
@@ -5494,5 +5512,6 @@ heartbeat_secs = 10
 # Release availability checks contact the unauthenticated GitHub releases API
 # once per day and show a statusbar notice. Unset: on for stable builds, off
 # for dev builds. Set true or false to choose explicitly on every channel.
+# THEGN_UPDATE_CHECK overrides this setting when present.
 [update]
 # check = true

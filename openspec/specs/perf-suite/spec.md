@@ -10,6 +10,37 @@ as pure unit tests that CI does run.
 
 ## Requirements
 
+### Requirement: Daemon idle resources are bounded and recovered after sessions
+
+The default Linux daemon SHALL document its idle process thread bound, including
+the main thread, Tokio worker floor, blocking-worker keep-alive, and background
+threads outside Tokio. The documented inventory SHALL distinguish idle resources
+from per-session resources. After a PTY session exits naturally or is explicitly
+killed, its reader/writer threads, PTY descriptors, and child process SHALL return
+to the pre-session baseline within a bounded settling interval. Daemon termination
+and reader joins SHALL make progress even when ordinary blocking work is queued.
+
+#### Scenario: Idle daemon reaches its documented bound
+
+- **WHEN** the default daemon has completed startup and blocking workers have
+  passed their keep-alive interval
+- **THEN** its process thread count is within the documented idle bound
+- **AND** the inventory identifies the main, Tokio, and daemon-owned background
+  thread classes included in that bound
+
+#### Scenario: Session exits naturally
+
+- **WHEN** a live PTY session's child exits naturally
+- **THEN** the daemon observes session teardown
+- **AND** after bounded settling, thread and fd counts return to their baseline
+
+#### Scenario: Session is explicitly killed
+
+- **WHEN** a live PTY session receives an explicit kill request
+- **THEN** the daemon completes process termination and reader cleanup despite
+  queued blocking work
+- **AND** after bounded settling, thread and fd counts return to their baseline
+
 ### Requirement: The runtime self-profiler is free when off
 
 Profiling SHALL be gated (e.g. `THEGN_PERF` / a build feature) so it imposes zero cost when disabled, and when enabled it MUST emit a `thegn::perf` rollup with wake-source and per-subsystem CPU attribution plus a wake-storm warning.
@@ -198,3 +229,31 @@ CPU and event-loop wakeups over a fixed window against fixed ceilings.
 - **AND** sidebar hydration reports no more than two scanned worktrees
 - **AND** the fixed CPU and wake-rate budgets are enforced over the idle window
 - **AND** no real HOME state is read or written
+
+### Requirement: Idle client budgets are gated by the default idle bench
+
+The default idle bench SHALL sample a settled client for at least one minute
+and enforce CPU below 0.02 cores, event-loop wakeups below 20 per second,
+client-wide context switches below 20 per second, and at most one observed WAL
+metadata update during the sample window.
+
+#### Scenario: Default idle bench measures a settled client
+
+- **WHEN** `just bench-idle` runs on Linux
+- **THEN** it samples a settled idle window of at least 60 seconds
+- **AND** it fails when any configured CPU, wake, context-switch, or WAL-update
+  budget is exceeded
+
+### Requirement: Idle event-loop expiry uses the shared deadline
+
+The client SHALL fold live toast expiry into the event loop's existing earliest
+poll deadline. Removing or replacing a toast SHALL remove its obsolete expiry
+from that calculation, and a live toast SHALL still expire and repaint at its
+deadline. An idle host-heal check SHALL not wake the event loop when no
+retryable failed host is eligible for work.
+
+#### Scenario: Toast stack evicts its earliest entry
+
+- **WHEN** a toast is evicted before its expiry
+- **THEN** the event loop SHALL have no deadline for that removed toast
+- **AND** the remaining live toast deadlines SHALL still be observed

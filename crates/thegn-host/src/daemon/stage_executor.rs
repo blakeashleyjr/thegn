@@ -603,7 +603,7 @@ fn run_in_sandbox(
         Ok(guarded) => guarded.into_parts(),
         Err(error) => return SandboxedRun::Refused(format!("{NEEDS_SEALED} ({error})")),
     };
-    let argv = thegn_core::sandbox_cpucap::wrap_background_argv_tagged(
+    let argv = thegn_core::sandbox_cpucap::wrap_background_argv_tagged_scrubbed(
         inner,
         &thegn_core::sandbox_cpucap::ScopeTag {
             kind: thegn_core::sandbox_cpucap::ScopeKind::Agent,
@@ -626,7 +626,33 @@ fn run_in_sandbox(
         cmd.env_remove(var);
     }
     let run = bounded_validation::run(&mut cmd, timeout_secs, cancel);
+    if let Some(reason) = scope_setup_failure(&argv, &run.end, &run.text) {
+        return SandboxedRun::Refused(reason);
+    }
     sandboxed_end(run.end, timeout_secs, run.text)
+}
+
+fn scope_setup_failure(
+    argv: &[String],
+    end: &crate::platform::bounded_validation::ValidationEnd,
+    text: &str,
+) -> Option<String> {
+    use crate::platform::bounded_validation::ValidationEnd;
+    if !matches!(end, ValidationEnd::Exited(Some(code)) if *code != 0) {
+        return None;
+    }
+    let wrapper = argv
+        .iter()
+        .position(|word| word == "systemd-run")
+        .is_some_and(|index| argv[index..].iter().any(|word| word == "--scope"));
+    let diagnostic = [
+        "Failed to connect to bus:",
+        "Failed to start transient scope unit:",
+        "Failed to start scope:",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle));
+    (wrapper && diagnostic).then(|| format!("systemd scope could not start validation: {text}"))
 }
 
 /// Map a bounded run's end to a validation result.
@@ -1242,6 +1268,26 @@ mod tests {
             sandboxed_end(ValidationEnd::Failed("unsettled".into()), 60, String::new()),
             SandboxedRun::Refused(_)
         ));
+    }
+
+    #[test]
+    fn a_scope_bringup_failure_is_an_environment_error_with_its_diagnostic() {
+        use crate::platform::bounded_validation::ValidationEnd;
+        let argv = ["env", "XDG_RUNTIME_DIR=/runtime/test", "systemd-run", "--scope"]
+            .map(str::to_owned);
+        let reason = scope_setup_failure(
+            &argv,
+            &ValidationEnd::Exited(Some(1)),
+            "Failed to connect to bus: No medium found",
+        )
+        .expect("scope bring-up failure must be refused");
+        assert!(reason.contains("Failed to connect to bus"));
+        assert!(scope_setup_failure(
+            &["command".into()],
+            &ValidationEnd::Exited(Some(1)),
+            "Failed to connect to bus: No medium found",
+        )
+        .is_none());
     }
 
     #[test]

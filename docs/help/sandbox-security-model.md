@@ -18,8 +18,9 @@ it is not true yet.
   including agent logins, stays readable, and the network is open.
 - `sealed` hides `$HOME` and the network but shares toolchain caches read-only.
 - Interactive worktree panes and the merge gate are sandboxed. The gate runs
-  sealed by default when Podman or Docker is available. Headless agent runs,
-  the queue, tests and language servers run on the host (see the table below).
+  sealed by default with local bwrap; OCI backends are refused before
+  provisioning. Headless agent runs, the queue, tests and language servers run
+  on the host (see the table below).
 - Network allow and block lists are advisory except on Sprites and Vercel,
   which translate them to their policy APIs.
 
@@ -185,7 +186,10 @@ hooks read-only.
 
 ## Terminal channels
 
-⚠ A pane can set your clipboard with OSC 52.
+Pane output cannot read the outer clipboard with OSC 52. Pane writes are denied
+by default; `[clipboard] allow_pane_writes = true` is explicit consent to let
+pane output change the outer clipboard. Host copy actions send their own write
+after an explicit user gesture.
 
 ## Documented residual risks
 
@@ -215,7 +219,7 @@ flips the defaults. Until then each class below runs as the W1 column says.
 | `QueueAgent`                                          | ⚠ Held on the host by default. Runs on the host only if you lower the floor.                                                     | Sealed, private copy, private home, `agent` preset. |
 | `Autopilot`                                           | ⚠ Runs on the host.                                                                                                              | Sealed, private copy, private home, `agent` preset. |
 | `AgentRun` (`thegn agent run`, headless session open) | ⚠ Runs on the host.                                                                                                              | Sealed, private copy, private home, `agent` preset. |
-| `MergeGate` (`gate_command`, `gate_setup_command`)    | Sealed by default (`[merge_queue] gate_sandbox = "sealed"`), network none. Held if no Podman or Docker; `off` runs on the host.  | Sealed, private copy, private home, `offline`.      |
+| `MergeGate` (`gate_command`, `gate_setup_command`)    | Sealed by default (`[merge_queue] gate_sandbox = "sealed"`), network none. Uses local bwrap; OCI backends are refused because their mounts are fixed before the gate workspace exists. `off` runs on the host. | Sealed, private copy, private home, `offline`.      |
 | `Regenerate`                                          | Sealed by default with the merge gate. Runs on the host only if the gate is `off`.                                               | Sealed, private copy, private home, `offline`.      |
 | `TestDiscovery`                                       | ⚠ Runs on the host.                                                                                                              | Sealed, private copy, private home, `offline`.      |
 | `TestRun` (Tests panel)                               | ⚠ Runs on the host.                                                                                                              | Sealed, private copy, private home, `offline`.      |

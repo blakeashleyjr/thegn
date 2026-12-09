@@ -19,6 +19,49 @@ Persistent state SHALL live in a single SQLite database at `$XDG_STATE_HOME/theg
   schema
 - **THEN** the migrations run in order to bring the schema up to date before use
 
+### Requirement: State database open failures are recoverable
+
+When the state database cannot be opened or migrated because it is locked,
+corrupt, read-only, or the filesystem is full, thegn SHALL return an actionable
+error without panicking. A nonempty database with no readable schema version
+SHALL NOT be treated as a fresh database. When the on-disk schema is newer than
+the running build, refusal SHALL name the observed schema version and SHALL
+preserve the database. Recovery guidance SHALL direct the operator to stop
+competing thegn processes, correct filesystem access or free space, or restore a
+verified pre-migration backup as appropriate.
+
+Schema bootstrap SHALL validate the version read under the schema lease, reject
+negative schema stamps, and check nonempty database integrity before writing.
+Pre-migration backups SHALL be verified and owner-private before they receive
+their published filename; a failed backup write SHALL leave no published
+partial copy.
+
+#### Scenario: A truncated database is not initialized as fresh
+
+- **WHEN** the state database is nonempty but truncated or corrupt before a
+  schema version can be read
+- **THEN** opening fails with recovery guidance and leaves the database file
+  unchanged
+
+#### Scenario: A newer schema is refused with its version
+
+- **WHEN** an older build opens a database written by a newer build
+- **THEN** opening is refused with the on-disk schema version and the database
+  remains available for a compatible build or backup restore
+
+#### Scenario: Version-zero state is checked after bootstrap arbitration
+
+- **WHEN** two processes race to initialize a database and one observes the
+  completed schema after joining the bootstrap lease
+- **THEN** it validates the leased schema version instead of treating the
+  initialized file as invalid version-zero state
+
+#### Scenario: A negative schema stamp is rejected without migration
+
+- **WHEN** a database has a negative `user_version`
+- **THEN** opening refuses before legacy migrations and leaves the source file
+  unchanged
+
 ### Requirement: DB is a cache, not the source of truth
 
 The database SHALL function as a cache and resurrection layer, and git MUST remain authoritative for worktrees such that the DB never contradicts git's view.
@@ -29,6 +72,37 @@ The database SHALL function as a cache and resurrection layer, and git MUST rema
 - **THEN** it restores the prior workspace/worktree/tab/pane context (including
   pane working directories) from the DB, reconciled against git's actual state
 
+### Requirement: Unchanged glyph cache rows do not write
+
+The warm-start glyph cache SHALL skip an upsert when a worktree's serialized
+glyph row is identical to the stored row, preserving the existing row and its
+fetch timestamp without producing a database write.
+
+#### Scenario: Hydration observes an unchanged glyph row
+
+- **WHEN** a clean hydration produces the same serialized glyph row already in
+  the cache
+- **THEN** the cache row and its fetch timestamp remain unchanged and SQLite
+  records no row change
+
+### Requirement: Unchanged My Work cache payloads do not write
+
+The scheduled My Work refresh SHALL skip an upsert when a scope's serialized
+feed is identical to its stored payload, preserving the row and its fetch
+timestamp. A changed payload, including a transition to an empty feed, SHALL
+replace the cached value.
+
+#### Scenario: Scheduled refresh returns the same feed
+
+- **WHEN** a scheduled refresh returns the same serialized feed already stored
+- **THEN** the cache row and its fetch timestamp remain unchanged and SQLite
+  records no row change
+
+#### Scenario: Scheduled refresh removes all work items
+
+- **WHEN** a scheduled refresh changes a non-empty feed to an empty feed
+- **THEN** the stored feed becomes empty so stale work items are cleared
+
 ### Requirement: Test isolation of state
 
 Any test or benchmark that opens the DB or spawns the host SHALL isolate `XDG_STATE_HOME` so it MUST NOT read or mutate the user's real session state.
@@ -38,6 +112,40 @@ Any test or benchmark that opens the DB or spawns the host SHALL isolate `XDG_ST
 - **WHEN** a test that touches the DB runs while a live thegn session exists
 - **THEN** it uses an isolated `XDG_STATE_HOME` and leaves the real database
   unchanged
+
+### Requirement: Explicit tidy command removes only dead state records and old backups
+
+`thegn db tidy` SHALL preview by default and SHALL apply changes only when
+`--apply` is supplied. It SHALL list worktree rows with a NULL or empty repo
+path only when their local folder is definitely absent and they have no active
+dispatch row. Lookup errors and recorded remote locations SHALL preserve the
+row because local inspection cannot establish that the checkout is absent.
+It SHALL list `live-backup-*` directories and pre-migration database copies
+older than seven days, including their sizes, while preserving the newest copy
+of each kind. Apply mode SHALL take the database maintenance lease, recheck
+worktree eligibility before deletion, and SHALL NOT remove the live database
+or its WAL/SHM files. `--json` SHALL emit one machine-readable report.
+
+#### Scenario: Tidy previews only eligible worktrees and expired backups
+
+- **WHEN** `thegn db tidy` runs against a state directory with dead rows,
+  retained worktrees, active dispatches, and old recovery copies
+- **THEN** its report lists only rows without a repo path or existing folder
+  and without an active dispatch, plus old backups except the newest of each
+  kind, and makes no changes
+
+#### Scenario: Apply tidies eligible records while preserving live state
+
+- **WHEN** `thegn db tidy --apply` runs against the same state
+- **THEN** it removes only the listed worktree rows and backups, preserves
+  worktrees with folders or active dispatches and the newest backup of each
+  kind, and leaves the live database and its WAL/SHM files in place
+
+#### Scenario: Tidy preserves uncertain and remote worktree locations
+
+- **WHEN** a candidate path lookup fails or its row records a remote location
+- **THEN** tidy preserves the row because local inspection cannot prove the
+  checkout folder is absent
 
 ### Requirement: Tabs persist within worktree groups
 
@@ -547,6 +655,25 @@ skip re-fetching (finished-job logs are immutable upstream).
 - **WHEN** `ci_log_cache` rows are deleted
 - **THEN** thegn behaves as on first run for those logs — surfaces report
   not-cached and the next failure repopulates the table
+
+CI log retention MUST enforce finite row-count, byte, and age budgets across
+all worktrees, including worktrees that are no longer refreshed. Container
+audit events MUST enforce finite row-count and age budgets for both exec and
+network streams. Retention work MUST run in database maintenance, off the host
+event loop.
+
+#### Scenario: Inactive worktree logs expire
+
+- **WHEN** a CI log row is older than the configured cache age or exceeds the
+  global storage budget, even for an inactive worktree
+- **THEN** maintenance removes the oldest excess rows and keeps remaining rows
+  available as a disposable cache
+
+#### Scenario: Container event ingestion stays bounded
+
+- **WHEN** sustained exec or network events exceed the event storage budget
+- **THEN** maintenance evicts oldest rows while preserving the configured age
+  horizon and event ingestion does not perform pruning on the event loop
 
 ### Requirement: Model-proxy accounting lives in new tables, never the orphaned legacy set
 

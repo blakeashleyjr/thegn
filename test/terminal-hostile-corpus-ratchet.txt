@@ -1,0 +1,4 @@
+# Pin the THE-2996 hostile pane-output corpus test by source file.
+# The host crate's hostile_pane_output_corpus_is_ratchet_pinned test rejects
+# deleting or renaming the corpus without an explicit replacement.
+emulator.rs

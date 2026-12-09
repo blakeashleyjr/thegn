@@ -1,6 +1,40 @@
 use super::*;
 
 #[test]
+fn missing_local_ssh_client_produces_typed_install_halt_only_for_ssh_placements() {
+    let halt = missing_ssh_client_halt("remote", "ssh:example-host", true, false)
+        .expect("an SSH launch without its local client must halt");
+    assert_eq!(halt.placement, "ssh:example-host");
+    assert!(halt.reason.contains("OpenSSH client `ssh` is missing"));
+    assert!(halt.reason.contains("install an OpenSSH client"));
+    assert!(missing_ssh_client_halt("local", "local", false, false).is_none());
+    assert!(missing_ssh_client_halt("remote", "ssh:example-host", true, true).is_none());
+}
+
+#[test]
+fn missing_backend_halt_names_the_selected_backend_executable() {
+    let mut reason = "no container backend available".to_string();
+    missing_backend_tool_hints(&mut reason, &["systemd-run".to_string()]);
+    assert!(reason.contains("`systemd-run` is missing"));
+    assert!(reason.contains("install systemd-run"));
+}
+
+#[test]
+fn missing_git_for_remote_sync_produces_typed_install_halt() {
+    let halt = missing_git_sync_halt("default", "ssh:example-host", false);
+    assert!(halt.reason.contains("remote worktree sync requires `git`"));
+    assert!(halt.reason.contains("install Git"));
+    assert_eq!(halt.placement, "ssh:example-host");
+}
+
+#[test]
+fn missing_nix_spawn_error_has_an_actionable_optional_operation_hint() {
+    let error = nix_spawn_error(std::io::Error::from(std::io::ErrorKind::NotFound));
+    assert!(error.to_string().contains("`nix` is missing"));
+    assert!(error.to_string().contains("install Nix"));
+}
+
+#[test]
 fn close_projection_unmount_failure_is_logged_with_worktree_context() {
     use std::io::{self, Write};
     use std::sync::{Arc, Mutex};
@@ -295,9 +329,12 @@ fn auto_chain_without_host_halts_instead_of_opening_a_host_shell() {
             std::env::temp_dir().join(format!("tg-agent-auto-no-host-{}", std::process::id()));
         let err = launch_spec(&cfg, &worktree.to_string_lossy(), None, "shell")
             .expect_err("a chain that never names the host must not open a host shell");
+        let halt = err
+            .downcast_ref::<crate::agent::SandboxHalt>()
+            .expect("a missing backend must use the typed sandbox halt route");
         assert!(
-            format!("{err:#}").contains("will not silently fall back to the host"),
-            "actionable halt: {err:#}"
+            halt.to_string().contains("will not silently fall back to the host"),
+            "actionable halt: {halt}"
         );
     });
 }
@@ -330,15 +367,12 @@ fn compose_policy_miss_halts_before_auto_chain_host_entry() {
     let fake_root = tempfile::tempdir().unwrap();
     let fake_bin = fake_root.path().join("bin");
     std::fs::create_dir_all(&fake_bin).unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
     // A fake `docker` whose `version` succeeds: an OCI backend that resolves
     // (smol, used here before, is reserved and never a candidate).
     let fake_docker = fake_bin.join("docker");
     std::fs::write(&fake_docker, "#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
     // Pre-warm the shim. A freshly written executable's first exec can stall
     // for seconds under load (macOS scans new binaries), and the liveness
     // probe that resolves this backend is bounded at ~5s: a cold first exec
@@ -408,6 +442,9 @@ fn fake_ssh_recorder(scratch: &Path) -> (String, std::path::PathBuf) {
     )
     .unwrap();
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let git = bin.join("git");
+    std::fs::write(&git, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
     (format!("{}:/usr/bin:/bin", bin.display()), log)
 }
 
@@ -2149,7 +2186,8 @@ fn explicit_unavailable_sandbox_does_not_fall_back_to_host() {
         assert!(
             msg.contains("explicit sandbox backend")
                 || msg.contains("refusing fallback")
-                || msg.contains("could not be resolved"),
+                || msg.contains("could not be resolved")
+                || msg.contains("sandbox backend 'wsl' is unavailable"),
             "{msg}"
         );
     });
@@ -2513,11 +2551,12 @@ fn compose_spec_clean_shell_choice_uses_rc_free_shell() {
 }
 
 #[test]
-fn prepare_sandbox_none_backend_falls_to_host() {
+fn prepare_macos_host_launch_warns_once_for_each_unenforceable_resource_limit() {
     let mut cfg = Config::default();
     // Host-semantics fixture: a `sealed` profile refuses a host landing.
     cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
     cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
+    cfg.sandbox.limits.memory = Some("4g".into());
     // `none` is an intentional host decision, so `on_missing = fail` must not
     // turn the post-resolution notice into a process-fatal diagnostic.
     cfg.sandbox.on_missing = thegn_core::config::OnMissing::Fail;
@@ -2525,23 +2564,62 @@ fn prepare_sandbox_none_backend_falls_to_host() {
         .volumes
         .insert("/tmp/ignored".into(), "/mnt/ignored".into());
     let loc = GitLoc::from_db("/wt/x", None);
-    let out =
-        prepare_sandbox_env(&cfg, Path::new("/repo"), "/wt/x", &loc, None, false, None).unwrap();
+    let out = prepare_sandbox_env_with_selection_on_host_os(
+        &cfg,
+        Path::new("/repo"),
+        "/wt/x",
+        &loc,
+        None,
+        false,
+        &thegn_core::sandbox_pin::EnvSelection::none(),
+        None,
+        thegn_core::sandbox_backend::HostOs::MacOs,
+    )
+    .unwrap();
     assert!(out.spec.is_none());
     assert_eq!(out.backend_label, "host");
+    assert_eq!(
+        out.warnings
+            .iter()
+            .filter(|warning| warning.contains("memory limit not enforceable"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        out.warnings
+            .iter()
+            .filter(|warning| warning.contains("pids limit not enforceable"))
+            .count(),
+        1
+    );
     // An explicit "none" choice behaves the same as the configured backend.
-    let out = prepare_sandbox_env(
+    let out = prepare_sandbox_env_with_selection_on_host_os(
         &cfg,
         Path::new("/repo"),
         "/wt/x",
         &loc,
         Some("none"),
         false,
+        &thegn_core::sandbox_pin::EnvSelection::none(),
         None,
+        thegn_core::sandbox_backend::HostOs::MacOs,
     )
     .unwrap();
     assert!(out.spec.is_none());
-    assert!(out.warnings.is_empty());
+    assert_eq!(
+        out.warnings
+            .iter()
+            .filter(|warning| warning.contains("memory limit not enforceable"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        out.warnings
+            .iter()
+            .filter(|warning| warning.contains("pids limit not enforceable"))
+            .count(),
+        1
+    );
 }
 
 #[test]

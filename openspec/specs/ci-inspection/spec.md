@@ -232,6 +232,21 @@ indication that lines were redacted and/or the tail truncated.
 - **THEN** it does so via the redaction chokepoint (pinned by a test that no
   other writer exists)
 
+### Requirement: Terminal-facing provider text uses the shared sanitizer
+
+CI run names, branch names, titles, errors, job names, and detail metadata SHALL
+use the shared terminal text sanitizer before terminal output. Metadata shown
+in tabular output SHALL be sanitized as a single line and clipped/padded by
+display cells. Log line breaks and tabs remain intact; existing caret and
+Unicode escape spellings for terminal controls remain stable, and
+bidi/invisible format controls are removed.
+
+#### Scenario: A CI title attempts to add a line or reverse its display
+
+- **WHEN** provider text contains a line control or bidi formatting control
+- **THEN** terminal output keeps its intended row layout and shows no bidi
+  formatting control
+
 ### Requirement: Malformed and oversized CI log input follows one conservative policy
 
 The provider log collector SHALL apply redaction to each line before the

@@ -37,6 +37,7 @@ struct EntryFingerprint {
     dir: Option<MetadataFingerprint>,
     gitdir: Option<MetadataFingerprint>,
     head: Option<MetadataFingerprint>,
+    locked: Option<MetadataFingerprint>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -167,6 +168,7 @@ fn fingerprint(common_dir: &Path) -> Result<Fingerprint> {
                 dir: metadata(&id)?,
                 gitdir: metadata(&id.join("gitdir"))?,
                 head: metadata(&id.join("HEAD"))?,
+                locked: metadata(&id.join("locked"))?,
                 id,
             })
         })
@@ -339,6 +341,28 @@ fn discover_root<F>(
     F: Fn(&Path) -> Option<Vec<WorktreeEntry>>,
 {
     let common_dir = thegn_core::util::git_common_dir(root);
+    // The directory metadata is the add-only discovery signal. In the steady
+    // state, avoid enumerating every admin entry and statting its gitdir/HEAD;
+    // enumerate only after Git changes the shared `worktrees/` directory.
+    let worktrees_dir = common_dir.join("worktrees");
+    let Ok(worktrees_stamp) = metadata(&worktrees_dir) else {
+        tracing::debug!(target: "thegn::worktree", root = %root.display(), "worktree directory metadata unavailable; discovery will retry");
+        return;
+    };
+    if let Some(previous) = cache.get(root)
+        && previous.worktrees_dir == worktrees_stamp
+        && previous.entries.iter().all(|entry| {
+            entry
+                .id
+                .file_name()
+                .is_some_and(|name| {
+                    metadata(&worktrees_dir.join(name).join("locked")).ok()
+                        == Some(entry.locked.clone())
+                })
+        })
+    {
+        return;
+    }
     let Ok(current) = fingerprint(&common_dir) else {
         tracing::debug!(target: "thegn::worktree", root = %root.display(), "worktree fingerprint unavailable; discovery will retry");
         return;

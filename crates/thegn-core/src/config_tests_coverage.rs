@@ -1134,6 +1134,7 @@ fn config_overlay_apply_sets_every_field() {
         diagnostics_crash_reports: Some(false),
         diagnostics_crash_retention: Some(4),
         diagnostics_ring_size: Some(64),
+        update_check: Some(false),
         database_migration_authority: Some(MigrationAuthority::Disabled),
         database_migration_executable: Some("/opt/thegn/bin/thegn".into()),
         serve_browser_bundle_dir: Some("/opt/thegn/gui/dist".into()),
@@ -1216,6 +1217,7 @@ fn config_overlay_apply_sets_every_field() {
     assert!(!cfg.diagnostics.crash_reports);
     assert_eq!(cfg.diagnostics.crash_retention, 4);
     assert_eq!(cfg.diagnostics.ring_size, 64);
+    assert_eq!(cfg.update.check, Some(false));
     assert_eq!(
         cfg.database.migration_authority,
         MigrationAuthority::Disabled
@@ -1265,6 +1267,87 @@ fn config_overlay_empty_leaves_base_untouched() {
     assert_eq!(cfg.sandbox.enabled, before.sandbox.enabled);
     // An empty sandbox overlay must not be applied.
     assert!(ConfigOverlay::default().sandbox.is_empty());
+}
+
+#[test]
+fn resolve_list_merge_modes() {
+    let _state = crate::testenv::IsolatedState::new();
+    let dir = tempfile::tempdir().unwrap();
+    let global = dir.path().join("config.toml");
+    std::fs::write(
+        &global,
+        "[preview]\nports = [5173, 3000]\nfetch_timeout_ms = 500\nmax_body_bytes = 2048\n",
+    )
+    .unwrap();
+    let env = map_env(&[("THEGN_PROFILE", "work"), ("THEGN_PREVIEW_PORTS", "")]);
+    let profile = Config::profile_overlay_path(&env).unwrap();
+    std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+
+    std::fs::write(
+        &profile,
+        "[preview]\nports = [8080]\nfetch_timeout_ms = 750\n",
+    )
+    .unwrap();
+    let config = Config::load_layered(&env, &[], Some(global.clone()));
+    assert_eq!(config.preview.ports, vec![8080], "lists replace as a unit");
+    assert_eq!(config.preview.fetch_timeout_ms, 750, "scalars replace");
+    assert_eq!(
+        config.preview.max_body_bytes, 2048,
+        "omitted scalar values inherit"
+    );
+
+    std::fs::write(&profile, "[preview]\nfetch_timeout_ms = 750\n").unwrap();
+    let config = Config::load_layered(&env, &[], Some(global.clone()));
+    assert_eq!(
+        config.preview.ports,
+        vec![3000, 5173],
+        "an omitted profile list inherits and a blank env value leaves it intact"
+    );
+
+    std::fs::write(&profile, "[preview]\nports = []\n").unwrap();
+    let config = Config::load_layered(&env, &[], Some(global));
+    assert!(
+        config.preview.ports.is_empty(),
+        "an explicit empty trusted profile list clears the lower-layer value"
+    );
+}
+
+#[test]
+fn repo_network_allow_lists_narrow_or_deny_all_through_resolver() {
+    let approvals = crate::config_resolve::Approvals::deny_all();
+
+    let narrowing_repo = tempfile::tempdir().unwrap();
+    std::fs::write(
+        narrowing_repo.path().join(".thegn.toml"),
+        "[sandbox]\nnetwork_allow = [\"api.example.com\", \"evil.test\"]\n",
+    )
+    .unwrap();
+    let trusted: Config =
+        toml::from_str("[sandbox]\nnetwork_allow = [\"*.example.com\", \"trusted.test\"]\n")
+            .unwrap();
+    let narrowed = trusted.repo_sandbox_resolved(narrowing_repo.path(), &approvals);
+    assert_eq!(
+        narrowed.sandbox.network_allow,
+        vec!["api.example.com"],
+        "the resolver grants only repo entries covered by the trusted list"
+    );
+    assert!(narrowed.events.iter().any(|event| {
+        event.key == "sandbox.network_allow" && event.requested == serde_json::json!("evil.test")
+    }));
+
+    let deny_repo = tempfile::tempdir().unwrap();
+    std::fs::write(
+        deny_repo.path().join(".thegn.toml"),
+        "[sandbox]\nnetwork_allow = []\n",
+    )
+    .unwrap();
+    let trusted: Config =
+        toml::from_str("[sandbox]\nnetwork_allow = [\"api.example.com\"]\n").unwrap();
+    let denied = trusted.repo_sandbox_resolved(deny_repo.path(), &approvals);
+    assert!(
+        denied.sandbox.network_block.iter().any(|host| host == "*"),
+        "the resolver represents an explicit empty repo list as deny-all"
+    );
 }
 
 // ---- SandboxOverlay::apply remaining branches + is_empty ----

@@ -84,10 +84,16 @@ pub fn run(
                 let prior_errs: std::collections::HashSet<String> =
                     thegn_core::config::validate_str(prior)
                         .into_iter()
+                        .map(|message| {
+                            thegn_core::config_validate::diagnostic_identity(&message).to_string()
+                        })
                         .collect();
                 let new_enum_errs: Vec<&String> = enum_errs
                     .iter()
-                    .filter(|error| !prior_errs.contains(*error))
+                    .filter(|error| {
+                        !prior_errs
+                            .contains(thegn_core::config_validate::diagnostic_identity(error))
+                    })
                     .collect();
                 if parse_err.is_some() || !new_enum_errs.is_empty() {
                     if let Some(error) = parse_err {
@@ -175,7 +181,9 @@ pub(crate) fn print_path(path: &Path) {
 
 /// Generate the schema from the type, without constructing effective configuration.
 pub(crate) fn print_schema() {
-    let schema = schemars::schema_for!(Config);
+    let schema = schemars::generate::SchemaSettings::draft07()
+        .into_generator()
+        .into_root_schema_for::<Config>();
     outln!("{}", serde_json::to_string_pretty(&schema).unwrap());
 }
 
@@ -711,6 +719,32 @@ mod tests {
     }
 
     #[test]
+    fn config_set_ignores_location_shifts_for_an_existing_validation_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "[sandbox]\nunknown_policy = true\n";
+        std::fs::write(&path, original).unwrap();
+        run(
+            &Config::default(),
+            Action::Set {
+                key: "branch_prefix".into(),
+                value: "repaired/".into(),
+            },
+            path.clone(),
+            Some(dir.path().to_owned()),
+        )
+        .expect("an unrelated root assignment must not count a moved error as new");
+        let written = std::fs::read_to_string(path).unwrap();
+        assert!(written.contains("branch_prefix = \"repaired/\""));
+        let errors = thegn_core::config_validate::validate_str(&written);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("unknown_policy: unknown key"),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
     fn config_edit_seed_is_owner_only() {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().join("new");
@@ -813,6 +847,22 @@ mod tests {
         let json = serde_json::to_value(cfg.value_at("issues").unwrap()).unwrap();
         assert!(json.is_object());
         assert_eq!(json["provider"], "none");
+    }
+
+    #[test]
+    fn channel_clamp_note() {
+        let mut config = Config {
+            lead: Some(Default::default()),
+            ..Config::default()
+        };
+        let stable_clamped = config.clamp_to_channel(thegn_core::channel::Channel::Stable);
+        assert_eq!(
+            clamp_notice("lead.agent", &stable_clamped),
+            Some(
+                "configuration for [lead] was disabled by the stable channel; set THEGN_CHANNEL=dev to enable lead"
+                    .to_string()
+            )
+        );
     }
 
     #[test]

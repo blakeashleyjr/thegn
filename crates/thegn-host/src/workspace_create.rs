@@ -302,7 +302,7 @@ struct ParsedWorkspaceUrl {
     destination_name: String,
 }
 
-fn looks_like_git_url(input: &str) -> bool {
+pub(crate) fn looks_like_git_url(input: &str) -> bool {
     input.starts_with("http://")
         || input.starts_with("https://")
         || input.starts_with("ssh://")
@@ -1431,8 +1431,8 @@ pub(crate) fn plan_new_workspace_input(
 }
 
 /// mkdir the leaf (its parent is verified to exist — new projects only nest
-/// one level below the present tree) + `git init`. Runs on an explicit user
-/// confirm; ms-scale like the ConfirmInitGit arm.
+/// one level below the present tree) + `git init`. Call only from a blocking
+/// worker because the selected parent may be a slow filesystem mount.
 pub(crate) fn init_new_project(leaf: &std::path::Path) -> Result<()> {
     anyhow::ensure!(
         leaf.parent().is_some_and(|p| p.is_dir()),
@@ -1440,8 +1440,6 @@ pub(crate) fn init_new_project(leaf: &std::path::Path) -> Result<()> {
         leaf.display()
     );
     std::fs::create_dir(leaf).with_context(|| format!("create {}", leaf.display()))?;
-    // Accepted on-loop subprocess: `git init` on a local path is ms-scale and
-    // runs on an explicit user confirm (same stance as the ConfirmInitGit arm).
     #[expect(clippy::disallowed_methods)]
     let status = thegn_core::util::git_cmd(leaf)
         .arg("init")
@@ -1486,7 +1484,7 @@ pub(crate) fn spawn_workspace_clone(
         }
     };
     if should_start {
-        tokio::task::spawn_blocking(run_clone_supervisor);
+        thegn_core::thread_name::spawn_named("thegn-clone", run_clone_supervisor);
     }
 }
 
@@ -2646,6 +2644,7 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
         let stop_accept = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let accept_stop = stop_accept.clone();
         let accept_thread = std::thread::spawn(move || {
+            crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
             loop {
                 match listener.accept() {
                     Ok((stream, _)) => return Some(stream),
@@ -2668,6 +2667,7 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
         let slack = Duration::from_secs(10);
         let started = Instant::now();
         let worker = std::thread::spawn(move || {
+            crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
             let result = clone_workspace_repo_with_deadline(
                 &url,
                 &dest,
@@ -2713,6 +2713,7 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
         let stop_accept = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let accept_stop = stop_accept.clone();
         let accept_thread = std::thread::spawn(move || {
+            crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
             loop {
                 match listener.accept() {
                     Ok((stream, _)) => return Some(stream),
@@ -2734,6 +2735,7 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
         let slack = Duration::from_secs(10);
         let started = Instant::now();
         let worker = std::thread::spawn(move || {
+            crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
             let result = clone_workspace_repo_with_deadline(
                 &url,
                 &dest,

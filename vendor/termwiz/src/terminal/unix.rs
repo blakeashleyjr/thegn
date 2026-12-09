@@ -462,27 +462,18 @@ impl Terminal for UnixTerminal {
         ];
 
         if let Err(err) = poll(&mut pfd, wait) {
-            return match err
+            let interrupted = err
                 .source()
                 .ok_or_else(|| anyhow::anyhow!("error has no source! {:#}", err))?
                 .downcast_ref::<std::io::Error>()
-            {
-                Some(err) => {
-                    if err.kind() == ErrorKind::Interrupted {
-                        // SIGWINCH may have been the source of the interrupt.
-                        // Check for that now so that we reduce the latency of
-                        // processing the resize
-                        if let Some(resize) = self.caught_sigwinch()? {
-                            Ok(Some(resize))
-                        } else {
-                            Ok(None)
-                        }
-                    } else {
-                        bail!("poll(2) error: {}", err)
-                    }
-                }
-                None => bail!("poll(2) error: {}", err),
-            };
+                .is_some_and(|io| io.kind() == ErrorKind::Interrupted);
+            if interrupted {
+                // SIGWINCH may have been the source of the interrupt.
+                // Check for that now so that we reduce the latency of
+                // processing the resize
+                return Ok(self.caught_sigwinch()?);
+            }
+            return Err(err).context("poll(2) failed");
         };
 
         if hold_expired && pfd[1].revents == 0 {
@@ -506,6 +497,13 @@ impl Terminal for UnixTerminal {
             let mut buf = [0u8; 64];
             match self.read.read(&mut buf) {
                 Ok(n) => {
+                    if n == 0 {
+                        return Err(IoError::new(
+                            ErrorKind::UnexpectedEof,
+                            "terminal input closed",
+                        ))
+                        .context("failed to read input");
+                    }
                     let input_queue = &mut self.input_queue;
                     self.input_parser.parse(
                         &buf[0..n],
@@ -521,7 +519,7 @@ impl Terminal for UnixTerminal {
                 }
                 Err(ref e)
                     if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => bail!("failed to read input {}", e),
+                Err(e) => return Err(e).context("failed to read input"),
             }
         }
 

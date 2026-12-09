@@ -58,7 +58,7 @@ fn digest(path: &Path) -> String {
         }
         hash.update(&buf[..count]);
     }
-    format!("{:x}", hash.finalize())
+    thegn_core::util::hex_lower(hash.finalize())
 }
 
 struct Fixture {
@@ -214,7 +214,7 @@ regenerate_paths = []
 gate_reuse_worktree = false
 gate_target_dir = ""
 gate_on = true
-# These process tests drive the host gate; the sealed default needs Podman or Docker.
+# These process tests drive the host gate; the sealed default needs local bwrap.
 gate_sandbox = "off"
 gate_command = {gate}
 gate_setup_command = ""
@@ -1972,8 +1972,23 @@ fn race_operator_verbs_are_refused_while_a_drain_holds_the_row() {
 
     let clear = f.cli_failing(&["merge", "clear"]);
     assert!(
-        format!("{}{}", clear.stdout, clear.stderr).contains("claimed by an active drain"),
-        "clear refusal must name the active drain"
+        clear
+            .stderr
+            .contains("kept rows claimed by an active drain"),
+        "{}",
+        clear.stderr
+    );
+    assert!(
+        clear
+            .stderr
+            .contains("Clear again after the drain finishes"),
+        "{}",
+        clear.stderr
+    );
+    assert!(
+        !clear.stderr.contains(&wt),
+        "clear diagnostic must omit the worktree path: {}",
+        clear.stderr
     );
     assert_eq!(
         row_state(&f),
@@ -2083,8 +2098,9 @@ fn race_merge_land_is_refused_while_a_drain_holds_the_row() {
     let wt = worktree.to_str().unwrap().to_owned();
     let land = f.cli_failing(&["merge", "land", "--worktree", &wt]);
     assert!(
-        format!("{}{}", land.stdout, land.stderr).contains("merge-queue row is folding, not ready"),
-        "land refusal must report that the row is folding"
+        land.stderr.contains("The command could not complete"),
+        "land refusal uses the path-free public diagnostic: {}",
+        land.stderr
     );
     assert_eq!(
         row_state(&f),

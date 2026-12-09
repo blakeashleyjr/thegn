@@ -67,12 +67,21 @@ actions:
 The center is a real terminal multiplexer: each worktree tab holds a tree
 of PTY panes.
 
+Below 20 columns or 5 rows, the workspace pauses its normal frame and shows a
+`Terminal too small` message until the terminal is resized.
+
 ## Tabs
 
 When a tab still has its default number, its chip shows the focused pane's
 terminal title when available. Leading spinner glyphs and titles that are only
 folder paths are ignored. A custom tab name takes precedence. Set
 `[ui] tab_title_from_terminal = false` to keep numeric tab labels.
+When the center strip is crowded, longer tab titles use a middle ellipsis and
+the strip keeps the active tab visible with counts for tabs hidden on either
+side. Chip widths follow terminal cells, including for CJK titles and emoji.
+Click an overflow count to reveal the adjacent hidden tab, or use the mouse
+wheel over the tab chips to move through tabs. Hover an abbreviated chip to
+show its full title in the status line.
 
 - `Alt-t` — new tab on the _same_ worktree; `Alt-T` — a standalone
   terminal tab (no worktree).
@@ -90,8 +99,12 @@ you want a direct key.
 
 - `Shift-Alt-←/→` (`move-tab-left` / `move-tab-right`) — move the active tab
   one slot left / right in the strip. It stops at either end (no wrap). You can
-  also **drag a tab chip** along the strip and release over another chip.
-  Tab order is saved with the layout, so it survives detach and restart.
+  also **drag a tab chip** along the strip; the lifted chip and insertion marker
+  show the drop position, including before the first or after the last tab.
+  Release outside the strip or press `Esc` to cancel. A click switches tabs
+  when released without moving. A drag cancels if its press is interrupted, the
+  tab layout changes, or left-button motion stops for three seconds. Tab order
+  is saved with the layout, so it survives detach and restart.
 - `Ctrl-Alt-Shift-b` (`break-pane-to-tab`) — move the focused pane into its own
   new tab, placed right after the current one. Nothing happens when it is the
   tab's only pane.
@@ -256,8 +269,10 @@ something thegn shows you for a companion to open; neither is a link handler.
 - `Ctrl-Alt-/` — search the focused pane's history; `Ctrl-/` searches
   across panes. Every hit says which worktree, tab and program it came from,
   and how long ago the line was captured.
-- `Alt-r` — time-travel replay of the focused pane (needs `[replay]`
-  enabled); `Ctrl-Alt-r` toggles the session recorder.
+- `Alt-r` — time-travel replay of the focused pane. Replay is enabled by
+  default on stable and the starter config; set `[replay] enabled = false` to
+  turn off its bounded per-pane history. `Ctrl-Alt-r` toggles the session
+  recorder.
 - Inside replay, `e` (or the **export-cast** palette action) writes the
   retained history to an asciicast `.cast` file under the recordings dir and
   reports the path and the timespan it covers. It is honestly a tail — only what

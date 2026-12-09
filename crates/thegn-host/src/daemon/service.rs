@@ -258,6 +258,8 @@ pub(crate) struct DaemonService {
     pub layout_owners: Arc<Mutex<HashMap<(String, String), String>>>,
     /// Session actor receipts are retained and joined by graceful shutdown.
     pub actor_tasks: Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    /// Serializes concurrent drain requests so every caller observes the same teardown.
+    pub shutdown_serial: tokio::sync::Mutex<()>,
     /// Once false, no new session may be admitted.
     pub accepting: std::sync::atomic::AtomicBool,
     /// Recently-exited sessions, kept briefly so a supervisor that polls a
@@ -388,7 +390,7 @@ impl DaemonService {
             || self
                 .layout_owners
                 .lock()
-                .expect("layout owner lock")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
                 .any(|((bound_session, _), owner)| {
                     bound_session == session && owner == &ctx.pairing_id
@@ -421,7 +423,10 @@ impl DaemonService {
         if !live {
             return Err(Self::not_found(session));
         }
-        let mut owners = self.layout_owners.lock().expect("layout owner lock");
+        let mut owners = self
+            .layout_owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let key = (session.to_owned(), client_id.to_owned());
         if owners
             .get(&key)
@@ -441,7 +446,10 @@ impl DaemonService {
         client_id: &str,
         session: &str,
     ) {
-        let mut owners = self.layout_owners.lock().expect("layout owner lock");
+        let mut owners = self
+            .layout_owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if owners
             .get(&(session.to_owned(), client_id.to_owned()))
             .is_some_and(|owner| owner == &ctx.pairing_id)
@@ -460,7 +468,10 @@ impl DaemonService {
             return Err(Self::layout_owner_error());
         }
         let (live, workspace, roster) = self.live_layout_context(session).await?;
-        let mut layouts = self.shared_layouts.lock().expect("layout authority lock");
+        let mut layouts = self
+            .shared_layouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !layouts.contains_key(session) {
             let root = workspace.clone().ok_or_else(|| {
                 if live {
@@ -481,7 +492,11 @@ impl DaemonService {
                     .map_err(Self::layout_error)?;
             layouts.insert(session.to_owned(), snapshot);
         }
-        let snapshot = layouts.get(session).expect("layout inserted above");
+        let snapshot = layouts.get(session).ok_or_else(|| {
+            ControlError::Internal(anyhow::anyhow!(
+                "layout authority entry disappeared while locked"
+            ))
+        })?;
         shared_layout::read(
             snapshot,
             &ctx.pairing_id,
@@ -503,7 +518,10 @@ impl DaemonService {
             return Err(Self::layout_owner_error());
         }
         let (live, workspace, roster) = self.live_layout_context(&update.session_id).await?;
-        let mut layouts = self.shared_layouts.lock().expect("layout authority lock");
+        let mut layouts = self
+            .shared_layouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !layouts.contains_key(&update.session_id) {
             // Do not materialize a new snapshot for an update from an older
             // daemon epoch (or a nonzero sequence). A failed stale write must
@@ -530,8 +548,12 @@ impl DaemonService {
         }
         let snapshot = layouts
             .get(&update.session_id)
-            .expect("layout inserted above")
-            .clone();
+            .cloned()
+            .ok_or_else(|| {
+                ControlError::Internal(anyhow::anyhow!(
+                    "layout authority entry disappeared while locked"
+                ))
+            })?;
         let updated = shared_layout::apply(
             snapshot,
             update,
@@ -615,8 +637,12 @@ impl DaemonService {
     }
 
     async fn shutdown_sessions_within(&self, drain_deadline: std::time::Duration) {
+        let _shutdown = self.shutdown_serial.lock().await;
         self.accepting
             .store(false, std::sync::atomic::Ordering::Release);
+        // Registration holds this lock across session publication and task
+        // insertion, so the shutdown snapshot cannot miss an in-flight actor.
+        let mut registered_tasks = self.actor_tasks.lock().await;
         let sessions = self.sessions.lock().await;
         let ids = sessions.keys().cloned().collect::<Vec<_>>();
         let n = ids.len();
@@ -626,18 +652,18 @@ impl DaemonService {
             .map(|entry| entry.msg_tx.clone())
             .collect::<Vec<_>>();
         drop(sessions);
+        let mut tasks = std::mem::take(&mut *registered_tasks);
+        drop(registered_tasks);
         let deadline = tokio::time::Instant::now() + drain_deadline;
-        let mut tasks = Vec::new();
         let drain = tokio::time::timeout_at(deadline, async {
             for tx in senders {
                 if let Err(error) = tx.send(SessionMsg::Kill).await {
                     tracing::debug!(%error, "could not send session shutdown message");
                 }
             }
-            while !self.sessions.lock().await.is_empty() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            tasks = std::mem::take(&mut *self.actor_tasks.lock().await);
+            // Actor receipts are the completion notification for session
+            // teardown. Joining them avoids polling the session map while
+            // preserving the drain deadline for actors that do not exit.
             while let Some(task) = tasks.last_mut() {
                 if let Err(error) = task.await {
                     tracing::debug!(%error, "session actor task ended during shutdown");
@@ -740,6 +766,52 @@ impl DaemonService {
                 );
             }
             self.sessions.lock().await.clear();
+        }
+        let (residual_ids, residual) = {
+            let sessions = self.sessions.lock().await;
+            (
+                sessions.keys().cloned().collect::<Vec<_>>(),
+                sessions
+                    .iter()
+                    .filter_map(|(id, entry)| {
+                        entry.process.clone().map(|owner| (id.clone(), owner))
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        if !residual_ids.is_empty() {
+            tracing::warn!(
+                ?residual_ids,
+                "session actors exited with live entries; reaping residual processes"
+            );
+            if !residual.is_empty() {
+                let reap = async {
+                    let mut tasks = tokio::task::JoinSet::new();
+                    for (id, owner) in residual {
+                        tasks.spawn(async move {
+                            let code = owner.terminate_and_reap_off_runtime().await;
+                            (id, code)
+                        });
+                    }
+                    while let Some(result) = tasks.join_next().await {
+                        match result {
+                            Ok((id, Some(_))) => tracing::debug!(session_id = %id, "residual session process reaped"),
+                            Ok((id, None)) => tracing::warn!(session_id = %id, "residual session process was not reaped"),
+                            Err(error) => tracing::warn!(%error, "residual session process reap task failed"),
+                        }
+                    }
+                };
+                if tokio::time::timeout(SHUTDOWN_REAP_DEADLINE, reap)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("residual session process reap deadline expired");
+                }
+            }
+            if !self.sessions.lock().await.is_empty() {
+                tracing::warn!("clearing residual session entries after process reap");
+                self.sessions.lock().await.clear();
+            }
         }
     }
 }
@@ -1100,9 +1172,12 @@ fn map_dispatch_status_error(error: anyhow::Error) -> ControlError {
     ControlError::Internal(error)
 }
 
-/// `with_db` error mapping: a report refused because its run was republished
-/// is a precondition failure the worker can act on, not an internal error.
+/// `with_db` errors with caller-actionable refusal kinds stay conflicts or
+/// preconditions; other database details remain private internal failures.
 fn map_with_db_error(error: anyhow::Error) -> ControlError {
+    if error.downcast_ref::<MissingConfinedRoster>().is_some() {
+        return ControlError::Conflict(error.to_string());
+    }
     if error
         .downcast_ref::<thegn_core::db::ReportRunChanged>()
         .is_some()
@@ -1247,9 +1322,7 @@ fn validate_confined_agent_roster(db: &Db, spec: &OpenSpec) -> anyhow::Result<()
         thegn_core::lead_confine::is_lead_rule_id(&origin.rule_id),
         "confined native launch origin is not a Lead rule"
     );
-    let dispatch = db
-        .get_dispatch(env_row)?
-        .context("confined native launch roster row is unavailable")?;
+    let dispatch = db.get_dispatch(env_row)?.ok_or(MissingConfinedRoster)?;
     anyhow::ensure!(
         dispatch.agent_name == agent.agent.trim() && dispatch.worktree_path == worktree,
         "confined native launch roster row does not own this agent and worktree"
@@ -1268,6 +1341,17 @@ fn validate_confined_agent_roster(db: &Db, spec: &OpenSpec) -> anyhow::Result<()
     }
     Ok(())
 }
+
+#[derive(Debug)]
+struct MissingConfinedRoster;
+
+impl std::fmt::Display for MissingConfinedRoster {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("confined native launch roster row is unavailable")
+    }
+}
+
+impl std::error::Error for MissingConfinedRoster {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BoundRowKind {
@@ -1588,27 +1672,49 @@ impl DaemonService {
     }
 }
 
-/// Plugin bridges live in the TUI process; the daemon cannot service these
-/// namespaced ids. Keep the refusal bounded like issue-router diagnostics.
-fn refuse_plugin_issue_id(id: &str) -> ControlResult<()> {
-    if id.starts_with("plugin:") {
-        let shown_id: String = id.chars().take(256).collect();
-        return Err(ControlError::FailedPrecondition(format!(
-            "plugin issue providers are served only by the TUI process hosting the plugin: {shown_id}"
-        )));
-    }
-    Ok(())
-}
-
 fn control_issue_ref(id: &str, account: &str) -> ControlResult<thegn_core::issue::IssueRef> {
     let shown_id: String = id.chars().take(256).collect();
-    let Some((provider, _)) = id.split_once(':') else {
+    let provider = if let Some(plugin_id_and_key) = id.strip_prefix("plugin:") {
+        let Some((plugin_id, _)) = plugin_id_and_key.split_once(':') else {
+            return Err(ControlError::InvalidArgument(format!(
+                "issues: an account-qualified issue id must be `<provider>:<key>`: {shown_id}"
+            )));
+        };
+        format!("plugin:{plugin_id}")
+    } else if let Some((provider, _)) = id.split_once(':') {
+        provider.to_string()
+    } else {
         return Err(ControlError::InvalidArgument(format!(
             "issues: an account-qualified issue id must be `<provider>:<key>`: {shown_id}"
         )));
     };
     thegn_core::issue::IssueRef::new(provider, account, id)
         .map_err(|error| ControlError::InvalidArgument(format!("issues: {error} for {shown_id}")))
+}
+
+fn plugin_issue_namespace(id: &str) -> Option<String> {
+    let rest = id.strip_prefix("plugin:")?;
+    let (plugin, _) = rest.split_once(':')?;
+    Some(format!("plugin:{plugin}"))
+}
+
+fn unavailable_plugin_issue(id: &str) -> ControlError {
+    let shown_id: String = id.chars().take(256).collect();
+    ControlError::FailedPrecondition(format!(
+        "issues: plugin issue provider is unavailable for {shown_id}"
+    ))
+}
+
+fn require_live_plugin_issue(
+    router: &thegn_svc::issue::IssueRouter,
+    id: &str,
+) -> ControlResult<()> {
+    if let Some(namespace) = plugin_issue_namespace(id)
+        && !router.provider_ids().contains(&namespace.as_str())
+    {
+        return Err(unavailable_plugin_issue(id));
+    }
+    Ok(())
 }
 
 /// Preserve typed client errors for router failures while keeping the
@@ -1860,6 +1966,20 @@ impl DaemonService {
         caller: Option<LeadCaller>,
     ) -> BoxFuture<'_, ControlResult<SessionInfo>> {
         Box::pin(async move {
+            if let Some(launch) = spec.agent.as_ref() {
+                thegn_core::identity::validate_path_identity_name(
+                    &launch.agent,
+                    "agent name",
+                    false,
+                )
+                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+                thegn_core::identity::validate_path_identity_name(
+                    launch.agent.trim(),
+                    "agent name",
+                    false,
+                )
+                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+            }
             // Refuse an oversized geometry before any fence or registry work:
             // the emulator allocates rows x cols cells.
             check_pty_size(spec.rows, spec.cols)?;
@@ -2499,7 +2619,12 @@ impl DaemonService {
             })
             .await
             .map_err(|e| ControlError::Internal(anyhow::anyhow!("merge task join: {e}")))?
-            .map_err(|e| ControlError::FailedPrecondition(format!("{e:#}")))?;
+            .map_err(|_| {
+                ControlError::FailedPrecondition(
+                    "remote merge enqueue was refused; verify the worktree and repository state, then retry"
+                        .into(),
+                )
+            })?;
             let cfg = cfg.clone();
             return self
                 .with_db(move |db| {
@@ -3002,9 +3127,15 @@ impl ControlApi for DaemonService {
     fn open_worktree<'a>(
         &'a self,
         repo: &'a str,
-        _branch: Option<&'a str>,
+        branch: Option<&'a str>,
     ) -> BoxFuture<'a, ControlResult<()>> {
         Box::pin(async move {
+            if let Some(branch) = branch {
+                thegn_core::identity::validate_path_identity_name(branch, "branch name", true)
+                    .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+                thegn_core::git_operand::branch_name(branch)
+                    .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+            }
             // Same channel `thegn open` uses: the v37 intents mailbox, drained
             // by a running compositor (~1s). Branch selection is a compositor
             // concern; the intent carries the repo target.
@@ -3368,7 +3499,12 @@ impl ControlApi for DaemonService {
                 })
                 .await
                 .map_err(|e| ControlError::Internal(anyhow::anyhow!("merge task join: {e}")))?
-                .map_err(|e| ControlError::FailedPrecondition(format!("{e:#}")))?;
+                .map_err(|_| {
+                    ControlError::FailedPrecondition(
+                        "remote merge enqueue was refused; verify the worktree and repository state, then retry"
+                            .into(),
+                    )
+                })?;
                 return self
                     .with_db(move |db| crate::merge_ops::commit_remote_enqueue(&cfg, db, &prepared))
                     .await;
@@ -4299,7 +4435,7 @@ impl ControlApi for DaemonService {
     ) -> BoxFuture<'a, ControlResult<IssueListing>> {
         Box::pin(async move {
             let issues_cfg = self.issue_config_for_repo(repo).await?;
-            let router = thegn_svc::issue::IssueRouter::from_config(&issues_cfg);
+            let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
             if !router.is_configured() {
                 return Err(ControlError::Unimplemented(
                     "no issue tracker configured (set [issues] providers/accounts)",
@@ -4319,8 +4455,8 @@ impl ControlApi for DaemonService {
         Box::pin(async move {
             let shown_id: String = id.chars().take(256).collect();
             let issues_cfg = self.issue_config_for_repo(repo).await?;
-            refuse_plugin_issue_id(id)?;
-            let router = thegn_svc::issue::IssueRouter::from_config(&issues_cfg);
+            let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
+            require_live_plugin_issue(&router, id)?;
             let result = match account {
                 Some(account) => {
                     let issue_ref = control_issue_ref(id, account)?;
@@ -4342,8 +4478,12 @@ impl ControlApi for DaemonService {
         Box::pin(async move {
             let shown_id: String = id.chars().take(256).collect();
             let issues_cfg = self.issue_config_for_repo(repo).await?;
-            refuse_plugin_issue_id(id)?;
-            let router = thegn_svc::issue::IssueRouter::from_config(&issues_cfg);
+            if plugin_issue_namespace(id).is_some() {
+                return Err(ControlError::FailedPrecondition(
+                    "issues.update is not enabled for plugin providers".into(),
+                ));
+            }
+            let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
             match account {
                 Some(account) => {
                     let issue_ref = control_issue_ref(id, account)?;
@@ -4365,8 +4505,12 @@ impl ControlApi for DaemonService {
         Box::pin(async move {
             let shown_id: String = id.chars().take(256).collect();
             let issues_cfg = self.issue_config_for_repo(repo).await?;
-            refuse_plugin_issue_id(id)?;
-            let router = thegn_svc::issue::IssueRouter::from_config(&issues_cfg);
+            if plugin_issue_namespace(id).is_some() {
+                return Err(ControlError::FailedPrecondition(
+                    "issues.comment is not enabled for plugin providers".into(),
+                ));
+            }
+            let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
             match account {
                 Some(account) => {
                     let issue_ref = control_issue_ref(id, account)?;
@@ -4422,6 +4566,14 @@ impl ControlApi for DaemonService {
         req: thegn_svc::control::DispatchPutReq,
     ) -> BoxFuture<'_, ControlResult<thegn_core::issue::AgentDispatch>> {
         Box::pin(async move {
+            thegn_core::identity::validate_path_identity_name(&req.agent_name, "agent name", false)
+                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+            thegn_core::identity::validate_path_identity_name(
+                req.agent_name.trim(),
+                "agent name",
+                false,
+            )
+            .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
             if let Err(error) =
                 thegn_core::pipeline_report::dispatch_text_field("issue_id", &req.issue_id)
             {
@@ -4657,6 +4809,20 @@ impl ControlApi for DaemonService {
     ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorktreeInfo>> {
         let cfg = self.config.clone();
         Box::pin(async move {
+            if let Some(branch) = req.branch.as_deref() {
+                thegn_core::identity::validate_path_identity_name(branch, "branch name", true)
+                    .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+                thegn_core::git_operand::branch_name(branch)
+                    .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+            }
+            if let Some(env_name) = req.env_name.as_deref() {
+                thegn_core::identity::validate_path_identity_name(
+                    env_name,
+                    "execution env name",
+                    false,
+                )
+                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+            }
             if let Some(env_name) = req.env_name.as_deref()
                 && !cfg.env.contains_key(env_name)
             {
@@ -4669,7 +4835,7 @@ impl ControlApi for DaemonService {
             // cannot happen inside `spawn_blocking`.
             let issue = req.issue.clone().filter(|s| !s.is_empty());
             let seed = match (&req.branch, &issue) {
-                (Some(b), _) if !b.trim().is_empty() => b.trim().to_string(),
+                (Some(b), _) => b.to_string(),
                 (_, Some(id)) => {
                     // Repo-resolved issues, so the repo overlay's restrictions
                     // and pins (account filter, team id) apply. The overlay can
@@ -4692,10 +4858,17 @@ impl ControlApi for DaemonService {
                     .map_err(|e| {
                         ControlError::Internal(anyhow::anyhow!("worktrees.create: {e}"))
                     })?;
-                    refuse_plugin_issue_id(id)?;
-                    let router = thegn_svc::issue::IssueRouter::from_config(&issues_cfg);
+                    let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
+                    require_live_plugin_issue(&router, id)?;
                     let detail = router.get_issue(id).await.map_err(|e| {
-                        ControlError::Internal(anyhow::anyhow!("worktrees.create {id}: {e}"))
+                        match e {
+                            thegn_svc::issue::IssueError::NotConfigured => {
+                                unavailable_plugin_issue(id)
+                            }
+                            error => ControlError::Internal(anyhow::anyhow!(
+                                "worktrees.create {id}: {error}"
+                            )),
+                        }
                     })?;
                     thegn_core::issue::issue_branch_seed(
                         detail.issue.branch_hint.as_deref(),
@@ -4708,6 +4881,8 @@ impl ControlApi for DaemonService {
                     ));
                 }
             };
+            thegn_core::git_operand::branch_name(&seed)
+                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
             let repo_hint = req.repo.clone();
             let join = |e: tokio::task::JoinError| {
                 ControlError::Internal(anyhow::anyhow!("worktrees.create: task join: {e}"))
@@ -5668,6 +5843,55 @@ mod tests {
         assert!(svc.sessions.lock().await.is_empty());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_waits_for_actor_registration_and_does_not_advance_the_clock() {
+        let (svc, _rx) = service(0);
+        let svc = Arc::new(svc);
+        let (msg_tx, mut msg_rx) = mpsc::channel(1);
+        let mut registration = svc.actor_tasks.lock().await;
+        svc.sessions
+            .lock()
+            .await
+            .insert("registering".into(), shutdown_test_entry(msg_tx));
+        let shutdown_service = Arc::clone(&svc);
+        let shutdown = tokio::spawn(async move { shutdown_service.shutdown_sessions().await });
+        tokio::task::yield_now().await;
+        assert!(!shutdown.is_finished(), "shutdown must wait for registration");
+        let sessions = Arc::clone(&svc.sessions);
+        let actor = tokio::spawn(async move {
+            if matches!(msg_rx.recv().await, Some(SessionMsg::Kill)) {
+                sessions.lock().await.remove("registering");
+            }
+        });
+        registration.push(actor);
+        drop(registration);
+
+        let started = tokio::time::Instant::now();
+        shutdown.await.expect("shutdown task completes");
+
+        assert_eq!(tokio::time::Instant::now(), started);
+        assert!(svc.sessions.lock().await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_clears_a_live_entry_left_by_an_exited_actor() {
+        let (svc, _rx) = service(0);
+        let (msg_tx, mut msg_rx) = mpsc::channel(1);
+        svc.sessions
+            .lock()
+            .await
+            .insert("orphaned".into(), shutdown_test_entry(msg_tx));
+        svc.actor_tasks.lock().await.push(tokio::spawn(async move {
+            drop(msg_rx.recv().await);
+        }));
+
+        let started = tokio::time::Instant::now();
+        svc.shutdown_sessions().await;
+
+        assert_eq!(tokio::time::Instant::now(), started);
+        assert!(svc.sessions.lock().await.is_empty());
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn shutdown_sessions_leaves_no_session_process_or_pty_fd() {
@@ -6259,6 +6483,7 @@ mod tests {
 
     #[tokio::test]
     async fn lead_authored_native_open_without_roster_is_refused_before_spawn() {
+        let _state = thegn_core::testenv::IsolatedState::new();
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         let worktree = repo.join("feature");
@@ -6272,7 +6497,11 @@ mod tests {
         });
 
         let error = svc.open(spec).await.expect_err("roster is mandatory");
-        assert!(error.to_string().contains("no daemon roster binding"));
+        assert!(matches!(&error, ControlError::Conflict(_)), "{error:?}");
+        // The public conflict response is deliberately generic; the typed
+        // conflict plus the empty session list proves refusal happened before
+        // spawn without exposing roster/database details.
+        assert!(format!("{error:#}").contains("could not complete"));
         assert!(svc.list_sessions().await.unwrap().is_empty());
     }
 
@@ -6876,30 +7105,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daemon_refuses_plugin_issue_ids_with_failed_precondition() {
-        let (svc, _rx) = service(0);
-        let patch = thegn_core::issue::IssuePatch::default();
-        for result in [
-            svc.issues_get("plugin:demo:1", None, None)
-                .await
-                .map(|_| ()),
-            svc.issues_update("plugin:demo:1", &patch, None, None)
-                .await
-                .map(|_| ()),
-            svc.issues_comment("plugin:demo:1", "hello", None, None)
-                .await,
-        ] {
-            match result.unwrap_err() {
-                ControlError::FailedPrecondition(message) => {
-                    assert!(message.contains("TUI process hosting the plugin"));
-                    assert!(message.contains("plugin:demo:1"));
-                }
-                error => panic!("expected plugin issue refusal, got {error:?}"),
-            }
-        }
-    }
-
-    #[tokio::test]
     async fn issues_account_unknown_is_invalid_argument_without_a_backend_call() {
         let (svc, _rx) = service(0);
         let patch = thegn_core::issue::IssuePatch::default();
@@ -6940,13 +7145,21 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn issues_account_keeps_the_plugin_refusal_first() {
-        let (svc, _rx) = service(0);
-        let result = svc.issues_get("plugin:demo:1", None, Some("work")).await;
-        assert!(
-            matches!(result, Err(ControlError::FailedPrecondition(message)) if message.contains("TUI process hosting the plugin"))
-        );
+    #[test]
+    fn control_issue_ref_preserves_plugin_provider_namespace() {
+        let issue_ref = control_issue_ref("plugin:demo:issue-1", "plugin-demo").unwrap();
+        assert_eq!(issue_ref.provider, "plugin:demo");
+        assert_eq!(issue_ref.account, "plugin-demo");
+        assert_eq!(issue_ref.id, "plugin:demo:issue-1");
+    }
+
+    #[test]
+    fn unavailable_plugin_issue_keeps_default_precondition_error() {
+        assert!(matches!(
+            unavailable_plugin_issue("plugin:missing:issue-1"),
+            ControlError::FailedPrecondition(message)
+                if message.contains("plugin issue provider is unavailable")
+        ));
     }
 
     #[tokio::test]
@@ -6962,19 +7175,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn worktree_create_refuses_plugin_issue_ids_with_failed_precondition() {
+    async fn worktree_create_rejects_option_like_branch_before_repository_work() {
         let (svc, _rx) = service(0);
-        let req = thegn_svc::control::WorktreeCreateReq {
-            issue: Some("plugin:demo:1".into()),
-            ..Default::default()
-        };
+        let result = svc
+            .worktree_create(thegn_svc::control::WorktreeCreateReq {
+                branch: Some("--help".into()),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(&result, Err(ControlError::InvalidArgument(message)) if message.contains("branch name")),
+            "option-like branch reached repository lookup: {result:?}"
+        );
+    }
 
-        match svc.worktree_create(req).await.unwrap_err() {
-            ControlError::FailedPrecondition(message) => {
-                assert!(message.contains("TUI process hosting the plugin"));
-                assert!(message.contains("plugin:demo:1"));
-            }
-            error => panic!("expected plugin issue refusal, got {error:?}"),
+    #[tokio::test]
+    async fn worktree_create_rejects_raw_malformed_branch_and_configured_unsafe_env() {
+        let mut config = thegn_core::config::Config::default();
+        config.env.insert("../build".into(), Default::default());
+        let (svc, _rx) = service_with_config(0, config);
+        for req in [
+            thegn_svc::control::WorktreeCreateReq {
+                branch: Some("\n".into()),
+                issue: Some("linear:THE-1".into()),
+                ..Default::default()
+            },
+            thegn_svc::control::WorktreeCreateReq {
+                env_name: Some("../build".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                svc.worktree_create(req).await,
+                Err(ControlError::InvalidArgument(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn worktree_open_rejects_option_like_branch_before_writing_intent() {
+        let (svc, _rx) = service(0);
+        let result = svc.open_worktree("/repo", Some("-branch")).await;
+        assert!(
+            matches!(result, Err(ControlError::InvalidArgument(message)) if message.contains("branch name"))
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_put_rejects_unsafe_agent_name_before_storage() {
+        let (svc, _rx) = service(0);
+        for agent_name in ["../agent", " -agent"] {
+            let result = svc
+                .dispatch_put(thegn_svc::control::DispatchPutReq {
+                    agent_name: agent_name.into(),
+                    ..Default::default()
+                })
+                .await;
+            assert!(
+                matches!(result, Err(ControlError::InvalidArgument(message)) if message.contains("agent name"))
+            );
         }
     }
 
@@ -7591,6 +7850,7 @@ mod tests {
             shared_layouts: Arc::new(Mutex::new(HashMap::new())),
             layout_owners: Arc::new(Mutex::new(HashMap::new())),
             actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            shutdown_serial: tokio::sync::Mutex::new(()),
             accepting: std::sync::atomic::AtomicBool::new(true),
             tombs: Arc::new(tokio::sync::Mutex::new(Graveyard::new(
                 super::super::tombstone::MAX_TOMBSTONES,
@@ -11171,6 +11431,12 @@ mod tests {
         });
 
         let client = ControlClient::new(ControlAddr::Unix(sock.clone()));
+        // A panicking executor worker must not take the daemon's control
+        // listener down; the request below is sent to this same service.
+        let failed_worker = tokio::spawn(async {
+            panic!("injected daemon worker panic");
+        });
+        assert!(failed_worker.await.is_err());
         // Resolve `cat` via PATH — `/bin/cat` doesn't exist on NixOS (no FHS
         // /bin except /bin/sh); this keeps the test portable across distros/CI.
         let cat = thegn_core::util::which_path("cat").unwrap_or_else(|| "/bin/cat".into());

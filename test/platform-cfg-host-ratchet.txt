@@ -49,6 +49,10 @@ config_capture_tests.rs
 # non-regular source is refused. Creating those needs Unix APIs; the production
 # refusal is platform-free (it reads file metadata).
 config_startup_tests.rs
+# TEST-ONLY cfg (THE-DB-TIDY): the backup cleanup regressions use Unix-only
+# non-UTF-8 OsString construction and filesystem hard links; production
+# metadata identity and alias checks live behind src/platform/.
+cmd/db.rs
 daemon/mod.rs
 # TEST-ONLY cfg, not per-OS production code: the daemon fork integration test
 # uses a real Unix PTY and Unix owner-permission bits to verify the handoff

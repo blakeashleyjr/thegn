@@ -393,7 +393,7 @@ _perf-guard:
 # it settle, sample /proc CPU over a window, and assert it stays under the
 # 0%-idle ceiling. This is the steady-state cost `just bench` never sees.
 bench-idle: release _perf-guard
-    bash test/perf/cpu-sample.sh --scenario idle
+    bash test/perf/cpu-sample.sh --scenario idle --settle-ms 10000 --window-ms 60000 --ceiling 0.02 --wake-ceiling 20 --context-switch-ceiling 20 --db-write-ceiling 1
 
 # Worktree-count regression for idle CPU. The same harness and fixed idle
 # ceiling run against a 1,000-linked-worktree fixture.
@@ -831,6 +831,9 @@ coverage-html:
 #
 # It still gates: `just lint` runs it last, and `just ci` depends on `just lint`.
 ratchets:
+    bash test/blocking-handler-ratchet.sh
+    # User-facing error emitters must never format values with Rust Debug.
+    python3 -B test/user-error-format-ratchet.py
     # Guardrail: all git must route through util::git_cmd / GitLoc so GIT_ENV_VARS
     # is scrubbed (the core.worktree-pollution class). Only the builder in util.rs
     # may call `git` directly; raw `Command::new("git")` anywhere else is rejected.
@@ -840,6 +843,10 @@ ratchets:
     # Lines tagged `plain-git-control:` are exempt: fsmonitor positive-control tests
     # (THE-225) must run unfenced git to prove the fence matters.
     ! grep -rIn 'Command::new("git")' crates --include='*.rs' | grep -v 'thegn-core/src/util.rs' | grep -v '/build.rs:' | grep -v 'plain-git-control:' | grep -vE ':[0-9]+:[[:space:]]*//' || (echo 'ERROR: raw Command::new("git") outside util::git_cmd — route through git_cmd/GitLoc to scrub GIT_ENV_VARS' && exit 1)
+    # Guardrail: startup/request probe paths cannot add raw unbounded process
+    # output/wait calls. The two `child.wait()` sites in daemon/client.rs run on
+    # a blocking waiter after readiness or after an explicit kill.
+    ! { for f in crates/thegn-host/src/startup_heal.rs crates/thegn-host/src/nixcache.rs crates/thegn-host/src/ssh_probe.rs crates/thegn-host/src/bounded_git_probe.rs crates/thegn-host/src/daemon/client.rs crates/thegn-host/src/daemon/mod.rs crates/thegn-core/src/sandbox_userns.rs; do awk '/^#\[cfg\(test\)\]/{exit} {print FILENAME ":" FNR ":" $0}' "$f"; done; } | grep -E '\.(wait|output)\(' | grep -v 'child.wait()' || (echo 'ERROR: unbounded process output/wait on a startup or request probe path' && exit 1)
     # Guardrail: pre-rename brand tokens must not come back — this is thegn.
     # Token list + allowlist live in the script. See test/brand-guard.sh.
     bash test/brand-guard.sh
@@ -881,6 +888,9 @@ ratchets:
     # one timed site that consumes `idle_poll::poll_timeout` (tested pure).
     bash test/idle-poll-guard.sh --self-test
     bash test/idle-poll-guard.sh
+    # The interactive Tokio runtime must keep using the tested, explicit TUI
+    # thread budgets instead of growing an unbounded default pool.
+    python3 -B test/client-runtime-builder-guard.py --self-test
     # Supply-chain policy: prove the checker rejects mutable refs and recursively
     # scans local actions, then enforce it against the checked-in workflows.
     python3 -B test/action_pin_test.py --self-test
@@ -999,7 +1009,7 @@ fmt-check:
 # `cargo test`. This recipe is the single source of truth shared by the CI
 # `test` job and the pre-push hook. Doctests are `test-doc` (CI-only) — see
 # the note there.
-test: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint demo-script-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-tui test-update-instance
+test: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint demo-script-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance
     #!/usr/bin/env bash
     set -euo pipefail
     if ! cargo nextest run --workspace; then
@@ -1193,6 +1203,7 @@ sandbox-e2e-full: build
 security-e2e:
     THEGN_REQUIRE_SECURITY_TESTS=1 cargo nextest run -p thegn-host --test security_e2e --test stage_worker_commit_e2e
     THEGN_REQUIRE_SECURITY_TESTS=1 cargo nextest run -p thegn-core --test sandbox_sealed_home -E 'test(real_bwrap_sealed_) | test(user_gnupg_mount_never_reaches_a_sealed_argv)'
+    THEGN_REQUIRE_SECURITY_TESTS=1 cargo nextest run -p thegn-core --test sandbox_audit -E 'test(sealed_bwrap_)'
 
 # Registry of user-namespace / confinement suites (test/userns-e2e.d/*.sh); each
 # exits 0 (pass), 77 (skip) or another status (fail). Dispatch/nightly only: a
@@ -1521,6 +1532,10 @@ test-nix-metadata:
 
 # The remote-parity TUI probe drives a real pty; every child gets a throwaway
 # HOME, config and state so the owner's thegn is never written. Pure Python.
+test-remote-parity-selftest:
+    bash test/remote-parity-startup-test.sh
+    test/remote-parity.sh --self-test
+
 test-remote-parity-tui:
     python3 -B test/remote_parity_tui_test.py
 
