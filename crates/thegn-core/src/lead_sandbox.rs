@@ -49,7 +49,7 @@ pub fn seatbelt_profile(
     net: &LeadSeatbeltNet,
     aliases: &LeadSeatbeltAliases,
 ) -> Result<String, SbplError> {
-    if net.control_port == 0 {
+    if net.control_port == 0 || net.proxy_port == 0 {
         return Err(SbplError::BadLiteral("localhost:0".to_owned()));
     }
     if !net.temp_dir.is_absolute() || net.temp_dir == Path::new("/") {
