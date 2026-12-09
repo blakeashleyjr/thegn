@@ -349,7 +349,9 @@ fn persistent_filter_sections(repo: &gix::Repository) -> Vec<gix::config::file::
             section.header().subsection_name()?;
             let required = section
                 .value("required")
-                .map(|value| gix::config::Boolean::try_from(value.as_ref()))
+                .map(|value| {
+                    gix::config::Boolean::try_from(value.as_ref() as &gix::bstr::BStr)
+                })
                 .transpose()
                 .is_ok_and(|value| value.unwrap_or_default().into());
             (required && section.value("clean").is_some() && section.value("process").is_some())
@@ -489,7 +491,8 @@ pub(crate) fn diff_entries(
                 .with_context(|| format!("gix rev-parse {head}"))?;
             let mb = repo
                 .merge_base(base_id.detach(), head_id.detach())
-                .context("gix merge-base")?;
+                .context("gix merge-base")?
+                .context("gix merge-base not found")?;
             let old = repo
                 .find_commit(mb.detach())
                 .context("gix merge-base commit")?
@@ -765,14 +768,17 @@ fn tree_to_worktree(repo: &gix::Repository, rev: &str) -> Result<Vec<DiffEntry>>
         })?;
         // The worktree-side object ID is unknown, so read from the configured
         // worktree root. A missing file there is an absent resource.
-        path_operation(rela.as_ref(), "load worktree resource", || {
-            match route.route_worktree_side(
+        let routed = path_operation(rela.as_ref(), "load worktree resource", || {
+            route.route_worktree_side(
                 &filter_repo,
                 &workdir,
                 rela.as_ref(),
                 &path,
                 cache.platform_mut(),
-            )? {
+            )
+        })?;
+        path_operation(rela.as_ref(), "load worktree resource", || {
+            match routed {
                 Some(bytes) => {
                     let id =
                         gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, &bytes)?;

@@ -1,44 +1,27 @@
-# GIX-091 build gate report
+# GIX-091 central gate follow-up
 
-## Supplied gate errors
+## Fixes in this commit
 
-The gate output contained no gix diagnostics and no failing tests (the failing-tests and panic sections were empty). I compared each reported core source file with `tg/lanes-trial`; none has a GIX-091 change in this worktree. These errors belong to the dependency-refresh/core work or the moving integration branch, so I left those files unchanged:
+- `crates/thegn-svc/src/git/native_diff/filter_route.rs`: gix 0.91's `gix::command::Prepare` no longer converts infallibly into `std::process::Command`. Use `Command::try_from(prepare)` and map the gix preparation error into `io::Error`, which is the existing command-factory error type.
+- `crates/thegn-svc/src/git/native_diff.rs`: gix 0.91 config sections return an owned `BString`; its `.as_ref()` is ambiguous for `Boolean::try_from`. Select `&gix::bstr::BStr` explicitly, matching the `TryFrom<&BStr>` implementation.
+- `crates/thegn-svc/src/git/native_diff.rs`: gix 0.84 `Repository::merge_base()` returned `Id` or a not-found error, while 0.91 returns `Option<Id>`. Convert `None` into an error with context before detaching the ID, preserving the old failure behavior.
+- `crates/thegn-svc/src/git/native_diff.rs`: the filter route returns `anyhow::Result`, while gix resource setup returns `gix::Result`; the old `?` crossed incompatible error types. Run routing in its own `path_operation` boundary, then handle the result in the gix resource setup boundary.
+- `crates/thegn-core/src/config_admission_tests.rs`: the schemars refresh changed `schema_for!` to return `schemars::Schema`, but this validator accepts the project's compatibility `RootSchema`. Generate that root schema with `RootSchema::for_type`.
 
-| Diagnostic | Cause and disposition |
-| --- | --- |
-| `config_compat.rs:89`: TOML serializer expects `&mut Buffer`, got `&mut String` | The current core config compatibility serializer still uses the String-backed call shown on `tg/lanes-trial`. This is unrelated to gix; left for its owning change. |
-| `push_inbox.rs:87`: `Hmac::new_from_slice` lacks `KeyInit` in scope | The current integration version imports `hmac::Mac` but not `KeyInit`. This file has no GIX-091 diff; left for its owning change. |
-| `sandbox_build.rs:42,179`: `Sha256` does not implement `io::Write` | The digest is passed as the destination of `io::copy` at both sites. GIX-091 does not change this code path; left for its owning dependency-refresh change. |
-| `semantic.rs:309-310`: `QueryMatch::captures` is private | The current integration source uses the field form shown in the diagnostic, and this file has no GIX-091 diff; left for its owning change. |
+## Reported diagnostics left unchanged
 
-The hook installation/removal messages and unused workspace dependency warning are not Rust compile errors from GIX-091. No failing-test names or panic messages were supplied, so there is no test failure to attribute or repair.
+These diagnostics are outside the GIX-091 call-site changes and the named files have no source diff against `tg/lanes-trial`:
 
-## GIX-091 source/API changes present in this lane
+- `crates/thegn-core/tests/ci_runbook_drift.rs:260,275`: clippy considers the `u32::try_from` calls redundant for the current tree-sitter index type.
+- `crates/thegn-core/src/custom_cmd/command_tests.rs:1`: unused glob import.
+- `crates/thegn-svc/src/inbox/imap.rs:421`: deprecated rustls ring `default_provider` call.
+- `crates/thegn-svc/src/forge/native.rs:1123`, `issue/http.rs:282`, `lsp/mod.rs:1904,2657`, and `plugin/session/admission.rs:171`: deprecated atomic `fetch_update` calls.
 
-### `crates/thegn-svc/src/git/native_diff.rs`
+The `lsp/mod.rs` diff in this lane only changes digest formatting for the digest dependency migration; it does not touch the reported atomic call sites. The central-gate output also reports `thegn-sandbox-proto` as an unused dependency; this is a Cargo warning, not one of the listed compilation errors. The Git hook installation/refusal messages are hook configuration output, not Rust diagnostics.
 
-- `ConfigSnapshot::trusted_path`: old `Option<Result<Cow<Path>, _>>` pattern -> gix 0.91 `Result<Option<PathBuf>>`; updated the corresponding test.
-- Filter driver shutdown: consuming `State::shutdown(self, mode)` -> mutable `State::shutdown(&mut self, mode)`; still waits for child processes.
-- `Tree::repo`: old public `old.repo` field -> `old.repo()` accessor.
-- Tree diff callback: removed the now-unneeded explicit `anyhow::Error` type annotation.
-- `gix::path::from_bstr`: now returns a result; propagate it with context.
-- Blob platform resource IDs: old required `ObjectId` with a null ID for absent/worktree resources -> `Option<ObjectId>`; pass `Some(id)` for known objects and `None` when unknown/absent.
-- Platform `set_resource` and `prepare_diff` errors: map the new `ExnResult` using `into_error()` into the existing anyhow error boundary.
-- `prepare_diff::Operation::InternalDiff`: old `{ algorithm }` plus `Outcome::interned_input()` -> `{ algorithm, change }` plus `change.patch_input()`.
-- `prepare_diff::Operation::NeitherExists`: handle the new both-resources-absent state as a per-path error, retaining the caller's CLI fallback behavior.
-- Added `staged_addition_removed_from_disk_falls_back_to_cli_rows` to cover the absent-resource case and verify CLI parity.
+## Verification and open questions
 
-### `crates/thegn-svc/src/git/native_diff/filter_route.rs`
-
-- `gix::objs::Find::try_find` and `FindHeader::try_header`: old `gix::objs::find::Error` return type -> gix 0.91 `gix::Result`, matching the updated traits.
-
-### `crates/thegn-svc/src/git/mod.rs`
-
-- The repo execution identity digest now uses `thegn_core::util::hex_lower` because the upgraded digest output does not implement `LowerHex`. This formatting change preserves lowercase hexadecimal output and is carried by the dependency refresh.
-
-## Verification limits and open questions
-
-- Per instruction, no cargo, just, nix, rustc, build, or test command was run.
-- The gix signatures were checked against the installed gix 0.91 and adjacent crate sources in the earlier lane migration work; the supplied gate output did not reach/report any gix diagnostic.
-- The central gate should be rerun after the unrelated core errors are resolved. This report cannot establish whether further diagnostics are hidden behind those compile failures.
-- No GIX-091 source correction was indicated by the supplied gate output; this commit restores the required lane report and records why the listed failures were not changed.
+- No cargo, just, nix, rustc, build, or test command was run, as required. There were no failing test names or panic messages in the supplied gate output.
+- `git diff --check` passed.
+- The changed gix signatures were checked in the locally installed gix 0.91 and gix-command 0.12.2 sources. I cannot confirm the edits compile without the prohibited build gate; the central VM should verify them.
+- No gix feature was added and no intended diff, filter, or error-classification behavior was changed.
