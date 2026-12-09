@@ -93,7 +93,7 @@ pub fn manifest_for_bytes(artifacts: &[(String, Vec<u8>)]) -> Vec<CaptureArtifac
         .map(|(name, bytes)| CaptureArtifact {
             name: name.clone(),
             bytes: bytes.len() as u64,
-            sha256: format!("{:x}", Sha256::digest(bytes)),
+            sha256: crate::util::hex_lower(Sha256::digest(bytes)),
         })
         .collect()
 }
@@ -823,7 +823,10 @@ mod tests {
             let artifact = report.artifact(name).unwrap_or_else(|| panic!("{name}"));
             let data = std::fs::read(staged_artifact_path(dir, name)).unwrap();
             assert_eq!(artifact.bytes, data.len() as u64, "{name}");
-            assert_eq!(artifact.sha256, format!("{:x}", Sha256::digest(&data)));
+            assert_eq!(
+                artifact.sha256,
+                crate::util::hex_lower(Sha256::digest(&data))
+            );
         }
         // The transient untracked list is removed after the tar stage.
         assert!(!std::path::Path::new(&staged_artifact_path(dir, "list")).exists());

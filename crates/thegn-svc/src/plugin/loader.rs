@@ -275,7 +275,7 @@ fn decision_kind(decision: &PluginDecision) -> &'static str {
 
 fn digest_bytes(bytes: &[u8]) -> String {
     use sha2::Digest;
-    format!("{:x}", sha2::Sha256::digest(bytes))
+    thegn_core::util::hex_lower(sha2::Sha256::digest(bytes))
 }
 
 /// Read one plugin.toml through a no-follow, regular-file-checked descriptor,

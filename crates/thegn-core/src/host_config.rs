@@ -181,7 +181,7 @@ pub fn host_authority_digest(hc: &HostConfig) -> String {
     let mut digest = Sha256::new();
     digest.update(b"thegn-host-authority-v1\0");
     digest.update(encoded);
-    format!("{:x}", digest.finalize())
+    crate::util::hex_lower(digest.finalize())
 }
 
 /// Select a stable, collision-resistant alias for a host authority.

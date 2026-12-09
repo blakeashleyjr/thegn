@@ -250,6 +250,18 @@ pub(crate) fn config_source_kind(metadata: &std::fs::Metadata) -> &'static str {
     }
 }
 
+/// Lowercase hex of `bytes` — the form `format!("{:x}", digest)` produced before digest 0.11, whose output type
+/// (a hybrid-array `Array`) no longer implements `LowerHex`. Use for every digest/hash rendered as hex.
+pub fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}"); // writing to a String cannot fail
+    }
+    out
+}
+
 pub fn slugify(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_dash = false;
