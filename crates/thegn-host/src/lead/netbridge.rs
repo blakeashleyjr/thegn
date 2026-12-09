@@ -23,12 +23,22 @@ pub(crate) fn run_from_args(args: &[String]) -> anyhow::Result<i32> {
         .ok_or_else(|| anyhow::anyhow!("__lead-netbridge needs -- before its command"))?;
     let options = &args[..rest];
     let host = options.iter().any(|arg| arg == "--host");
+    let direct_proxy = options.iter().any(|arg| arg == "--direct-proxy");
     let dir = value(options, "--dir")?;
     let command = &args[rest + 1..];
     if command.is_empty() {
         anyhow::bail!("__lead-netbridge needs a command");
     }
     if host {
+        if direct_proxy {
+            let proxy_port = value(options, "--proxy-port")?.parse::<u16>()?;
+            let unset_env = options
+                .windows(2)
+                .filter(|pair| pair[0] == "--unset-env")
+                .map(|pair| pair[1].clone())
+                .collect::<Vec<_>>();
+            return run_host_direct(Path::new(&dir), proxy_port, &unset_env, command);
+        }
         let target = value(options, "--control-target")?;
         run_host(Path::new(&dir), &target, command)
     } else {
@@ -82,13 +92,97 @@ fn run_host(dir: &Path, control_target: &str, command: &[String]) -> anyhow::Res
         .unwrap_or(128 + status_signal(status).unwrap_or(0)))
 }
 
+fn run_host_direct(
+    dir: &Path,
+    proxy_port: u16,
+    unset_env: &[String],
+    command: &[String],
+) -> anyhow::Result<i32> {
+    let _cleanup = RuntimeCleanup(dir.to_path_buf());
+    thegn_core::fsperm::ensure_private_dir(dir)?;
+    thegn_core::fsperm::ensure_private_dir(&dir.join("tmp"))?;
+    let proxy = TcpListener::bind(("127.0.0.1", proxy_port))?;
+    proxy.set_nonblocking(true)?;
+    let (alive, task) = spawn_direct_proxy(proxy);
+    let _signals = SignalHandlers::install();
+    let mut child_command = Command::new(&command[0]);
+    child_command.args(&command[1..]);
+    for key in unset_env {
+        child_command.env_remove(key);
+    }
+    let mut child = match child_command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            alive.store(false, Ordering::Release);
+            if task.join().is_err() {
+                tracing::debug!("Lead direct proxy accept loop panicked during cleanup");
+            }
+            return Err(error.into());
+        }
+    };
+    let status = wait_forwarding_signals(&mut child);
+    alive.store(false, Ordering::Release);
+    task.join()
+        .map_err(|_| anyhow::anyhow!("Lead direct proxy accept loop panicked"))?;
+    let status = status?;
+    Ok(status
+        .code()
+        .unwrap_or(128 + status_signal(status).unwrap_or(0)))
+}
+
+fn spawn_direct_proxy(listener: TcpListener) -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
+    let alive = Arc::new(AtomicBool::new(true));
+    let worker_alive = alive.clone();
+    let task = thegn_core::thread_name::spawn_named("thegn-l-proxy", move || {
+        crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
+        let active = Arc::new(AtomicUsize::new(0));
+        while worker_alive.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+                        active.fetch_sub(1, Ordering::AcqRel);
+                        continue;
+                    }
+                    let active = active.clone();
+                    thegn_core::thread_name::spawn_named("thegn-l-client", move || {
+                        crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
+                        if let Err(error) =
+                            serve_proxy_with(&mut stream, thegn_core::lead_net::decide)
+                        {
+                            tracing::debug!(%error, "Lead direct proxy connection ended with an error");
+                        }
+                        active.fetch_sub(1, Ordering::AcqRel);
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "Lead direct proxy accept failed");
+                    break;
+                }
+            }
+        }
+    });
+    (alive, task)
+}
+
 struct RuntimeCleanup(PathBuf);
 
 impl Drop for RuntimeCleanup {
     fn drop(&mut self) {
         cleanup_path(&self.0.join("proxy.sock"), false);
         cleanup_path(&self.0.join("control.sock"), false);
-        cleanup_path(&self.0, true);
+        if let Err(error) = std::fs::remove_dir_all(self.0.join("tmp"))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(path = %self.0.join("tmp").display(), %error, "could not clean Lead temporary directory");
+        }
+        if let Err(error) = std::fs::remove_dir(&self.0)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(path = %self.0.display(), %error, "could not clean Lead network runtime directory");
+        }
     }
 }
 
@@ -161,11 +255,10 @@ fn serve_proxy(mut client: UnixStream) -> std::io::Result<()> {
 }
 
 fn serve_proxy_with(
-    client: &mut UnixStream,
+    client: &mut impl ProxyStream,
     decide: impl Fn(&str, &[IpAddr], u16) -> thegn_core::lead_net::Decision,
 ) -> std::io::Result<()> {
-    client.set_read_timeout(Some(IDLE))?;
-    client.set_write_timeout(Some(IDLE))?;
+    client.set_proxy_timeouts(Some(IDLE))?;
     let header = match read_header(client) {
         Ok(header) => header,
         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
@@ -204,11 +297,11 @@ fn serve_proxy_with(
     upstream.set_write_timeout(Some(IDLE))?;
     if request.connect {
         client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
-        return relay_bidirectional(client.try_clone()?, upstream);
+        return relay_bidirectional(client.try_clone_stream()?, upstream);
     }
     upstream.write_all(request.forwarded.as_bytes())?;
     upstream.write_all(&header[request.header_end..])?;
-    relay_bidirectional(client.try_clone()?, upstream)
+    relay_bidirectional(client.try_clone_stream()?, upstream)
 }
 
 struct Request {
@@ -333,6 +426,24 @@ trait CloneStream: Read + Write + Send + 'static {
     fn try_clone_stream(&self) -> std::io::Result<Self>
     where
         Self: Sized;
+}
+
+trait ProxyStream: CloneStream {
+    fn set_proxy_timeouts(&self, timeout: Option<Duration>) -> std::io::Result<()>;
+}
+
+impl ProxyStream for TcpStream {
+    fn set_proxy_timeouts(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.set_read_timeout(timeout)?;
+        self.set_write_timeout(timeout)
+    }
+}
+
+impl ProxyStream for UnixStream {
+    fn set_proxy_timeouts(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.set_read_timeout(timeout)?;
+        self.set_write_timeout(timeout)
+    }
 }
 
 impl CloneStream for TcpStream {

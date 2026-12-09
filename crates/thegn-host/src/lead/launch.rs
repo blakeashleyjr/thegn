@@ -1,29 +1,33 @@
 //! Launching a Lead tab (THE-2171, THE-2187): the sandboxed agent argv.
 //!
-//! The Lead runs its agent CLI under bwrap with the whole host read-only, the
-//! notes dir and the harness state as the only writable paths, and every
+//! The Lead runs its agent CLI under bwrap on Linux or Seatbelt on macOS, with
+//! the whole host readable, writes limited to the notes dir and harness home,
+//! and every
 //! control-socket location (the daemon socket dir, the state run dir, each
 //! control-socket candidate, `$XDG_RUNTIME_DIR`) masked: the daemon's unix
 //! socket grants implicit admin to any same-uid peer, so it must be
 //! unreachable from the Lead's shell. The Lead reaches thegn only through its
-//! scoped loopback token (`lead::mcp`) and the localhost-only control relay.
+//! scoped loopback token (`lead::mcp`) and localhost-only daemon listener
+//! (forwarded by the Linux bridge and reached directly on macOS).
 //!
 //! b155: thegn's state/data/cache dirs and every harness home are masked as
 //! well (THE-2221; only the notes dir, the private harness home and the MCP
 //! files are re-exposed), and with `[lead] network = "isolated"` (the
-//! default) bwrap gives the Lead a private network namespace (THE-2220).
+//! default) Linux bwrap gives the Lead a private network namespace (THE-2220);
+//! macOS Seatbelt limits it to the host proxy and control listener ports.
 //!
-//! The sandbox fails closed: no bwrap means no Lead, never a host shell. This
-//! runs off the event loop, inside `handlers::materialize`.
+//! The sandbox fails closed: no platform sandbox means no Lead, never a host
+//! shell. This runs off the event loop, inside `handlers::materialize`.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use thegn_core::config::Config;
 use thegn_core::config_lead::LeadNetwork;
-use thegn_core::lead_sandbox::{self, HOST_SOCKETS, LeadMountPlan};
+use thegn_core::lead_sandbox::{self, HOST_SOCKETS, LeadMountPlan, UNSET_ENV};
 
-/// The refusal when bwrap is missing. Fixed text: the docs and tests cite it.
+/// Linux's unavailable-bwrap refusal used in injected tests.
+#[cfg(test)]
 const NO_BWRAP: &str = "the Lead needs bwrap (Linux); not available here";
 /// Shared-host networking defeats the Lead's loopback and abstract-socket
 /// boundary, so legacy configs are diagnosed but never admitted.
@@ -35,8 +39,8 @@ const HOST_NETWORK_REFUSED: &str = concat!(
 /// The impure inputs of a Lead launch, injected so tests stay hermetic and can
 /// force the fail-closed branches.
 struct LeadHost<'a> {
-    /// Whether bwrap can run here.
-    bwrap_available: &'a dyn Fn() -> bool,
+    /// The supported local sandbox selected by this host.
+    sandbox_backend: &'a dyn Fn() -> anyhow::Result<SandboxBackend>,
     /// Every registered repo root and local worktree path.
     repo_roots: &'a dyn Fn() -> anyhow::Result<Vec<PathBuf>>,
     /// The control-socket directories to hide behind a tmpfs.
@@ -64,9 +68,15 @@ struct LeadHost<'a> {
     current_exe: &'a dyn Fn() -> Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SandboxBackend {
+    Bwrap,
+    Seatbelt,
+}
+
 /// What a Lead launch is for: a tab's interactive TUI, or one bounded
 /// headless turn (`lead.wake` with no tab open). Both share every mount,
-/// mask and the fail-closed bwrap; only the command, the caller id and the
+/// mask and the fail-closed platform sandbox; only the command, caller id and the
 /// process wrapper differ.
 pub(crate) enum LeadMode<'a> {
     Interactive { group: &'a str, tab: usize },
@@ -112,7 +122,7 @@ pub(crate) fn launch_spec(
 /// The launch of one headless Lead turn carrying `prompt` (the `lead.wake`
 /// envelope): the harness's headless template, rendered with the same
 /// quoting and prompt-file transport `agent_run` uses (the prompt file lives
-/// under the notes dir), under the very same bwrap plan as a tab. Keep the
+/// under the notes dir), under the very same sandbox plan as a tab. Keep the
 /// returned value alive until the process is reaped: it owns the prompt file.
 pub(crate) fn headless_spec(cfg: &Config, prompt: &str) -> anyhow::Result<LeadLaunch> {
     launch_spec_with(cfg, LeadMode::Headless { prompt }, &real_host(cfg))
@@ -128,7 +138,7 @@ fn real_host(cfg: &Config) -> LeadHost<'static> {
 /// The real host without the daemon probe (the mask set never reads it).
 fn host_paths() -> LeadHost<'static> {
     LeadHost {
-        bwrap_available: &lead_sandbox::bwrap_available,
+        sandbox_backend: &real_sandbox_backend,
         repo_roots: &registered_repo_roots,
         control_dirs: &control_dirs,
         mcp: &crate::lead::mcp::prepare,
@@ -141,6 +151,20 @@ fn host_paths() -> LeadHost<'static> {
         config_path: Config::path(),
         agent_program: &which_program,
         current_exe: &current_exe,
+    }
+}
+
+fn real_sandbox_backend() -> anyhow::Result<SandboxBackend> {
+    thegn_core::lead_sandbox::sandbox_available().map_err(anyhow::Error::msg)?;
+    if cfg!(target_os = "linux") {
+        Ok(SandboxBackend::Bwrap)
+    } else if cfg!(target_os = "macos") {
+        Ok(SandboxBackend::Seatbelt)
+    } else {
+        anyhow::bail!(
+            "the Lead sandbox is unavailable on {}",
+            std::env::consts::OS
+        )
     }
 }
 
@@ -175,10 +199,8 @@ fn launch_spec_with(
     let Some(lead) = cfg.lead.as_ref() else {
         bail!("the Lead is not configured: add a [lead] section naming an [[agents]] entry");
     };
-    // Fail closed before touching the disk: no bwrap, no Lead, no host shell.
-    if !(host.bwrap_available)() {
-        bail!(NO_BWRAP);
-    }
+    // Fail closed before touching the disk: no sandbox, no Lead, no host shell.
+    let backend = (host.sandbox_backend)()?;
     let network = lead.network;
     if network == LeadNetwork::Host {
         bail!(HOST_NETWORK_REFUSED);
@@ -290,7 +312,7 @@ fn launch_spec_with(
         .and_then(|word| (host.agent_program)(word));
     let current_exe = (host.current_exe)();
     for (what, path) in [
-        ("agent binary", program),
+        ("agent binary", program.clone()),
         ("thegn executable", current_exe.clone()),
     ] {
         let Some(path) = path else { continue };
@@ -322,8 +344,6 @@ fn launch_spec_with(
         cmd.push(' ');
         cmd.push_str(&thegn_core::util::sh_quote(arg));
     }
-    let inner = thegn_core::shellinv::exec_argv(&thegn_core::util::shell(), &cmd);
-
     let MaskSet {
         dirs: masked,
         state_dirs: state_masked,
@@ -345,8 +365,8 @@ fn launch_spec_with(
     }
     readable.extend(kept);
 
-    // The network (THE-2220, THE-3086). The bridge owns the host listeners
-    // for exactly as long as it owns the bwrap child.
+    // The network (THE-2220, THE-3086). The bridge owns the host listener for
+    // exactly as long as its sandbox child runs.
     let listener_port = match network {
         LeadNetwork::Isolated => {
             let addr = mcp.control_addr.context(
@@ -365,13 +385,18 @@ fn launch_spec_with(
     let exe = current_exe.context("resolving thegn for the Lead network bridge")?;
     let runtime_dir = lead_runtime_dir(&host.state_home)?;
     let control_addr = format!("127.0.0.1:{listener_port}");
+    let proxy_port = match backend {
+        SandboxBackend::Bwrap => 3128,
+        SandboxBackend::Seatbelt => available_loopback_port()?,
+    };
+    let proxy_url = format!("http://127.0.0.1:{proxy_port}");
     let mut set_env = [
-        ("HTTP_PROXY", "http://127.0.0.1:3128"),
-        ("HTTPS_PROXY", "http://127.0.0.1:3128"),
-        ("ALL_PROXY", "http://127.0.0.1:3128"),
-        ("http_proxy", "http://127.0.0.1:3128"),
-        ("https_proxy", "http://127.0.0.1:3128"),
-        ("all_proxy", "http://127.0.0.1:3128"),
+        ("HTTP_PROXY", proxy_url.as_str()),
+        ("HTTPS_PROXY", proxy_url.as_str()),
+        ("ALL_PROXY", proxy_url.as_str()),
+        ("http_proxy", proxy_url.as_str()),
+        ("https_proxy", proxy_url.as_str()),
+        ("all_proxy", proxy_url.as_str()),
         ("NO_PROXY", "127.0.0.1,localhost"),
         ("no_proxy", "127.0.0.1,localhost"),
     ]
@@ -388,7 +413,9 @@ fn launch_spec_with(
         readable,
         file_binds: {
             let mut binds = file_binds;
-            binds.push((runtime_dir.clone(), PathBuf::from("/run/thegn-lead")));
+            if backend == SandboxBackend::Bwrap {
+                binds.push((runtime_dir.clone(), PathBuf::from("/run/thegn-lead")));
+            }
             binds
         },
         chdir: notes.clone(),
@@ -407,49 +434,100 @@ fn launch_spec_with(
         }
         bail!("the Lead sandbox was refused: {why}");
     }
-    let relay = vec![
-        exe.to_string_lossy().into_owned(),
-        "__lead-netbridge".to_string(),
-        "--proxy-port".to_string(),
-        "3128".to_string(),
-        "--control-port".to_string(),
-        listener_port.to_string(),
-        "--dir".to_string(),
-        "/run/thegn-lead".to_string(),
-        "--".to_string(),
-    ];
-    let mut sandbox_inner = relay;
-    sandbox_inner.extend(inner);
-    let sandboxed = lead_sandbox::bwrap_argv(&plan, &sandbox_inner);
+    let argv = match backend {
+        SandboxBackend::Bwrap => {
+            let inner = thegn_core::shellinv::exec_argv(&thegn_core::util::shell(), &cmd);
+            let relay = vec![
+                exe.to_string_lossy().into_owned(),
+                "__lead-netbridge".to_string(),
+                "--proxy-port".to_string(),
+                proxy_port.to_string(),
+                "--control-port".to_string(),
+                listener_port.to_string(),
+                "--dir".to_string(),
+                "/run/thegn-lead".to_string(),
+                "--".to_string(),
+            ];
+            let mut sandbox_inner = relay;
+            sandbox_inner.extend(inner);
+            let sandboxed = lead_sandbox::bwrap_argv(&plan, &sandbox_inner);
+            let sandboxed = wrap_lead_cpu(mode, notes, sandboxed);
+            let mut argv = vec![
+                exe.to_string_lossy().into_owned(),
+                "__lead-netbridge".to_string(),
+                "--host".to_string(),
+                "--dir".to_string(),
+                runtime_dir.to_string_lossy().into_owned(),
+                "--control-target".to_string(),
+                format!("127.0.0.1:{listener_port}"),
+                "--".to_string(),
+            ];
+            argv.extend(sandboxed);
+            argv
+        }
+        SandboxBackend::Seatbelt => {
+            let program = program.context("resolving the Lead agent executable for Seatbelt")?;
+            env.push((
+                "TMPDIR".to_owned(),
+                runtime_dir.join("tmp").to_string_lossy().into_owned(),
+            ));
+            let command_text = cmd.trim_start();
+            let command_word = command_text.split_whitespace().next().unwrap_or_default();
+            let command_tail = command_text.strip_prefix(command_word).unwrap_or_default();
+            let program = std::fs::canonicalize(&program).unwrap_or(program);
+            cmd = format!(
+                "{}{}",
+                thegn_core::util::sh_quote(&program.to_string_lossy()),
+                command_tail
+            );
+            let mut inner = split_lead_argv(&cmd)
+                .context("the macOS Lead command must be a simple argv without shell operators")?;
+            inner[0] = program.to_string_lossy().into_owned();
+            let profile = lead_sandbox::seatbelt_profile(
+                &plan,
+                &lead_sandbox::LeadSeatbeltNet {
+                    proxy_port,
+                    control_port: listener_port,
+                    temp_dir: runtime_dir.join("tmp"),
+                },
+            )
+            .map_err(|error| anyhow::anyhow!("rendering the Lead Seatbelt profile: {error}"))?;
+            let mut sandboxed = vec![
+                "/usr/bin/sandbox-exec".to_owned(),
+                "-p".to_owned(),
+                profile,
+                "--".to_owned(),
+            ];
+            sandboxed.extend(inner);
+            let sandboxed = wrap_lead_cpu(mode, notes, sandboxed);
+            let mut argv = vec![
+                exe.to_string_lossy().into_owned(),
+                "__lead-netbridge".to_string(),
+                "--host".to_string(),
+                "--direct-proxy".to_string(),
+                "--proxy-port".to_string(),
+                proxy_port.to_string(),
+                "--dir".to_string(),
+                runtime_dir.to_string_lossy().into_owned(),
+            ];
+            for key in UNSET_ENV
+                .iter()
+                .map(|key| (*key).to_owned())
+                .chain(plan.unset_env.iter().cloned())
+            {
+                argv.extend(["--unset-env".to_owned(), key]);
+            }
+            argv.push("--".to_owned());
+            argv.extend(sandboxed);
+            argv
+        }
+    };
     tracing::debug!(
         target: "thegn::lead",
-        backend = "bwrap",
+        backend = ?backend,
         network = network.as_str(),
         "the Lead sandbox is ready"
     );
-    let sandboxed = match mode {
-        LeadMode::Interactive { .. } => {
-            thegn_core::sandbox_cpucap::wrap_uncontained_pane_argv(sandboxed)
-        }
-        LeadMode::Headless { .. } => thegn_core::sandbox_cpucap::wrap_background_argv_tagged(
-            sandboxed,
-            &thegn_core::sandbox_cpucap::ScopeTag {
-                kind: thegn_core::sandbox_cpucap::ScopeKind::Agent,
-                worktree: notes.to_string_lossy().into_owned(),
-            },
-        ),
-    };
-    let mut argv = vec![
-        exe.to_string_lossy().into_owned(),
-        "__lead-netbridge".to_string(),
-        "--host".to_string(),
-        "--dir".to_string(),
-        runtime_dir.to_string_lossy().into_owned(),
-        "--control-target".to_string(),
-        format!("127.0.0.1:{listener_port}"),
-        "--".to_string(),
-    ];
-    argv.extend(sandboxed);
     for key in [
         "HTTP_PROXY",
         "HTTPS_PROXY",
@@ -458,7 +536,7 @@ fn launch_spec_with(
         "https_proxy",
         "all_proxy",
     ] {
-        env.push((key.to_string(), "http://127.0.0.1:3128".to_string()));
+        env.push((key.to_string(), proxy_url.clone()));
     }
     env.push(("NO_PROXY".to_string(), "127.0.0.1,localhost".to_string()));
     env.push(("no_proxy".to_string(), "127.0.0.1,localhost".to_string()));
@@ -468,13 +546,80 @@ fn launch_spec_with(
             argv,
             cwd: Some(notes),
             env,
-            backend: "bwrap".to_string(),
+            backend: match backend {
+                SandboxBackend::Bwrap => "bwrap",
+                SandboxBackend::Seatbelt => "sandbox-exec",
+            }
+            .to_string(),
             warnings: Vec::new(),
             degraded: false,
             remote: false,
         },
         prompt_file,
     })
+}
+
+/// Split a shell-quoted command into argv without evaluating shell syntax.
+/// This accepts the quoting emitted by the Lead's command and prompt helpers,
+/// while refusing expansions and operators that would require a shell.
+fn split_lead_argv(command: &str) -> Option<Vec<String>> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Quote {
+        None,
+        Single,
+        Double,
+    }
+    let mut quote = Quote::None;
+    let mut escaped = false;
+    let mut started = false;
+    let mut word = String::new();
+    let mut argv = Vec::new();
+    for ch in command.chars() {
+        if escaped {
+            word.push(ch);
+            escaped = false;
+            started = true;
+            continue;
+        }
+        match quote {
+            Quote::Single if ch == '\'' => quote = Quote::None,
+            Quote::Single => word.push(ch),
+            Quote::Double if ch == '"' => quote = Quote::None,
+            Quote::Double if ch == '\\' => escaped = true,
+            Quote::Double if matches!(ch, '$' | '`' | '\n' | '\r') => return None,
+            Quote::Double => word.push(ch),
+            Quote::None if ch == '\'' => {
+                quote = Quote::Single;
+                started = true;
+            }
+            Quote::None if ch == '"' => {
+                quote = Quote::Double;
+                started = true;
+            }
+            Quote::None if ch == '\\' => escaped = true,
+            Quote::None if ch.is_whitespace() => {
+                if started {
+                    argv.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            Quote::None if matches!(ch, '|' | '&' | ';' | '<' | '>' | '$' | '`' | '(' | ')') => {
+                return None;
+            }
+            Quote::None if ch.is_control() => return None,
+            Quote::None => {
+                word.push(ch);
+                started = true;
+            }
+        }
+    }
+    if escaped || quote != Quote::None {
+        return None;
+    }
+    if started {
+        argv.push(word);
+    }
+    (!argv.is_empty()).then_some(argv)
 }
 
 fn lead_runtime_dir(state_home: &Path) -> anyhow::Result<PathBuf> {
@@ -497,6 +642,29 @@ fn lead_runtime_dir(state_home: &Path) -> anyhow::Result<PathBuf> {
     // Keeping it absent until then means a failed exec cannot leak a per-Lead
     // runtime directory.
     Ok(path)
+}
+
+fn available_loopback_port() -> anyhow::Result<u16> {
+    Ok(
+        std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?
+            .local_addr()?
+            .port(),
+    )
+}
+
+fn wrap_lead_cpu(mode: LeadMode<'_>, notes: &Path, argv: Vec<String>) -> Vec<String> {
+    match mode {
+        LeadMode::Interactive { .. } => {
+            thegn_core::sandbox_cpucap::wrap_uncontained_pane_argv(argv)
+        }
+        LeadMode::Headless { .. } => thegn_core::sandbox_cpucap::wrap_background_argv_tagged(
+            argv,
+            &thegn_core::sandbox_cpucap::ScopeTag {
+                kind: thegn_core::sandbox_cpucap::ScopeKind::Agent,
+                worktree: notes.to_string_lossy().into_owned(),
+            },
+        ),
+    }
 }
 
 /// The notes-dir subdirectory holding headless prompt files.
@@ -1101,6 +1269,22 @@ fn canonical_prospective(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    #[test]
+    fn seatbelt_command_parser_keeps_quoted_arguments_and_rejects_shell_syntax() {
+        assert_eq!(
+            split_lead_argv("claude --name 'hello world' --mcp-config 'a'\\''b'").unwrap(),
+            vec![
+                "claude".to_owned(),
+                "--name".to_owned(),
+                "hello world".to_owned(),
+                "--mcp-config".to_owned(),
+                "a'b".to_owned(),
+            ]
+        );
+        assert!(split_lead_argv("claude && touch marker").is_none());
+        assert!(split_lead_argv("claude $HOME").is_none());
+    }
+
     struct Fixture {
         _tmp: tempfile::TempDir,
         root: PathBuf,
@@ -1176,7 +1360,22 @@ mod tests {
         repos: Vec<PathBuf>,
         control: Vec<PathBuf>,
     ) -> anyhow::Result<LeadLaunch> {
-        let available = move || bwrap;
+        let backend = if bwrap {
+            Ok(SandboxBackend::Bwrap)
+        } else {
+            Err(NO_BWRAP.to_owned())
+        };
+        run_mode_backend(fx, mode, backend, repos, control)
+    }
+
+    fn run_mode_backend(
+        fx: &Fixture,
+        mode: LeadMode<'_>,
+        backend: Result<SandboxBackend, String>,
+        repos: Vec<PathBuf>,
+        control: Vec<PathBuf>,
+    ) -> anyhow::Result<LeadLaunch> {
+        let available = move || backend.clone().map_err(anyhow::Error::msg);
         let roots = move || -> anyhow::Result<Vec<PathBuf>> { Ok(repos.clone()) };
         let dirs = move |_: &Config| control.clone();
         let listener = fx.listener;
@@ -1195,7 +1394,7 @@ mod tests {
             &fx.cfg,
             mode,
             &LeadHost {
-                bwrap_available: &available,
+                sandbox_backend: &available,
                 repo_roots: &roots,
                 control_dirs: &dirs,
                 mcp: &mcp,
@@ -1391,6 +1590,83 @@ mod tests {
         assert!(
             !fx.root.join("notes").exists(),
             "a refused launch creates nothing"
+        );
+    }
+
+    #[test]
+    fn seatbelt_launch_uses_host_proxy_and_absolute_agent_program() {
+        let mut fx = fixture();
+        fx.program = Some(fx.root.join("bin/lead-agent"));
+        let launch = run_mode_backend(
+            &fx,
+            LeadMode::Interactive {
+                group: "lead",
+                tab: 0,
+            },
+            Ok(SandboxBackend::Seatbelt),
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let spec = launch.spec;
+        assert_eq!(spec.backend, "sandbox-exec");
+        assert!(!spec.argv.iter().any(|arg| arg == "bwrap"));
+        assert_eq!(
+            spec.argv
+                .iter()
+                .filter(|arg| *arg == "__lead-netbridge")
+                .count(),
+            1
+        );
+        assert!(spec.argv.iter().any(|arg| arg == "--direct-proxy"));
+        assert!(spec.argv.iter().any(|arg| arg == "/usr/bin/sandbox-exec"));
+        let profile = spec
+            .argv
+            .iter()
+            .find(|arg| arg.contains("(allow default)"))
+            .unwrap();
+        assert!(profile.contains("localhost:4242"));
+        assert!(!profile.contains("localhost:*"));
+        let agent = fx.program.unwrap().to_string_lossy().into_owned();
+        assert!(spec.argv.iter().any(|arg| arg == &agent));
+        let proxy = spec
+            .env
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "HTTP_PROXY")
+            .map(|(_, value)| value)
+            .unwrap();
+        assert!(proxy.starts_with("http://127.0.0.1:"));
+        for key in [
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            assert!(
+                spec.env
+                    .iter()
+                    .rev()
+                    .any(|(env_key, value)| env_key == key && value == proxy)
+            );
+        }
+        assert!(
+            spec.env
+                .iter()
+                .rev()
+                .any(|(key, value)| { key == "NO_PROXY" && value == "127.0.0.1,localhost" })
+        );
+        assert!(
+            spec.env
+                .iter()
+                .rev()
+                .any(|(key, value)| { key == "no_proxy" && value == "127.0.0.1,localhost" })
+        );
+        assert!(
+            spec.env
+                .iter()
+                .any(|(key, value)| key == "TMPDIR" && value.ends_with("/tmp"))
         );
     }
 
@@ -1899,7 +2175,7 @@ mod tests {
 
     /// The fixture's mask set, without a launch.
     fn fixture_masks(fx: &Fixture, control: Vec<PathBuf>) -> MaskSet {
-        let no = || false;
+        let no = || Err(anyhow::anyhow!(NO_BWRAP));
         let roots = || -> anyhow::Result<Vec<PathBuf>> { Ok(Vec::new()) };
         let dirs = move |_: &Config| control.clone();
         let mcp =
@@ -1910,7 +2186,7 @@ mod tests {
         let no_exe = || -> Option<PathBuf> { None };
         mask_set(
             &LeadHost {
-                bwrap_available: &no,
+                sandbox_backend: &no,
                 repo_roots: &roots,
                 control_dirs: &dirs,
                 mcp: &mcp,

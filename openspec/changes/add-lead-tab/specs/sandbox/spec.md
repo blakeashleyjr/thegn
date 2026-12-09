@@ -8,10 +8,20 @@ The Lead SHALL launch only inside a sandbox that masks the daemon socket and run
 directories. If the sandbox is unavailable the launch MUST be refused and SHALL
 NOT fall back to a host shell.
 
-#### Scenario: No bwrap
+#### Scenario: No supported platform sandbox
 
-- **WHEN** bwrap is missing
+- **WHEN** Linux bwrap or macOS `/usr/bin/sandbox-exec` is unavailable
 - **THEN** opening the Lead reports an error and starts no process
+
+#### Scenario: macOS Seatbelt masks and re-exposes paths
+
+- **WHEN** a Lead launches under macOS Seatbelt
+- **THEN** the whole host is readable and writes are denied by default
+- **AND** the masked state paths and files are denied
+- **AND** the notes dir, private harness home and readable MCP files are
+  re-exposed with their declared access
+- **AND** masked paths report permission denied rather than appearing as empty
+  directories
 
 #### Scenario: Daemon socket probe
 
@@ -20,15 +30,17 @@ NOT fall back to a host shell.
 
 ### Requirement: The admitted Lead cannot reach host-local services
 
-The Lead SHALL run in an isolated network namespace. The launch MUST forward
-only its scoped control listener through a loopback relay. Outbound HTTP and
+On Linux the Lead SHALL run in an isolated network namespace. On macOS Seatbelt
+SHALL deny network access except to the host proxy and scoped control listener
+ports. Outbound HTTP and
 HTTPS MUST use the host proxy, which resolves names on the host and refuses
 port zero and any resolved loopback, unspecified, link-local, RFC1918,
 carrier-grade NAT, or IPv6 unique-local address. It MUST dial only an address
-from the checked DNS answer set. The Lead runtime directory SHALL be mounted
-read-only at `/run/thegn-lead`; its control relay SHALL target only
-`127.0.0.1:<listener_port>`. The launch MUST refuse the legacy shared-host
-network setting.
+from the checked DNS answer set. Linux SHALL mount the Lead runtime directory
+read-only at `/run/thegn-lead` and route its control relay only to
+`127.0.0.1:<listener_port>`. macOS Seatbelt SHALL allow only the concrete
+loopback ports used by the proxy and daemon listener. The launch MUST refuse
+the legacy shared-host network setting.
 
 #### Scenario: Isolated network admits only the broker path
 
@@ -37,6 +49,15 @@ network setting.
 - **AND** allowed HTTP(S) requests pass through the host's restricted proxy
 - **AND** the scoped Lead listener remains reachable through its relay
 - **AND** other host-local services are unreachable
+
+#### Scenario: macOS Seatbelt admits only proxy and control ports
+
+- **WHEN** a macOS Lead is admitted with the isolated network policy
+- **THEN** outbound network access is denied except to the host proxy and the
+  daemon's `127.0.0.1:<listener_port>` listener
+- **AND** the host proxy remains alive only while the Lead process runs
+- **AND** a second local process may use that proxy for the same checked public
+  egress
 
 #### Scenario: Proxy DNS answers include a restricted address
 

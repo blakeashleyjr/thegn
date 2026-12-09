@@ -86,7 +86,7 @@ fn plan_with_facts(
 ) -> JumpPlan {
     if !super::enabled(cfg)
         || (!facts.dev_channel && !facts.file_preview)
-        || !facts.bwrap
+        || !facts.sandbox_available
     {
         return JumpPlan::Disabled;
     }
@@ -222,7 +222,7 @@ mod tests {
     fn ready_facts() -> super::super::setup::Facts {
         super::super::setup::Facts {
             dev_channel: true,
-            bwrap: true,
+            sandbox_available: true,
             logged_in: true,
             listener_up: true,
             ..Default::default()
@@ -295,7 +295,7 @@ mod tests {
             file_agent: Some("claude".into()),
             file_host_network: false,
             daemon_enabled: true,
-            bwrap: true,
+            sandbox_available: true,
             listener_up: false,
             logged_in: true,
             mcp_servers: vec![],
@@ -324,7 +324,7 @@ mod tests {
             file_agent: Some("claude".into()),
             file_host_network: false,
             daemon_enabled: true,
-            bwrap: true,
+            sandbox_available: true,
             listener_up: false,
             logged_in: true,
             mcp_servers: vec![],

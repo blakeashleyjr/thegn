@@ -408,7 +408,8 @@ repo-root `.thegn.toml` overrides settings for that repo.
 
 ## The Lead's sandbox
 
-The Lead (`[lead]`, experimental) runs its agent under bubblewrap. Its
+The Lead (`[lead]`, experimental) runs its agent under bubblewrap on Linux and
+Seatbelt (`/usr/bin/sandbox-exec`) on macOS. Its
 `[sandbox]` settings do not apply. It always uses this fixed layout:
 
 - **Read-only:** the whole host filesystem, including every repo and worktree.
@@ -432,7 +433,8 @@ The Lead (`[lead]`, experimental) runs its agent under bubblewrap. Its
   are the only Lead-owned paths re-exposed inside these masks.
 - **thegn's state is hidden:** `$XDG_STATE_HOME/thegn`, `$XDG_DATA_HOME/thegn`,
   `$XDG_CACHE_HOME/thegn`, thegn's home (`~/.thegn` or `$THEGN_DIR`) and the
-  legacy pre-rename dirs are replaced with empty dirs. That covers the
+  legacy pre-rename dirs are hidden. Linux replaces them with empty dirs;
+  Seatbelt returns permission denied for masked paths. That covers the
   database, logs, scrollback, gate target dirs, provider ssh keys and other
   workers' transcripts. Registered repos beneath them come back read-only.
   The agent homes `~/.claude`, `~/.codex` and `~/.pi` are hidden the same way,
@@ -455,6 +457,14 @@ The Lead (`[lead]`, experimental) runs its agent under bubblewrap. Its
   Host loopback services and abstract unix sockets, including X11, are not
   reachable. A scoped control bridge connects the Lead's loopback control
   address to the daemon listener. DNS resolution happens on the host.
+- On macOS, Seatbelt allows the Lead to reach only the host proxy port and the
+  daemon's Lead control listener. The proxy is bound to loopback for the Lead
+  tab's lifetime and applies the same public-address checks as Linux. Another
+  local process can connect to that proxy while it is open; it receives only
+  the same public-only egress available to that process already.
+- Seatbelt uses `(allow default)` to support agent harnesses and macOS system
+  services. The Lead can therefore access the logged-in user's keychain. This
+  is an owner decision for the macOS implementation.
 - **Network (`[lead] network = "host"`):** this legacy value is refused. It
   would let the Lead reach every loopback service and abstract unix socket,
   including an X11 display. Set `network = "isolated"`.

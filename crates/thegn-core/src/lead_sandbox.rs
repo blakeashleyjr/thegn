@@ -1,7 +1,8 @@
-//! The Lead sandbox policy (THE-2171, THE-2187): the Lead agent runs under
-//! bwrap with the whole host read-only, its notes dir and harness state as the
-//! only writable paths, and the daemon socket and run dirs masked so it cannot
-//! reach the implicit-admin unix socket. No bwrap means no Lead (fail closed):
+//! The Lead sandbox policy (THE-2171, THE-2187): Linux runs the Lead agent
+//! under bwrap and macOS under Seatbelt, with the whole host read-only, notes
+//! dir and harness state as the only writable paths, and daemon socket and run
+//! dirs masked so it cannot reach the implicit-admin unix socket. No supported
+//! sandbox means no Lead (fail closed):
 //! the host launcher never falls back to a host shell.
 //!
 //! b155 (THE-2221): thegn's own state, data and cache dirs and every agent
@@ -9,15 +10,143 @@
 //! Lead's private harness home are re-exposed beneath them (writable), plus
 //! the MCP plan's files (read-only). The Lead reads thegn state through its
 //! tools, never from disk. The isolated network's socket directory is bound
-//! read-only at `/run/thegn-lead`.
+//! read-only at `/run/thegn-lead` on Linux.
 //!
-//! Everything here is pure and platform-neutral; the host side
-//! (`thegn-host` `lead::launch`) resolves the paths and probes bwrap.
+//! The mount plan and Seatbelt renderer are pure and platform-neutral; the
+//! host side (`thegn-host` `lead::launch`) resolves paths and probes the
+//! platform sandbox.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use crate::migrate_brand::{LEGACY_DIR_NAME, LEGACY_HOME_DIR_NAME};
+use crate::seatbelt_sbpl::{Action, Filter, IpHost, Op, Profile, Rule, SbplError, render};
+
+/// Concrete loopback ports and private temporary directory for one Seatbelt
+/// Lead launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeadSeatbeltNet {
+    /// The host proxy's loopback TCP port.
+    pub proxy_port: u16,
+    /// The daemon's Lead control listener port.
+    pub control_port: u16,
+    /// Private per-Lead temp directory exported as `TMPDIR`.
+    pub temp_dir: PathBuf,
+}
+
+/// Render the macOS Lead policy. Rule order is significant: later path grants
+/// re-expose approved files and writable directories after the masks.
+pub fn seatbelt_profile(plan: &LeadMountPlan, net: &LeadSeatbeltNet) -> Result<String, SbplError> {
+    if net.proxy_port == 0 || net.control_port == 0 {
+        return Err(SbplError::BadLiteral("localhost:0".to_owned()));
+    }
+    if !net.temp_dir.is_absolute() || net.temp_dir == Path::new("/") {
+        return Err(SbplError::BadLiteral(net.temp_dir.display().to_string()));
+    }
+    let canonical_paths = |paths: &[PathBuf]| {
+        paths
+            .iter()
+            .flat_map(|path| [Some(path.clone()), path.canonicalize().ok()])
+            .flatten()
+            .collect::<Vec<_>>()
+    };
+    let literals = |paths: &[PathBuf]| -> Result<Vec<Filter>, SbplError> {
+        canonical_paths(paths)
+            .iter()
+            .map(|path| {
+                path.to_str()
+                    .map(|path| Filter::Literal(path.to_owned()))
+                    .ok_or_else(|| SbplError::NotUtf8(path.display().to_string()))
+            })
+            .collect()
+    };
+    let subpaths = |paths: &[PathBuf]| -> Result<Vec<Filter>, SbplError> {
+        canonical_paths(paths)
+            .iter()
+            .map(|path| {
+                path.to_str()
+                    .map(|path| Filter::Subpath(path.to_owned()))
+                    .ok_or_else(|| SbplError::NotUtf8(path.display().to_string()))
+            })
+            .collect()
+    };
+    let mut profile = Profile {
+        deny_default: false,
+        tag: None,
+        params: Vec::new(),
+        rules: Vec::new(),
+    };
+    let mut push = |action, ops, filters| {
+        profile.rules.push(Rule {
+            action,
+            ops,
+            filters,
+            tagged: false,
+        });
+    };
+    push(Action::Allow, vec![Op::Default], Vec::new());
+    push(Action::Deny, vec![Op::FileWriteAll], Vec::new());
+    let masks: Vec<PathBuf> = plan
+        .masked
+        .iter()
+        .chain(&plan.state_masked)
+        .cloned()
+        .collect();
+    push(
+        Action::Deny,
+        vec![Op::FileReadAll, Op::FileWriteAll],
+        subpaths(&masks)?,
+    );
+    push(
+        Action::Deny,
+        vec![Op::FileReadAll, Op::FileWriteAll],
+        literals(&plan.masked_files)?,
+    );
+    let mut readable = plan.readable.clone();
+    readable.extend(
+        plan.file_binds
+            .iter()
+            .map(|(_, destination)| destination.clone()),
+    );
+    push(Action::Allow, vec![Op::FileReadAll], literals(&readable)?);
+    push(
+        Action::Allow,
+        vec![Op::FileReadAll, Op::FileWriteAll],
+        subpaths(&plan.writable)?,
+    );
+    push(
+        Action::Allow,
+        vec![Op::FileWriteAll],
+        ["/dev/null", "/dev/zero", "/dev/tty", "/dev/fd"]
+            .into_iter()
+            .map(|path| Filter::Subpath(path.to_owned()))
+            .collect(),
+    );
+    push(
+        Action::Allow,
+        vec![Op::FileReadAll, Op::FileWriteAll],
+        subpaths(std::slice::from_ref(&net.temp_dir))?,
+    );
+    push(Action::Deny, vec![Op::NetworkAll], Vec::new());
+    for port in [net.proxy_port, net.control_port] {
+        push(
+            Action::Allow,
+            vec![Op::NetworkOutbound],
+            vec![Filter::RemoteIp(IpHost::Localhost(port))],
+        );
+    }
+    push(
+        Action::Deny,
+        vec![Op::MachLookup],
+        vec![Filter::GlobalName("com.apple.dnssd.service".to_owned())],
+    );
+    push(
+        Action::Deny,
+        vec![Op::NetworkOutbound],
+        vec![Filter::Literal("/private/var/run/mDNSResponder".to_owned())],
+    );
+    render(&profile)
+}
 
 /// The bind layout for one Lead tab.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -446,12 +575,119 @@ pub fn bwrap_available() -> bool {
         ) == crate::placement::RuntimeProbe::Present
 }
 
+/// Whether this host has the supported Lead sandbox backend. Linux keeps the
+/// existing bwrap probe; macOS checks only the system Seatbelt executable.
+pub fn sandbox_available() -> Result<(), String> {
+    sandbox_available_for(
+        std::env::consts::OS,
+        bwrap_available(),
+        seatbelt_available(),
+    )
+}
+
+fn sandbox_available_for(os: &str, bwrap: bool, seatbelt: bool) -> Result<(), String> {
+    match os {
+        "linux" => bwrap
+            .then_some(())
+            .ok_or_else(|| "the Lead needs bwrap (Linux); not available here".to_owned()),
+        "macos" => seatbelt.then_some(()).ok_or_else(|| {
+            "the Lead needs /usr/bin/sandbox-exec (macOS); not available here".to_owned()
+        }),
+        platform => Err(format!("the Lead sandbox is unavailable on {platform}")),
+    }
+}
+
+/// Probe the fixed system path; never search `PATH` for Seatbelt.
+pub fn seatbelt_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        return std::fs::metadata("/usr/bin/sandbox-exec").is_ok_and(|metadata| {
+            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn seatbelt_profile_masks_then_reexposes_paths_and_limits_network() {
+        let plan = LeadMountPlan {
+            masked: vec![p("/var/run")],
+            state_masked: vec![p("/home/u/.local/state/thegn")],
+            masked_files: vec![p("/home/u/.claude.json")],
+            readable: vec![p("/home/u/.local/state/thegn/token.json")],
+            writable: vec![
+                p("/home/u/.local/state/thegn/lead"),
+                p("/home/u/.local/state/thegn/lead-harness/claude"),
+            ],
+            chdir: p("/home/u/.local/state/thegn/lead"),
+            ..LeadMountPlan::default()
+        };
+        let profile = seatbelt_profile(
+            &plan,
+            &LeadSeatbeltNet {
+                proxy_port: 4567,
+                control_port: 4568,
+                temp_dir: p("/private/var/tmp/lead-tmp"),
+            },
+        )
+        .unwrap();
+        crate::seatbelt_sbpl_lint::lint(&profile).unwrap();
+        let base = profile.find("(allow default)").unwrap();
+        let mask = profile
+            .find("(deny file-read* file-write*\n    (subpath \"/home/u/.local/state/thegn\")")
+            .unwrap();
+        let masked_file = profile
+            .find("(deny file-read* file-write*\n    (literal \"/home/u/.claude.json\")")
+            .unwrap();
+        let readable = profile
+            .find("(allow file-read*\n    (literal \"/home/u/.local/state/thegn/token.json\")")
+            .unwrap();
+        let writable = profile
+            .find(
+                "(allow file-read* file-write*\n    (subpath \"/home/u/.local/state/thegn/lead\")",
+            )
+            .unwrap();
+        assert!(base < mask && mask < masked_file && masked_file < readable && readable < writable);
+        let canonical_run = p("/var/run").canonicalize().unwrap();
+        assert!(profile.contains(canonical_run.to_str().unwrap()));
+        assert!(profile.contains("localhost:4567"));
+        assert!(profile.contains("localhost:4568"));
+        assert!(!profile.contains("localhost:*"));
+        assert!(
+            profile.contains("(deny mach-lookup\n    (global-name \"com.apple.dnssd.service\")")
+        );
+        assert!(profile.contains("/private/var/run/mDNSResponder"));
+    }
+
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
+    }
+
+    #[test]
+    fn platform_probe_selects_bwrap_or_fixed_seatbelt_path() {
+        assert!(sandbox_available_for("linux", true, false).is_ok());
+        assert!(
+            sandbox_available_for("linux", false, true)
+                .unwrap_err()
+                .contains("bwrap")
+        );
+        assert!(sandbox_available_for("macos", false, true).is_ok());
+        let missing = sandbox_available_for("macos", true, false).unwrap_err();
+        assert!(missing.contains("sandbox-exec"));
+        assert!(!missing.contains("bwrap") && !missing.contains("pasta"));
+        assert!(
+            sandbox_available_for("freebsd", true, true)
+                .unwrap_err()
+                .contains("freebsd")
+        );
     }
 
     fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {

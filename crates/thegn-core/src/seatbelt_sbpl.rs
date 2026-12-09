@@ -9,6 +9,7 @@ use std::path::PathBuf;
 /// SBPL operations this writer recognizes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Op {
+    Default,
     FileReadAll,
     FileReadData,
     FileReadMetadata,
@@ -28,6 +29,7 @@ pub enum Op {
     IokitOpen,
     IokitGetProperties,
     NetworkOutbound,
+    NetworkAll,
     NetworkInbound,
     NetworkBind,
     SystemSocket,
@@ -39,6 +41,7 @@ impl Op {
     /// The SBPL spelling of this operation.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Default => "default",
             Self::FileReadAll => "file-read*",
             Self::FileReadData => "file-read-data",
             Self::FileReadMetadata => "file-read-metadata",
@@ -58,6 +61,7 @@ impl Op {
             Self::IokitOpen => "iokit-open",
             Self::IokitGetProperties => "iokit-get-properties",
             Self::NetworkOutbound => "network-outbound",
+            Self::NetworkAll => "network*",
             Self::NetworkInbound => "network-inbound",
             Self::NetworkBind => "network-bind",
             Self::SystemSocket => "system-socket",
@@ -67,7 +71,8 @@ impl Op {
     }
 
     /// Every operation accepted by the writer.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 26] = [
+        Self::Default,
         Self::FileReadAll,
         Self::FileReadData,
         Self::FileReadMetadata,
@@ -87,6 +92,7 @@ impl Op {
         Self::IokitOpen,
         Self::IokitGetProperties,
         Self::NetworkOutbound,
+        Self::NetworkAll,
         Self::NetworkInbound,
         Self::NetworkBind,
         Self::SystemSocket,
