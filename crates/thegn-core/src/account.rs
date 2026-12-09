@@ -499,7 +499,7 @@ pub fn home_component(name: &str) -> String {
     let prefix = if slug.is_empty() { "acct" } else { &slug };
     let prefix = &prefix[..prefix.len().min(40)];
     let digest = Sha256::digest(name.as_bytes());
-    let hex = format!("{digest:x}");
+    let hex = format!("{digest_hex}", digest_hex = crate::util::hex_lower(digest));
     format!("{prefix}_{}", &hex[..16])
 }
 

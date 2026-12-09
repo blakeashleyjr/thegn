@@ -902,7 +902,10 @@ fn seed_mq_commands(
 }
 
 fn hash(bytes: &[u8]) -> String {
-    format!("sha256:{:x}", Sha256::digest(bytes))
+    format!(
+        "sha256:{}",
+        thegn_core::util::hex_lower(Sha256::digest(bytes))
+    )
 }
 
 fn render_managed_legacy(body: &str) -> String {

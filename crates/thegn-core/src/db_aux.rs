@@ -218,10 +218,9 @@ fn mint_claim_token() -> String {
         .map_or(0, |duration| duration.as_nanos());
     let first = state.hash_one((std::process::id(), nanos, counter));
     let second = state.hash_one((counter, nanos, std::process::id()));
-    format!(
-        "{:x}",
-        Sha256::digest(format!("{first}:{second}:{nanos}:{counter}").as_bytes())
-    )
+    crate::util::hex_lower(Sha256::digest(
+        format!("{first}:{second}:{nanos}:{counter}").as_bytes(),
+    ))
 }
 
 fn valid_claim_text(value: &str, max: usize) -> bool {

@@ -1044,7 +1044,7 @@ fn sha256_file(mut file: std::fs::File) -> Result<String> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(thegn_core::util::hex_lower(hasher.finalize()))
 }
 
 fn verify_staged_binary(staging: &Path, bin_rel: &Path) -> Result<StagedBinary> {
@@ -1594,7 +1594,7 @@ fn download_to(url: &str, dir: &Path, expected_digest: &str) -> Result<NamedTemp
         file.write_all(&buffer[..count])
             .context("write release temporary file")?;
     }
-    let actual = format!("{:x}", hasher.finalize());
+    let actual = thegn_core::util::hex_lower(hasher.finalize());
     anyhow::ensure!(actual == expected_digest, "SHA-256 mismatch for {url}");
     file.as_file_mut()
         .sync_all()
@@ -3224,7 +3224,10 @@ mod tests {
         let staged =
             verify_staged_binary(staging.path(), Path::new("node_modules/.bin/x")).unwrap();
         assert_eq!(staged.target_rel, Path::new("node_modules/pkg/cli.js"));
-        assert_eq!(staged.sha256, format!("{:x}", Sha256::digest(b"#!cli")));
+        assert_eq!(
+            staged.sha256,
+            thegn_core::util::hex_lower(Sha256::digest(b"#!cli"))
+        );
     }
 
     #[test]
@@ -3284,14 +3287,14 @@ mod tests {
         assert_eq!(promoted["version"], "1.2.3");
         assert_eq!(
             promoted["binary_sha256"],
-            format!("{:x}", Sha256::digest(b"new"))
+            thegn_core::util::hex_lower(Sha256::digest(b"new"))
         );
         assert_eq!(promoted["binary"], "bin/x");
         assert_eq!(promoted["binary_target"], "bin/x");
         assert_eq!(promoted["lockfiles"][0]["path"], ".crates2.json");
         assert_eq!(
             promoted["lockfiles"][0]["sha256"],
-            format!("{:x}", Sha256::digest(b"{}"))
+            thegn_core::util::hex_lower(Sha256::digest(b"{}"))
         );
         assert_eq!(promoted["containment"], "bwrap");
         assert!(promoted["installed_at_ms"].as_u64().is_some());
