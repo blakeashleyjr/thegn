@@ -368,27 +368,11 @@ fn compose_policy_miss_halts_before_auto_chain_host_entry() {
     let fake_bin = fake_root.path().join("bin");
     std::fs::create_dir_all(&fake_bin).unwrap();
     // A fake `docker` whose `version` succeeds: an OCI backend that resolves
-    // (smol, used here before, is reserved and never a candidate).
+    // (smol, used here before, is reserved and never a candidate). Use a system
+    // executable so this probe doesn't depend on macOS scanning a fresh script
+    // under load.
     let fake_docker = fake_bin.join("docker");
-    std::fs::write(&fake_docker, "#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    // Pre-warm the shim. A freshly written executable's first exec can stall
-    // for seconds under load (macOS scans new binaries), and the liveness
-    // probe that resolves this backend is bounded at ~5s: a cold first exec
-    // would time out, the fake runtime would not be seen, and the launch would
-    // fall to the host floor. Run it once here with no deadline so the probe
-    // under test hits a warm binary.
-    assert!(
-        std::process::Command::new(&fake_docker)
-            .arg("version")
-            .status()
-            .expect("pre-warm the fake docker shim")
-            .success()
-    );
+    std::os::unix::fs::symlink("/usr/bin/true", &fake_docker).unwrap();
     let path = format!("{}:/usr/bin:/bin", fake_bin.display());
     let _state = crate::testenv::IsolatedState::with_env(&[("PATH", &path)]);
     let mut cfg = Config::default();
