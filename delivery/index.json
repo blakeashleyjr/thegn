@@ -1968,6 +1968,18 @@
       "delivered_at": "2026-11-25"
     },
     {
+      "change": "lead-macos-keychain-control",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3090",
+          "project": "Sandbox & Remote 05: macOS"
+        }
+      ],
+      "summary": "Configure Lead login-keychain access, preserve opt-outs through Seatbelt grants, and report the setting in doctor."
+    },
+    {
       "change": "make-sidebar-mode-visible",
       "lifecycle": "archived",
       "archive_path": "openspec/changes/archive/2026-10-22-make-sidebar-mode-visible/",

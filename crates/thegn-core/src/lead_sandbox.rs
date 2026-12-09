@@ -106,9 +106,20 @@ pub fn seatbelt_profile(
     };
     push(Action::Allow, vec![Op::Default], Vec::new());
     push(Action::Deny, vec![Op::FileWriteAll], Vec::new());
+    let is_keychain = |path: &&PathBuf| path.ends_with("Library/Keychains");
+    let keychain_masks = if deny_login_keychain {
+        plan.masked
+            .iter()
+            .filter(is_keychain)
+            .cloned()
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let masks: Vec<PathBuf> = plan
         .masked
         .iter()
+        .filter(|path| !deny_login_keychain || !path.ends_with("Library/Keychains"))
         .chain(&plan.state_masked)
         .cloned()
         .collect();
@@ -179,6 +190,13 @@ pub fn seatbelt_profile(
             Action::Allow,
             vec![Op::NetworkOutbound],
             vec![Filter::RemoteIp(IpHost::Localhost(port))],
+        );
+    }
+    if !keychain_masks.is_empty() {
+        push(
+            Action::Deny,
+            vec![Op::FileReadAll, Op::FileWriteAll],
+            subpaths(&keychain_masks)?,
         );
     }
     push(
@@ -664,10 +682,14 @@ mod tests {
             writable: vec![
                 p("/home/u/.local/state/thegn/lead"),
                 p("/home/u/.local/state/thegn/lead-harness/claude"),
+                p("/fixture/canonical-keychains/subdir"),
             ],
             chdir: p("/home/u/.local/state/thegn/lead"),
             ..LeadMountPlan::default()
         };
+        // Validation sees the lexical mask and canonical writable path as
+        // disjoint; Seatbelt must still deny both aliases after that grant.
+        assert!(validate_in(&plan, &[], Some(Path::new("/home/u"))).is_ok());
         let temp_path = p("/private/var/tmp/lead-tmp");
         let mut path_aliases: Vec<(PathBuf, PathBuf)> = plan
             .masked
@@ -690,6 +712,10 @@ mod tests {
             .unwrap();
         alias_mask.1 = p("/fixture/canonical-mask");
         path_aliases.push((p("/fixture/config-link"), p("/fixture/secret-canonical")));
+        path_aliases.push((
+            p("/home/u/Library/Keychains"),
+            p("/fixture/canonical-keychains"),
+        ));
         let profile = seatbelt_profile(
             &plan,
             &LeadSeatbeltNet {
@@ -725,6 +751,11 @@ mod tests {
             )
             .unwrap();
         assert!(base < mask && mask < masked_file && masked_file < readable && readable < writable);
+        let keychain_deny = profile
+            .find("(deny file-read* file-write*\n    (subpath \"/home/u/Library/Keychains\")")
+            .unwrap();
+        assert!(writable < keychain_deny, "{profile}");
+        assert!(profile.contains("(subpath \"/fixture/canonical-keychains\")"));
         assert!(mask < state_mask && state_mask < masked_file);
         let canonical_run = p("/var/run").canonicalize().unwrap();
         assert!(profile.contains(canonical_run.to_str().unwrap()));

@@ -433,10 +433,11 @@ fn launch_spec_with(
         writable,
         masked: {
             let mut masked = masked;
-            if backend == SandboxBackend::Seatbelt && !lead.macos_keychain {
-                if let Some(home) = &host.home {
-                    masked.push(home.join("Library/Keychains"));
-                }
+            if backend == SandboxBackend::Seatbelt
+                && !lead.macos_keychain
+                && let Some(home) = &host.home
+            {
+                masked.push(home.join("Library/Keychains"));
             }
             masked
         },
@@ -1680,6 +1681,36 @@ mod tests {
             !fx.root.join("notes").exists(),
             "a refused launch creates nothing"
         );
+    }
+
+    #[test]
+    fn seatbelt_launch_default_omits_keychain_specific_denies() {
+        let mut fx = fixture();
+        let program = fx.root.join("lead-agent");
+        std::fs::write(&program, "fixture executable").unwrap();
+        fx.program = Some(program);
+
+        let launch = run_mode_backend(
+            &fx,
+            LeadMode::Interactive {
+                group: "lead",
+                tab: 0,
+            },
+            Ok(SandboxBackend::Seatbelt),
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let profile = launch
+            .spec
+            .argv
+            .iter()
+            .find(|arg| arg.contains("(allow default"))
+            .unwrap();
+
+        assert!(!profile.contains("com.apple.SecurityServer"));
+        assert!(!profile.contains("com.apple.securityd"));
+        assert!(!profile.contains("Library/Keychains"));
     }
 
     #[test]
