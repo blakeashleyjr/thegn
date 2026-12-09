@@ -5814,7 +5814,7 @@ fn auto_provision_sandbox(
 /// Prefers the resident bridge; otherwise runs the clone over the provider API
 /// exec (the same channel provisioning uses), never the vendor CLI (THE-2014).
 /// When neither channel is available the open fails with
-/// [`no_exec_channel_message`](crate::provider_git::no_exec_channel_message)
+/// `no_exec_channel_message`
 /// instead of continuing onto an empty sandbox. A clone that runs and fails
 /// warns and leaves the env as-is.
 // off-loop by contract: runs inside launch_spec_with_key, which is documented
