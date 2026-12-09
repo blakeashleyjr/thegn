@@ -12,11 +12,11 @@
 //! and as the fallback when no worker thread can be spawned.
 //!
 //! A row says where the line came from. Every result carries the worktree ·
-//! tab · program label of the pane whose scrollback holds that line
-//! (`search_sources::build_search_sources`), the capture age the history ring
-//! stamped on it (`now`, `5m`, `3h`), and — for the selected row — the lines
-//! around it in the preview strip. History search is retrospective ("where did
-//! I see that?"), so a bare line is not an answer.
+//! tab · program label of the pane whose rendered history holds that line
+//! (`search_sources::build_search_sources`), its capture age when available
+//! (`now`, `5m`, `3h`), and — for the selected row — the lines around it in the
+//! preview strip. History search is retrospective ("where did I see that?"),
+//! so a bare line is not an answer.
 //!
 //! Layout (approximate, actual size adapts to the screen):
 //!
