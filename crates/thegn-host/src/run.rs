@@ -2686,6 +2686,12 @@ pub(crate) fn handle_worktree_tab_key(
     true
 }
 
+/// The host loop and isolated contention fixture share the hydration result
+/// acceptance rule so stale completions cannot replace the visible model.
+pub(crate) const fn hydration_generation_is_current(generation: u64, current: u64) -> bool {
+    generation == current
+}
+
 /// Switch the active workspace to `target` (optionally landing on the named
 /// group), keeping the outgoing workspace's panes alive in `pool`.
 ///
@@ -13436,7 +13442,7 @@ async fn event_loop<T: Terminal>(
                 &mut pending_adopts,
                 &mut pending_editor_opens,
             );
-            if generation != hydration_gen {
+            if !hydration_generation_is_current(generation, hydration_gen) {
                 continue;
             }
             if next_model.panel.reconcile_pending_reads(&model.panel) {

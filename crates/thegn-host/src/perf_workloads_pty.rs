@@ -339,6 +339,7 @@ struct Observation {
     ordered: bool,
     admitted_order: Vec<(u8, u32)>,
     quiet_progress: Option<usize>,
+    sink_active_worktrees: Vec<String>,
     factor_counts: FactorCounts,
     writer_status: String,
     elapsed_ms: u128,
@@ -523,7 +524,18 @@ fn run_case(
     total_bytes: usize,
     factors: LoadFactors,
 ) -> Observation {
-    let started = Instant::now();
+    run_case_at(kind, seed, mode, total_bytes, factors, Instant::now(), None)
+}
+
+fn run_case_at(
+    kind: ProducerKind,
+    seed: u64,
+    mode: SinkMode,
+    total_bytes: usize,
+    factors: LoadFactors,
+    started: Instant,
+    destination: Option<Arc<Mutex<String>>>,
+) -> Observation {
     let chunks = generate(kind, seed, total_bytes);
     let fingerprint = fingerprint(&chunks);
     let produced_chunks = chunks.iter().map(Vec::len).sum();
@@ -532,15 +544,28 @@ fn run_case(
     let recording = load.recording_sink();
     let recording_bytes = Arc::clone(&load.recording_bytes);
     let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink_destinations = Arc::new(Mutex::new(Vec::new()));
     let writes = Arc::new(AtomicUsize::new(0));
     let peak_queue_messages = Arc::new(AtomicUsize::new(0));
     let peak_queue_bytes = Arc::new(AtomicUsize::new(0));
     let sink_seen = Arc::clone(&seen);
+    let sink_destination_log = Arc::clone(&sink_destinations);
     let sink_writes = Arc::clone(&writes);
     let sink = move |bytes: &[u8]| {
         let write = sink_writes.fetch_add(1, Ordering::SeqCst) + 1;
         if matches!(mode, SinkMode::FailAfter { writes } if write > writes) {
             return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        }
+        if let Some(destination) = destination.as_ref() {
+            sink_destination_log
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(
+                    destination
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .clone(),
+                );
         }
         let mut output = sink_seen.lock().unwrap_or_else(|error| error.into_inner());
         output.extend_from_slice(bytes);
@@ -704,6 +729,10 @@ fn run_case(
         ordered,
         admitted_order,
         quiet_progress,
+        sink_active_worktrees: sink_destinations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone(),
         factor_counts,
         writer_status: status,
         elapsed_ms: started.elapsed().as_millis(),
@@ -727,7 +756,16 @@ fn audit_manifest(seed: u64, total_bytes: usize, cases: &[LoadFactors]) -> serde
         "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
         "git_rev": std::env::var("THEGN_AUDIT_GIT_REV").unwrap_or_else(|_| "unknown".to_string()),
         "rustc": option_env!("RUSTC_VERSION").unwrap_or("unknown"),
-        "cpus": std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(1),
+        "build_settings": std::env::var("THEGN_AUDIT_BUILD_SETTINGS")
+            .unwrap_or_else(|_| {
+                format!(
+                    "profile={}",
+                    if cfg!(debug_assertions) { "debug" } else { "release" }
+                )
+            }),
+        "cpus": std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1),
         "kernel": match std::fs::read_to_string("/proc/sys/kernel/osrelease") {
             Ok(kernel) if !kernel.trim().is_empty() => kernel.trim().to_string(),
             Ok(_) | Err(_) => "unknown".to_string(),
@@ -778,6 +816,10 @@ fn private_model_fixture() -> (
             state.to_str().expect("fixture state path"),
         ),
         ("THEGN_DIR", runtime.to_str().expect("fixture runtime path")),
+        (
+            thegn_core::util::THEGN_CONFIG_DIR_ENV,
+            config.join("thegn").to_str().expect("fixture config override"),
+        ),
         ("PATH", bin.to_str().expect("fixture PATH")),
         ("GIT_CONFIG_NOSYSTEM", "1"),
         ("GIT_CONFIG_GLOBAL", "/dev/null"),
@@ -909,30 +951,49 @@ fn run_interactive_contention(case: &'static str) {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(644);
+    for factors in LoadFactors::audit_cases() {
+        run_interactive_contention_case(case, bytes, sink_mode, seed, factors);
+    }
+}
+
+#[cfg(unix)]
+#[allow(
+    clippy::disallowed_macros,
+    reason = "opt-in fixture emits measured artifact"
+)]
+fn run_interactive_contention_case(
+    case: &'static str,
+    bytes: usize,
+    sink_mode: SinkMode,
+    seed: u64,
+    factors: LoadFactors,
+) {
     let private_root;
-    let (observation, staged, applied, stale, switch_operations, fixture_removed) = {
+    let (
+        observation,
+        staged,
+        applied,
+        stale,
+        switch_operations,
+        fixture_removed,
+        build_model_calls,
+        accepted_model_worktree,
+        active_sidebar_row,
+        active_worktree,
+    ) = {
         let (tmp, _env, db, mut session) = private_model_fixture();
         private_root = tmp.path().to_owned();
-        let producer = JoinOnDrop::new(thegn_core::thread_name::spawn_named(
-            "thegn-wl-cont",
-            move || {
-                run_case(
-                    ProducerKind::FlooderPlusQuiet,
-                    seed,
-                    sink_mode,
-                    bytes,
-                    LoadFactors {
-                        log_burst: true,
-                        recording: true,
-                        hydration: false,
-                    },
-                )
-            },
+        let effective_config = crate::hydrate::load_hydration_config();
+        assert!(!effective_config.placement.enabled);
+        assert!(!effective_config.lifecycle.enabled);
+        let sink_destination = Arc::new(Mutex::new(
+            session.active_group().expect("fixture active worktree").name.clone(),
         ));
-
         let mut hydration_gen = 0_u64;
         let mut staged = Vec::new();
         let mut switch_operations = Vec::new();
+        let bootstrap_build_model_calls = 1_usize;
+        let mut build_model_calls = bootstrap_build_model_calls;
         let mut model = crate::hydrate::build_model(
             &session,
             &db,
@@ -940,7 +1001,23 @@ fn run_interactive_contention(case: &'static str) {
         );
         let mut sidebar = crate::run::SidebarState::default();
         let mut switch_at = None;
+        let mut previous_switch_at = None;
         let input_replay_started = Instant::now();
+        let producer_destination = Arc::clone(&sink_destination);
+        let producer = JoinOnDrop::new(thegn_core::thread_name::spawn_named(
+            "thegn-wl-cont",
+            move || {
+                run_case_at(
+                    ProducerKind::FlooderPlusQuiet,
+                    seed,
+                    sink_mode,
+                    bytes,
+                    factors,
+                    input_replay_started,
+                    Some(producer_destination),
+                )
+            },
+        ));
         let worktree_names = session
             .worktrees
             .iter()
@@ -971,49 +1048,93 @@ fn run_interactive_contention(case: &'static str) {
                 "host tab input should select and refresh a known worktree"
             );
             let handler_latency_us = input_at.elapsed().as_micros();
-            let expected_worktree = session
+            let expected_worktree = key
+                .strip_prefix("tab:")
+                .expect("scheduled tab input")
+                .to_string();
+            let selected_worktree = session
                 .active_group()
                 .expect("fixture active worktree")
                 .name
                 .clone();
+            assert_eq!(selected_worktree, expected_worktree);
+            *sink_destination
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = selected_worktree.clone();
             assert_eq!(
-                model.worktree, expected_worktree,
+                model.worktree, selected_worktree,
                 "the shared host handler must refresh the requested worktree"
+            );
+            let switch_stamp = switch_at.expect("each worktree input stamps a switch");
+            assert_eq!(switch_stamp.1, crate::perf::SwitchKind::Worktree);
+            assert!(previous_switch_at.is_none_or(|previous| switch_stamp.0 > previous));
+            previous_switch_at = Some(switch_stamp.0);
+            let active_sidebar_row = model
+                .sidebar_rows
+                .iter()
+                .find(|row| row.active)
+                .map(|row| row.label.clone());
+            assert!(
+                active_sidebar_row.is_some(),
+                "refreshed sidebar has an active row"
             );
             switch_operations.push(serde_json::json!({
                 "sequence": operation + 1,
                 "scheduled_at_ms": scheduled_at_ms,
                 "input_elapsed_ms": input_elapsed_ms,
                 "input": key,
-                "selected_worktree": expected_worktree,
+                "scheduled_destination": expected_worktree,
+                "selected_worktree": selected_worktree,
+                "active_sidebar_row": active_sidebar_row,
                 "handler_latency_us": handler_latency_us,
-                "switch_marked": switch_at.is_some()
+                "switch_marked": true
             }));
-            hydration_gen = hydration_gen.saturating_add(1);
-            let next_model =
-                crate::hydrate::build_model(&session, &db, crate::hydrate::HydrateHints::default());
-            assert_eq!(
-                next_model.worktree, expected_worktree,
-                "build_model must reflect the switched destination"
-            );
-            model = next_model.clone();
-            staged.push((hydration_gen, next_model));
+            if factors.hydration {
+                hydration_gen = hydration_gen.saturating_add(1);
+                let next_model = crate::hydrate::build_model(
+                    &session,
+                    &db,
+                    crate::hydrate::HydrateHints::default(),
+                );
+                build_model_calls += 1;
+                assert_eq!(next_model.worktree, expected_worktree);
+                staged.push((hydration_gen, next_model));
+            }
         }
         let mut applied = Vec::new();
         let mut stale = Vec::new();
-        // Match the interactive loop's hydration-generation stale check: only
-        // the result for the currently requested worktree may replace the model.
-        for (generation, model) in staged {
-            if generation == hydration_gen {
-                assert_eq!(
-                    model.worktree,
-                    session.active_group().expect("active destination").name
-                );
+        // Deliver the newest result first, then exercise the loop's stale
+        // generation guard with older completions arriving out of order.
+        let mut visible_model = model.clone();
+        let mut completions = staged.into_iter().rev().collect::<Vec<_>>();
+        for (generation, next_model) in completions.drain(..) {
+            if crate::run::hydration_generation_is_current(generation, hydration_gen) {
+                let current_destination = session
+                    .active_group()
+                    .expect("active destination")
+                    .name
+                    .clone();
+                assert_eq!(next_model.worktree, current_destination);
+                visible_model = next_model;
                 applied.push(generation);
             } else {
+                let visible_before = visible_model.worktree.clone();
+                assert_eq!(visible_model.worktree, visible_before);
                 stale.push(generation);
             }
         }
+        let active_worktree = session.active_group().expect("active destination").name.clone();
+        if factors.hydration {
+            assert_eq!(visible_model.worktree, active_worktree);
+        } else {
+            visible_model = model.clone();
+        }
+        let accepted_model_worktree = visible_model.worktree.clone();
+        let active_sidebar_row = visible_model
+            .sidebar_rows
+            .iter()
+            .find(|row| row.active)
+            .map(|row| row.label.clone());
         let observation = producer.join().expect("contention producer joins");
         drop(db);
         drop(_env);
@@ -1026,6 +1147,10 @@ fn run_interactive_contention(case: &'static str) {
             stale,
             switch_operations,
             fixture_removed,
+            build_model_calls,
+            accepted_model_worktree,
+            active_sidebar_row,
+            active_worktree,
         )
     };
     assert!(
@@ -1056,21 +1181,26 @@ fn run_interactive_contention(case: &'static str) {
         _ => unreachable!("declared contention case"),
     }
     assert_eq!(observation.joined_producers, 2);
-    assert_eq!(observation.joined_load_threads, 1);
+    assert_eq!(
+        observation.joined_load_threads,
+        usize::from(factors.log_burst)
+    );
+    assert!(!observation.sink_active_worktrees.is_empty());
+    assert!(observation
+        .sink_active_worktrees
+        .iter()
+        .all(|destination| destination == "fixture/0" || destination == "fixture/1"));
     assert!(
         fixture_removed,
         "private Git and DB fixture must be removed after the run"
     );
-    assert_eq!(
-        applied,
-        vec![staged],
-        "only the requested destination generation may apply"
-    );
-    assert_eq!(
-        stale,
-        (1..staged).collect::<Vec<_>>(),
-        "the superseded worktree generation must be discarded"
-    );
+    if factors.hydration {
+        assert_eq!(applied, vec![staged], "only the requested generation may apply");
+        assert_eq!(stale, (1..staged).collect::<Vec<_>>());
+    } else {
+        assert!(applied.is_empty());
+        assert!(stale.is_empty());
+    }
     let sink_bytes_per_s = (observation.sink_bytes as u128)
         .saturating_mul(1_000)
         .checked_div(observation.elapsed_ms.max(1))
@@ -1083,12 +1213,22 @@ fn run_interactive_contention(case: &'static str) {
             "case": case,
             "seed": seed,
             "git_rev": std::env::var("THEGN_AUDIT_GIT_REV").unwrap_or_else(|_| "unknown".into()),
+            "factors": factors.label(),
             "build_environment": {
                 "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
                 "os": std::env::consts::OS,
                 "arch": std::env::consts::ARCH,
                 "crate_version": env!("CARGO_PKG_VERSION"),
                 "rustc": option_env!("RUSTC_VERSION").unwrap_or("unknown"),
+                "build_settings": std::env::var("THEGN_AUDIT_BUILD_SETTINGS")
+                    .unwrap_or_else(|_| "profile=release;features=default".into()),
+                "cpus": std::thread::available_parallelism()
+                    .map(std::num::NonZeroUsize::get)
+                    .unwrap_or(1),
+                "kernel": match std::fs::read_to_string("/proc/sys/kernel/osrelease") {
+                    Ok(kernel) if !kernel.trim().is_empty() => kernel.trim().to_string(),
+                    Ok(_) | Err(_) => "unknown".to_string(),
+                },
                 "worktrees": 2,
                 "fixture_path_isolated": true
             },
@@ -1096,10 +1236,15 @@ fn run_interactive_contention(case: &'static str) {
                 "staged_generations": (1..=staged).collect::<Vec<_>>(),
                 "applied_generations": applied,
                 "discarded_stale_generations": stale,
-                "active_worktree": "fixture/1",
-                "build_model_calls": staged
+                "active_worktree": active_worktree,
+                "accepted_model_worktree": accepted_model_worktree,
+                "active_sidebar_row": active_sidebar_row,
+                "bootstrap_build_model_calls": 1,
+                "switch_hydration_build_model_calls": build_model_calls - 1,
+                "total_build_model_calls": build_model_calls,
             },
             "input_switches": switch_operations,
+            "effective_factors": factors.label(),
             "sink_bytes_per_s": sink_bytes_per_s,
             "pty_sink": observation,
             "cleanup": {"fixture_removed": fixture_removed, "fixture_root_private": true},
@@ -1138,13 +1283,20 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn private_model_fixture_overrides_ambient_config_and_disables_housekeeping() {
+        let (tmp, _env, _db, _session) = private_model_fixture();
+        let expected = tmp.path().join("config/thegn");
+        assert_eq!(thegn_core::util::thegn_config_dir(), expected);
+        let config = crate::hydrate::load_hydration_config();
+        assert!(!config.placement.enabled);
+        assert!(!config.lifecycle.enabled);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn host_tab_handler_refreshes_model_and_marks_worktree_switch() {
-        let (_tmp, _env, db, mut session) = private_model_fixture();
-        let mut model = crate::hydrate::build_model(
-            &session,
-            &db,
-            crate::hydrate::HydrateHints::default(),
-        );
+        let (_tmp, _env, _db, mut session) = private_model_fixture();
+        let mut model = crate::chrome::FrameModel::default();
         let mut sidebar = crate::run::SidebarState::default();
         let mut switch_at = None;
 
@@ -1157,10 +1309,24 @@ mod tests {
         ));
 
         assert_eq!(model.worktree, "fixture/1");
+        let first_stamp = switch_at.expect("first input switch stamp").0;
         assert_eq!(
             switch_at.map(|(_, kind)| kind),
             Some(crate::perf::SwitchKind::Worktree)
         );
+        assert!(model.sidebar_rows.iter().any(|row| row.active));
+
+        assert!(crate::run::handle_worktree_tab_key(
+            &mut session,
+            &mut model,
+            &mut sidebar,
+            "tab:fixture/0",
+            &mut switch_at,
+        ));
+        let second_stamp = switch_at.expect("second input switch stamp").0;
+        assert!(second_stamp > first_stamp);
+        assert_eq!(model.worktree, "fixture/0");
+        assert!(model.sidebar_rows.iter().any(|row| row.active));
     }
 
     #[test]

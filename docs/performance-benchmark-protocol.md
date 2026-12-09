@@ -272,10 +272,23 @@ The portable source fixture's optimized smoke, stalled-sink and failing-sink
 cleanup filters are opt-in and never use a live user session or provider:
 
 ```sh
-THEGN_AUDIT_GIT_REV=<rev> cargo test -p thegn-host --release perf_workloads_pty::tests::interactive_contention_smoke -- --ignored --nocapture
-THEGN_AUDIT_GIT_REV=<rev> cargo test -p thegn-host --release perf_workloads_pty::tests::interactive_contention_stall -- --ignored --nocapture
-THEGN_AUDIT_GIT_REV=<rev> cargo test -p thegn-host --release perf_workloads_pty::tests::interactive_contention_cleanup -- --ignored --nocapture
+git_rev=$(git rev-parse HEAD)
+rustc_version=$(rustc --version)
+target=$(rustc -vV | sed -n 's/^host: //p')
+export THEGN_AUDIT_GIT_REV="$git_rev"
+export RUSTC_VERSION="$rustc_version"
+export THEGN_AUDIT_BUILD_SETTINGS="profile=release;target=$target;features=default;RUSTFLAGS=${RUSTFLAGS:-unset}"
+cargo test -p thegn-host --release perf_workloads_pty::tests::interactive_contention_smoke -- --ignored --nocapture > interactive-smoke.jsonl
+cargo test -p thegn-host --release perf_workloads_pty::tests::interactive_contention_stall -- --ignored --nocapture > interactive-stall.jsonl
+cargo test -p thegn-host --release perf_workloads_pty::tests::interactive_contention_cleanup -- --ignored --nocapture > interactive-cleanup.jsonl
 ```
+
+The fixtures print one JSON object per effective factor set. Each command saves
+stdout as the raw observation artifact; it includes the checked-out revision,
+compiler, release profile, target, `RUSTFLAGS`, OS, architecture, CPU count, and
+kernel.
+These sequential hydration samples remain historical evidence only; the new
+contention cases do not revise or replace them.
 
 These commands were not run in the implementation worktree. Coordinator-owned
 Linux and macOS runs are required before making performance or Mac claims.
