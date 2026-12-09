@@ -294,7 +294,7 @@ pub fn validate_diagnostics_with_policy(
     // failures. Preserve it here: admission and `config validate` share this
     // diagnostic path, so neither should turn a located parser error into a
     // source-free category.
-    if let Err(error) = body.parse::<toml::Value>() {
+    if let Err(error) = toml::from_str::<toml::Value>(body) {
         let location = error.span().map(|span| source_location(body, span.start));
         return vec![ValidationDiagnostic {
             severity: ValidationSeverity::Error,
@@ -476,15 +476,17 @@ fn invalid_deny_ref_patterns(cfg: &Config) -> Vec<String> {
     check("sandbox.git.deny_refs", &cfg.sandbox.git.deny_refs);
     for (name, profile) in &cfg.profiles {
         if let Some(git) = &profile.sandbox.git
-            && let Some(patterns) = &git.deny_refs {
-                check(&format!("profiles.{name}.sandbox.git.deny_refs"), patterns);
-            }
+            && let Some(patterns) = &git.deny_refs
+        {
+            check(&format!("profiles.{name}.sandbox.git.deny_refs"), patterns);
+        }
     }
     for (name, env) in &cfg.env {
         if let Some(git) = &env.sandbox.git
-            && let Some(patterns) = &git.deny_refs {
-                check(&format!("env.{name}.sandbox.git.deny_refs"), patterns);
-            }
+            && let Some(patterns) = &git.deny_refs
+        {
+            check(&format!("env.{name}.sandbox.git.deny_refs"), patterns);
+        }
     }
     invalid
 }
@@ -559,7 +561,8 @@ fn locate_compat_diagnostic(body: &str, message: String) -> String {
     let Some(parts) = diagnostic_path_parts(path) else {
         return message;
     };
-    let Some(offset) = table_span_at_path(document.as_table(), &parts).map(|span| span.start) else {
+    let Some(offset) = table_span_at_path(document.as_table(), &parts).map(|span| span.start)
+    else {
         return message;
     };
     format!("{message} ({})", source_location(body, offset))
@@ -590,7 +593,9 @@ fn diagnostic_path_parts(path: &str) -> Option<Vec<DiagnosticPathPart<'_>>> {
                     parts.push(DiagnosticPathPart::Key(&path[start..index]));
                 }
                 let close = path[index + 1..].find(']')? + index + 1;
-                parts.push(DiagnosticPathPart::Index(path[index + 1..close].parse().ok()?));
+                parts.push(DiagnosticPathPart::Index(
+                    path[index + 1..close].parse().ok()?,
+                ));
                 index = close + 1;
                 if bytes.get(index) == Some(&b'.') {
                     index += 1;
@@ -651,7 +656,9 @@ fn value_span_at_path(
         DiagnosticPathPart::Key(key) => {
             value_span_at_path(value.as_inline_table()?.get(key)?, rest)
         }
-        DiagnosticPathPart::Index(index) => value_span_at_path(value.as_array()?.get(*index)?, rest),
+        DiagnosticPathPart::Index(index) => {
+            value_span_at_path(value.as_array()?.get(*index)?, rest)
+        }
     }
 }
 
@@ -761,7 +768,7 @@ fn mount_exposure_warnings(
 
 fn validate_normalized(body: &str) -> Vec<String> {
     let mut errs = Vec::new();
-    let val: toml::Value = match body.parse() {
+    let val: toml::Value = match toml::from_str(body) {
         Ok(v) => v,
         Err(e) => return vec![format!("TOML syntax error: {e}")],
     };

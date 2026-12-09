@@ -1,4 +1,6 @@
 # Reviewed package-name baseline for Cargo.lock. Update only after reviewing new dependency names.
+# 2026-12-09 DEPS-LATEST refresh: newly resolved names from the approved latest
+# releases (tonic-prost split, psm/stacker unwind support, and transitive crates).
 addr2line
 adler2
 aead
@@ -8,6 +10,7 @@ ahash
 aho-corasick
 alacritty_terminal
 aligned-vec
+alloca
 allocator-api2
 alsa
 alsa-sys
@@ -22,6 +25,7 @@ anstyle-wincon
 anyhow
 apple-native-keyring-store
 approx
+ar_archive_writer
 arbitrary
 arc-swap
 arraydeque
@@ -105,6 +109,7 @@ convert_case
 cordyceps
 core-foundation
 core-foundation-sys
+core_detect
 coreaudio-rs
 cpal
 cpp_demangle
@@ -412,10 +417,12 @@ miow
 moka
 moxcms
 multimap
+multiversion_no_op
 n0-error
 n0-error-macros
 n0-future
 n0-watcher
+n0-dns-resolver
 ndk
 ndk-context
 ndk-sys
@@ -471,6 +478,7 @@ opaque-debug
 openssl-probe
 ordered-float
 ordered-stream
+page_size
 palette
 palette_derive
 palette_math
@@ -486,6 +494,7 @@ pest
 pest_derive
 pest_generator
 pest_meta
+pest_stack_guard
 petgraph
 pharos
 phf
@@ -518,6 +527,7 @@ pprof
 ppv-lite86
 prefix-trie
 prettyplease
+psm
 proc-macro-crate
 proc-macro-hack
 proc-macro2
@@ -548,6 +558,8 @@ ratatui-widgets
 rayon
 rayon-core
 redox_syscall
+ref-cast
+ref-cast-impl
 regex
 regex-automata
 regex-syntax
@@ -618,6 +630,8 @@ siphasher
 slab
 slug
 smallvec
+slotmap
+stacker
 socket2
 sorted-index-buffer
 spez
@@ -733,6 +747,9 @@ universal-hash
 untrusted
 uom
 url
+tonic-prost
+tonic-prost-build
+utf_types
 utf8_iter
 utf8parse
 uuid

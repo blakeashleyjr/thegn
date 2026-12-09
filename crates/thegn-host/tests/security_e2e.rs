@@ -220,12 +220,8 @@ fn required_prerequisites() -> bool {
         Placement::Local,
     )
     .is_some_and(|spec| spec.backend == Backend::Bwrap);
-    if !resolves_bwrap
-        && !thegn_core::testenv::require_or_skip("bwrap hardened pane backend resolution", false)
-    {
-        return false;
-    }
-    true
+    resolves_bwrap
+        || thegn_core::testenv::require_or_skip("bwrap hardened pane backend resolution", false)
 }
 
 struct Fixture {
@@ -370,11 +366,8 @@ fn security_e2e_secret_sentinel_catalogue_is_absent_from_diagnostic_artifacts() 
     thegn_core::log_trace::install(thegn_core::log_trace::Role::Host, &log_config);
     tracing::warn!(raw_event = %event, "security e2e diagnostic event");
     let historical_log = log_dir.join("thegn-daemon.log");
-    fs::write(
-        &historical_log,
-        format!("historical-marker-3f6\n{event}"),
-    )
-    .expect("seed raw historical log");
+    fs::write(&historical_log, format!("historical-marker-3f6\n{event}"))
+        .expect("seed raw historical log");
 
     let report = thegn_core::diagnostics::CrashReport {
         identity: thegn_core::diagnostics::Identity::default(),
@@ -414,7 +407,12 @@ fn security_e2e_secret_sentinel_catalogue_is_absent_from_diagnostic_artifacts() 
         .envs(state_env_all(state_root))
         .env("API_KEY", sentinels[0])
         .env("THEGN_LOG", "debug");
-    let captured = run_bounded(&mut bundle, captures.path(), "secret-bundle", PROCESS_TIMEOUT);
+    let captured = run_bounded(
+        &mut bundle,
+        captures.path(),
+        "secret-bundle",
+        PROCESS_TIMEOUT,
+    );
     assert!(
         captured.status.success(),
         "support bundle failed: {}",
@@ -446,7 +444,10 @@ fn security_e2e_secret_sentinel_catalogue_is_absent_from_diagnostic_artifacts() 
     assert!(bundle_text.contains("historical-marker-3f6"));
     let artifacts = [
         ("log", fs::read(log_path).expect("read diagnostic log")),
-        ("crash report", fs::read(crash_path).expect("read crash report")),
+        (
+            "crash report",
+            fs::read(crash_path).expect("read crash report"),
+        ),
         ("state DB", fs::read(database_path).expect("read state DB")),
         ("support bundle", archive),
     ];
@@ -795,11 +796,13 @@ fn assert_standard_pane_hides(rel: &str, label: &str) {
         return;
     }
     let fixture = standard_fixture_with_canaries();
-    let isolated_home = fixture.state.root().to_str().expect("isolated HOME is UTF-8");
-    let _home = thegn_core::testenv::EnvGuard::set(&[
-        ("HOME", isolated_home),
-        ("THEGN_PROFILE", "active"),
-    ]);
+    let isolated_home = fixture
+        .state
+        .root()
+        .to_str()
+        .expect("isolated HOME is UTF-8");
+    let _home =
+        thegn_core::testenv::EnvGuard::set(&[("HOME", isolated_home), ("THEGN_PROFILE", "active")]);
     let path = shell_quote(
         fixture
             .state
@@ -832,11 +835,13 @@ fn security_e2e_standard_pane_keeps_active_profile_visible() {
         return;
     }
     let fixture = standard_fixture_with_canaries();
-    let isolated_home = fixture.state.root().to_str().expect("isolated HOME is UTF-8");
-    let _home = thegn_core::testenv::EnvGuard::set(&[
-        ("HOME", isolated_home),
-        ("THEGN_PROFILE", "active"),
-    ]);
+    let isolated_home = fixture
+        .state
+        .root()
+        .to_str()
+        .expect("isolated HOME is UTF-8");
+    let _home =
+        thegn_core::testenv::EnvGuard::set(&[("HOME", isolated_home), ("THEGN_PROFILE", "active")]);
     let visible = shell_quote(
         fixture
             .state
@@ -886,7 +891,9 @@ fn security_e2e_standard_pane_keeps_active_profile_visible() {
 #[cfg(target_os = "macos")]
 #[test]
 fn security_e2e_macos_standard_pane_keeps_active_profile_and_hides_sibling() {
-    let status = Command::new("container").args(["system", "status"]).status();
+    let status = Command::new("container")
+        .args(["system", "status"])
+        .status();
     if !thegn_core::testenv::require_or_skip(
         "Apple container runtime (`container system status`)",
         status.is_ok_and(|status| status.success()),
@@ -955,10 +962,7 @@ fn security_e2e_macos_standard_pane_keeps_active_profile_and_hides_sibling() {
         profile: SandboxProfile::Hardened,
         ..Default::default()
     };
-    let location = GitLoc::from_db(
-        worktree.to_str().expect("worktree path is UTF-8"),
-        None,
-    );
+    let location = GitLoc::from_db(worktree.to_str().expect("worktree path is UTF-8"), None);
     let spec = sandbox::resolve_placed_exact(
         &config,
         &location,
@@ -1046,7 +1050,10 @@ fn security_e2e_standard_pane_hides_keychain() {
 
 #[test]
 fn security_e2e_standard_pane_hides_macos_keychain_files() {
-    assert_standard_pane_hides("Library/Keychains/login.keychain-db", "standard-macos-keychain");
+    assert_standard_pane_hides(
+        "Library/Keychains/login.keychain-db",
+        "standard-macos-keychain",
+    );
 }
 
 #[test]
@@ -1084,7 +1091,11 @@ fn security_e2e_standard_pane_blocks_writes_outside_worktree() {
         return;
     }
     let fixture = standard_fixture_with_canaries();
-    let isolated_home = fixture.state.root().to_str().expect("isolated HOME is UTF-8");
+    let isolated_home = fixture
+        .state
+        .root()
+        .to_str()
+        .expect("isolated HOME is UTF-8");
     let _home = thegn_core::testenv::EnvGuard::set(&[("HOME", isolated_home)]);
     let outside = shell_quote(
         fixture
@@ -1112,7 +1123,11 @@ fn security_e2e_standard_pane_allows_writes_inside_worktree() {
         return;
     }
     let fixture = standard_fixture_with_canaries();
-    let isolated_home = fixture.state.root().to_str().expect("isolated HOME is UTF-8");
+    let isolated_home = fixture
+        .state
+        .root()
+        .to_str()
+        .expect("isolated HOME is UTF-8");
     let _home = thegn_core::testenv::EnvGuard::set(&[("HOME", isolated_home)]);
     let probe = fixture.run_pane(
         "standard-inside-write",

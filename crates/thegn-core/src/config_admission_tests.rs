@@ -127,7 +127,7 @@ fn scanner_accepts_literal_quotes_before_multiline_terminators() {
                 crate::config_budget::scan(source.as_bytes()).is_ok(),
                 "{source:?}"
             );
-            let parsed: toml::Value = source.parse().unwrap();
+            let parsed: toml::Value = toml::from_str(source).unwrap();
             assert_eq!(parsed["x"].as_str().unwrap().len(), 5 + trailing_quotes - 3);
         }
     }
