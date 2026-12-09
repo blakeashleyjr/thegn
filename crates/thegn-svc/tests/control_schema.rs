@@ -124,6 +124,8 @@ fn wire_schema() -> serde_json::Value {
         "version": "1",
         "routes": routes,
         "types": serde_json::Value::Object(props),
+        // Apply the draft-07 transforms (e.g. tuple `prefixItems` -> `items: [...]`) so the
+        // published document is valid draft-07, as its meta-schema claims.
         "definitions": serde_json::to_value(generator.take_definitions(true)).unwrap(),
     })
 }

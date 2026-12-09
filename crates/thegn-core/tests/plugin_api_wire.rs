@@ -63,6 +63,8 @@ fn wire_schema() -> serde_json::Value {
         IoStatus,
     );
     let mut v = serde_json::json!({
+        // Apply the draft-07 transforms (e.g. tuple `prefixItems` -> `items: [...]`) so the
+        // published document is valid draft-07, as its meta-schema claims.
         "definitions": generator.take_definitions(true),
     });
     v["x-thegn-api-version"] = serde_json::Value::String(API_VERSION.to_string());

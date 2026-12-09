@@ -181,8 +181,9 @@ pub(crate) fn print_path(path: &Path) {
 
 /// Generate the schema from the type, without constructing effective configuration.
 pub(crate) fn print_schema() {
-    let mut generator = schemars::generate::SchemaSettings::draft07().into_generator();
-    let schema = generator.root_schema_for::<Config>();
+    let schema = schemars::generate::SchemaSettings::draft07()
+        .into_generator()
+        .into_root_schema_for::<Config>();
     outln!("{}", serde_json::to_string_pretty(&schema).unwrap());
 }
 

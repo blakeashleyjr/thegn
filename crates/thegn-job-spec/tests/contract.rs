@@ -286,6 +286,16 @@ fn schemas_and_a_terminal_result_are_available_without_a_daemon() {
     );
     let output = serde_json::to_value(result_schema()).unwrap();
     assert!(output["properties"]["artifacts"].is_object());
+    // Same idiom as the docs/api snapshots: THEGN_UPDATE_SNAPSHOTS=1 rewrites the published schemas;
+    // the comparison below then runs against the rewritten files on the next build.
+    if std::env::var_os("THEGN_UPDATE_SNAPSHOTS").is_some() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas");
+        for (name, schema) in [("job-v0.json", &input), ("result-v0.json", &output)] {
+            let text = serde_json::to_string_pretty(schema).unwrap() + "\n";
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        return;
+    }
     let published_job: serde_json::Value =
         serde_json::from_str(include_str!("../schemas/job-v0.json")).unwrap();
     let published_result: serde_json::Value =
