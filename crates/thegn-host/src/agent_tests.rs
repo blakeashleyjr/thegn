@@ -794,6 +794,50 @@ exec_command = ["fixture-exec", "{id}", "--"]
 }
 
 #[test]
+fn provider_isolation_floor_refusal_precedes_sync_upload_on_real_launch_route() {
+    with_temp_state("provider-sync-floor-refused", || {
+        let cfg: Config = toml::from_str(
+            r#"
+[sandbox]
+backend = "none"
+profile = "standard"
+isolation_floor = "shared-kernel"
+
+[env.provider]
+placement = "provider"
+data = "sync"
+[env.provider.provider]
+provider = "custom"
+id = "fixture"
+exec_command = ["fixture-exec", "{id}", "--"]
+"#,
+        )
+        .unwrap();
+        let worktree = "/wt/provider-sync-floor-refused";
+        let loc = GitLoc::from_db(worktree, None);
+
+        let result = prepare_sandbox_env(
+            &cfg,
+            Path::new("/repo"),
+            worktree,
+            &loc,
+            None,
+            false,
+            Some("provider"),
+        );
+
+        assert!(result.is_err(), "provider placement cannot meet the isolation floor");
+        assert!(
+            !super::provider_sync_attempts_for_test()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&worktree.to_string()),
+            "a real launch-route floor refusal must happen before provider sync"
+        );
+    });
+}
+
+#[test]
 fn provider_sync_upload_is_attempted_once_for_an_admitted_launch() {
     with_temp_state("provider-sync-admitted", || {
         let cfg: Config = toml::from_str(
