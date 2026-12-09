@@ -230,6 +230,24 @@ CPU and event-loop wakeups over a fixed window against fixed ceilings.
 - **AND** the fixed CPU and wake-rate budgets are enforced over the idle window
 - **AND** no real HOME state is read or written
 
+### Requirement: Interactive contention fixtures share the host worktree-tab handler
+
+The opt-in interactive contention fixture SHALL replay seeded synthetic worktree-tab
+inputs through the same worktree selection and tab/sidebar model-refresh handler used
+by the host's region-key path. It SHALL record scheduled and observed input times,
+handler latency, refreshed destination worktree, hydration destination generations,
+sink accounting, and fixture cleanup. The fixture SHALL identify that it does not
+run the complete event loop, native PTY children, compositor, or physical terminal.
+
+#### Scenario: A seeded worktree input is replayed during output contention
+
+- **WHEN** the interactive contention fixture replays a known `tab:<name>` input
+- **THEN** the shared host handler selects that worktree and refreshes the host model
+- **AND** the subsequent hydration result names the selected worktree
+- **AND** the raw observation records input timing and the applied or discarded
+  hydration generation
+- **AND** repeating the same seed produces the same logical producer and input plan
+
 ### Requirement: Idle client budgets are gated by the default idle bench
 
 The default idle bench SHALL sample a settled client for at least one minute

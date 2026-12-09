@@ -933,6 +933,13 @@ fn run_interactive_contention(case: &'static str) {
         let mut hydration_gen = 0_u64;
         let mut staged = Vec::new();
         let mut switch_operations = Vec::new();
+        let mut model = crate::hydrate::build_model(
+            &session,
+            &db,
+            crate::hydrate::HydrateHints::default(),
+        );
+        let mut sidebar = crate::run::SidebarState::default();
+        let mut switch_at = None;
         let input_replay_started = Instant::now();
         let worktree_names = session
             .worktrees
@@ -954,31 +961,43 @@ fn run_interactive_contention(case: &'static str) {
             );
             let input_at = Instant::now();
             assert!(
-                crate::run::activate_worktree_tab_key(&mut session, &key),
-                "host tab input should select a known worktree"
+                crate::run::handle_worktree_tab_key(
+                    &mut session,
+                    &mut model,
+                    &mut sidebar,
+                    &key,
+                    &mut switch_at,
+                ),
+                "host tab input should select and refresh a known worktree"
             );
-            let selection_latency_us = input_at.elapsed().as_micros();
-            switch_operations.push(serde_json::json!({
-                "sequence": operation + 1,
-                "scheduled_at_ms": scheduled_at_ms,
-                "input_elapsed_ms": input_elapsed_ms,
-                "input": key,
-                "selected_worktree": session.active_group().expect("selected worktree").name.clone(),
-                "selection_latency_us": selection_latency_us
-            }));
-            hydration_gen = hydration_gen.saturating_add(1);
+            let handler_latency_us = input_at.elapsed().as_micros();
             let expected_worktree = session
                 .active_group()
                 .expect("fixture active worktree")
                 .name
                 .clone();
-            let model =
-                crate::hydrate::build_model(&session, &db, crate::hydrate::HydrateHints::default());
             assert_eq!(
                 model.worktree, expected_worktree,
+                "the shared host handler must refresh the requested worktree"
+            );
+            switch_operations.push(serde_json::json!({
+                "sequence": operation + 1,
+                "scheduled_at_ms": scheduled_at_ms,
+                "input_elapsed_ms": input_elapsed_ms,
+                "input": key,
+                "selected_worktree": expected_worktree,
+                "handler_latency_us": handler_latency_us,
+                "switch_marked": switch_at.is_some()
+            }));
+            hydration_gen = hydration_gen.saturating_add(1);
+            let next_model =
+                crate::hydrate::build_model(&session, &db, crate::hydrate::HydrateHints::default());
+            assert_eq!(
+                next_model.worktree, expected_worktree,
                 "build_model must reflect the switched destination"
             );
-            staged.push((hydration_gen, model));
+            model = next_model.clone();
+            staged.push((hydration_gen, next_model));
         }
         let mut applied = Vec::new();
         let mut stale = Vec::new();
@@ -1084,7 +1103,7 @@ fn run_interactive_contention(case: &'static str) {
             "sink_bytes_per_s": sink_bytes_per_s,
             "pty_sink": observation,
             "cleanup": {"fixture_removed": fixture_removed, "fixture_root_private": true},
-            "scope": "private local Git/DB build_model fixture interleaved with deterministic producers through the bounded FrameWriter and its controlled sink; timestamped tab inputs use the host worktree-key selector; no live event loop, provider, native PTY, compositor, or physical paint"
+            "scope": "private local Git/DB build_model fixture interleaved with deterministic producers through the bounded FrameWriter and its controlled sink; timestamped tab inputs use the shared host worktree-key handler, including the live tab/sidebar model refresh; no live event loop, provider, native PTY, compositor, or physical paint"
         })).expect("serialize interactive contention result")
     );
 }
@@ -1114,6 +1133,33 @@ mod tests {
         assert_eq!(
             session.active_group().expect("selected group").name,
             "fixture/1"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_tab_handler_refreshes_model_and_marks_worktree_switch() {
+        let (_tmp, _env, db, mut session) = private_model_fixture();
+        let mut model = crate::hydrate::build_model(
+            &session,
+            &db,
+            crate::hydrate::HydrateHints::default(),
+        );
+        let mut sidebar = crate::run::SidebarState::default();
+        let mut switch_at = None;
+
+        assert!(crate::run::handle_worktree_tab_key(
+            &mut session,
+            &mut model,
+            &mut sidebar,
+            "tab:fixture/1",
+            &mut switch_at,
+        ));
+
+        assert_eq!(model.worktree, "fixture/1");
+        assert_eq!(
+            switch_at.map(|(_, kind)| kind),
+            Some(crate::perf::SwitchKind::Worktree)
         );
     }
 
