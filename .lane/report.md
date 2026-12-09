@@ -1,36 +1,51 @@
-# GIX-091 central gate follow-up
+# GIX-091 gate report
 
-## Gate diagnostics and fixes
+## Supplied gate results
 
-- **`thegn-core::plugin_api_wire::wire_schema_matches_the_committed_snapshot`**: the Schemars 1 migration generated Draft 7 schemas with its new Draft 7 transforms enabled, changing schema nodes relative to the committed wire snapshot. Kept the Draft 7 reference layout but cleared those transforms in the snapshot generator, preserving the historical wire schema representation.
-- **`thegn-svc::control_schema::control_wire_matches_the_committed_snapshot`**: same Schemars transform drift as the plugin snapshot. Applied the same generator settings so this snapshot still tracks the existing wire representation.
-- **Three `thegn-host::static_commands_process` failures** (`static_output_ignores_missing_malformed_config_and_invalid_overrides`, `static_output_precedes_legacy_migration_and_both_profile_selectors`, and `unix::static_commands_skip_config_but_configured_commands_refuse_fifo_sources`): `config schema` used `schema_for!`, whose Schemars 1 default is Draft 2020-12. The config command's documented/public dialect is Draft 7, so it now generates the root schema with `SchemaSettings::draft07()`.
-- **`thegn-job-spec::contract::schemas_and_a_terminal_result_are_available_without_a_daemon`**: `job_schema()` and `result_schema()` used `schema_for!`, which moved reusable schemas under `$defs` and omitted the expected Draft 7 layout. Both now generate with Draft 7 settings, preserving the contract's `definitions/Digest/hash/pattern` location and published schema dialect.
-- **`thegn-svc::network_inventory_ratchet_tests::resolved_dependencies_match_reviewed_name_baseline_ratchet`**: the gix 0.91 lockfile adds `gix-encoding`, `gix-macros`, `gix-note`, `gix-parallel`, `gix-zlib`, and `sha1dc`. Added those reviewed names to `test/network-dependency-ratchet.txt`; no lockfile or manifest changes were made. A read-only name comparison found no lockfile names missing from the baseline. Existing stale baseline entries were left untouched.
-- **Clippy**: the supplied gate output listed no Clippy errors.
+The supplied gate has no Clippy diagnostics. I did not run `cargo`, `just`, `nix`, `rustc`, a build, or a test locally, as required.
 
-## Files changed for this follow-up
+The three reported test failures are in the Schemas 1 dependency migration merged into this lane, not in the gix 0.84-to-0.91 call-site migration:
 
-- `crates/thegn-core/tests/plugin_api_wire.rs`: retain Draft 7 while disabling the newly introduced transforms for snapshot compatibility.
-- `crates/thegn-svc/tests/control_schema.rs`: same snapshot compatibility settings.
-- `crates/thegn-host/src/cmd/config.rs`: explicitly generate the config command's Draft 7 root schema.
-- `crates/thegn-job-spec/src/lib.rs`: explicitly generate Draft 7 job and result schemas.
-- `test/network-dependency-ratchet.txt`: add the six reviewed package names reported by the gate.
+| Failing test | Cause | Disposition |
+| --- | --- | --- |
+| `thegn-core::plugin_api_wire::wire_schema_matches_the_committed_snapshot` | The merged dependency work changed the schema generator to apply Schemars 1 draft-07 transforms to definitions (`take_definitions(true)`) after the plugin snapshot was generated. The supplied assertion shows generated schema differs from `docs/api/plugin-api-0.6.json`. | Left for the Schemars/schema-snapshot change. Regenerate and review the snapshot with the prescribed snapshot update on the build-capable environment. No wire behavior was changed by GIX-091. |
+| `thegn-svc::control_schema::control_wire_matches_the_committed_snapshot` | Same Schemars transform/snapshot mismatch for the control schema after switching to `take_definitions(true)`. | Left for the Schemars/schema-snapshot change. Regenerate and review `docs/api/control-v1.json` on the build-capable environment. No wire behavior was changed by GIX-091. |
+| `thegn-job-spec::contract::schemas_and_a_terminal_result_are_available_without_a_daemon` | The test locates the rejected `JobStatus` arm by `properties.kind.enum[0]`; the regenerated Schemars 1 result schema represents the same single-value tag with `const`, so the `.find(...).unwrap()` at line 314 finds no arm. This is in the dependency/schema migration and not a gix path. | Left for the job-spec schema migration owner to update the lookup against the actual generated representation and verify the fixture's required fields. No test was weakened or removed. |
 
-## GIX 0.84 -> 0.91 API migration mapping
+These failures do not identify a gix compile or behavior regression. Snapshot regeneration cannot be completed from this lane under the no-build/no-test instruction; the two snapshots must be regenerated against the exact merged generator before the integration gate can pass. The job-spec assertion needs an explicit schema-shape correction as part of the Schemars migration.
 
-Previously implemented in this lane:
+## GIX-091 API migration review
 
-- `crates/thegn-svc/src/git/native_diff/filter_route.rs`: `Prepare` infallible conversion to `Command` -> `Command::try_from(prepare)`; map its error to the existing `io::Error` result.
-- `crates/thegn-svc/src/git/native_diff.rs`: config-section values returned as owned `BString` -> explicitly borrow as `&gix::bstr::BStr` for `Boolean::try_from`.
-- `crates/thegn-svc/src/git/native_diff.rs`: `Repository::merge_base()` not-found error -> `Option<Id>`; convert `None` into the prior error path before detaching the ID.
-- `crates/thegn-svc/src/git/native_diff.rs`: filter route returns `anyhow::Result`, resource setup returns `gix::Result` -> preserve the existing path-operation boundary and map at the resource boundary.
-- `crates/thegn-core/src/config_admission_tests.rs`: Schemars 0.8 `schema_for!` root type -> Schemars 1 `Schema`; use the compatibility `RootSchema::for_type` where the validator needs root-schema fields.
+### `crates/thegn-svc/src/git/native_diff.rs`
 
-No gix feature or dependency version was changed by this follow-up.
+- `ConfigSnapshot::trusted_path`: old `Option<Result<Cow<Path>, _>>` handling (`Some(Ok(path))`, `Some(Err(_))`, `None`) -> gix 0.91 `Result<Option<PathBuf>>`; invalid/unreadable values still count as unset via `unwrap_or_default()`.
+- Filter driver shutdown: old consuming `State::shutdown(self, mode)` -> gix-filter 0.37 mutable `State::shutdown(&mut self, mode)`; the state remains mutable and shutdown still waits for processes.
+- `Tree::repo`: old public `old.repo` field -> gix 0.91 `old.repo()` accessor.
+- Merge-base result: old direct object id -> gix 0.91 `Result<Option<ObjectId>>`; absence is now mapped to the existing contextual error.
+- `gix::path::from_bstr`: now fallible; propagate conversion failure with context.
+- Blob resource IDs: old required `ObjectId`, including null id for absence/worktree lookup -> `Option<ObjectId>`; known IDs use `Some(id)` and absent/unknown IDs use `None`.
+- `Platform::set_resource` and `prepare_diff`: gix 0.91 `ExnResult` errors are converted with `into_error()` into the existing `anyhow` boundary.
+- `prepare_diff::Operation::InternalDiff`: old `{ algorithm }` and `Outcome::interned_input()` -> `{ algorithm, change }` and `change.patch_input()`.
+- `prepare_diff::Operation::NeitherExists`: handled as a path-local error so the established CLI fallback remains available.
+- The new regression test covers a staged addition removed from disk and checks that the CLI-backed rows remain the observable result.
 
-## Verification and open question
+### `crates/thegn-svc/src/git/native_diff/filter_route.rs`
 
-- Did not run `cargo`, `just`, `nix`, `rustc`, a build, or a test, as requested.
-- `git diff --check` passed. The lockfile-to-ratchet name comparison reported no missing names.
-- The schema changes follow Schemars 1.2.3's local source: its default is Draft 2020-12, and Draft 7 settings enable transforms by default. The central gate must confirm that clearing transforms reproduces both committed wire snapshots and that the explicit Draft 7 generators match the published job schema; this could not be executed on this machine.
+- `gix::command::prepare`: old infallible `Into<Command>` conversion -> fallible `Command::try_from(...)`; conversion errors are mapped to `io::Error` in the existing callback error path.
+- `gix::objs::Find::try_find` and `FindHeader::try_header`: old `gix::objs::find::Error` return type -> gix 0.91 `gix::Result`, matching the updated traits.
+
+### `crates/thegn-svc/src/git/mod.rs`
+
+- Repo execution identity digest formatting: the digest crate's new output no longer implements `LowerHex`; use `thegn_core::util::hex_lower`, preserving lowercase hexadecimal output. This is part of the dependency refresh adjacent to the gix migration, not a gix API change.
+
+### `crates/thegn-svc/src/git/plumbing.rs`
+
+- `chunks_exact(6)` -> `as_chunks::<6>().0` to satisfy the Rust lint raised during the dependency/toolchain refresh. This is not a gix API change and preserves processing of complete six-field records.
+
+No GIX-091 changes were needed in `branch_meta.rs`, `read_budget.rs`, `native_diff/status_route.rs`, `thegn-host/src/panel_header_cache.rs`, or `thegn-host/src/fd_limit.rs`; none has a diff from the gix bump base.
+
+## Verification limits and open items
+
+- No build or test command was run.
+- The gix 0.91 and adjacent crate signatures were checked against the locally installed 0.91 sources during the migration work; the supplied central gate reports no gix diagnostic.
+- Open integration items: regenerate both API schema snapshots from the merged Schemars generator and update the job-spec `JobStatus` lookup to recognize the generated `const` discriminator. The central gate must be rerun after those dependency-migration fixes.
