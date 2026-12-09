@@ -214,11 +214,9 @@ impl StatsSampler {
         StatsSampler {
             sys,
             #[cfg(not(target_os = "linux"))]
-            nets: Networks::new_with_refreshed_list()
-                .expect("initialize sysinfo network sampler"),
+            nets: Networks::new_with_refreshed_list().expect("initialize sysinfo network sampler"),
             #[cfg(not(target_os = "linux"))]
-            disks: Disks::new_with_refreshed_list()
-                .expect("initialize sysinfo disk sampler"),
+            disks: Disks::new_with_refreshed_list().expect("initialize sysinfo disk sampler"),
             #[cfg(target_os = "linux")]
             disk_aggregate: crate::disk_aggregate::DiskAggregate::new(),
             #[cfg(not(target_os = "linux"))]
@@ -910,7 +908,11 @@ mod tests {
             &mut scratch,
             me,
             Some(Pid::from_u32(7)),
-            &[spec(7, "daemon-alias"), spec(42, "self-alias"), spec(9, "worker")],
+            &[
+                spec(7, "daemon-alias"),
+                spec(42, "self-alias"),
+                spec(9, "worker"),
+            ],
         );
         let capacity = scratch.capacity();
         assert_eq!(scratch, [Pid::from_u32(7), Pid::from_u32(9), me]);
@@ -922,9 +924,9 @@ mod tests {
 
     #[test]
     fn reaped_tracked_process_is_pruned_and_its_proc_fd_is_released() {
-        // This exercises sysinfo's Linux /proc handle cache. Other platforms
-        // have no /proc fd links to inspect, and the targeted refresh behavior
-        // is already covered by the platform-independent sampler tests.
+        // Sysinfo 0.40 reads process metadata without retaining per-process
+        // `/proc/<pid>/stat` descriptors. Other platforms have no `/proc` fd
+        // links to inspect, and targeted refresh is covered by portable tests.
         if !cfg!(target_os = "linux") {
             return;
         }
@@ -974,9 +976,9 @@ mod tests {
             "the live child should appear in the rollup"
         );
         assert!(process_was_cached, "sysinfo should track the live child");
-        assert!(
-            cached_fd_count > 0,
-            "sysinfo should cache the child's stat fd"
+        assert_eq!(
+            cached_fd_count, 0,
+            "sysinfo must not retain the child's /proc stat fd"
         );
         assert!(
             !after
