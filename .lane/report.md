@@ -2,15 +2,15 @@
 
 ## Clippy errors
 
-- `crates/thegn-host/src/cmd/doctor_lead.rs`: `mac_sandbox_doctor_output_names_seatbelt` used `Option::is_some_and` on `check.fix`, moving the field before `check` was inserted into `LeadReadiness`. Changed the assertion to call `as_ref().is_some_and(...)`, preserving the check for later use.
-- `crates/thegn-host/src/lead/launch.rs`: `no_revoke_mcp` is a test fixture hook and has no production callers, so the non-test build reported dead code under `-D warnings`. Gated the helper with `#[cfg(test)]`; test uses remain available.
+No clippy errors were reported by the supplied integration gate.
 
 ## Failing tests
 
-The supplied gate output listed no failing test names or panic messages.
+- `thegn-core lead_sandbox::tests::seatbelt_profile_masks_then_reexposes_paths_and_limits_network`: the fixture path `/fixture/alias-mask` does not exist, so its initial `canonicalize()` fallback records a self-alias. The test then appended a second alias to `/fixture/canonical-mask`, but `seatbelt_profile` intentionally takes the first matching alias. Updated the fixture to replace the initial self-alias with the intended canonical spelling. The implementation now receives the lexical/canonical pair that the assertion describes; the existing checks still require both spellings in the rendered profile.
+- `thegn-core lead_sandbox::tests::validate_allows_the_notes_dir_and_harness_home_under_a_state_mask` passed in the supplied gate and needed no change.
 
-## Verification and open questions
+## Verification and open decisions
 
-- `git diff --check` passed.
 - Did not run Cargo, Just, Nix, rustc, builds, or tests, as required for this lane.
-- No remaining uncertainty identified from the supplied gate output.
+- The Lead's `(allow default)` Seatbelt policy leaves login keychain access available for harness sign-in on macOS. This remains an owner decision explicitly called out by the lane spec.
+- The supplied failure is addressed in the test fixture; no unresolved implementation question was identified. The central gate should rerun this test after integration.

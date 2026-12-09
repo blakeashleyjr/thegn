@@ -670,7 +670,11 @@ mod tests {
                 )
             })
             .collect();
-        path_aliases.push((p("/fixture/alias-mask"), p("/fixture/canonical-mask")));
+        let alias_mask = path_aliases
+            .iter_mut()
+            .find(|(lexical, _)| lexical == Path::new("/fixture/alias-mask"))
+            .unwrap();
+        alias_mask.1 = p("/fixture/canonical-mask");
         path_aliases.push((p("/fixture/config-link"), p("/fixture/secret-canonical")));
         let profile = seatbelt_profile(
             &plan,
