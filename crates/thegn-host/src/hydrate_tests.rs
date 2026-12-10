@@ -5,10 +5,13 @@ use std::fmt::Write as _;
 
 #[test]
 fn local_repo_presence_recognizes_nested_worktrees_and_plain_directories() {
-    let root = tempfile::tempdir().unwrap();
-    let nested = root.path().join("pane");
+    let ancestor_repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir(ancestor_repo.path().join(".git")).unwrap();
+    let root = ancestor_repo.path().join("plain-root");
+    std::fs::create_dir(&root).unwrap();
+    let nested = root.join("pane");
     std::fs::create_dir(&nested).unwrap();
-    assert!(!local_repo_presence(&nested));
+    assert!(!local_repo_presence_from(&nested, Some(&root)));
 
     let repo = tempfile::tempdir().unwrap();
     std::fs::create_dir(repo.path().join(".git")).unwrap();
