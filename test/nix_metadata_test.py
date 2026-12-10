@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import posixpath
 import re
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -48,6 +50,69 @@ def block_after(source: str, marker: str) -> str | None:
             if depth == 0:
                 return source[opening + 1 : index]
     return None
+
+
+def validate_include_source_roots(root: Path) -> list[str]:
+    """Ensure external Rust compile-time includes are present in nix/source.nix."""
+    source = (root / "nix/source.nix").read_text()
+    roots_match = re.search(r"roots\s*=\s*\[(.*?)\];", source, re.DOTALL)
+    allowed = set(re.findall(r'"([^"]+)"', roots_match.group(1))) if roots_match else set()
+    problems: list[str] = []
+    rust_sources = [*root.glob("crates/**/*.rs"), *root.glob("vendor/**/*.rs")]
+    for rust_file in rust_sources:
+        source_path = rust_file.relative_to(root).as_posix()
+        rust_text = rust_file.read_text(errors="replace")
+        for include in re.finditer(r"include_(?:str|bytes)!\s*\(", rust_text):
+            start = include.end()
+            depth = 1
+            quoted = False
+            escaped = False
+            end = start
+            while end < len(rust_text) and depth:
+                char = rust_text[end]
+                if quoted:
+                    if escaped:
+                        escaped = False
+                    elif char == "\\":
+                        escaped = True
+                    elif char == '"':
+                        quoted = False
+                elif char == '"':
+                    quoted = True
+                elif char == "(":
+                    depth += 1
+                elif char == ")":
+                    depth -= 1
+                end += 1
+            argument = rust_text[start : end - 1]
+            strings = re.findall(r'"((?:[^"\\]|\\.)*)"', argument)
+            if not strings:
+                continue
+            if "CARGO_MANIFEST_DIR" in argument:
+                parts = source_path.split("/")
+                crate_index = next(
+                    (index for index, part in enumerate(parts) if part == "crates"), None
+                )
+                if crate_index is None or crate_index + 1 >= len(parts):
+                    continue
+                target = posixpath.normpath(
+                    "/".join(parts[: crate_index + 2] + ["".join(strings)])
+                )
+            else:
+                target = posixpath.normpath(
+                    posixpath.join(posixpath.dirname(source_path), "".join(strings))
+                )
+            if target.startswith("crates/"):
+                continue
+            if not any(
+                target == allowed_root or target.startswith(allowed_root + "/")
+                for allowed_root in allowed
+            ):
+                problems.append(
+                    f"{source_path} includes external path {target}, which nix/source.nix "
+                    "does not allowlist"
+                )
+    return problems
 
 
 def validate_topology(flake: str, docs: str) -> list[str]:
@@ -432,7 +497,7 @@ def validate(root: Path = ROOT) -> list[str]:
     }
     docs_path = root / "docs/nix-packages.md"
     docs = docs_path.read_text() if docs_path.is_file() else ""
-    return nix_problems + validate_release_texts(
+    return nix_problems + validate_include_source_roots(root) + validate_release_texts(
         cargo_text,
         (root / ".github/workflows/release.yml").read_text(),
         (root / "packaging/release.json").read_text(),
@@ -440,7 +505,32 @@ def validate(root: Path = ROOT) -> list[str]:
     ) + validate_topology(flake, docs) + validate_run_entrypoint(flake, package, docs)
 
 
+def include_source_roots_fixture_problem() -> str | None:
+    with tempfile.TemporaryDirectory() as temp:
+        fixture_root = Path(temp)
+        rust_file = fixture_root / "crates/demo/src/lib.rs"
+        rust_file.parent.mkdir(parents=True)
+        rust_file.write_text('const INPUT: &str = include_str!("../../../layout.txt");\n')
+        source_file = fixture_root / "nix/source.nix"
+        source_file.parent.mkdir(parents=True)
+        source_file.write_text('roots = [ "crates" ];\n')
+        problems = validate_include_source_roots(fixture_root)
+        if not any(
+            "crates/demo/src/lib.rs includes external path layout.txt" in item
+            for item in problems
+        ):
+            return f"unallowlisted include was not reported: {problems}"
+        source_file.write_text('roots = [ "crates" "layout.txt" ];\n')
+        if validate_include_source_roots(fixture_root):
+            return "allowlisted include was rejected"
+    return None
+
+
 def main(root: Path = ROOT) -> int:
+    fixture_problem = include_source_roots_fixture_problem()
+    if fixture_problem:
+        print(f"FAIL: Nix source include check regression: {fixture_problem}")
+        return 1
     problems = validate(root)
     if problems:
         print("FAIL: Nix package metadata drift:")
@@ -610,6 +700,12 @@ def release_fixture() -> tuple[str, str, str, dict[str, str]]:
 
 
 def self_test() -> int:
+    fixture_problem = include_source_roots_fixture_problem()
+    if fixture_problem:
+        print(f"SELF-TEST FAIL: {fixture_problem}")
+        return 1
+    print("SELF-TEST OK: rejected external include missing from nix/source.nix roots")
+
     cases = [fixture("1.0.0"), fixture("1.0.0-alpha.2")]
     for cargo, flake, package, source, files in cases:
         problems = validate_texts(cargo, flake, package, source, files)
