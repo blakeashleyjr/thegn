@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -50,6 +51,9 @@ pub struct MprisZbus {
     /// playing/paused so the badge doesn't flicker between them on every D-Bus
     /// signal. Interior-mutable because `snapshot`/controls take `&self`.
     last: std::sync::Mutex<Option<String>>,
+    /// The owner selected by the most recent successful snapshot. Controls
+    /// fail stale if selection or owner changed since that observation.
+    observed: std::sync::Mutex<Option<(String, String)>>,
     playlist_warned: std::sync::Mutex<HashSet<String>>,
 }
 
@@ -64,6 +68,7 @@ impl MprisZbus {
             conn,
             priority,
             last: std::sync::Mutex::new(None),
+            observed: std::sync::Mutex::new(None),
             playlist_warned: std::sync::Mutex::new(HashSet::new()),
         })
     }
@@ -135,13 +140,22 @@ impl MprisZbus {
     /// Resolve and read the selected player once for either snapshot API.
     async fn active_snapshot_data(
         &self,
-    ) -> Result<Option<(String, HashMap<String, OwnedValue>)>, MediaError> {
+    ) -> Result<Option<(String, String, HashMap<String, OwnedValue>)>, MediaError> {
         let Some(bus) = self.active_player().await? else {
             tracing::debug!(target: "thegn::media", "MPRIS: no active player on the bus");
             return Ok(None);
         };
-        let props = self.player_props(&bus).await?;
-        Ok(Some((bus, props)))
+        let owner = self.owner_of(&bus).await?;
+        let props = self.player_props(&owner).await?;
+        if self.owner_of(&bus).await? != owner {
+            return Err(MediaError::Stale(
+                "selected player owner changed while reading its snapshot".into(),
+            ));
+        }
+        if let Ok(mut observed) = self.observed.lock() {
+            *observed = Some((bus.clone(), owner));
+        }
+        Ok(Some((bus, owner, props)))
     }
 
     async fn root_props(&self, bus: &str) -> Result<HashMap<String, OwnedValue>, MediaError> {
@@ -228,6 +242,14 @@ impl MprisZbus {
     async fn selected_owner(&self) -> Result<(String, String), MediaError> {
         let bus = self.active_player().await?.ok_or(MediaError::NoPlayer)?;
         let owner = self.owner_of(&bus).await?;
+        if let Some((observed_bus, observed_owner)) =
+            self.observed.lock().ok().and_then(|seen| seen.clone())
+            && (observed_bus != bus || observed_owner != owner)
+        {
+            return Err(MediaError::Stale(
+                "selected MPRIS player changed since the last snapshot".into(),
+            ));
+        }
         Ok((bus, owner))
     }
 
@@ -285,7 +307,7 @@ impl MprisZbus {
 impl MediaBackend for MprisZbus {
     fn snapshot(&self) -> BoxFuture<'_, Result<Option<MediaState>, MediaError>> {
         Box::pin(async move {
-            let Some((bus, props)) = self.active_snapshot_data().await? else {
+            let Some((bus, _owner, props)) = self.active_snapshot_data().await? else {
                 return Ok(None);
             };
             let state = parse_state(tail(&bus), &props);
@@ -300,14 +322,19 @@ impl MediaBackend for MprisZbus {
 
     fn snapshot_with_caps(&self) -> BoxFuture<'_, Result<Option<MediaSnapshot>, MediaError>> {
         Box::pin(async move {
-            let Some((bus, player)) = self.active_snapshot_data().await? else {
+            let Some((bus, owner, player)) = self.active_snapshot_data().await? else {
                 return Ok(None);
             };
             let (root, playlists, tracklist) = futures::join!(
-                self.root_props(&bus),
-                self.has_playlists(&bus),
-                self.has_tracklist(&bus)
+                self.root_props(&owner),
+                self.has_playlists(&owner),
+                self.has_tracklist(&owner)
             );
+            if self.owner_of(&bus).await? != owner {
+                return Err(MediaError::Stale(
+                    "selected player owner changed while reading capabilities".into(),
+                ));
+            }
             let root = match root {
                 Ok(props) => Some(props),
                 Err(error) => {
@@ -390,12 +417,12 @@ impl MediaBackend for MprisZbus {
 
     fn playlist_page(&self) -> BoxFuture<'_, Result<PlaylistPage, MediaError>> {
         Box::pin(async move {
-            let bus = self.active_player().await?.ok_or(MediaError::NoPlayer)?;
+            let (bus, owner) = self.selected_owner().await?;
             // GetPlaylists(index, max, order, reverse) -> a(oss)
             let reply = self
                 .conn
                 .call_method(
-                    Some(bus.as_str()),
+                    Some(owner.as_str()),
                     MPRIS_PATH,
                     Some(PLAYLISTS_IFACE),
                     "GetPlaylists",
@@ -412,7 +439,7 @@ impl MediaBackend for MprisZbus {
                 .body()
                 .deserialize()
                 .map_err(|e| MediaError::Backend(e.to_string()))?;
-            let reported = match self.props_proxy(&bus).await {
+            let reported = match self.props_proxy(&owner).await {
                 Ok(proxy) => match InterfaceName::try_from(PLAYLISTS_IFACE) {
                     Ok(iface) => match proxy.get(iface, "PlaylistCount").await {
                         Ok(value) => match u32::try_from(value) {
@@ -490,16 +517,16 @@ impl MediaBackend for MprisZbus {
         track_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), MediaError>> {
         Box::pin(async move {
-            let (_, owner) = self.selected_owner().await?;
-            // Resolve the track id: prefer the caller's, else read it fresh.
-            let tid = match track_id {
-                Some(t) => t.to_string(),
-                None => {
-                    let props = self.player_props_for_mutation(&owner).await?;
-                    trackid_of(&props)
-                        .ok_or_else(|| MediaError::Backend("no trackid for SetPosition".into()))?
-                }
-            };
+            let (bus, owner) = self.selected_owner().await?;
+            let props = self.player_props_for_mutation(&owner).await?;
+            let current = trackid_of(&props)
+                .ok_or_else(|| MediaError::Backend("no trackid for SetPosition".into()))?;
+            let tid = position_track_id(track_id, current)?;
+            if self.owner_of(&bus).await? != owner {
+                return Err(MediaError::Stale(
+                    "selected player owner changed before SetPosition".into(),
+                ));
+            }
             let path = OwnedObjectPath::try_from(tid.as_str())
                 .map_err(|e| MediaError::Backend(e.to_string()))?;
             let micros = pos.as_micros().min(i64::MAX as u128) as i64;
@@ -532,12 +559,10 @@ impl MediaBackend for MprisZbus {
 
     fn queue_page(&self) -> BoxFuture<'_, Result<QueuePage, MediaError>> {
         Box::pin(async move {
-            let Some(bus) = self.active_player().await? else {
-                return Ok(QueuePage::default());
-            };
+            let (bus, owner) = self.selected_owner().await?;
             // TrackList.Tracks is `ao`; distinguish unsupported from a real
             // rejection or malformed response so callers can report failures.
-            let proxy = self.props_proxy(&bus).await?;
+            let proxy = self.props_proxy(&owner).await?;
             let iface = InterfaceName::try_from(TRACKLIST_IFACE)
                 .map_err(|e| MediaError::Backend(e.to_string()))?;
             let tracks_val = proxy
@@ -547,6 +572,11 @@ impl MediaBackend for MprisZbus {
             let paths: Vec<OwnedObjectPath> =
                 Vec::try_from(tracks_val).map_err(|e| MediaError::Backend(e.to_string()))?;
             if paths.is_empty() {
+                if self.owner_of(&bus).await? != owner {
+                    return Err(MediaError::Stale(
+                        "selected player owner changed while reading its queue".into(),
+                    ));
+                }
                 return Ok(QueuePage::default());
             }
             let total = paths.len();
@@ -554,7 +584,7 @@ impl MediaBackend for MprisZbus {
             let reply = match self
                 .conn
                 .call_method(
-                    Some(bus.as_str()),
+                    Some(owner.as_str()),
                     MPRIS_PATH,
                     Some(TRACKLIST_IFACE),
                     "GetTracksMetadata",
@@ -569,21 +599,26 @@ impl MediaBackend for MprisZbus {
                 Ok(m) => m,
                 Err(error) => return Err(MediaError::Backend(error.to_string())),
             };
+            let window = queue_metadata_window(&paths);
+            let ids = queue_metadata_ids(window, &metas)?;
             // The current track, so we can mark it in the list.
-            let current = self
-                .player_props(&bus)
-                .await
-                .ok()
-                .and_then(|p| trackid_of(&p));
+            let props = self.player_props_for_mutation(&owner).await?;
+            let current = trackid_of(&props).ok_or_else(|| {
+                MediaError::Backend("current MPRIS track id is unreadable".into())
+            })?;
+            if self.owner_of(&bus).await? != owner {
+                return Err(MediaError::Stale(
+                    "selected player owner changed while reading its queue".into(),
+                ));
+            }
+            let generation = queue_generation(&paths);
             let items = metas
                 .into_iter()
-                .map(|meta| {
-                    let id = str_of(&meta, "mpris:trackid")
-                        .or_else(|| objpath_of(&meta, "mpris:trackid"))
-                        .unwrap_or_default();
+                .zip(ids)
+                .map(|(meta, id)| {
                     let is_current = current.as_deref() == Some(id.as_str());
                     QueueItem {
-                        id,
+                        id: format!("mpris|{owner}|{generation:016x}|{id}"),
                         title: str_of(&meta, "xesam:title").unwrap_or_default(),
                         artist: artists_of(&meta),
                         duration: meta
@@ -601,9 +636,15 @@ impl MediaBackend for MprisZbus {
 
     fn play_queue_item<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), MediaError>> {
         Box::pin(async move {
-            let (_, owner) = self.selected_owner().await?;
-            let path =
-                OwnedObjectPath::try_from(id).map_err(|e| MediaError::Backend(e.to_string()))?;
+            let (listed_owner, listed_generation, track_id) = parse_queue_item_id(id)?;
+            let (bus, owner) = self.selected_owner().await?;
+            if owner != listed_owner {
+                return Err(MediaError::Stale(
+                    "queue item belongs to a different MPRIS owner".into(),
+                ));
+            }
+            let path = OwnedObjectPath::try_from(track_id)
+                .map_err(|e| MediaError::Backend(e.to_string()))?;
             let proxy = self.props_proxy(&owner).await?;
             let iface = InterfaceName::try_from(TRACKLIST_IFACE)
                 .map_err(|e| MediaError::Backend(e.to_string()))?;
@@ -613,9 +654,19 @@ impl MediaBackend for MprisZbus {
                 .map_err(map_mutation_fdo_error)?;
             let tracks: Vec<OwnedObjectPath> =
                 Vec::try_from(tracks_value).map_err(|e| MediaError::Backend(e.to_string()))?;
+            if queue_generation(&tracks) != listed_generation {
+                return Err(MediaError::Stale(
+                    "queue changed since this item was listed".into(),
+                ));
+            }
             if !queue_item_is_in_tracklist(&tracks, &path) {
                 return Err(MediaError::Stale(
                     "queue item is not in the current player's track list".into(),
+                ));
+            }
+            if self.owner_of(&bus).await? != owner {
+                return Err(MediaError::Stale(
+                    "selected player owner changed before queue navigation".into(),
                 ));
             }
             // TrackList.GoTo(TrackId: o)
@@ -758,6 +809,45 @@ fn toggled_fullscreen(current: Option<bool>) -> Result<bool, MediaError> {
 
 fn queue_item_is_in_tracklist(tracks: &[OwnedObjectPath], path: &OwnedObjectPath) -> bool {
     tracks.iter().any(|track| track == path)
+}
+
+fn position_track_id(requested: Option<&str>, current: String) -> Result<String, MediaError> {
+    match requested {
+        Some(track_id) if track_id == current.as_str() => Ok(track_id.to_string()),
+        Some(_) => Err(MediaError::Stale(
+            "current track changed before SetPosition".into(),
+        )),
+        None => Ok(current),
+    }
+}
+
+fn queue_generation(paths: &[OwnedObjectPath]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    paths.len().hash(&mut hasher);
+    for path in paths {
+        path.as_str().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn parse_queue_item_id(id: &str) -> Result<(String, u64, &str), MediaError> {
+    let mut parts = id.splitn(4, '|');
+    let prefix = parts.next();
+    let owner = parts.next();
+    let generation = parts.next();
+    let track_id = parts.next();
+    match (prefix, owner, generation, track_id) {
+        (Some("mpris"), Some(owner), Some(generation), Some(track_id))
+            if !owner.is_empty() && !track_id.is_empty() =>
+        {
+            let generation = u64::from_str_radix(generation, 16)
+                .map_err(|error| MediaError::Backend(error.to_string()))?;
+            Ok((owner.to_string(), generation, track_id))
+        }
+        _ => Err(MediaError::Backend(
+            "queue item ID is not bound to an MPRIS queue generation".into(),
+        )),
+    }
 }
 
 async fn write_fullscreen_if_same_owner<W, Fut>(
@@ -1008,6 +1098,37 @@ fn playlist_page_from(rows: Vec<(String, String)>, reported: Option<u32>) -> Pla
 
 fn queue_metadata_window(paths: &[OwnedObjectPath]) -> &[OwnedObjectPath] {
     &paths[..paths.len().min(MAX_QUEUE_ITEMS)]
+}
+
+/// Validate the one-to-one TrackList response before exposing a queue. MPRIS
+/// requires `GetTracksMetadata` to return metadata in the requested order; a
+/// short, long, or reordered response cannot safely identify queue actions.
+fn queue_metadata_ids(
+    paths: &[OwnedObjectPath],
+    metadata: &[HashMap<String, OwnedValue>],
+) -> Result<Vec<String>, MediaError> {
+    if paths.len() != metadata.len() {
+        return Err(MediaError::Backend(format!(
+            "TrackList returned {} metadata rows for {} requested tracks",
+            metadata.len(),
+            paths.len()
+        )));
+    }
+    paths
+        .iter()
+        .zip(metadata)
+        .map(|(path, row)| {
+            let id = objpath_of(row, "mpris:trackid")
+                .or_else(|| str_of(row, "mpris:trackid"))
+                .ok_or_else(|| MediaError::Backend("TrackList metadata has no track id".into()))?;
+            if id != path.as_str() {
+                return Err(MediaError::Backend(
+                    "TrackList metadata track id does not match requested order".into(),
+                ));
+            }
+            Ok(id)
+        })
+        .collect()
 }
 
 fn join_artists_bounded<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
@@ -1311,6 +1432,57 @@ mod tests {
             assert_eq!(queue_item_is_in_tracklist(&tracks, path), expected);
         }
         assert!(!queue_item_is_in_tracklist(&[], &present));
+    }
+
+    #[test]
+    fn queue_metadata_requires_matching_count_order_and_ids() {
+        let first = OwnedObjectPath::try_from("/org/mpris/MediaPlayer2/Track/1").unwrap();
+        let second = OwnedObjectPath::try_from("/org/mpris/MediaPlayer2/Track/2").unwrap();
+        let paths = vec![first, second];
+        let matching = vec![
+            props(&[("mpris:trackid", Value::new(paths[0].as_str()))]),
+            props(&[("mpris:trackid", Value::new(paths[1].as_str()))]),
+        ];
+        assert_eq!(
+            queue_metadata_ids(&paths, &matching),
+            Ok(paths.iter().map(|path| path.as_str().to_string()).collect())
+        );
+        assert!(queue_metadata_ids(&paths, &matching[..1]).is_err());
+        assert!(queue_metadata_ids(&paths, &matching[..0]).is_err());
+        assert!(queue_metadata_ids(&paths, &[matching[1].clone(), matching[0].clone()]).is_err());
+        assert!(queue_metadata_ids(&paths, &[HashMap::new(), matching[1].clone()]).is_err());
+    }
+
+    #[test]
+    fn queue_item_ids_bind_owner_and_tracklist_generation() {
+        let path = OwnedObjectPath::try_from("/org/mpris/MediaPlayer2/Track/1").unwrap();
+        let other_path = OwnedObjectPath::try_from("/org/mpris/MediaPlayer2/Track/2").unwrap();
+        let generation = queue_generation(std::slice::from_ref(&path));
+        let id = format!("mpris|:1.7|{generation:016x}|{}", path.as_str());
+        assert_eq!(
+            parse_queue_item_id(&id),
+            Ok((":1.7".into(), generation, path.as_str()))
+        );
+        assert_ne!(generation, queue_generation(&[other_path]));
+        assert!(parse_queue_item_id(path.as_str()).is_err());
+    }
+
+    #[test]
+    fn set_position_rejects_a_track_id_from_an_older_track() {
+        assert_eq!(
+            position_track_id(Some("/track/old"), "/track/new".into()),
+            Err(MediaError::Stale(
+                "current track changed before SetPosition".into()
+            ))
+        );
+        assert_eq!(
+            position_track_id(Some("/track/current"), "/track/current".into()),
+            Ok("/track/current".into())
+        );
+        assert_eq!(
+            position_track_id(None, "/track/current".into()),
+            Ok("/track/current".into())
+        );
     }
 
     #[test]
