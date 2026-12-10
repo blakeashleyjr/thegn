@@ -33,6 +33,8 @@ rule events.
   inbox rules
 - **AND** notification routing may omit the stored row while the fact is still
   submitted
+- **AND** a replay with the notification row already stored suppresses the
+  duplicate fact
 - **AND** a matching rule may be skipped by policy, including budget or pause
 - **AND** any admitted run is capped at `review` autonomy
 
