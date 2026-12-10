@@ -73,26 +73,33 @@ The native host SHALL let the user create a workspace by entering a local path o
 
 - **WHEN** two git URLs name repositories with the same final path component but different canonical origins
 - **THEN** they receive distinct destination names derived from a readable repository label and a collision-resistant origin key
-- **AND** credentials are excluded from the canonical origin, label, destination name, and persisted provenance
+- **AND** URL account names are rejected, SCP-style and `ssh://` paths remain distinct, and `.git` suffixes are preserved in identity
+- **AND** credentials are excluded from the label, destination name, and persisted provenance
+- **AND** SCP-style inputs reject query and fragment text before display or persistence
 
 #### Scenario: A URL clone is promoted transactionally
 
 - **WHEN** the user starts cloning a URL
-- **THEN** the host atomically claims that destination and clones into a fresh owner-only sibling staging directory
-- **AND** it promotes the staging directory only after validating the worktree, reachable objects, and canonical remote origin
+- **THEN** the host publishes a complete owner-only destination claim atomically and creates a fresh owner-only staging directory through a pinned parent
+- **AND** it promotes only after checking the pinned stage identity, expected worktree root, owned Git metadata and object store, reachable objects, and the configured clone remote's canonical URL
+- **AND** promotion fails closed where atomic no-replace rename is unavailable
 - **AND** a failed clone leaves no destination that can be reused as a completed workspace
 
 #### Scenario: Interrupted clone state is recovered safely
 
 - **WHEN** a clone process terminates or the host restarts before promotion
-- **THEN** the clone provenance is marked abandoned and its staging directory is reclaimed only after its owning clone process is no longer alive
-- **AND** a later clone can retry without replacing an unrelated destination
+- **THEN** staging is removed after ordinary failure only when the exact process group is confirmed exited and reaped
+- **AND** startup does not reclaim staging from a name or host PID alone
+- **AND** stale destination claims are preserved for inspection when the clone process group's exit is unconfirmed
+- **AND** a promoted destination with a matching completion marker can recover its cloning provenance row as complete
 
 #### Scenario: Reuse a URL destination only when it is a verified matching workspace
 
 - **WHEN** the canonical destination for a URL already exists
-- **THEN** it is reused only if the destination and Git metadata are real directories and regular files, it is a valid worktree with complete reachable objects, and its canonical `origin` matches the requested URL
-- **AND** an incomplete, symlinked, unreadable, or different-origin destination is refused without opening or replacing it
+- **THEN** it is reused only if the destination and Git metadata are owned and contained, it is the expected worktree with complete reachable objects and no external object alternates, and the configured clone remote matches the requested URL
+- **AND** an empty repository is reused only when it carries Thegn's successful-promotion marker
+- **AND** an unverifiable legacy directory requires the user to select it explicitly as a local path
+- **AND** an incomplete, symlinked, unreadable, or different-origin destination is refused without replacing it
 
 #### Scenario: Directory that is not a git repository
 
