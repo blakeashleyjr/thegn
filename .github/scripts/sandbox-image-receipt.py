@@ -142,30 +142,11 @@ def check_workflow(path: Path) -> None:
         if any("${{" in item for item in content):
             errors.append(f"line {index + 1}: event expressions must not appear in run source")
     for number, match in enumerate(
-        re.finditer(r"^\s+uses:\s*(\S+)(?:\s+#.*)?\s*$", text, re.MULTILINE), 1
+        re.finditer(r"^\s*(?:-\s+)?uses:\s*(\S+)(?:\s+#.*)?\s*$", text, re.MULTILINE), 1
     ):
         ref = match.group(1)
         if not ref.startswith("./") and not re.search(r"@[0-9a-f]{40}(?:\s|$)", ref):
             errors.append(f"action reference {number}: mutable or unpinned {ref}")
-
-    for match in re.finditer(
-        r"^(\s*)uses:\s*actions/checkout@[^\s]+(?:\s+#.*)?$", text, re.MULTILINE
-    ):
-        indent = len(match.group(1))
-        block = []
-        for line in text[match.end() :].splitlines():
-            if line.strip() and len(line) - len(line.lstrip()) <= indent:
-                break
-            block.append(line)
-        if not re.search(
-            r"^\s+ref:\s*(?:refs/heads/main|\$\{\{\s*needs\.admit\.outputs\.sha\s*\}\})\s*$",
-            "\n".join(block),
-            re.MULTILINE,
-        ):
-            errors.append(
-                f"line {text.count(chr(10), 0, match.start()) + 1}: "
-                "checkout must name the admitted main ref or commit"
-            )
 
     def job_block(name: str) -> str:
         start = re.search(rf"^  {name}:\s*$", text, re.MULTILINE)
@@ -173,6 +154,69 @@ def check_workflow(path: Path) -> None:
             return ""
         end = re.search(r"^  [A-Za-z0-9_-]+:\s*$", text[start.end() :], re.MULTILINE)
         return text[start.start() : start.end() + end.start() if end else len(text)]
+
+    def checkout_steps(block: str) -> list[tuple[int, str]]:
+        block_lines = block.splitlines()
+        steps_index = next(
+            (i for i, line in enumerate(block_lines) if re.fullmatch(r"    steps:\s*", line)),
+            None,
+        )
+        if steps_index is None:
+            return []
+        found: list[tuple[int, str]] = []
+        step_start: int | None = None
+        for index in range(steps_index + 1, len(block_lines) + 1):
+            line = block_lines[index] if index < len(block_lines) else ""
+            if index == len(block_lines) or re.match(r"^      -(?:\s|$)", line):
+                if step_start is not None:
+                    step = "\n".join(block_lines[step_start:index])
+                    action = re.search(r"^\s*(?:-\s+)?uses:\s*(\S+)", step, re.MULTILINE)
+                    if action and action.group(1).startswith("actions/checkout@"):
+                        found.append((step_start + 1, step))
+                step_start = index if index < len(block_lines) else None
+        return found
+
+    expected_checkout_refs = {
+        "admit": "refs/heads/main",
+        "build": "${{ needs.admit.outputs.sha }}",
+    }
+    job_names = re.findall(r"^  ([A-Za-z0-9_-]+):\s*$", text, re.MULTILINE)
+    for job_name in job_names:
+        block = job_block(job_name)
+        checkouts = checkout_steps(block)
+        expected_ref = expected_checkout_refs.get(job_name)
+        if expected_ref is None and checkouts:
+            errors.append(f"{job_name}: checkout is not permitted")
+        elif expected_ref is not None and not checkouts:
+            errors.append(f"{job_name}: expected admitted source checkout is missing")
+        for line_number, step in checkouts:
+            with_match = re.search(r"^(\s*)with:\s*$", step, re.MULTILINE)
+            ref = None
+            repository = None
+            if with_match:
+                child_indent = len(with_match.group(1)) + 2
+                for setting in step[with_match.end() :].splitlines():
+                    if setting.strip() and len(setting) - len(setting.lstrip()) < child_indent:
+                        break
+                    field = re.match(
+                        rf"^\s{{{child_indent}}}(ref|repository):\s*(.*?)\s*$", setting
+                    )
+                    if field:
+                        value = re.sub(r"\s+#.*$", "", field.group(2)).strip()
+                        if field.group(1) == "ref":
+                            ref = value
+                        else:
+                            repository = value
+            if expected_ref is not None and ref != expected_ref:
+                errors.append(
+                    f"{job_name}: checkout at step line {line_number} must set "
+                    f"with.ref to {expected_ref}"
+                )
+            if repository is not None and repository != "${{ github.repository }}":
+                errors.append(
+                    f"{job_name}: checkout at step line {line_number} must use "
+                    "the workflow repository"
+                )
 
     build = job_block("build")
     manifest = job_block("manifest")
@@ -187,8 +231,6 @@ def check_workflow(path: Path) -> None:
         errors.append("build: registry credentials are forbidden")
     if not re.search(r"^\s+packages:\s+write\s*$", manifest, re.MULTILINE):
         errors.append("manifest: publisher must declare narrow package permission")
-    if re.search(r"^\s+uses:\s+actions/checkout@", manifest, re.MULTILINE):
-        errors.append("manifest: publisher must not check out candidate source")
     if "concurrency:" not in text or "cancel-in-progress: false" not in text:
         errors.append("workflow: publication serialization is missing")
     for marker in (
@@ -256,19 +298,67 @@ def self_test() -> None:
 
     workflow_path = Path(__file__).parents[1] / "workflows" / "sandbox-image.yml"
     workflow = workflow_path.read_text(encoding="utf-8")
+
+    def reject_workflow(candidate: str, expected: str) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sandbox-image.yml"
+            path.write_text(candidate, encoding="utf-8")
+            try:
+                check_workflow(path)
+            except ValueError as exc:
+                if expected not in str(exc):
+                    raise
+            else:
+                raise AssertionError(f"accepted workflow violating {expected}")
+
+    check_workflow(workflow_path)
+    unbound_build = workflow.replace(
+        "  manifest:\n",
+        "      - uses: actions/checkout@" + "a" * 40 + "\n  manifest:\n",
+        1,
+    )
+    reject_workflow(
+        unbound_build,
+        "build: checkout at step line",
+    )
+    build_ref = "          ref: ${{ needs.admit.outputs.sha }}\n"
+    assert workflow.count(build_ref) == 1
+    reject_workflow(
+        workflow.replace(build_ref, "", 1),
+        "build: checkout at step line",
+    )
+    ref_in_env = workflow.replace(
+        "        with:\n" + build_ref,
+        "        with:\n          fetch-depth: 1\n        env:\n"
+        "          EXPECTED_REF: ${{ needs.admit.outputs.sha }}\n",
+        1,
+    )
+    reject_workflow(ref_in_env, "build: checkout at step line")
+    foreign_repository = workflow.replace(
+        "        with:\n" + build_ref,
+        "        with:\n          repository: other/repo\n" + build_ref,
+        1,
+    )
+    reject_workflow(foreign_repository, "must use the workflow repository")
+    named_build = workflow.replace(
+        "      - uses: actions/checkout@",
+        "      - name: Check out admitted source\n"
+        "        uses: actions/checkout@",
+        1,
+    )
     with tempfile.TemporaryDirectory() as directory:
-        path = Path(directory) / "sandbox-image.yml"
-        path.write_text(
-            workflow + "\n      - uses: actions/checkout@" + "a" * 40 + "\n",
-            encoding="utf-8",
-        )
+        named_path = Path(directory) / "sandbox-image.yml"
+        named_path.write_text(named_build, encoding="utf-8")
         try:
-            check_workflow(path)
+            check_workflow(named_path)
         except ValueError as exc:
-            if "checkout must name the admitted main ref or commit" not in str(exc):
-                raise
-        else:
-            raise AssertionError("accepted an unbound source checkout")
+            raise AssertionError(f"rejected named checkout step: {exc}") from exc
+    publisher_checkout = workflow + (
+        "      - name: Unapproved publisher checkout\n"
+        "        uses: actions/checkout@" + "a" * 40 + "\n"
+        "        with:\n          ref: refs/heads/main\n"
+    )
+    reject_workflow(publisher_checkout, "manifest: checkout is not permitted")
 
     manifest = {
         "schemaVersion": 2,
