@@ -1452,6 +1452,18 @@
       "summary": "Complete runtime TUI localization and define plugin-visible string participation."
     },
     {
+      "change": "fail-closed-interactive-rebase",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-373",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "Make interactive rebase planning, prepared todo consumption, live todo edits, and outcome classification fail closed against exact repository generations."
+    },
+    {
       "change": "file-pipeline-worktrees-by-default",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
