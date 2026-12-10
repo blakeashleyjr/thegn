@@ -1560,18 +1560,27 @@ pub(crate) fn verify_v83_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// v84: key calendar components by account, UID, and normalized recurrence id.
-/// Existing cache rows become masters; clearing every cursor forces a full
-/// provider snapshot so detached components cannot remain collapsed.
+/// v84: key calendar components by account, resource, UID, and recurrence id.
+/// This idempotent cache rebuild also repairs databases that already ran the
+/// first v84 form, preserving each opaque resource mapping and forcing a
+/// snapshot to repopulate resource identities in cached event JSON.
 pub(crate) fn migrate_v84(conn: &Connection) -> Result<()> {
-    if has_column(conn, "calendar_events", "rid") {
+    if has_column(conn, "calendar_events", "resource_key") {
         return Ok(());
     }
+    let has_rid = has_column(conn, "calendar_events", "rid");
+    let href_expr = if has_column(conn, "calendar_events", "href") {
+        "COALESCE(href, '')"
+    } else {
+        "''"
+    };
+    let rid_expr = if has_rid { "rid" } else { "''" };
     let tx = conn.unchecked_transaction()?;
-    tx.execute_batch(
+    tx.execute_batch(&format!(
         "
          CREATE TABLE calendar_events_v84 (
              account TEXT NOT NULL,
+             resource_key TEXT NOT NULL DEFAULT '',
              uid TEXT NOT NULL,
              calendar TEXT NOT NULL DEFAULT '',
              start_ms INTEGER NOT NULL,
@@ -1581,11 +1590,11 @@ pub(crate) fn migrate_v84(conn: &Connection) -> Result<()> {
              fetched_at INTEGER NOT NULL,
              href TEXT,
              rid TEXT NOT NULL DEFAULT '',
-             PRIMARY KEY (account, uid, rid)
+             PRIMARY KEY (account, resource_key, uid, rid)
          );
          INSERT INTO calendar_events_v84
-             (account, uid, calendar, start_ms, end_ms, recurring, json, fetched_at, href, rid)
-         SELECT account, uid, calendar, start_ms, end_ms, recurring, json, fetched_at, href, ''
+             (account, resource_key, uid, calendar, start_ms, end_ms, recurring, json, fetched_at, href, rid)
+         SELECT account, {href_expr}, uid, calendar, start_ms, end_ms, recurring, json, fetched_at, {href_expr}, {rid_expr}
          FROM calendar_events;
          DROP TABLE calendar_events;
          ALTER TABLE calendar_events_v84 RENAME TO calendar_events;
@@ -1593,7 +1602,7 @@ pub(crate) fn migrate_v84(conn: &Connection) -> Result<()> {
          CREATE INDEX calendar_events_recurring ON calendar_events(recurring);
          CREATE INDEX calendar_events_href ON calendar_events(account, href);
          UPDATE calendar_sync SET sync_token = '', fetched_at = 0;",
-    )?;
+    ))?;
     tx.commit()?;
     // The table rebuild releases the old calendar table's pages. Reclaim
     // those pages now so a fresh incremental-mode database does not start
@@ -1605,7 +1614,7 @@ pub(crate) fn migrate_v84(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Verify the v84 recurrence key and calendar lookup indexes.
+/// Verify the v84 resource and recurrence keys and calendar lookup indexes.
 pub(crate) fn verify_v84_schema(conn: &Connection) -> Result<()> {
     if !has_column(conn, "calendar_events", "rid") {
         bail!("schema v84 migration did not add calendar_events.rid");
@@ -1617,8 +1626,22 @@ pub(crate) fn verify_v84_schema(conn: &Connection) -> Result<()> {
             |row| row.get(0),
         )
         .optional()?;
-    if rid_pk != Some(3) {
-        bail!("schema v84 migration did not put rid in the calendar primary key");
+    let resource_pk: Option<i64> = conn
+        .query_row(
+            "SELECT pk FROM pragma_table_info('calendar_events') WHERE name = 'resource_key'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let uid_pk: Option<i64> = conn
+        .query_row(
+            "SELECT pk FROM pragma_table_info('calendar_events') WHERE name = 'uid'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if resource_pk != Some(2) || uid_pk != Some(3) || rid_pk != Some(4) {
+        bail!("schema v84 migration did not key rows by resource, UID, and rid");
     }
     for index_name in [
         "calendar_events_span",
@@ -3844,6 +3867,52 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(sync, vec![(String::new(), 0), (String::new(), 0)]);
+    }
+
+    #[test]
+    fn v84_repairs_the_first_resource_less_key_and_forces_a_snapshot() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE calendar_events (
+                 account TEXT NOT NULL, uid TEXT NOT NULL, rid TEXT NOT NULL DEFAULT '',
+                 calendar TEXT NOT NULL DEFAULT '', start_ms INTEGER NOT NULL,
+                 end_ms INTEGER NOT NULL, recurring INTEGER NOT NULL DEFAULT 0,
+                 json TEXT NOT NULL, fetched_at INTEGER NOT NULL, href TEXT,
+                 PRIMARY KEY(account, uid, rid));
+             INSERT INTO calendar_events VALUES ('acct','series','','','1','2',0,'{}',3,'/opaque/one');
+             CREATE TABLE calendar_sync (
+                 account TEXT PRIMARY KEY, provider TEXT NOT NULL DEFAULT '',
+                 sync_token TEXT NOT NULL DEFAULT '', fetched_at INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO calendar_sync VALUES ('acct','caldav','old-cursor',77);",
+        )
+        .unwrap();
+
+        super::migrate_v84(&conn).unwrap();
+        super::verify_v84_schema(&conn).unwrap();
+        let cursor: (String, i64) = conn
+            .query_row(
+                "SELECT sync_token, fetched_at FROM calendar_sync WHERE account='acct'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(cursor, (String::new(), 0));
+        conn.execute(
+            "INSERT INTO calendar_events
+             (account, resource_key, uid, rid, calendar, start_ms, end_ms, recurring, json, fetched_at, href)
+             VALUES ('acct', ?1, 'series', '', '', 1, 2, 0, '{}', 3, ?1),
+                    ('acct', ?2, 'series', '', '', 1, 2, 0, '{}', 3, ?2)",
+            rusqlite::params!["/opaque/one", "/opaque/two"],
+        )
+        .unwrap();
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM calendar_events WHERE account='acct' AND uid='series'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 2);
     }
 
     #[test]

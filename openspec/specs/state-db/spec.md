@@ -324,13 +324,16 @@ One row per event, rather than one document per account, is required so that an
 incremental sync can apply a single deletion without refetching the account, and
 so a one-month query does not deserialize a year.
 
-Calendar cache identity SHALL include account, series UID, and normalized
-recurrence ID, preserving the master and every detached occurrence as separate
-rows. Each row SHALL retain its opaque provider resource key when supplied.
+Calendar cache identity SHALL include account, opaque provider resource key,
+series UID, and normalized recurrence ID, preserving independent resources,
+the master, and every detached occurrence as separate rows. Providers without a
+resource key SHALL use the empty resource key.
 Deleting a resource SHALL remove every component row mapped to that exact key;
 the key MUST NOT be inferred from the UID. When a schema migration cannot
-reconstruct recurrence identity, it SHALL preserve existing rows as masters
-and clear provider cursors so a full snapshot can repopulate the cache.
+reconstruct resource identity, it SHALL preserve available rows and clear
+provider cursors so a full snapshot can repopulate the cache. The v84 cache
+rebuild SHALL retain known hrefs, add resource-scoped keys, and clear cursors
+because older caches may have already collapsed same-UID resources.
 
 Both tables are caches — the provider is the source of truth — so dropping them
 MUST be safe and MUST result only in a re-sync.

@@ -511,7 +511,7 @@ impl EventTime {
     }
 }
 
-/// A globally unique event id, `"<source>/<uid>"`.
+/// A globally unique event id with length-prefixed identity fields.
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema,
 )]
@@ -520,7 +520,7 @@ pub struct EventId(pub String);
 
 impl EventId {
     pub fn new(source: &str, uid: &str) -> Self {
-        EventId(format!("{source}/{uid}"))
+        EventId(format!("{}:{source}{}:{uid}", source.len(), uid.len()))
     }
     pub fn as_str(&self) -> &str {
         &self.0
@@ -680,6 +680,10 @@ pub struct CalEvent {
     /// this component overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recurrence_id: Option<EventTime>,
+    /// Provider resource identity when a provider exposes one (for example a
+    /// CalDAV href). Optional for older plugins and providers without resources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
     #[serde(default)]
     pub reminders: Vec<Reminder>,
     /// Provider validator for conditional fetches (an ICS `ETag`).
@@ -718,6 +722,7 @@ impl CalEvent {
             organizer: String::new(),
             recurrence: None,
             recurrence_id: None,
+            resource_id: None,
             reminders: Vec::new(),
             etag: String::new(),
             updated_at_ms: 0,
@@ -725,17 +730,27 @@ impl CalEvent {
         }
     }
 
-    /// The globally unique id for this event. A master keeps `source/uid`;
-    /// an override appends its normalized `RECURRENCE-ID` key.
+    /// The globally unique id for this event, including its resource when the
+    /// provider exposes one and its normalized `RECURRENCE-ID` when present.
     pub fn id(&self) -> EventId {
-        let base = EventId::new(self.source.as_str(), &self.uid);
+        let resource = self.resource_id.as_deref().unwrap_or("");
+        let event_key = format!(
+            "{}:{resource}{}:{}",
+            resource.len(),
+            self.uid.len(),
+            self.uid
+        );
+        let base = EventId::new(self.source.as_str(), &event_key);
         match &self.recurrence_id {
             None => base,
-            Some(_) => EventId(format!(
-                "{};RECURRENCE-ID={}",
-                base.0,
-                self.recurrence_key()
-            )),
+            Some(_) => {
+                let recurrence_key = self.recurrence_key();
+                EventId(format!(
+                    "{}R{}:{recurrence_key}",
+                    base.0,
+                    recurrence_key.len()
+                ))
+            }
         }
     }
 
@@ -753,13 +768,13 @@ impl CalEvent {
             EventTime::Date { date } => date.format("%Y%m%d").to_string(),
             timed => timed
                 .instant_in(chrono_tz::Tz::UTC, GapPolicy::ShiftForward)
-                .map(|at| at.format("%Y%m%dT%H%M%SZ").to_string())
+                .map(|at| at.format("%Y%m%dT%H%M%S%.fZ").to_string())
                 .unwrap_or_else(|| match timed {
                     EventTime::Date { date } => date.format("%Y%m%d").to_string(),
                     EventTime::Zoned { local, .. } => {
-                        format!("L{}", local.format("%Y%m%dT%H%M%S"))
+                        format!("L{}", local.format("%Y%m%dT%H%M%S%.f"))
                     }
-                    EventTime::Instant { at } => format!("L{}", at.format("%Y%m%dT%H%M%S")),
+                    EventTime::Instant { at } => format!("L{}", at.format("%Y%m%dT%H%M%S%.f")),
                 }),
         }
     }
@@ -830,6 +845,7 @@ impl CalEvent {
             organizer: self.organizer.clone(),
             recurrence: None,
             recurrence_id: self.recurrence_id.clone(),
+            resource_id: self.resource_id.clone(),
             reminders: self.reminders.clone(),
             etag: self.etag.clone(),
             updated_at_ms: self.updated_at_ms,
@@ -1290,11 +1306,15 @@ pub fn expand_calendar_with_budget(
     let mut out: BTreeMap<NaiveDate, Vec<Arc<CalEvent>>> = BTreeMap::new();
     let mut unique = Vec::new();
     let mut skipped = 0usize;
-    let mut overrides: HashMap<(&str, &str), HashSet<String>> = HashMap::new();
+    let mut overrides: HashMap<(&str, &str, Option<&str>), HashSet<String>> = HashMap::new();
     for event in events {
         if let Some(recurrence_id) = &event.recurrence_id {
             overrides
-                .entry((event.source.as_str(), event.uid.as_str()))
+                .entry((
+                    event.source.as_str(),
+                    event.uid.as_str(),
+                    event.resource_id.as_deref(),
+                ))
                 .or_default()
                 .insert(CalEvent::recurrence_key_of(recurrence_id));
         }
@@ -1305,7 +1325,7 @@ pub fn expand_calendar_with_budget(
             continue;
         }
         let overridden = if e.recurrence_id.is_none() {
-            overrides.get(&(e.source.as_str(), e.uid.as_str()))
+            overrides.get(&(e.source.as_str(), e.uid.as_str(), e.resource_id.as_deref()))
         } else {
             None
         };

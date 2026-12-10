@@ -844,12 +844,36 @@ fn event_ids_are_namespaced_by_source() {
         zoned(2026, 8, 21, 10, 0, "UTC"),
     );
     e.source = SourceId("ics:work".into());
-    assert_eq!(e.id().as_str(), "ics:work/abc");
-    assert_eq!(e.id().to_string(), "ics:work/abc");
+    assert_eq!(e.id().as_str(), "8:ics:work7:0:3:abc");
+    assert_eq!(e.id().to_string(), "8:ics:work7:0:3:abc");
     // The same uid from two accounts must not collide.
     let mut other = e.clone();
     other.source = SourceId("ics:home".into());
     assert_ne!(e.id(), other.id());
+
+    let mut colliding_source = e.clone();
+    colliding_source.source = SourceId("work/team".into());
+    colliding_source.uid = "a".into();
+    let mut colliding_uid = e.clone();
+    colliding_uid.source = SourceId("work".into());
+    colliding_uid.uid = "team/a".into();
+    assert_ne!(colliding_source.id(), colliding_uid.id());
+
+    let mut master = e.clone();
+    master.uid = "series;RECURRENCE-ID=20260803T090000Z".into();
+    let mut detached = e.clone();
+    detached.uid = "series".into();
+    detached.recurrence_id = Some(EventTime::Instant {
+        at: "2026-08-03T09:00:00Z".parse().unwrap(),
+    });
+    assert_ne!(master.id(), detached.id());
+
+    let mut precise = detached.clone();
+    precise.recurrence_id = Some(EventTime::Instant {
+        at: "2026-08-03T09:00:00.250Z".parse().unwrap(),
+    });
+    assert_ne!(detached.recurrence_key(), precise.recurrence_key());
+    assert_ne!(detached.id(), precise.id());
 }
 
 #[test]
@@ -867,6 +891,8 @@ fn a_minimal_plugin_event_deserializes_and_unknown_fields_are_ignored() {
     assert_eq!(e.title, "Standup");
     assert_eq!(e.status, EventStatus::Confirmed);
     assert_eq!(e.busy, Busy::Busy);
+    assert!(e.recurrence_id.is_none());
+    assert!(e.resource_id.is_none());
     assert!(e.reminders.is_empty());
     assert!(e.extra.is_empty());
     assert_eq!(e.dates_in(Tz::UTC), vec![d(2026, 8, 21)]);
