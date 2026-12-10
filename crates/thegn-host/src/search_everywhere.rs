@@ -2817,6 +2817,41 @@ mod tests {
     }
 
     #[test]
+    fn settings_section_and_prefix_are_visible_in_palette_frames() {
+        let settings =
+            crate::palette::PaletteItem::new("help:config-reference", "file_max_results")
+                .with_source(thegn_core::palette_search::Source::Settings);
+        let mut session = PaletteSession::new_main(vec![settings]);
+        let mut surface = Surface::new(90, 30);
+        session.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 90,
+                rows: 30,
+            },
+        );
+        assert!(surface.screen_chars_to_string().contains("Settings"));
+
+        for ch in "=file_max_results".chars() {
+            session.push_char(ch);
+        }
+        let mut surface = Surface::new(90, 30);
+        session.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 90,
+                rows: 30,
+            },
+        );
+        let text = surface.screen_chars_to_string().to_lowercase();
+        assert!(text.contains(&PaletteMode::Settings.chip_label().trim().to_lowercase()));
+    }
+
+    #[test]
     fn all_mode_scrolls_hits_across_sections_without_orphan_headers() {
         let mut items = (0..6)
             .map(|index| {

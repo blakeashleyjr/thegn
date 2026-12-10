@@ -36,7 +36,10 @@ with all-mode caps of 6, 4, 4, 3, 3, 3, 3, and 2 rows respectively. Help SHALL
 be suppressed when an action or worktree has a word-prefix or better match.
 Terminal output and issue body matches SHALL require a literal smart-case
 substring. Settings results SHALL use the generated configuration-reference
-page from the existing help registry.
+page from the existing help registry. Settings matching SHALL use documented
+setting keys, their section names and the reference title, not arbitrary prose
+from the page. A matching setting row SHALL identify its key and open the
+generated reference when selected.
 
 In mixed All results, Actions with exact, label-prefix, or word-prefix scores
 SHALL rank before non-action rows, with frecency breaking ties within a score

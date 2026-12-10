@@ -21,10 +21,11 @@ actions:
 # Command palette
 
 `Ctrl-Space` opens the universal palette. It brings actions, worktrees, files,
-issues, settings and help into one searchable surface. Settings search uses the
-generated configuration reference. Terminal output and pull requests / CI are
-empty source slots for now. Type a query to filter, `↵` runs the selected row,
-`Esc` closes, and `Tab` cycles modes. Each action row shows its effective
+issues, settings and help into one searchable surface. Settings search uses
+documented configuration keys, section names and the generated reference title;
+selecting a setting opens that reference. Terminal output and pull requests /
+CI are empty source slots for now. Type a query to filter, `↵` runs the selected
+row, `Esc` closes, and `Tab` cycles modes. Each action row shows its effective
 chord.
 
 ## Sections
@@ -66,7 +67,7 @@ prefix clears it and returns to All before the palette is dismissed.
 | `%`      | Tests           | Discovered tests                                        |
 | `^`      | Pull requests   | Pull requests and CI (empty source slot for now)        |
 | `&`      | Issues          | Issues                                                  |
-| `=`      | Settings        | Configuration keys and the generated config reference   |
+| `=`      | Settings        | Documented configuration keys and sections                |
 | `?`      | Help            | Help topics only                                        |
 | `\|`     | Terminal output | Terminal output source (no rows in the current palette) |
 
