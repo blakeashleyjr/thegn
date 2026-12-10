@@ -895,9 +895,6 @@ pub(crate) struct Panes {
     /// pane exits within the threshold it's counted as a crash even if it wrote
     /// output (bwrap prints an error message before dying).
     spawn_times: std::collections::HashMap<u32, std::time::Instant>,
-    /// Pane ids whose launch argv includes the host CPU systemd scope wrapper.
-    /// A nonzero exit can mean the user manager rejected that scope.
-    pub(crate) scope_launches: std::collections::HashSet<u32>,
     /// Start stamps retained until each pane's first output, which is an
     /// explicit shell-readiness proxy rather than a prompt detector.
     launch_started_at: std::collections::HashMap<u32, std::time::Instant>,
@@ -991,7 +988,6 @@ impl Panes {
             tx,
             waker: None,
             spawn_times: std::collections::HashMap::new(),
-            scope_launches: std::collections::HashSet::new(),
             launch_started_at: std::collections::HashMap::new(),
             editor_files: std::collections::HashMap::new(),
             dispatch_panes: std::collections::HashMap::new(),
@@ -1046,7 +1042,6 @@ impl Panes {
             tx,
             waker: Some(waker),
             spawn_times: std::collections::HashMap::new(),
-            scope_launches: std::collections::HashSet::new(),
             launch_started_at: std::collections::HashMap::new(),
             editor_files: std::collections::HashMap::new(),
             dispatch_panes: std::collections::HashMap::new(),
@@ -1189,25 +1184,14 @@ impl Panes {
         let _phase = crate::perf_timing::LaunchPhase::start("pane.host_spawn_and_session_schedule");
         let argv = strip_git_scrub_prefix(argv).unwrap_or(argv);
         let env = git_scrubbed_env(env);
-        let scope_capped = argv.first().map(String::as_str) == Some("systemd-run")
-            && argv
-                .iter()
-                .take_while(|word| word.as_str() != "--")
-                .any(|word| word.as_str() == "--scope");
         let _admission =
             crate::worktree_admission::admit_pane_open(root).map_err(|why| anyhow::anyhow!(why))?;
         if self.daemon_cfg.is_some() {
             match self.spawn_daemon_backed(argv, cwd, &env, center, None, None) {
                 Ok(id) => {
-                    if scope_capped {
-                        self.scope_launches.insert(id);
-                    }
                     return Ok(id);
                 }
                 Err(e) => {
-                    if scope_capped {
-                        thegn_core::sandbox_cpucap::invalidate_scope_probe();
-                    }
                     let line = spawn_failure_line(&e);
                     tracing::warn!(
                         target: "thegn::daemon",
@@ -1222,20 +1206,7 @@ impl Panes {
                 }
             }
         }
-        match self.spawn_in_process(argv, cwd, &env, center) {
-            Ok(id) => {
-                if scope_capped {
-                    self.scope_launches.insert(id);
-                }
-                Ok(id)
-            }
-            Err(error) => {
-                if scope_capped {
-                    thegn_core::sandbox_cpucap::invalidate_scope_probe();
-                }
-                Err(error)
-            }
-        }
+        self.spawn_in_process(argv, cwd, &env, center)
     }
 
     /// As [`Panes::spawn_argv_env`], but ALWAYS in-process — never
@@ -1513,7 +1484,6 @@ impl Panes {
     /// removes the pane from the live table.
     pub(crate) fn forget_pane_metadata(&mut self, id: u32) {
         self.spawn_times.remove(&id);
-        self.scope_launches.remove(&id);
         self.editor_files.remove(&id);
         self.dispatch_panes.remove(&id);
         self.spawn_progress.remove(&id);

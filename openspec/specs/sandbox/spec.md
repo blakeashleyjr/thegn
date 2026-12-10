@@ -193,7 +193,11 @@ exit nonzero.
 When a local host pane needs a systemd CPU scope, the systemd user-manager
 usability check SHALL have a finite deadline and SHALL be reused briefly only
 for the user-manager environment that was checked. A failed scoped pane open
-SHALL invalidate that manager's cached result so a later open can probe again.
+SHALL invalidate the manager key used to compose that launch so a later open
+can probe again. A normal shell exit status SHALL NOT invalidate the result.
+Concurrent probes for one manager SHALL NOT republish a result from before an
+invalidation. Cold and expired control-API probes SHALL run outside async
+request workers, including raw session opens and forks.
 When the scope check is unavailable or fails, the pane SHALL keep the existing
 plain-shell fallback behavior.
 

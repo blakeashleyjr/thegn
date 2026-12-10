@@ -2261,7 +2261,7 @@ impl DaemonService {
             // The resolved argv is already sandbox-wrapped AND CPU-capped by
             // `enter_argv`; a raw caller's argv is capped here, unless it says
             // it already did so itself (the compositor does).
-            let (argv, cwd_s, env_pairs, worktree) = match &resolved {
+            let (mut argv, cwd_s, env_pairs, worktree) = match &resolved {
                 Some(r) => (
                     r.argv.clone(),
                     r.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
@@ -2269,10 +2269,7 @@ impl DaemonService {
                     spec.worktree.clone().or_else(|| spec.cwd.clone()),
                 ),
                 None => (
-                    thegn_core::sandbox_cpucap::wrap_control_argv(
-                        spec.argv.clone(),
-                        spec.already_capped,
-                    ),
+                    spec.argv.clone(),
                     spec.cwd.clone(),
                     Vec::new(),
                     spec.worktree.clone(),
@@ -2354,6 +2351,21 @@ impl DaemonService {
             let mut env = env_pairs;
             env.extend(spec.env.iter().cloned());
             let env = session_identity_env(&id, &self.endpoint, &env);
+            if resolved.is_none() {
+                let raw_argv = std::mem::take(&mut argv);
+                let launch_env = env.clone();
+                let already_capped = spec.already_capped;
+                let (wrapped, _, _) = tokio::task::spawn_blocking(move || {
+                    thegn_core::sandbox_cpucap::wrap_control_argv_reporting_for_env(
+                        raw_argv,
+                        already_capped,
+                        &launch_env,
+                    )
+                })
+                .await
+                .map_err(|error| ControlError::Internal(anyhow::Error::new(error)))?;
+                argv = wrapped;
+            }
             let program = match &spec.agent {
                 Some(a) => a.agent.clone(),
                 None => crate::pane::program_name(&argv),
