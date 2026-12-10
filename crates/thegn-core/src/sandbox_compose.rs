@@ -233,13 +233,19 @@ pub(crate) fn teardown_projects_for(
 /// A bounded Compose startup or verification failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ComposeError {
-    Unsupported { backend: &'static str },
+    Unsupported {
+        backend: &'static str,
+    },
     Spawn,
     Supervise(thegn_proc::ProcError),
     Wait(thegn_proc::ProcError),
     Read(thegn_proc::ProcError),
     Timeout,
-    Exit { code: Option<i32>, stderr: String },
+    Exit {
+        code: Option<i32>,
+        stderr: String,
+        stderr_error: Option<thegn_proc::ProcError>,
+    },
     OutputLimit,
     NotRunning,
 }
@@ -255,11 +261,21 @@ impl fmt::Display for ComposeError {
             Self::Wait(error) => write!(f, "unable to wait for Compose command: {error}"),
             Self::Read(error) => write!(f, "unable to read Compose output: {error}"),
             Self::Timeout => write!(f, "Compose command timed out"),
-            Self::Exit { code, stderr } => write!(
-                f,
-                "Compose exited with status {code:?}: {:?}",
-                stderr.trim()
-            ),
+            Self::Exit {
+                code,
+                stderr,
+                stderr_error,
+            } => {
+                write!(
+                    f,
+                    "Compose exited with status {code:?}: {:?}",
+                    stderr.trim()
+                )?;
+                if let Some(error) = stderr_error {
+                    write!(f, " (stderr capture failed: {error})")?;
+                }
+                Ok(())
+            }
             Self::OutputLimit => write!(f, "Compose output exceeded its size limit"),
             Self::NotRunning => write!(f, "Compose started no running service"),
         }
@@ -1304,7 +1320,11 @@ fn inspect_project(
             stderr: Some(COMPOSE_CONFIG_STDERR_LIMIT),
         },
     );
-    let ps_success = matches!(&ps, ProcOutcome::Exited { status, .. } if status.success());
+    let ps_success = matches!(
+        &ps,
+        ProcOutcome::Exited { status, .. } | ProcOutcome::Read { status, .. }
+            if status.success()
+    );
     let ps = if ps_success {
         match ps.into_stdout() {
             Some((true, stdout)) => Some(stdout),
@@ -1332,7 +1352,11 @@ fn inspect_project(
                 stderr: Some(COMPOSE_CONFIG_STDERR_LIMIT),
             },
         );
-        let success = matches!(&outcome, ProcOutcome::Exited { status, .. } if status.success());
+        let success = matches!(
+            &outcome,
+            ProcOutcome::Exited { status, .. } | ProcOutcome::Read { status, .. }
+                if status.success()
+        );
         if success {
             match outcome.into_stdout() {
                 Some((true, stdout)) => Some(stdout),
@@ -1375,7 +1399,11 @@ fn attest_runtime(
                         stderr: Some(COMPOSE_CONFIG_STDERR_LIMIT),
                     },
                 );
-                if !matches!(outcome, ProcOutcome::Exited { status, .. } if status.success()) {
+                if !matches!(
+                    outcome,
+                    ProcOutcome::Exited { status, .. } | ProcOutcome::Read { status, .. }
+                        if status.success()
+                ) {
                     tracing::warn!(target: "thegn::sandbox", project, "failed to stop refused Compose project");
                 }
             }
@@ -1509,22 +1537,24 @@ pub(crate) fn run_up_checked(
         },
     );
     let (up_success, up_code) = match &up_outcome {
-        ProcOutcome::Exited { status, .. } => (status.success(), status.code()),
+        ProcOutcome::Exited { status, .. } | ProcOutcome::Read { status, .. } => {
+            (status.success(), status.code())
+        }
         ProcOutcome::Timeout(_) => return Err(ComposeError::Timeout),
         ProcOutcome::OutputLimit(_) => return Err(ComposeError::OutputLimit),
         ProcOutcome::Spawn(_) => return Err(ComposeError::Spawn),
         ProcOutcome::Supervise(error) => return Err(ComposeError::Supervise(error.clone())),
         ProcOutcome::Wait(error) => return Err(ComposeError::Wait(error.clone())),
-        ProcOutcome::Read(error) => return Err(ComposeError::Read(error.clone())),
     };
     if !up_success {
-        let stderr = up_outcome
-            .try_into_stderr()
-            .map(|(_, stderr)| stderr)
-            .unwrap_or_else(|_| "<stderr truncated>".into());
+        let (stderr, stderr_error) = match up_outcome.try_into_stderr() {
+            Ok((_, stderr)) => (stderr, None),
+            Err(error) => (format!("<stderr capture failed: {error}>"), Some(error)),
+        };
         return Err(ComposeError::Exit {
             code: up_code,
             stderr,
+            stderr_error,
         });
     }
     if let Err(error) = up_outcome.try_into_stderr() {
@@ -1540,22 +1570,24 @@ pub(crate) fn run_up_checked(
         },
     );
     let (ps_success, ps_code) = match &ps_outcome {
-        ProcOutcome::Exited { status, .. } => (status.success(), status.code()),
+        ProcOutcome::Exited { status, .. } | ProcOutcome::Read { status, .. } => {
+            (status.success(), status.code())
+        }
         ProcOutcome::Timeout(_) => return Err(ComposeError::Timeout),
         ProcOutcome::OutputLimit(_) => return Err(ComposeError::OutputLimit),
         ProcOutcome::Spawn(_) => return Err(ComposeError::Spawn),
         ProcOutcome::Supervise(error) => return Err(ComposeError::Supervise(error.clone())),
         ProcOutcome::Wait(error) => return Err(ComposeError::Wait(error.clone())),
-        ProcOutcome::Read(error) => return Err(ComposeError::Read(error.clone())),
     };
     if !ps_success {
-        let stderr = ps_outcome
-            .try_into_stderr()
-            .map(|(_, stderr)| stderr)
-            .unwrap_or_else(|_| "<stderr truncated>".into());
+        let (stderr, stderr_error) = match ps_outcome.try_into_stderr() {
+            Ok((_, stderr)) => (stderr, None),
+            Err(error) => (format!("<stderr capture failed: {error}>"), Some(error)),
+        };
         return Err(ComposeError::Exit {
             code: ps_code,
             stderr,
+            stderr_error,
         });
     }
     let (_, running) = ps_outcome
@@ -1590,16 +1622,18 @@ fn up_attested(
     );
     let status = match &inspection {
         ProcOutcome::Exited { status, .. } => Some((status.success(), status.code())),
+        ProcOutcome::Read { status, .. } => Some((status.success(), status.code())),
         ProcOutcome::Timeout(_)
         | ProcOutcome::OutputLimit(_)
         | ProcOutcome::Spawn(_)
         | ProcOutcome::Supervise(_)
-        | ProcOutcome::Wait(_)
-        | ProcOutcome::Read(_) => None,
+        | ProcOutcome::Wait(_) => None,
     };
     if !blocked_env.is_empty() && !matches!(status, Some((true, _))) {
         return Err(anyhow::anyhow!(
-            "Compose environment policy could not be verified; refusing to launch while blocked environment keys are configured"
+            "Compose environment policy could not be verified ({}); refusing to launch while blocked environment keys are configured: {}",
+            inspection_failure(&inspection),
+            blocked_env.join(", ")
         ));
     }
     let mut inspected_config = None;
@@ -1631,24 +1665,26 @@ fn up_attested(
                 inspected_config = Some(output);
                 None
             }
-            Ok((false, _)) | Err(_) => {
+            Ok((false, _)) => {
                 return Err(anyhow::anyhow!(
-                    "effective Compose config could not be verified: output exceeded its size limit"
+                    "effective Compose config inspection did not succeed: {}",
+                    inspection_failure(&inspection)
+                ));
+            }
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "effective Compose config could not be verified: {error}"
                 ));
             }
         },
-        Some((false, code)) => Some(format!("Compose config exited with status {code:?}")),
-        None => match inspection {
-            ProcOutcome::Timeout(_) => Some("Compose config inspection timed out".into()),
-            ProcOutcome::Spawn(_)
-            | ProcOutcome::OutputLimit(_)
-            | ProcOutcome::Supervise(_)
-            | ProcOutcome::Wait(_)
-            | ProcOutcome::Read(_) => {
-                Some("Compose config inspection could not run".into())
-            }
-            ProcOutcome::Exited { .. } => Some("Compose config inspection failed".into()),
-        },
+        Some((false, code)) => Some(format!(
+            "Compose config exited with status {code:?} ({})",
+            inspection_failure(&inspection)
+        )),
+        None => Some(format!(
+            "Compose config inspection failed: {}",
+            inspection_failure(&inspection)
+        )),
     };
     let (launch_up, launch_ps, pinned_file) =
         match (verified.is_none(), inspected_config.as_deref()) {
@@ -1669,6 +1705,23 @@ fn up_attested(
     Ok(EnsureReport {
         compose_unverified: verified,
     })
+}
+
+fn inspection_failure(outcome: &crate::sandbox::proc::ProcOutcome) -> String {
+    use crate::sandbox::proc::ProcOutcome;
+
+    match outcome {
+        ProcOutcome::Spawn(error)
+        | ProcOutcome::Timeout(error)
+        | ProcOutcome::OutputLimit(error)
+        | ProcOutcome::Supervise(error)
+        | ProcOutcome::Wait(error) => error.to_string(),
+        ProcOutcome::Read { error, .. } => error.to_string(),
+        ProcOutcome::Exited { status, .. } if !status.success() => {
+            format!("exited with status {:?}", status.code())
+        }
+        ProcOutcome::Exited { .. } => "captured output could not be verified".into(),
+    }
 }
 
 /// Start the declared project and verify its requested service is running.
@@ -1886,9 +1939,21 @@ mod tests {
             ComposeError::Exit {
                 code: Some(2),
                 stderr: "  boom  ".into(),
+                stderr_error: None,
             }
             .to_string(),
             "Compose exited with status Some(2): \"boom\""
+        );
+        assert_eq!(
+            ComposeError::Exit {
+                code: Some(7),
+                stderr: "<stderr capture failed: stderr exceeded its byte cap>".into(),
+                stderr_error: Some(thegn_proc::ProcError::OutputLimit(
+                    thegn_proc::Which::Stderr,
+                )),
+            }
+            .to_string(),
+            "Compose exited with status Some(7): \"<stderr capture failed: stderr exceeded its byte cap>\" (stderr capture failed: stderr exceeded its byte cap)"
         );
         assert_eq!(
             ComposeError::OutputLimit.to_string(),
@@ -2303,6 +2368,7 @@ mod tests {
             Err(ComposeError::Exit {
                 code: Some(3),
                 stderr: "boom\n".into(),
+                stderr_error: None,
             })
         );
     }
@@ -2495,6 +2561,25 @@ mod tests {
             Err(ComposeError::Exit {
                 code: Some(2),
                 stderr: "ps-failed\n".into(),
+                stderr_error: None,
+            })
+        );
+        assert_eq!(
+            run_up_checked(
+                &shell("true"),
+                &shell("head -c 70000 /dev/zero >&2; exit 9"),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            ),
+            Err(ComposeError::Exit {
+                code: Some(9),
+                stderr: format!(
+                    "<stderr capture failed: {}>",
+                    thegn_proc::ProcError::OutputLimit(thegn_proc::Which::Stderr)
+                ),
+                stderr_error: Some(thegn_proc::ProcError::OutputLimit(
+                    thegn_proc::Which::Stderr,
+                )),
             })
         );
     }
@@ -2511,7 +2596,13 @@ mod tests {
             ),
             Err(ComposeError::Exit {
                 code: Some(7),
-                stderr: "<stderr truncated>".into(),
+                stderr: format!(
+                    "<stderr capture failed: {}>",
+                    thegn_proc::ProcError::OutputLimit(thegn_proc::Which::Stderr)
+                ),
+                stderr_error: Some(thegn_proc::ProcError::OutputLimit(
+                    thegn_proc::Which::Stderr,
+                )),
             })
         );
     }
@@ -2831,6 +2922,14 @@ mod tests {
         )
         .unwrap();
         assert!(timed.compose_unverified.is_some());
+        assert!(
+            timed
+                .compose_unverified
+                .as_deref()
+                .unwrap()
+                .contains("timed out"),
+            "the unverified reason should preserve the timeout cause"
+        );
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
@@ -2847,10 +2946,24 @@ mod tests {
             protected: Vec::new(),
             ..Default::default()
         };
-        for (config_script, expected) in [
+        let mut cases = vec![
             ("printf 'not-json'".to_owned(), "could not be verified"),
-            ("head -c 1048577 /dev/zero".to_owned(), "size limit"),
-        ] {
+            (
+                "head -c 1048577 /dev/zero".to_owned(),
+                "exceeded its byte cap",
+            ),
+        ];
+        if std::process::Command::new("setsid")
+            .arg("true")
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            cases.push((
+                "setsid sleep 5 & exit 0".to_owned(),
+                "could not read stdout to EOF",
+            ));
+        }
+        for (config_script, expected) in cases {
             let error = up_attested(
                 &shell(&config_script),
                 &shell(&up_script),
@@ -2922,6 +3035,12 @@ mod tests {
         )
         .expect_err("blocked env policy must refuse if effective config is unavailable");
         assert!(uninspectable.to_string().contains("could not be verified"));
+        assert!(uninspectable.to_string().contains("GIT_DIR"));
+        assert!(
+            uninspectable
+                .to_string()
+                .contains("exited with status Some(1)")
+        );
         assert!(
             !marker.exists(),
             "up must not run without environment attestation"

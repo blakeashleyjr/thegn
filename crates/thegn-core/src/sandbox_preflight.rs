@@ -27,8 +27,8 @@ pub(crate) type PreflightRunner =
 /// `backend_enter_argv` exactly — same `oci_prefix` (so it targets the right
 /// local/remote daemon), same `--workdir <worktree>` gated on file access, same
 /// `<name> /bin/sh -lc <body>` shape — with two deliberate differences: the body
-/// is `true` (cheap, always succeeds *if the container can exec at all*) and
-/// there is no `-it` (a capture probe has no controlling TTY). Wrapped through
+/// is a cheap probe (`true`, with optional mount sentinels) and there is no `-it`
+/// (a capture probe has no controlling TTY). Wrapped through
 /// the placement so a remote OCI target is probed on its own host.
 pub(crate) fn preflight_exec_argv(spec: &SandboxSpec) -> Result<Vec<String>, String> {
     // Seam: the only fs touch. `mount_sentinels` is pure over `host_exists`, and
@@ -81,10 +81,10 @@ pub(crate) fn preflight_exec_argv_with(
 
 /// Verify the pane's exec path works before we spawn the (doomed) pane.
 ///
-/// `Ok(())` when a trivial `exec` into the container succeeds — the real pane
-/// will too. `Err(reason)` carries the container/runtime stderr (trimmed) on
-/// failure, or a synthetic message on timeout. No-op (`Ok`) for non-OCI backends,
-/// which have no container to exec into.
+/// `Ok(())` when the exec probe succeeds — the real pane will too.
+/// `Err(reason)` carries container/runtime stderr (trimmed) or the typed cause
+/// of a spawn, timeout, output-limit, supervision, wait, or read failure. No-op
+/// (`Ok`) for non-OCI backends, which have no container to exec into.
 ///
 /// Subprocess seam (`cov_ignore`, like the rest of the sandbox runtime); the pure
 /// argv builder above is unit-tested.
@@ -212,8 +212,9 @@ fn compose_exec_failure(stderr: &str) -> Option<String> {
 
 /// Like `sandbox::output_with_timeout` but captures **stderr** (where a container
 /// runtime writes its failure text) instead of stdout. Returns `(success, stderr)`
-/// or a typed process error on spawn failure, timeout, output-limit, or supervision failure.
-/// The probed command is `true`, so its output is tiny — reading after exit can't deadlock.
+/// or a typed process error on spawn, timeout, output-limit, supervision, wait,
+/// or read failure. The shared runner drains pipes while supervising; the probe
+/// body may include mount checks and is not always just `true`.
 fn output_stderr_with_timeout(
     argv: &[String],
     timeout: std::time::Duration,
@@ -511,6 +512,10 @@ mod tests {
             ))
         });
 
-        assert!(result.unwrap_err().contains("output exceeded its size limit"));
+        assert!(
+            result
+                .unwrap_err()
+                .contains("output exceeded its size limit")
+        );
     }
 }

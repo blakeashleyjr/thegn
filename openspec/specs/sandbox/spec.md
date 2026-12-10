@@ -419,8 +419,13 @@ runtime inspection SHALL attest every container ID returned by the project
 listing before the requested isolation class is reported; missing, extra, or
 mismatched inspected IDs SHALL downgrade the report to host-process isolation.
 OCI preflight and Compose startup refusals SHALL retain distinct timeout,
-output-limit, spawn, supervision, and read failure classes; captured output
-exceeding its bound SHALL be reported as an output-limit refusal.
+output-limit, spawn, supervision, wait, and read failure classes; captured output
+exceeding its bound SHALL be reported as an output-limit refusal. A nonzero
+Compose exit SHALL retain its exit status alongside any stderr capture failure.
+Compose config inspection diagnostics SHALL retain the process failure cause; an
+inspection that cannot verify configured blocked environment keys SHALL refuse
+before `up`, while an availability failure without blocked keys MAY launch with
+an unverified report.
 A kept OCI container SHALL be reused for a sealed spec only when it carries
 `thegn.seal_home=1` and binds exactly the required mounts, and a
 non-sealed spec SHALL NOT reuse a sealed container. The devenv `/nix` bind SHALL
