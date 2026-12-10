@@ -347,7 +347,7 @@ fn resolve_selection(rows: &[WorkspaceRow], args: &ForgetArgs) -> Result<Vec<Str
     if args.keep.is_empty() {
         let mut selected = Vec::new();
         for arg in &args.paths {
-            let path = resolve_registered(&rows, arg)?;
+            let path = resolve_registered(rows, arg)?;
             if !selected.contains(&path) {
                 selected.push(path);
             }
@@ -357,7 +357,7 @@ fn resolve_selection(rows: &[WorkspaceRow], args: &ForgetArgs) -> Result<Vec<Str
         let mut keep = Vec::new();
         for arg in &args.keep {
             keep.push(
-                resolve_registered(&rows, arg)
+                resolve_registered(rows, arg)
                     .with_context(|| {
                         format!(
                             "--keep {arg} must name exactly one registered workspace; refusing so a typo cannot forget everything"
@@ -403,10 +403,7 @@ fn resolve_registered(rows: &[WorkspaceRow], arg: &str) -> Result<String> {
         }
     }
     if given.is_absolute() && given.is_dir() {
-        let resolved_given = match std::fs::canonicalize(&given) {
-            Ok(path) => Some(path),
-            Err(_) => None,
-        };
+        let resolved_given = std::fs::canonicalize(&given).ok();
         let containing = rows
             .iter()
             .filter(|row| {
