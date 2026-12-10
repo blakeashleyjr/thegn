@@ -178,18 +178,23 @@ fn unknown_config_paths(
     path: &mut Vec<String>,
     unknown: &mut Vec<String>,
 ) {
-    let schema = resolve(defs, schema);
+    let schemas = schema_alternatives(defs, schema);
     match value {
         toml::Value::Table(table) => {
             for (key, child) in table {
                 path.push(key.clone());
-                let child_schema = schema
-                    .get("properties")
-                    .and_then(Value::as_object)
-                    .and_then(|properties| properties.get(key))
-                    .or_else(|| schema.get("additionalProperties"));
-                if let Some(child_schema) = child_schema {
-                    unknown_config_paths(defs, child_schema, child, path, unknown);
+                let child_schemas: Vec<&Value> = schemas
+                    .iter()
+                    .filter_map(|schema| {
+                        schema
+                            .get("properties")
+                            .and_then(Value::as_object)
+                            .and_then(|properties| properties.get(key))
+                            .or_else(|| schema.get("additionalProperties"))
+                    })
+                    .collect();
+                if !child_schemas.is_empty() {
+                    unknown_config_paths_many(defs, &child_schemas, child, path, unknown);
                 } else {
                     unknown.push(path.join("."));
                 }
@@ -197,14 +202,65 @@ fn unknown_config_paths(
             }
         }
         toml::Value::Array(array) => {
-            if let Some(items) = schema.get("items") {
+            let items: Vec<&Value> = schemas
+                .iter()
+                .filter_map(|schema| schema.get("items"))
+                .collect();
+            if !items.is_empty() {
                 for child in array {
-                    unknown_config_paths(defs, items, child, path, unknown);
+                    unknown_config_paths_many(defs, &items, child, path, unknown);
                 }
             }
         }
         _ => {}
     }
+}
+
+/// Return every schema branch that may describe this value. This matters for
+/// untagged config enums such as `HookEntry`, whose string shorthand and object
+/// form are represented by `anyOf` in schemars' output.
+fn schema_alternatives<'a>(
+    defs: &'a serde_json::Map<String, Value>,
+    schema: &'a Value,
+) -> Vec<&'a Value> {
+    let schema = resolve(defs, schema);
+    let branches = schema
+        .get("anyOf")
+        .or_else(|| schema.get("oneOf"))
+        .or_else(|| schema.get("allOf"))
+        .and_then(Value::as_array);
+    if let Some(branches) = branches {
+        branches
+            .iter()
+            .flat_map(|branch| schema_alternatives(defs, branch))
+            .collect()
+    } else {
+        vec![schema]
+    }
+}
+
+fn unknown_config_paths_many(
+    defs: &serde_json::Map<String, Value>,
+    schemas: &[&Value],
+    value: &toml::Value,
+    path: &mut Vec<String>,
+    unknown: &mut Vec<String>,
+) {
+    // Try every candidate schema and keep the one that recognizes the most
+    // input. A TOML object from an untagged enum should be checked against its
+    // object branch, not rejected because the string branch has no properties.
+    let mut best = Vec::new();
+    for schema in schemas {
+        let mut candidate = Vec::new();
+        unknown_config_paths(defs, schema, value, path, &mut candidate);
+        if candidate.len() < best.len() || best.is_empty() {
+            best = candidate;
+        }
+        if best.is_empty() {
+            break;
+        }
+    }
+    unknown.extend(best);
 }
 
 fn configuration_schema() -> (Value, serde_json::Map<String, Value>) {
