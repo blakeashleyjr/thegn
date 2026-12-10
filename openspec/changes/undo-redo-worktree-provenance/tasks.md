@@ -3,11 +3,19 @@
 ## Existing delivered slice
 
 - [x] 1.1 Key legacy undo marks by host-side worktree cache identity and migrate
-      only safely attributable rows.
+      only safely attributable rows. Evidence: `undo_marks_are_keyed_by_host_worktree_not_sandbox_path`,
+      `remote_locations_with_the_same_sandbox_path_have_separate_marks`, and
+      `v120_keeps_registered_host_marks_and_drops_ambiguous_sandbox_marks`.
 - [x] 1.2 Require exact full-OID matching and fail closed on mark read errors;
-      surface mark write failures.
+      surface mark write failures. Evidence: `marks_require_full_oid_equality`,
+      `undo_plan_database_read_failure_is_a_visible_refusal`,
+      `failed_mark_record_is_reported_in_the_result_note`, and
+      `reflog_truncation_table_every_byte_offset`.
 - [x] 1.3 Add regression coverage and update undo/redo help for the delivered
-      mark behavior.
+      mark behavior. Evidence: the tests listed in 1.1 and 1.2 cover host-key
+      isolation, exact-OID behavior, and fail-closed reads; `docs/help/git-and-diffs.md`
+      documents the delivered mark behavior. Exact event identity and durable
+      mutation provenance remain outstanding below.
 
 ## Event-based follow-up slices
 
@@ -36,6 +44,10 @@ is available; retain fail-closed behavior at missing seams.
 - [ ] 3.2 Add database tests for repeated same-target events, distinct
       identities, chronology, transaction rollback, corrupt/unreadable rows,
       and legacy marks that cannot be upgraded to exact event identity.
+- [ ] 3.3 Establish and persist a verified migration boundary for upgraded
+      worktrees so older legacy actions remain unavailable while fresh
+      post-boundary exact events can be planned. Test migration, restart
+      recovery, and the first safe plan; never promote unknown legacy resets.
 
 ### 4. Exact event model and planner (depends on THE-383)
 
@@ -96,3 +108,13 @@ is available; retain fail-closed behavior at missing seams.
       unavailable and recovery states; do not add an action or help page.
 - [ ] 9.2 Run `just ci` after the implementation slices are integrated,
       including OpenSpec validation and the relevant crate test suites.
+
+## Current lane boundary
+
+The delivered slice is host-keyed SHA marks only. Exact reflog-event identity,
+authority generations, intent recovery, confirmation tokens, typed migration
+recovery, and expiry-safe capacity remain open. Do not mark these tasks complete
+until the corresponding code and regression evidence land. The current v120
+migration drops ambiguous sandbox-path marks but retains host-keyed legacy SHA
+marks; it does not make those marks exact events or define a fresh safe planning
+boundary for upgraded worktrees.

@@ -126,6 +126,17 @@ completed reset MUST be visible to the user.
 - THEN they MUST NOT classify reflog events and history MUST report that
   provenance as unavailable until a fresh exact event is recorded
 
+#### Scenario: Upgraded worktree establishes a safe history boundary
+
+- GIVEN an upgraded worktree with legacy SHA marks and no exact event records
+- WHEN the event ledger migration and recovery complete
+- THEN legacy actions MUST remain unavailable and MUST NOT be promoted to
+  exact events
+- AND the system MUST persist a verified current reflog boundary as the start
+  of exact-event planning
+- AND actions before that boundary MUST remain unavailable while a fresh
+  exact event after it can be planned without requiring a legacy mark
+
 ### Requirement: Event storage follows live reflog chronology
 
 Event storage MUST remain bounded without deduplicating repeated operations or

@@ -3274,7 +3274,7 @@
           "project": "Alpha Reliability & State Compatibility"
         }
       ],
-      "summary": "Bind undo and redo provenance to canonical execution identity and exact reflog events, with generation-fenced mutation, recoverable persistence, typed unavailable history, and bounded expiry reconciliation."
+      "summary": "Delivered slice: legacy undo marks keyed by host-side worktree cache identity, exact full-OID matching, and fail-closed mark reads. Canonical authority generations, exact reflog-event behavior, recoverable mutation provenance, typed migration recovery, and expiry reconciliation remain outstanding."
     },
     {
       "change": "update-available-notice",
