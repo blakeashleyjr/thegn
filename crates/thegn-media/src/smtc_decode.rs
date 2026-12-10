@@ -281,6 +281,17 @@ pub(crate) fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::Mute
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Advance the current-session generation and post one non-blocking wake.
+/// Repeated callbacks may be coalesced because the generation retains the
+/// latest state while the capacity-one channel retains a pending notification.
+pub(crate) fn notify_session_change(
+    generation: &std::sync::atomic::AtomicU64,
+    wake: &tokio::sync::mpsc::Sender<()>,
+) {
+    generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    drop(wake.try_send(()));
+}
+
 /// Generation fence for external bindings. Callers take bindings out under
 /// the lock, perform external work without it, then install only if still
 /// current.
@@ -411,6 +422,20 @@ mod tests {
         assert_eq!(*lock_unpoisoned(&mutex), 0);
         *lock_unpoisoned(&mutex) = 7;
         assert_eq!(*lock_unpoisoned(&mutex), 7);
+    }
+
+    #[tokio::test]
+    async fn session_change_notifications_coalesce_while_preserving_latest_generation() {
+        let generation = std::sync::atomic::AtomicU64::new(0);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+
+        notify_session_change(&generation, &tx);
+        notify_session_change(&generation, &tx);
+        notify_session_change(&generation, &tx);
+
+        assert_eq!(generation.load(std::sync::atomic::Ordering::Acquire), 3);
+        assert_eq!(rx.recv().await, Some(()));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
