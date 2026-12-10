@@ -162,6 +162,14 @@ running its action, use this dry-run command (see [[automations]]):
 thegn automations test <rule> --fixture test/fixtures/automation/inbox_item.json
 ```
 
+For a concrete review, first use `thegn inbox list --account work` to inspect
+the stored rows, then dry-run the matching rule against the fixture. It carries
+account `work`, command kind, item id `item-1` and label `urgent`; this checks
+rule matching and the planned action without fetching an account or changing
+the database. Check `thegn automations list` for the rule's effective autonomy
+and any cap note. A real item is submitted to rules only after that account's
+baseline poll.
+
 ## Why calendar is separate
 
 Events are time-keyed and read by the bars and the calendar overlay with their
