@@ -145,7 +145,7 @@ pub(crate) fn spawn(
 /// Constant-time handling of one exit: enqueue bounded per-session work.
 /// Association, durable stamping, and classification share that work item.
 fn observe_exit(obs: &Arc<Observer>, session: String, code: Option<i32>) {
-    let Some(code) = code.filter(|c| *c != 0) else {
+    if code == Some(0) {
         // A clean exit is never retried: drop its assigned native id.
         obs.svc
             .native_ids
@@ -162,7 +162,7 @@ fn observe_exit(obs: &Arc<Observer>, session: String, code: Option<i32>) {
             super::stage_executor::kick_session(&stamp_session);
         });
         return;
-    };
+    }
     {
         let mut pending = obs.pending.lock().unwrap_or_else(|p| p.into_inner());
         if pending.contains(&session) {
@@ -181,7 +181,7 @@ fn observe_exit(obs: &Arc<Observer>, session: String, code: Option<i32>) {
             let svc = obs.svc.clone();
             let stamp_session = session.clone();
             tokio::spawn(async move {
-                if let Err(e) = stamp_dispatch_exit(&svc, stamp_session.clone(), Some(code)).await {
+                if let Err(e) = stamp_dispatch_exit(&svc, stamp_session.clone(), code).await {
                     tracing::warn!(
                         target: "thegn::daemon",
                         session = %stamp_session,
@@ -398,17 +398,17 @@ pub(crate) async fn stamp_dispatch_exit(
     Ok(None)
 }
 
-/// Handle one nonzero headless exit. Split from [`spawn`] so a stub test can
+/// Handle one failed or unreapable headless exit. Split from [`spawn`] so a stub test can
 /// drive a synthetic exit through the same path with no PTY and no harness.
 pub(crate) async fn handle_exit(
     svc: &DaemonService,
     session: &str,
-    code: i32,
+    code: Option<i32>,
     permits: Option<&tokio::sync::Semaphore>,
 ) -> anyhow::Result<()> {
     // Associate and stamp first. Classification below uses this exact row/run
     // identity, never a second session lookup with a different timing window.
-    let Some(run) = stamp_dispatch_exit(svc, session.to_string(), Some(code)).await? else {
+    let Some(run) = stamp_dispatch_exit(svc, session.to_string(), code).await? else {
         svc.native_ids
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -640,7 +640,7 @@ pub(crate) async fn handle_exit(
 /// does not yet carry this field; until its typed extension lands, fail closed.
 fn trusted_exit_class(
     _run: &thegn_core::issue::DispatchRunRef,
-) -> Option<pipeline_exit::ExitClass> {
+) -> Option<pipeline_exit::TrustedExitCategory> {
     None
 }
 
@@ -659,7 +659,7 @@ async fn park(
         .map_err(Into::into)
 }
 
-/// Park a terminal retry outcome and clear its budget atomically.
+/// Park a terminal retry outcome while keeping its durable decision history.
 async fn settle(
     svc: &DaemonService,
     run: &thegn_core::issue::DispatchRunRef,
@@ -673,11 +673,8 @@ async fn settle(
         .map_err(Into::into)
 }
 
-fn signature_of(class: &pipeline_exit::ExitClass) -> &str {
-    match class {
-        pipeline_exit::ExitClass::Transport { signature } => signature,
-        pipeline_exit::ExitClass::Limit { signature } => signature,
-    }
+fn signature_of(class: &pipeline_exit::TrustedExitCategory) -> &str {
+    class.as_str()
 }
 
 /// Recovery context appended to the cold stage prompt of a retried row. Fixed
@@ -953,7 +950,7 @@ mod tests {
         (svc, profile)
     }
 
-    async fn bury(svc: &DaemonService, session: &str, screen: &[u8], code: i32) {
+    async fn bury(svc: &DaemonService, session: &str, screen: &[u8], code: Option<i32>) {
         let tomb = Tombstone {
             meta: SessionMeta {
                 id: session.into(),
@@ -964,7 +961,7 @@ mod tests {
                 pid: None,
                 forked_from: None,
             },
-            exit_code: Some(code),
+            exit_code: code,
             exited_at_ms: 1,
             final_screen: EventFrame::PaneSnapshot {
                 session: session.into(),
@@ -1037,7 +1034,7 @@ mod tests {
 
     async fn publish_late(svc: &Arc<DaemonService>, row_id: i64, session: &'static str) {
         let task_svc = svc.clone();
-        let task = tokio::spawn(async move { handle_exit(&task_svc, session, 1, None).await });
+        let task = tokio::spawn(async move { handle_exit(&task_svc, session, Some(1), None).await });
         {
             let db = svc.db.lock().unwrap();
             let row = db.get_dispatch(row_id).expect("get row").expect("row");
@@ -1239,7 +1236,7 @@ mod tests {
             &svc,
             session,
             b"Connection error. SDK retry budget exhausted",
-            1,
+            Some(1),
         )
         .await;
         publish_late(&svc, row_id, session).await;
@@ -1273,6 +1270,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_process_code_is_parked_as_unknown_not_treated_as_clean_exit() {
+        let (svc, _profile) = test_service(thegn_core::config::Config::default());
+        let row_id = running_row(&svc, "linear:THE-239-no-code", "claude");
+        let session = "s-unreapable-exit";
+        assert!(svc
+            .db
+            .lock()
+            .unwrap()
+            .bind_dispatch_session(row_id, session)
+            .unwrap());
+        bury(&svc, session, b"connection error", None).await;
+
+        handle_exit(&svc, session, None, None).await.unwrap();
+
+        let db = svc.db.lock().unwrap();
+        let row = db.get_dispatch(row_id).unwrap().unwrap();
+        assert_eq!(row.exit_code, None);
+        assert!(row.exited_at_ms.is_some());
+        assert_eq!(row.status, St::WaitingHuman);
+        assert!(row
+            .note
+            .as_deref()
+            .unwrap_or_default()
+            .contains("unknown worker exit category"));
+        assert_eq!(db.dispatch_retry_attempt(row_id).unwrap(), Some(0));
+    }
+
+    #[tokio::test]
     async fn attacker_controlled_screen_provenance_never_authorizes_retry() {
         let (svc, _profile) = test_service(thegn_core::config::Config::default());
         let cases = [
@@ -1294,8 +1319,8 @@ mod tests {
                 .unwrap()
                 .bind_dispatch_session(row_id, &session)
                 .unwrap();
-            bury(&svc, &session, text.as_bytes(), 1).await;
-            handle_exit(&svc, &session, 1, None).await.unwrap();
+            bury(&svc, &session, text.as_bytes(), Some(1)).await;
+            handle_exit(&svc, &session, Some(1), None).await.unwrap();
 
             let db = svc.db.lock().unwrap();
             let row = db.get_dispatch(row_id).unwrap().unwrap();
@@ -1328,7 +1353,7 @@ mod tests {
             &svc,
             session,
             b"Connection error. SDK retry budget exhausted",
-            1,
+            Some(1),
         )
         .await;
         publish_late(&svc, row_id, session).await;
@@ -1377,9 +1402,9 @@ mod tests {
                 "simulate the first observer counting this run"
             );
         }
-        bury(&svc, session, b"Connection error", 1).await;
+        bury(&svc, session, b"Connection error", Some(1)).await;
 
-        handle_exit(&svc, session, 1, None).await.unwrap();
+        handle_exit(&svc, session, Some(1), None).await.unwrap();
 
         let db = svc.db.lock().unwrap();
         let row = db.get_dispatch(row_id).unwrap().unwrap();
@@ -1394,7 +1419,7 @@ mod tests {
                 .unwrap_or_default()
                 .contains("final screen is untrusted")
         );
-        assert_eq!(db.dispatch_retry_attempt(row_id).unwrap(), Some(0));
+        assert_eq!(db.dispatch_retry_attempt(row_id).unwrap(), Some(1));
         assert_eq!(db.dispatch_run_ref(row_id).unwrap().unwrap(), run);
     }
 
@@ -1427,15 +1452,15 @@ mod tests {
                 .unwrap()
             );
         }
-        bury(&svc, session, b"Connection error", 1).await;
+        bury(&svc, session, b"Connection error", Some(1)).await;
 
-        handle_exit(&svc, session, 1, None).await.unwrap();
+        handle_exit(&svc, session, Some(1), None).await.unwrap();
 
         let db = svc.db.lock().unwrap();
         let row = db.get_dispatch(row_id).unwrap().unwrap();
         assert_eq!(row.status, St::WaitingHuman);
         assert_eq!(row.note.as_deref(), Some("settled before duplicate exit"));
-        assert_eq!(db.dispatch_retry_attempt(row_id).unwrap(), Some(0));
+        assert_eq!(db.dispatch_retry_attempt(row_id).unwrap(), Some(1));
     }
 
     #[tokio::test]
@@ -1472,9 +1497,9 @@ mod tests {
             );
         }
         let session = "s-after-restart";
-        bury(&svc, session, b"Connection error", 1).await;
+        bury(&svc, session, b"Connection error", Some(1)).await;
 
-        handle_exit(&svc, session, 1, None).await.unwrap();
+        handle_exit(&svc, session, Some(1), None).await.unwrap();
 
         let db = svc.db.lock().unwrap();
         let row = db.get_dispatch(row_id).unwrap().unwrap();
@@ -1485,7 +1510,7 @@ mod tests {
                 .unwrap_or_default()
                 .contains("final screen is untrusted")
         );
-        assert_eq!(db.dispatch_retry_attempt(row_id).unwrap(), Some(0));
+        assert_eq!(db.dispatch_retry_attempt(row_id).unwrap(), Some(1));
     }
 
     /// Limit-looking screen text is untrusted worker output: the exit is parked
@@ -1498,7 +1523,7 @@ mod tests {
         let (svc, _profile) = test_service(config);
         let row_id = running_row(&svc, "linear:THE-257", "aider");
         let session = "s-limit-late";
-        bury(&svc, session, b"You have hit your weekly limit", 1).await;
+        bury(&svc, session, b"You have hit your weekly limit", Some(1)).await;
         publish_late(&svc, row_id, session).await;
 
         let row = svc
@@ -1524,7 +1549,7 @@ mod tests {
         let (svc, _profile) = test_service(thegn_core::config::Config::default());
         let row_id = running_row(&svc, "linear:THE-257", "aider");
         let session = "s-unmatched-late";
-        bury(&svc, session, b"segfault", 1).await;
+        bury(&svc, session, b"segfault", Some(1)).await;
         publish_late(&svc, row_id, session).await;
 
         let row = svc
@@ -1552,14 +1577,14 @@ mod tests {
         let (svc, _profile) = test_service(thegn_core::config::Config::default());
         let row_id = running_row(&svc, "linear:THE-257", "aider");
         let session = "s-terminal-late";
-        bury(&svc, session, b"Connection error", 1).await;
+        bury(&svc, session, b"Connection error", Some(1)).await;
         svc.native_ids
             .lock()
             .unwrap()
             .insert(session.into(), "native-id".into());
         let task_svc = svc.clone();
         let started = tokio::time::Instant::now();
-        let task = tokio::spawn(async move { handle_exit(&task_svc, session, 1, None).await });
+        let task = tokio::spawn(async move { handle_exit(&task_svc, session, Some(1), None).await });
         {
             let db = svc.db.lock().unwrap();
             let row = db.get_dispatch(row_id).unwrap().unwrap();
@@ -1602,11 +1627,11 @@ mod tests {
         let (svc, _profile) = test_service(config);
         let row_id = running_row(&svc, "linear:THE-257", "aider");
         let session_a = "s-old-generation";
-        bury(&svc, session_a, b"Connection error", 1).await;
+        bury(&svc, session_a, b"Connection error", Some(1)).await;
         let tomb_guard = svc.tombs.lock().await;
         let task_svc = svc.clone();
         let started = tokio::time::Instant::now();
-        let task = tokio::spawn(async move { handle_exit(&task_svc, session_a, 1, None).await });
+        let task = tokio::spawn(async move { handle_exit(&task_svc, session_a, Some(1), None).await });
         {
             let row = svc
                 .db
@@ -1686,7 +1711,7 @@ mod tests {
             .unwrap()
             .insert("s-never-published".into(), "native-id".into());
         let started = tokio::time::Instant::now();
-        handle_exit(&svc, "s-never-published", 1, None)
+        handle_exit(&svc, "s-never-published", Some(1), None)
             .await
             .unwrap();
 
@@ -1723,7 +1748,7 @@ mod tests {
         let (svc, _profile) = test_service(Default::default());
         let started = std::time::Instant::now();
 
-        handle_exit(&svc, "plain-pane", 1, None).await.unwrap();
+        handle_exit(&svc, "plain-pane", Some(1), None).await.unwrap();
 
         assert!(
             started.elapsed() < Duration::from_millis(250),
