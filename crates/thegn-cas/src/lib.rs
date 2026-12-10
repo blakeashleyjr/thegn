@@ -63,6 +63,14 @@ impl ObjectStore {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
         }
+        // Retrying initialization must also complete the parent boundary if
+        // an earlier open created this directory and failed before returning.
+        sync_directory(path)?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        sync_directory(parent)?;
         Ok(Self {
             root: path.to_path_buf(),
         })
@@ -86,6 +94,9 @@ impl ObjectStore {
             Ok(_) => {
                 let existing = self.read(&digest)?;
                 ensure!(existing == bytes, "existing object differs from its digest");
+                // A prior put can publish the name and then fail to sync its
+                // parent. A retry acknowledges it only after syncing again.
+                sync_directory(&self.root)?;
                 return Ok(digest);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -129,6 +140,9 @@ impl ObjectStore {
         let cleanup = fs::remove_file(temporary);
         linked?;
         cleanup?;
+        // The file contents were synced before publication. Persist the name
+        // and staging-file removal before acknowledging the put.
+        sync_directory(&self.root)?;
         Ok(digest)
     }
 
@@ -202,7 +216,7 @@ impl ObjectStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{Digest, ObjectStore};
+    use super::{Digest, ObjectStore, inject_directory_sync_failure};
     use std::{fs, io::Write, sync::mpsc, thread};
 
     #[test]
@@ -233,6 +247,31 @@ mod tests {
         resume_tx.send(()).unwrap();
         assert_eq!(writer.join().unwrap(), digest);
         assert_eq!(store.read(&digest).unwrap(), vec![42; 4096]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_retry_syncs_parent_after_initialization_failure() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("store");
+        inject_directory_sync_failure(parent.path(), 1);
+
+        assert!(ObjectStore::open(&root).is_err());
+        assert!(root.is_dir());
+        assert!(ObjectStore::open(&root).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn put_retry_syncs_published_object_after_directory_sync_failure() {
+        let parent = tempfile::tempdir().unwrap();
+        let store = ObjectStore::open(parent.path()).unwrap();
+        let digest = Digest::of(b"durable object");
+        inject_directory_sync_failure(parent.path(), 1);
+
+        assert!(store.put(b"durable object").is_err());
+        assert!(parent.path().join(digest.hash()).is_file());
+        assert_eq!(store.put(b"durable object").unwrap(), digest);
     }
 
     #[cfg(unix)]
@@ -302,6 +341,55 @@ fn is_digest_hash(hash: &str) -> bool {
         && hash
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(test)]
+    injected_sync_failure(path)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    ensure!(directory.metadata()?.is_dir(), "sync target is not a directory");
+    directory.sync_all()?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_DIRECTORY_SYNC: std::cell::RefCell<Option<(PathBuf, usize)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn inject_directory_sync_failure(path: &Path, occurrence: usize) {
+    FAIL_DIRECTORY_SYNC.with(|fault| *fault.borrow_mut() = Some((path.to_owned(), occurrence)));
+}
+
+#[cfg(test)]
+fn injected_sync_failure(path: &Path) -> Result<()> {
+    use anyhow::bail;
+    FAIL_DIRECTORY_SYNC.with(|fault| {
+        let mut fault = fault.borrow_mut();
+        let Some((target, remaining)) = fault.as_mut() else {
+            return Ok(());
+        };
+        if target != path {
+            return Ok(());
+        }
+        if *remaining > 1 {
+            *remaining -= 1;
+            return Ok(());
+        }
+        *fault = None;
+        bail!("injected directory sync failure: {}", path.display())
+    })
 }
 
 // Protobuf field numbers follow build.bazel.remote.execution.v2.
