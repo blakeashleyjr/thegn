@@ -31,6 +31,8 @@ is not a provider env and is not listed), and the wizard offers only `local`,
 `ssh`, `sprites` and `vercel`. Where this page
 says "on the dev channel" about provider behaviour, the same behaviour applies
 to Sprites and Vercel environments on the stable channel.
+For a concise setup, readiness, cost, and failure guide, see
+[[remote-offload]].
 
 ## Environments
 
