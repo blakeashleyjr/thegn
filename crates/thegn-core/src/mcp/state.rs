@@ -1807,12 +1807,14 @@ fn truncate_result(value: &mut Value) -> String {
 fn shrink_result(value: &mut Value) -> bool {
     match value {
         Value::Object(map) => {
-            for child in map.values_mut() {
-                if shrink_result(child) {
-                    return true;
-                }
-            }
-            false
+            // Shrink the largest field first: with insertion-ordered maps a
+            // small leading array would otherwise be emptied row by row before
+            // a large trailing blob is touched.
+            let mut children: Vec<&mut Value> = map.values_mut().collect();
+            children.sort_by_cached_key(|child| {
+                std::cmp::Reverse(serde_json::to_vec(child).map_or(0, |bytes| bytes.len()))
+            });
+            children.into_iter().any(shrink_result)
         }
         Value::Array(items) => {
             if items.len() > 1 {
