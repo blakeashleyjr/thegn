@@ -453,7 +453,7 @@ fn log(
         .run_detail(&loc, run_id)
         .map_err(|error| error.to_string());
     let identity = crate::ci_refresh::log_fill_identity(&detail, run_id, job_id);
-    let cached = (cfg.ci.log_cache_runs > 0)
+    let cached = (cfg.ci.log_cache_runs > 0 && identity.resolved)
         .then(|| {
             Db::open()
                 .ok()
@@ -524,6 +524,7 @@ fn log(
             entry.attempt = identity.attempt;
             entry.context = context.unwrap_or_default();
             if cfg.ci.log_cache_runs > 0
+                && identity.resolved
                 && thegn_core::ci_log::cacheable_log_entry(&entry)
                 && let Ok(db) = Db::open()
             {
@@ -1044,5 +1045,78 @@ mod tests {
             log_json(&entry, "cache", &[])["warnings"],
             serde_json::json!([])
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_miss_writes_and_reads_each_observed_attempt() {
+        let gh_bin = tempfile::tempdir().unwrap();
+        let gh = gh_bin.path().join("gh");
+        std::fs::write(&gh, "#!/bin/sh\nexit 1\n").unwrap();
+        thegn_core::fsperm::make_executable_for_test(&gh).unwrap();
+        let path = format!(
+            "{}:{}",
+            gh_bin.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _state = thegn_core::testenv::IsolatedState::with_env(&[("PATH", &path)]);
+
+        let worktree = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "-q", "-b", "feature"][..],
+            &["remote", "add", "origin", "https://github.com/o/b.git"][..],
+        ] {
+            let status = thegn_core::util::git_cmd(worktree.path())
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        let attempt_file = gh_bin.path().join("attempt");
+        std::fs::write(&attempt_file, "1").unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" api user "*) printf '41\n' ;;
+  *"run view --json"*) attempt=$(cat '{}'); printf '%s\n' "{{\"databaseId\":1,\"name\":\"build\",\"status\":\"completed\",\"conclusion\":\"failure\",\"headSha\":\"known-head\",\"attempt\":$attempt,\"jobs\":[{{\"databaseId\":2,\"name\":\"job\",\"status\":\"completed\",\"conclusion\":\"failure\",\"steps\":[]}}]}}" ;;
+  *"run view --job"*) attempt=$(cat '{}'); printf 'attempt-%s-log\n' "$attempt" ;;
+  *) printf '[]\n' ;;
+esac
+"#,
+            attempt_file.display(),
+            attempt_file.display(),
+        );
+        std::fs::write(&gh, script).unwrap();
+        thegn_core::fsperm::make_executable_for_test(&gh).unwrap();
+
+        let cfg = Config {
+            ci: thegn_core::config_ci::CiConfig {
+                log_cache_runs: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let key = GitLoc::worktree_cache_key(worktree.path());
+        for (attempt, expected) in [(1_u64, "attempt-1-log\n"), (2, "attempt-2-log\n")] {
+            std::fs::write(&attempt_file, attempt.to_string()).unwrap();
+            log(
+                &cfg,
+                Some(worktree.path().display().to_string()),
+                "1",
+                "2",
+                true,
+            )
+            .unwrap();
+            let db = Db::open().unwrap();
+            use thegn_core::store::CacheStore;
+            let cached = db
+                .get_ci_log_for_attempt(&key, "1", "2", Some(attempt))
+                .unwrap()
+                .unwrap();
+            assert_eq!(cached.attempt, Some(attempt));
+            assert_eq!(cached.text, expected);
+        }
     }
 }

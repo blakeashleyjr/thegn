@@ -665,6 +665,7 @@ pub(crate) fn ci_detail_warnings(detail: &thegn_svc::ci::CiRunDetail) -> Vec<Str
 }
 
 pub(crate) struct LogFillIdentity {
+    pub resolved: bool,
     pub job_name: String,
     pub head_sha: String,
     pub attempt: Option<u64>,
@@ -678,6 +679,7 @@ pub(crate) fn log_fill_identity(
 ) -> LogFillIdentity {
     match detail {
         Err(error) => LogFillIdentity {
+            resolved: false,
             job_name: String::new(),
             head_sha: String::new(),
             attempt: None,
@@ -690,6 +692,7 @@ pub(crate) fn log_fill_identity(
             let mut warnings = ci_detail_warnings(detail);
             if let Some(job) = detail.run.jobs.iter().find(|job| job.id == job_id) {
                 LogFillIdentity {
+                    resolved: true,
                     job_name: job.name.clone(),
                     head_sha: detail.run.sha.clone(),
                     attempt: detail.run.attempt,
@@ -708,6 +711,7 @@ pub(crate) fn log_fill_identity(
                 };
                 warnings.push(message);
                 LogFillIdentity {
+                    resolved: false,
                     job_name: String::new(),
                     head_sha: String::new(),
                     attempt: detail.run.attempt,
@@ -3122,6 +3126,7 @@ mod tests {
     fn log_fill_identity_reports_an_unavailable_detail() {
         let identity = log_fill_identity(&Err("boom".into()), "run", "job");
 
+        assert!(!identity.resolved);
         assert!(identity.job_name.is_empty());
         assert!(identity.head_sha.is_empty());
         assert_eq!(identity.warnings.len(), 1);
@@ -3146,6 +3151,7 @@ mod tests {
 
         let identity = log_fill_identity(&Ok(detail), "run", "2");
 
+        assert!(!identity.resolved);
         assert!(identity.job_name.is_empty());
         assert!(identity.head_sha.is_empty());
         assert_eq!(identity.warnings.len(), 1);
@@ -3193,9 +3199,34 @@ mod tests {
 
         let identity = log_fill_identity(&Ok(detail), "run", "1");
 
+        assert!(identity.resolved);
         assert_eq!(identity.job_name, "build");
         assert_eq!(identity.head_sha, "abc");
         assert!(identity.warnings.is_empty());
+    }
+
+    #[test]
+    fn log_fill_identity_resolves_successful_provider_without_attempt_metadata() {
+        let detail = thegn_svc::ci::CiRunDetail {
+            run: thegn_core::ci::CiRun {
+                sha: "abc".into(),
+                attempt: None,
+                jobs: vec![thegn_core::ci::CiJob {
+                    id: "job".into(),
+                    name: "build".into(),
+                    ..thegn_core::ci::CiJob::default()
+                }],
+                ..thegn_core::ci::CiRun::default()
+            },
+            discarded_jobs: 0,
+            incomplete: None,
+        };
+
+        let identity = log_fill_identity(&Ok(detail), "run", "job");
+
+        assert!(identity.resolved);
+        assert_eq!(identity.attempt, None);
+        assert_eq!(identity.head_sha, "abc");
     }
 
     fn daemon_last_good(ids: &[&str], discarded_rows: usize) -> LastGoodRuns {

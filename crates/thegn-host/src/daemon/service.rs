@@ -3802,18 +3802,32 @@ impl ControlApi for DaemonService {
                         "another ci.logs request for run {run_id_owned} job {job_id_owned} is still fetching; retry shortly"
                     ))
                 })?;
+            let _permit = acquire_fetch_permit(&CI_LOG_FETCH_PERMITS, CI_LOG_FETCH_PERMIT_WAIT)
+                .await
+                .map_err(|CiLogFetchBusy| {
+                    ControlError::Unavailable(format!(
+                        "{MAX_CONCURRENT_CI_LOG_FETCHES} CI log fetches are already running; retry ci.logs for run {run_id_owned} job {job_id_owned} shortly"
+                    ))
+                })?;
+            let cfg = self.config.ci.clone();
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _cancel_on_drop = CancelOnDrop(cancel.clone());
             let identity_path = path.clone();
-            let identity_config = self.config.ci.clone();
             let identity_run = run_id_owned.clone();
             let identity_job = job_id_owned.clone();
-            let (current_context, identity) = tokio::task::spawn_blocking(move || {
+            let detail_cancel = cancel.clone();
+            let (client, current_context, identity) = tokio::task::spawn_blocking(move || {
+                let deadline = std::time::Instant::now() + CI_LOGS_OPERATION_DEADLINE;
                 let loc = thegn_core::remote::GitLoc::for_worktree(&identity_path);
-                let Some((provider, context)) =
-                    thegn_svc::ci::provider_and_context_for(&loc, &identity_config)
-                else {
-                    return (None, None);
+                let Some((client, context)) = thegn_svc::ci::provider_and_context_for_deadline(
+                    &loc,
+                    &cfg,
+                    detail_cancel,
+                    Some(deadline),
+                ) else {
+                    return None;
                 };
-                let detail = provider
+                let detail = client
                     .run_detail(&loc, &identity_run)
                     .map_err(|error| error.to_string());
                 let identity = crate::ci_refresh::log_fill_identity(
@@ -3821,18 +3835,20 @@ impl ControlApi for DaemonService {
                     &identity_run,
                     &identity_job,
                 );
-                (context, Some(identity))
+                Some((client, context, identity))
             })
             .await
             .map_err(|e| {
                 ControlError::Internal(anyhow::anyhow!("CI logs identity task join: {e}"))
-            })?;
-            let cached = if self.config.ci.log_cache_runs > 0 {
+            })?
+            .ok_or_else(crate::ci_refresh::daemon_no_provider_error)?;
+            let identity_resolved = identity.resolved;
+            let cached = if self.config.ci.log_cache_runs > 0 && identity_resolved {
                 self.with_db({
                     let key = key.clone();
                     let run_id = run_id_owned.clone();
                     let job_id = job_id_owned.clone();
-                    let attempt = identity.as_ref().and_then(|identity| identity.attempt);
+                    let attempt = identity.attempt;
                     move |db| {
                         use thegn_core::store::CacheStore;
                         db.get_ci_log_for_attempt(&key, &run_id, &job_id, attempt)
@@ -3880,43 +3896,15 @@ impl ControlApi for DaemonService {
                 });
             }
 
-            let permit = acquire_fetch_permit(&CI_LOG_FETCH_PERMITS, CI_LOG_FETCH_PERMIT_WAIT)
-                .await
-                .map_err(|CiLogFetchBusy| {
-                    ControlError::Unavailable(format!(
-                        "{MAX_CONCURRENT_CI_LOG_FETCHES} CI log fetches are already running; retry ci.logs for run {run_id_owned} job {job_id_owned} shortly"
-                    ))
-                })?;
-            let cfg = self.config.ci.clone();
             let provider_path = path.clone();
             let run_for_provider = run_id_owned.clone();
             let job_for_provider = job_id_owned.clone();
             let flight_for_provider = flight;
-            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let _cancel_on_drop = CancelOnDrop(cancel.clone());
-            let (mut entry, warnings, _flight, _permit) = tokio::task::spawn_blocking(move || {
+            let log_tail_lines = self.config.ci.log_tail_lines;
+            let log_max_bytes = self.config.ci.log_max_bytes;
+            let (mut entry, warnings, _flight) = tokio::task::spawn_blocking(move || {
                 let flight = flight_for_provider;
-                let deadline = std::time::Instant::now() + CI_LOGS_OPERATION_DEADLINE;
-                let permit = permit;
                 let loc = thegn_core::remote::GitLoc::for_worktree(&provider_path);
-                let Some((client, context)) = thegn_svc::ci::provider_and_context_for_deadline(
-                    &loc,
-                    &cfg,
-                    cancel,
-                    Some(deadline),
-                ) else {
-                    return Ok(None);
-                };
-                let identity = identity.unwrap_or_else(|| {
-                    let detail = client
-                        .run_detail(&loc, &run_for_provider)
-                        .map_err(|error| error.to_string());
-                    crate::ci_refresh::log_fill_identity(
-                        &detail,
-                        &run_for_provider,
-                        &job_for_provider,
-                    )
-                });
                 let raw = client
                     .logs(&loc, &run_for_provider, &job_for_provider)
                     .map_err(|error| anyhow::anyhow!("CI provider: {error}"))?;
@@ -3927,10 +3915,8 @@ impl ControlApi for DaemonService {
                     job_for_provider,
                     identity.job_name,
                     &raw.text,
-                    cfg.log_tail_lines
-                        .min(thegn_core::ci_log::HARD_MAX_LOG_LINES),
-                    cfg.log_max_bytes
-                        .min(thegn_core::ci_log::HARD_MAX_LOG_BYTES),
+                    log_tail_lines.min(thegn_core::ci_log::HARD_MAX_LOG_LINES),
+                    log_max_bytes.min(thegn_core::ci_log::HARD_MAX_LOG_BYTES),
                     thegn_core::util::now(),
                 );
                 entry.truncated |= raw_truncated;
@@ -3942,14 +3928,15 @@ impl ControlApi for DaemonService {
                     .iter()
                     .map(|warning| thegn_svc::lsp::sanitize_for_terminal(warning))
                     .collect();
-                Ok::<_, anyhow::Error>(Some((entry, warnings, flight, permit)))
+                Ok::<_, anyhow::Error>((entry, warnings, flight))
             })
             .await
             .map_err(|e| ControlError::Internal(anyhow::anyhow!("CI logs task join: {e}")))?
-            .map_err(ControlError::Internal)?
-            .ok_or_else(crate::ci_refresh::daemon_no_provider_error)?;
+            .map_err(ControlError::Internal)?;
 
-            if self.config.ci.log_cache_runs > 0 && thegn_core::ci_log::cacheable_log_entry(&entry)
+            if self.config.ci.log_cache_runs > 0
+                && identity_resolved
+                && thegn_core::ci_log::cacheable_log_entry(&entry)
             {
                 let entry_for_write = entry.clone();
                 let _ = self
@@ -7411,6 +7398,7 @@ mod tests {
         let worktree = github_origin_worktree();
         let gh_bin = tempfile::tempdir().unwrap();
         let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
+        write_ci_log_detail_fixture(gh_bin.path());
         let (service, _) = service(0);
         let repo_path = worktree.path().display().to_string();
         let worktree_path = repo_path.clone();
@@ -7516,6 +7504,7 @@ mod tests {
         let worktree = github_origin_worktree();
         let gh_bin = tempfile::tempdir().unwrap();
         let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
+        write_ci_log_detail_fixture(gh_bin.path());
         let config = thegn_core::config::Config {
             ci: thegn_core::config_ci::CiConfig {
                 log_tail_lines: 3,
@@ -7571,6 +7560,129 @@ mod tests {
             served.lines().count() <= 3,
             "a cache hit must honor log_tail_lines even when tail_lines requests more"
         );
+    }
+
+    #[tokio::test]
+    async fn ci_logs_miss_writes_and_reads_each_observed_attempt() {
+        let worktree = github_origin_worktree();
+        let gh_bin = tempfile::tempdir().unwrap();
+        let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
+        let attempt_file = gh_bin.path().join("attempt");
+        std::fs::write(&attempt_file, "1").unwrap();
+        write_attempt_ci_log_fixture(gh_bin.path(), &attempt_file);
+        let (service, _) = service(0);
+        let repo_path = worktree.path().display().to_string();
+        let worktree_path = repo_path.clone();
+        service
+            .with_db(move |db| {
+                use thegn_core::store::WorkspaceStore;
+                db.put_workspace(&repo_path, "repo", "repo")?;
+                db.put_worktree(
+                    "repo/feature",
+                    &repo_path,
+                    &worktree_path,
+                    "feature",
+                    None,
+                    None,
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let key = thegn_core::remote::GitLoc::worktree_cache_key(worktree.path());
+        for (attempt, expected) in [(1_u64, "attempt-1-log\n"), (2, "attempt-2-log\n")] {
+            std::fs::write(&attempt_file, attempt.to_string()).unwrap();
+            let reply = service
+                .ci_logs(worktree.path().to_str().unwrap(), "1", "2", None)
+                .await
+                .unwrap();
+            assert_eq!(reply.source, "provider");
+            let cached = service
+                .with_db({
+                    let key = key.clone();
+                    move |db| {
+                        use thegn_core::store::CacheStore;
+                        db.get_ci_log_for_attempt(&key, "1", "2", Some(attempt))
+                    }
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(cached.attempt, Some(attempt));
+            assert_eq!(cached.text, expected);
+        }
+
+        let entries = service
+            .with_db(move |db| {
+                use thegn_core::store::CacheStore;
+                db.list_ci_logs(&key)
+            })
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn ci_logs_detail_failure_does_not_read_unknown_attempt_row() {
+        let worktree = github_origin_worktree();
+        let gh_bin = tempfile::tempdir().unwrap();
+        let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
+        let marker = gh_bin.path().join("logs-called");
+        let gh = gh_bin.path().join("gh");
+        std::fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in\n  *\" api user \"*) printf '41\\n' ;;\n  *\"run view --json\"*) printf '[]\\n' ;;\n  *\"run view --job\"*) touch '{}'; printf 'fresh provider log\\n' ;;\n  *) printf '[]\\n' ;;\nesac\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let (service, _) = service(0);
+        let repo_path = worktree.path().display().to_string();
+        let worktree_path = repo_path.clone();
+        service
+            .with_db(move |db| {
+                use thegn_core::store::WorkspaceStore;
+                db.put_workspace(&repo_path, "repo", "repo")?;
+                db.put_worktree(
+                    "repo/feature",
+                    &repo_path,
+                    &worktree_path,
+                    "feature",
+                    None,
+                    None,
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut unknown = thegn_core::ci_log::CiLogEntry::new(
+            thegn_core::remote::GitLoc::worktree_cache_key(worktree.path()),
+            "1",
+            "2",
+            "job",
+            "old unknown log\n",
+            8,
+            4096,
+            1,
+        );
+        unknown.head_sha = "known-head".into();
+        unknown.context = TEST_CI_CONTEXT.into();
+        service
+            .with_db(move |db| {
+                use thegn_core::store::CacheStore;
+                db.put_ci_log(&unknown)
+            })
+            .await
+            .unwrap();
+
+        let reply = service
+            .ci_logs(worktree.path().to_str().unwrap(), "1", "2", None)
+            .await
+            .unwrap();
+        assert_eq!(reply.source, "provider");
+        assert!(marker.exists(), "a failed identity lookup must miss the cache");
     }
 
     #[tokio::test]
@@ -7749,6 +7861,7 @@ mod tests {
         let worktree = github_origin_worktree();
         let gh_bin = tempfile::tempdir().unwrap();
         let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
+        write_ci_log_detail_fixture(gh_bin.path());
         let config = thegn_core::config::Config {
             ci: thegn_core::config_ci::CiConfig {
                 log_tail_lines: 3,
@@ -7820,6 +7933,39 @@ mod tests {
     /// Provider context of the fixture origin below. Cached CI rows are served
     /// only when the worktree's current provider context is known and equal.
     const TEST_CI_CONTEXT: &str = "github:github.com/o/b#account:41";
+
+    fn write_ci_log_detail_fixture(bin_dir: &std::path::Path) {
+        let gh = bin_dir.join("gh");
+        std::fs::write(
+            &gh,
+            r#"#!/bin/sh
+case " $* " in
+  *" api user "*) printf '41\n' ;;
+  *"run view --json"*) printf '%s\n' '{"databaseId":1,"name":"build","status":"completed","conclusion":"failure","headSha":"known-head","jobs":[{"databaseId":2,"name":"job","status":"completed","conclusion":"failure","steps":[]},{"databaseId":3,"name":"job","status":"completed","conclusion":"failure","steps":[]}]}' ;;
+  *"run view --job"*) printf 'provider log\n' ;;
+  *) printf '[]\n' ;;
+esac
+"#,
+        )
+        .unwrap();
+    }
+
+    fn write_attempt_ci_log_fixture(bin_dir: &std::path::Path, attempt_file: &std::path::Path) {
+        let gh = bin_dir.join("gh");
+        let script = format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" api user "*) printf '41\n' ;;
+  *"run view --json"*) attempt=$(cat '{}'); printf '%s\n' "{{\"databaseId\":1,\"name\":\"build\",\"status\":\"completed\",\"conclusion\":\"failure\",\"headSha\":\"known-head\",\"attempt\":$attempt,\"jobs\":[{{\"databaseId\":2,\"name\":\"job\",\"status\":\"completed\",\"conclusion\":\"failure\",\"steps\":[]}}]}}" ;;
+  *"run view --job"*) attempt=$(cat '{}'); printf 'attempt-%s-log\n' "$attempt" ;;
+  *) printf '[]\n' ;;
+esac
+"#,
+            attempt_file.display(),
+            attempt_file.display(),
+        );
+        std::fs::write(gh, script).unwrap();
+    }
 
     /// A real git worktree whose `origin` is a GitHub URL, so the daemon can
     /// resolve a provider context for it.

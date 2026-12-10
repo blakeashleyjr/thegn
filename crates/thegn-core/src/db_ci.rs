@@ -13,12 +13,32 @@ use crate::util;
 /// unknown contexts never replace or reclaim an existing dedupe row; unknown attempt = -1.
 pub(crate) const CLAIM_CI_AUTOFIX_SQL: &str = "INSERT INTO ci_autofix_dedupe (worktree, run_id, job_id, head_sha, claimed_at, context, attempt) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(worktree, run_id, job_id, head_sha, attempt) DO UPDATE SET context=excluded.context, claimed_at=excluded.claimed_at WHERE ci_autofix_dedupe.context <> '' AND excluded.context <> '' AND ci_autofix_dedupe.context <> excluded.context";
 
-/// The stored attempt key of a candidate: the known provider run attempt, or -1 when unknown.
-pub(crate) fn ci_autofix_attempt_key(candidate: &CiLogCandidate) -> i64 {
-    candidate
-        .attempt
-        .and_then(|attempt| i64::try_from(attempt).ok())
-        .unwrap_or(-1)
+/// The stored attempt key of a candidate, or `None` when a known attempt cannot fit SQLite's key.
+pub(crate) fn ci_autofix_attempt_key(candidate: &CiLogCandidate) -> Option<i64> {
+    match candidate.attempt {
+        Some(attempt) => i64::try_from(attempt).ok(),
+        None => Some(-1),
+    }
+}
+
+fn ci_log_entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CiLogEntry> {
+    let version = r.get::<_, i64>(7)?;
+    Ok(CiLogEntry {
+        worktree: r.get(0)?,
+        run_id: r.get(1)?,
+        job_id: r.get(2)?,
+        job_name: r.get(3)?,
+        head_sha: r.get(4)?,
+        text: r.get(5)?,
+        truncated: r.get::<_, i64>(6)? != 0,
+        redacted: version != 0,
+        policy_version: u32::try_from(version).unwrap_or(0),
+        fetched_at: r.get(8)?,
+        context: r.get(9)?,
+        attempt: r.get::<_, Option<i64>>(10)?.and_then(|n| u64::try_from(n).ok()),
+        redaction_changed: r.get::<_, Option<i64>>(11)?.map(|n| n != 0),
+    }
+    .revalidated())
 }
 
 impl Db {
@@ -35,25 +55,7 @@ impl Db {
                  FROM ci_log_cache WHERE worktree=?1 AND run_id=?2 AND job_id=?3
                  ORDER BY attempt_key DESC LIMIT 1",
                 params![worktree, run_id, job_id],
-                |r| {
-                    let version = r.get::<_, i64>(7)?;
-                    Ok(CiLogEntry {
-                        worktree: r.get(0)?,
-                        run_id: r.get(1)?,
-                        job_id: r.get(2)?,
-                        job_name: r.get(3)?,
-                        head_sha: r.get(4)?,
-                        text: r.get(5)?,
-                        truncated: r.get::<_, i64>(6)? != 0,
-                        redacted: version != 0,
-                        policy_version: u32::try_from(version).unwrap_or(0),
-                        fetched_at: r.get(8)?,
-                        context: r.get(9)?,
-                        attempt: r.get::<_, Option<i64>>(10)?.and_then(|n| u64::try_from(n).ok()),
-                        redaction_changed: r.get::<_, Option<i64>>(11)?.map(|n| n != 0),
-                    }
-                    .revalidated())
-                },
+                ci_log_entry_from_row,
             )
             .optional()?;
         Ok(row)
@@ -66,32 +68,20 @@ impl Db {
         job_id: &str,
         attempt: Option<u64>,
     ) -> Result<Option<CiLogEntry>> {
-        let attempt_key = attempt.and_then(|value| i64::try_from(value).ok()).unwrap_or(-1);
+        let attempt_key = match attempt {
+            Some(value) => match i64::try_from(value) {
+                Ok(key) => key,
+                Err(_) => return Ok(None),
+            },
+            None => -1,
+        };
         let row = self
             .conn()
             .query_row(
                 "SELECT worktree, run_id, job_id, job_name, head_sha, text, truncated, redacted, fetched_at, context, attempt, redaction_changed
                  FROM ci_log_cache WHERE worktree=?1 AND run_id=?2 AND job_id=?3 AND attempt_key=?4",
                 params![worktree, run_id, job_id, attempt_key],
-                |r| {
-                    let version = r.get::<_, i64>(7)?;
-                    Ok(CiLogEntry {
-                        worktree: r.get(0)?,
-                        run_id: r.get(1)?,
-                        job_id: r.get(2)?,
-                        job_name: r.get(3)?,
-                        head_sha: r.get(4)?,
-                        text: r.get(5)?,
-                        truncated: r.get::<_, i64>(6)? != 0,
-                        redacted: version != 0,
-                        policy_version: u32::try_from(version).unwrap_or(0),
-                        fetched_at: r.get(8)?,
-                        context: r.get(9)?,
-                        attempt: r.get::<_, Option<i64>>(10)?.and_then(|n| u64::try_from(n).ok()),
-                        redaction_changed: r.get::<_, Option<i64>>(11)?.map(|n| n != 0),
-                    }
-                    .revalidated())
-                },
+                ci_log_entry_from_row,
             )
             .optional()?;
         Ok(row)
@@ -102,32 +92,18 @@ impl Db {
             "SELECT worktree, run_id, job_id, job_name, head_sha, text, truncated, redacted, fetched_at, context, attempt, redaction_changed
              FROM ci_log_cache WHERE worktree=?1 ORDER BY fetched_at DESC, run_id, job_id",
         )?;
-        let rows = stmt.query_map(params![worktree], |r| {
-            let version = r.get::<_, i64>(7)?;
-            Ok(CiLogEntry {
-                worktree: r.get(0)?,
-                run_id: r.get(1)?,
-                job_id: r.get(2)?,
-                job_name: r.get(3)?,
-                head_sha: r.get(4)?,
-                text: r.get(5)?,
-                truncated: r.get::<_, i64>(6)? != 0,
-                redacted: version != 0,
-                policy_version: u32::try_from(version).unwrap_or(0),
-                fetched_at: r.get(8)?,
-                context: r.get(9)?,
-                attempt: r
-                    .get::<_, Option<i64>>(10)?
-                    .and_then(|n| u64::try_from(n).ok()),
-                redaction_changed: r.get::<_, Option<i64>>(11)?.map(|n| n != 0),
-            })
-        })?;
-        Ok(rows
-            .map(|row| row.map(CiLogEntry::revalidated))
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+        let rows = stmt.query_map(params![worktree], ci_log_entry_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub(crate) fn put_ci_log_entry(&self, entry: &CiLogEntry) -> Result<()> {
+        let attempt_key = match entry.attempt {
+            Some(attempt) => match i64::try_from(attempt) {
+                Ok(attempt_key) => attempt_key,
+                Err(_) => return Ok(()),
+            },
+            None => -1,
+        };
         // A store implementation is a second defense for callers that did not
         // use CiLogEntry::new: public text is redacted and hard-capped before it
         // reaches SQLite.
@@ -170,7 +146,7 @@ impl Db {
                 entry.context,
                 entry.attempt.and_then(|n| i64::try_from(n).ok()),
                 changed.map(i64::from),
-                entry.attempt.and_then(|n| i64::try_from(n).ok()).unwrap_or(-1)
+                attempt_key
             ],
         )?;
         Ok(())
@@ -198,6 +174,9 @@ impl Db {
     }
 
     pub(crate) fn claim_ci_autofix(&self, candidate: &CiLogCandidate) -> Result<bool> {
+        let Some(attempt_key) = ci_autofix_attempt_key(candidate) else {
+            return Ok(false);
+        };
         let inserted = self.conn().execute(
             CLAIM_CI_AUTOFIX_SQL,
             params![
@@ -207,7 +186,7 @@ impl Db {
                 candidate.head_sha,
                 util::now(),
                 candidate.context,
-                ci_autofix_attempt_key(candidate)
+                attempt_key
             ],
         )?;
         Ok(inserted == 1)
@@ -462,20 +441,20 @@ mod tests {
         assert!(db.claim_ci_autofix(&known).unwrap());
         assert!(!db.claim_ci_autofix(&known).unwrap());
         assert!(!db.claim_ci_autofix(&unknown).unwrap());
-        assert_eq!(ci_autofix_attempt_key(&unknown), -1);
+        assert_eq!(ci_autofix_attempt_key(&unknown), Some(-1));
         assert_eq!(
             ci_autofix_attempt_key(&CiLogCandidate {
                 attempt: Some(7),
                 ..unknown.clone()
             }),
-            7
+            Some(7)
         );
         assert_eq!(
             ci_autofix_attempt_key(&CiLogCandidate {
                 attempt: Some(u64::MAX),
                 ..unknown
             }),
-            -1
+            None
         );
     }
 
@@ -606,6 +585,78 @@ mod tests {
     }
 
     #[test]
+    fn unrepresentable_attempt_does_not_alias_unknown_cache_key() {
+        use crate::store::CacheStore;
+
+        let db = Db::open_memory().unwrap();
+        let mut unknown = CiLogEntry::new(
+            "/wt/attempt-boundary",
+            "run",
+            "job",
+            "tests",
+            "unknown\n",
+            10,
+            1024,
+            1,
+        );
+        db.put_ci_log(&unknown).unwrap();
+
+        let mut maximum = unknown.clone();
+        maximum.attempt = Some(i64::MAX as u64);
+        maximum.text = "maximum\n".into();
+        db.put_ci_log(&maximum).unwrap();
+
+        let mut too_large = unknown.clone();
+        too_large.attempt = Some(u64::MAX);
+        too_large.text = "too large\n".into();
+        db.put_ci_log(&too_large).unwrap();
+
+        assert_eq!(
+            db.get_ci_log_for_attempt("/wt/attempt-boundary", "run", "job", None)
+                .unwrap()
+                .unwrap()
+                .text,
+            "unknown\n"
+        );
+        assert_eq!(
+            db.get_ci_log_for_attempt(
+                "/wt/attempt-boundary",
+                "run",
+                "job",
+                Some(i64::MAX as u64)
+            )
+            .unwrap()
+            .unwrap()
+            .text,
+            "maximum\n"
+        );
+        assert!(db
+            .get_ci_log_for_attempt("/wt/attempt-boundary", "run", "job", Some(u64::MAX))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            ci_autofix_attempt_key(&CiLogCandidate {
+                worktree: String::new(),
+                run_id: String::new(),
+                job_id: String::new(),
+                head_sha: String::new(),
+                context: String::new(),
+                attempt: Some(u64::MAX),
+            }),
+            None
+        );
+        unknown.attempt = Some(u64::MAX);
+        assert!(!db.claim_ci_autofix(&CiLogCandidate {
+            worktree: unknown.worktree,
+            run_id: unknown.run_id,
+            job_id: unknown.job_id,
+            head_sha: String::new(),
+            context: String::new(),
+            attempt: unknown.attempt,
+        }).unwrap());
+    }
+
+    #[test]
     fn ci_log_put_marks_a_raw_secret_row_as_redaction_changed() {
         let db = Db::open_memory().unwrap();
         let mut entry =
@@ -676,13 +727,13 @@ mod tests {
             } else {
                 "github:github.com/o/b".into()
             };
-            entry.attempt = Some(n);
+            entry.attempt = Some(1);
             db.put_ci_log(&entry).unwrap();
         }
         let logs = db.list_ci_logs("/wt/a").unwrap();
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].context, "github:github.com/o/b");
-        assert_eq!(logs[0].attempt, Some(6));
+        assert_eq!(logs[0].attempt, Some(1));
 
         for n in 1..=6 {
             let branch = if n % 2 == 1 { "feature" } else { "main" };
@@ -762,13 +813,18 @@ mod tests {
         db.put_ci_log(&replacement).unwrap();
 
         let replaced = db
-            .get_ci_log("/wt/ci", "legacy-run", "job")
+            .get_ci_log_for_attempt("/wt/ci", "legacy-run", "job", Some(2))
             .unwrap()
             .unwrap();
         assert_eq!(replaced.context, "github:github.com/o/a");
         assert_eq!(replaced.attempt, Some(2));
         let listed = db.list_ci_logs("/wt/ci").unwrap();
-        assert_eq!(listed.len(), 1);
+        assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].run_id, "legacy-run");
+        let unknown = db
+            .get_ci_log_for_attempt("/wt/ci", "legacy-run", "job", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unknown.attempt, None);
     }
 }

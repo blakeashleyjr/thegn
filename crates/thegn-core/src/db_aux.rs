@@ -2257,6 +2257,11 @@ impl WorktreeAuxStore for Db {
             return Ok(PrAgentAdmission::Refused(refusal));
         }
         if let Some(candidate) = request.ci_candidate {
+            let Some(attempt_key) = crate::db_ci::ci_autofix_attempt_key(&candidate) else {
+                return Ok(PrAgentAdmission::Refused(
+                    PrAgentRefusal::DuplicateCandidate,
+                ));
+            };
             let inserted = tx.execute(
                 crate::db_ci::CLAIM_CI_AUTOFIX_SQL,
                 params![
@@ -2266,7 +2271,7 @@ impl WorktreeAuxStore for Db {
                     candidate.head_sha,
                     util::now(),
                     candidate.context,
-                    crate::db_ci::ci_autofix_attempt_key(candidate)
+                    attempt_key
                 ],
             )?;
             if inserted == 0 {

@@ -153,18 +153,21 @@ failing jobs' log tails off the event loop (bounded by `[ci] log_tail_lines`
 and a `[ci] log_cache_runs` retention count, `0` disabling the cache), and
 every log consumer — the drill overlay, `thegn ci logs` (with `ci log` as a
 compatibility alias), and the control/MCP surfaces — SHALL serve a terminal
-run's log from the cache without
-re-fetching. A cache miss for an in-flight or uncached job MAY fall through to
-a live provider fetch on the TUI/CLI paths; retention MUST evict oldest-run
-logs per worktree so the table stays bounded.
+run's log from the cache without fetching log text again when a trusted attempt
+identity is already available. When the caller has no trusted attempt identity,
+it MUST resolve run detail before the cache lookup; failed or incomplete
+identity resolution is a cache miss, and the detail and log fetch MUST use the
+same provider and context snapshot. A cache miss for an in-flight or uncached
+job MAY fall through to a live provider fetch on the TUI/CLI paths; retention
+MUST evict oldest-run logs per worktree so the table stays bounded.
 
 #### Scenario: A run fails and its log is cached once
 
 - **WHEN** the off-loop CI refresh observes a run transition to a terminal
   failed state
 - **THEN** the failing jobs' log tails are fetched via the `CiProvider` seam,
-  written to the log cache, and subsequent drill/CLI/API reads of that run's
-  logs are served from the cache with no provider call
+  written under the observed attempt key, and subsequent reads with that
+  trusted attempt identity are served from cache without fetching log text
 
 #### Scenario: Retention bounds the cache
 
@@ -177,6 +180,17 @@ logs per worktree so the table stays bounded.
 - **WHEN** logs for two provider attempts of the same run and job are cached
 - **THEN** each attempt is stored under its own cache identity
 - **AND** a lookup for either attempt returns only that attempt's log
+
+#### Scenario: Identity lookup fails closed
+
+- **WHEN** run detail fails or does not include the requested job
+- **THEN** the log request does not read or write the unknown-attempt cache key
+- **AND** it may show a live log with the identity warning
+
+#### Scenario: Provider omits attempt metadata
+
+- **WHEN** run detail succeeds and identifies the requested job but the provider omits an attempt
+- **THEN** the request may read or write the unknown-attempt key
 
 ### Requirement: CI cache reads require known matching provider context
 

@@ -4910,10 +4910,18 @@ mod tests {
         current.attempt = Some(2);
         current.redaction_changed = Some(false);
         upgraded.put_ci_log(&current).unwrap();
-        let stored = upgraded.get_ci_log("/wt/v102", "7", "9").unwrap().unwrap();
+        let stored = upgraded
+            .get_ci_log_for_attempt("/wt/v102", "7", "9", Some(2))
+            .unwrap()
+            .unwrap();
         assert_eq!(stored.attempt, Some(2));
         assert_eq!(stored.redaction_changed, Some(false));
-        assert_eq!(upgraded.list_ci_logs("/wt/v102").unwrap().len(), 1);
+        let legacy = upgraded
+            .get_ci_log_for_attempt("/wt/v102", "7", "9", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy.attempt, None);
+        assert_eq!(upgraded.list_ci_logs("/wt/v102").unwrap().len(), 2);
         super::verify_v103_schema(upgraded.conn()).unwrap();
     }
 
