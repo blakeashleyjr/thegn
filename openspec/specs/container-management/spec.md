@@ -141,6 +141,22 @@ sweep) — never on a background schedule.
 - **THEN** only `thegn.managed`-labelled resources on that host are removed,
   via the host control channel
 
+### Requirement: Post-create mount drift cleanup is confirmed
+
+When a newly-created OCI container fails the post-create mount identity check,
+the launch SHALL be refused. Cleanup SHALL retain the bounded probe timeout,
+check the remove command's exit status, and inspect the same container name
+after a successful remove. A failed or unconfirmed removal, or a container
+that remains present, SHALL be reported with the container name and recorded
+for later reaper cleanup.
+
+#### Scenario: A mismatched container cannot be confirmed removed
+
+- **WHEN** the post-create mount identity check detects drift and removal
+  fails, times out, cannot be confirmed, or leaves the container present
+- **THEN** launch is refused with a message naming the container and its
+  cleanup outcome, and the cleanup is recorded for the reaper
+
 ### Requirement: Container management projects three scoped catalog rows
 
 The externally invokable container operations SHALL be capability-catalog

@@ -3693,12 +3693,97 @@ fn parse_apple_inspect_sealed(
 /// Fires even for a `daemon_persistent` spec. A container whose bind is wrong
 /// can never become right — its mount namespace was fixed at create — so
 /// persisting it is strictly worse than paying for a recreate.
-pub(crate) fn remove_container(spec: &SandboxSpec) {
+pub(crate) fn remove_container(spec: &SandboxSpec) -> Option<bool> {
     let mut rm = oci_prefix(spec);
     rm.extend(["rm".into(), "-f".into(), spec.name.clone()]);
-    // best-effort: a missing container is a harmless no-op, and the caller is
-    // about to recreate or fail anyway.
-    let _ = run_control_owned(spec, &rm, PROBE_TIMEOUT);
+    run_control_owned(spec, &rm, PROBE_TIMEOUT)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemovalConfirmation {
+    Removed,
+    RemoveFailed,
+    StillPresent,
+    Unconfirmed,
+}
+
+/// Apply and verify bounded cleanup after a newly-created container fails its
+/// mount identity check. `inspect` returns `Some(true)` when the container is
+/// still present, `Some(false)` when it is absent, and `None` when its state is
+/// unknown.
+pub(crate) fn remove_and_confirm_with(
+    remove: impl FnOnce() -> Option<bool>,
+    inspect: impl FnOnce() -> Option<bool>,
+) -> RemovalConfirmation {
+    match remove() {
+        Some(true) => match inspect() {
+            Some(true) => RemovalConfirmation::StillPresent,
+            Some(false) => RemovalConfirmation::Removed,
+            None => RemovalConfirmation::Unconfirmed,
+        },
+        Some(false) => RemovalConfirmation::RemoveFailed,
+        None => RemovalConfirmation::Unconfirmed,
+    }
+}
+
+fn remove_and_confirm_container(spec: &SandboxSpec) -> RemovalConfirmation {
+    let result = remove_and_confirm_with(
+        || remove_container(spec),
+        || container_inspect_presence(spec),
+    );
+    if result != RemovalConfirmation::Removed {
+        tracing::warn!(
+            target: "thegn::sandbox",
+            container = %spec.name,
+            backend = spec.backend.label(),
+            ?result,
+            "mount-drift cleanup could not confirm container removal; left for the reaper"
+        );
+    }
+    result
+}
+
+fn container_inspect_presence(spec: &SandboxSpec) -> Option<bool> {
+    let mut inspect = oci_prefix(spec);
+    if spec.backend == Backend::Apple {
+        inspect.extend(["inspect".into(), spec.name.clone()]);
+    } else {
+        inspect.extend(["container".into(), "inspect".into(), spec.name.clone()]);
+    }
+    let full = spec.placement.control_argv(&inspect);
+    match output_and_stderr_with_timeout(&full, PROBE_TIMEOUT) {
+        Some((true, _, _)) => Some(true),
+        Some((false, _, stderr)) if inspect_reports_missing_container(&stderr) => Some(false),
+        Some((false, _, _)) | None => None,
+    }
+}
+
+fn inspect_reports_missing_container(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("no such object")
+        || lower.contains("no such container")
+        || lower.contains("no container with name or id")
+        || lower.contains("container not found")
+}
+
+pub(crate) fn mount_drift_cleanup_error(
+    container: &str,
+    why: &str,
+    cleanup: RemovalConfirmation,
+) -> String {
+    let detail = match cleanup {
+        RemovalConfirmation::Removed => format!("container '{container}' was removed"),
+        RemovalConfirmation::RemoveFailed => format!(
+            "removal of container '{container}' failed; cleanup was recorded for the reaper"
+        ),
+        RemovalConfirmation::StillPresent => format!(
+            "container '{container}' is still present after a successful remove command; cleanup was recorded for the reaper"
+        ),
+        RemovalConfirmation::Unconfirmed => format!(
+            "removal of container '{container}' could not be confirmed; cleanup was recorded for the reaper"
+        ),
+    };
+    format!("sandbox mount drift after create: {why}; {detail}; the launch was refused")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3997,10 +4082,8 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
             }
             crate::sandbox_mountcheck::PostCreate::NotRunning => Ok(false),
             crate::sandbox_mountcheck::PostCreate::Drift { why, path } => {
-                remove_container(spec);
-                let err = format!(
-                    "sandbox mount drift after create: {why}; the container was removed and the launch refused"
-                );
+                let cleanup = remove_and_confirm_container(spec);
+                let err = mount_drift_cleanup_error(&spec.name, &why, cleanup);
                 emit(SandboxPhase::PhaseFailed { err: err.clone() });
                 Err(anyhow::Error::new(refusal(
                     spec,
@@ -4042,7 +4125,7 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
             "sandbox: container '{}' policy, image or mounts changed (config changed); recreating",
             spec.name
         ));
-        remove_container(spec);
+        drop(remove_container(spec));
     }
     // Build the image now (synchronous, correct ordering) when a Dockerfile
     // build was requested — the tag is `spec.image`, so the run below finds it.
@@ -4118,7 +4201,7 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
     // containers work. Retry without keep-id so an explicit rootless Podman
     // selection still produces a real container instead of forcing host use.
     if spec.backend == Backend::Podman {
-        remove_container(spec);
+        drop(remove_container(spec));
         let (retry, stdin) = oci_create_argv_and_stdin(
             spec,
             oci_create_opts_with_keep_id(spec, false)?,
