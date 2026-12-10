@@ -218,6 +218,10 @@ fn configuration_schema() -> (Value, serde_json::Map<String, Value>) {
     (root, defs)
 }
 
+fn parse_toml_document(text: &str) -> Result<toml::Value, toml::de::Error> {
+    text.parse::<toml::Table>().map(toml::Value::Table)
+}
+
 fn parse_toml_fences(text: &str) -> Vec<String> {
     let mut fences = Vec::new();
     let mut fence = Vec::new();
@@ -319,8 +323,7 @@ fn configuration_help_toml_keys_exist_in_config_schema() {
     let (root, defs) = configuration_schema();
     let mut missing = Vec::new();
     for fence in parse_toml_fences(&text) {
-        let value: toml::Value = fence
-            .parse()
+        let value = parse_toml_document(&fence)
             .unwrap_or_else(|e| panic!("configuration help has invalid TOML: {e}\n{fence}"));
         unknown_config_paths(&defs, &root, &value, &mut Vec::new(), &mut missing);
     }
@@ -334,7 +337,7 @@ fn configuration_help_toml_keys_exist_in_config_schema() {
 #[test]
 fn configuration_help_schema_check_accepts_agent_env_maps() {
     let (root, defs) = configuration_schema();
-    let value: toml::Value = r#"
+    let value = parse_toml_document(r#"
         [[agents]]
         name = "reviewer"
         env = { CLAUDE_CONFIG_DIR = "~/.thegn/accounts/review" }
@@ -342,8 +345,7 @@ fn configuration_help_schema_check_accepts_agent_env_maps() {
         [[agents.backends]]
         name = "pi-local"
         env = { PI_CODING_AGENT_DIR = "~/.pi" }
-    "#
-    .parse()
+    "#)
     .expect("agent TOML parses");
     let mut unknown = Vec::new();
     unknown_config_paths(&defs, &root, &value, &mut Vec::new(), &mut unknown);
@@ -353,15 +355,13 @@ fn configuration_help_schema_check_accepts_agent_env_maps() {
 #[test]
 fn configuration_help_schema_check_rejects_unknown_tables_and_nested_fields() {
     let (root, defs) = configuration_schema();
-    let unknown_table: toml::Value = "[sandbox.typo_table]\n"
-        .parse()
+    let unknown_table = parse_toml_document("[sandbox.typo_table]\n")
         .expect("test TOML parses");
     let mut unknown = Vec::new();
     unknown_config_paths(&defs, &root, &unknown_table, &mut Vec::new(), &mut unknown);
     assert_eq!(unknown, vec!["sandbox.typo_table".to_string()]);
 
-    let unknown_field: toml::Value = "[hooks]\nunknown_hook = []\n"
-        .parse()
+    let unknown_field = parse_toml_document("[hooks]\nunknown_hook = []\n")
         .expect("test TOML parses");
     unknown.clear();
     unknown_config_paths(&defs, &root, &unknown_field, &mut Vec::new(), &mut unknown);
@@ -371,13 +371,12 @@ fn configuration_help_schema_check_rejects_unknown_tables_and_nested_fields() {
 #[test]
 fn configuration_help_hook_array_table_snippet_parses_and_matches_schema() {
     let (root, defs) = configuration_schema();
-    let value: toml::Value = r#"
+    let value = parse_toml_document(r#"
         [hooks]
         post_create = [
           { command = "pnpm install --frozen-lockfile", wait = false, timeout_secs = 120, on_failure = "warn" },
         ]
-    "#
-    .parse()
+    "#)
     .expect("hook TOML parses");
     let mut unknown = Vec::new();
     unknown_config_paths(&defs, &root, &value, &mut Vec::new(), &mut unknown);
