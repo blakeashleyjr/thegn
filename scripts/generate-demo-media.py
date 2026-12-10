@@ -62,7 +62,7 @@ def svg(body: str, width: int, height: int) -> str:
 
 
 SHOTS = [
-    ("01-overview", "Workspace overview", ["$ git status", "On branch feature/review-pane", "✓ working tree clean", "", "$ thegn --open atlas"], "WORKTREE", ["1 changes", "working tree clean", "2 commits", "3 branches"]),
+    ("01-overview", "Workspace overview", ["$ git status", "On branch feature/review-pane", "✓ working tree clean", "", "$ thegn open atlas"], "WORKTREE", ["1 changes", "working tree clean", "2 commits", "3 branches"]),
     ("02-worktrees", "Parallel worktrees", ["$ git worktree list", "main             /repo/atlas", "feature/review   /repo/atlas-review", "docs-refresh     /repo/atlas-docs", "✓ 3 worktrees ready"], "PROJECT", ["atlas", "feature/review-pane", "docs-refresh", "main"]),
     ("03-palette", "Command palette", ["Ctrl-Space opens every action", "", "Type to filter; Enter runs the action", "The current worktree stays focused"], "ACTIONS", ["worktree: new", "pane: split", "panel: focus", "git: open diff"], ["worktree", "new worktree", "new project", "open command palette", "focus diff panel"]),
     ("04-review", "Review the diff", [" M src/renderer.rs", " + 18  - 4", "", "@@ render_sidebar()", "+ draw_worktree_tree();", "+ draw_statusbar();", "✓ review ready"], "DIFF / PR", ["Files changed  2", "insertions     18", "deletions        4", "CI             passing"]),
@@ -81,7 +81,7 @@ def render(body: str, width: int, height: int, name: str, chrome: str) -> None:
         source.write_text(svg(body, width, height), encoding="utf-8")
         profile = Path(tmp) / "profile"
         target = OUT / f"{name}.png"
-        subprocess.run([chrome, "--headless", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
+        subprocess.run([chrome, "--headless", "--disable-gpu", "--hide-scrollbars",
                         f"--user-data-dir={profile}", "--run-all-compositor-stages-before-draw",
                         f"--window-size={width},{height}", f"--screenshot={target}", source.as_uri()], check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

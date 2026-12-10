@@ -13,6 +13,8 @@
 
 ![thegn workspace overview](docs/assets/demo/01-overview.png)
 
+Open a repository with `thegn open <repo>`.
+
 More launch stills and the GitHub social preview are in
 [`docs/assets/demo/`](docs/assets/demo/). The set uses synthetic fixture data;
 no live paths or personal data are captured.
