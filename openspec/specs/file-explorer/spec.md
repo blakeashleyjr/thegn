@@ -67,6 +67,13 @@ loop, and these viewers depend on no AI/agent layer.
 External document renderers SHALL receive a synthetic home and staging-local
 Puppeteer cache path. Host `PUPPETEER_CACHE_DIR` and
 `PUPPETEER_EXECUTABLE_PATH` values MUST NOT be passed to renderer processes.
+PDF and Mermaid renderers MUST receive only a private staged input, and MUST
+run with a minimal environment, no network, a read-only host runtime, and
+writes confined to the private staging directory. The host home and runtime
+socket tree MUST be hidden. Renderer binaries shadowed by the previewed
+repository MUST be refused. When the containment profile is unavailable, the
+renderer MUST NOT run and the preview MUST show a safe text fallback with an
+explicit containment-unavailable state on every platform.
 
 #### Scenario: CSV renders as a table
 

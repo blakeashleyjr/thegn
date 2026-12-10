@@ -25,18 +25,15 @@ pub struct Raster {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Policy {
     Run,
-    RunMarked,
     Refuse,
 }
 
 /// Select the renderer action without consulting the host platform at compile
-/// time. Linux refuses an uncontained renderer; other platforms can show the
-/// result with an explicit marker.
+/// time. Every platform refuses an uncontained renderer.
 pub(crate) const fn containment_policy(os_is_linux: bool, contained: bool) -> Policy {
     match (os_is_linux, contained) {
-        (true, true) | (false, true) => Policy::Run,
-        (true, false) => Policy::Refuse,
-        (false, false) => Policy::RunMarked,
+        (_, true) => Policy::Run,
+        (_, false) => Policy::Refuse,
     }
 }
 
@@ -523,7 +520,7 @@ fn renderer_bwrap_argv(
 
 fn renderer_hidden_dirs() -> Vec<PathBuf> {
     let mut hidden = vec![PathBuf::from("/tmp")];
-    for dir in [PathBuf::from("/var/tmp"), PathBuf::from("/run/user")] {
+    for dir in [PathBuf::from("/var/tmp"), PathBuf::from("/run")] {
         if dir.is_dir() {
             hidden.push(dir);
         }
@@ -665,14 +662,14 @@ fn renderer_command_for_policy(
     os_is_linux: bool,
 ) -> Result<Command, RendererRefusal> {
     match containment_policy(os_is_linux, bwrap.is_some()) {
-        Policy::Refuse => Err(RendererRefusal::ContainmentUnavailable),
-        Policy::Run | Policy::RunMarked => Ok(renderer_launch(
+        Policy::Run => Ok(renderer_launch(
             program,
             stage,
             bwrap,
             host_home,
             &renderer_hidden_dirs(),
         )),
+        Policy::Refuse => Err(RendererRefusal::ContainmentUnavailable),
     }
 }
 
@@ -686,16 +683,6 @@ fn contained_renderer_command_with_cancel(
     let bwrap = renderer_for("bwrap", previewed)
         .ok()
         .filter(|bwrap| bwrap_usable(bwrap, stage, host_home.as_deref(), cancel));
-    if matches!(
-        containment_policy(std::env::consts::OS == "linux", bwrap.is_some()),
-        Policy::RunMarked
-    ) {
-        tracing::debug!(
-            target: "thegn::preview",
-            program = %program.display(),
-            "renderer containment unavailable; running uncontained"
-        );
-    }
     renderer_command_for_policy(
         program,
         stage,
@@ -716,7 +703,7 @@ pub(crate) struct RendererDoctorRow {
     /// `RendererLookup::describe` text when not ready.
     pub(crate) detail: Option<String>,
     pub(crate) contained: bool,
-    /// "bwrap" | "uncontained: no usable bwrap" | "uncontained: Mermaid containment is not implemented" | "not run"
+    /// "bwrap" | "refused: containment unavailable" | "not run"
     pub(crate) containment: &'static str,
 }
 
@@ -736,10 +723,10 @@ fn renderer_doctor_rows(
         .into_iter()
         .map(|(program, lookup)| match lookup {
             Ok(path) => {
-                let (contained, containment) = match program {
-                    "mmdc" => (false, "uncontained: Mermaid containment is not implemented"),
-                    "pdftoppm" | "pdftotext" if bwrap_usable => (true, "bwrap"),
-                    _ => (false, "uncontained: no usable bwrap"),
+                let (contained, containment) = if bwrap_usable {
+                    (true, "bwrap")
+                } else {
+                    (false, "refused: containment unavailable")
                 };
                 RendererDoctorRow {
                     program,
@@ -1042,12 +1029,9 @@ pub(crate) fn mermaid_with_status(
     let tmp = stage.path().join("render.png");
     let program =
         renderer_for("mmdc", path).map_err(|e| format!("mmdc: {}", e.describe("mmdc")))?;
-    let uncontained = match containment_policy(std::env::consts::OS == "linux", false) {
-        Policy::Refuse => return Err(RendererRefusal::ContainmentUnavailable.to_string()),
-        Policy::RunMarked => true,
-        Policy::Run => false,
-    };
-    let mut cmd = renderer_command(&program, &stage);
+    let mut cmd = contained_renderer_command_with_cancel(&program, &stage, path, cancel)
+        .map_err(|error| error.to_string())?;
+    let uncontained = false;
     cmd.args(mermaid_args(&staged, &tmp));
     match crate::preview_jobs::run_renderer_quiet(&mut cmd, cancel) {
         Ok(()) => Ok(RenderedRaster {
@@ -1139,7 +1123,7 @@ mod tests {
             (true, true, Policy::Run),
             (true, false, Policy::Refuse),
             (false, true, Policy::Run),
-            (false, false, Policy::RunMarked),
+            (false, false, Policy::Refuse),
         ];
         for (os_is_linux, contained, expected) in cases {
             assert_eq!(containment_policy(os_is_linux, contained), expected);
@@ -1147,18 +1131,20 @@ mod tests {
     }
 
     #[test]
-    fn containment_refusal_never_returns_a_command_to_spawn() {
+    fn containment_refusal_never_returns_a_command_to_spawn_on_any_platform() {
         let stage = RenderStage::new().unwrap();
-        let result = renderer_command_for_policy(
-            Path::new("/tmp/fake-renderer-that-panics-if-run"),
-            &stage,
-            None,
-            None,
-            true,
-        );
-        match result {
-            Err(RendererRefusal::ContainmentUnavailable) => {}
-            Ok(_) => panic!("an uncontained Linux renderer must not be returned"),
+        for os_is_linux in [true, false] {
+            let result = renderer_command_for_policy(
+                Path::new("/tmp/fake-renderer-that-panics-if-run"),
+                &stage,
+                None,
+                None,
+                os_is_linux,
+            );
+            match result {
+                Err(RendererRefusal::ContainmentUnavailable) => {}
+                Ok(_) => panic!("an uncontained renderer must not be returned"),
+            }
         }
     }
 
@@ -1587,7 +1573,7 @@ mod tests {
         let argv = renderer_bwrap_argv(
             stage,
             Some(Path::new("/home/u")),
-            &[PathBuf::from("/tmp"), PathBuf::from("/run/user")],
+            &[PathBuf::from("/tmp"), PathBuf::from("/run")],
             None,
             &[OsString::from("/usr/bin/pdftoppm")],
         );
@@ -1603,7 +1589,7 @@ mod tests {
         for pair in [
             ["--tmpfs", "/home/u"],
             ["--tmpfs", "/tmp"],
-            ["--tmpfs", "/run/user"],
+            ["--tmpfs", "/run"],
             ["--chdir", "/stage/x"],
         ] {
             assert!(strings.windows(2).any(|window| window == pair));
@@ -2172,6 +2158,19 @@ mod tests {
         assert!(error.contains("mmdc output read failed: file exceeds the 32 byte preview cap"));
     }
 
+    #[test]
+    fn mermaid_output_fifo_is_refused_without_blocking() {
+        if !crate::platform::test_fifo_supported() {
+            return;
+        }
+        let stage = RenderStage::new().unwrap();
+        crate::platform::test_fifo(&stage.path().join("render.png")).unwrap();
+
+        assert!(
+            read_mermaid_output(stage.path(), "render.png", MAX_MERMAID_OUTPUT_BYTES).is_err()
+        );
+    }
+
     fn generated_test_png() -> Vec<u8> {
         let mut buf = std::io::Cursor::new(Vec::new());
         let img = image::RgbaImage::from_pixel(2, 3, image::Rgba([255, 0, 0, 255]));
@@ -2232,17 +2231,18 @@ mod tests {
     }
 
     #[test]
-    fn renderer_doctor_rows_never_report_mermaid_contained() {
+    fn renderer_doctor_rows_report_mermaid_contained_only_with_bwrap() {
         let rows = renderer_doctor_rows(vec![("mmdc", Ok(PathBuf::from("/usr/bin/mmdc")))], true);
+        assert!(rows[0].contained);
+        assert_eq!(rows[0].containment, "bwrap");
+
+        let rows = renderer_doctor_rows(vec![("mmdc", Ok(PathBuf::from("/usr/bin/mmdc")))], false);
         assert!(!rows[0].contained);
-        assert_eq!(
-            rows[0].containment,
-            "uncontained: Mermaid containment is not implemented"
-        );
+        assert_eq!(rows[0].containment, "refused: containment unavailable");
     }
 
     #[test]
-    fn renderer_doctor_rows_contain_pdf_renderers_only_with_usable_bwrap() {
+    fn renderer_doctor_rows_contain_document_renderers_only_with_usable_bwrap() {
         let lookups = || {
             vec![
                 ("pdftoppm", Ok(PathBuf::from("/usr/bin/pdftoppm"))),
@@ -2258,7 +2258,7 @@ mod tests {
         assert!(
             uncontained
                 .iter()
-                .all(|row| { row.containment == "uncontained: no usable bwrap" })
+                .all(|row| { row.containment == "refused: containment unavailable" })
         );
     }
 

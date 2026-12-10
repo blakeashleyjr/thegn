@@ -810,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn mermaid_linux_source_fallback_explains_containment_refusal() {
+    fn mermaid_source_fallback_explains_containment_refusal_on_every_platform() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("diagram.mmd");
         std::fs::write(&path, "graph TD\n  A-->B\n").unwrap();
