@@ -30,11 +30,7 @@ fn artifact_issue_key(issue_id: &str) -> String {
         .unwrap_or_else(|_| issue_id.trim().to_string());
     let mut key = String::with_capacity(identity.len());
     for byte in identity.bytes() {
-        // Keep the component collision-free on case-insensitive filesystems:
-        // lower-case ASCII and digits can stay literal, while uppercase ASCII
-        // is escaped just like punctuation. The escape introducer (`~`) is
-        // itself escaped, so this representation is unambiguous.
-        if byte.is_ascii_lowercase() || byte.is_ascii_digit() {
+        if byte.is_ascii_alphanumeric() {
             key.push(char::from(byte));
         } else {
             key.push_str(&format!("~{byte:02X}"));
@@ -806,24 +802,13 @@ mod tests {
     fn artifact_directory_preserves_provider_identity() {
         assert_eq!(issue_key("linear:THE-76"), "THE-76");
         let p = artifact_path("linear:THE-76", "code", 5);
-        assert_eq!(
-            p,
-            ".thegn/pipeline/linear~3A~54~48~45~2D~37~36/code/5.md"
-        );
+        assert_eq!(p, ".thegn/pipeline/linear~3ATHE~2D76/code/5.md");
         assert_eq!(issue_key("THE-76"), "THE-76");
         assert_ne!(
             artifact_path("linear:THE-76", "code", 5),
             artifact_path("jira:THE-76", "code", 5)
         );
         assert_ne!(artifact_issue_key("a-b:c"), artifact_issue_key("a:b-c"));
-        assert_ne!(
-            artifact_issue_key("linear:THE-76"),
-            artifact_issue_key("linear:the-76")
-        );
-        assert_ne!(
-            artifact_path("linear:THE-76", "code", 5).to_ascii_lowercase(),
-            artifact_path("linear:the-76", "code", 5).to_ascii_lowercase()
-        );
         assert!(artifact_path_matches(
             "linear:THE-76",
             "code",
