@@ -1528,7 +1528,11 @@ resolved to its canonical root, and be uploaded to the VM before rebuilding.
 Remote refs SHALL use a supported `github:`, `gitlab:`, or `sourcehut:` source
 with a 40- or 64-digit hexadecimal revision; mutable branches, tags, and
 unrecognized ref forms SHALL be rejected before deployment. A failed apply
-SHALL fail create loudly and leave the VM for debugging.
+SHALL fail create loudly and leave the VM for debugging. A cached host-side
+provisioning attestation SHALL match the vendor VM ID, canonical MCP provider
+authority, controller ID, and immutable flake identity before provisioning is
+skipped. Older attestation records without all of these identities SHALL be
+treated as unattested and trigger a fresh apply.
 
 #### Scenario: A NixOS env applies its flake on create
 

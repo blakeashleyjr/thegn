@@ -8,6 +8,8 @@ pub struct Attestation {
     pub version: u32,
     pub vm_name: String,
     pub vm_id: String,
+    pub controller_id: String,
+    pub provider_authority: String,
     pub flake_identity: String,
     pub attested_at: i64,
 }
@@ -87,7 +89,7 @@ pub fn load_in(root: &Path, vm_name: &str) -> Option<Attestation> {
             return None;
         }
     };
-    if record.version != 1 || record.vm_name != checked {
+    if record.version != 2 || record.vm_name != checked {
         tracing::warn!(
             path = %path.display(),
             version = record.version,
@@ -121,10 +123,22 @@ pub fn remove_in(root: &Path, vm_name: &str) -> std::io::Result<()> {
     }
 }
 
-pub fn attested(record: Option<&Attestation>, vm_id: &str, flake_identity: &str) -> bool {
+pub fn attested(
+    record: Option<&Attestation>,
+    vm_id: &str,
+    controller_id: &str,
+    provider_authority: &str,
+    flake_identity: &str,
+) -> bool {
     !vm_id.is_empty()
-        && record
-            .is_some_and(|record| record.vm_id == vm_id && record.flake_identity == flake_identity)
+        && !controller_id.is_empty()
+        && !provider_authority.is_empty()
+        && record.is_some_and(|record| {
+            record.vm_id == vm_id
+                && record.controller_id == controller_id
+                && record.provider_authority == provider_authority
+                && record.flake_identity == flake_identity
+        })
 }
 
 #[cfg(test)]
@@ -133,26 +147,90 @@ mod tests {
 
     fn sample() -> Attestation {
         Attestation {
-            version: 1,
+            version: 2,
             vm_name: "dev".to_string(),
             vm_id: "vm-1".to_string(),
+            controller_id: "controller-1".to_string(),
+            provider_authority: "https://app.machine0.io:443".to_string(),
             flake_identity: "tree:abc".to_string(),
             attested_at: 123,
         }
     }
 
     #[test]
-    fn attested_requires_same_vm_id_and_identity() {
+    fn attested_requires_same_vm_controller_provider_and_flake_identity() {
         let record = sample();
         let cases = [
-            (Some(&record), "vm-1", "tree:abc", true),
-            (Some(&record), "vm-2", "tree:abc", false),
-            (Some(&record), "vm-1", "tree:def", false),
-            (Some(&record), "", "tree:abc", false),
-            (None, "vm-1", "tree:abc", false),
+            (
+                Some(&record),
+                "vm-1",
+                "controller-1",
+                "https://app.machine0.io:443",
+                "tree:abc",
+                true,
+            ),
+            (
+                Some(&record),
+                "vm-2",
+                "controller-1",
+                "https://app.machine0.io:443",
+                "tree:abc",
+                false,
+            ),
+            (
+                Some(&record),
+                "vm-1",
+                "controller-2",
+                "https://app.machine0.io:443",
+                "tree:abc",
+                false,
+            ),
+            (
+                Some(&record),
+                "vm-1",
+                "controller-1",
+                "https://other.example:443",
+                "tree:abc",
+                false,
+            ),
+            (
+                Some(&record),
+                "vm-1",
+                "controller-1",
+                "https://app.machine0.io:443",
+                "tree:def",
+                false,
+            ),
+            (
+                Some(&record),
+                "",
+                "controller-1",
+                "https://app.machine0.io:443",
+                "tree:abc",
+                false,
+            ),
+            (
+                Some(&record),
+                "vm-1",
+                "",
+                "https://app.machine0.io:443",
+                "tree:abc",
+                false,
+            ),
+            (
+                None,
+                "vm-1",
+                "controller-1",
+                "https://app.machine0.io:443",
+                "tree:abc",
+                false,
+            ),
         ];
-        for (record, vm_id, identity, expected) in cases {
-            assert_eq!(attested(record, vm_id, identity), expected);
+        for (record, vm_id, controller_id, authority, identity, expected) in cases {
+            assert_eq!(
+                attested(record, vm_id, controller_id, authority, identity),
+                expected
+            );
         }
     }
 
@@ -291,6 +369,23 @@ mod tests {
         let mut record = sample();
         record.vm_name = "other".to_string();
         std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert!(load_in(root.path(), "dev").is_none());
+    }
+
+    #[test]
+    fn load_treats_legacy_attestation_version_as_unattested() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = dir_in(root.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = serde_json::json!({
+            "version": 1,
+            "vm_name": "dev",
+            "vm_id": "vm-1",
+            "flake_identity": "tree:abc",
+            "attested_at": 123
+        });
+        std::fs::write(dir.join("dev.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+
         assert!(load_in(root.path(), "dev").is_none());
     }
 
