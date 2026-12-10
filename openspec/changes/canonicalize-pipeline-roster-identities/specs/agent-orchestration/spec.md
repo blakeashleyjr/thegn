@@ -2,6 +2,13 @@
 
 ### Requirement: Pipeline roster rows use canonical issue and registered-worktree identities
 
+This requirement extends the existing `Pipeline issue aliases have one safe
+artifact identity` requirement in `openspec/specs/agent-orchestration/spec.md`.
+That requirement remains in force for provider-qualified artifact paths,
+legacy issue alias migration, and exact-session exit attribution; this delta
+adds account identity, durable worktree registration, authority, and
+case-insensitive-filesystem safety.
+
 Every pipeline roster mutation SHALL resolve a typed canonical tracker issue
 identity and a durable registered-worktree identity before admission or
 persistence. The issue identity SHALL include its canonical provider/account
@@ -100,6 +107,12 @@ matches and MUST report ambiguous matches.
 - **WHEN** a row is admitted for a provider-qualified issue
 - **THEN** its new artifact directory encodes that same canonical identity and
   cannot collide with a distinct accepted provider/account identity
+
+#### Scenario: Artifact identities remain distinct on case-insensitive filesystems
+
+- **WHEN** two admitted issue identities differ only by ASCII letter case
+- **THEN** their encoded directory components remain distinct after
+  case-folding, while already-recorded artifact paths remain verifiable
 
 #### Scenario: Exit attribution cannot cross rows through an alias
 

@@ -48,9 +48,9 @@
 
 - [ ] **5. Derive artifact locations from the canonical issue identity.**
   Replace independent provider-prefix stripping with a deterministic,
-  collision-free encoding of the complete canonical provider/account/key.
-  Keep existing recorded artifact paths valid and ensure new rows use the
-  canonical path derivation.
+  collision-free encoding of the complete canonical provider/account/key,
+  including when the filesystem folds ASCII case. Keep existing recorded
+  artifact paths valid and ensure new rows use the canonical path derivation.
   - Acceptance tests: `artifact_directories_separate_provider_identities`
     proves distinct accepted identities cannot collide;
     `artifact_path_uses_admitted_issue_identity` proves path derivation uses
@@ -78,3 +78,24 @@
     equivalent aliases converge through all supported surfaces;
     `pipeline_identity_remote_and_vanished_cases_are_auditable` proves absent
     local filesystem state cannot create a new identity or merge rows.
+
+## Existing evidence and outstanding acceptance coverage
+
+These existing regressions cover slices of the original requirement and remain
+in place: `same_issue_keeps_distinct_providers_distinct` and
+`artifact_directory_preserves_provider_identity` cover provider separation;
+`v119_resolves_only_unambiguous_legacy_issue_aliases` covers the v119 issue-id
+only migration; `stage_exit_with_an_issue_alias_attributes_the_exact_roster_row`
+covers explicit-session attribution. The latter three tests are in
+`crates/thegn-core/src/pipeline_identity.rs`,
+`crates/thegn-core/src/db_migrate.rs`, and
+`crates/thegn-core/src/db_tests.rs` respectively.
+
+The uppercase/lowercase artifact-directory regression is implemented in
+`artifact_directory_preserves_provider_identity`. The other test names above
+under acceptance tests are proposed coverage, not tests currently present.
+All seven implementation tasks remain open until the provider/account resolver,
+registered-worktree ledger, compatibility migration and authority checks, and
+consumer/API integration are implemented. Platform-specific volume folding,
+native separator behavior, and case-sensitive filesystem execution remain
+platform-dependent coverage.
