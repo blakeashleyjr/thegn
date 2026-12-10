@@ -240,6 +240,11 @@ fn rebase_with_todo_pinned(
     opts: &RebaseOpts,
     before_launch: &mut dyn FnMut(),
 ) -> Result<RebaseOutcome> {
+    if loc.is_remote() || crate::bridge::for_loc(loc).is_some() {
+        bail!(
+            "interactive rebase requires a local stable sequence-editor handoff; this placement cannot pin the approved todo bytes, so nothing was changed"
+        );
+    }
     if let Some(entry) = todo.iter().find(|entry| entry.action.is_commit())
         && matches!(
             &entry.action,
@@ -267,17 +272,22 @@ fn rebase_with_todo_pinned(
         };
         let revs = run_read(loc, &["rev-list", "--reverse", &range])
             .context("verify rebase range before starting")?;
-        let expected: Vec<String> = revs.split_whitespace().map(str::to_owned).collect();
+        let expected = revs
+            .split_whitespace()
+            .map(|oid| canonical_commit_id(oid, "rebase range"))
+            .collect::<Result<Vec<_>>>()?;
+        let merges = run_read(loc, &["rev-list", "--merges", &range])
+            .context("verify rebase range has no merges")?;
+        if !merges.trim().is_empty() {
+            bail!("range contains merge commits — rebase them manually");
+        }
         // Panel-built todos carry abbreviated ids. Compare canonical commit ids
         // and ignore structural/no-op actions that have no commit identity.
         let mut planned = Vec::new();
         for entry in todo.iter().filter(|entry| entry.action.is_commit()) {
             let expression = format!("{}^{{commit}}", entry.sha);
-            planned.push(
-                run_read(loc, &["rev-parse", "--verify", &expression])?
-                    .trim()
-                    .to_owned(),
-            );
+            let oid = run_read(loc, &["rev-parse", "--verify", &expression])?;
+            planned.push(canonical_commit_id(oid.trim(), "planned todo")?);
         }
         let expected_set: std::collections::HashSet<_> =
             expected.iter().map(String::as_str).collect();
@@ -381,38 +391,85 @@ fn rebase_with_todo_pinned(
     result
 }
 
+fn canonical_commit_id(value: &str, source: &str) -> Result<String> {
+    if !matches!(value.len(), 40 | 64) || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("git returned a malformed canonical object id for {source}");
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
 /// Map a rebase invocation result onto Done/Conflict/Paused by probing the
 /// repo. Both exit statuses need the probe: `edit`/`break` stops exit ZERO
 /// (a zero exit with `rebase-merge/` still present is a pause, not
 /// completion), while conflicts exit non-zero; a non-zero exit with no
 /// rebase in progress is a real error.
 fn classify(loc: &GitLoc, res: Result<String>) -> Result<RebaseOutcome> {
-    let merge_backend = read_rebase_marker(loc, "rebase-merge/onto")?.is_some();
+    let merge_backend = read_rebase_marker(loc, "rebase-merge/onto")
+        .map_err(|error| uncertain_rebase(error))?
+        .is_some();
     for marker in APPLY_BACKEND_MARKERS {
-        if read_rebase_marker(loc, marker)?.is_some() {
+        if read_rebase_marker(loc, marker)
+            .map_err(|error| uncertain_rebase(error))?
+            .is_some()
+        {
             bail!(
-                "cannot classify interactive rebase while non-interactive sequencer state is present \
-                 ({marker}); inspect the Git state and use git rebase --continue/--abort or git am \
-                 --continue/--abort as appropriate"
+                "cannot classify interactive rebase with {marker}; inspect the Git state and \
+                 recover manually"
             );
         }
     }
     match res {
         Ok(_) if !merge_backend => Ok(RebaseOutcome::Done),
-        Ok(_) => Ok(RebaseOutcome::Paused),
+        Ok(_) => {
+            verify_interactive_pause(loc, false).map_err(uncertain_rebase)?;
+            Ok(RebaseOutcome::Paused)
+        }
         Err(e) => {
             if !merge_backend {
                 return Err(e);
             }
+            verify_interactive_pause(loc, false).map_err(uncertain_rebase)?;
             let conflicts = run_read(loc, &["diff", "--name-only", "--diff-filter=U"])
-                .context("probe unmerged paths while classifying rebase")?;
+                .context("probe unmerged paths while classifying rebase")
+                .map_err(uncertain_rebase)?;
             if !conflicts.trim().is_empty() {
                 Ok(RebaseOutcome::Conflict)
             } else {
+                verify_interactive_pause(loc, true).map_err(uncertain_rebase)?;
                 Ok(RebaseOutcome::Paused)
             }
         }
     }
+}
+
+fn uncertain_rebase(error: impl std::fmt::Display) -> anyhow::Error {
+    anyhow!(
+        "interactive rebase state is uncertain ({error}); inspect the repository and use git \
+         rebase --continue, --skip, or --abort manually only after confirming its state"
+    )
+}
+
+fn verify_interactive_pause(loc: &GitLoc, require_stopped_sha: bool) -> Result<()> {
+    for marker in [
+        "rebase-merge/onto",
+        "rebase-merge/head-name",
+        "rebase-merge/done",
+        "rebase-merge/git-rebase-todo",
+    ] {
+        let bytes = read_rebase_marker(loc, marker)?
+            .ok_or_else(|| anyhow!("required marker {marker} is absent"))?;
+        std::str::from_utf8(&bytes)
+            .with_context(|| format!("required marker {marker} is malformed"))?;
+    }
+    if require_stopped_sha {
+        let stopped_sha = read_rebase_marker(loc, "rebase-merge/stopped-sha")?
+            .ok_or_else(|| anyhow!("no stopped-sha proves an edit or break stop"))?;
+        let stopped_sha = std::str::from_utf8(&stopped_sha)
+            .context("stopped-sha marker is malformed")?
+            .trim();
+        canonical_commit_id(stopped_sha, "stopped-sha")?;
+    }
+    Ok(())
 }
 
 /// The base argument for rewriting history that includes `sha`: its parent,
@@ -897,12 +954,8 @@ fn rewrite_live_todo_within(
         let Some((path, disk)) = read_local_pending_todo(loc)? else {
             bail!("no interactive rebase in progress");
         };
-        if let Some(baseline) = baseline {
-            let text = String::from_utf8(disk.clone())
-                .map_err(|_| anyhow!("rebase todo is not valid UTF-8; refusing a lossy rewrite"))?;
-            if parse_todo(&text) != baseline {
-                bail!("rebase todo changed on disk — reload the editor before rewriting");
-            }
+        if !validate_todo_edit(&disk, todo, baseline)? {
+            return Ok(());
         }
         return replace_local_pending_todo(&path, &disk, bytes.as_bytes())
             .context("rewrite live rebase todo");
@@ -910,15 +963,40 @@ fn rewrite_live_todo_within(
     let Some(disk) = read_rebase_marker(loc, "rebase-merge/git-rebase-todo")? else {
         bail!("no interactive rebase in progress");
     };
-    if let Some(baseline) = baseline {
-        let text = String::from_utf8(disk.clone())
-            .map_err(|_| anyhow!("rebase todo is not valid UTF-8; refusing a lossy rewrite"))?;
-        if parse_todo(&text) != baseline {
-            bail!("rebase todo changed on disk — reload the editor before rewriting");
-        }
+    if !validate_todo_edit(&disk, todo, baseline)? {
+        return Ok(());
     }
     loc.write_git_path_if_unchanged("rebase-merge/git-rebase-todo", &disk, bytes.as_bytes())
         .context("rewrite live rebase todo")
+}
+
+/// Permit checked edits only when their parsed representation accounts for
+/// every byte that serialization would replace. A no-op leaves the original
+/// bytes untouched, including comments and line endings.
+fn validate_todo_edit(
+    disk: &[u8],
+    todo: &[TodoEntry],
+    baseline: Option<&[TodoEntry]>,
+) -> Result<bool> {
+    let Some(baseline) = baseline else {
+        return Ok(true);
+    };
+    let text = String::from_utf8(disk.to_vec())
+        .map_err(|_| anyhow!("rebase todo is not valid UTF-8; refusing a lossy rewrite"))?;
+    let parsed = parse_todo(&text);
+    if parsed != baseline {
+        bail!("rebase todo changed on disk — reload the editor before rewriting");
+    }
+    if todo == baseline {
+        return Ok(false);
+    }
+    if serialize_todo(&parsed).as_bytes() != disk {
+        bail!(
+            "rebase todo contains formatting or comments that cannot be preserved; \
+             refusing a lossy rewrite"
+        );
+    }
+    Ok(true)
 }
 
 impl<T: GitBackend + ?Sized> RebaseOps for T {}
@@ -1236,6 +1314,69 @@ mod tests {
     }
 
     #[test]
+    fn rebase_interactive_allows_intentional_todo_reordering() {
+        let r = linear("todo-range-reordered");
+        let c2 = r.sha_of("c2");
+        let base = base_for(&r.loc(), &c2).unwrap();
+        let mut todo = CliGit.rebase_todo_for(&r.loc(), &c2).unwrap();
+        todo.swap(0, 1);
+        let before = r.out(&["rev-parse", "HEAD"]);
+
+        let outcome = CliGit
+            .rebase_interactive(&r.loc(), &base, &todo, &opts())
+            .unwrap();
+
+        assert_eq!(outcome, RebaseOutcome::Done);
+        assert_ne!(r.out(&["rev-parse", "HEAD"]), before);
+        assert_eq!(r.subjects(), ["c4", "c2", "c3", "c1"]);
+    }
+
+    #[test]
+    fn rebase_interactive_refuses_merge_source_range_before_staging() {
+        let r = repo("interactive-merge-source-range");
+        r.commit_file("base.txt", "base\n", "base");
+        let base = r.sha_of("base");
+        r.out(&["checkout", "-q", "-b", "topic"]);
+        r.commit_file("topic.txt", "topic\n", "topic");
+        r.out(&["checkout", "-q", "main"]);
+        r.commit_file("main.txt", "main\n", "main");
+        r.out(&["merge", "--no-ff", "topic", "-m", "merge"]);
+        let range = format!("{base}..HEAD");
+        let todo_output = r.out(&todo_log_args(&range, true));
+        let todo = todo_from_log(&todo_output).unwrap();
+        let before = r.out(&["rev-parse", "HEAD"]);
+
+        let error = CliGit
+            .rebase_interactive(&r.loc(), &base, &todo, &opts())
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains("merge commits"));
+        assert_eq!(r.out(&["rev-parse", "HEAD"]), before);
+        assert!(!r.dir.join(".git/rebase-merge").exists());
+    }
+
+    #[test]
+    fn remote_rebase_handoff_refuses_before_staging() {
+        let r = linear("remote-rebase-handoff-refused");
+        let c2 = r.sha_of("c2");
+        let base = base_for(&r.loc(), &c2).unwrap();
+        let todo = CliGit.rebase_todo_for(&r.loc(), &c2).unwrap();
+        let remote = GitLoc::provider(vec!["env".into()], r.dir.to_string_lossy());
+        let before = r.out(&["rev-parse", "HEAD"]);
+
+        let error = CliGit
+            .rebase_interactive(&remote, &base, &todo, &opts())
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains("cannot pin the approved todo bytes"));
+        assert_eq!(r.out(&["rev-parse", "HEAD"]), before);
+        assert!(!r.dir.join(".git/rebase-merge").exists());
+        assert!(std::fs::read_dir(r.dir.join(".git")).unwrap().all(|entry| {
+            !entry.unwrap().file_name().to_string_lossy().starts_with("thegn-todo-")
+        }));
+    }
+
+    #[test]
     fn interactive_rebase_resolves_panel_style_short_sha_todos() {
         let r = linear("short-sha-todo");
         let c2 = r.sha_of("c2");
@@ -1479,6 +1620,56 @@ mod tests {
         let message = format!("{error:#}");
         assert!(message.contains("rebase-apply/onto"), "{message}");
         assert!(message.contains("inspect the Git state"), "{message}");
+    }
+
+    #[test]
+    fn classify_success_with_missing_pause_files_is_uncertain() {
+        let r = repo("classify-success-missing-pause-files");
+        let rebase_merge = r.dir.join(".git/rebase-merge");
+        std::fs::create_dir_all(&rebase_merge).unwrap();
+        std::fs::write(rebase_merge.join("onto"), "0".repeat(40)).unwrap();
+
+        let error = classify(&r.loc(), Ok(String::new()))
+            .expect_err("an onto marker alone does not prove a paused rebase");
+
+        let message = format!("{error:#}");
+        assert!(message.contains("uncertain"), "{message}");
+        assert!(message.contains("manual"), "{message}");
+    }
+
+    #[test]
+    fn classify_failure_without_proven_stop_is_uncertain() {
+        let r = repo("classify-failure-without-stop");
+        r.commit_file("initial.txt", "initial\n", "initial");
+        let rebase_merge = r.dir.join(".git/rebase-merge");
+        std::fs::create_dir_all(&rebase_merge).unwrap();
+        std::fs::write(rebase_merge.join("onto"), r.head()).unwrap();
+        std::fs::write(rebase_merge.join("head-name"), "refs/heads/main\n").unwrap();
+        std::fs::write(rebase_merge.join("done"), "pick deadbeef initial\n").unwrap();
+        std::fs::write(rebase_merge.join("git-rebase-todo"), "").unwrap();
+
+        let error = classify(&r.loc(), Err(anyhow!("simulated git failure")))
+            .expect_err("an unsuccessful command without conflicts or stopped-sha is uncertain");
+
+        let message = format!("{error:#}");
+        assert!(message.contains("uncertain"), "{message}");
+        assert!(message.contains("stopped-sha"), "{message}");
+    }
+
+    #[test]
+    fn classify_refuses_coexisting_interactive_and_apply_sequencers() {
+        let r = repo("classify-coexisting-sequencers");
+        let rebase_merge = r.dir.join(".git/rebase-merge");
+        let rebase_apply = r.dir.join(".git/rebase-apply");
+        std::fs::create_dir_all(&rebase_merge).unwrap();
+        std::fs::create_dir_all(&rebase_apply).unwrap();
+        std::fs::write(rebase_merge.join("onto"), "0".repeat(40)).unwrap();
+        std::fs::write(rebase_apply.join("onto"), "0".repeat(40)).unwrap();
+
+        let error = classify(&r.loc(), Ok(String::new()))
+            .expect_err("coexisting sequencers cannot be classified");
+
+        assert!(format!("{error:#}").contains("rebase-apply/onto"));
     }
 
     #[test]
@@ -2280,7 +2471,7 @@ mod tests {
     }
 
     #[test]
-    fn todo_roundtrip_crlf_todo_is_accepted_and_normalised_to_lf() {
+    fn todo_roundtrip_crlf_todo_is_preserved_on_noop() {
         let r = linear("todo-roundtrip-crlf");
         let c2 = r.sha_of("c2");
         assert_eq!(
@@ -2301,8 +2492,38 @@ mod tests {
             .rewrite_pending_todo_checked(&r.loc(), &baseline, &baseline)
             .unwrap();
         let bytes = std::fs::read(&todo_path).unwrap();
-        assert!(!bytes.contains(&b'\r'));
+        assert_eq!(bytes, crlf_text.as_bytes());
+        assert!(bytes.contains(&b'\r'));
         assert_eq!(parse_todo(&String::from_utf8(bytes).unwrap()), baseline);
+    }
+
+    #[test]
+    fn checked_todo_edit_refuses_comment_only_bytes_it_cannot_preserve() {
+        let r = linear("todo-comment-only-change");
+        let c2 = r.sha_of("c2");
+        assert_eq!(
+            CliGit
+                .rebase_retag(&r.loc(), &c2, &[&c2], TodoAction::Edit, &opts())
+                .unwrap(),
+            RebaseOutcome::Paused
+        );
+        let todo_path = r.dir.join(".git/rebase-merge/git-rebase-todo");
+        let original = std::fs::read(&todo_path).unwrap();
+        let baseline = parse_todo(std::str::from_utf8(&original).unwrap());
+        let changed = [original.as_slice(), b"# user note\n"].concat();
+        std::fs::write(&todo_path, &changed).unwrap();
+        let edited: Vec<TodoEntry> = baseline
+            .iter()
+            .filter(|entry| entry.subject != "c3")
+            .cloned()
+            .collect();
+
+        let error = CliGit
+            .rewrite_pending_todo_checked(&r.loc(), &edited, &baseline)
+            .expect_err("comment bytes cannot be represented by the parser");
+
+        assert!(format!("{error:#}").contains("cannot be preserved"));
+        assert_eq!(std::fs::read(&todo_path).unwrap(), changed);
     }
 
     #[test]

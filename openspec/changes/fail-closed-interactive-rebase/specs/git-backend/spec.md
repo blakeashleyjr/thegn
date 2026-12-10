@@ -1,3 +1,5 @@
+## ADDED Requirements
+
 ### Requirement: Interactive rebase plans are exact and fail closed
 
 Interactive rebase planning SHALL use successful typed observations for the
@@ -36,12 +38,20 @@ or external editors that do not honor the lock.
 - **THEN** the plan is rejected before launch and no commit is silently
   omitted or reordered
 
-#### Scenario: State advances after Git starts
+#### Scenario: State advances after Git starts but before replay
 
-- **WHEN** an external writer changes state after rebase execution begins and
-  the outcome cannot be classified against the pinned generation
+- **WHEN** an external writer changes state after Git execution begins and
+  before replay starts, and the outcome cannot be classified against the
+  pinned generation
 - **THEN** the result is unknown with manual recovery guidance, not Done or
   Paused
+
+#### Scenario: State advances during replay
+
+- **WHEN** an external writer changes state after Git has started replaying
+  commits and the outcome cannot be classified against the pinned generation
+- **THEN** the result is unknown with manual recovery guidance, and thegn does
+  not claim that replay was refused before launch
 
 ### Requirement: Git consumes immutable approved todo bytes
 
@@ -85,21 +95,39 @@ Parsed semantic equality SHALL NOT authorize replacement.
   non-UTF-8 data, or line endings
 - **THEN** the edit is refused without changing the live todo
 
-### Requirement: Rebase state classification is explicit and truthful
+## MODIFIED Requirements
 
-Rebase state SHALL be `NotRunning`, `Running(status)`, or `Unknown(error)`.
-Unreadable required markers, failed conflict probes, competing sequencers,
-and generation mismatches SHALL produce `Unknown`; they MUST NOT be treated as
-absence, Done, or Paused. Unknown state SHALL include manual recovery guidance
-and SHALL NOT trigger automatic continue, skip, or abort commands.
+### Requirement: Rebase outcomes require readable interactive sequencer state
+
+Interactive rebase outcome classification SHALL fail closed when a required
+sequencer marker is absent or unreadable for a reported pause, when conflict
+probing fails, when apply-backend rebase or `git am` state coexists, or when
+the sequencer generation differs from the operation's approved generation.
+An absent interactive marker SHALL NOT imply `Done` while another sequencer
+owns repository state. Classification SHALL report `Unknown` with manual
+recovery guidance whenever it cannot prove `Done`, `Conflict`, or `Paused`.
+Thegn SHALL NOT automatically continue, skip, or abort uncertain state.
 
 #### Scenario: A required status probe fails
 
 - **WHEN** a sequencer marker or conflict probe cannot be read
-- **THEN** classification returns Unknown with manual recovery guidance
+- **THEN** classification returns `Unknown` with manual recovery guidance
 
 #### Scenario: Another sequencer owns repository state
 
 - **WHEN** an interactive rebase result is observed alongside apply-backend or
   `git am` state
-- **THEN** classification returns Unknown and does not claim Done or Paused
+- **THEN** classification returns `Unknown` and does not claim `Done` or
+  `Paused`
+
+#### Scenario: Successful command lacks required pause state
+
+- **WHEN** Git exits successfully but the required sequencer state for a
+  paused rebase is absent, malformed, or unreadable
+- **THEN** classification returns `Unknown` instead of `Paused`
+
+#### Scenario: Failed command does not prove a stop
+
+- **WHEN** Git exits unsuccessfully, no conflicts are proven, and sequencer
+  files do not prove an edit or break stop
+- **THEN** classification returns `Unknown` with manual recovery guidance
