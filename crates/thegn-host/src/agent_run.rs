@@ -440,13 +440,16 @@ impl AgentRunVerdict {
     }
 }
 
-/// Give each queue agent a thegn-owned OCI name derived from its full worktree
-/// path, so same-basename worktrees cannot collide.
+/// Give each queue agent a distinct role-bound OCI name derived from its exact
+/// worktree path, so it cannot collide with the main sandbox or another queue agent.
 fn scope_agent_spec(
     mut spec: thegn_core::sandbox::SandboxSpec,
     worktree: &str,
 ) -> thegn_core::sandbox::SandboxSpec {
-    spec.name = thegn_core::sandbox::container_name(&format!("agent-{worktree}"));
+    spec.name = thegn_core::sandbox::container_name_for_path_with_profile(
+        std::path::Path::new(worktree),
+        Some("queue-agent"),
+    );
     credential_free_spec(spec)
 }
 
@@ -2761,7 +2764,10 @@ mod tests {
         assert!(spec.name.starts_with(thegn_core::sandbox::CONTAINER_PREFIX));
         assert_eq!(
             spec.name,
-            thegn_core::sandbox::container_name("agent-/wt/api")
+            thegn_core::sandbox::container_name_for_path_with_profile(
+                std::path::Path::new("/wt/api"),
+                Some("queue-agent")
+            )
         );
     }
 

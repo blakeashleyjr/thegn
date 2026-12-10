@@ -11,11 +11,14 @@ gracefully across the available container/sandbox runtimes.
 
 ### Requirement: OCI sandbox names distinguish exact worktree and profile identities
 
-Generated OCI sandbox names SHALL use a bounded, backend-safe readable prefix
-and a versioned digest over the exact worktree path bytes. Profile-specific
-names SHALL digest the length-delimited profile and worktree identities
-together. Names are locators; ownership and reuse checks remain responsible
-for authenticating a runtime object before it is used or removed.
+Generated OCI sandbox names SHALL use a bounded readable prefix and a
+versioned digest over the exact worktree path bytes. Profile-specific names
+SHALL include a worktree locator token and digest the length-delimited profile
+and worktree identities together. Default and named-profile container names,
+including their legacy agent and VPN companion suffixes, SHALL fit the strict
+63-character Apple container name limit. The default VPN hostname SHALL also
+fit 63 characters. Names are locators; ownership and reuse checks remain
+responsible for authenticating a runtime object before it is used or removed.
 
 #### Scenario: Worktree paths have slug aliases
 
@@ -37,7 +40,34 @@ for authenticating a runtime object before it is used or removed.
 #### Scenario: Container name input is empty or overlong
 
 - **WHEN** a worktree has an empty or very long path
-- **THEN** the generated OCI name remains non-empty and within backend name limits
+- **THEN** the generated OCI name remains non-empty and no longer than 63 characters
+
+#### Scenario: Default and named profile companions fit Apple limits
+
+- **WHEN** thegn generates default-profile or named-profile container names
+- **THEN** the main name and agent/VPN companion names remain no longer than 63 characters
+
+#### Scenario: VPN hostname defaults from a long locator
+
+- **WHEN** a VPN hostname defaults from a locator or an explicit provider hostname exceeds 63 bytes
+- **THEN** the generated hostname is shortened with a collision-resistant digest and remains no longer than 63 bytes
+
+### Requirement: Sandbox GC quarantines ambiguous legacy locators
+
+Sandbox garbage collection SHALL leave non-v2 names unverified for explicit
+migration. A v2 removal candidate SHALL require a valid main-role and
+worktree-identity label that proves the owner is no longer active. Missing,
+legacy, malformed, or unreadable labels SHALL leave the candidate unverified.
+
+#### Scenario: A legacy name has no authenticated worktree identity
+
+- **WHEN** GC finds an orphan-looking container whose name is not a v2 locator
+- **THEN** GC reports it as unverified and does not remove it
+
+#### Scenario: Ownership labels are absent or ambiguous
+
+- **WHEN** a v2 candidate has missing, malformed, unreadable, or non-main ownership labels
+- **THEN** GC reports it as unverified and leaves it in place
 
 ### Requirement: Escape hatches are owner-controlled and visible
 

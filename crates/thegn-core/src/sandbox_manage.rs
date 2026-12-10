@@ -116,15 +116,16 @@ fn gc_label_filter_supported(backend: Backend) -> bool {
     )
 }
 
-/// A pure GC decision. Unverified names are orphan-looking containers that
-/// lack a label proving they belong to this profile.
+/// A pure GC decision. Unverified names are orphan-looking containers whose
+/// v2 locator or exact worktree/role ownership has not been verified.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GcPlan {
     pub remove: Vec<String>,
     pub unverified: Vec<String>,
 }
 
-/// Decide which orphan-looking names are safe to remove from the full listing.
+/// Decide which orphan-looking v2 names are candidates for removal from the
+/// full listing. Legacy locators stay unverified for explicit migration.
 /// Listing order is retained and duplicate names are removed.
 pub fn plan_gc(
     active: &[String],
@@ -150,7 +151,12 @@ pub fn plan_gc(
         .into_iter()
         .filter(|name| mine_set.contains(name.as_str()));
     for name in owned_orphans {
-        if seen_remove.insert(name.clone()) {
+        let is_v2 = name
+            .strip_prefix(crate::sandbox::CONTAINER_PREFIX)
+            .is_some_and(|rest| rest.starts_with("v2-"));
+        if !is_v2 && seen_unverified.insert(name.clone()) {
+            unverified.push(name);
+        } else if is_v2 && seen_remove.insert(name.clone()) {
             remove.push(name);
         }
     }
@@ -231,7 +237,8 @@ pub fn gc_label_probe_argv(name: &str) -> Vec<String> {
     ]
 }
 
-/// Refine name-derived candidates with inspected ownership labels.
+/// Refine v2 name-derived candidates with inspected ownership labels. Legacy,
+/// malformed, and unreadable ownership remains visible as unverified.
 pub fn refine_gc_plan(
     plan: GcPlan,
     active_worktrees: &[String],
@@ -249,13 +256,13 @@ pub fn refine_gc_plan(
     for name in plan.remove {
         match probe(&name) {
             Some((role, worktree)) => match label_verdict(&role, &worktree, &active) {
-                LabelVerdict::Legacy | LabelVerdict::Dead => {
+                LabelVerdict::Dead => {
                     if seen_remove.insert(name.clone()) {
                         remove.push(name);
                     }
                 }
                 LabelVerdict::Live => {}
-                LabelVerdict::Ambiguous => {
+                LabelVerdict::Legacy | LabelVerdict::Ambiguous => {
                     if seen_unverified.insert(name.clone()) {
                         unverified.push(name);
                     }
