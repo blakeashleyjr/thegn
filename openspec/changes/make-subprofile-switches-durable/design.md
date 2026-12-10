@@ -16,11 +16,19 @@ existing in-memory transition rather than treating those pieces as absent.
 ## Prerequisite and scope boundary
 
 THE-444 is a hard prerequisite. Its canonical profile firewall must expose a
-stable, verified profile-root capability before this change opens or migrates
-subprofile storage. A display name, environment variable, reconstructed path,
-or current SQLite handle is not proof of profile ownership. Until THE-444 is
-available, only identity/manifest format work that does not open storage may
-land; no partial path checks may be presented as the secure-open solution.
+retained `VerifiedProfileRoot` capability (or equivalently named API) carrying
+the canonical profile identity and an already-open root handle. The current
+`ProfilePaths.root` is a `PathBuf`, not that capability. The capability must
+accept only opaque child IDs, remain anchored to the opened root after path
+rename/replacement, refuse symlinks/reparse points at every component, and
+verify owner and restrictive type/mode. THE-444 must document the Unix and
+Windows primitives and their ancestor/leaf replacement guarantees. If an OS
+cannot bind SQLite to the verified object or provide an equivalent
+race-free pathname contract, authoritative storage must explicitly refuse on
+that OS. A display name, environment variable, reconstructed path, or current
+SQLite handle is not proof of profile ownership. Until THE-444 is available,
+only identity/manifest format work that does not open storage may land; no
+partial path checks may be presented as the secure-open solution.
 
 THE-55, THE-447, and THE-419 remain adjacent contracts for profile moves,
 remote-terminal persistence, and the sandbox credential boundary. This design
@@ -58,6 +66,12 @@ creation/opening use platform primitives that refuse symlinks and reparse
 points at every ancestor and leaf, verify owner and restrictive type/mode, and
 pin the opened object so path replacement cannot redirect SQLite after
 validation. A check-then-open sequence on a mutable pathname is insufficient.
+The same containment, owner, mode, no-follow, replacement-race, and generation
+contract applies to every SQLite sidecar, including WAL, shared-memory, and
+rollback-journal files. Sidecars are storage objects covered by the owner
+manifest and may not be created through an unverified ordinary pathname. The
+platform adapter must prove SQLite cannot read or write a redirected sidecar;
+otherwise it refuses before SQLite opens the database.
 
 The cross-platform implementation must document its primitive and its limits
 for Unix and Windows. Where SQLite cannot consume a safe already-open handle,
@@ -73,31 +87,49 @@ The phases are:
 
 1. **Prepare:** validate the requested alias, resolve canonical IDs, acquire the
    storage capability, validate or initialize the new manifest and schema, and
-   open the new generation without modifying active ownership.
-2. **Record intent:** durably record old and prospective generation IDs plus
-   the exact owned resource IDs. Before the commit record is durable, failure
-   leaves the old generation wholly active and the prepared generation
-   discardable.
-3. **Fence and commit:** stop new admissions to the old generation, publish a
-   single durable commit decision for the new active generation, then expose
-   that generation to new work. The journal has one unambiguous commit point;
-   readers never infer it from whichever DB happens to open.
-4. **Drain:** retain the old generation's storage capability and exact pane and
+   open the new generation without modifying active ownership. The prepared
+   handle is inseparably bound to the canonical profile, subsystem instance,
+   and subprofile identity it names. Commit consumes that identity; it cannot
+   pair the handle with a separately supplied name or accept a binding from a
+   different subsystem merely because local generation counters match.
+2. **Close admission and snapshot:** under the per-subsystem coordinator,
+   serialize pane/task admission and exit with the transition. Close old-
+   generation admission, wait for in-flight admission decisions to finish,
+   and snapshot the exact still-owned pane/task/resource IDs as one protected
+   operation. An exit racing the snapshot is therefore either reflected as
+   already reaped or remains in the snapshot. No new resource can enter between
+   that snapshot and the durable intent/fence.
+3. **Record intent and fence:** durably record old and prospective generation
+   IDs plus the exact ownership snapshot, then fence the old generation. The
+   closed admission gate stays closed across this sequence. A definite failure
+   before commit discards the prepared generation, preserves the old binding,
+   and restores admission to it. A commit write whose durability result is
+   uncertain is not treated as either success or failure: admission to both
+   generations remains closed until journal reconciliation proves whether the
+   commit decision is durable.
+4. **Commit:** publish one durable commit decision for the new active
+   generation, then expose it to new work. The journal has one unambiguous
+   commit point; readers never infer it from whichever DB happens to open.
+5. **Drain:** retain the old generation's storage capability and exact pane and
    task/resource IDs in a durable draining record until cancellation, join,
    pane reap, and handle close are confirmed. Cleanup failure remains visible
    as `draining` or `failed`; it cannot erase ownership or roll back the already
    committed active generation.
-5. **Reconcile:** at startup, validate manifests and journal records, select
+6. **Reconcile:** at startup, validate manifests and journal records, select
    only the durable commit decision, restore active and draining ownership, and
    resume idempotent cleanup. Ambiguous, corrupt, or contradictory records fail
    closed and remain visible for repair.
 
-Preparation errors preserve the old DB, generation, admissions, panes, tasks,
-and status. A crash before the commit decision restores the old active
-generation and discards only an uncommitted preparation. A crash after commit
-restores the new generation and continues to own the old generation until its
-resources are reaped. Teardown is an idempotent generation-specific transition;
-it cannot close or clear a newer generation.
+Preparation errors, including SQLite open, migration, schema incompatibility,
+disk-full, and permission failures, preserve the old DB, generation, admissions,
+panes, tasks, and status. A definite pre-commit error reopens old-generation
+admission only after rollback is complete. A crash before the commit decision
+restores the old active generation and discards only an uncommitted
+preparation. A crash or uncertain commit-write result is reconciled from the
+journal before either generation admits work. A crash after commit restores
+the new generation and continues to own the old generation until its resources
+are reaped. Teardown is an idempotent generation-specific transition; it
+cannot close or clear a newer generation.
 
 The typed transition result represents preparation failure separately from
 post-commit drain failure. Every error or partial-cleanup result carries the
@@ -118,9 +150,13 @@ than using the checked boundary, and Comms must consume that boundary directly.
 
 ## Legacy data
 
-Legacy slug and prior display-name-derived files are untrusted claims. Until a
-manifest or explicit claim record proves one unique profile/subsystem/
-subprofile owner, opening and automatic migration are refused. Migration runs
+Legacy slug and prior display-name-derived files are untrusted claims. Existing
+opaque `v1-*.db` files without manifests are also untrusted: their opaque names
+do not prove ownership, and mandatory manifests must not silently strand or
+adopt them. Until a manifest or explicit claim record proves one unique
+profile/subsystem/subprofile owner, opening and automatic migration are
+refused. Migration runs only after an explicit durable claim identifies the
+canonical owner. It runs
 under the storage identity lock, preserves the source until the new generation
 and ownership record are durable, and records enough state to resume or roll
 back after a crash. If multiple names, profiles, or subsystem roots could

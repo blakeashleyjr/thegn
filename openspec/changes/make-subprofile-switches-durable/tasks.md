@@ -3,25 +3,39 @@
 Implementation is split into independently mergeable slices. Keep each slice
 to a few hundred lines of production code and focused tests; if a platform
 adapter exceeds that size, split by platform while preserving the same
-fail-closed interface. Do not begin storage-opening work until THE-444 supplies
-the canonical profile-root capability.
+fail-closed interface. The implementation lane is blocked until THE-444
+supplies a retained, verified profile-root capability. `ProfilePaths.root` is
+currently only a `PathBuf`; it does not prove ownership or pin the directory.
+Do not make any SQLite open reachable from authoritative subprofile storage
+until both that capability and the owner-manifest gate in Slice 2 are available.
 
 ## 0. Prerequisite: canonical profile root (THE-444)
 
-- [ ] 0.1 Land THE-444's canonical profile identity and verified storage-root
-      capability. Record the API and platform guarantees consumed by this
-      change before starting Slice 1.
+- [ ] 0.1 Land THE-444's canonical profile identity and a retained
+      `VerifiedProfileRoot` capability (or equivalently named API). It must
+      carry the canonical profile identity and an already-open root handle;
+      callers must not construct it from `ProfilePaths.root` or a path/name.
+      Its child operations must accept only opaque child IDs, remain beneath
+      the retained root, refuse symlinks/reparse points and replacement at
+      every component, and verify owner and restrictive type/mode. Record the
+      exact public API and guarantees for each supported OS here before Slice 1
+      begins. Unix and Windows must each name the primitive used and its
+      replacement-race guarantee. If SQLite cannot be bound to a safely opened
+      object on an OS, that OS must explicitly refuse authoritative storage.
 - **Acceptance tests:** THE-444's profile-root tests prove two profiles resolve
   to disjoint roots, aliases cannot select another profile, and invalid or
-  replaced roots fail closed. This change remains blocked at storage work until
-  those tests pass.
+  replaced roots fail closed. The retained capability must remain bound to
+  that identity if the path is renamed or replaced. This change remains
+  blocked at storage work until those tests pass.
 
 ## 1. Secure storage capability and no-follow open
 
 - [ ] 1.1 Add a narrow subprofile storage capability that accepts the verified
-      profile root and opaque child IDs, walks/opens without following links,
-      checks owner and type/mode, and pins the database object before SQLite
-      access. Do not change switch semantics in this slice.
+      profile root and opaque child IDs, walks without following links, checks
+      owner and type/mode, and pins the database object. Keep every SQLite
+      opener unreachable from authoritative storage until Slice 2 validates
+      the owner manifest on every open. Do not change switch semantics in this
+      slice.
 - [ ] 1.2 Add per-platform adapters or explicit unsupported-platform errors;
       document any SQLite handle limitation rather than falling back to a
       check-then-open path.
@@ -30,8 +44,14 @@ the canonical profile-root capability.
   `secure_root_rejects_wrong_owner_type_and_mode`, and
   `secure_root_keeps_two_profiles_and_subsystems_disjoint` exercise the
   supported platform primitives. Include a deterministic race/barrier test
-  between resolution and open. Unsupported platforms assert an explicit
-  refusal.
+  between resolution and open. `sqlite_sidecars_stay_with_verified_owner`
+  proves that WAL, shared-memory, rollback-journal, and any other SQLite
+  sidecar objects are created/opened only beneath the retained capability,
+  with the same owner, restrictive mode, no-follow, replacement-race, and
+  generation checks as the primary database. No sidecar may escape the
+  owner manifest or remain usable by another identity. Unsupported
+  platforms assert an explicit refusal before SQLite can touch either the
+  database or a sidecar.
 
 ## 2. Owner manifest and generation identity
 
@@ -54,6 +74,10 @@ the canonical profile-root capability.
 - [ ] 3.1 Add a versioned transition journal with old/prospective generation,
       exact owned resource IDs, and one durable commit decision. Serialize
       concurrent switchers and make intent/commit writes crash-recoverable.
+      Bind each prepared handle to its canonical profile, subsystem instance,
+      and subprofile identity; commit must consume that prepared identity and
+      cannot publish a separately supplied name or accept a handle from
+      another subsystem with a coincident generation counter.
 - [ ] 3.2 Reconcile journal and manifests at startup: pre-commit records restore
       the old binding; committed records restore the new binding and preserve
       old draining ownership. Corrupt or contradictory state fails closed.
@@ -61,7 +85,16 @@ the canonical profile-root capability.
   `switch_recovery_after_commit_restores_new_and_old_ownership`,
   `concurrent_switchers_have_one_commit_order`, and crash-injection tests at
   every intent/commit durability boundary prove there is no ambiguous active
-  generation.
+  generation. `switch_admission_snapshot_fence_barriers_are_serialized` covers
+  admission, ownership snapshot, intent, fence, and commit barriers and proves
+  no unowned resource can be admitted in the gap. `switch_uncertain_commit_blocks_admission`
+  proves neither generation accepts work until reconciliation. A named
+  `switch_precommit_faults_preserve_binding_and_resources` regression injects
+  SQLite-open, migration, schema-incompatibility, disk-full, and permission
+  failures and proves the old binding and exact pane/task ownership remain.
+  `prepared_binding_rejects_mismatched_subprofile` and
+  `prepared_binding_rejects_same_counter_from_another_subsystem` prove the
+  identity consumed at commit is the one bound to the prepared handle.
 
 ## 4. Typed transition, truthful status, and idempotent drain
 
@@ -76,7 +109,9 @@ the canonical profile-root capability.
   and close prove pre-commit failure leaves the old binding wholly active and
   post-commit cleanup failure reports the new active generation plus exact old
   ownership. `status_never_names_closed_storage_active` and
-  `teardown_retries_only_its_generation` verify status and idempotency.
+  `teardown_retries_only_its_generation` verify status and idempotency. The
+  normal successful transition result identifies the new active generation and
+  retains the prior handle and pane IDs until reap.
 
 ## 5. Fence generation-bound work
 
@@ -91,13 +126,18 @@ the canonical profile-root capability.
   `storage_write_is_rejected_after_fence`, and
   `credential_attachment_and_cache_access_require_generation` exercise each
   boundary immediately before and after commit. Race barriers prove one
-  generation accepts each event or mutation.
+  generation accepts each event or mutation. These tests also verify
+  generation-checked pane exits and writes on both sides of the switch, and
+  that mismatched prepared identities or same-counter bindings from different
+  owners cannot be committed or used.
 
 ## 6. Safe legacy claim and migration
 
-- [ ] 6.1 Add an explicit legacy claim record bound to the canonical owner;
-      retain fail-closed refusal when there is no unique claim. Never infer the
-      claimant from a slug or display name.
+- [ ] 6.1 Add an explicit legacy claim record bound to the canonical owner for
+      both display-name/slug-derived files and existing opaque unmanifested
+      `v1-*.db` files created by earlier host versions. Retain fail-closed
+      refusal when there is no unique claim. Never infer the claimant from a
+      filename, slug, display name, traversal order, or open handle.
 - [ ] 6.2 Migrate under the identity lock using the secure-open and manifest
       APIs. Keep the source intact until the destination generation and
       migration commit are durable; resume or refuse safely after interruption.
@@ -106,6 +146,10 @@ the canonical profile-root capability.
   `legacy_migration_recovers_at_each_crash_boundary`, and
   `legacy_claim_cannot_cross_profile_or_subsystem` prove collision refusal,
   no cross-binding, and recoverability.
+  `legacy_unmanifested_v1_store_requires_explicit_claim` and
+  `legacy_unmanifested_v1_upgrade_preserves_source_on_interruption` cover
+  upgrading an existing opaque v1 store; unknown and colliding claimants
+  remain closed.
 
 ## 7. Consumer adoption and bypass prevention
 

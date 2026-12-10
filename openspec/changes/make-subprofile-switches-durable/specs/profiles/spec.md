@@ -24,12 +24,28 @@ database. A path, filename, display name, or currently open handle SHALL NOT by
 itself establish ownership. If the platform cannot meet this contract, opening
 authoritative subprofile storage SHALL fail closed.
 
+The same containment, owner, restrictive-mode, no-follow, replacement-race,
+and generation guarantees SHALL cover SQLite WAL, shared-memory,
+rollback-journal, and other sidecar files. No SQLite opener SHALL be reachable
+from authoritative storage before the owner manifest is validated on every
+open. If SQLite cannot be prevented from accessing a redirected sidecar, the
+platform SHALL refuse before opening the primary database.
+
 A switch SHALL prepare and validate storage before changing active ownership,
 persist intent and one unambiguous commit decision, and serialize concurrent
-switchers. Before commit, any failure SHALL leave the old generation, storage,
-admissions, panes, tasks, and resources wholly active. After commit, cleanup
-failure SHALL retain the new active generation and exact old generation and
-resource ownership in a visible draining or failed state. Typed transition
+switchers. A prepared handle SHALL be bound to its canonical profile,
+subsystem instance, and subprofile; commit SHALL consume that identity and
+reject mismatched names or handles from another owner, even when generation
+counters match. Pane/task admission and exits SHALL be serialized with the
+ownership snapshot: admission SHALL close and in-flight admission decisions
+finish before the exact resource set is snapshotted, so no unowned admission
+can occur between snapshot and fence. Before commit, any definite failure
+SHALL leave the old generation, storage, admissions, panes, tasks, and resources
+wholly active and restore its admission gate after rollback. If commit-write
+durability is uncertain, both generations SHALL remain closed to admission
+until journal reconciliation establishes the durable decision. After commit,
+cleanup failure SHALL retain the new active generation and exact old generation
+and resource ownership in a visible draining or failed state. Typed transition
 results SHALL preserve those IDs on every error or partial-cleanup path.
 
 The lifecycle SHALL persist enough manifest and journal state for restart
@@ -45,11 +61,13 @@ new admissions and stale writes SHALL be rejected; only explicitly owned
 cleanup may operate on a draining generation. Every subprofile consumer,
 including Comms, SHALL use this identity and transition boundary.
 
-Automatic legacy migration SHALL fail closed unless a durable claim establishes
-one unique canonical owner. Migration SHALL preserve the source until the
-destination manifest and commit are durable and SHALL be restart-recoverable.
-Colliding claimants SHALL require explicit resolution; ownership SHALL never
-be inferred from a slug, display name, traversal order, or open handle.
+Automatic legacy migration SHALL fail closed unless a durable explicit claim
+establishes one unique canonical owner. This includes existing opaque
+unmanifested `v1-*.db` files as well as slug- and display-name-derived files.
+Migration SHALL preserve the source until the destination manifest and commit
+are durable and SHALL be restart-recoverable. Colliding or unknown claimants
+SHALL remain closed and require explicit resolution; ownership SHALL never be
+inferred from a filename, slug, display name, traversal order, or open handle.
 
 #### Scenario: Secure open cannot be redirected by filesystem replacement
 
@@ -91,6 +109,26 @@ be inferred from a slug, display name, traversal order, or open handle.
 - **THEN** the new generation is active and status identifies the exact old
   generation and resources still owned for retry
 
+#### Scenario: Successful commit identifies both owned generations
+
+- **WHEN** a switch commits from `work` to `personal`
+- **THEN** the transition identifies `personal` as the active generation and
+  carries the `work` storage handle and exact pane/task IDs as draining
+  ownership until those resources are reaped
+
+#### Scenario: Uncertain commit does not admit either generation
+
+- **WHEN** writing the commit decision returns an uncertain durability result
+- **THEN** neither generation accepts new work until journal reconciliation
+  establishes whether the new generation committed
+
+#### Scenario: SQLite sidecars share the database ownership boundary
+
+- **WHEN** SQLite creates or opens WAL, shared-memory, or rollback-journal
+  files for an owned generation
+- **THEN** each sidecar remains beneath the verified root, satisfies the same
+  owner and no-follow checks, and cannot be redirected to another identity
+
 #### Scenario: Restart reconciles both sides of the commit point
 
 - **WHEN** the process crashes during a switch and starts again
@@ -110,3 +148,10 @@ be inferred from a slug, display name, traversal order, or open handle.
   legacy slug database
 - **THEN** automatic open and migration refuse until an explicit unique
   ownership claim is recorded
+
+#### Scenario: Existing opaque v1 storage requires an explicit claim
+
+- **WHEN** an unmanifested opaque `v1-*.db` file exists from an earlier host
+  version
+- **THEN** it remains unopened until an explicit unique owner claim is durable,
+  and interruption during migration leaves the source available for recovery
