@@ -435,6 +435,13 @@
       ]
     },
     {
+      "issue": "THE-497",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "fence-media-playlist-writes"
+      ]
+    },
+    {
       "issue": "THE-498",
       "project": "Workspace Product & Observability",
       "changes": [

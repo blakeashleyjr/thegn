@@ -23,6 +23,18 @@ pub struct MpvIpc {
     socket: String,
 }
 
+tokio::task_local! {
+    static MUTATION_FENCE: Box<dyn Fn() -> bool + Send + Sync>;
+}
+
+/// Carry a host generation check through asynchronous work to mpv's IPC write.
+pub async fn with_mutation_fence<F: std::future::Future>(
+    still_current: impl Fn() -> bool + Send + Sync + 'static,
+    future: F,
+) -> F::Output {
+    MUTATION_FENCE.scope(Box::new(still_current), future).await
+}
+
 /// Longest player-supplied reason kept in an error message.
 #[cfg_attr(not(unix), allow(dead_code))]
 const MAX_REASON: usize = 120;
@@ -186,16 +198,18 @@ impl MpvIpc {
     /// connections are cheap. Transport, EOF, timeout, and malformed-reply
     /// failures are `Err`; a player rejection is `Ok(Reply::Rejected)`.
     #[cfg(unix)]
-    async fn exchange(&self, command: Value) -> Result<Reply, MediaError> {
-        match tokio::time::timeout(REQUEST_TIMEOUT, self.exchange_inner(command)).await {
+    async fn exchange(&self, command: Value, mutation: bool) -> Result<Reply, MediaError> {
+        match tokio::time::timeout(REQUEST_TIMEOUT, self.exchange_inner(command, mutation)).await {
             Ok(r) => r,
             Err(_) => Err(MediaError::Backend("mpv request timed out".into())),
         }
     }
 
     #[cfg(unix)]
-    async fn exchange_inner(&self, command: Value) -> Result<Reply, MediaError> {
+    async fn exchange_inner(&self, command: Value, mutation: bool) -> Result<Reply, MediaError> {
         use crate::mpd::read_bounded_line;
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
         use tokio::io::{AsyncWriteExt, BufReader};
         use tokio::net::UnixStream;
 
@@ -207,9 +221,19 @@ impl MpvIpc {
         let mut line =
             serde_json::to_string(&req).map_err(|e| MediaError::Backend(e.to_string()))?;
         line.push('\n');
-        wr.write_all(line.as_bytes())
-            .await
-            .map_err(|e| MediaError::Backend(e.to_string()))?;
+        {
+            let mut write = std::pin::pin!(wr.write_all(line.as_bytes()));
+            poll_fn(|cx| {
+                if mutation && !MUTATION_FENCE.try_with(|check| check()).unwrap_or(true) {
+                    return Poll::Ready(Err(MediaError::Stale("mpv control generation".into())));
+                }
+                write
+                    .as_mut()
+                    .poll(cx)
+                    .map_err(|e| MediaError::Backend(e.to_string()))
+            })
+            .await?;
+        }
 
         let mut reader = BufReader::new(rd);
         let mut total_bytes = 0usize;
@@ -241,7 +265,7 @@ impl MpvIpc {
     }
 
     #[cfg(not(unix))]
-    async fn exchange(&self, _command: Value) -> Result<Reply, MediaError> {
+    async fn exchange(&self, _command: Value, _mutation: bool) -> Result<Reply, MediaError> {
         Err(MediaError::Unavailable(
             "mpv IPC requires a Unix socket".into(),
         ))
@@ -250,7 +274,7 @@ impl MpvIpc {
     /// Run a mutation: success (with or without data) is `Ok`, a rejection is
     /// a typed `Err` carrying mpv's reason.
     async fn command(&self, command: Value) -> Result<(), MediaError> {
-        match self.exchange(command).await? {
+        match self.exchange(command, true).await? {
             Reply::Data(_) | Reply::NoData => Ok(()),
             Reply::Rejected(reason) => Err(MediaError::Backend(format!("mpv rejected: {reason}"))),
         }
@@ -260,7 +284,7 @@ impl MpvIpc {
     /// an empty success become `Ok(None)`; transport, EOF, and every other
     /// rejection are `Err`.
     async fn get(&self, prop: &str) -> Result<Option<Value>, MediaError> {
-        match self.exchange(json!(["get_property", prop])).await? {
+        match self.exchange(json!(["get_property", prop]), false).await? {
             Reply::Data(v) => Ok(Some(v)),
             Reply::NoData => Ok(None),
             Reply::Rejected(r) if is_absent_error(&r) => Ok(None),
@@ -722,6 +746,45 @@ pub(super) mod socket_tests {
         let (_d, mpv, seen) = serve(|_| Some(vec![ok_nodata()]));
         mpv.play_pause().await.unwrap();
         assert_eq!(seen.lock().unwrap()[0], json!(["cycle", "pause"]));
+    }
+
+    #[tokio::test]
+    async fn stale_generation_suppresses_queue_write_after_provider_preflight() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let generation = Arc::new(AtomicU64::new(0));
+        let provider_generation = generation.clone();
+        let (_dir, mpv, seen) = serve(move |command| {
+            if command == &json!(["get_property", "playlist"]) {
+                provider_generation.store(1, Ordering::Release);
+                return Some(vec![ok(json!([{"id": 42}]))]);
+            }
+            Some(vec![ok_nodata()])
+        });
+
+        let stale_generation = generation.clone();
+        let stale = super::with_mutation_fence(
+            move || stale_generation.load(Ordering::Acquire) == 0,
+            mpv.play_queue_item("0:42"),
+        )
+        .await;
+        assert!(matches!(stale, Err(MediaError::Stale(_))), "{stale:?}");
+        assert_eq!(*seen.lock().unwrap(), [json!(["get_property", "playlist"])]);
+
+        super::with_mutation_fence(
+            move || generation.load(Ordering::Acquire) == 1,
+            mpv.play_queue_item("0:42"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                json!(["get_property", "playlist"]),
+                json!(["get_property", "playlist"]),
+                json!(["set_property", "playlist-pos", 0]),
+            ]
+        );
     }
 
     #[tokio::test]

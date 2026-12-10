@@ -928,13 +928,17 @@ pub(crate) fn spawn_media_playlist(
                         pulse(&outcome_waker);
                         return;
                     }
-                    if !client.caps().playlists {
-                        tracing::debug!(target: "thegn::media", playlist = %lease.id, "playlist activation is unsupported by the selected player");
-                        publish_outcome(MediaOpOutcome::Unsupported, &outcome_waker);
-                        return;
-                    }
                     match bounded_read(&client, "playlist preflight").await {
                         Ok(current) => {
+                            if !current
+                                .as_ref()
+                                .map(|snapshot| snapshot.caps.playlists)
+                                .unwrap_or_else(|| client.caps().playlists)
+                            {
+                                tracing::debug!(target: "thegn::media", playlist = %lease.id, "playlist activation is unsupported by the selected player");
+                                publish_outcome(MediaOpOutcome::Unsupported, &outcome_waker);
+                                return;
+                            }
                             if let Err(outcome) =
                                 playlist_lease_check(&lease, captured_generation, current.as_ref())
                             {
@@ -959,9 +963,22 @@ pub(crate) fn spawn_media_playlist(
                         pulse(&outcome_waker);
                         return;
                     }
-                    if let Err(e) = client.activate_playlist(&lease.id).await {
-                        tracing::warn!(target: "thegn::media", error = %e, "playlist {} activation failed", lease.id);
-                        publish_outcome(MediaOpOutcome::Failed, &outcome_waker);
+                    let mutation_generation = generation_guard.clone();
+                    match thegn_media::mpv::with_mutation_fence(
+                        move || mutation_generation.current() == captured_generation,
+                        client.activate_playlist(&lease.id),
+                    )
+                    .await
+                    {
+                        Ok(()) => {}
+                        Err(thegn_media::MediaError::Stale(_)) => {
+                            publish_outcome(MediaOpOutcome::Stale, &outcome_waker);
+                            return;
+                        }
+                        Err(error) => {
+                            tracing::warn!(target: "thegn::media", error = %error, "playlist {} activation failed", lease.id);
+                            publish_outcome(MediaOpOutcome::Failed, &outcome_waker);
+                        }
                     }
                     if let Some(delivery) = delivery_from_read(
                         captured_generation,
