@@ -17,11 +17,11 @@ fn local_repo_presence_recognizes_nested_worktrees_and_plain_directories() {
     std::fs::create_dir(repo.path().join(".git")).unwrap();
     let repo_nested = repo.path().join("pane");
     std::fs::create_dir(&repo_nested).unwrap();
-    assert!(local_repo_presence(&repo_nested));
+    assert!(local_repo_presence_from(&repo_nested, Some(repo.path())));
 
     let linked = tempfile::tempdir().unwrap();
     std::fs::write(linked.path().join(".git"), "gitdir: /some/worktree").unwrap();
-    assert!(local_repo_presence(linked.path()));
+    assert!(local_repo_presence_from(linked.path(), Some(linked.path())));
 }
 
 #[test]

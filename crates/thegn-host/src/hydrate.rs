@@ -4389,10 +4389,7 @@ fn local_repo_presence(cwd: &std::path::Path) -> bool {
     found
 }
 
-fn local_repo_presence_from(
-    cwd: &std::path::Path,
-    boundary: Option<&std::path::Path>,
-) -> bool {
+fn local_repo_presence_from(cwd: &std::path::Path, boundary: Option<&std::path::Path>) -> bool {
     let mut found = false;
     let mut path = cwd;
     loop {
