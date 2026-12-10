@@ -53,9 +53,9 @@ pub struct ProbeIdentity {
     pub thegn_version: String,
     /// macOS version (including its build when available).
     pub macos_version: String,
-    /// Device and inode for the sandbox-exec executable.
+    /// Device number for the sandbox-exec executable.
     pub sandbox_exec_device: u64,
-    /// Device and inode for the sandbox-exec executable.
+    /// Inode number for the sandbox-exec executable.
     pub sandbox_exec_inode: u64,
 }
 
@@ -81,17 +81,19 @@ pub const REQUIRED_CASES: [ProbeCase; 6] = [
 /// Build a fail-closed verdict from runner observations in required-case order.
 /// Missing observations and timeouts are failures; extra observations are
 /// ignored so callers can collect diagnostic detail without changing policy.
-pub fn verdict(
-    observations: &[(ProbeCase, ProbeOutcome)],
-    checked_at: i64,
-) -> ProbeVerdict {
+pub fn verdict(observations: &[(ProbeCase, ProbeOutcome)], checked_at: i64) -> ProbeVerdict {
     for required in REQUIRED_CASES {
-        match observations.iter().find(|(case, _)| *case == required) {
-            Some((_, ProbeOutcome::Denied)) => {}
-            Some((_, ProbeOutcome::Allowed | ProbeOutcome::TimedOut)) => {
-                return ProbeVerdict::Absent { failed_case: required };
+        let mut found = false;
+        for (case, outcome) in observations.iter().filter(|(case, _)| *case == required) {
+            found = true;
+            if *outcome != ProbeOutcome::Denied {
+                return ProbeVerdict::Absent { failed_case: *case };
             }
-            None => return ProbeVerdict::Absent { failed_case: required },
+        }
+        if !found {
+            return ProbeVerdict::Absent {
+                failed_case: required,
+            };
         }
     }
     ProbeVerdict::Ready { checked_at }
@@ -159,6 +161,42 @@ mod tests {
             ProbeVerdict::Absent {
                 failed_case: ProbeCase::ReadOutsideGrant,
             }
+        );
+    }
+
+    #[test]
+    fn probe_contradictory_observation_fails_regardless_of_order() {
+        for failure in [ProbeOutcome::Allowed, ProbeOutcome::TimedOut] {
+            let mut observations = all_pass();
+            observations.extend([
+                (ProbeCase::ReadOutsideGrant, ProbeOutcome::Denied),
+                (ProbeCase::ReadOutsideGrant, failure),
+            ]);
+            assert_eq!(
+                verdict(&observations, 456),
+                ProbeVerdict::Absent {
+                    failed_case: ProbeCase::ReadOutsideGrant,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn probe_missing_case_fails_and_complete_suite_is_ready() {
+        let observations = REQUIRED_CASES[1..]
+            .iter()
+            .copied()
+            .map(|case| (case, ProbeOutcome::Denied))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            verdict(&observations, 789),
+            ProbeVerdict::Absent {
+                failed_case: ProbeCase::ReadOutsideGrant,
+            }
+        );
+        assert_eq!(
+            verdict(&all_pass(), 789),
+            ProbeVerdict::Ready { checked_at: 789 }
         );
     }
 }

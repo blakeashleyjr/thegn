@@ -112,6 +112,35 @@ until their evidence exists. Every refused combination SHALL appear in the refus
 - **THEN** its evidence is credited only after bounded read, write, IP-connect, Unix-socket, invalid-profile, and nested-sandbox canaries pass for the current thegn version, macOS version, and sandbox-exec executable identity
 - **AND** any failed or timed-out canary marks Seatbelt unavailable and names the failing case
 
+#### Scenario: Every Seatbelt pane launch requires current host evidence
+
+- **WHEN** a local pane resolves to Seatbelt, whether explicitly or through `backend_chain`
+- **THEN** the current thegn version, macOS version, and root-owned launcher identity have a passing bounded self-test before spawn
+- **AND** a missing, stale, failed, or timed-out result makes Seatbelt unavailable and carries the failing case into the isolation-floor refusal
+- **AND** `auto` may select the next qualifying backend, but MUST refuse before spawn when no backend meets the floor
+- **AND** the refusal names Apple `container`, podman, or explicit opt-out as remedies
+
+#### Scenario: Doctor reports only observed Seatbelt guarantees
+
+- **WHEN** `thegn doctor` reports the macOS sandbox backends
+- **THEN** Seatbelt is reported ready with the self-test date or unavailable with its failing case
+- **AND** the credentials, sibling, write, network, and home cells are credited only where the effective policy and current probe evidence support them
+- **AND** pids and memory are reported as none and CPU as soft
+- **AND** the floor summary names Seatbelt only when its effective policy meets that floor
+
+#### Scenario: Seatbelt verification records a fresh attestation
+
+- **WHEN** a user runs `thegn sandbox verify seatbelt`
+- **THEN** the complete bounded canary suite runs uncached for the current host identity
+- **AND** a passing result is recorded as an attestation with its checked date and identity
+- **AND** a failing result names the failed case and is not recorded as passing evidence
+
+#### Scenario: Stable channel clamps Seatbelt selection
+
+- **WHEN** stable-channel configuration explicitly selects Seatbelt or includes it in `backend_chain`
+- **THEN** thegn records the Seatbelt channel note and clamps the explicit selection and automatic candidate to a supported backend
+- **AND** a stable chain cannot bypass the clamp
+
 #### Scenario: Native Windows isolation is refused
 
 - **WHEN** a secure policy resolves to a Windows Job Object
