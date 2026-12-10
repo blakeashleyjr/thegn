@@ -69,6 +69,11 @@ The target process SHALL resolve its own profile configuration, named identity,
 workspace admission, and credentials; switching profiles SHALL NOT copy
 workspace files or source-profile identity bindings.
 
+Workspace paths that already exist on disk remain in place across the switch.
+The target profile SHALL apply its own admission and launch policy before using
+those paths; retaining a shared absolute path SHALL NOT transfer the source
+profile's workspace admission or identity binding.
+
 #### Scenario: Switching between named profiles selects the target roots
 
 - **WHEN** a user switches from one named profile to another
@@ -76,6 +81,13 @@ workspace files or source-profile identity bindings.
   base, applies the target profile's identity and workspace policy, and receives
   no recognized source-profile credential path selectors or credential-shaped
   ambient variables
+
+#### Scenario: A shared workspace is re-admitted by the target profile
+
+- **WHEN** a user switches profiles while a workspace path remains on disk
+- **THEN** no workspace files or source identity binding are copied, and the
+  target process applies its own workspace admission and identity before
+  starting work in that workspace
 
 ### Requirement: A subprofile scopes one subsystem in-process
 
