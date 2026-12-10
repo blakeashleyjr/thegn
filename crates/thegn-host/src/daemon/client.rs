@@ -1,5 +1,5 @@
 //! Client side of the pane daemon: discovery / lazy spawn, and the
-//! [`ExecSource`] adapter that lets a compositor pane be daemon-backed through
+//! `ExecSource` adapter that lets a compositor pane be daemon-backed through
 //! the exact machinery provider panes already use (`PaneIo::Stream` +
 //! `relay_exec`'s reconnect ladder).
 
@@ -777,13 +777,13 @@ fn start_error_state_bridge(client: &ControlClient) {
 }
 
 /// A daemon-backed exec source for one worktree's panes. `sandbox_id` on the
-/// [`ExecSource`] contract maps to the daemon session id; persistence reuses
+/// `ExecSource` contract maps to the daemon session id; persistence reuses
 /// the existing `pane_sessions` capture verbatim with `provider = "daemon"`.
 pub(crate) struct DaemonSource {
     pub client: ControlClient,
     /// Worktree hint recorded on opened sessions (listing/grouping).
     pub worktree: Option<String>,
-    /// Shared with the [`LazyDaemonSource`] that built this (see [`HistoryOnce`]).
+    /// Shared with the `LazyDaemonSource` that built this (see `HistoryOnce`).
     pub attached_once: HistoryOnce,
     /// Shared with the pane's lazy source so gap streaks survive relay reconnects.
     pub gap_tracker: GapTracker,
@@ -803,9 +803,9 @@ pub(crate) struct DaemonSource {
 /// precisely the one that needs it, being a brand-new `PtyPane` with an empty
 /// emulator (a re-materialize after a workspace eviction, or a terminal restored
 /// from its persisted layout). Its screen came up blank, which reads exactly
-/// like the shell having restarted. One cell per pane: [`LazyDaemonSource`] is
+/// like the shell having restarted. One cell per pane: `LazyDaemonSource` is
 /// built per pane in `Panes::spawn_daemon_backed` and hands a clone to each
-/// short-lived [`DaemonSource`] it makes.
+/// short-lived `DaemonSource` it makes.
 pub(crate) type HistoryOnce = std::sync::Arc<std::sync::atomic::AtomicBool>;
 
 const GAP_BACKOFF_BASE: Duration = Duration::from_millis(500);
@@ -1218,7 +1218,7 @@ pub(crate) struct LazyDaemonSource {
     pub control_addr: Option<ControlAddr>,
     /// Worktree hint recorded on opened sessions (listing/grouping).
     pub worktree: Option<String>,
-    /// This pane's history-tail cell — see [`HistoryOnce`]. One source is built
+    /// This pane's history-tail cell — see `HistoryOnce`. One source is built
     /// per pane, so `Default` (unclaimed) is right for every new pane.
     pub attached_once: HistoryOnce,
     /// Per-pane sequence-gap policy, shared with every short-lived source.
