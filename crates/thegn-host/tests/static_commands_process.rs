@@ -682,9 +682,10 @@ fn doctor_json_schema() {
         &report["resolved"],
         &report["resolved_with_probe"],
     ] {
-        for key in ["color", "glyphs", "undercurl"] {
+        for key in ["color", "glyphs"] {
             assert!(caps[key].is_string(), "{key} must be a string");
         }
+        assert!(caps["undercurl"].is_boolean(), "undercurl must be a boolean");
     }
     assert!(report["agents"].as_array().unwrap().iter().all(|row| {
         row["name"].is_string()
