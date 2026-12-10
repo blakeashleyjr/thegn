@@ -1202,6 +1202,7 @@ mod tests {
             for trigger_mins in [5, 10] {
                 let reminder = crate::calendar::DueReminder {
                     event_id: format!("acct/{uid}"),
+                    notification_source: "acct".to_owned(),
                     title: "event".to_owned(),
                     location: String::new(),
                     url: String::new(),
@@ -1230,6 +1231,7 @@ mod tests {
         for event_id in identities {
             let reminder = crate::calendar::DueReminder {
                 event_id: event_id.to_owned(),
+                notification_source: "acct-a".to_owned(),
                 title: "event".to_owned(),
                 location: String::new(),
                 url: String::new(),
