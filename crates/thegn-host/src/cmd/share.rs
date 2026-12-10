@@ -77,17 +77,25 @@ fn start(cfg: &Config, port: u16, worktree: Option<String>, reach: Option<String
         Some(s) => match thegn_core::config::ShareReach::from_str_validated(s) {
             Ok(r) => Some(r),
             // Refusal must exit non-zero so scripts/CI see the misuse.
-            Err(e) => bail!("share: {e}"),
+            Err(_) => {
+                return Err(crate::public_refusal(
+                    "share: invalid reach; expected one of: public, team, peer",
+                ));
+            }
         },
         None => None,
     };
     let Some(spec) = build_share_spec(&cfg.share, &label, port, reach) else {
         // Refusal must exit non-zero so scripts/CI see the misuse.
-        bail!("share: disabled (set [share] provider, or that reach)");
+        return Err(crate::public_refusal(
+            "share: disabled (set [share] provider, or that reach)",
+        ));
     };
     if spec.visibility == thegn_core::config::ShareVisibility::Public && !cfg.share.allow_public {
         // Refusal must exit non-zero so scripts/CI see the misuse.
-        bail!("share: public sharing is disabled (set [share] allow_public = true)");
+        return Err(crate::public_refusal(
+            "share: public sharing is disabled (set [share] allow_public = true)",
+        ));
     }
     let provider = share::for_provider(&spec);
     let kind = provider.kind().to_string();

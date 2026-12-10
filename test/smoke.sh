@@ -200,6 +200,11 @@ mode = "tabs"
 [git]
 override_gpg = true
 
+# Landing now requires either an executable gate or a matching trusted
+# attestation. Keep this general smoke fixture's successful land paths explicit.
+[merge_queue]
+gate_command = "true"
+
 # Lifecycle hooks (THE-19): exercise successful setup and make one teardown
 # intentionally veto until --force is supplied. These markers stay in the
 # throwaway repo/worktrees and never touch the checkout that runs smoke.
@@ -993,10 +998,13 @@ git -C "$DEFAULT_WT" add default-merge.txt
 git -C "$DEFAULT_WT" commit -q -m "smoke default merge"
 check "default-config merge add queues without a config file" \
   "default_config_thegn '$SZ' merge add '$DEFAULT_WT' | grep -q 'queued'"
-check "default-config integrate lands without a gate command" \
-  "default_config_thegn '$SZ' integrate --yes | grep 'landed' >/dev/null"
-check "default-config integrate advanced the target" \
-  "[[ -n \"\$(git -C '$R' log --oneline --grep='smoke default merge')\" ]]"
+# Without a gate command or a trusted attestation, integration must hold the
+# branch and leave the target untouched. This is the fail-closed land contract.
+default_integrate_out="$(default_config_thegn "$SZ" integrate --yes 2>&1)"
+check "default-config integrate holds without a gate or trusted attestation" \
+  "grep -q 'requires a matching trusted attestation' <<<\"\$default_integrate_out\""
+check "default-config integrate did not advance the target" \
+  "[[ -z \"\$(git -C '$R' log --oneline --grep='smoke default merge')\" ]]"
 # organize_folders + on_landed = "expire" are on by default: a clean land KEEPS
 # the merged worktree and its branch, filed into merged_folder, until the
 # merged_ttl_secs grace period is up. The worktree directory holds gitignored
@@ -2598,17 +2606,22 @@ check "migration honors THEGN_NO_MIGRATE" \
 rm -rf "$MIG"
 
 # --- release channels (stable vs dev) -------------------------------------
-# The smoke run above is dev-channel; here we assert the STABLE channel refuses
-# the experimental verbs and clamps the experimental config toggles.
+# The smoke run above is dev-channel; here we assert graduated host inventory,
+# the experimental direct-iroh refusal, and stable-channel config behavior.
 echo "release channels:"
-check "stable channel refuses an experimental verb (host)" \
-  "! env THEGN_CHANNEL=stable '$SZ' host list >/dev/null 2>&1"
-check "the refusal names the dev channel" \
-  "{ env THEGN_CHANNEL=stable '$SZ' host list 2>&1 || true; } | grep -q 'dev-channel feature'"
-check "dev channel allows the same verb" \
+check "stable channel allows the graduated host inventory" \
+  "env THEGN_CHANNEL=stable '$SZ' host list >/dev/null 2>&1"
+IROH_SERVE_HELP="$("$SZ" serve --help 2>&1)"
+if grep -q -- '--iroh-direct' <<<"$IROH_SERVE_HELP"; then
+  check "stable channel refusal names the dev channel for direct iroh" \
+    "{ env THEGN_CHANNEL=stable '$SZ' serve --iroh-direct 2>&1 || true; } | grep -q 'dev-channel feature'"
+else
+  echo "  skip direct-iroh channel check (binary built without iroh)"
+fi
+check "dev channel allows the graduated host inventory" \
   "env THEGN_CHANNEL=dev '$SZ' host list >/dev/null 2>&1"
-check "doctor reports the stable channel, the remote gate off, and remote as partly stable" \
-  "env THEGN_CHANNEL=stable '$SZ' doctor --json | grep -q '\"channel\": \"stable\"' && env THEGN_CHANNEL=stable '$SZ' doctor --json | sed -n '/\"features\"/,/}/p' | grep -q '\"remote\": false' && env THEGN_CHANNEL=stable '$SZ' doctor | grep -q '^  remote .*partly stable: stable = ssh/mosh'"
+check "doctor reports stable remote support and the safe loopback transport" \
+  "env THEGN_CHANNEL=stable '$SZ' doctor --json | grep -q '\"channel\": \"stable\"' && env THEGN_CHANNEL=stable '$SZ' doctor --json | sed -n '/\"features\"/,/}/p' | grep -q '\"remote\": true' && env THEGN_CHANNEL=stable '$SZ' doctor | grep -q '^  remote        safe-loopback (direct)'"
 check "doctor reports the dev channel + dev-only remote extras on" \
   "env THEGN_CHANNEL=dev '$SZ' doctor --json | sed -n '/\"features\"/,/}/p' | grep -q '\"remote\": true'"
 # The provider-seams registry: every configured seam reports a probe, and

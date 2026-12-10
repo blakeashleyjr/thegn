@@ -1078,9 +1078,9 @@ pub(crate) fn refuse_stage_artifact_override(
     artifact: Option<&str>,
 ) -> Result<()> {
     if let (Some(stage), Some(_)) = (stage, artifact) {
-        anyhow::bail!(
+        return Err(crate::public_refusal(format!(
             "--artifact is not accepted on a pipeline row (--stage {stage}): its handoff is assigned as .thegn/pipeline/<provider-and-issue>/<stage>/<row>.md; drop --artifact"
-        );
+        )));
     }
     Ok(())
 }
@@ -1211,9 +1211,11 @@ fn claim_chunk_put(
             .get_dispatch(id)?
             .ok_or_else(|| anyhow::anyhow!("dispatch {id} vanished after insert")),
         Err(thegn_core::db::DispatchAdmissionDecision::Claim(d)) => {
-            anyhow::bail!("dispatch refused: {}", d.reason())
+            return Err(crate::public_refusal(format!("dispatch refused: {}", d.reason())));
         }
-        Err(thegn_core::db::DispatchAdmissionDecision::ScopeRefused(s)) => anyhow::bail!("{s}"),
+        Err(thegn_core::db::DispatchAdmissionDecision::ScopeRefused(s)) => {
+            return Err(crate::public_refusal(s));
+        }
         Err(thegn_core::db::DispatchAdmissionDecision::RetryScopeSnapshot { row, path }) => {
             Err(anyhow::Error::new(crate::cmd::Retryable(anyhow::anyhow!(
                 "scope snapshot changed at row {row} ({path}); retry admission"
@@ -1335,7 +1337,7 @@ fn claim(
                     &serde_json::json!({"granted":false,"reason":reason,"retryable":false}),
                 )?;
             }
-            anyhow::bail!("{reason}");
+            return Err(crate::public_refusal(reason));
         }
         Err(thegn_core::db::DispatchAdmissionDecision::RetryScopeSnapshot { row, path }) => {
             if json {
@@ -1867,7 +1869,38 @@ fn set_status(
             "message": error.to_string(),
         }))?;
     }
-    result
+    result.map_err(|error| {
+        if let Some(refusal) = error.downcast_ref::<DoneGateRefused>() {
+            crate::public_refusal(done_refusal_public_message(refusal))
+        } else if error
+            .downcast_ref::<thegn_core::db::DispatchTransitionConflict>()
+            .is_some()
+            || error.downcast_ref::<thegn_core::db::MissingDispatch>().is_some()
+        {
+            crate::public_refusal(error.to_string())
+        } else {
+            error
+        }
+    })
+}
+
+fn done_refusal_public_message(refusal: &DoneGateRefused) -> String {
+    let reason = refusal.reasons.first().map(String::as_str).unwrap_or("");
+    let summary = if reason.contains("not committed") {
+        "the artifact is not committed and clean in HEAD — commit it"
+    } else if reason.contains("does not exist") || reason.contains("must be relative") {
+        "the artifact does not exist under the worktree"
+    } else if reason.contains("dispatch gate") || reason.contains("trusted gate") {
+        "a trusted dispatch gate attestation is required"
+    } else if reason.contains("no report") || reason.contains("report") {
+        "the handoff report is missing or invalid"
+    } else {
+        "the required completion evidence is missing"
+    };
+    format!(
+        "dispatch {} is not verifiably finished: {summary}; run `thegn dispatch verify {}` for detail, or use `--force` with `--why` to record an override",
+        refusal.id, refusal.id
+    )
 }
 
 fn set_status_error_kind(err: &anyhow::Error) -> Option<&'static str> {
@@ -3256,8 +3289,14 @@ fn yes_no(b: bool) -> &'static str {
 fn wait(cfg: &Config, row: Option<i64>, any: bool, timeout: Option<i64>, json: bool) -> Result<()> {
     validate_wait_timeout(row, any, timeout)?;
     let db = Db::open()?;
+    if let Some(id) = row
+        && db.get_dispatch(id)?.is_none()
+    {
+        return Err(crate::public_refusal(format!("no dispatch with id {id}")));
+    }
     let rows = wait_rows(&db, row)?;
-    let targets = pipeline_run::wait_candidates(&rows, row).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let targets = pipeline_run::wait_candidates(&rows, row)
+        .map_err(|error| crate::public_refusal(error.to_string()))?;
     let targets = fence_wait_targets(&db, targets)?;
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(wait_wake(cfg, targets, timeout, json))
@@ -3309,14 +3348,18 @@ fn fence_wait_targets(db: &Db, targets: Vec<WaitTarget>) -> Result<Vec<FencedWai
 
 fn validate_wait_timeout(row: Option<i64>, any: bool, timeout: Option<i64>) -> Result<()> {
     if timeout.is_some_and(|ms| ms <= 0) {
-        anyhow::bail!("dispatch wait --timeout must be greater than zero milliseconds");
+        return Err(crate::public_refusal(
+            "dispatch wait --timeout must be greater than zero milliseconds",
+        ));
     }
     // A row-less wait is the --any form, including the documented default when
     // neither --row nor --any is supplied. It is used by background monitors,
     // so an omitted timeout must never create an unbounded supervisor wait.
     if row.is_none() && timeout.is_none() {
         let form = if any { "--any" } else { "without --row" };
-        anyhow::bail!("dispatch wait {form} requires --timeout");
+        return Err(crate::public_refusal(format!(
+            "dispatch wait {form} requires --timeout"
+        )));
     }
     Ok(())
 }
@@ -3703,6 +3746,21 @@ mod tests {
         assert_eq!(set_status_error_kind(&evidence), Some("missing_evidence"));
         assert_eq!(set_status_error_kind(&missing), Some("missing_row"));
         assert_eq!(set_status_error_kind(&plain), None);
+    }
+
+    #[test]
+    fn done_refusal_public_message_omits_artifact_paths() {
+        let refusal = DoneGateRefused {
+            id: 42,
+            reasons: vec![
+                "artifact \"/home/foreign-user/private/secret.md\" exists but is not committed and clean in HEAD".into(),
+            ],
+        };
+        let message = done_refusal_public_message(&refusal);
+        assert!(message.contains("not verifiably finished"));
+        assert!(message.contains("not committed"));
+        assert!(!message.contains("foreign-user"));
+        assert!(!message.contains("secret.md"));
     }
 
     #[test]

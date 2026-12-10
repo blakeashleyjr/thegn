@@ -1683,8 +1683,18 @@ async fn run(
         );
     }
     if let Some(parent) = sock.parent() {
-        thegn_svc::ipc::prepare_control_directory(parent, cfg.serve.local_admin)
-            .with_context(|| format!("harden control directory {}", parent.display()))?;
+        thegn_svc::ipc::prepare_control_directory(parent, cfg.serve.local_admin).map_err(
+            |error| {
+                if error.to_string().contains("must not be a symlink") {
+                    crate::public_refusal(
+                        "control socket parent must not be a symlink; move [daemon] socket into a private directory",
+                    )
+                } else {
+                    anyhow::Error::new(error)
+                        .context(format!("harden control directory {}", parent.display()))
+                }
+            },
+        )?;
     }
     // Pre-check the `sun_path` bound. The compositor degrades to in-process
     // panes on this (see `handlers::startup::daemon_active`), but a DIRECT

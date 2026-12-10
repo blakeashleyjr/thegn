@@ -1122,9 +1122,30 @@ fn is_terminal_hangup(error: &anyhow::Error) -> bool {
     })
 }
 
+/// A command refusal whose text is deliberately safe to show to the user.
+/// Callers must pass only fixed wording and validated identifiers, never
+/// implementation diagnostics or arbitrary error chains.
+#[derive(Debug)]
+pub(crate) struct PublicRefusal(String);
+
+impl std::fmt::Display for PublicRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PublicRefusal {}
+
+pub(crate) fn public_refusal(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(PublicRefusal(message.into()))
+}
+
 /// Keep implementation details from an error chain out of the terminal while
 /// preserving only refusals identified by fixed contexts or typed causes.
 fn user_error_message(error: &anyhow::Error) -> String {
+    if let Some(refusal) = error.downcast_ref::<PublicRefusal>() {
+        return refusal.to_string();
+    }
     let chain = error.chain().map(ToString::to_string).collect::<Vec<_>>();
     if chain
         .iter()
@@ -1262,6 +1283,13 @@ mod user_error_tests {
         assert!(message.contains("Check the command options"));
         assert!(!message.contains("unknown configured agent"));
         assert!(!message.contains("/private/worktree"));
+    }
+
+    #[test]
+    fn typed_public_refusal_is_displayed_verbatim() {
+        let error = super::public_refusal("the refusal names a validated row 42");
+        let message = user_error_message(&error);
+        assert_eq!(message, "the refusal names a validated row 42");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1654,7 +1682,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
     if let Some((verb, feat)) = experimental_command(&command)
         && !feat.allowed_in(channel)
     {
-        anyhow::bail!("{}", stable_refusal_message(verb, feat.id()));
+        return Err(crate::public_refusal(stable_refusal_message(verb, feat.id())));
     }
     // Tidy owns its own no-init DB admission: preview must not enter configured
     // startup (which opens and prunes the writable state store) before choosing
