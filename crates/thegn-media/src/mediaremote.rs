@@ -237,21 +237,25 @@ fn discover_argv() -> Vec<String> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::MediaRemote;
-    use crate::MediaBackend;
+    use crate::{MediaBackend, MediaWatch};
     use std::os::unix::fs::PermissionsExt;
+
+    fn fake_helper(dir: &std::path::Path, script: &str) -> std::path::PathBuf {
+        let helper = dir.join("mediaremote-adapter");
+        std::fs::write(&helper, script).unwrap();
+        let mut permissions = std::fs::metadata(&helper).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&helper, permissions).unwrap();
+        helper
+    }
 
     #[tokio::test]
     async fn fake_get_helper_does_not_advertise_unreported_skip_capabilities() {
         let dir = tempfile::tempdir().unwrap();
-        let helper = dir.path().join("mediaremote-adapter");
-        std::fs::write(
-            &helper,
+        let helper = fake_helper(
+            dir.path(),
             "#!/bin/sh\ntest \"$1\" = get || exit 2\nprintf '%s\\n' '{\"title\":\"Track\",\"playing\":true}'\n",
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&helper).unwrap().permissions();
-        permissions.set_mode(0o700);
-        std::fs::set_permissions(&helper, permissions).unwrap();
+        );
 
         let backend = MediaRemote {
             argv: vec![helper.to_string_lossy().into_owned()],
@@ -259,5 +263,62 @@ mod tests {
         let state = backend.snapshot().await.unwrap().unwrap();
         assert!(!state.can_go_next);
         assert!(!state.can_go_previous);
+    }
+
+    #[tokio::test]
+    async fn fake_stream_starts_emits_a_change_and_reports_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = fake_helper(
+            dir.path(),
+            "#!/bin/sh\ntest \"$1\" = stream || exit 2\nprintf '%s\\n' '{\"title\":\"Track\"}'\n",
+        );
+        let backend = MediaRemote {
+            argv: vec![helper.to_string_lossy().into_owned()],
+        };
+
+        let mut watch = backend.watch().await.unwrap();
+        assert!(watch.changed().await);
+        assert!(!watch.changed().await);
+    }
+
+    #[tokio::test]
+    async fn fake_stream_ends_on_an_oversized_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = fake_helper(
+            dir.path(),
+            "#!/bin/sh\ntest \"$1\" = stream || exit 2\nprintf '%065537d\\n' 0\n",
+        );
+        let backend = MediaRemote {
+            argv: vec![helper.to_string_lossy().into_owned()],
+        };
+
+        let mut watch = backend.watch().await.unwrap();
+        assert!(!watch.changed().await);
+    }
+
+    #[tokio::test]
+    async fn fake_get_observes_active_session_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("session.json");
+        std::fs::write(&session, r#"{"title":"First","player":"Music"}"#).unwrap();
+        let helper = fake_helper(
+            dir.path(),
+            "#!/bin/sh\nif [ \"$2\" = get ]; then cat \"$1\"; else exit 2; fi\n",
+        );
+        let backend = MediaRemote {
+            argv: vec![
+                helper.to_string_lossy().into_owned(),
+                session.to_string_lossy().into_owned(),
+            ],
+        };
+
+        let first = backend.snapshot().await.unwrap().unwrap();
+        assert_eq!(first.title, "First");
+        assert_eq!(first.player, "Music");
+
+        std::fs::write(&session, r#"{"title":"Second","player":"VLC"}"#).unwrap();
+        let second = backend.snapshot().await.unwrap().unwrap();
+        assert_eq!(second.title, "Second");
+        assert_eq!(second.player, "VLC");
     }
 }
