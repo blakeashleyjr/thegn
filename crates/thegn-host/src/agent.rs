@@ -3088,6 +3088,16 @@ pub(crate) fn provision_worktree_mode(
     cfg: &Config,
     worktree: &str,
     mode: ProvisionMode,
+    progress: impl FnMut(&[ProvisionStepView]),
+) -> anyhow::Result<ProvisionOutcome> {
+    provision_worktree_mode_with_db(cfg, worktree, mode, None, progress)
+}
+
+pub(crate) fn provision_worktree_mode_with_db(
+    cfg: &Config,
+    worktree: &str,
+    mode: ProvisionMode,
+    supplied_db: Option<&Db>,
     mut progress: impl FnMut(&[ProvisionStepView]),
 ) -> anyhow::Result<ProvisionOutcome> {
     // Tag every log line this (blocking) provisioning run emits with the
@@ -3095,7 +3105,17 @@ pub(crate) fn provision_worktree_mode(
     // keeps it out of *other* worktrees' views.
     let _wt_log =
         thegn_core::log_trace::enter_wt(thegn_core::log_trace::wt_slug(Path::new(worktree)));
-    let loc = match GitLoc::for_worktree_op(Path::new(worktree), "provisioning") {
+    let owned_db = if supplied_db.is_none() {
+        Db::open().ok()
+    } else {
+        None
+    };
+    let db = supplied_db.or(owned_db.as_ref());
+    let location = match db {
+        Some(db) => GitLoc::for_worktree_op_in(db, Path::new(worktree), "provisioning"),
+        None => GitLoc::for_worktree_op(Path::new(worktree), "provisioning"),
+    };
+    let loc = match location {
         Ok(loc) => loc,
         Err(_)
             if !cfg
@@ -3107,21 +3127,25 @@ pub(crate) fn provision_worktree_mode(
         }
         Err(error) => return Err(anyhow::anyhow!(error)),
     };
-    let repo_root: PathBuf = Db::open()
-        .ok()
+    let repo_root: PathBuf = db
         .and_then(|db| db.repo_root_for(worktree).ok().flatten())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| repo::main_worktree(Path::new(worktree)))
         .unwrap_or_else(|| PathBuf::from(worktree));
-    let read =
-        Db::open().and_then(|db| db.effective_env_checked(worktree, &repo_root.to_string_lossy()));
+    let read = match db {
+        Some(db) => db.effective_env_checked(worktree, &repo_root.to_string_lossy()),
+        None => Db::open()
+            .and_then(|db| db.effective_env_checked(worktree, &repo_root.to_string_lossy())),
+    };
     let selected_env = match provision_selection(cfg, read)? {
         ProvisionSelection::Resolve(selected_env) => selected_env,
         ProvisionSelection::Skip => return Ok(ProvisionOutcome::not_provisioned()),
     };
-    let mut selection =
-        Db::open()?.effective_env_selection(worktree, &repo_root.to_string_lossy())?;
+    let mut selection = match db {
+        Some(db) => db.effective_env_selection(worktree, &repo_root.to_string_lossy())?,
+        None => Db::open()?.effective_env_selection(worktree, &repo_root.to_string_lossy())?,
+    };
     if selected_env.is_some() {
         selection.name = selected_env;
     }
@@ -7074,6 +7098,52 @@ pub fn launch_spec_full(
     daemon_persistent: bool,
     extras: LaunchExtras<'_>,
 ) -> anyhow::Result<LaunchSpec> {
+    launch_spec_full_with_db_impl(
+        cfg,
+        worktree,
+        branch,
+        choice,
+        daemon_persistent,
+        extras,
+        None,
+    )
+}
+
+/// Resolve a pane launch using a caller-owned state database handle.
+///
+/// Daemon agent opens use this form so the location, environment, trust and
+/// account reads share the same handle as prompt and launch resolution.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_spec_full_with_db(
+    cfg: &Config,
+    worktree: &str,
+    branch: Option<&str>,
+    choice: &str,
+    daemon_persistent: bool,
+    extras: LaunchExtras<'_>,
+    db: &Db,
+) -> anyhow::Result<LaunchSpec> {
+    launch_spec_full_with_db_impl(
+        cfg,
+        worktree,
+        branch,
+        choice,
+        daemon_persistent,
+        extras,
+        Some(db),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_spec_full_with_db_impl(
+    cfg: &Config,
+    worktree: &str,
+    branch: Option<&str>,
+    choice: &str,
+    daemon_persistent: bool,
+    extras: LaunchExtras<'_>,
+    supplied_db: Option<&Db>,
+) -> anyhow::Result<LaunchSpec> {
     let _phase = crate::perf_timing::LaunchPhase::start(
         "pane.worktree_environment_and_toolchain_resolution",
     );
@@ -7081,12 +7151,22 @@ pub fn launch_spec_full(
     // pragmas). The location read hands back the handle it opened, so the
     // state reads below reuse it instead of opening SQLite a second time —
     // this runs on the event loop for a drawer/menu launch.
-    let (mut loc, db) = match GitLoc::for_worktree_op_shared(Path::new(worktree), "pane launch") {
-        Ok((loc, db)) => (loc, db),
-        Err(_) if !remote_placement_configured(cfg) => {
-            (GitLoc::Local(PathBuf::from(worktree)), None)
+    let (mut loc, db) = if let Some(db) = supplied_db {
+        match GitLoc::for_worktree_op_in(db, Path::new(worktree), "pane launch") {
+            Ok(loc) => (loc, Some(db)),
+            Err(_) if !remote_placement_configured(cfg) => {
+                (GitLoc::Local(PathBuf::from(worktree)), Some(db))
+            }
+            Err(error) => return Err(anyhow::Error::msg(error)),
         }
-        Err(error) => return Err(anyhow::anyhow!(error)),
+    } else {
+        match GitLoc::for_worktree_op_shared(Path::new(worktree), "pane launch") {
+            Ok((loc, db)) => (loc, db),
+            Err(_) if !remote_placement_configured(cfg) => {
+                (GitLoc::Local(PathBuf::from(worktree)), None)
+            }
+            Err(error) => return Err(anyhow::anyhow!(error)),
+        }
     };
 
     // Resolved once: the host env fold near the end needs the entry's env KEYS

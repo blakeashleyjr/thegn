@@ -2208,7 +2208,13 @@ impl DaemonService {
                     let branch =
                         super::agent_open::read_branch(super::agent_open::spec_worktree(&spec2))
                             .await;
-                    self.with_db(move |db| {
+                    if require_roster {
+                        let roster_spec = spec2.clone();
+                        self.with_db(move |db| validate_confined_agent_roster(db, &roster_spec))
+                            .await?;
+                    }
+                    tokio::task::spawn_blocking(move || {
+                        let db = thegn_core::db::Db::open()?;
                         // Per-request config: a `[[agents]]` entry added or
                         // retuned since the daemon started is honoured now,
                         // not after a restart. The snapshot is the fallback
@@ -2217,9 +2223,6 @@ impl DaemonService {
                         let fresh = crate::config_source::fresh(&snapshot)
                             .map_err(|error| anyhow::anyhow!("configuration refused: {error}"))?;
                         let cfg = fresh.as_ref().unwrap_or(&snapshot);
-                        if require_roster {
-                            validate_confined_agent_roster(db, &spec2)?;
-                        }
                         super::agent_open::ensure_configured_agent(cfg, &launch.agent)?;
                         // Assign BEFORE the recipe so it records the minted id,
                         // never the untrusted caller value.
@@ -2232,10 +2235,11 @@ impl DaemonService {
                             });
                         let recipe = super::fork::agent_recipe(cfg, &launch, &spec2);
                         let resolved =
-                            super::agent_open::resolve(cfg, db, &spec2, &launch, branch)?;
+                            super::agent_open::resolve(cfg, &db, &spec2, &launch, branch)?;
                         Ok((recipe, Some(resolved), assigned))
                     })
                     .await
+                    .map_err(|e| ControlError::Conflict(format!("launch resolution task: {e}")))?
                     .map_err(|e| ControlError::Conflict(e.to_string()))?
                 }
                 None => (

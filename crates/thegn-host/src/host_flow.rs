@@ -282,8 +282,19 @@ pub(crate) fn provision_worktree(
     cfg: &Config,
     worktree: &str,
     policy: ConsentPolicy,
+    progress: impl FnMut(&[ProvisionStepView]),
+    ui: Option<&HostUiTx>,
+) -> anyhow::Result<crate::agent::ProvisionOutcome> {
+    provision_worktree_with_db(cfg, worktree, policy, progress, ui, None)
+}
+
+pub(crate) fn provision_worktree_with_db(
+    cfg: &Config,
+    worktree: &str,
+    policy: ConsentPolicy,
     mut progress: impl FnMut(&[ProvisionStepView]),
     ui: Option<&HostUiTx>,
+    db: Option<&thegn_core::db::Db>,
 ) -> anyhow::Result<crate::agent::ProvisionOutcome> {
     match ensure_ready(cfg, worktree, policy, &mut progress, ui) {
         Ok(HostOutcome::Ready(_)) => {
@@ -306,10 +317,11 @@ pub(crate) fn provision_worktree(
             // An ssh `in_env` worktree is seeded onto its host first (a no-op
             // otherwise); its failure fails the provision like any other step.
             let out = crate::ssh_seed::seed_if_needed(cfg, worktree).and_then(|seeded| {
-                crate::agent::provision_worktree_mode(
+                crate::agent::provision_worktree_mode_with_db(
                     cfg,
                     worktree,
                     crate::agent::ProvisionMode::Foreground,
+                    db,
                     progress,
                 )
                 .map(|mut outcome| {
@@ -328,10 +340,11 @@ pub(crate) fn provision_worktree(
         }
         Ok(_) => {
             let out = crate::ssh_seed::seed_if_needed(cfg, worktree).and_then(|seeded| {
-                crate::agent::provision_worktree_mode(
+                crate::agent::provision_worktree_mode_with_db(
                     cfg,
                     worktree,
                     crate::agent::ProvisionMode::Foreground,
+                    db,
                     progress,
                 )
                 .map(|mut outcome| {

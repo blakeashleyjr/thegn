@@ -57,6 +57,16 @@ pub(crate) fn worktree_is_remote(worktree: &str) -> bool {
     thegn_core::remote::GitLoc::for_worktree(std::path::Path::new(worktree)).is_remote()
 }
 
+/// The same placement check through a worker's already-open state handle.
+pub(crate) fn worktree_is_remote_in(db: &thegn_core::db::Db, worktree: &str) -> bool {
+    thegn_core::remote::GitLoc::for_worktree_op_in(
+        db,
+        std::path::Path::new(worktree),
+        "pane launch",
+    )
+    .is_ok_and(|location| location.is_remote())
+}
+
 /// The worktree's remembered agent (`worktrees.agent`), for a spec worker to
 /// carry in [`SpecBatch::remembered_agent`]. Opens the state DB, so it belongs
 /// on the worker thread — never the compositor loop.
@@ -78,6 +88,20 @@ pub(crate) fn remembered_agent_row(
     thegn_core::db::Db::open()
         .ok()
         .and_then(|db| db.worktree_agent(worktree).ok().flatten())
+}
+
+/// The remembered agent through a worker's already-open state handle.
+pub(crate) fn remembered_agent_row_in(
+    cfg: &thegn_core::config::Config,
+    worktree: &str,
+    db: &thegn_core::db::Db,
+) -> Option<String> {
+    use thegn_core::store::WorkspaceStore as _;
+
+    if !crate::agent::provider_envs_configured(cfg) || worktree.is_empty() {
+        return None;
+    }
+    db.worktree_agent(worktree).ok().flatten()
 }
 
 /// Live env-provisioning progress for a tab's splash, keyed (group name, tab).
@@ -1343,6 +1367,21 @@ mod tests {
     use crate::pane::PaneEvent;
     use crate::session::{GroupKind, ProviderSession, Session, WorktreeGroup};
     use tokio::sync::mpsc as tokio_mpsc;
+
+    #[test]
+    fn pane_launch_location_uses_the_worker_database_handle() {
+        use thegn_core::store::WorkspaceStore as _;
+
+        let db = thegn_core::db::Db::open_memory().expect("in-memory database");
+        let location = thegn_core::remote::GitLoc::provider_db_string(
+            &["sprite".into(), "exec".into()],
+            "/workspace",
+        );
+        db.put_worktree("tab", "/repo", "/worktree", "feature", Some(&location), None)
+            .expect("worktree row");
+
+        assert!(worktree_is_remote_in(&db, "/worktree"));
+    }
 
     #[test]
     fn eager_background_scope_never_creates_a_vercel_sandbox() {
