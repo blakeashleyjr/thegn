@@ -211,7 +211,8 @@ fn configuration_schema() -> (Value, serde_json::Map<String, Value>) {
     let schema = schemars::schema_for!(thegn_core::config::Config);
     let root = serde_json::to_value(&schema).expect("schema serializes");
     let defs = root
-        .get("definitions")
+        .get("$defs")
+        .or_else(|| root.get("definitions"))
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
@@ -248,7 +249,8 @@ fn example_config_documents_every_section_and_key() {
     let root = serde_json::to_value(&schema).expect("schema serializes");
     let empty = serde_json::Map::new();
     let defs = root
-        .get("definitions")
+        .get("$defs")
+        .or_else(|| root.get("definitions"))
         .and_then(Value::as_object)
         .unwrap_or(&empty);
 
