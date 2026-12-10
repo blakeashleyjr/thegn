@@ -108,6 +108,7 @@ static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 fn shared_client() -> Result<&'static reqwest::Client, WeatherError> {
     CLIENT
         .get_or_init(|| {
+            crate::install_ring_crypto_provider();
             reqwest::Client::builder()
                 .user_agent(USER_AGENT)
                 .build()

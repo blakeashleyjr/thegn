@@ -2460,6 +2460,7 @@ fn websocket_url(origin: &str, path: &str) -> Result<String> {
 /// restore the default redirect policy and violate the control transport
 /// contract.
 fn build_http_client() -> std::result::Result<reqwest::Client, ControlTransportError> {
+    crate::install_ring_crypto_provider();
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(DEFAULT_CONNECT_TIMEOUT)

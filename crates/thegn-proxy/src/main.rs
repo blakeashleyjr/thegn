@@ -8,6 +8,7 @@ use anyhow::Result;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    thegn_svc::install_ring_crypto_provider();
     init_tracing();
     let config = thegn_proxy::config::from_env()?;
     tracing::info!(

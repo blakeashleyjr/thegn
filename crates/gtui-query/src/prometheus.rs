@@ -41,6 +41,7 @@ impl PrometheusSource {
         read_timeout: std::time::Duration,
         total_timeout: std::time::Duration,
     ) -> Self {
+        thegn_svc::install_ring_crypto_provider();
         Self {
             base_url: base_url.into(),
             token: token.into(),

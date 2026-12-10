@@ -62,3 +62,23 @@ mod voice_runtime;
 pub mod vpn;
 pub mod vps;
 pub mod weather;
+
+/// Installs the process-wide ring provider used by reqwest's TLS backend.
+///
+/// This is safe to call repeatedly, including after another caller installed
+/// the same provider.
+#[allow(deprecated)]
+pub fn install_ring_crypto_provider() {
+    match rustls::crypto::ring::default_provider().install_default() {
+        Ok(()) | Err(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod crypto_provider_tests {
+    #[test]
+    fn ring_provider_install_is_idempotent() {
+        super::install_ring_crypto_provider();
+        super::install_ring_crypto_provider();
+    }
+}

@@ -239,6 +239,7 @@ fn request(model: &str, prompt: &str, stream: bool) -> Value {
 }
 
 async fn post_openai(base: &str, body: Value) -> reqwest::Response {
+    thegn_svc::install_ring_crypto_provider();
     reqwest::Client::new()
         .post(format!("{base}/v1/chat/completions"))
         .bearer_auth(signed_key())
@@ -508,6 +509,7 @@ async fn e2e_anthropic_stream_is_translated_from_openai_sse() {
     )];
     cfg.routes = vec![route("standard", vec![backend("openai", "claude-e2e")])];
     let (proxy, _, _proxy_task) = start_proxy(cfg).await;
+    thegn_svc::install_ring_crypto_provider();
     let response = reqwest::Client::new()
         .post(format!("{proxy}/v1/messages"))
         .header("x-api-key", signed_key())
@@ -566,6 +568,7 @@ async fn e2e_budget_refusal_never_reaches_the_upstream() {
         now_ms(),
     );
     for path in ["/v1/chat/completions", "/v1/messages"] {
+        thegn_svc::install_ring_crypto_provider();
         let response = reqwest::Client::new()
             .post(format!("{limited_proxy}{path}"))
             .bearer_auth(signed_key())
@@ -869,6 +872,7 @@ async fn e2e_logs_never_contain_prompts_responses_or_keys() {
     )];
     let (proxy, db, _proxy_task) = start_proxy(cfg).await;
     let bearer = signed_key();
+    thegn_svc::install_ring_crypto_provider();
     let response = reqwest::Client::new()
         .post(format!("{proxy}/v1/chat/completions"))
         .bearer_auth(&bearer)
@@ -904,6 +908,7 @@ async fn e2e_logs_never_contain_prompts_responses_or_keys() {
         vec![backend("a", "a-model"), backend("b", "b-model")],
     )];
     let (stream_proxy, stream_db, _stream_proxy_task) = start_proxy(stream_cfg).await;
+    thegn_svc::install_ring_crypto_provider();
     let stream_response = reqwest::Client::new()
         .post(format!("{stream_proxy}/v1/chat/completions"))
         .bearer_auth(&bearer)

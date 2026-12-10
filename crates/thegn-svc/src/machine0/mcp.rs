@@ -66,6 +66,7 @@ fn retryable_err(e: &reqwest::Error) -> bool {
 /// "error sending request" mid-poll. Its calls share the provider control gate
 /// and it refuses redirects so the `x-api-key` is never replayed elsewhere.
 fn mcp_http_client() -> reqwest::Client {
+    crate::install_ring_crypto_provider();
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(CONTROL_TIMEOUT)

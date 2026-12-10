@@ -117,6 +117,7 @@ mod tests {
 
     #[test]
     fn policy_url_refuses_a_slash() {
+        crate::install_ring_crypto_provider();
         let client = reqwest::Client::new();
         let http = SpritesHttp {
             client: &client,
@@ -148,6 +149,7 @@ mod tests {
 
     #[tokio::test]
     async fn apply_mismatch_is_an_error_and_match_is_ok() {
+        crate::install_ring_crypto_provider();
         let client = reqwest::Client::new();
         let base = serve(vec!["{}".into(), r#"{"memory":{"limit_mb":1024}}"#.into()]).await;
         let http = SpritesHttp {

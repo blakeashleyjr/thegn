@@ -89,6 +89,7 @@ pub(crate) fn fetch(
     validate_request(config, &request)?;
     let timeout = Duration::from_millis(config.fetch_timeout_ms);
     let started = Instant::now();
+    thegn_svc::install_ring_crypto_provider();
     let client = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()

@@ -139,10 +139,14 @@ fn parse_names(v: &serde_json::Value, envelope: &str) -> Vec<String> {
 /// Mirrors `provider.rs`'s private client builder: bound connection
 /// establishment so an unreachable control plane fails fast, never hangs.
 fn http_client() -> reqwest::Client {
+    crate::install_ring_crypto_provider();
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .unwrap_or_else(|_| {
+            crate::install_ring_crypto_provider();
+            reqwest::Client::new()
+        })
 }
 
 /// Drive one async call to completion on a fresh current-thread runtime. The

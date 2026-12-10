@@ -38,6 +38,7 @@ pub(crate) fn provider_http_client() -> reqwest::Client {
 
 /// Same policy with an injectable total deadline; tests use a short one.
 fn provider_http_client_with_deadline(total: std::time::Duration) -> reqwest::Client {
+    crate::install_ring_crypto_provider();
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(total)

@@ -122,6 +122,7 @@ impl TrackerHttpClient {
         budget: Arc<TrackerHttpBudget>,
         operation_timeout: Duration,
     ) -> Result<Self, IssueError> {
+        crate::install_ring_crypto_provider();
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_gzip()
@@ -209,6 +210,7 @@ static TRACKER_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
 fn shared_client() -> Result<Client, IssueError> {
     TRACKER_CLIENT
         .get_or_init(|| {
+            crate::install_ring_crypto_provider();
             Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .no_gzip()
@@ -688,8 +690,11 @@ mod tests {
 
     #[test]
     fn issue_error_debug_redacts_reqwest_network_details() {
+        crate::install_ring_crypto_provider();
+        crate::install_ring_crypto_provider();
+        let client = reqwest::Client::new();
         let error = IssueError::Network(
-            reqwest::Client::new()
+            client
                 .get("https://[invalid]/?token=NETWORK_SENTINEL")
                 .build()
                 .expect_err("invalid request URL should produce a reqwest error"),

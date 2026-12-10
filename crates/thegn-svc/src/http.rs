@@ -155,6 +155,7 @@ fn build_client_with_resolver_and_read_timeout(
     resolver: impl reqwest::dns::Resolve + 'static,
     read_timeout: Duration,
 ) -> Result<Client, CalendarHttpError> {
+    crate::install_ring_crypto_provider();
     Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()

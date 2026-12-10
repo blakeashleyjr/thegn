@@ -929,6 +929,7 @@ fn live_exec_session_semantics() {
                 .query_pairs_mut()
                 .append_pair("signal", "SIGHUP")
                 .append_pair("timeout", "5s");
+            thegn_svc::install_ring_crypto_provider();
             let kill_response = reqwest::Client::new()
                 .post(kill_url)
                 .bearer_auth(&token)

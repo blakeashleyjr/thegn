@@ -90,6 +90,7 @@ fn fetch_latest_with_etag(
     etag: Option<&str>,
     include_prereleases: bool,
 ) -> Result<ReleaseResult, ()> {
+    thegn_svc::install_ring_crypto_provider();
     let client = reqwest::blocking::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())

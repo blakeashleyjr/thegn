@@ -1175,6 +1175,7 @@ fn user_error_message(error: &anyhow::Error) -> String {
 }
 
 fn main() -> std::process::ExitCode {
+    thegn_svc::install_ring_crypto_provider();
     match run_main() {
         Ok(()) => std::process::ExitCode::from(cmd::EXIT_OK as u8),
         Err(error) => {

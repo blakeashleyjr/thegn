@@ -579,6 +579,7 @@ mod tests {
     #[tokio::test]
     async fn mock_upstream_first_byte_deadline_falls_through() {
         let url = stalled_upstream(false).await;
+        thegn_svc::install_ring_crypto_provider();
         let response = reqwest::Client::new().get(url).send().await.unwrap();
         let outcome = peek(
             response,
@@ -596,6 +597,7 @@ mod tests {
     #[tokio::test]
     async fn mock_upstream_idle_deadline_ends_committed_stream() {
         let url = stalled_upstream(true).await;
+        thegn_svc::install_ring_crypto_provider();
         let response = reqwest::Client::new().get(url).send().await.unwrap();
         let cfg = RelayConfig {
             first_byte: Duration::from_millis(100),

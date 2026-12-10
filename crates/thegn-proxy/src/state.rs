@@ -68,6 +68,7 @@ impl AppState {
         now_ms: i64,
         deadlines: UpstreamDeadlines,
     ) -> Arc<Self> {
+        thegn_svc::install_ring_crypto_provider();
         Arc::new(Self {
             config,
             health: Arc::new(Health::new()),

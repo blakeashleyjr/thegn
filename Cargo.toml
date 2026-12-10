@@ -162,13 +162,15 @@ termwiz = "0.23"
 # rustls/ring stack as reqwest (single rustls in tree).
 iroh = "1.6"
 # --- native service layer (Phase 4/5) ---
-reqwest = { version = "0.12", default-features = false, features = [
+reqwest = { version = "0.13", default-features = false, features = [
   "json",
-  "rustls-tls",
+  "rustls-no-provider",
+  "webpki-roots",
 ] }
+tower-http = { version = "0.7", default-features = false }
 # Native provider exec: PTY-over-WebSocket to a managed sandbox (Sprites WSS exec
-# API), so interactive panes need no vendor CLI. rustls + webpki-roots matches
-# reqwest's TLS stack (ring crypto provider) so there's a single rustls in tree.
+# API), so interactive panes need no vendor CLI. Uses the same ring-enabled
+# rustls and webpki roots as reqwest.
 tokio-tungstenite = { version = "0.29", default-features = false, features = [
   "connect",
   "handshake",

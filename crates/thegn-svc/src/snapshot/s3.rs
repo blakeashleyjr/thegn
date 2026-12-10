@@ -149,6 +149,7 @@ impl S3SnapshotStore {
             .enable_all()
             .build()
             .context("snapshot store runtime")?;
+        crate::install_ring_crypto_provider();
         let http = reqwest::Client::builder()
             .timeout(HTTP_TIMEOUT)
             .https_only(!loopback)

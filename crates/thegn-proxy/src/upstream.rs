@@ -513,6 +513,7 @@ mod tests {
 
     #[tokio::test]
     async fn azure_chat_uses_deployment_path_api_version_and_api_key_auth() {
+        thegn_svc::install_ring_crypto_provider();
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
@@ -567,8 +568,10 @@ mod tests {
             inflight_cap: 0,
             pool: None,
         };
+        thegn_svc::install_ring_crypto_provider();
+        let client = reqwest::Client::new();
         let response = AzureOpenAiUpstream
-            .open_stream(&reqwest::Client::new(), &backend, b"{}")
+            .open_stream(&client, &backend, b"{}")
             .await
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
@@ -576,9 +579,11 @@ mod tests {
             response.bytes().await.unwrap().as_ref(),
             fixture["stream_body"].as_str().unwrap().as_bytes()
         );
+        thegn_svc::install_ring_crypto_provider();
+        let client = reqwest::Client::new();
         let dispatched = AzureOpenAiUpstream
             .dispatch(
-                &reqwest::Client::new(),
+                &client,
                 &backend,
                 b"{}",
                 DispatchDeadlines {
@@ -618,6 +623,7 @@ mod tests {
 
     #[test]
     fn azure_openai_refuses_an_unresolved_api_key_before_building_a_request() {
+        thegn_svc::install_ring_crypto_provider();
         let backend = Backend {
             name: "azure".into(),
             key_id: String::new(),
@@ -635,8 +641,10 @@ mod tests {
             inflight_cap: 0,
             pool: None,
         };
+        thegn_svc::install_ring_crypto_provider();
+        let client = reqwest::Client::new();
         let error = azure_openai_request(
-            &reqwest::Client::new(),
+            &client,
             &backend,
             "https://resource.openai.azure.com/openai/deployments/m/chat/completions?api-version=2024-10-21",
             b"{}",
