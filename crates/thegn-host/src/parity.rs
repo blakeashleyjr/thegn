@@ -124,6 +124,23 @@ fn output_tail(output: &str) -> &str {
     &output[start..]
 }
 
+fn verify_uploaded_artifact(
+    name: &str,
+    expected: &thegn_core::syncstate::CaptureArtifact,
+    uploaded: &[u8],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        expected.name == name,
+        "local parity manifest order mismatch for {name}"
+    );
+    anyhow::ensure!(
+        expected.bytes == uploaded.len() as u64
+            && expected.sha256 == lower_hex(&Sha256::digest(uploaded)),
+        "uploaded local parity artifact {name} does not match its capture manifest"
+    );
+    Ok(())
+}
+
 #[derive(Debug)]
 struct ReplayFailure {
     stage: thegn_core::syncstate::ReplayStage,
@@ -468,10 +485,14 @@ pub(crate) fn apply_local_parity_mode(
     }
 
     let manifest = manifest_for_artifacts(&captured.artifacts);
-    for (name, bytes) in &captured.artifacts {
+    for ((name, bytes), expected) in captured.artifacts.iter().zip(&manifest) {
         let dst = staged_artifact_path(&dir, name);
-        block_on_provider(|| async { provider.write(id, &dst, bytes).await })
-            .with_context(|| format!("upload to staging directory {dir} failed"))?;
+        block_on_provider(|| async { provider.write_private(id, &dst, bytes).await })
+            .with_context(|| format!("private upload to staging directory {dir} failed"))?;
+        let uploaded = block_on_provider(|| async { provider.read(id, &dst).await })
+            .with_context(|| format!("read-back from staging directory {dir} failed"))?;
+        verify_uploaded_artifact(name, expected, &uploaded)
+            .with_context(|| format!("verification in staging directory {dir} failed"))?;
     }
 
     // Replay over the clone, in the workdir. Failed stages preserve remote artifacts.
@@ -525,7 +546,7 @@ mod tests {
     use super::{
         CaptureIncoherent, ReplayFailure, ReplayStage, WorktreeFingerprint, autonomous_refusal,
         capture_coherent, degraded_note, failure_note, fingerprint, manifest_for_artifacts,
-        nonempty, random_staging_dir, record_outcome_in,
+        nonempty, random_staging_dir, record_outcome_in, verify_uploaded_artifact,
     };
     use thegn_core::db::Db;
 
@@ -709,6 +730,15 @@ mod tests {
             failure_note(&anyhow::anyhow!("upload failed")),
             "the sandbox keeps the origin checkout"
         );
+    }
+
+    #[test]
+    fn uploaded_artifact_must_match_its_capture_manifest() {
+        let bytes = b"private parity artifact";
+        let manifest = manifest_for_artifacts(&[("patch".to_string(), bytes.to_vec())]);
+        assert!(verify_uploaded_artifact("patch", &manifest[0], bytes).is_ok());
+        assert!(verify_uploaded_artifact("patch", &manifest[0], b"altered").is_err());
+        assert!(verify_uploaded_artifact("tar", &manifest[0], bytes).is_err());
     }
 
     #[test]

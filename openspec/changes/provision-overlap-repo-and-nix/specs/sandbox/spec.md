@@ -31,7 +31,10 @@ Before publishing local parity artifacts, thegn SHALL compare the source
 worktree before and after capture using its HEAD, tracked diff bytes, untracked
 file names, bytes and archive-relevant file modes, and Git status. If those
 values change during capture, thegn SHALL retry once and then fail without
-uploading artifacts.
+uploading artifacts. Captured files SHALL be uploaded into a fresh private,
+operation-scoped sandbox directory. Thegn SHALL use the provider's private-file
+write operation and read each artifact back to verify its captured size and
+digest before replay can mutate the checkout.
 
 #### Scenario: Tracked or untracked bytes change without a status change
 
@@ -39,3 +42,10 @@ uploading artifacts.
   being captured, while its Git status remains the same
 - **THEN** the capture is recognized as incoherent and is retried or rejected
   before any artifacts are uploaded
+
+#### Scenario: An upload differs from its captured artifact
+
+- **WHEN** a provider file write or subsequent read returns bytes that differ
+  from the captured size or digest
+- **THEN** replay is rejected before checkout mutation and the parity operation
+  reports failure
