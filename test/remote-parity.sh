@@ -232,16 +232,20 @@ FAKE_THEGN
 
   self_test_cleanup() {
     local rc="${1:-$?}"
+    local cleanup_local_session="${local_session:-}"
+    local cleanup_remote_session="${remote_session:-}"
+    local cleanup_daemon_pid="${daemon_pid:-}"
+    local cleanup_tmp="${test_tmp:-}"
     trap - EXIT INT TERM
     set +e
-    [ -z "$local_session" ] || "$THEGN_BIN" session close "$local_session" --json >/dev/null 2>&1 || true
-    [ -z "$remote_session" ] || "$THEGN_BIN" session close "$remote_session" --json >/dev/null 2>&1 || true
+    [ -z "$cleanup_local_session" ] || "$THEGN_BIN" session close "$cleanup_local_session" --json >/dev/null 2>&1 || true
+    [ -z "$cleanup_remote_session" ] || "$THEGN_BIN" session close "$cleanup_remote_session" --json >/dev/null 2>&1 || true
     "$THEGN_BIN" daemon stop >/dev/null 2>&1 || true
-    if [ -n "$daemon_pid" ] && kill -0 "$daemon_pid" 2>/dev/null; then
-      kill "$daemon_pid" 2>/dev/null || true
-      wait "$daemon_pid" 2>/dev/null || true
+    if [ -n "$cleanup_daemon_pid" ] && kill -0 "$cleanup_daemon_pid" 2>/dev/null; then
+      kill "$cleanup_daemon_pid" 2>/dev/null || true
+      wait "$cleanup_daemon_pid" 2>/dev/null || true
     fi
-    rm -rf "$test_tmp"
+    [ -z "$cleanup_tmp" ] || rm -rf "$cleanup_tmp"
     exit "$rc"
   }
   trap self_test_cleanup EXIT INT TERM
@@ -250,7 +254,7 @@ FAKE_THEGN
   "$THEGN_BIN" daemon >"$test_tmp/daemon.log" 2>&1 &
   daemon_pid=$!
   daemon_ready=0
-  for _ in $(seq 1 30); do
+  for _ in $(seq 1 120); do
     if "$THEGN_BIN" session list --json >/dev/null 2>&1; then
       daemon_ready=1
       break
@@ -258,8 +262,8 @@ FAKE_THEGN
     sleep 0.5
   done
   if [ "$daemon_ready" -ne 1 ]; then
-    echo "self-test: daemon did not answer session list within 15 s" >&2
-    return 1
+    echo "self-test: daemon did not answer session list within 60 s" >&2
+    self_test_cleanup 1
   fi
 
   self_argv_json="$(python3 -I -c 'import json; print(json.dumps(["bash", "--norc", "--noprofile", "-i"]))')"

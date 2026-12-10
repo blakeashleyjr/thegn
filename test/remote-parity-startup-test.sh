@@ -100,4 +100,9 @@ grep -Fq "PROVIDER=ssh" "$TMP/ssh.out"
 grep -Fq "thegn config get env.box --json" "$ssh_calls"
 grep -Fq "thegn env set box" "$ssh_calls"
 
+grep -Fq 'for _ in $(seq 1 120); do' "$SCRIPT"
+grep -Fq 'self_test_cleanup 1' "$SCRIPT"
+grep -Fq 'local cleanup_local_session="${local_session:-}"' "$SCRIPT"
+grep -Fq 'local cleanup_remote_session="${remote_session:-}"' "$SCRIPT"
+
 echo "remote-parity-startup-test: PASS"
