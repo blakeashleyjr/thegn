@@ -1739,9 +1739,13 @@
         {
           "issue": "THE-413",
           "project": "Distribution & Release Readiness"
+        },
+        {
+          "issue": "THE-430",
+          "project": "Distribution & Release Readiness"
         }
       ],
-      "summary": "THE-413 lane change."
+      "summary": "Keep local act execution held pending independent source, OCI image, credential, and disposable-state admission."
     },
     {
       "change": "harden-nix-copy-proxy-lifecycle",

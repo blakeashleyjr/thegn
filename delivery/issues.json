@@ -393,6 +393,13 @@
       ]
     },
     {
+      "issue": "THE-430",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "harden-local-act-boundary"
+      ]
+    },
+    {
       "issue": "THE-415",
       "project": "Distribution & Release Readiness",
       "changes": [

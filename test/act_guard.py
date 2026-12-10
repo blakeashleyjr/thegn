@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Bind credentialed local act runs to a clean HEAD and clean up failed runs.
+"""Fail closed until local act has an independent admission and isolation boundary.
 
-THE-430: `just act` and `just act-job` pass through this guard so credentials
-cannot reach modified workflow or local-action code, and disposable runs use
-act's automatic container removal.
+THE-430: the repository has no trusted launcher that approves immutable source,
+runner identity, credentials, and disposable engine state together. Do not run
+workflow code until that independent admission path exists.
 """
 
 from __future__ import annotations
@@ -700,16 +700,146 @@ def self_test() -> int:
             globals()["ROOT"] = saved_root
             globals()["user_actrc_tokens"] = saved_user_actrc_tokens
             os.execvp = saved_execvp
-        expected = ["act", "push", "--rm", "--secret-file", os.devnull]
         cases.append(
             (
-                "missing-blank-and-populated-secrets-files-remain-anonymous",
-                secret_file_results == [(127, [expected])] * 3,
+                "missing-blank-and-populated-secrets-files-stop-before-runner",
+                secret_file_results == [(1, [])] * 3,
+            )
+        )
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        fixture = Path(temp_dir) / "checkout"
+        gh_bin = Path(temp_dir) / "bin"
+        (fixture / ".github" / "workflows").mkdir(parents=True)
+        (fixture / ".github" / "actions" / "ci-setup").mkdir(parents=True)
+        gh_bin.mkdir()
+        (fixture / ".github" / "workflows" / "ci.yml").write_text("name: CI\n")
+        (fixture / ".github" / "actions" / "ci-setup" / "action.yml").write_text("name: setup\n")
+        (fixture / ".actrc").write_text(
+            "-P ubuntu-latest=img/x@sha256:" + "a" * 64 + "\n"
+        )
+        gh_marker = Path(temp_dir) / "gh-called"
+        gh_stub = gh_bin / "gh"
+        gh_stub.write_text(f"#!/bin/sh\nprintf called > {gh_marker}\n")
+        gh_stub.chmod(0o700)
+        saved_root = ROOT
+        saved_cwd = Path.cwd()
+        saved_path = os.environ.get("PATH")
+        saved_user_actrc_tokens = user_actrc_tokens
+        saved_execvp = os.execvp
+        executions: list[list[str]] = []
+        entrypoint_results: list[tuple[int, list[str]]] = []
+        try:
+            globals()["ROOT"] = fixture
+            globals()["user_actrc_tokens"] = lambda _env: []
+            os.chdir(fixture)
+            os.environ["PATH"] = str(gh_bin)
+            os.execvp = lambda _program, command: executions.append(command)
+            for secret_contents in (None, "", "NIX_GITHUB_TOKEN=dummy\n"):
+                secret_file = fixture / ".secrets"
+                if secret_contents is None:
+                    secret_file.unlink(missing_ok=True)
+                else:
+                    secret_file.write_text(secret_contents)
+                (fixture / ".env").write_text("GITHUB_TOKEN=env-dummy\n")
+                result = main(["pull_request", "-W", ".github/workflows/ci.yml", "-j", "lint"])
+                entrypoint_results.append((result, list(executions)))
+            # Changed workflow/action and uncommitted source are refused at the
+            # runner boundary, regardless of the checkout's commit state.
+            (fixture / ".github" / "workflows" / "ci.yml").write_text("name: altered\n")
+            (fixture / ".github" / "actions" / "ci-setup" / "action.yml").write_text("name: altered\n")
+            (fixture / "source.rs").write_text("uncommitted source\n")
+            result = main(
+                ["pull_request", "-W", ".github/workflows/ci.yml", "-j", "lint", "--secret", "NIX_GITHUB_TOKEN=dummy"]
+            )
+            entrypoint_results.append((result, list(executions)))
+            missing_admission = main(
+                ["pull_request", "-W", ".github/workflows/ci.yml", "-j", "lint"]
+            )
+            (fixture / ".actrc").write_text(
+                "-P ubuntu-latest=img/changed@sha256:" + "b" * 64 + "\n"
+            )
+            changed_pin = main(
+                ["pull_request", "-W", ".github/workflows/ci.yml", "-j", "lint"]
+            )
+            (fixture / ".github" / "workflows" / "ci.yml").write_text(
+                "name: CI\njobs:\n  lint:\n    container: unadmitted/image:latest\n"
+            )
+            unadmitted_job_image = main(
+                ["pull_request", "-W", ".github/workflows/ci.yml", "-j", "lint"]
+            )
+            marker = fixture / "runner-marker"
+            revision_results = []
+            for revision in ("revision-a", "revision-b"):
+                (fixture / "revision.txt").write_text(revision)
+                revision_results.append(
+                    main(["pull_request", "-W", ".github/workflows/ci.yml", "-j", "lint"])
+                )
+        finally:
+            globals()["ROOT"] = saved_root
+            globals()["user_actrc_tokens"] = saved_user_actrc_tokens
+            os.execvp = saved_execvp
+            os.chdir(saved_cwd)
+            if saved_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = saved_path
+        cases.append(
+            (
+                "runner-entrypoint-refuses-secret-env-gh-and-source-state",
+                entrypoint_results == [(1, [])] * 4
+                and not gh_marker.exists(),
+            )
+        )
+        cases.append(
+            (
+                "missing-independent-oci-admission-refused",
+                missing_admission == 1 and not executions and not gh_marker.exists(),
+            )
+        )
+        cases.append(
+            (
+                "checkout-pin-without-independent-match-refused",
+                changed_pin == 1 and not executions,
+            )
+        )
+        cases.append(
+            (
+                "workflow-defined-unadmitted-job-image-refused",
+                unadmitted_job_image == 1 and not executions,
+            )
+        )
+        cases.append(
+            (
+                "two-revisions-never-create-shared-runner-state",
+                revision_results == [1, 1] and not marker.exists() and not gh_marker.exists(),
             )
         )
 
     argv, _ = plan("push", ["-j", "lint"], None, None)
     cases.append(("job-flag-passthrough", argv == ["act", "push", "-j", "lint", "--rm", "--secret-file", os.devnull]))
+
+    documented_plan = plan(
+        "pull_request", ["-W", ".github/workflows/ci.yml", "-j", "lint"], None, None
+    )[0]
+    cases.append(
+        (
+            "documented-ci-job-planner-selects-workflow-event-and-job",
+            documented_plan
+            == [
+                "act",
+                "pull_request",
+                "-W",
+                ".github/workflows/ci.yml",
+                "-j",
+                "lint",
+                "--rm",
+                "--secret-file",
+                os.devnull,
+            ]
+            and "pull_request -W .github/workflows/ci.yml -j {{name}}" in (ROOT / "justfile").read_text(),
+        )
+    )
 
     good = "-P ubuntu-latest=img/x:t@sha256:" + "a" * 64 + "\n"
     cases.append(("image-pin-accepts-pinned-actrc", image_refusal(good, []) is None))
@@ -1087,10 +1217,10 @@ def self_test() -> int:
         unreadable_message = unreadable_stderr.getvalue().strip()
         cases.append(
             (
-                "unreadable-user-actrc-refused-by-path",
+                "act-entrypoint-holds-before-reading-user-actrc",
                 unreadable_result == 1
-                and unreadable_message
-                == f"act: cannot read user actrc {home_actrc}; not running"
+                and "independent source" in unreadable_message
+                and str(home_actrc) not in unreadable_message
                 and "TOKEN" not in unreadable_message,
             )
         )
@@ -1229,37 +1359,17 @@ def main(argv: list[str]) -> int:
         print("usage: act_guard.py EVENT [ACT_ARGS...]", file=sys.stderr)
         return 2
 
-    event, *args = argv
-    try:
-        user_actrc_args = user_actrc_tokens(dict(os.environ))
-    except OSError as error:
-        print(
-            f"act: cannot read user actrc {error.filename}; not running",
-            file=sys.stderr,
-        )
-        return 1
-    try:
-        actrc_text: str | None = (ROOT / ".actrc").read_text()
-    except OSError:
-        actrc_text = None
-    refusal = effective_image_refusal(actrc_text, args, user_actrc_args)
-    if refusal:
-        print(refusal, file=sys.stderr)
-        return 1
-    actrc_args = [*user_actrc_args, *(actrc_tokens(actrc_text) if actrc_text else [])]
-    if has_credentials([*actrc_args, event, *args]):
-        dirty = dirty_paths()
-        head = head_sha()
-    else:
-        dirty = None
-        head = None
-    command, message = plan(event, args, dirty, head, actrc_args)
-    if message:
-        print(message, file=sys.stderr)
-    if command is None:
-        return 1
-    os.execvp("act", command)
-    return 127
+    # A clean HEAD and this checkout's own .actrc are not independent approval.
+    # THE-413 authenticates bootstrap artifacts, but currently supplies no local
+    # act OCI admission record or disposable engine/workspace launcher. Refuse
+    # before act can load .env, query `gh auth token`, mount host state, or execute
+    # workflow and local-action code.
+    print(
+        "act: local workflow execution is disabled until an independent source, "
+        "OCI image, credential, and disposable-state admission launcher is available",
+        file=sys.stderr,
+    )
+    return 1
 
 
 if __name__ == "__main__":

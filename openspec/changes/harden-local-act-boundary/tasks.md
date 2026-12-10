@@ -1,20 +1,19 @@
 # Tasks
 
-- [x] Mask implicit `.secrets` discovery and constrain credential admission.
-- [x] Bind runner image overrides to the repository's digest pin.
-- [x] Refuse retained containers and explicit action-cache reuse.
-- [x] Cover dirty workflow and untracked local-action credential refusals.
-- [x] Verify anonymous admission with missing, blank, and populated `.secrets`
-      files, and reject credentialed runs with a modified tracked composite action
-      (`missing-blank-and-populated-secrets-files-remain-anonymous`,
-      `credential-modified-local-action-refused` in `test/act_guard.py`).
-- [x] Document local-CI trust and isolation limits.
-- [ ] Bind credentialed execution to an independently approved workflow and
-      local-action revision; clean HEAD alone is not an approval identity.
-- [ ] Integrate the shared THE-413 digest admission/update mechanism for this
-      runner image; the current repository-local `.actrc` digest is self-admitted.
-- [ ] Add cross-revision cache poisoning and failed/interrupted-run quarantine
-      coverage. `--reuse` and action caches are refused, but there is no separate
-      quarantine step for interrupted act runs.
-- [ ] Define and verify the actual GitHub token permission class; the guard limits
-      the secret name but cannot introspect scopes from a bearer token.
+- [x] Hold workflow execution until a trusted launcher supplies independent
+      source, OCI image, credential, and disposable-state admission.
+- [x] Select `.github/workflows/ci.yml` and `pull_request` in local act recipes.
+- [ ] Add and run entry-point regressions for missing, blank, and populated
+      `.secrets`, `.env`, and a stubbed `gh` credential, plus source edits and
+      refusals before act starts (`runner-entrypoint-refuses-secret-env-gh-and-source-state`).
+- [ ] Add a positive execution control for an independently approved revision,
+      selected job, and test credential. No trusted launcher or admission record
+      exists in this checkout, so enabling such a control would contradict the
+      required fail-closed behavior.
+- [ ] Integrate THE-413's shared OCI image admission/update record. Its current
+      bootstrap artifact verifier does not provide local-act image admission.
+- [ ] Implement run-scoped workspace, cache, tool-cache, and engine isolation,
+      including cleanup/quarantine after failure, interruption, and credentialed
+      execution; add cross-revision poisoning coverage.
+- [ ] Verify selected job credential need and actual credential permission
+      class before exposing a token.
