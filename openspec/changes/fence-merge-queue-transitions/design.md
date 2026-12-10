@@ -20,34 +20,42 @@ same transaction without changing the queue row.
 
 ## Transition table
 
-`*` below means the listed known source states only. An unknown status is never
-included. Every write also compares the row version observed by the caller.
+This is the authoritative operation matrix for this change. Unknown statuses
+are not legal sources for any operation except read-only inspection and explicit
+recovery. Every row mutation compares the row identity observed by the caller.
 
 | Operation | Required source | Destination/effect | Required ownership and identity |
 | --- | --- | --- | --- |
 | Enqueue new row | absent | `queued` | Canonical worktree key; captured candidate OID when available |
-| Re-enqueue existing row | `landed`, or an explicitly retryable held state | `queued` | Exact expected status/version; no live claim; replacement candidate OID |
+| Re-enqueue existing row | `landed`, an explicitly retryable held state, or `ready` whose candidate moved | `queued` | Exact expected status/version; no live claim; replacement candidate OID |
 | Driver claim | `queued` | `folding` | Atomic owner token, new claim generation, lease, expected row version and candidate OID |
-| Driver fold/gate progress | `folding` | `verifying`, `deferred`, `gate_failed`, `gate_error`, `ready`, `agent_running`, `agent_blocked`, or `needs_human` | Current owner token/generation, expected status/version and candidate OID |
+| Drain admission of held row | `deferred`, `gate_failed`, `gate_error`, `agent_blocked`, or `needs_human` | Same status while claim is acquired; driver then begins a new attempt | Atomic owner token, new claim generation, lease, expected row version and candidate OID |
+| Driver fold/gate progress | `folding` | `verifying`, `deferred`, `gate_failed`, `gate_error`, `ready`, `landed`, `agent_running`, `agent_blocked`, or `needs_human` | Current owner token/generation, expected status/version and candidate OID |
 | Driver gate completion | `verifying` | `ready`, `landed`, `deferred`, `gate_failed`, `gate_error`, `agent_running`, `agent_blocked`, or `needs_human` | Current owner token/generation, expected status/version and candidate OID; result OID for `ready`/`landed` |
 | Driver agent completion | `agent_running` | `folding`, `deferred`, `gate_failed`, `gate_error`, `agent_blocked`, or `needs_human` | Current owner token/generation, expected status/version and candidate OID |
+| Expired claim recovery | `folding` or `verifying` | Same status; new owner and generation | Expired lease, exact source status/version and candidate OID; recovery does not itself advance the status |
+| Expired landed-claim cleanup | `landed` with expired claim | Same status; claim released | Exact expired claim identity; generation remains monotonic |
 | Retry | `deferred`, `gate_failed`, `gate_error`, `agent_blocked`, or `needs_human` | `queued` | No live claim; expected status/version and candidate OID |
 | Queue-aware land | `ready` | `landed` | Exclusive land claim; expected status/version, candidate OID, ready result OID, and target-ref CAS base OID |
-| Remove | Any known unclaimed row | absent | Expected status/version; a live claim conflicts |
-| Clear | Each known unclaimed row in the repo | absent | Per-row expected status/version; claimed rows are retained and reported |
-| Raw/manual land | No queue transition | No queue status change unless an independently valid queue CAS is supplied | Clearly separate trust contract; never treated as queue approval |
+| Remove | Any known unclaimed row | absent | Expected row identity; a live claim or unknown status conflicts |
+| Clear | Each known unclaimed row in the repo | absent | Per-row expected row identity; claimed and unknown rows are retained and reported |
+| Raw/manual land | No queue approval; may record separate manual-land provenance | No `ready` transition | Clearly separate trust contract; never treated as queue approval |
 
 No operation may use a broad `status != ...` predicate. The transition table is
 the complete allowlist; an omitted source/destination pair is a conflict.
-Remove and clear never cancel a live claim. A future fenced cancellation
+Drain may directly admit a retryable held row for another attempt without an
+operator retry; this keeps the held status while acquiring the claim, then
+requires the same fenced driver transitions as any other attempt. Operator
+retry separately changes a held row to `queued`. Remove and clear never cancel
+a live claim and never delete an unknown status. A future fenced cancellation
 protocol would need its own operation, owner proof, and audit record.
 
 ## Version and ownership fences
 
-The row version is a monotonic generation stored with the queue row and
-incremented for every successful queue mutation. Timestamps remain descriptive
-metadata and are not concurrency tokens. Driver transitions compare both the
-row version and the claim owner/generation; claim ownership alone is not enough
+The row version is a monotonic identity stored independently of the queue row
+and incremented for every successful mutation, including deletion/re-enqueue.
+Timestamps remain descriptive metadata and are not concurrency tokens. Driver
+transitions compare both the row version and the claim owner/generation; claim ownership alone is not enough
 to authorize a write after another transition by the same owner. Candidate OID
 is checked whenever the operation's result depends on a source commit. Ready
 land also checks the stored result OID and the live candidate before starting

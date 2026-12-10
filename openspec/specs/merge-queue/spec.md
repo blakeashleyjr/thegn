@@ -860,10 +860,13 @@ filter/setup transformations. Tracked mtimes may change on every attempt.
 
 ### Requirement: One operator transition table for retry, remove and clear
 
-Merge-queue operators SHALL follow one transition table: claimed rows refuse
-every operator operation; retry re-queues only held statuses; remove and clear
-delete any unclaimed row. Clear SHALL remove every unclaimed row in the repo and
-report each claimed row it keeps.
+Merge-queue operators SHALL follow the authoritative transition matrix:
+claimed rows refuse every operator operation; retry re-queues only held
+statuses; remove and clear delete known unclaimed rows. Unknown rows SHALL be
+retained and reported as typed conflicts, including during clear. Clear SHALL
+remove every known unclaimed row in the repo and report each claimed or unknown
+row it keeps. Row identity SHALL remain unique across deletion and re-enqueue,
+so a stale operator request cannot act on a replacement row.
 
 #### Scenario: Retry refuses a ready row
 
@@ -877,11 +880,11 @@ report each claimed row it keeps.
 - **THEN** the operation is refused and the row, including its commit
   provenance, remains unchanged
 
-#### Scenario: Clear removes unclaimed rows and reports a claimed row
+#### Scenario: Clear removes known unclaimed rows and reports retained rows
 
 - **WHEN** a repo clear encounters one claimed row among unclaimed rows
-- **THEN** it removes every unclaimed row and retains the claimed row
-- **AND** it reports the removed count and the worktree it kept
+- **THEN** it removes every known unclaimed row and retains claimed and unknown rows
+- **AND** it reports the removed count and each retained worktree with its conflict
 
 ### Requirement: The merge queue is manageable from the panel section
 

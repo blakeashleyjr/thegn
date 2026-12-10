@@ -22,7 +22,8 @@ order; later slices must use the public typed contract from earlier slices.
 - [ ] 2.2 Implement one transactional database transition entry point that
       checks expected status/version and operation-specific claim/candidate
       fences before mutation.
-- [ ] 2.3 Acceptance tests: database matrix tests verify stale status, stale
+- [ ] 2.3 Acceptance tests: database matrix tests verify missing and unknown
+      rows, all status/operation pairs including `agent_blocked`, stale status, stale
       version, wrong owner/generation, moved candidate, and unknown status
       produce typed conflicts with no row or provenance changes.
 
@@ -34,7 +35,10 @@ order; later slices must use the public typed contract from earlier slices.
 - [ ] 3.2 Make claim acquisition and each subsequent transition advance and
       return the row version; treat a stale same-owner write as a conflict.
 - [ ] 3.3 Acceptance tests: driver tests cover each legal driver edge and show
-      a stale transition cannot overwrite a newer status or commit identity.
+      a stale same-owner transition, expired-claim recovery, or moved candidate
+      cannot overwrite a newer status or commit identity. Keep the existing
+      `expired_claim_recovery_advances_the_generation_and_fences_the_old_owner_write`
+      regression.
 
 ## 4. Operator mutation semantics
 
@@ -45,7 +49,9 @@ order; later slices must use the public typed contract from earlier slices.
       claimed rows, including active work, without an implicit cancel.
 - [ ] 4.3 Acceptance tests: exercise every status against retry/remove/clear,
       asserting legal deletion/retry outcomes, claimed-row retention, typed
-      conflict, unchanged row provenance, and audit outcome.
+      conflict, unchanged row provenance, and audit outcome. Delete and re-add
+      the same status/candidate between observation and mutation to prove stale
+      retry, remove, and clear requests cannot target the replacement row.
 
 ## 5. Queue-aware landing fence
 
@@ -54,20 +60,27 @@ order; later slices must use the public typed contract from earlier slices.
       OID, and target base before recording `landed`.
 - [ ] 5.2 Keep raw `thegn land` visibly distinct and ensure it neither creates
       queue readiness nor reports itself as queue approval.
-- [ ] 5.3 Acceptance tests: ready-land tests cover missing/non-ready rows,
-      moved candidate/result, concurrent status change, competing land, and a
-      separate raw-land invocation.
+- [ ] 5.3 Acceptance tests: extend
+      `record_ready_land_refuses_a_row_changed_after_admission` with a barrier
+      before the privileged operation. Cover changed readiness, replacement
+      claim, moved candidate/result, competing land, no losing fold/ref advance,
+      and a separate raw-land invocation.
 
 ## 6. Shared surface parity
 
-- [ ] 6.1 Update CLI, TUI, control API, MCP, and plugin mutation adapters to
-      advertise and invoke the same legal operations and serialize the same
-      typed conflict categories and fields.
+- [ ] 6.1 Update CLI, TUI, control API, MCP, and authorized plugin mutation
+      adapters to advertise and invoke the same legal operations and serialize
+      the same typed conflict categories and fields. Add retry, remove, land,
+      clear, and history control routes and the MCP `merge.clear` operation.
+      Plugin mutation authority depends on THE-158's non-forgeable daemon
+      session authority bound to canonical worktree and branch; preserve the
+      current plugin `merge.add` refusal until that dependency exists, and do
+      not mark plugin parity complete before it lands.
 - [ ] 6.2 Add a control API reader for merge-queue events using the CLI
       history's event identity fields and ordering.
 - [ ] 6.3 Acceptance tests: adapter contract tests compare operation sets,
-      retryable statuses, conflict payloads, and event JSON across surfaces;
-      assert unauthorized calls do not reach the mutation.
+      retryable statuses, conflict payloads, and event JSON across authorized
+      surfaces; assert unauthorized calls are denied before any mutation.
 
 ## 7. Auditable operator and driver outcomes
 
@@ -77,8 +90,11 @@ order; later slices must use the public typed contract from earlier slices.
       transaction as the row mutation where applicable.
 - [ ] 7.2 Expose matching history fields through CLI and control API while
       preserving bounded per-worktree retention and unknown status strings.
-- [ ] 7.3 Acceptance tests: verify success and rejection events are atomic,
-      ordered, complete, and identical through both readers.
+- [ ] 7.3 Acceptance tests: extend
+      `drain_transitions_are_recorded_in_the_audit_trail`, reverse the missing-row
+      expectation in `retry_and_remove_of_a_missing_row_record_nothing`, and
+      verify event-write rollback. Success and rejection events must be atomic,
+      ordered, complete, and identical through CLI and control readers.
 
 ## 8. Drain/operator race proof
 

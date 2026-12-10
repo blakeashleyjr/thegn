@@ -17,22 +17,10 @@ compare claim owner and generation; operations whose result depends on a
 candidate or folded result SHALL compare the corresponding commit OID. A stale
 comparison SHALL return a typed conflict and SHALL NOT change queue state or
 commit provenance. The complete legal source/destination pairs are defined by
-the transition table in this change's design document; an omitted pair is
-illegal.
-
-| Operation | Legal source | Destination/effect |
-| --- | --- | --- |
-| Enqueue new | absent | `queued` |
-| Re-enqueue | `landed` or a retryable held status | `queued` |
-| Claim | `queued` | `folding` |
-| Drive fold/gate | `folding` | `verifying`, `ready`, `landed`, `deferred`, `gate_failed`, `gate_error`, `agent_running`, `agent_blocked`, or `needs_human` |
-| Drive gate completion | `verifying` | `ready`, `landed`, `deferred`, `gate_failed`, `gate_error`, `agent_running`, `agent_blocked`, or `needs_human` |
-| Drive agent completion | `agent_running` | `folding`, `deferred`, `gate_failed`, `gate_error`, `agent_blocked`, or `needs_human` |
-| Retry | `deferred`, `gate_failed`, `gate_error`, `agent_blocked`, or `needs_human` | `queued` |
-| Queue-aware land | `ready` | `landed` |
-| Remove | Any known unclaimed status | Row absent |
-| Clear | Each known unclaimed status | Row absent; claimed rows retained and reported |
-| Raw/manual land | No queue transition | No queue readiness or approval |
+the authoritative operation matrix in this change's design document; an
+omitted pair is illegal. That matrix also defines expired-claim recovery,
+automatic held retries, candidate-moved ready re-enqueue, unknown-row handling,
+and the distinct manual-land provenance contract. Tests SHALL use that matrix.
 
 #### Scenario: Retry accepts an explicitly retryable held row
 
