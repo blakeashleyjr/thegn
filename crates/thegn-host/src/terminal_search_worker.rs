@@ -60,9 +60,7 @@ impl SourceSnapshot {
     /// True when this snapshot still describes `history` exactly. The rendered
     /// screen snapshot can rewrite text without changing its line count.
     fn matches(&self, id: u32, label: &str, history: &HistoryBuffer) -> bool {
-        self.id == id
-            && self.label == label
-            && self.history.iter().eq(history.iter())
+        self.id == id && self.label == label && self.history.iter().eq(history.iter())
     }
 }
 

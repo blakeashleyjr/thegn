@@ -1398,7 +1398,9 @@ pub(crate) fn open_preflight(
     }
     if let Some(track_issue) = track {
         if issue.is_some() {
-            return Err(crate::public_refusal("--track is only available without --issue"));
+            return Err(crate::public_refusal(
+                "--track is only available without --issue",
+            ));
         }
         let Some(worktree) = worktree else {
             return Err(crate::public_refusal("--track requires --worktree"));
@@ -1420,7 +1422,7 @@ pub(crate) fn open_preflight(
     } else if headless && prompt.trim().is_empty() {
         return Err(crate::public_refusal(
             "--headless with an empty prompt would launch an agent that blocks \
-             on stdin — give --prompt or drop --headless"
+             on stdin — give --prompt or drop --headless",
         ));
     }
     Ok(())

@@ -400,9 +400,19 @@ mod tests {
         let source_refs = [(sources[0].0, sources[0].1.as_str(), history)];
         let mut engine = thegn_core::search::SearchEngine::new(SearchScope::Pane(1), 20);
         engine.set_query("git", &source_refs);
-        assert!(engine.matches().iter().any(|item| item.line.contains("git")));
+        assert!(
+            engine
+                .matches()
+                .iter()
+                .any(|item| item.line.contains("git"))
+        );
         engine.set_query("ssh", &source_refs);
-        assert!(!engine.matches().iter().any(|item| item.line.contains("ssh")));
+        assert!(
+            !engine
+                .matches()
+                .iter()
+                .any(|item| item.line.contains("ssh"))
+        );
     }
 
     #[test]

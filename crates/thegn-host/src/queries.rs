@@ -636,7 +636,10 @@ mod tests {
     fn hostile_pane_output_corpus_is_filtered_and_bounded() {
         let mut clipboard = super::clipboard::Clipboard::default();
         clipboard.feed(b"\x1b]52;c;U0VDUkVU\x07", false);
-        assert!(!clipboard.has_pending(), "pane writes are denied by default");
+        assert!(
+            !clipboard.has_pending(),
+            "pane writes are denied by default"
+        );
 
         let colors = PaneColors {
             fg: (237, 240, 248),

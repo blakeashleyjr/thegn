@@ -1298,7 +1298,10 @@ mod user_error_tests {
     #[test]
     fn missing_open_worktree_keeps_its_typed_safe_cli_wording() {
         let error = crate::cmd::session::missing_open_worktree_error();
-        assert_eq!(user_error_message(&error), "session open requires --worktree");
+        assert_eq!(
+            user_error_message(&error),
+            "session open requires --worktree"
+        );
     }
 
     #[test]
@@ -1708,7 +1711,10 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
     if let Some((verb, feat)) = experimental_command(&command)
         && !feat.allowed_in(channel)
     {
-        return Err(crate::public_refusal(stable_refusal_message(verb, feat.id())));
+        return Err(crate::public_refusal(stable_refusal_message(
+            verb,
+            feat.id(),
+        )));
     }
     // Tidy owns its own no-init DB admission: preview must not enter configured
     // startup (which opens and prunes the writable state store) before choosing

@@ -4863,15 +4863,11 @@ impl ControlApi for DaemonService {
                     })?;
                     let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
                     require_live_plugin_issue(&router, id)?;
-                    let detail = router.get_issue(id).await.map_err(|e| {
-                        match e {
-                            thegn_svc::issue::IssueError::NotConfigured => {
-                                unavailable_plugin_issue(id)
-                            }
-                            error => ControlError::Internal(anyhow::anyhow!(
-                                "worktrees.create {id}: {error}"
-                            )),
-                        }
+                    let detail = router.get_issue(id).await.map_err(|e| match e {
+                        thegn_svc::issue::IssueError::NotConfigured => unavailable_plugin_issue(id),
+                        error => ControlError::Internal(anyhow::anyhow!(
+                            "worktrees.create {id}: {error}"
+                        )),
                     })?;
                     thegn_core::issue::issue_branch_seed(
                         detail.issue.branch_hint.as_deref(),

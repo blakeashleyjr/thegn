@@ -175,9 +175,7 @@ mod tests {
             "index must link to Sprites help"
         );
         assert!(
-            backlinks
-                .iter()
-                .any(|page| page.as_str() == "environments"),
+            backlinks.iter().any(|page| page.as_str() == "environments"),
             "environments must link to Sprites help"
         );
     }

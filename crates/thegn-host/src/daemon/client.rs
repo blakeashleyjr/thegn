@@ -488,7 +488,7 @@ fn reap_spawned_daemon(mut child: std::process::Child) {
 fn no_daemon_error() -> anyhow::Error {
     crate::public_refusal(
         "no thegn pane daemon is running — start one with `thegn serve`, \
-         or enable `[daemon]` in config so the compositor keeps one warm"
+         or enable `[daemon]` in config so the compositor keeps one warm",
     )
 }
 
