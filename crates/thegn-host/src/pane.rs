@@ -1157,6 +1157,40 @@ enum SessionEnd {
     PaneGone,
 }
 
+/// A roster lookup is owned by the relay lifetime; dropping the relay cancels
+/// its outstanding request instead of leaving a detached task behind.
+struct RelayPidLookup(Option<tokio::task::JoinHandle<()>>);
+
+impl RelayPidLookup {
+    fn abort(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for RelayPidLookup {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+fn publish_pid_for_session(
+    session_cell: &Mutex<Option<String>>,
+    pid_cell: &std::sync::atomic::AtomicU32,
+    session: &str,
+    pid: u32,
+) -> bool {
+    let Ok(current) = session_cell.lock() else {
+        return false;
+    };
+    if current.as_deref() != Some(session) {
+        return false;
+    }
+    pid_cell.store(pid, std::sync::atomic::Ordering::Relaxed);
+    true
+}
+
 /// Max consecutive reconnects that make no progress before giving up. Sized for
 /// the remote resume-on-return path: a suspend-idle sandbox (e.g. a parked
 /// machine0 VM) can need several reattach/reopen rounds — each gated on the VM
@@ -1347,6 +1381,8 @@ async fn relay_exec_owned(
     let mut dead = 0u32;
     let mut pending_control = None;
     let mut current_size = (cols, rows);
+    let mut pid_lookup_session: Option<String> = None;
+    let mut pid_lookup = RelayPidLookup(None);
     loop {
         // Resolve the (re)connected session's local child pid in the
         // background. The daemon open reply carries the PID for fresh sessions;
@@ -1355,25 +1391,29 @@ async fn relay_exec_owned(
         // (Bound before the spawn: the watch's borrow guard is !Send.)
         let sid_now = session.session_id.borrow().clone();
         if let Some(sid) = sid_now {
+            if pid_lookup_session.as_deref() != Some(sid.as_str()) {
+                pid_lookup.abort();
+                pid_lookup_session = Some(sid.clone());
+            }
             if let Ok(mut cell) = session_cell.lock() {
                 if cell.as_deref() != Some(sid.as_str()) {
                     pid_cell.store(0, std::sync::atomic::Ordering::Relaxed);
                 }
                 *cell = Some(sid.clone());
             }
-            let source = Arc::clone(&source);
-            let pid_cell = Arc::clone(&pid_cell);
-            let session_cell = Arc::clone(&session_cell);
-            tokio::spawn(async move {
-                if let Some(pid) = source.session_pid(&sid).await
-                    && session_cell
-                        .lock()
-                        .ok()
-                        .is_some_and(|cell| cell.as_deref() == Some(sid.as_str()))
-                {
-                    pid_cell.store(pid, std::sync::atomic::Ordering::Relaxed);
-                }
-            });
+            if let Some(pid) = source.cached_session_pid(&sid) {
+                pid_cell.store(pid, std::sync::atomic::Ordering::Relaxed);
+            } else if pid_lookup.0.is_none() {
+                let source = Arc::clone(&source);
+                let pid_cell = Arc::clone(&pid_cell);
+                let session_cell = Arc::clone(&session_cell);
+                let lookup_sid = sid.clone();
+                pid_lookup.0 = Some(tokio::spawn(async move {
+                    if let Some(pid) = source.session_pid(&lookup_sid).await {
+                        publish_pid_for_session(&session_cell, &pid_cell, &lookup_sid, pid);
+                    }
+                }));
+            }
         }
         match relay_session_pending(
             id,
@@ -3169,6 +3209,37 @@ mod tests {
             pane.provider_session().map(|ps| ps.session),
             Some("live-sid".into()),
             "attach sid must be visible synchronously at spawn (no relay window)"
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_old_pid_lookup_cannot_replace_relay_session_pid() {
+        let session_cell = Arc::new(Mutex::new(Some("old-session".to_string())));
+        let pid_cell = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let lookup_started = Arc::new(tokio::sync::Notify::new());
+        let release_lookup = Arc::new(tokio::sync::Notify::new());
+        let task = {
+            let session_cell = session_cell.clone();
+            let pid_cell = pid_cell.clone();
+            let lookup_started = lookup_started.clone();
+            let release_lookup = release_lookup.clone();
+            tokio::spawn(async move {
+                lookup_started.notify_one();
+                release_lookup.notified().await;
+                publish_pid_for_session(&session_cell, &pid_cell, "old-session", 314);
+            })
+        };
+
+        lookup_started.notified().await;
+        *session_cell.lock().unwrap() = Some("replacement-session".to_string());
+        pid_cell.store(2718, std::sync::atomic::Ordering::Relaxed);
+        release_lookup.notify_one();
+        task.await.unwrap();
+
+        assert_eq!(
+            pid_cell.load(std::sync::atomic::Ordering::Relaxed),
+            2718,
+            "a late lookup for the old relay must not overwrite the replacement PID"
         );
     }
 

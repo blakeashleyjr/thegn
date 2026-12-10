@@ -118,9 +118,14 @@ delayed session listing cannot hold pane output.
 - **WHEN** session state is persisted while daemon-backed panes are running
 - **THEN** their cwd, foreground command, and scrollback tail are captured just like in-process panes
 
+#### Scenario: Fresh open reply PID is available before output
+
+- **WHEN** a daemon-backed pane freshly opens and the open reply includes its child PID
+- **THEN** the pane publishes that PID before forwarding output and does not request the session roster
+
 #### Scenario: Delayed PID lookup does not hold pane output
 
-- **WHEN** a daemon-backed pane opens or reattaches while its session-list PID lookup is delayed
+- **WHEN** a daemon-backed pane reattaches, or freshly opens without a PID in its reply, while its session-list PID lookup is delayed
 - **THEN** the pane forwards available output immediately and publishes the PID when the lookup completes
 
 ### Requirement: Attach streams begin with a protocol greeting
