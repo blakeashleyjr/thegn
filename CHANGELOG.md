@@ -7,13 +7,15 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.1.0-alpha.158] — 2026-12-09
+## [0.1.0-alpha.158] — 2026-12-10
 
 Panes start reliably again after a reboot, the Lead no longer needs `pasta` and runs on macOS, every dependency is on its newest release, and a large new test sweep.
 
 ### Added
 
 - The Lead runs on macOS under Seatbelt (`sandbox-exec`), with no extra install. It can reach only thegn's egress proxy and control port, and it can use the login keychain for agent sign-in.
+- Help pages for stable remote offload and for Sprites environments.
+- Pipeline verdicts have a validated structured format (`thegn.verdict/v1`), bound to the reviewed commit.
 
 ### Changed
 
@@ -31,6 +33,11 @@ Panes start reliably again after a reboot, the Lead no longer needs `pasta` and 
 - Closing a tab no longer moves another tab to the end of the strip.
 - A separate agent tab is no longer missing from the tab strip.
 - `issues.get` and `issues.list` return an issue's Linear blockers.
+- Terminal search matches the text as rendered, so overwritten output no longer produces false hits.
+- Every help page is reachable from the index, and links between help pages can be followed.
+- Plugin issue providers are routed correctly in the daemon, scoped to their repositories, with plugin account names kept intact.
+- Image previews only read files from the authorized worktree, never an enclosing repository.
+- The CLI reference matches the commands thegn actually has.
 
 ## [0.1.0-alpha.157] — 2026-12-07
 
