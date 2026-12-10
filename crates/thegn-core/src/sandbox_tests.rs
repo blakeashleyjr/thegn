@@ -1110,21 +1110,10 @@ fn owner_verdict_classifies_worktree_labels() {
 }
 
 #[test]
-fn owner_label_probe_reads_only_the_worktree_label() {
-    let spec = spec(Backend::Docker);
-    let argv = owner_label_probe_argv(&spec);
-    let mut expected = oci_prefix(&spec);
-    expected.extend([
-        "container".into(),
-        "inspect".into(),
-        "--format".into(),
-        "{{index .Config.Labels \"thegn.worktree\"}}".into(),
-        spec.name.clone(),
-    ]);
-    assert_eq!(
-        argv, expected,
-        "the runtime must receive a Go template action"
-    );
+fn container_inspect_includes_owner_and_image_identity() {
+    let fmt = container_inspect_format();
+    assert!(fmt.contains("thegn-owner:{{index .Config.Labels \"thegn.worktree\"}}"));
+    assert!(fmt.contains("thegn-image:{{.Image}}"));
 }
 
 #[test]
@@ -5563,6 +5552,32 @@ fn split_image_line_keeps_judge_inspect_input_unchanged() {
         judge_inspect(&inspect, &required, false, false, "new-fp"),
         (true, true)
     );
+}
+
+#[test]
+fn split_inspect_metadata_keeps_owner_out_of_mount_evidence() {
+    let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let stdout = format!(
+        "RUNNING\n0\nfp\n/wt\nthegn-owner:owner-value\nthegn-image:sha256:{id}\n"
+    );
+    let (inspect, image, owner) = split_inspect_metadata(&stdout);
+    assert_eq!(inspect, "RUNNING\n0\nfp\n/wt\n");
+    assert_eq!(image.as_deref(), Some(format!("sha256:{id}").as_str()));
+    assert_eq!(owner.as_deref(), Some("owner-value"));
+
+    let required: std::collections::HashSet<&str> = ["/wt"].into_iter().collect();
+    assert_eq!(
+        judge_inspect(&inspect, &required, false, false, "fp"),
+        (true, true)
+    );
+}
+
+#[test]
+fn image_prefetch_skips_only_when_live_image_identity_is_verified() {
+    assert!(!image_prefetch_needed(true, true, true));
+    assert!(image_prefetch_needed(true, false, true));
+    assert!(image_prefetch_needed(false, false, true));
+    assert!(image_prefetch_needed(true, true, false));
 }
 
 /// Observed on macOS (Docker 29.5.2 via colima): `docker container inspect

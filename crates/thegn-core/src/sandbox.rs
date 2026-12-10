@@ -3526,7 +3526,7 @@ pub fn health_check(spec: &SandboxSpec) -> bool {
     // Judge the same resolved view that ensure used to create the container.
     launchable(spec)
         .map(|view| {
-            let (running, reusable) = container_status(&view);
+            let (running, reusable, _) = container_status(&view);
             running && reusable
         })
         .unwrap_or(false)
@@ -3709,21 +3709,6 @@ pub(crate) enum OwnerVerdict {
     Unknown,
 }
 
-pub(crate) fn owner_label_probe_argv(spec: &SandboxSpec) -> Vec<String> {
-    let mut argv = oci_prefix(spec);
-    argv.extend([
-        "container".into(),
-        "inspect".into(),
-        "--format".into(),
-        format!(
-            "{{{{index .Config.Labels \"{}\"}}}}",
-            crate::sandbox_manage::WORKTREE_LABEL_KEY
-        ),
-        spec.name.clone(),
-    ]);
-    argv
-}
-
 pub(crate) fn owner_verdict(probe: Option<(bool, String)>, expected: &str) -> OwnerVerdict {
     let Some((true, stdout)) = probe else {
         return OwnerVerdict::Unknown;
@@ -3736,22 +3721,6 @@ pub(crate) fn owner_verdict(probe: Option<(bool, String)>, expected: &str) -> Ow
     } else {
         OwnerVerdict::Foreign(value.to_owned())
     }
-}
-
-fn container_owner(spec: &SandboxSpec) -> OwnerVerdict {
-    if spec.backend == Backend::Apple {
-        return OwnerVerdict::Legacy;
-    }
-    let argv = owner_label_probe_argv(spec);
-    let probe = if spec.placement.is_local() {
-        output_with_timeout(&argv, PROBE_TIMEOUT)
-    } else {
-        output_control_owned(spec, &argv, PROBE_TIMEOUT)
-    };
-    owner_verdict(
-        probe,
-        &crate::sandbox_manage::worktree_label_value(spec.worktree.as_os_str().as_encoded_bytes()),
-    )
 }
 
 pub(crate) fn foreign_owner_refusal(
@@ -3776,12 +3745,16 @@ pub(crate) fn foreign_owner_refusal(
     Some(refusal(spec, RefusalClass::ContainerOwner, None, message))
 }
 
-/// Return `(running, reusable)` after checking the policy label, mounts, and
-/// the runtime image id against the current local image id. Docker reports
-/// both ids as `sha256:<64 hex>`; Podman reports both as bare 64-hex ids.
-/// Apple retains its mount-only check because its CLI has no verified Go
-/// templates or image-id probe (THE-513 residual).
-fn container_status(spec: &SandboxSpec) -> (bool, bool) {
+/// Return `(running, reusable, owner)` after checking policy, mounts, and image
+/// identity. The owner label shares the container inspection on Docker and
+/// Podman. Docker reports image ids as `sha256:<64 hex>`; Podman reports bare
+/// 64-hex ids. Apple retains its mount-only check because its CLI has no verified
+/// Go templates or image-id probe (THE-513 residual).
+fn container_inspect_format() -> &'static str {
+    "{{if .State.Running}}RUNNING{{end}}\n{{index .Config.Labels \"thegn.seal_home\"}}\n{{index .Config.Labels \"thegn.policy\"}}\n{{range .Mounts}}{{if eq .Type \"bind\"}}{{.Source}}\n{{end}}{{end}}thegn-owner:{{index .Config.Labels \"thegn.worktree\"}}\nthegn-image:{{.Image}}\n"
+}
+
+fn container_status(spec: &SandboxSpec) -> (bool, bool, OwnerVerdict) {
     let sealed = spec.seal_home.is_some();
     let nix_expected = emits_nix_bind(spec);
     let expected_fp = expected_policy(spec);
@@ -3795,7 +3768,7 @@ fn container_status(spec: &SandboxSpec) -> (bool, bool) {
     // Emit "RUNNING" if actually running (not "created"/"exited"), then one
     // bind-mount source per line. A container in "created" state passes inspect
     // but cannot accept exec sessions — we must not treat it as healthy.
-    let fmt = "{{if .State.Running}}RUNNING{{end}}\n{{index .Config.Labels \"thegn.seal_home\"}}\n{{index .Config.Labels \"thegn.policy\"}}\n{{range .Mounts}}{{if eq .Type \"bind\"}}{{.Source}}\n{{end}}{{end}}thegn-image:{{.Image}}\n";
+    let fmt = container_inspect_format();
     let mut argv = oci_prefix(spec);
     // For remote worktrees the transport wraps the argv; for local we call
     // podman/docker directly. run_control_t_owned gives us the timeout but
@@ -3807,14 +3780,16 @@ fn container_status(spec: &SandboxSpec) -> (bool, bool) {
         if spec.backend == Backend::Apple {
             argv.extend(["inspect".into(), spec.name.clone()]);
             let Some((ok, stdout)) = output_with_timeout(&argv, PROBE_TIMEOUT) else {
-                return (false, false); // timed out
+                return (false, false, OwnerVerdict::Unknown); // timed out
             };
             if !ok && stdout.is_empty() {
-                return (false, false); // container doesn't exist
+                return (false, false, OwnerVerdict::Unknown); // container doesn't exist
             }
             let req: Vec<&str> = required.iter().copied().collect();
             // Apple has no verified policy label; mount-only reuse is a THE-513 residual.
-            return parse_apple_inspect_sealed(&stdout, &req, sealed, nix_expected);
+            let (running, reusable) =
+                parse_apple_inspect_sealed(&stdout, &req, sealed, nix_expected);
+            return (running, reusable, OwnerVerdict::Legacy);
         }
         argv.extend([
             "container".into(),
@@ -3825,13 +3800,23 @@ fn container_status(spec: &SandboxSpec) -> (bool, bool) {
         ]);
         let (ok, stdout) = match output_with_timeout(&argv, PROBE_TIMEOUT) {
             Some(r) => r,
-            None => return (false, false), // timed out
+            None => return (false, false, OwnerVerdict::Unknown), // timed out
         };
         if !ok && stdout.is_empty() {
-            return (false, false); // container doesn't exist
+            return (false, false, OwnerVerdict::Unknown); // container doesn't exist
         }
         // First line must be "RUNNING" — "CREATED" / "EXITED" / missing → not usable.
-        let (inspect_stdout, container_image) = split_image_line(&stdout);
+        let (inspect_stdout, container_image, owner_label) = split_inspect_metadata(&stdout);
+        let owner = owner_verdict(
+            if ok {
+                owner_label.map(|label| (true, label))
+            } else {
+                None
+            },
+            &crate::sandbox_manage::worktree_label_value(
+                spec.worktree.as_os_str().as_encoded_bytes(),
+            ),
+        );
         let verdict = judge_inspect(
             &inspect_stdout,
             &required,
@@ -3840,15 +3825,16 @@ fn container_status(spec: &SandboxSpec) -> (bool, bool) {
             &expected_fp,
         );
         if verdict != (true, true) {
-            return verdict;
+            return (verdict.0, verdict.1, owner);
         }
         let image_argv = image_id_argv(spec);
         match output_with_timeout(&image_argv, PROBE_TIMEOUT) {
             Some((true, expected_image)) => (
                 true,
                 image_reusable(container_image.as_deref(), Some(expected_image.as_str())),
+                owner,
             ),
-            Some((false, _)) | None => (true, false),
+            Some((false, _)) | None => (true, false, owner),
         }
     } else {
         // Remote: run the same inspect command over SSH to verify mounts.
@@ -3860,10 +3846,23 @@ fn container_status(spec: &SandboxSpec) -> (bool, bool) {
             fmt.to_string(),
             spec.name.clone(),
         ]);
-        let Some((_, stdout)) = output_control_owned(spec, &remote_argv, PROBE_TIMEOUT) else {
-            return (false, false);
+        let Some((ok, stdout)) = output_control_owned(spec, &remote_argv, PROBE_TIMEOUT) else {
+            return (false, false, OwnerVerdict::Unknown);
         };
-        let (inspect_stdout, container_image) = split_image_line(&stdout);
+        if !ok && stdout.is_empty() {
+            return (false, false, OwnerVerdict::Unknown);
+        }
+        let (inspect_stdout, container_image, owner_label) = split_inspect_metadata(&stdout);
+        let owner = owner_verdict(
+            if ok {
+                owner_label.map(|label| (true, label))
+            } else {
+                None
+            },
+            &crate::sandbox_manage::worktree_label_value(
+                spec.worktree.as_os_str().as_encoded_bytes(),
+            ),
+        );
         let verdict = judge_inspect(
             &inspect_stdout,
             &required,
@@ -3872,15 +3871,16 @@ fn container_status(spec: &SandboxSpec) -> (bool, bool) {
             &expected_fp,
         );
         if verdict != (true, true) {
-            return verdict;
+            return (verdict.0, verdict.1, owner);
         }
         let image_argv = image_id_argv(spec);
         match output_control_owned(spec, &image_argv, PROBE_TIMEOUT) {
             Some((true, expected_image)) => (
                 true,
                 image_reusable(container_image.as_deref(), Some(expected_image.as_str())),
+                owner,
             ),
-            Some((false, _)) | None => (true, false),
+            Some((false, _)) | None => (true, false, owner),
         }
     }
 }
@@ -3943,6 +3943,29 @@ fn split_image_line(stdout: &str) -> (String, Option<String>) {
     )
 }
 
+/// Strip inspection metadata added after the mount list before judging it.
+fn split_inspect_metadata(stdout: &str) -> (String, Option<String>, Option<String>) {
+    let (without_image, image) = split_image_line(stdout);
+    let without_final_newline = without_image.trim_end_matches(['\n', '\r']);
+    let Some((rest, final_line)) = without_final_newline.rsplit_once('\n') else {
+        return (without_image, image, None);
+    };
+    let Some(owner) = final_line.strip_prefix("thegn-owner:") else {
+        return (without_image, image, None);
+    };
+    (
+        format!("{rest}\n"),
+        image,
+        Some(owner.trim_end_matches('\r').to_string()),
+    )
+}
+
+/// Whether a separate image-prefetch probe is needed after inspecting a
+/// running container. The Apple backend has no verified image-id evidence.
+fn image_prefetch_needed(running: bool, reusable: bool, image_identity_verified: bool) -> bool {
+    !(running && reusable && image_identity_verified)
+}
+
 /// Ensure any persistent state exists (OCI: a keep-alive container we `exec`
 /// into). No-op for host-toolchain backends and `none`.
 pub fn ensure(spec: &SandboxSpec) -> anyhow::Result<()> {
@@ -3983,7 +4006,7 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
     ) -> Result<bool, anyhow::Error> {
         use crate::progress::{SandboxPhase, emit};
 
-        let (running, reusable) = container_status(spec);
+        let (running, reusable, _) = container_status(spec);
         match crate::sandbox_mountcheck::post_create_verdict(
             running,
             reusable,
@@ -4012,31 +4035,33 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
         }
     }
 
-    // A local Dockerfile build (devcontainer `build`) produces a tag no registry
-    // has — skip the pull-prefetch; it's built below, right before create.
-    if spec.build.is_none() {
-        crate::sandbox_prefetch::prefetch_image(spec)?;
-    }
-
     let rt = spec.backend.binary();
 
-    // Single inspect call: are we running, and do policy and mounts match?
-    let (running, mounts_ok) = container_status(spec);
+    // One container inspect checks liveness, policy, mounts, and worktree owner.
+    // Its image id is compared with the requested image's id for drift checking.
+    let (running, mounts_ok, owner) = container_status(spec);
     if running {
-        // A matching mount/policy probe does not establish which worktree owns
-        // this name. Require the exact path label before either reusing or
-        // replacing a live container; legacy and unreadable containers are
-        // retained for explicit migration. Apple's runtime cannot emit or
-        // inspect these labels, so its existing mount-only path remains a
-        // known THE-513 gap.
+        // Legacy and unreadable containers are retained for explicit migration.
+        // Apple's runtime cannot emit or inspect these labels, so its existing
+        // mount-only path remains a known THE-513 gap.
         if spec.backend != Backend::Apple
-            && let Some(error) = foreign_owner_refusal(spec, &container_owner(spec))
+            && let Some(error) = foreign_owner_refusal(spec, &owner)
         {
             return Err(anyhow::Error::new(error));
         }
         if mounts_ok {
             return Ok(()); // already running with the correct mounts
         }
+    }
+    // A matching, owned container has already established that the requested
+    // image exists and has the same immutable id, so a separate existence probe
+    // is redundant. Apple has no image-id probe and keeps the prefetch path.
+    if image_prefetch_needed(running, mounts_ok, spec.backend != Backend::Apple)
+        && spec.build.is_none()
+    {
+        crate::sandbox_prefetch::prefetch_image(spec)?;
+    }
+    if running {
         // Stale policy or mounts — force-remove and fall through to recreate.
         msg::warn(&format!(
             "sandbox: container '{}' policy, image or mounts changed (config changed); recreating",
