@@ -212,7 +212,12 @@ generation.
 `thegn dispatch lease acquire --name <issue-id>` derives a repository-scoped
 canonical lease name and prints it with the lease generation,
 including as `generation` in `--json`. Each new acquisition gets a higher
-generation; a live same-owner reacquire returns the current generation.
+generation; a live same-owner reacquire returns the current generation. An
+unqualified id requires a unique provider and account in the roster; qualify
+the issue before its first roster row exists or when aliases are ambiguous.
+Linked worktrees share repository authority and distinct repositories do not.
+During upgrade, acquisition fails closed while a live legacy-key lease remains;
+existing dispatch rows retain their prior lease binding.
 
 Progress notes are limited to 2,000 notes and 2 MiB of text per dispatch row.
 Further `thegn dispatch note` requests are refused with a pointer to

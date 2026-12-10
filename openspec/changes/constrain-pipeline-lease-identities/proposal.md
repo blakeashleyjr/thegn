@@ -7,5 +7,8 @@ quarantine table during migration. Construct lease names from canonical
 repository authority and issue or run scope so equivalent identities share one
 claim.
 
-This change covers persisted identity validity and canonical scope construction.
-A hard cap on live unique names remains separate work.
+The change also fails closed while a live pre-canonical lease key remains, so
+an upgrade cannot grant a second canonical claim alongside a legacy claim.
+Alias resolution requires one provider and account; absent or ambiguous roster
+evidence requires a qualified issue id. A hard table row cap and generation
+fencing for renew/release remain tracked acceptance work.

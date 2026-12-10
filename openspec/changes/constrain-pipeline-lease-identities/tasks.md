@@ -1,4 +1,13 @@
 - [x] Add an idempotent schema migration that quarantines invalid legacy rows.
 - [x] Enforce non-empty, 128-byte, printable non-whitespace ASCII identities in SQLite.
 - [x] Verify migrated schema on current-version opens and test legacy quarantine and write rejection.
-- [ ] Run `cargo check`, Clippy, and the targeted migration test through the Mac build bridge.
+- [x] Resolve issue aliases against roster evidence; reject absent-provider and ambiguous provider/account scopes.
+- [x] Fail closed on canonical acquisition while a live legacy key remains.
+- [ ] Add a command-path regression for alias contention, linked worktrees, distinct repositories, ambiguous scopes, and the returned JSON key.
+- [ ] Enforce a canonical repository/scope identity in every core acquisition and Lead proof path; add direct DB and control regressions for raw and mismatched proofs.
+- [x] Test the fail-closed legacy upgrade path with a live bound row and expiry takeover; legacy keys and bindings remain unmigrated.
+- [ ] Fence renewal and release with recorded generation; expose named lifecycle outcomes and test stale same-owner operations and CLI `show` replacement.
+- [ ] Sample time after the write lock and enforce bounded unsigned TTLs, bounded cleanup, and a hard total row/byte cap; test delayed writes, capacity, and live-row preservation.
+- [x] Bound oversized issue/run diagnostics and avoid per-byte digest formatting allocations.
+- [x] Update help and embedded skill contract for scope, repository authority, upgrade behavior, and lifecycle fencing status.
+- [ ] Run `cargo check`, Clippy, and the targeted migration test through the Mac build bridge (central verification; not run in this lane).

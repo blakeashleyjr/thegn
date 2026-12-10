@@ -1354,11 +1354,13 @@ fn claim(
 fn lease(action: &str, owner: Option<&str>, ttl: i64, name: &str, json: bool) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let repository = thegn_core::repo::repository_id(&cwd)?;
+    let db = Db::open()?;
+    let existing = db.pipeline_issue_spellings()?;
+    let issue = thegn_core::pipeline_identity::pipeline_lease_issue_id(name, &existing)?;
     let name = thegn_core::pipeline_identity::canonical_pipeline_lease_name(
         repository,
-        thegn_core::pipeline_identity::PipelineLeaseScope::Issue(name),
+        thegn_core::pipeline_identity::PipelineLeaseScope::Issue(&issue),
     )?;
-    let db = Db::open()?;
     match action {
         "show" => {
             let row = db.pipeline_lease_row(&name)?;

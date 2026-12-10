@@ -991,12 +991,17 @@ Pass the positive generation printed by `thegn dispatch lease acquire`; a stale
 generation is refused before anything is written.
 
 For `dispatch lease acquire`, `renew`, `release` and `show`, `--name` takes an
-issue id. The command derives the persisted name from the current repository's
-canonical Git common-directory identity and canonical issue id, so repository
-aliases and equivalent issue spellings address one lease. Acquire JSON includes
-that canonical lease name; use it with `--lease` on Lead mutations. Renew,
-release and show take the issue id again. TTL is bounded to 5..86400 seconds;
-renew the lease before expiry.
+issue id, not the generated lease key. The command derives the persisted name
+from the current repository's canonical Git common-directory identity and
+canonical issue id. Linked worktrees share that authority and distinct
+repositories do not. Provider and ASCII issue-key casing resolve to one name.
+An unqualified issue id needs one provider and account in the roster; before
+the first roster row exists, qualify the provider. Ambiguous provider or
+account scopes are refused. Acquire JSON includes the generated canonical
+lease name; use it with `--lease` on Lead mutations. TTL is bounded to
+5..86400 seconds; renew the lease before expiry. During upgrade, canonical
+acquisition fails closed while any live legacy-key lease remains; old dispatch
+bindings stay attached to their legacy key.
 
 The `[pipeline.transport_retry]` budget is stored on each dispatch row and
 counted once per run. It survives daemon restarts without exceeding the
