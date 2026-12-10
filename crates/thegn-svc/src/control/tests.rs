@@ -1026,6 +1026,7 @@ async fn control_oversized_body_413() {
     assert!(r.api.calls().is_empty());
 }
 
+#[cfg(feature = "control-grpc")]
 #[tokio::test]
 async fn control_unknown_route_404() {
     let r = rig(false);
@@ -1047,6 +1048,7 @@ async fn control_unknown_route_404() {
     );
 }
 
+#[cfg(feature = "control-grpc")]
 #[tokio::test]
 async fn assembled_control_router_keeps_tonic_fallback() {
     let r = rig(false);
