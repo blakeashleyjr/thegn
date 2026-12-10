@@ -111,10 +111,69 @@ const MAX_WORKTREE_ADMIN_ENTRIES: usize = 4096;
 /// Bound `.git`, `commondir`, and linked-worktree `gitdir` pointer files.
 const MAX_GIT_POINTER_BYTES: u64 = 4096;
 
-/// Owns all files visible to one renderer process. The tempdir is private and
-/// removed when the renderer has returned and this value is dropped.
+/// Owns all files visible to one renderer process. A random child directory is
+/// created atomically with owner-only permissions and removed after the job.
 struct RenderStage {
-    dir: tempfile::TempDir,
+    _dir: tempfile::TempDir,
+    stage: PathBuf,
+    identity: StageIdentity,
+    private: thegn_core::fsperm::PrivateDir,
+}
+
+#[derive(Clone, Copy)]
+struct StageIdentity {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl StageIdentity {
+    fn read(path: &Path) -> Result<Self, String> {
+        let metadata = std::fs::symlink_metadata(path)
+            .map_err(|e| format!("preview staging failed: {e}"))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err("preview staging failed: stage is not a directory".to_string());
+        }
+        if !thegn_core::fsperm::owned_by_current_user(&metadata) {
+            return Err(
+                "preview staging failed: stage is not owned by the current user".to_string(),
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.mode() & 0o077 != 0 {
+                return Err("preview staging failed: stage is not owner-only".to_string());
+            }
+            Ok(Self {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
+        }
+    }
+
+    fn matches(self, path: &Path) -> bool {
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            metadata.dev() == self.device && metadata.ino() == self.inode
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
 }
 
 impl RenderStage {
@@ -123,15 +182,56 @@ impl RenderStage {
             .prefix("thegn-preview-")
             .tempdir()
             .map_err(|e| format!("preview staging failed: {e}"))?;
-        std::fs::create_dir(dir.path().join("home"))
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random)
+            .map_err(|e| format!("preview staging failed: random name: {e}"))?;
+        let name = random
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let stage = dir.path().join(format!("stage-{name}"));
+        thegn_core::fsperm::create_owner_only_dir_exclusive(&stage)
             .map_err(|e| format!("preview staging failed: {e}"))?;
-        std::fs::create_dir(dir.path().join("tmp"))
+        let identity = StageIdentity::read(&stage)?;
+        let private = thegn_core::fsperm::open_private_dir(&stage)
             .map_err(|e| format!("preview staging failed: {e}"))?;
-        Ok(Self { dir })
+        std::fs::create_dir(stage.join("home"))
+            .map_err(|e| format!("preview staging failed: {e}"))?;
+        std::fs::create_dir(stage.join("tmp"))
+            .map_err(|e| format!("preview staging failed: {e}"))?;
+        Ok(Self {
+            _dir: dir,
+            stage,
+            identity,
+            private,
+        })
     }
 
     fn path(&self) -> &Path {
-        self.dir.path()
+        &self.stage
+    }
+
+    fn verify(&self) -> Result<(), String> {
+        if self.identity.matches(&self.stage) {
+            Ok(())
+        } else {
+            Err("preview staging failed: stage directory identity changed".to_string())
+        }
+    }
+}
+
+impl Drop for RenderStage {
+    fn drop(&mut self) {
+        if !self.identity.matches(&self.stage) {
+            tracing::error!(
+                path = %self.stage.display(),
+                "preview stage identity changed; refusing path-based cleanup"
+            );
+            return;
+        }
+        if let Err(error) = std::fs::remove_dir_all(&self.stage) {
+            tracing::error!(%error, path = %self.stage.display(), "preview stage cleanup failed");
+        }
     }
 }
 
@@ -144,7 +244,8 @@ fn stage_input(
 ) -> Result<PathBuf, String> {
     use std::io::Read;
 
-    let file = open_regular_nonblocking(source)?;
+    stage.verify()?;
+    let file = open_renderer_input(source)?;
     let metadata = file.metadata().map_err(|e| format!("read failed: {e}"))?;
     if metadata.len() > cap {
         return Err(format!("file exceeds the {cap} byte preview cap"));
@@ -168,6 +269,20 @@ fn stage_input(
         ));
     }
     Ok(staged)
+}
+
+/// Open renderer input without following a workspace symlink or accepting a
+/// hardlinked inode that may also name data outside the selected entry.
+fn open_renderer_input(path: &Path) -> Result<std::fs::File, String> {
+    let file = crate::platform::open_read_nonblocking_nofollow(path)
+        .map_err(|e| format!("read failed: {e}"))?;
+    let metadata = file.metadata().map_err(|e| format!("read failed: {e}"))?;
+    if !metadata.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    thegn_core::fsperm::ensure_single_link_regular_file(&metadata)
+        .map_err(|e| format!("renderer input refused: {e}"))?;
+    Ok(file)
 }
 
 /// Keep only renderer inputs that are safe and needed. PATH entries must be
@@ -661,6 +776,9 @@ fn renderer_command_for_policy(
     host_home: Option<&Path>,
     os_is_linux: bool,
 ) -> Result<Command, RendererRefusal> {
+    stage
+        .verify()
+        .map_err(|_| RendererRefusal::ContainmentUnavailable)?;
     match containment_policy(os_is_linux, bwrap.is_some()) {
         Policy::Run => Ok(renderer_launch(
             program,
@@ -679,6 +797,9 @@ fn contained_renderer_command_with_cancel(
     previewed: &Path,
     cancel: &AtomicBool,
 ) -> Result<Command, RendererRefusal> {
+    stage
+        .verify()
+        .map_err(|_| RendererRefusal::ContainmentUnavailable)?;
     let host_home = canonical_renderer_home(std::env::var_os("HOME").map(PathBuf::from));
     let bwrap = renderer_for("bwrap", previewed)
         .ok()
@@ -835,6 +956,15 @@ fn decode_and_fit(bytes: &[u8], limits: DecodeLimits) -> Result<Raster, String> 
     })
 }
 
+/// Renderer invocations request PNG explicitly; do not accept a different
+/// decoder format if a compromised or misconfigured renderer returns one.
+fn decode_png_and_fit(bytes: &[u8], limits: DecodeLimits) -> Result<Raster, String> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("renderer output is not PNG".to_string());
+    }
+    decode_and_fit(bytes, limits)
+}
+
 /// Read at most `cap` bytes from a REGULAR file. The kind is verified on the
 /// opened handle (not just the path), the resolved final target is opened
 /// without following a symlink, the open cannot block on a FIFO, and `take`
@@ -952,7 +1082,7 @@ pub(crate) fn pdf_page1_with_status(
     let out = crate::preview_jobs::run_renderer(&mut cmd, cancel)
         .map_err(|e| format!("pdftoppm: {}", capture_err(&e)))?;
     Ok(RenderedRaster {
-        raster: decode_and_fit(&out, PREVIEW_LIMITS)?,
+        raster: decode_png_and_fit(&out, PREVIEW_LIMITS)?,
         uncontained,
     })
 }
@@ -1035,7 +1165,10 @@ pub(crate) fn mermaid_with_status(
     cmd.args(mermaid_args(&staged, &tmp));
     match crate::preview_jobs::run_renderer_quiet(&mut cmd, cancel) {
         Ok(()) => Ok(RenderedRaster {
-            raster: read_mermaid_output(stage.path(), "render.png", MAX_MERMAID_OUTPUT_BYTES)?,
+            raster: {
+                stage.verify()?;
+                read_mermaid_output(stage, "render.png", MAX_MERMAID_OUTPUT_BYTES)?
+            },
             uncontained,
         }),
         Err(e) => Err(format!("mmdc: {}", capture_err(&e))),
@@ -1054,8 +1187,10 @@ fn mermaid_args(input: &Path, output: &Path) -> Vec<OsString> {
     .into()
 }
 
-fn read_mermaid_output(stage_root: &Path, name: &str, cap: u64) -> Result<Raster, String> {
-    let file = crate::platform::open_beneath::open_regular_beneath(stage_root, Path::new(name))
+fn read_mermaid_output(stage: &RenderStage, name: &str, cap: u64) -> Result<Raster, String> {
+    let file = stage
+        .private
+        .open_regular_nofollow(name)
         .map_err(|e| format!("mmdc output read failed: {e}"))?;
     let meta = file
         .metadata()
@@ -1068,7 +1203,7 @@ fn read_mermaid_output(stage_root: &Path, name: &str, cap: u64) -> Result<Raster
     let bytes =
         read_open_regular_capped(file, cap).map_err(|e| format!("mmdc output read failed: {e}"))?;
 
-    decode_and_fit(&bytes, PREVIEW_LIMITS)
+    decode_png_and_fit(&bytes, PREVIEW_LIMITS)
 }
 
 fn capture_err(e: &crate::preview_jobs::CaptureError) -> String {
@@ -1822,6 +1957,31 @@ mod tests {
         assert!(!path.exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn renderer_stage_is_created_owner_only_and_refuses_path_substitution() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let stage = RenderStage::new().unwrap();
+        assert_eq!(
+            std::fs::metadata(stage.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let path = stage.path().to_path_buf();
+        let moved = path.with_extension("moved");
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(stage.verify().is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::remove_dir_all(&moved).unwrap();
+        drop(stage);
+        assert!(!path.exists());
+    }
+
     // Regression pins: they pass while staging keeps its guards.
     fn stage_has_no_input(stage: &RenderStage) -> bool {
         std::fs::read_dir(stage.path()).unwrap().all(|entry| {
@@ -1913,9 +2073,9 @@ mod tests {
         }
     }
 
-    // Positive control: a regular-file symlink is copied into the stage.
+    // Renderer input must be the selected entry itself, not a symlink target.
     #[test]
-    fn renderer_stage_input_stages_a_symlinked_regular_source_as_a_plain_copy() {
+    fn renderer_stage_input_refuses_a_symlinked_regular_source() {
         if !crate::platform::test_symlink_supported() {
             return;
         }
@@ -1926,15 +2086,23 @@ mod tests {
         crate::platform::test_symlink(&source, &link).unwrap();
         let stage = RenderStage::new().unwrap();
 
-        let staged = stage_input(&stage, &link, "input.pdf", 64).unwrap();
-        assert_eq!(std::fs::read(&staged).unwrap(), b"real bytes");
-        assert!(staged.starts_with(stage.path()));
-        assert!(
-            !std::fs::symlink_metadata(&staged)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        assert!(stage_input(&stage, &link, "input.pdf", 64).is_err());
+        assert!(stage_has_no_input(&stage));
+    }
+
+    #[test]
+    fn renderer_stage_input_refuses_a_hardlinked_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("real.pdf");
+        let alias = dir.path().join("selected.pdf");
+        std::fs::write(&source, b"real bytes").unwrap();
+        if std::fs::hard_link(&source, &alias).is_err() {
+            return;
+        }
+        let stage = RenderStage::new().unwrap();
+
+        assert!(stage_input(&stage, &alias, "input.pdf", 64).is_err());
+        assert!(stage_has_no_input(&stage));
     }
 
     #[test]
@@ -2149,10 +2317,10 @@ mod tests {
 
     #[test]
     fn mermaid_output_is_refused_at_its_byte_limit() {
-        let dir = tempfile::tempdir().unwrap();
-        let output = dir.path().join("render.png");
+        let stage = RenderStage::new().unwrap();
+        let output = stage.path().join("render.png");
         std::fs::write(&output, [0u8; 33]).unwrap();
-        let error = read_mermaid_output(dir.path(), "render.png", 32)
+        let error = read_mermaid_output(&stage, "render.png", 32)
             .err()
             .expect("must refuse");
         assert!(error.contains("mmdc output read failed: file exceeds the 32 byte preview cap"));
@@ -2166,9 +2334,7 @@ mod tests {
         let stage = RenderStage::new().unwrap();
         crate::platform::test_fifo(&stage.path().join("render.png")).unwrap();
 
-        assert!(
-            read_mermaid_output(stage.path(), "render.png", MAX_MERMAID_OUTPUT_BYTES).is_err()
-        );
+        assert!(read_mermaid_output(&stage, "render.png", MAX_MERMAID_OUTPUT_BYTES).is_err());
     }
 
     fn generated_test_png() -> Vec<u8> {
@@ -2192,7 +2358,7 @@ mod tests {
         let output = stage.path().join("render.png");
         crate::platform::test_symlink(&target, &output).unwrap();
 
-        let result = read_mermaid_output(stage.path(), "render.png", MAX_MERMAID_OUTPUT_BYTES);
+        let result = read_mermaid_output(&stage, "render.png", MAX_MERMAID_OUTPUT_BYTES);
         assert!(matches!(result, Err(error) if error.starts_with("mmdc output read failed")));
     }
 
@@ -2205,13 +2371,33 @@ mod tests {
         std::fs::hard_link(&real, &link).unwrap();
 
         if thegn_core::fsperm::extra_hard_links(&std::fs::metadata(&link).unwrap()) > 0 {
-            let result = read_mermaid_output(stage.path(), "render.png", MAX_MERMAID_OUTPUT_BYTES);
+            let result = read_mermaid_output(&stage, "render.png", MAX_MERMAID_OUTPUT_BYTES);
             assert!(matches!(result, Err(error) if error.contains("hardlink")));
         } else {
             assert!(
-                read_mermaid_output(stage.path(), "render.png", MAX_MERMAID_OUTPUT_BYTES).is_ok()
+                read_mermaid_output(&stage, "render.png", MAX_MERMAID_OUTPUT_BYTES).is_ok()
             );
         }
+    }
+
+    #[test]
+    fn mermaid_output_slot_rejects_a_valid_jpeg() {
+        let stage = RenderStage::new().unwrap();
+        let output = stage.path().join("render.png");
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            2,
+            2,
+            image::Rgb([1, 2, 3]),
+        ))
+        .write_to(&mut bytes, image::ImageFormat::Jpeg)
+        .unwrap();
+        std::fs::write(&output, bytes.into_inner()).unwrap();
+
+        assert!(matches!(
+            read_mermaid_output(&stage, "render.png", MAX_MERMAID_OUTPUT_BYTES),
+            Err(error) if error.contains("not PNG")
+        ));
     }
 
     #[test]
@@ -2221,7 +2407,7 @@ mod tests {
         std::fs::write(stage.path().join("render.png"), generated_test_png()).unwrap();
 
         let raster =
-            read_mermaid_output(stage.path(), "render.png", MAX_MERMAID_OUTPUT_BYTES).unwrap();
+            read_mermaid_output(&stage, "render.png", MAX_MERMAID_OUTPUT_BYTES).unwrap();
         assert_eq!((raster.w, raster.h), (2, 3));
     }
 

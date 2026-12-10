@@ -84,14 +84,33 @@ explicit containment-unavailable state on every platform.
 #### Scenario: Mermaid renders via the graphics path on a capable terminal
 
 - **WHEN** the user previews a Mermaid document on a terminal that supports kitty
-  graphics and a Mermaid renderer is available
+  graphics and a usable contained Mermaid renderer is available
 - **THEN** the rendered diagram is shown through the graphics preview path
+
+#### Scenario: Mermaid safely falls back when contained rendering is unavailable
+
+- **WHEN** the user previews a Mermaid document and no usable contained renderer
+  is available
+- **THEN** the preview shows its source with the renderer refusal reason
 
 #### Scenario: PDF falls back to text without graphics support
 
 - **WHEN** the user previews a PDF on a terminal with no kitty graphics support
 - **THEN** the preview pane shows an extracted-text representation instead of
   failing
+
+#### Scenario: PDF renders through graphics with usable containment
+
+- **WHEN** the user previews a PDF on a graphics-capable terminal and a usable
+  contained PDF renderer is available
+- **THEN** the first page is shown through the graphics preview path
+
+#### Scenario: PDF preserves a containment refusal in its text fallback
+
+- **WHEN** the user previews a PDF and no usable contained renderer is
+  available
+- **THEN** the preview shows extracted text with the renderer refusal reason,
+  or the refusal reason alone when text extraction is unavailable
 
 #### Scenario: Jupyter notebook renders cells in order
 
