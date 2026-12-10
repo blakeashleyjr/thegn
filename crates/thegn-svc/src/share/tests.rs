@@ -546,6 +546,18 @@ fn share_state_identity_is_bounded_canonical_and_manifest_owned() {
     );
     assert!(a.file_name().expect("component").to_string_lossy().len() < 100);
 
+    let mut long_worktree = repo.clone();
+    for _ in 0..2 {
+        long_worktree.push("x".repeat(140));
+    }
+    long_worktree.push("worktree");
+    std::fs::create_dir_all(&long_worktree).expect("long nested worktree fixture");
+    assert!(long_worktree.as_os_str().as_encoded_bytes().len() > 255);
+    let long_state = share_state_dir_at(&base, &long_worktree, "bore", 3004, 1)
+        .expect("long worktree state directory");
+    assert!(long_state.is_dir());
+    assert!(long_state.file_name().expect("component").to_string_lossy().len() < 100);
+
     let moved = repo.join("renamed");
     let before_rename = share_state_dir_at(&base, &moved, "bore", 3001, 1).expect("before rename");
     let renamed = repo.join("renamed-again");
@@ -557,6 +569,23 @@ fn share_state_identity_is_bounded_canonical_and_manifest_owned() {
     assert!(
         share_state_dir_at(&base, &missing_worktree, "bore", 3002, 1).is_ok(),
         "missing worktree paths retain a usable identity"
+    );
+    let parent_alias = temp.path().join("repo-alias");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&repo, &parent_alias).expect("parent symlink alias");
+    #[cfg(not(unix))]
+    let parent_alias = repo.clone();
+    assert_eq!(
+        share_state_dir_at(&base, &missing_worktree, "bore", 3005, 1)
+            .expect("missing path via real parent"),
+        share_state_dir_at(
+            &base,
+            &parent_alias.join("remote-or-deleted-worktree"),
+            "bore",
+            3005,
+            1,
+        )
+        .expect("missing path via aliased parent")
     );
     let relative = std::path::PathBuf::from(format!("missing-share-wt-{}", std::process::id()));
     let absolute = std::env::current_dir()
@@ -609,6 +638,37 @@ fn share_state_identity_preserves_non_utf8_path_bytes() {
         .expect("replacement share identity");
     assert!(actual.is_dir());
     assert_ne!(actual, other);
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_worktree_repository_identity_preserves_non_utf8_common_dir() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let temp = tempfile::tempdir().expect("temporary root");
+    let worktree = temp.path().join("linked-worktree");
+    let git_dir = temp.path().join("git-dir");
+    let common_dir = temp.path().join(std::ffi::OsStr::from_bytes(b"common-\xff"));
+    std::fs::create_dir_all(&worktree).expect("worktree fixture");
+    std::fs::create_dir_all(&git_dir).expect("git dir fixture");
+    std::fs::create_dir_all(&common_dir).expect("common dir fixture");
+    let mut git_file = b"gitdir: ".to_vec();
+    git_file.extend_from_slice(git_dir.as_os_str().as_encoded_bytes());
+    std::fs::write(worktree.join(".git"), git_file).expect("linked worktree .git file");
+    let relative_common = std::path::Path::new("..")
+        .join(common_dir.strip_prefix(temp.path()).unwrap());
+    std::fs::write(git_dir.join("commondir"), relative_common.as_os_str().as_encoded_bytes())
+        .expect("commondir file");
+
+    let resolved = repository_identity(&worktree);
+    assert_eq!(
+        resolved,
+        std::fs::canonicalize(common_dir)
+            .unwrap()
+            .as_os_str()
+            .as_encoded_bytes()
+            .to_vec()
+    );
 }
 
 #[test]

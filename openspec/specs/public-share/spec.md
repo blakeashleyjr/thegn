@@ -35,13 +35,19 @@ foreign-owned state rather than adopting or deleting it.
   manifest
 - **THEN** the renamed worktree receives a distinct identity and stale state
   is refused without being overwritten or removed
+- **AND** a supported missing worktree is identified through its canonical
+  existing parent prefix, including when that parent is named through a
+  symlink alias
 
 #### Scenario: Manifest collision and concurrent creation are safe
 
 - **WHEN** a state path contains a manifest for another identity or two
   callers create the same identity concurrently
 - **THEN** the foreign manifest is refused and concurrent callers agree on
-  one manifest-owned state directory
+  one manifest-owned state directory, which is published only after its
+  complete owner manifest has been written
+- **AND** Git linked-worktree metadata is read with a bounded size and native
+  path bytes, including non-UTF-8 common-directory components
 
 ### Requirement: Reconcile uncertain sidecar serve startup
 
