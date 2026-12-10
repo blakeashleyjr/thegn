@@ -21,3 +21,18 @@ publication.
 
 - **WHEN** the executable path contains a control character or `=`
 - **THEN** preflight rejects the install before building or changing files
+
+### Requirement: Source installer upgrades verify recorded ownership
+
+The source installer SHALL replace an existing regular-file artifact only when
+the current versioned install manifest records the exact destination path and
+the artifact's current content hash matches that record. A copied generated
+marker or stale manifest entry SHALL NOT authorize replacement. Upgrade
+backups SHALL be created on the target artifact's filesystem so rollback does
+not depend on cross-filesystem rename behavior.
+
+#### Scenario: Existing file only copies an installer marker
+
+- **WHEN** a destination contains generated marker text but no matching
+  manifest entry with the current content hash
+- **THEN** preflight refuses the install without changing that file
