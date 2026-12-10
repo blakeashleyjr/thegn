@@ -908,9 +908,14 @@ pub(crate) fn build_palette_seed(
 fn append_help_topics(items: &mut Vec<PaletteItem>, cfg: &thegn_core::config::Config) {
     let (registry, _) = crate::help::pages::build_registry(cfg);
     items.extend(registry.pages().iter().map(|page| {
+        let source = if page.meta.id == "config-reference" {
+            thegn_core::palette_search::Source::Settings
+        } else {
+            thegn_core::palette_search::Source::Help
+        };
         PaletteItem::new(format!("help:{}", page.meta.id), page.meta.title.clone())
             .with_search(page.body.clone())
-            .with_source(thegn_core::palette_search::Source::Help)
+            .with_source(source)
     }));
 }
 
@@ -1785,6 +1790,24 @@ mod tests {
             "?split resolves real help pages"
         );
         assert!(session.selected_key().unwrap().starts_with("help:"));
+    }
+
+    #[test]
+    fn generated_config_reference_is_searchable_in_settings_mode() {
+        use thegn_core::palette_search::Source;
+
+        let mut rows = Vec::new();
+        append_help_topics(&mut rows, &thegn_core::config::Config::default());
+        let mut palette = Palette::new(rows);
+
+        palette.set_source_query(Source::Settings, "file_max_results");
+        assert_eq!(
+            palette.selected_item().map(|item| item.key.as_str()),
+            Some("help:config-reference")
+        );
+
+        palette.set_source_query(Source::Help, "file_max_results");
+        assert!(palette.matches().is_empty());
     }
 
     #[test]

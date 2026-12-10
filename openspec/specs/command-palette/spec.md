@@ -35,7 +35,8 @@ Actions, Worktrees, Files, Terminal output, PRs and CI, Issues, Settings, Help,
 with all-mode caps of 6, 4, 4, 3, 3, 3, 3, and 2 rows respectively. Help SHALL
 be suppressed when an action or worktree has a word-prefix or better match.
 Terminal output and issue body matches SHALL require a literal smart-case
-substring.
+substring. Settings results SHALL use the generated configuration-reference
+page from the existing help registry.
 
 In mixed All results, Actions with exact, label-prefix, or word-prefix scores
 SHALL rank before non-action rows, with frecency breaking ties within a score
