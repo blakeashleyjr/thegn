@@ -1459,9 +1459,17 @@ pub(crate) fn row_is_git_listed(
     worktree: &str,
     cache: &mut std::collections::HashMap<String, Option<Vec<String>>>,
 ) -> bool {
+    git_listing_probe(repo_root, worktree, cache).unwrap_or(true)
+}
+
+pub(crate) fn git_listing_probe(
+    repo_root: &str,
+    worktree: &str,
+    cache: &mut std::collections::HashMap<String, Option<Vec<String>>>,
+) -> Option<bool> {
     // Nothing to ask git about / nothing to match — cannot prove deletion.
     if repo_root.is_empty() || worktree.is_empty() {
-        return true;
+        return None;
     }
     let listed = cache.entry(repo_root.to_string()).or_insert_with(|| {
         // `None` is cached too, so a broken repo root is probed at most once
@@ -1471,10 +1479,10 @@ pub(crate) fn row_is_git_listed(
     });
     match listed {
         // git could not be asked (repo root gone, not a repo, git missing).
-        None => true,
+        None => None,
         // Structural comparison, not `starts_with`: component equality absorbs a
         // trailing slash and a doubled separator without inventing a prefix rule.
-        Some(paths) => paths.iter().any(|p| Path::new(p) == Path::new(worktree)),
+        Some(paths) => Some(paths.iter().any(|p| Path::new(p) == Path::new(worktree))),
     }
 }
 
@@ -1704,6 +1712,39 @@ pub(crate) fn is_folder_gone(
     git_listed: bool,
 ) -> bool {
     !is_remote && !checkout_present && (path_exists || !git_listed)
+}
+
+/// Confirm absence for the destructive sidebar forget action. `None` means a
+/// filesystem or Git probe was inconclusive and must preserve the registry row.
+pub(crate) fn confirmed_gone_forget(
+    worktree: &str,
+    repo_root: &str,
+    git_listed: Option<bool>,
+) -> bool {
+    if git_listed.is_none() {
+        return false;
+    }
+    let worktree_path = Path::new(worktree);
+    let root_path = Path::new(repo_root);
+    let checkout_probe = if repo_root.is_empty() || worktree_path == root_path {
+        std::fs::metadata(worktree_path).map(|metadata| metadata.is_dir())
+    } else {
+        std::fs::symlink_metadata(worktree_path.join(".git")).map(|_| true)
+    };
+    match checkout_probe {
+        Ok(true) => false,
+        Ok(false) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::metadata(worktree_path) {
+                Ok(metadata) => metadata.is_dir(), // Git-listed directory remnant without `.git`.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    matches!(git_listed, Some(false))
+                }
+                Err(_) => false,
+            }
+        }
+        Err(_) => false,
+    }
 }
 
 /// Whether a LOCAL registry row is an external worktree (see

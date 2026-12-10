@@ -484,6 +484,16 @@ repo. Forgetting SHALL remove only registry data and related cached state; it
 SHALL NOT remove checkout files or branches. Remote and provider rows SHALL
 never be classified as gone by a local filesystem check.
 
+A leftover directory without a `.git` checkout marker SHALL also be marked
+gone even while Git still lists the stale registration. Forgetting SHALL
+require conclusive filesystem and Git probes; an unreadable path or failed Git
+probe SHALL preserve the row. Forgetting SHALL remove only the unchanged
+registry row and SHALL leave notification state, cached state, merge-queue
+entries, and audit events untouched. Running TUI reconciliation SHALL close a
+vanished session group while preserving its registry row. Completion feedback
+SHALL report the actual number of removed rows, and failures SHALL replace the
+pending status with an error.
+
 #### Scenario: A stale local worktree is forgotten
 
 - **WHEN** the user presses `x` on a folder gone row

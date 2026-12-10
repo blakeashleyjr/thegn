@@ -199,6 +199,19 @@ impl SidebarState {
             .filter(|p| !p.is_empty())
     }
 
+    fn forget_gone_row_outcome(&self, model: &FrameModel) -> Option<SidebarOutcome> {
+        let row = self.selected_row(model)?;
+        if !row.folder_gone {
+            return None;
+        }
+        let path = row.worktree_path.clone()?;
+        let repo_path = Self::workspace_repo_path(model, &row.workspace_slug)?;
+        Some(SidebarOutcome::ForgetGoneRows {
+            repo_path,
+            paths: vec![path],
+        })
+    }
+
     /// The repo root to open a create-worktree wizard in, for the cursor row:
     /// a workspace row's repo path, or a worktree row's main checkout (via its
     /// own path, falling back to the workspace list).
@@ -951,15 +964,8 @@ impl SidebarState {
                 model.status = "Nothing to close or delete on this row".into();
             }
             Id::ForgetGone => {
-                if let Some(row) = self.selected_row(model)
-                    && row.folder_gone
-                    && let Some(path) = row.worktree_path.clone()
-                    && let Some(repo_path) = Self::workspace_repo_path(model, &row.workspace_slug)
-                {
-                    return SidebarOutcome::ForgetGoneRows {
-                        repo_path,
-                        paths: vec![path],
-                    };
+                if let Some(outcome) = self.forget_gone_row_outcome(model) {
+                    return outcome;
                 }
                 model.status = "Only a folder gone worktree can be forgotten".into();
             }
@@ -1556,22 +1562,12 @@ impl SidebarState {
                 }
             }
             "forget-gone-row" => {
-                if let Some(row) = self.selected_row(model)
-                    && row.folder_gone
-                    && let Some(path) = row.worktree_path.clone()
-                    && let Some(repo_path) = Self::workspace_repo_path(model, &row.workspace_slug)
-                {
-                    return SidebarOutcome::ForgetGoneRows {
-                        repo_path,
-                        paths: vec![path],
-                    };
+                if let Some(outcome) = self.forget_gone_row_outcome(model) {
+                    return outcome;
                 }
             }
             "forget-gone-rows" => {
-                if let Some(repo_path) = self
-                    .selected_row(model)
-                    .and_then(|row| row.worktree_path.clone())
-                {
+                if let Some(repo_path) = self.cursor_repo_root(model) {
                     let paths = gone_paths_for_repo(&model.sidebar_db_worktrees, &repo_path);
                     if !paths.is_empty() {
                         return SidebarOutcome::ForgetGoneRows { repo_path, paths };
@@ -1770,6 +1766,78 @@ mod tests {
             row("/repo/b", "/gone/b", true),
         ];
         assert_eq!(gone_paths_for_repo(&rows, "/repo/a"), vec!["/gone/a"]);
+    }
+
+    #[test]
+    fn forget_x_and_row_menu_share_the_same_single_row_target() {
+        use crate::sidebar::{RowKind, SidebarRow};
+        let mut row = SidebarRow::base(RowKind::Worktree, 1, "topic", "repo");
+        row.worktree_path = Some("/repo/.worktrees/topic".into());
+        row.folder_gone = true;
+        let mut model = FrameModel {
+            sidebar_workspaces: vec![("repo".into(), "repo".into(), "git".into(), "/repo".into())],
+            sidebar_rows: vec![row],
+            ..FrameModel::default()
+        };
+        let mut sb = SidebarState::default();
+        let session = crate::session::Session::default();
+
+        assert!(matches!(
+            sb.handle_key(&KeyCode::Char('x'), Modifiers::NONE, &mut model, &session),
+            SidebarOutcome::ForgetGoneRows { repo_path, paths }
+                if repo_path == "/repo"
+                    && paths.len() == 1
+                    && paths[0] == "/repo/.worktrees/topic"
+        ));
+        assert!(matches!(
+            sb.run_menu_action("forget-gone-row", &mut model, &session),
+            SidebarOutcome::ForgetGoneRows { repo_path, paths }
+                if repo_path == "/repo"
+                    && paths.len() == 1
+                    && paths[0] == "/repo/.worktrees/topic"
+        ));
+    }
+
+    #[test]
+    fn project_forget_menu_uses_repo_and_only_its_gone_paths() {
+        use crate::sidebar::{DbWorktree, RowKind, SidebarRow};
+        let mut project = SidebarRow::base(RowKind::Workspace, 0, "repo", "repo");
+        project.worktree_path = Some("/repo".into());
+        let worktree = |repo_path: &str, path: &str, folder_gone| DbWorktree {
+            slug: repo_path.into(),
+            branch: path.into(),
+            folder_gone,
+            repo_path: repo_path.into(),
+            tab_name: format!("{repo_path}/{path}"),
+            path: path.into(),
+            folder_id: None,
+            sandbox_backend: None,
+            env_name: None,
+            sandbox_profile: None,
+            env_degraded: false,
+            external: false,
+        };
+        let mut model = FrameModel {
+            sidebar_workspaces: vec![("repo".into(), "repo".into(), "git".into(), "/repo".into())],
+            sidebar_rows: vec![project],
+            sidebar_db_worktrees: vec![
+                worktree("/repo", "/repo/gone", true),
+                worktree("/repo", "/repo/live", false),
+                worktree("/other", "/other/gone", true),
+            ],
+            ..FrameModel::default()
+        };
+        let outcome = SidebarState::default().run_menu_action(
+            "forget-gone-rows",
+            &mut model,
+            &crate::session::Session::default(),
+        );
+
+        assert!(matches!(
+            outcome,
+            SidebarOutcome::ForgetGoneRows { repo_path, paths }
+                if repo_path == "/repo" && paths.len() == 1 && paths[0] == "/repo/gone"
+        ));
     }
 
     #[test]

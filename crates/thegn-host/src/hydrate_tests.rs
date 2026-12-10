@@ -3926,3 +3926,40 @@ fn my_work_branch_evidence_requires_a_matching_tracker_issue_key() {
     assert!(!super::branch_names_issue("release-2026.12", "RELEASE-2026"));
     assert!(!super::branch_names_issue("the-3036-fix", "THE-3037"));
 }
+#[test]
+fn forget_requires_confirmed_absence_and_accepts_git_listed_remnants() {
+    let root = tempfile::tempdir().expect("temporary root");
+    let remnant = root.path().join("remnant");
+    std::fs::create_dir(&remnant).expect("create remnant");
+    assert!(crate::hydrate::confirmed_gone_forget(
+        remnant.to_str().expect("utf8 path"),
+        root.path().to_str().expect("utf8 root"),
+        Some(true),
+    ));
+    assert!(!crate::hydrate::confirmed_gone_forget(
+        remnant.to_str().expect("utf8 path"),
+        root.path().to_str().expect("utf8 root"),
+        None,
+    ));
+
+    let live = root.path().join("live");
+    std::fs::create_dir(&live).expect("create live checkout");
+    std::fs::write(live.join(".git"), "gitdir: ../.git/worktrees/live").expect("git marker");
+    assert!(!crate::hydrate::confirmed_gone_forget(
+        live.to_str().expect("utf8 path"),
+        root.path().to_str().expect("utf8 root"),
+        Some(false),
+    ));
+
+    let missing = root.path().join("missing");
+    let missing = missing.to_str().expect("utf8 path");
+    let repo = root.path().to_str().expect("utf8 root");
+    assert!(crate::hydrate::confirmed_gone_forget(missing, repo, Some(false)));
+    assert!(!crate::hydrate::confirmed_gone_forget(missing, repo, Some(true)));
+    assert!(!crate::hydrate::confirmed_gone_forget(missing, repo, None));
+    assert!(!crate::hydrate::confirmed_gone_forget(
+        "/bad\0path",
+        repo,
+        Some(false)
+    ));
+}

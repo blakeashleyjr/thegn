@@ -24,6 +24,15 @@ fn age_label(created_at: i64) -> String {
     }
 }
 
+fn merge_gone_listing(out: &mut Vec<WorktreeView>, mut gone: WorktreeView) {
+    if let Some(listed) = out.iter_mut().find(|listed| listed.path == gone.path) {
+        listed.folder_gone = true;
+    } else {
+        gone.folder_gone = true;
+        out.push(gone);
+    }
+}
+
 /// All thegn-managed worktrees across known repos, with live git status.
 pub fn collect(cfg: &Config) -> Result<Vec<WorktreeView>> {
     let db = Db::open()?;
@@ -92,14 +101,9 @@ pub fn collect(cfg: &Config) -> Result<Vec<WorktreeView>> {
         }
         let checkout_present = crate::hydrate::checkout_present(&row.worktree, &row.repo_root);
         let path_exists = Path::new(&row.worktree).try_exists().unwrap_or(true);
-        let git_listed = crate::hydrate::row_is_git_listed(
-            &row.repo_root,
-            &row.worktree,
-            &mut git_cache,
-        );
-        if !crate::hydrate::is_folder_gone(false, checkout_present, path_exists, git_listed)
-            || out.iter().any(|listed: &WorktreeView| listed.path == row.worktree)
-        {
+        let git_listed =
+            crate::hydrate::row_is_git_listed(&row.repo_root, &row.worktree, &mut git_cache);
+        if !crate::hydrate::is_folder_gone(false, checkout_present, path_exists, git_listed) {
             continue;
         }
         let workspace = sessions
@@ -114,8 +118,7 @@ pub fn collect(cfg: &Config) -> Result<Vec<WorktreeView>> {
             None,
             &meta,
         );
-        gone.folder_gone = true;
-        out.push(gone);
+        merge_gone_listing(&mut out, gone);
     }
     Ok(out)
 }
@@ -290,8 +293,10 @@ pub fn run(cfg: &Config, json: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{age_label, count_pair, dirty_count, parse_left_right};
     use std::path::Path;
+    use thegn_core::models::WorktreeView;
+
+    use super::{age_label, count_pair, dirty_count, merge_gone_listing, parse_left_right};
 
     #[test]
     fn zero_created_at_is_rendered_as_unknown_age() {
@@ -306,6 +311,29 @@ mod tests {
         assert_eq!(parse_left_right(""), None);
         assert_eq!(parse_left_right("x y"), None);
         assert_eq!(parse_left_right("1"), None);
+    }
+
+    #[test]
+    fn gone_registry_projection_marks_existing_git_listing_once() {
+        let view = |folder_gone| WorktreeView {
+            workspace: "repo".into(),
+            repo: "/repo".into(),
+            path: "/repo/.worktrees/stale".into(),
+            branch: "topic".into(),
+            agent: String::new(),
+            dirty: 0,
+            ahead: 0,
+            behind: 0,
+            created_at: 1,
+            exists: true,
+            folder_gone,
+        };
+        let mut rows = vec![view(false)];
+
+        merge_gone_listing(&mut rows, view(true));
+
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].folder_gone);
     }
 
     #[expect(clippy::disallowed_methods, reason = "test fixture invokes git")]
