@@ -218,6 +218,14 @@ mod tests {
                 false,
             ),
             (
+                Some(&record),
+                "vm-1",
+                "controller-1",
+                "",
+                "tree:abc",
+                false,
+            ),
+            (
                 None,
                 "vm-1",
                 "controller-1",

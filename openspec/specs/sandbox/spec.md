@@ -1532,7 +1532,12 @@ SHALL fail create loudly and leave the VM for debugging. A cached host-side
 provisioning attestation SHALL match the vendor VM ID, canonical MCP provider
 authority, controller ID, and immutable flake identity before provisioning is
 skipped. Older attestation records without all of these identities SHALL be
-treated as unattested and trigger a fresh apply.
+treated as unattested and SHALL NOT authorize skipping provisioning. Legacy
+markers and fixed upload trees SHALL be treated only as untrusted hints. If a
+prior deployment may still be active or its outcome is unknown, thegn SHALL
+reconcile that operation before starting another deployment or allowing
+attach/resume; it MUST NOT assume a fresh apply is safe merely because the
+legacy record is absent or invalid.
 
 #### Scenario: A NixOS env applies its flake on create
 
