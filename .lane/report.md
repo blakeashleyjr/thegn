@@ -1,27 +1,15 @@
 # THE-3097 build gate report
 
-## Clippy
+## Supplied gate output
 
-No clippy diagnostics were included in the supplied gate output.
+The provided block contains the section headings but no clippy diagnostics, failing test names, panic messages, or new smoke failures. There is no reported gate failure to attribute to this lane, so no source change was justified by the supplied results.
 
-## Failing tests and smoke checks
+## Lane review
 
-The supplied `Failing tests` and `Panic messages` sections are empty. The reported failures are in the new smoke checks below. The lane commits (`8c94be6073`, `be021045f9`) change only `crates/thegn-host/src/hydrate.rs` and `crates/thegn-host/src/hydrate_tests.rs`; they do not change `test/smoke.sh`, the sweep implementation, the land implementation, or the merge/drain implementation. I checked that the smoke and land paths are unchanged from `tg/lanes-trial`.
+The lane changes `crates/thegn-host/src/hydrate.rs` and `crates/thegn-host/src/hydrate_tests.rs`. The regression test bounds its plain-directory probe at the fixture root, preventing an outer `.git` marker from turning the negative case positive. Its positive cases bound the scan at their fixture repository roots. The production call still passes `None`, so its ancestor walk remains unchanged. The integration branch version of `local_repo_presence` has the same cache and marker-walk behavior; the new helper is lane-local.
 
-| Gate failure group | Cause and fix |
-| --- | --- |
-| Docker ownership/query checks: no installed runtime, mount at worktree (with and without `--force`), nonzero response, garbage response, hang, unrelated mounts, and garbage output on the clock alone | These checks exercise sweep/runtime ownership behavior, outside this lane's changed files. The output includes `Nothing to sweep.` for these cases. The supplied log does not establish the underlying runtime/daemon cause. No change made here. |
-| Manual land persistence: exact fold OID and target, second manual land preserving the row/clock, recreating a missing row from `UpToDate`, landed row as the grace clock, and refusal naming the dev channel | These checks exercise land state and refusal behavior, outside this lane's changed files. Several commands report that the command could not complete. The supplied log does not establish the underlying daemon/state cause. No change made here. |
-| Sweep: force removal with ignored build state, retained branch cleanup hold | These checks exercise sweep/queue cleanup behavior, outside this lane's changed files. The explicit queue dismissal check passed. No change made here. |
-| Merge drain and default-config integration advancing the target | These checks exercise merge/integration behavior, outside this lane's changed files. No change made here. |
+No code change was made because the gate output has no errors or failing tests to fix. No `cargo`, `just`, `nix`, `rustc`, build, or test command was run, as requested. The `thegn info` command could not complete because the local thegn daemon/config was unavailable; therefore I could not obtain the per-worktree handoff directory via `just agent-context` without violating the command restriction. This report records the decision and verification limit.
 
-The lane change addresses the hydration test flake: the positive assertions in `local_repo_presence_recognizes_nested_worktrees_and_plain_directories` now bound each scan to its own fixture root. The negative fixture retains an outer `.git` marker, proving that the bounded scan stops before it. Production `local_repo_presence` still scans ancestors without a test boundary. The test helper signature was also formatted to match rustfmt.
+## Lane source references
 
-## Verification and open question
-
-No build, test, `cargo`, `just`, `nix`, or `rustc` command was run, as requested. The gate output contains no hydration failure. The review notes that `/tmp/.git` may have caused the original unbounded test to pass for the wrong reason, but its creator was not identified; the lane's fixture-local boundaries remove that dependency. The Docker and daemon failures remain unattributed from the supplied output and need investigation in their owning lane.
-
-## Lane references
-
-- Fix commit: `be021045f9` — `crates/thegn-host/src/hydrate.rs`, `crates/thegn-host/src/hydrate_tests.rs`.
-- Fixture setup commit: `8c94be6073` — same source paths.
+- `8c94be6073` and `be021045f9` — `crates/thegn-host/src/hydrate.rs`, `crates/thegn-host/src/hydrate_tests.rs`.
