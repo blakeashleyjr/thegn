@@ -208,18 +208,18 @@ fn start(cfg: &Config, port: u16, worktree: Option<String>, reach: Option<String
                         ));
                     }
                     Err(teardown_error) => {
-                        if let Err(record_error) = thegn_svc::vpn::recorded_sidecar(&sidecar) {
-                            let error = error.context(format!(
-                                "share: serve start failed before exposure ({record_error:#}); teardown could not be verified ({teardown_error:#})"
-                            ));
-                            return Err(abandon_pending_with_error(
-                                &db, &wt, port, generation, error,
-                            ));
-                        }
                         let failed_record =
                             db.upsert_share(&wt, port, generation, &kind, None, "failed");
+                        let target_state = match thegn_svc::vpn::recorded_sidecar(&sidecar) {
+                            Ok(_) => "recorded sidecar remains available",
+                            Err(record_error) => {
+                                return Err(anyhow::anyhow!(
+                                    "share: serve start failed ({error:#}); teardown could not be verified ({teardown_error:#}); exact sidecar identity could not be re-read ({record_error:#}); pending record retained for recovery"
+                                ));
+                            }
+                        };
                         let mut message = format!(
-                            "share: serve start failed ({error:#}); teardown could not be verified ({teardown_error:#}); the share may still be reachable; run `thegn share stop {port}` to retry the teardown"
+                            "share: serve start failed ({error:#}); teardown could not be verified ({teardown_error:#}); {target_state}; the share may still be reachable; run `thegn share stop {port}` to retry the teardown"
                         );
                         if let Err(record_error) = failed_record {
                             write!(
@@ -233,11 +233,6 @@ fn start(cfg: &Config, port: u16, worktree: Option<String>, reach: Option<String
                 },
             };
             let url = url.canonical();
-            let display_endpoint = thegn_svc::lsp::sanitize_for_terminal(&url);
-            outln!("share: 127.0.0.1:{port} → {display_endpoint}");
-            outln!(
-                "share: serve persists in the tailnet; `thegn share stop {port}` to tear it down"
-            );
             if let Err(error) = db.upsert_share(&wt, port, generation, &kind, Some(&url), "up") {
                 return match share::serve_down_for_worktree(&sidecar, &wt_path, &serve) {
                     Ok(()) => {
@@ -265,6 +260,11 @@ fn start(cfg: &Config, port: u16, worktree: Option<String>, reach: Option<String
                     }
                 };
             }
+            let display_endpoint = thegn_svc::lsp::sanitize_for_terminal(&url);
+            outln!("share: 127.0.0.1:{port} → {display_endpoint}");
+            outln!(
+                "share: serve persists in the tailnet; `thegn share stop {port}` to tear it down"
+            );
         }
     }
     Ok(())
@@ -1200,6 +1200,22 @@ mod tests {
         assert!(rows.iter().any(|row| {
             row.worktree == "/worktree/other" && row.local_port == 3000 && row.state == "starting"
         }));
+    }
+
+    #[test]
+    fn concurrent_generation_claim_loses_before_provider_launch() {
+        let state = IsolatedState::new();
+        let db = isolated_db(&state);
+
+        begin_share(&db, "/worktree/demo", 3000, 7, "tailscale")
+            .expect("first generation claims the canonical key");
+        let lost = begin_share(&db, "/worktree/demo", 3000, 8, "tailscale");
+
+        assert!(lost.is_err(), "second generation must lose its atomic insert");
+        let rows = db.list_shares().expect("read the claimed row");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].generation, 7);
+        assert_eq!(rows[0].state, "starting");
     }
 
     #[test]

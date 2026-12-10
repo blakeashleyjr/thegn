@@ -7953,8 +7953,15 @@ async fn event_loop<T: Terminal>(
     // the loop drains it, persists the row, and re-syncs `model.shares`.
     let mut share_supervisor = crate::share::ShareSupervisor::new();
     let (share_tx, mut share_rx) = tokio_mpsc::unbounded_channel::<crate::share::ShareEvent>();
-    // Restore shares that were live last session; failed state writes remain
-    // critical queued work and are reported so rows stay visible for recovery.
+    // Restore shares that were live last session; lifecycle writes use the
+    // critical queue, which retains jobs while a database open is unavailable.
+    // A statement or commit failure after opening is reported, but is not retried.
+    if keymap.config().share.is_enabled() && startup_db.is_none() {
+        tracing::warn!(
+            target: "thegn::share",
+            "share restore skipped: could not open the lifecycle state database"
+        );
+    }
     if keymap.config().share.is_enabled()
         && let Some(db) = startup_db.as_ref()
     {

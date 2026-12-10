@@ -337,7 +337,7 @@ pub trait WorktreeAuxStore {
     /// All persisted shares, newest first (restore + panel listing).
     fn list_shares(&self) -> Result<Vec<ShareRow>>;
 
-    /// Remove a share only when this run owns it (or it is a legacy generation-0 row).
+    /// Remove a share only when this exact generation owns it.
     fn delete_share_generation(
         &self,
         worktree: &str,

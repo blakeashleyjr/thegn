@@ -724,9 +724,9 @@ impl WorktreeAuxStore for Db {
     }
 
     // --- ingress shares (`[share]`; resurrection layer for tunnels) --------
-    /// Insert or update the share record for `(worktree, local_port)`. Known lifecycle states
-    /// may only follow `ShareState::may_become` within the same generation; restarts and
-    /// unknown legacy/new state text remain unrestricted.
+    /// Atomically insert a share reservation or transition the row owned by the same generation.
+    /// An existing row owned by another generation retains the canonical key; callers must not
+    /// use an upsert to take over a row that another lifecycle may still own.
     fn upsert_share(
         &self,
         worktree: &str,
@@ -749,9 +749,7 @@ impl WorktreeAuxStore for Db {
                     .map(|state| format!("'{}'", state.as_str()))
                     .collect::<Vec<_>>()
                     .join(",");
-                format!(
-                    " WHERE shares.generation != excluded.generation OR shares.state NOT IN ({all}) OR shares.state IN ({allowed})"
-                )
+                format!(" AND (shares.state NOT IN ({all}) OR shares.state IN ({allowed}))")
             }
             None => String::new(),
         };
@@ -764,7 +762,8 @@ impl WorktreeAuxStore for Db {
                state=excluded.state,
                generation=excluded.generation,
                owner_pid=CASE WHEN shares.generation=excluded.generation THEN shares.owner_pid ELSE NULL END,
-               owner_start_ticks=CASE WHEN shares.generation=excluded.generation THEN shares.owner_start_ticks ELSE NULL END{}",
+               owner_start_ticks=CASE WHEN shares.generation=excluded.generation THEN shares.owner_start_ticks ELSE NULL END
+             WHERE shares.generation=excluded.generation{}",
             guard
         );
         let changed = self.conn().execute(
@@ -808,7 +807,7 @@ impl WorktreeAuxStore for Db {
         generation: u64,
     ) -> Result<bool> {
         let changed = self.conn().execute(
-            "DELETE FROM shares WHERE worktree=?1 AND local_port=?2 AND (generation=?3 OR generation=0)",
+            "DELETE FROM shares WHERE worktree=?1 AND local_port=?2 AND generation=?3",
             params![worktree, local_port as i64, encode_share_generation(generation)],
         )?;
         Ok(changed > 0)
