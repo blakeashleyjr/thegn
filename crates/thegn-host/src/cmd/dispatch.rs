@@ -5296,7 +5296,11 @@ mod tests {
             None,
             LeadProof::Unbound,
         );
-        assert!(result.unwrap_err().to_string().contains("collides"));
+        // The public refusal names the policy, not the colliding paths (SMOKE-TRIAL: no internal detail).
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("overlap or prerequisite ownership could not be proven"));
         assert_eq!(db.list_dispatches().unwrap().len(), 1);
     }
 
