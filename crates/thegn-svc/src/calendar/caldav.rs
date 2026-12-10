@@ -706,8 +706,9 @@ pub(crate) fn href_in_collections(href: &str, ids: &[String]) -> bool {
     })
 }
 
-/// The event uid a collection href refers to: the last path segment with its
-/// `.ics` extension removed, which is the convention every CalDAV server uses.
+/// Legacy UID fallback for rows cached before href storage: the last path
+/// segment with its `.ics` extension removed. New rows are deleted by their
+/// opaque href; this value is used only when a cached row has no href.
 pub(crate) fn uid_from_href(href: &str) -> String {
     href.trim_end_matches('/')
         .rsplit('/')

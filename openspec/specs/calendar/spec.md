@@ -362,6 +362,40 @@ ordering.
 - **THEN** it remains labeled or struck through in the agenda, but is excluded
   from the marker, reminders, next-event, and busy-time views
 
+### Requirement: Series and recurrence instances have distinct event identities
+
+An iCalendar component's UID SHALL identify its logical series, and its
+optional `RECURRENCE-ID` SHALL identify the occurrence it overrides. The
+plugin event model SHALL accept and serialize `recurrence_id` as an optional
+field, with older events that omit it retaining their existing meaning.
+Host event IDs SHALL include the calendar source/account and the normalized
+recurrence instance when present, so a master, its overrides, and matching
+UIDs from separate accounts cannot collide.
+
+During expansion, a detached override SHALL replace only the generated
+occurrence with the same normalized recurrence ID, including when its new
+start moves to another date. A cancelled detached override SHALL suppress
+only that generated occurrence. Component order SHALL NOT change the parsed
+components or the expanded calendar ordering.
+
+#### Scenario: A recurring series has multiple detached components
+
+- **WHEN** one iCalendar resource contains a master and multiple components
+  with the same UID and distinct `RECURRENCE-ID` values
+- **THEN** each component remains independently addressable through parsing,
+  cache reload, query, and rendering
+
+#### Scenario: A plugin omits recurrence identity
+
+- **WHEN** an older plugin sends an event without `recurrence_id`
+- **THEN** the event deserializes as a series or one-off with its prior ID
+
+#### Scenario: A cancelled detached occurrence
+
+- **WHEN** a cancelled detached component has the same UID and recurrence ID
+  as one generated occurrence
+- **THEN** only that generated occurrence is omitted
+
 ### Requirement: Reminders are raised through the notification system
 
 When reminders are enabled, thegn SHALL raise a notification ahead of an event
