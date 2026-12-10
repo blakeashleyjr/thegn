@@ -194,6 +194,24 @@ report_conflict() {
   preflight_conflict=1
 }
 
+check_destination_chain() {
+  local path="$1" current="" component
+  [[ $path == /* ]] || return 0
+  IFS=/ read -r -a path_components <<<"$path"
+  for component in "${path_components[@]}"; do
+    [[ -n $component ]] || continue
+    current+="/$component"
+    if [[ -L $current ]]; then
+      report_conflict "$current" "is a symlink in a destination path"
+      return 1
+    fi
+    if [[ -e $current && ! -d $current ]]; then
+      report_conflict "$current" "is not a directory in a destination path"
+      return 1
+    fi
+  done
+}
+
 check_file_shape() {
   local path="$1"
   if [[ -L $path ]]; then
@@ -206,54 +224,107 @@ check_file_shape() {
 # A marker string alone is not ownership proof: any unrelated file can contain
 # it. Replacements require an exact path and content hash from the versioned
 # manifest written by the previous successful install.
-manifest_owns_file() {
-  local target="$1" size header line hash path remainder found=1
-  [[ -e $target || -L $target ]] || return 0
-  [[ -f $target && ! -L $target ]] || return 1
-  [[ -f $manifest_file && ! -L $manifest_file ]] || return 1
+manifest_hashes=()
+manifest_paths=()
+manifest_loaded=0
+read_manifest() {
+  local size header line hash path remainder index seen_path found_identity=0
+  manifest_hashes=()
+  manifest_paths=()
+  manifest_loaded=0
+  [[ -e $manifest_file || -L $manifest_file ]] || return 0
+  [[ -f $manifest_file && ! -L $manifest_file ]] || {
+    echo "install.sh: refusing install manifest $manifest_file: is not a regular file" >&2
+    return 1
+  }
   size="$(wc -c <"$manifest_file")"
-  ((size <= 65536)) || return 1
-  IFS= read -r header <"$manifest_file" || return 1
-  [[ $header == 'thegn-install-manifest 1' ]] || return 1
+  ((size <= 65536)) || {
+    echo "install.sh: refusing install manifest $manifest_file: exceeds 65536 bytes" >&2
+    return 1
+  }
+  if ! cmp -s -- "$manifest_file" <(LC_ALL=C tr -d '\000' <"$manifest_file"); then
+    echo "install.sh: refusing install manifest $manifest_file: contains NUL bytes" >&2
+    return 1
+  fi
+  IFS= read -r header <"$manifest_file" || header=""
+  [[ $header == 'thegn-install-manifest 1' ]] || {
+    echo "install.sh: refusing install manifest $manifest_file: invalid version header" >&2
+    return 1
+  }
+  if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+    echo "install.sh: sha256sum or shasum is required to verify the install manifest" >&2
+    return 1
+  fi
   while IFS= read -r line || [[ -n $line ]]; do
-    [[ $line =~ ^([0-9a-f]{64})$'\t'(/.+)$ ]] || return 1
+    [[ $line =~ ^([0-9a-f]{64})$'\t'(/.+)$ ]] || {
+      echo "install.sh: refusing manifest: malformed or NUL-containing record" >&2
+      return 1
+    }
     hash="${BASH_REMATCH[1]}"
     path="${BASH_REMATCH[2]}"
     case "$path" in
-    "$bindir/thegn" | "$tg_tui" | "$bindir/tg" | "$batteries_marker" | "$batteries_config" | "$batteries_root/bin/alacritty" | "$manifest_file") ;;
+    "$bindir/thegn" | "$tg_tui" | "$bindir/tg" | "$batteries_marker" | "$batteries_config" | "$batteries_root/bin/alacritty") ;;
     *)
       if ((desktop_integration)) && [[ $path == "$icon_file" || $path == "$desktop_file" ]]; then
         :
-      elif [[ $path == "$batteries_font_dir/"* ]]; then
+      elif [[ $path == "$batteries_font_dir/"*.ttf ]]; then
         remainder="${path#"$batteries_font_dir/"}"
-        [[ -n $remainder && $remainder != */* && $remainder == *.ttf ]] || return 1
+        [[ -n $remainder && $remainder != */* ]] || return 1
       else
+        echo "install.sh: refusing manifest path outside this install's roots: $path" >&2
         return 1
       fi
       ;;
     esac
-    if [[ $path == "$target" ]]; then
-      if [[ $(sha256 "$target") == "$hash" ]]; then
-        found=0
-      else
+    for seen_path in "${manifest_paths[@]}"; do
+      [[ $seen_path != "$path" ]] || {
+        echo "install.sh: refusing manifest: duplicate path $path" >&2
         return 1
-      fi
+      }
+    done
+    manifest_hashes+=("$hash")
+    manifest_paths+=("$path")
+    if [[ -f $path && ! -L $path ]] && [[ $(sha256 "$path") == "$hash" ]]; then
+      found_identity=1
     fi
   done < <(tail -n +2 "$manifest_file")
-  return "$found"
+  ((${#manifest_paths[@]} > 0)) || {
+    echo "install.sh: refusing install manifest $manifest_file: no artifact records" >&2
+    return 1
+  }
+  ((found_identity)) || {
+    echo "install.sh: refusing install manifest $manifest_file: no recorded artifact has a matching hash" >&2
+    return 1
+  }
+  manifest_loaded=1
+}
+
+manifest_owns_file() {
+  local target="$1" index
+  [[ -e $target || -L $target ]] || return 0
+  [[ -f $target && ! -L $target ]] || return 1
+  ((manifest_loaded)) || read_manifest || return 1
+  for ((index = 0; index < ${#manifest_paths[@]}; index++)); do
+    if [[ ${manifest_paths[index]} == "$target" ]]; then
+      [[ $(sha256 "$target") == "${manifest_hashes[index]}" ]]
+      return $?
+    fi
+  done
+  return 1
 }
 
 sha256() {
   local output
   if command -v sha256sum >/dev/null 2>&1; then
-    output="$(sha256sum "$1")"
+    output="$(sha256sum <"$1")" || return 1
   elif command -v shasum >/dev/null 2>&1; then
-    output="$(shasum -a 256 "$1")"
+    output="$(shasum -a 256 <"$1")" || return 1
   else
     echo "install.sh: sha256sum or shasum is required to write the install manifest" >&2
     return 1
   fi
-  printf '%s\n' "${output%% *}"
+  [[ $output =~ ^([0-9a-f]{64})[[:space:]] ]] || return 1
+  printf '%s\n' "${BASH_REMATCH[1]}"
 }
 
 validate_desktop_entry() {
@@ -320,139 +391,94 @@ validate_desktop_entry() {
     return 1
   fi
 
-  if command -v desktop-file-validate >/dev/null 2>&1; then
-    if ! validator_output="$(desktop-file-validate "$validator_file" 2>&1)"; then
-      echo "install.sh: desktop entry $file: desktop-file-validate rejected it" >&2
-      if [[ -n $validator_output ]]; then
-        printf '%s\n' "$validator_output" >&2
-      fi
-      return 1
+  if ! command -v desktop-file-validate >/dev/null 2>&1; then
+    echo "install.sh: desktop-file-validate is required to validate launcher entries" >&2
+    return 1
+  fi
+  if ! validator_output="$(desktop-file-validate "$validator_file" 2>&1)"; then
+    echo "install.sh: desktop entry $file: desktop-file-validate rejected it" >&2
+    if [[ -n $validator_output ]]; then
+      printf '%s\n' "$validator_output" >&2
     fi
+    return 1
   fi
   return 0
 }
 
-acquire_install_lock() {
-  # mkdir is the portable atomic per-bindir lock primitive (including macOS).
-  mkdir -p "$bindir"
-  install_lock="$bindir/.thegn-install.lock"
-  if ! mkdir "$install_lock" 2>/dev/null; then
+owned_install_locks=()
+remove_install_lock() {
+  local lock_path lock_pid
+  for lock_path in "${owned_install_locks[@]}"; do
     lock_pid=""
-    if [[ -f $install_lock/pid ]]; then
-      IFS= read -r lock_pid <"$install_lock/pid" || true
+    if [[ -f $lock_path/pid ]]; then
+      IFS= read -r lock_pid <"$lock_path/pid" || true
     fi
-    if [[ $lock_pid =~ ^[0-9]+$ ]] && kill -0 "$lock_pid" 2>/dev/null; then
-      echo "install.sh: another install is running (pid $lock_pid); lock $install_lock" >&2
-      exit 1
+    if [[ $lock_pid == "$$" ]]; then
+      rm -rf -- "$lock_path"
     fi
-    if [[ ! -e $install_lock/pid ]]; then
-      if stat -c %Y "$install_lock" >/dev/null 2>&1; then
-        lock_mtime="$(stat -c %Y "$install_lock")"
-      else
-        lock_mtime="$(stat -f %m "$install_lock")"
+  done
+}
+
+acquire_install_lock() {
+  # Acquire every shared integration-root lock in sorted order to avoid both
+  # bindir races and config/data cross-lock races.
+  local root install_lock lock_pid lock_mtime lock_age
+  local -a lock_roots=("$bindir" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME") lock_roots_sorted=()
+  ((macos_app)) && lock_roots+=("$macos_app_dir")
+  while IFS= read -r root; do
+    lock_roots_sorted+=("$root")
+  done < <(printf '%s\n' "${lock_roots[@]}" | LC_ALL=C sort -u)
+  trap remove_install_lock EXIT
+  for root in "${lock_roots_sorted[@]}"; do
+    mkdir -p "$root"
+    install_lock="$root/.thegn-install.lock"
+    if ! mkdir "$install_lock" 2>/dev/null; then
+      lock_pid=""
+      if [[ -f $install_lock/pid ]]; then
+        IFS= read -r lock_pid <"$install_lock/pid" || true
       fi
-      lock_age=$(($(date +%s) - lock_mtime))
-      if ((lock_age <= 10)); then
-        echo "install.sh: another install is starting; lock $install_lock" >&2
+      if [[ $lock_pid =~ ^[0-9]+$ ]] && kill -0 "$lock_pid" 2>/dev/null; then
+        echo "install.sh: another install is running (pid $lock_pid); lock $install_lock" >&2
+        exit 1
+      fi
+      if [[ ! -e $install_lock/pid ]]; then
+        if stat -c %Y "$install_lock" >/dev/null 2>&1; then
+          lock_mtime="$(stat -c %Y "$install_lock")"
+        else
+          lock_mtime="$(stat -f %m "$install_lock")"
+        fi
+        lock_age=$(($(date +%s) - lock_mtime))
+        if ((lock_age <= 10)); then
+          echo "install.sh: another install is starting; lock $install_lock" >&2
+          exit 1
+        fi
+      fi
+      rm -rf -- "$install_lock"
+      if ! mkdir "$install_lock" 2>/dev/null; then
+        echo "install.sh: could not reclaim install lock $install_lock" >&2
         exit 1
       fi
     fi
-    rm -rf -- "$install_lock"
-    if ! mkdir "$install_lock" 2>/dev/null; then
-      echo "install.sh: could not reclaim install lock $install_lock" >&2
-      exit 1
-    fi
-  fi
-  remove_install_lock() {
-    local lock_pid=""
-    if [[ -f $install_lock/pid ]]; then
-      IFS= read -r lock_pid <"$install_lock/pid" || true
-    fi
-    if [[ $lock_pid == "$$" ]]; then
-      rm -rf -- "$install_lock"
-    fi
-  }
-  trap remove_install_lock EXIT
-  printf '%s\n' "$$" >"$install_lock/pid.tmp"
-  mv -f -- "$install_lock/pid.tmp" "$install_lock/pid"
+    owned_install_locks+=("$install_lock")
+    printf '%s\n' "$$" >"$install_lock/pid.tmp"
+    mv -f -- "$install_lock/pid.tmp" "$install_lock/pid"
+  done
 }
 
 run_uninstall() {
-  local manifest_size header line line_number=1 entry_hash entry_path remainder path_kept=0 index seen_path
-  local -a manifest_hashes=() manifest_paths=() kept_paths=()
-  local -a seen_paths=()
+  local entry_path path_kept=0 index
+  local -a kept_paths=()
 
   if [[ ! -e $manifest_file && ! -L $manifest_file ]]; then
     echo "install.sh: no install manifest at $manifest_file; nothing to uninstall" >&2
     return 1
   fi
-  if [[ -L $manifest_dir || ! -d $manifest_dir ]]; then
-    echo "install.sh: refusing install manifest directory $manifest_dir: is a symlink or not a directory" >&2
-    return 1
-  fi
-  if [[ -L $manifest_file || ! -f $manifest_file ]]; then
-    echo "install.sh: refusing install manifest $manifest_file: is a symlink or not a regular file" >&2
-    return 1
-  fi
-  manifest_size="$(wc -c <"$manifest_file")"
-  if ((manifest_size > 65536)); then
-    echo "install.sh: refusing install manifest $manifest_file: exceeds 65536 bytes" >&2
-    return 1
-  fi
-  if ! cmp -s -- "$manifest_file" <(LC_ALL=C tr -d '\000' <"$manifest_file"); then
-    echo "install.sh: refusing install manifest $manifest_file: contains NUL bytes" >&2
-    return 1
-  fi
-  if ! IFS= read -r header <"$manifest_file" || [[ $header != 'thegn-install-manifest 1' ]]; then
-    echo "install.sh: refusing install manifest $manifest_file: invalid version header" >&2
-    return 1
-  fi
-
-  while IFS= read -r line || [[ -n $line ]]; do
-    ((line_number += 1))
-    if [[ ! $line =~ ^[0-9a-f]{64}$'\t'/.+$ ]]; then
-      echo "install.sh: refusing manifest line $line_number: entry is outside this install's roots; pass the bindir you installed to" >&2
-      return 1
-    fi
-    entry_hash="${line%%$'\t'*}"
-    entry_path="${line#*$'\t'}"
-    case "$entry_path" in
-    "$bindir/thegn" | "$tg_tui" | "$bindir/tg" | "$batteries_marker" | "$batteries_config" | "$batteries_root/bin/alacritty") ;;
-    *)
-      if ((desktop_integration)) && [[ $entry_path == "$icon_file" || $entry_path == "$desktop_file" ]]; then
-        :
-      elif [[ $entry_path == "$batteries_font_dir/"* ]]; then
-        remainder="${entry_path#"$batteries_font_dir/"}"
-        if [[ -z $remainder || $remainder == */* || $remainder != *.ttf ]]; then
-          echo "install.sh: refusing manifest line $line_number: entry is outside this install's roots; pass the bindir you installed to" >&2
-          return 1
-        fi
-      else
-        echo "install.sh: refusing manifest line $line_number: entry is outside this install's roots; pass the bindir you installed to" >&2
-        return 1
-      fi
-      ;;
-    esac
-    if ((${#seen_paths[@]})); then
-      for seen_path in "${seen_paths[@]}"; do
-        if [[ $seen_path == "$entry_path" ]]; then
-          echo "install.sh: refusing manifest line $line_number: duplicate path $entry_path" >&2
-          return 1
-        fi
-      done
-    fi
-    seen_paths+=("$entry_path")
-    manifest_hashes+=("$entry_hash")
-    manifest_paths+=("$entry_path")
-  done < <(tail -n +2 "$manifest_file")
-
-  if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
-    echo "install.sh: sha256sum or shasum is required to verify the install manifest" >&2
-    return 1
-  fi
+  check_destination_chain "$XDG_DATA_HOME" || return 1
+  check_destination_chain "$manifest_dir" || return 1
   if ((!dry_run)); then
     acquire_install_lock
   fi
+  read_manifest || return 1
   if [[ -e $config_file || -L $config_file ]]; then
     echo "kept your config: $config_file"
   fi
@@ -527,10 +553,13 @@ run_uninstall() {
 preflight() {
   preflight_conflict=0
   local dir path component current
+  local -a path_roots path_components destination_dirs
   # A safe leaf is not enough if an ancestor can redirect writes elsewhere.
   # Reject symlink components in every selected destination path before making
   # directories, including ancestors above XDG roots and bindir.
-  for path in "$bindir" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$macos_app_dir"; do
+  path_roots=("$bindir" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME")
+  ((macos_app)) && path_roots+=("$macos_app_dir")
+  for path in "${path_roots[@]}"; do
     [[ $path == /* ]] || continue
     if [[ $path == *[[:cntrl:]]* ]]; then
       report_conflict "$path" "contains a control character"
@@ -546,6 +575,19 @@ preflight() {
         break
       fi
     done
+  done
+  destination_dirs=("$bindir" "$config_dir" "$manifest_dir")
+  if ((desktop_integration)); then
+    destination_dirs+=("$apps_dir" "$icon_dir")
+  fi
+  if ((batteries)); then
+    destination_dirs+=("$batteries_root/bin" "$batteries_font_dir" "$(dirname "$batteries_config")")
+  fi
+  if ((macos_app)); then
+    destination_dirs+=("$macos_app_dir")
+  fi
+  for path in "${destination_dirs[@]}"; do
+    check_destination_chain "$path" || true
   done
   for dir in "$bindir" "$config_dir"; do
     if [[ -L $dir ]]; then
@@ -579,6 +621,18 @@ preflight() {
   if ((desktop_integration)) && ! desktop_quote_arg "$bindir/tg" >/dev/null; then
     report_conflict "$bindir" "cannot be represented in a freedesktop Exec field"
   fi
+  if ((desktop_integration)) && [[ $bindir == *%* ]]; then
+    report_conflict "$bindir" "literal percent paths are not discoverable by supported desktop launchers"
+  fi
+  if ((desktop_integration)) && ! command -v desktop-file-validate >/dev/null 2>&1; then
+    report_conflict "$desktop_file" "desktop-file-validate is required to validate the launcher"
+  fi
+  if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+    report_conflict "$manifest_file" "sha256sum or shasum is required"
+  fi
+  if [[ -e $manifest_file || -L $manifest_file ]]; then
+    read_manifest || preflight_conflict=1
+  fi
   check_file_shape "$bindir/thegn"
   for path in "$bindir/thegn" "$tg_tui" "$bindir/tg"; do
     if [[ -e $path || -L $path ]]; then
@@ -600,9 +654,8 @@ preflight() {
   fi
 
   if [[ -e $manifest_file || -L $manifest_file ]]; then
-    if [[ -L $manifest_file || ! -f $manifest_file ]] ||
-      ! IFS= read -r dir <"$manifest_file" || [[ $dir != 'thegn-install-manifest 1' ]]; then
-      report_conflict "$manifest_file" "existing install manifest is not a regular version 1 manifest"
+    if ((!manifest_loaded)); then
+      read_manifest || preflight_conflict=1
     fi
   fi
 
@@ -618,6 +671,11 @@ preflight() {
     done
     check_file_shape "$batteries_config"
     check_file_shape "$batteries_marker"
+    for path in "$batteries_marker" "$batteries_config" "$batteries_root/bin/alacritty"; do
+      if [[ -e $path || -L $path ]] && ! manifest_owns_file "$path"; then
+        report_conflict "$path" "existing batteries artifact is not owned by a matching install manifest"
+      fi
+    done
     if [[ $batteries_terminal_source == user-local ]]; then
       local missing=()
       command -v tar >/dev/null 2>&1 || missing+=(tar)
@@ -650,6 +708,11 @@ fi
 
 if ((dry_run)); then
   echo "dry-run: preflight passed; no files will be changed"
+  if [[ -e $config_file ]]; then
+    echo "config: preserve existing $config_file"
+  else
+    echo "config: create private default -> $config_file"
+  fi
   echo "$bindir/thegn <- copy of $release_bin"
   echo "$bindir/tg-tui wrapper -> $bindir/thegn (current terminal)"
   if ((batteries)); then
@@ -657,6 +720,7 @@ if ((dry_run)); then
   else
     echo "$bindir/tg wrapper -> $tg_tui (current terminal); tg -s|--standalone -> alacritty --config-file $alacritty_config -e $tg_tui"
   fi
+  echo "manifest: publish versioned ownership record -> $manifest_file (last)"
   if ((batteries)); then
     echo "batteries terminal ($batteries_terminal_source): $batteries_terminal"
     if [[ $batteries_terminal_source == user-local ]]; then
@@ -693,19 +757,34 @@ if ((preflight_conflict)); then
   exit 1
 fi
 
-declare -a journal_targets=() journal_backups=() staged_files=() backup_dirs=()
+declare -a journal_targets=() journal_backups=() journal_published=() staged_files=() backup_dirs=()
+declare -a published_battery_paths=()
+transaction_committed=0
 desktop_validation_dir=""
 rollback_install() {
-  local i target backup failed=0
+  local i target backup failed=0 entry_failed
   for ((i = ${#journal_targets[@]} - 1; i >= 0; i--)); do
     target="${journal_targets[i]}"
     backup="${journal_backups[i]}"
+    entry_failed=0
     if [[ $backup == new ]]; then
-      if ! rm -f -- "$target"; then
+      if [[ ${journal_published[i]} == 1 ]] && ! rm -f -- "$target"; then
         failed=1
       fi
     elif [[ -n $backup ]]; then
-      if ! rm -f -- "$target" || ! mv -f -- "$backup" "$target"; then
+      if [[ -e $backup || -L $backup ]]; then
+        if [[ ${journal_published[i]} == 1 ]] && ! rm -f -- "$target"; then
+          entry_failed=1
+          failed=1
+        fi
+        if ((entry_failed == 0)) && ln "$backup" "$target"; then
+          if ! rm -f -- "$backup"; then
+            failed=1
+          fi
+        else
+          failed=1
+        fi
+      elif [[ ! -e $target && ! -L $target ]]; then
         failed=1
       fi
     fi
@@ -713,16 +792,17 @@ rollback_install() {
   return "$failed"
 }
 cleanup_install() {
-  local status=$?
+  local status=$? rollback_succeeded=1
   trap - EXIT
-  if ((status != 0)) && ((${#journal_targets[@]} > 0)); then
+  if ((status != 0 && !transaction_committed)) && ((${#journal_targets[@]} > 0)); then
     if rollback_install; then
       echo "install.sh: install failed; restored the previous installation" >&2
     else
+      rollback_succeeded=0
       echo "install.sh: install failed; rollback was incomplete" >&2
     fi
   fi
-  if ((${#backup_dirs[@]} > 0)); then
+  if ((transaction_committed || rollback_succeeded)) && ((${#backup_dirs[@]} > 0)); then
     rm -rf -- "${backup_dirs[@]}"
   fi
   if [[ -n ${batteries_staging-} ]]; then
@@ -774,9 +854,8 @@ commit_file() {
   assert_destination_dirs
   if [[ -e $target || -L $target ]]; then
     if [[ $target == "$manifest_file" ]]; then
-      if [[ -L $target || ! -f $target ]] ||
-        ! IFS= read -r backup <"$target" || [[ $backup != 'thegn-install-manifest 1' ]]; then
-        echo "install.sh: refusing $target: existing manifest is not a regular version 1 manifest" >&2
+      if ! read_manifest; then
+        echo "install.sh: refusing $target: existing manifest is not trusted" >&2
         return 1
       fi
     elif ! manifest_owns_file "$target"; then
@@ -787,11 +866,19 @@ commit_file() {
     backup_dir_for_target="$(mktemp -d "$target_dir/.thegn-install-backup.XXXXXXXX")"
     backup_dirs+=("$backup_dir_for_target")
     backup="$backup_dir_for_target/original"
-    mv -f -- "$target" "$backup"
   fi
   journal_targets+=("$target")
   journal_backups+=("$backup")
-  mv -f -- "$tmp" "$target"
+  journal_published+=(0)
+  if [[ $backup != new && -e $target ]]; then
+    mv -f -- "$target" "$backup"
+  fi
+  if ! ln "$tmp" "$target"; then
+    echo "install.sh: refusing to publish over a path that appeared during install: $target" >&2
+    return 1
+  fi
+  journal_published[${#journal_published[@]}-1]=1
+  rm -f -- "$tmp"
 }
 
 # THEGN_INSTALL_FAIL_AFTER is a test-only fault-injection seam.
@@ -800,6 +887,14 @@ maybe_inject_failure() {
     echo "install.sh: injected failure after $1" >&2
     exit 1
   fi
+}
+
+stage_file() {
+  local target="$1" mode="$2"
+  mkdir -p "$(dirname "$target")"
+  staged_path="$(mktemp "$(dirname "$target")/.thegn-install.XXXXXXXX")"
+  staged_files+=("$staged_path")
+  chmod "$mode" "$staged_path"
 }
 
 command -v cargo >/dev/null || {
@@ -817,24 +912,25 @@ fi
 
 if ((batteries)) && [[ $batteries_terminal_source == user-local ]]; then
   assert_destination_dirs
-  mkdir -p "$batteries_root"
-  # The user-local Alacritty build is intentionally outside the file rollback
-  # journal, like the generated macOS app bundle.
-  cargo install --locked --root "$batteries_root" alacritty --version "$batteries_alacritty_version"
+  mkdir -p "$manifest_dir"
+  batteries_staging="$(mktemp -d "$manifest_dir/.batteries-stage.XXXXXXXX")"
+  chmod 0700 "$batteries_staging"
+  cargo install --locked --root "$batteries_staging/root" alacritty --version "$batteries_alacritty_version"
+  if [[ ! -f $batteries_staging/root/bin/alacritty || -L $batteries_staging/root/bin/alacritty ]]; then
+    echo "install.sh: staged Alacritty build did not produce a regular executable" >&2
+    exit 1
+  fi
+  stage_file "$batteries_terminal" 0755
+  cp "$batteries_staging/root/bin/alacritty" "$staged_path"
+  chmod 0755 "$staged_path"
+  commit_file "$staged_path" "$batteries_terminal"
+  maybe_inject_failure batteries-alacritty
 fi
 
 # COPY, don't symlink into target/. A symlink to $here/target/release/thegn
 # breaks the moment you `cargo clean`, prune the worktree, or move the repo —
 # silently, and only when you next try to launch. An installed binary should
 # survive the source tree it came from. Re-run install.sh to pick up a rebuild.
-stage_file() {
-  local target="$1" mode="$2"
-  mkdir -p "$(dirname "$target")"
-  staged_path="$(mktemp "$(dirname "$target")/.thegn-install.XXXXXXXX")"
-  staged_files+=("$staged_path")
-  chmod "$mode" "$staged_path"
-}
-
 stage_file "$bindir/thegn" 0755
 binary_tmp="$staged_path"
 install -m755 "$release_bin" "$binary_tmp"
@@ -914,9 +1010,11 @@ if ((batteries)); then
   # The staging tree lives under the user data root and is private because it
   # contains an untrusted downloaded archive before verification/extraction.
   mkdir -p "$manifest_dir"
-  batteries_staging="$(mktemp -d "$manifest_dir/.batteries-stage.XXXXXXXX")"
-  chmod 0700 "$batteries_staging"
-  mkdir "$batteries_staging/extracted"
+  if [[ -z ${batteries_staging-} ]]; then
+    batteries_staging="$(mktemp -d "$manifest_dir/.batteries-stage.XXXXXXXX")"
+    chmod 0700 "$batteries_staging"
+  fi
+  mkdir -p "$batteries_staging/extracted"
   if [[ -n ${THEGN_INSTALL_BATTERIES_FONT_SRC-} ]]; then
     cp "$THEGN_INSTALL_BATTERIES_FONT_SRC" "$batteries_staging/FiraCode.tar.xz"
   else
@@ -941,6 +1039,7 @@ if ((batteries)); then
     cp "$font_file" "$font_tmp"
     chmod 0644 "$font_tmp"
     commit_file "$font_tmp" "$batteries_font_dir/$font_name"
+    published_battery_paths+=("$batteries_font_dir/$font_name")
     published_font=1
     maybe_inject_failure font
   done
@@ -955,6 +1054,7 @@ if ((batteries)); then
     cp "$here/config/alacritty.toml" "$batteries_config_tmp"
     chmod 0644 "$batteries_config_tmp"
     commit_file "$batteries_config_tmp" "$batteries_config"
+    published_battery_paths+=("$batteries_config")
     batteries_config_created=1
     maybe_inject_failure batteries-config
   fi
@@ -972,6 +1072,10 @@ alacritty_config=$batteries_config
 EOF
   chmod 0644 "$batteries_marker_tmp"
   commit_file "$batteries_marker_tmp" "$batteries_marker"
+  published_battery_paths+=("$batteries_marker")
+  if [[ $batteries_terminal_source == user-local ]]; then
+    published_battery_paths+=("$batteries_terminal")
+  fi
   maybe_inject_failure batteries-marker
   if command -v fc-cache >/dev/null 2>&1; then
     if ! fc-cache -f "$batteries_font_dir" >/dev/null 2>&1; then
@@ -1072,14 +1176,12 @@ if [[ ! -e $config_file && ! -L $config_file ]]; then
   config_tmp="$staged_path"
   cp "$here/config/config.toml.example" "$config_tmp"
   chmod 0600 "$config_tmp"
-  if mv -n "$config_tmp" "$config_file"; then
-    if [[ -e $config_tmp || -L $config_tmp ]]; then
-      rm -f -- "$config_tmp"
-    else
-      journal_targets+=("$config_file")
-      journal_backups+=(new)
-      echo "wrote default config: $config_file"
-    fi
+  if ln "$config_tmp" "$config_file"; then
+    journal_targets+=("$config_file")
+    journal_backups+=(new)
+    journal_published+=(1)
+    rm -f -- "$config_tmp"
+    echo "wrote default config: $config_file"
   else
     exit 1
   fi
@@ -1088,42 +1190,48 @@ fi
 mkdir -p "$manifest_dir"
 stage_file "$manifest_file" 0644
 manifest_tmp="$staged_path"
+manifest_entry() {
+  local path="$1" digest
+  [[ -f $path && ! -L $path ]] || return 1
+  digest="$(sha256 "$path")" || {
+    echo "install.sh: could not hash installed artifact $path" >&2
+    return 1
+  }
+  printf '%s\t%s\n' "$digest" "$path"
+}
+declare -a manifest_artifacts=("$bindir/thegn" "$tg_tui" "$bindir/tg")
+if ((manifest_loaded)); then
+  for ((index = 0; index < ${#manifest_paths[@]}; index++)); do
+    prior_path="${manifest_paths[index]}"
+    case "$prior_path" in
+    "$batteries_marker" | "$batteries_config" | "$batteries_root/bin/alacritty" | "$batteries_font_dir/"*.ttf)
+      if [[ -f $prior_path && ! -L $prior_path ]] &&
+        [[ $(sha256 "$prior_path") == "${manifest_hashes[index]}" ]]; then
+        manifest_artifacts+=("$prior_path")
+      fi
+      ;;
+    esac
+  done
+fi
+for battery_path in "${published_battery_paths[@]}"; do
+  path_seen=0
+  for prior_path in "${manifest_artifacts[@]}"; do
+    [[ $prior_path != "$battery_path" ]] || path_seen=1
+  done
+  ((path_seen)) || manifest_artifacts+=("$battery_path")
+done
+if ((desktop_integration)); then
+  manifest_artifacts+=("$icon_file" "$desktop_file")
+fi
 {
   printf 'thegn-install-manifest 1\n'
-  for artifact in "$bindir/thegn" "$tg_tui" "$bindir/tg"; do
-    artifact_absolute="$artifact"
-    [[ $artifact_absolute == /* ]] || artifact_absolute="$PWD/$artifact_absolute"
-    printf '%s\t%s\n' "$(sha256 "$artifact")" "$artifact_absolute"
+  for artifact in "${manifest_artifacts[@]}"; do
+    manifest_entry "$artifact"
   done
-  if ((batteries)); then
-    for artifact in "$batteries_marker" "$batteries_font_dir"/*.ttf; do
-      [[ -f $artifact ]] || continue
-      artifact_absolute="$artifact"
-      [[ $artifact_absolute == /* ]] || artifact_absolute="$PWD/$artifact_absolute"
-      printf '%s\t%s\n' "$(sha256 "$artifact")" "$artifact_absolute"
-    done
-    if ((batteries_config_created)); then
-      printf '%s\t%s\n' "$(sha256 "$batteries_config")" "$batteries_config"
-    fi
-    if [[ $batteries_terminal_source == user-local && -x $batteries_terminal ]]; then
-      printf '%s\t%s\n' "$(sha256 "$batteries_terminal")" "$batteries_terminal"
-    fi
-  fi
-  if ((desktop_integration)); then
-    if [[ -f $icon_file ]]; then
-      artifact_absolute="$icon_file"
-      [[ $artifact_absolute == /* ]] || artifact_absolute="$PWD/$artifact_absolute"
-      printf '%s\t%s\n' "$(sha256 "$icon_file")" "$artifact_absolute"
-    fi
-    if [[ -f $desktop_file ]]; then
-      artifact_absolute="$desktop_file"
-      [[ $artifact_absolute == /* ]] || artifact_absolute="$PWD/$artifact_absolute"
-      printf '%s\t%s\n' "$(sha256 "$desktop_file")" "$artifact_absolute"
-    fi
-  fi
 } >"$manifest_tmp"
 commit_file "$manifest_tmp" "$manifest_file"
 maybe_inject_failure manifest
+transaction_committed=1
 if ((${#backup_dirs[@]} > 0)); then
   rm -rf -- "${backup_dirs[@]}"
   backup_dirs=()
