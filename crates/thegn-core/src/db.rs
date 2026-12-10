@@ -1090,6 +1090,7 @@ static SEMANTIC_SWEEP_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static SEMANTIC_SWEEP_PATH: OnceLock<PathBuf> = OnceLock::new();
 static SEMANTIC_SWEEP_STARTED: std::sync::Once = std::sync::Once::new();
+static MEMORY_DB_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Opt in long-lived compositor and daemon processes to the semantic-index growth bound.
 /// Short CLI processes must not leave a second SQLite connection open when they exit.
@@ -1162,6 +1163,30 @@ fn spawn_semantic_sweep(path: PathBuf) -> std::io::Result<std::thread::JoinHandl
 }
 
 impl Db {
+    /// Open another connection to the same backing store as this handle.
+    /// Named in-memory databases stay alive while the original handle is held,
+    /// which lets daemon workers release the service mutex before resolution.
+    pub fn open_peer(&self) -> Result<Db> {
+        let path = self
+            .conn
+            .path()
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("database connection has no backing path"))?;
+        if path.to_string_lossy().starts_with("file:thegn-memory-") {
+            let conn = Connection::open_with_flags(
+                &path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            Self::init(conn)
+        } else {
+            Self::open_existing_write_at(&path)?
+                .ok_or_else(|| anyhow::anyhow!("database backing file disappeared"))
+        }
+    }
+
     /// Open an existing database for writes without bootstrapping, migrating,
     /// changing journal mode, or running startup pruning. Callers must hold the
     /// shared maintenance lease before using the returned handle.
@@ -1721,7 +1746,16 @@ impl Db {
 
     /// An isolated in-memory DB (tests): same schema/migration, no file.
     pub fn open_memory() -> Result<Db> {
-        Self::init(Connection::open_in_memory()?)
+        let nonce = MEMORY_DB_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let uri = format!("file:thegn-memory-{nonce}?mode=memory&cache=shared");
+        let conn = Connection::open_with_flags(
+            &uri,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Self::init(conn)
     }
 
     /// Open at an explicit path: exercises the real file-backed `open()` path

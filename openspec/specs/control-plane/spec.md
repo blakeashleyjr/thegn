@@ -25,6 +25,13 @@ or absolute filesystem paths.
 - **THEN** the reply preserves its internal-error status and code while hiding
   those details and gives a recovery step available to the caller
 
+#### Scenario: Agent launch resolution fails internally
+
+- **WHEN** an agent launch cannot open or resolve its state database, or its
+  blocking resolution worker fails
+- **THEN** HTTP and gRPC return the internal-error status and code with a
+  recovery hint, without exposing database paths or the underlying error chain
+
 ### Requirement: Expired daemon registry rows are swept in bounded batches
 
 Daemon startup SHALL purge up to 256 rows per state-scope alias whose heartbeat

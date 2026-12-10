@@ -7113,7 +7113,6 @@ pub fn launch_spec_full(
 ///
 /// Daemon agent opens use this form so the location, environment, trust and
 /// account reads share the same handle as prompt and launch resolution.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn launch_spec_full_with_db(
     cfg: &Config,
     worktree: &str,
@@ -7134,7 +7133,6 @@ pub(crate) fn launch_spec_full_with_db(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn launch_spec_full_with_db_impl(
     cfg: &Config,
     worktree: &str,
@@ -7151,7 +7149,8 @@ fn launch_spec_full_with_db_impl(
     // pragmas). The location read hands back the handle it opened, so the
     // state reads below reuse it instead of opening SQLite a second time —
     // this runs on the event loop for a drawer/menu launch.
-    let (mut loc, db) = if let Some(db) = supplied_db {
+    let mut opened_db = None;
+    let (mut loc, caller_db) = if let Some(db) = supplied_db {
         match GitLoc::for_worktree_op_in(db, Path::new(worktree), "pane launch") {
             Ok(loc) => (loc, Some(db)),
             Err(_) if !remote_placement_configured(cfg) => {
@@ -7161,7 +7160,10 @@ fn launch_spec_full_with_db_impl(
         }
     } else {
         match GitLoc::for_worktree_op_shared(Path::new(worktree), "pane launch") {
-            Ok((loc, db)) => (loc, db),
+            Ok((loc, db)) => {
+                opened_db = db;
+                (loc, None)
+            }
             Err(_) if !remote_placement_configured(cfg) => {
                 (GitLoc::Local(PathBuf::from(worktree)), None)
             }
@@ -7187,10 +7189,9 @@ fn launch_spec_full_with_db_impl(
     // No handle ⇒ the state DB did not exist yet (nothing recorded, so the
     // worktree is local) or the tolerated location refusal above: open it, as
     // the state reads below always did, creating it when absent.
-    let db = match db {
-        Some(db) => Some(db),
-        None => match Db::open() {
-            Ok(db) => Some(db),
+    if caller_db.is_none() && opened_db.is_none() {
+        match Db::open() {
+            Ok(db) => opened_db = Some(db),
             Err(error) => {
                 launch_state_gate(
                     cfg,
@@ -7199,10 +7200,10 @@ fn launch_spec_full_with_db_impl(
                     "the state database could not be opened, so this worktree's saved sandbox override, selected environment and credential-overlay gate cannot be checked",
                     &worktree_isolation_read_failure(worktree, &error),
                 )?;
-                None
             }
-        },
-    }; // best-effort for shells: choice recording and repo-root lookups fall back to local git below
+        }
+    }
+    let db = caller_db.or(opened_db.as_ref()); // best-effort for shells: choice recording and repo-root lookups fall back to local git below
 
     // Record the choice for the dashboard / `--resume` (keyed by worktree path).
     // Two launches are deliberately NOT recorded as the worktree's remembered
@@ -7210,7 +7211,7 @@ fn launch_spec_full_with_db_impl(
     // their dotfiles), and tool drawers (yazi/lazygit/editor/diff) — those are
     // overlays, not the worktree's agent, and are auto-prewarmed on every switch,
     // so recording them would clobber the real choice on every worktree.
-    let saved_backend = match db.as_ref() {
+    let saved_backend = match db {
         Some(db) => {
             if !extras.suppress_agent_record
                 && choice != "clean-shell"
@@ -7238,7 +7239,6 @@ fn launch_spec_full_with_db_impl(
     // The local repo root drives the per-repo sandbox overlay + slug. Prefer the
     // DB (carries remote worktrees with no local cwd), else climb from the path.
     let recorded_root = match db
-        .as_ref()
         .map(|db| thegn_core::db::retry_transient(|| db.repo_root_for(worktree)))
     {
         Some(Ok(root)) => root,
@@ -7262,7 +7262,7 @@ fn launch_spec_full_with_db_impl(
 
     // The selected execution environment: the worktree's own `env_name`, else
     // its workspace's. `resolve_env` falls through to the repo/global default.
-    let selected_env = match db.as_ref() {
+    let selected_env = match db {
         Some(db) => match thegn_core::db::retry_transient(|| {
             db.effective_env_checked(worktree, &repo_root.to_string_lossy())
         }) {
@@ -7284,7 +7284,7 @@ fn launch_spec_full_with_db_impl(
     // THE-2054: a provider row stored under an older transport (e.g. the
     // vendor `sprite exec` CLI before `exec = auto` ignored it) is healed to the
     // env's current control prefix before anything launches through it.
-    if let Some(db) = db.as_ref()
+    if let Some(db) = db
         && let Some(fresh) = crate::provision_gate::heal_provider_prefix(
             db,
             cfg,
@@ -7312,7 +7312,7 @@ fn launch_spec_full_with_db_impl(
             name: selected_env.clone(),
             profile: None,
         },
-        db.as_ref(),
+        db,
     )?;
     if let Some(target) = outcome.route_ssh_target.as_ref() {
         crate::remote_enqueue_auth::reconcile_ssh_credential(cfg, target, &repo_root, worktree)?;
@@ -7329,7 +7329,7 @@ fn launch_spec_full_with_db_impl(
     // heal immediately) — the stale row `loc` may point at a dead provider the
     // env no longer resolves to.
     if let Some(blob) = outcome.location.as_deref() {
-        let fresh = crate::provision_gate::rebind_resolved_location(db.as_ref(), worktree, blob);
+        let fresh = crate::provision_gate::rebind_resolved_location(db, worktree, blob);
         if fresh.is_remote() {
             // A sandbox whose repository cannot be provisioned ends the open
             // here (THE-2014) instead of falling into the unprovisioned halt.
@@ -7346,7 +7346,7 @@ fn launch_spec_full_with_db_impl(
                 .name;
             provision_provider_repo(cfg, &repo_root, worktree, &env_name, &fresh, branch)?;
         }
-    } else if let Some(db) = db.as_ref()
+    } else if let Some(db) = db
         && should_heal_degraded_location(
             outcome.degraded_from_provider,
             db.location_for(worktree).ok().flatten().as_deref(),
@@ -7386,7 +7386,7 @@ fn launch_spec_full_with_db_impl(
     // simply not applied, so a registry problem can never lock the user out
     // of a terminal.
     if !loc.is_remote()
-        && let Some(db) = db.as_ref()
+        && let Some(db) = db
     {
         match thegn_core::db::retry_transient(|| repo_slug_checked(db, &repo_root)) {
             Ok(Some(slug)) => credential_overlay_gate(cfg, db, &slug, choice)?,
@@ -7401,7 +7401,7 @@ fn launch_spec_full_with_db_impl(
         }
     }
     let mut resolved = (!loc.is_remote())
-        .then_some(db.as_ref())
+        .then_some(db)
         .flatten()
         .map(|db| {
             let slug = repo_slug(db, &repo_root);
@@ -7577,14 +7577,13 @@ fn launch_spec_full_with_db_impl(
                 return false;
             }
             let approvals = db
-                .as_ref()
                 .map(|db| {
                     crate::handlers::repo_trust::approvals_for(db, &repo_root.to_string_lossy())
                 })
                 .unwrap_or_else(thegn_core::config_resolve::Approvals::deny_all);
             match crate::handlers::repo_trust::effective_environment_for_worktree(
                 cfg,
-                db.as_ref(),
+                db,
                 &repo_root,
                 Path::new(worktree),
                 None,
@@ -7621,7 +7620,7 @@ fn launch_spec_full_with_db_impl(
         &loc,
         &resolved,
         devshell.as_ref(),
-        db.as_ref(),
+        db,
     );
 
     // Mark the resolved sandbox as pane-daemon-owned when this pane is
@@ -7750,7 +7749,7 @@ fn launch_spec_full_with_db_impl(
     // different column from `sandbox_backend`, which stays the user's pick and
     // drives the next resolution. Best-effort: the DB is a cache, and failing to
     // record a label must never take down a launch.
-    if let Some(db) = db.as_ref() {
+    if let Some(db) = db {
         let _ = db.set_worktree_observed(worktree, &spec.backend); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
     }
     Ok(spec)
