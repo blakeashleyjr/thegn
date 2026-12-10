@@ -6,6 +6,25 @@ TBD - created by archiving change bound-public-share-output. Update Purpose afte
 
 ## Requirements
 
+### Requirement: Preserve host-supervised lifecycle writes
+
+The host SHALL enqueue share lifecycle state transitions and generation
+rebinding as critical database work so queue limits do not discard them. A
+failed lifecycle write SHALL emit a warning naming the failed operation. If
+startup cannot read persisted shares, it SHALL report that restore was skipped
+instead of silently treating the database as empty.
+
+#### Scenario: Lifecycle writes encounter a full queue
+
+- **WHEN** a host-supervised share changes state while the ordinary database
+  write queue is full
+- **THEN** its lifecycle write remains queued as critical work
+
+#### Scenario: Startup cannot read lifecycle state
+
+- **WHEN** startup opens the database but cannot read the saved share rows
+- **THEN** share restore is skipped and a warning explains why
+
 ### Requirement: Isolate per-share state by canonical ownership identity
 
 The share service SHALL derive each per-share state directory from a
