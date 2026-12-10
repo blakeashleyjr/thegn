@@ -1,6 +1,66 @@
 //! Canonical issue identity helpers for pipeline admission (THE-262).
 
+use crate::identity::RepositoryId;
+use sha2::{Digest, Sha256};
 use std::fmt;
+
+/// The domain used to derive persisted pipeline lease names.
+const PIPELINE_LEASE_DOMAIN: &[u8] = b"thegn/pipeline-lease/v1\0";
+
+/// Issue or run identity protected by a pipeline lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipelineLeaseScope<'a> {
+    Issue(&'a str),
+    Run(&'a str),
+}
+
+/// Build the one persisted lease key for a repository authority and pipeline scope.
+///
+/// Issue scopes use the roster's canonical issue spelling and fold ASCII case,
+/// matching [`same_issue`]'s issue-key comparison. Run scopes are opaque,
+/// case-sensitive printable ASCII identifiers. The repository component comes
+/// from Git's canonical common-directory identity, so checkout basenames and
+/// linked worktree paths cannot create separate claims for one repository.
+pub fn canonical_pipeline_lease_name(
+    repository: RepositoryId,
+    scope: PipelineLeaseScope<'_>,
+) -> Result<String, IssueIdentityError> {
+    let (kind, canonical_scope) = match scope {
+        PipelineLeaseScope::Issue(raw) => (
+            b"issue".as_slice(),
+            if raw.len() > 128 {
+                return Err(IssueIdentityError::Invalid {
+                    raw: raw.to_string(),
+                });
+            } else {
+                canonical_issue_id(raw)?.to_ascii_lowercase()
+            },
+        ),
+        PipelineLeaseScope::Run(raw) => {
+            if raw.is_empty()
+                || raw.len() > 128
+                || !raw.bytes().all(|byte| (b'!'..=b'~').contains(&byte))
+            {
+                return Err(IssueIdentityError::Invalid {
+                    raw: raw.to_string(),
+                });
+            }
+            (b"run".as_slice(), raw.to_string())
+        }
+    };
+
+    let mut hash = Sha256::new();
+    hash.update(PIPELINE_LEASE_DOMAIN);
+    hash.update(kind);
+    hash.update([0]);
+    hash.update(canonical_scope.as_bytes());
+    let digest = hash.finalize();
+    let mut name = format!("pl1:{}:", repository.hex());
+    for byte in &digest[..20] {
+        name.push_str(&format!("{byte:02x}"));
+    }
+    Ok(name)
+}
 
 /// Split an issue id using the historical pipeline artifact-key rule.
 ///
@@ -138,7 +198,11 @@ fn split_account_identity(key: &str) -> (&str, Option<&str>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{admission_issue_id, canonical_issue_id, same_issue, split_issue_id};
+    use super::{
+        PipelineLeaseScope, admission_issue_id, canonical_issue_id, canonical_pipeline_lease_name,
+        same_issue, split_issue_id,
+    };
+    use crate::identity::RepositoryId;
 
     #[test]
     fn canonical_issue_id_lowercases_the_provider_and_trims() {
@@ -210,5 +274,50 @@ mod tests {
         ] {
             assert_eq!(split_issue_id(input).1, old_raw, "{input:?}");
         }
+    }
+
+    #[test]
+    fn pipeline_lease_name_canonicalizes_issue_aliases_and_binds_repository_authority() {
+        let repo = RepositoryId::from_bytes([7; 32]);
+        let alias =
+            canonical_pipeline_lease_name(repo, PipelineLeaseScope::Issue(" LINEAR:the-74 "))
+                .unwrap();
+        let canonical =
+            canonical_pipeline_lease_name(repo, PipelineLeaseScope::Issue("linear:THE-74"))
+                .unwrap();
+        assert_eq!(alias, canonical);
+
+        let other_repo = canonical_pipeline_lease_name(
+            RepositoryId::from_bytes([8; 32]),
+            PipelineLeaseScope::Issue("linear:THE-74"),
+        )
+        .unwrap();
+        assert_ne!(canonical, other_repo);
+        assert_eq!(canonical.len(), 109);
+    }
+
+    #[test]
+    fn pipeline_lease_name_refuses_invalid_alias_spellings() {
+        let repo = RepositoryId::from_bytes([7; 32]);
+        let too_long = "界".repeat(44);
+        for issue in [
+            "",
+            "linear:",
+            " linear:THE 74 ",
+            "linear:X\n",
+            too_long.as_str(),
+        ] {
+            assert!(canonical_pipeline_lease_name(repo, PipelineLeaseScope::Issue(issue)).is_err());
+        }
+    }
+
+    #[test]
+    fn pipeline_lease_name_separates_run_scopes_from_issue_scopes() {
+        let repo = RepositoryId::from_bytes([7; 32]);
+        let issue =
+            canonical_pipeline_lease_name(repo, PipelineLeaseScope::Issue("run-7")).unwrap();
+        let run = canonical_pipeline_lease_name(repo, PipelineLeaseScope::Run("run-7")).unwrap();
+        assert_ne!(issue, run);
+        assert!(canonical_pipeline_lease_name(repo, PipelineLeaseScope::Run("bad scope")).is_err());
     }
 }

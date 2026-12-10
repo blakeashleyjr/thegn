@@ -227,8 +227,8 @@ pub enum Action {
         /// Lease lifetime in seconds (5–86400); renew before it lapses. Out-of-range values are refused before any write.
         #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(i64).range(thegn_core::db::MIN_LEASE_TTL_SECS..=thegn_core::db::MAX_LEASE_TTL_SECS))]
         ttl: i64,
-        /// The lease name — one pipeline per name; non-whitespace printable ASCII, at most 128 bytes.
-        #[arg(long, default_value = "lead")]
+        /// The issue id whose pipeline lease is addressed; aliases map to the same repository-scoped lease.
+        #[arg(long)]
         name: String,
         #[arg(long)]
         json: bool,
@@ -1352,10 +1352,16 @@ fn claim(
 
 /// `dispatch lease` — monitor ownership.
 fn lease(action: &str, owner: Option<&str>, ttl: i64, name: &str, json: bool) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let repository = thegn_core::repo::repository_id(&cwd)?;
+    let name = thegn_core::pipeline_identity::canonical_pipeline_lease_name(
+        repository,
+        thegn_core::pipeline_identity::PipelineLeaseScope::Issue(name),
+    )?;
     let db = Db::open()?;
     match action {
         "show" => {
-            let row = db.pipeline_lease_row(name)?;
+            let row = db.pipeline_lease_row(&name)?;
             let now = thegn_core::util::now_ms();
             let outcome = lease_show_outcome(row.as_ref(), now);
             let holder = row.as_ref().map(|(owner, _)| owner);
@@ -1377,7 +1383,7 @@ fn lease(action: &str, owner: Option<&str>, ttl: i64, name: &str, json: bool) ->
                 ("live", Some(owner), Some(ms)) => {
                     outln!(
                         "lease {}: held by {} ({}s left)",
-                        pipeline_report::display_cell(name),
+                        pipeline_report::display_cell(&name),
                         pipeline_report::display_cell(owner),
                         ms / 1000
                     )
@@ -1385,11 +1391,11 @@ fn lease(action: &str, owner: Option<&str>, ttl: i64, name: &str, json: bool) ->
                 ("expired", Some(owner), _) => {
                     outln!(
                         "lease {}: expired (last held by {})",
-                        pipeline_report::display_cell(name),
+                        pipeline_report::display_cell(&name),
                         pipeline_report::display_cell(owner)
                     )
                 }
-                _ => outln!("lease {}: free", pipeline_report::display_cell(name)),
+                _ => outln!("lease {}: free", pipeline_report::display_cell(&name)),
             }
             Ok(())
         }
@@ -1398,7 +1404,7 @@ fn lease(action: &str, owner: Option<&str>, ttl: i64, name: &str, json: bool) ->
                 anyhow::anyhow!("--owner is required for `{action}` (a stable id for this monitor)")
             })?;
             if action == "release" {
-                let row = db.release_pipeline_lease_row(name, owner)?;
+                let row = db.release_pipeline_lease_row(&name, owner)?;
                 let now = thegn_core::util::now_ms();
                 let outcome = lease_release_outcome(owner, row.as_ref(), now);
                 let released = outcome == "released";
@@ -1411,7 +1417,7 @@ fn lease(action: &str, owner: Option<&str>, ttl: i64, name: &str, json: bool) ->
                 }
                 outln!(
                     "lease {}: {}",
-                    pipeline_report::display_cell(name),
+                    pipeline_report::display_cell(&name),
                     match outcome {
                         "released" => "released",
                         "missing" => "missing",
@@ -1422,7 +1428,7 @@ fn lease(action: &str, owner: Option<&str>, ttl: i64, name: &str, json: bool) ->
                 return Ok(());
             }
             if action == "renew" {
-                let renewed = db.renew_pipeline_lease(name, owner, ttl)?;
+                let renewed = db.renew_pipeline_lease(&name, owner, ttl)?;
                 let (outcome, holder) =
                     lease_renewal_outcome(owner, renewed, thegn_core::util::now_ms());
                 if json {
@@ -1432,23 +1438,23 @@ fn lease(action: &str, owner: Option<&str>, ttl: i64, name: &str, json: bool) ->
                         "holder": holder,
                     }))?;
                 } else {
-                    outln!("lease {}: {outcome}", pipeline_report::display_cell(name));
+                    outln!("lease {}: {outcome}", pipeline_report::display_cell(&name));
                 }
                 if outcome != "renewed" {
                     anyhow::bail!("lease {name} renewal failed: {outcome}");
                 }
                 return Ok(());
             }
-            match db.acquire_pipeline_lease_fenced(name, owner, ttl)? {
+            match db.acquire_pipeline_lease_fenced(&name, owner, ttl)? {
                 Ok(generation) => {
                     if json {
                         return super::emit_json(
-                            &serde_json::json!({ "acquired": true, "owner": owner, "ttl": ttl, "generation": generation }),
+                            &serde_json::json!({ "acquired": true, "name": name, "owner": owner, "ttl": ttl, "generation": generation }),
                         );
                     }
                     outln!(
                         "lease {}: held by {} for {ttl}s (generation {generation})",
-                        pipeline_report::display_cell(name),
+                        pipeline_report::display_cell(&name),
                         pipeline_report::display_cell(owner)
                     );
                     Ok(())
@@ -1463,7 +1469,7 @@ fn lease(action: &str, owner: Option<&str>, ttl: i64, name: &str, json: bool) ->
                         "lease {} is held by {} — another monitor is already driving \
                          this pipeline. Stop it, or wait for its lease to lapse, before starting \
                          a second one.\n(exit 2 — retryable)",
-                        pipeline_report::display_cell(name),
+                        pipeline_report::display_cell(&name),
                         pipeline_report::display_cell(&holder)
                     ))))
                 }

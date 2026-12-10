@@ -209,7 +209,8 @@ transitions. Retry parking and settling require the current `running` or
 run is checked against its session and run generation, and an illegal edge
 leaves the row untouched. Successful retry publication increments the
 generation.
-`thegn dispatch lease acquire` prints the lease generation,
+`thegn dispatch lease acquire --name <issue-id>` derives a repository-scoped
+canonical lease name and prints it with the lease generation,
 including as `generation` in `--json`. Each new acquisition gets a higher
 generation; a live same-owner reacquire returns the current generation.
 

@@ -2932,6 +2932,34 @@ mod tests {
     }
 
     #[test]
+    fn canonical_issue_spellings_contend_for_one_pipeline_lease() {
+        let db = Db::open_memory().unwrap();
+        let repository = crate::identity::RepositoryId::from_bytes([9; 32]);
+        let first = crate::pipeline_identity::canonical_pipeline_lease_name(
+            repository,
+            crate::pipeline_identity::PipelineLeaseScope::Issue("LINEAR:THE-74"),
+        )
+        .unwrap();
+        let alias = crate::pipeline_identity::canonical_pipeline_lease_name(
+            repository,
+            crate::pipeline_identity::PipelineLeaseScope::Issue("linear:the-74"),
+        )
+        .unwrap();
+
+        assert_eq!(first, alias);
+        assert_eq!(
+            db.acquire_pipeline_lease(&first, "lead-a", MIN_LEASE_TTL_SECS)
+                .unwrap(),
+            Ok(())
+        );
+        assert_eq!(
+            db.acquire_pipeline_lease(&alias, "lead-b", MIN_LEASE_TTL_SECS)
+                .unwrap(),
+            Err("lead-a".to_string())
+        );
+    }
+
+    #[test]
     fn lease_acquisition_prunes_expired_foreign_rows() {
         let db = Db::open_memory().unwrap();
         db.conn()
