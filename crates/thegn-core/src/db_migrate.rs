@@ -3044,6 +3044,71 @@ pub(crate) fn verify_v124_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v125: preserve separate CI log rows for each provider run attempt.
+pub(crate) fn migrate_v125(conn: &Connection) -> Result<()> {
+    if has_column(conn, "ci_log_cache", "attempt_key") {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE ci_log_cache_v125 (
+           worktree TEXT NOT NULL,
+           run_id TEXT NOT NULL,
+           job_id TEXT NOT NULL,
+           job_name TEXT NOT NULL,
+           head_sha TEXT NOT NULL DEFAULT '',
+           text TEXT NOT NULL,
+           truncated INTEGER NOT NULL DEFAULT 0,
+           redacted INTEGER NOT NULL DEFAULT 1,
+           fetched_at INTEGER NOT NULL,
+           context TEXT NOT NULL DEFAULT '',
+           attempt INTEGER,
+           redaction_changed INTEGER,
+           attempt_key INTEGER NOT NULL DEFAULT -1,
+           PRIMARY KEY (worktree, run_id, job_id, attempt_key)
+         );
+         INSERT INTO ci_log_cache_v125
+           (worktree, run_id, job_id, job_name, head_sha, text, truncated, redacted,
+            fetched_at, context, attempt, redaction_changed, attempt_key)
+         SELECT worktree, run_id, job_id, job_name, head_sha, text, truncated, redacted,
+                fetched_at, context, attempt, redaction_changed, COALESCE(attempt, -1)
+         FROM ci_log_cache;
+         DROP TABLE ci_log_cache;
+         ALTER TABLE ci_log_cache_v125 RENAME TO ci_log_cache;
+         CREATE INDEX IF NOT EXISTS idx_ci_log_cache_worktree
+           ON ci_log_cache(worktree, fetched_at);",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn verify_v125_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT worktree, run_id, job_id, job_name, head_sha, text, truncated, redacted,
+                fetched_at, context, attempt, redaction_changed, attempt_key
+         FROM ci_log_cache LIMIT 0",
+    )
+    .map_err(|error| anyhow::anyhow!("schema v125 ci_log_cache is unusable ({error})"))?;
+    let mut statement = conn.prepare("PRAGMA table_info('ci_log_cache')")?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?))
+    })?;
+    let primary_key = rows
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|(_, position)| *position > 0)
+        .collect::<Vec<_>>();
+    if primary_key
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>()
+        != ["worktree", "run_id", "job_id", "attempt_key"]
+    {
+        anyhow::bail!("schema v125 ci_log_cache is missing its attempt-qualified primary key");
+    }
+    Ok(())
+}
+
 fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
     let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
     let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
@@ -7711,5 +7776,51 @@ mod tests {
             [],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn v125_preserves_ci_log_attempt_and_rekeys_cache_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ci_log_cache (
+               worktree TEXT NOT NULL, run_id TEXT NOT NULL, job_id TEXT NOT NULL,
+               job_name TEXT NOT NULL, head_sha TEXT NOT NULL DEFAULT '', text TEXT NOT NULL,
+               truncated INTEGER NOT NULL DEFAULT 0, redacted INTEGER NOT NULL DEFAULT 1,
+               fetched_at INTEGER NOT NULL, context TEXT NOT NULL DEFAULT '', attempt INTEGER,
+               redaction_changed INTEGER, PRIMARY KEY (worktree, run_id, job_id)
+             );
+             CREATE INDEX idx_ci_log_cache_worktree ON ci_log_cache(worktree, fetched_at);
+             INSERT INTO ci_log_cache
+               (worktree, run_id, job_id, job_name, text, fetched_at, attempt)
+             VALUES ('/wt/ci', 'run', 'job', 'tests', 'attempt three', 1, 3);",
+        )
+        .unwrap();
+
+        super::migrate_v125(&conn).unwrap();
+        super::migrate_v125(&conn).unwrap();
+        super::verify_v125_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO ci_log_cache
+             (worktree, run_id, job_id, job_name, text, fetched_at, attempt, attempt_key)
+             VALUES ('/wt/ci', 'run', 'job', 'tests', 'attempt four', 2, 4, 4)",
+            [],
+        )
+        .unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ci_log_cache WHERE worktree='/wt/ci' AND run_id='run' AND job_id='job'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+        let legacy_attempt_key: i64 = conn
+            .query_row(
+                "SELECT attempt_key FROM ci_log_cache WHERE attempt=3",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_attempt_key, 3);
     }
 }

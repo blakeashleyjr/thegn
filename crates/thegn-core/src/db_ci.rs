@@ -32,8 +32,47 @@ impl Db {
             .conn()
             .query_row(
                 "SELECT worktree, run_id, job_id, job_name, head_sha, text, truncated, redacted, fetched_at, context, attempt, redaction_changed
-                 FROM ci_log_cache WHERE worktree=?1 AND run_id=?2 AND job_id=?3",
+                 FROM ci_log_cache WHERE worktree=?1 AND run_id=?2 AND job_id=?3
+                 ORDER BY attempt_key DESC LIMIT 1",
                 params![worktree, run_id, job_id],
+                |r| {
+                    let version = r.get::<_, i64>(7)?;
+                    Ok(CiLogEntry {
+                        worktree: r.get(0)?,
+                        run_id: r.get(1)?,
+                        job_id: r.get(2)?,
+                        job_name: r.get(3)?,
+                        head_sha: r.get(4)?,
+                        text: r.get(5)?,
+                        truncated: r.get::<_, i64>(6)? != 0,
+                        redacted: version != 0,
+                        policy_version: u32::try_from(version).unwrap_or(0),
+                        fetched_at: r.get(8)?,
+                        context: r.get(9)?,
+                        attempt: r.get::<_, Option<i64>>(10)?.and_then(|n| u64::try_from(n).ok()),
+                        redaction_changed: r.get::<_, Option<i64>>(11)?.map(|n| n != 0),
+                    }
+                    .revalidated())
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub(crate) fn get_ci_log_entry_for_attempt(
+        &self,
+        worktree: &str,
+        run_id: &str,
+        job_id: &str,
+        attempt: Option<u64>,
+    ) -> Result<Option<CiLogEntry>> {
+        let attempt_key = attempt.and_then(|value| i64::try_from(value).ok()).unwrap_or(-1);
+        let row = self
+            .conn()
+            .query_row(
+                "SELECT worktree, run_id, job_id, job_name, head_sha, text, truncated, redacted, fetched_at, context, attempt, redaction_changed
+                 FROM ci_log_cache WHERE worktree=?1 AND run_id=?2 AND job_id=?3 AND attempt_key=?4",
+                params![worktree, run_id, job_id, attempt_key],
                 |r| {
                     let version = r.get::<_, i64>(7)?;
                     Ok(CiLogEntry {
@@ -102,9 +141,9 @@ impl Db {
             crate::ci_log::bounded_tail(&redacted, HARD_MAX_LOG_LINES, HARD_MAX_LOG_BYTES);
         self.conn().execute(
             "INSERT INTO ci_log_cache
-             (worktree, run_id, job_id, job_name, head_sha, text, truncated, redacted, fetched_at, context, attempt, redaction_changed)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
-             ON CONFLICT(worktree, run_id, job_id) DO UPDATE SET
+             (worktree, run_id, job_id, job_name, head_sha, text, truncated, redacted, fetched_at, context, attempt, redaction_changed, attempt_key)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+             ON CONFLICT(worktree, run_id, job_id, attempt_key) DO UPDATE SET
                job_name=?4, head_sha=?5, text=?6, truncated=?7, redacted=?8, fetched_at=?9, context=?10, attempt=?11, redaction_changed=?12
              WHERE ci_log_cache.job_name IS NOT excluded.job_name
                 OR ci_log_cache.head_sha IS NOT excluded.head_sha
@@ -130,7 +169,8 @@ impl Db {
                 },
                 entry.context,
                 entry.attempt.and_then(|n| i64::try_from(n).ok()),
-                changed.map(i64::from)
+                changed.map(i64::from),
+                entry.attempt.and_then(|n| i64::try_from(n).ok()).unwrap_or(-1)
             ],
         )?;
         Ok(())
@@ -492,6 +532,8 @@ mod tests {
 
     #[test]
     fn ci_log_cache_round_trips_attempt_and_redaction_changed() {
+        use crate::store::CacheStore;
+
         let db = Db::open_memory().unwrap();
         let mut entry = CiLogEntry::new(
             "/wt/attempt",
@@ -503,27 +545,46 @@ mod tests {
             1024,
             1,
         );
-        entry.attempt = Some(3);
+        entry.attempt = Some(1);
         entry.redaction_changed = Some(false);
         db.put_ci_log(&entry).unwrap();
-        let got = db.get_ci_log("/wt/attempt", "run", "job").unwrap().unwrap();
-        assert_eq!(got.attempt, Some(3));
+        let got = db
+            .get_ci_log_for_attempt("/wt/attempt", "run", "job", Some(1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.attempt, Some(1));
         assert_eq!(got.redaction_changed, Some(false));
         let listed = db.list_ci_logs("/wt/attempt").unwrap();
-        assert_eq!(listed[0].attempt, Some(3));
+        assert_eq!(listed[0].attempt, Some(1));
         assert_eq!(listed[0].redaction_changed, Some(false));
 
-        entry.attempt = Some(4);
+        entry.attempt = Some(2);
+        entry.text = "attempt two\n".into();
         db.put_ci_log(&entry).unwrap();
         let listed = db.list_ci_logs("/wt/attempt").unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].attempt, Some(4));
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().any(|stored| stored.attempt == Some(1)));
+        assert!(listed.iter().any(|stored| stored.attempt == Some(2)));
+        assert_eq!(
+            db.get_ci_log_for_attempt("/wt/attempt", "run", "job", Some(1))
+                .unwrap()
+                .unwrap()
+                .text,
+            "ordinary\n"
+        );
+        assert_eq!(
+            db.get_ci_log_for_attempt("/wt/attempt", "run", "job", Some(2))
+                .unwrap()
+                .unwrap()
+                .text,
+            "attempt two\n"
+        );
 
         entry.attempt = None;
         entry.run_id = "unknown".into();
         db.put_ci_log(&entry).unwrap();
         assert_eq!(
-            db.get_ci_log("/wt/attempt", "unknown", "job")
+            db.get_ci_log_for_attempt("/wt/attempt", "unknown", "job", None)
                 .unwrap()
                 .unwrap()
                 .attempt,
@@ -536,7 +597,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            db.get_ci_log("/wt/attempt", "unknown", "job")
+            db.get_ci_log_for_attempt("/wt/attempt", "unknown", "job", None)
                 .unwrap()
                 .unwrap()
                 .attempt,

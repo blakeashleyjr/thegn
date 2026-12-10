@@ -432,18 +432,40 @@ fn log(
     validate_id_at_cli(job_id)?;
     let wt = resolve_worktree(worktree);
     let key = GitLoc::worktree_cache_key(&wt);
+    let loc = GitLoc::for_worktree(&wt);
+    let (provider, context) = match thegn_svc::ci::provider_and_context_for(&loc, &cfg.ci) {
+        Some(value) => value,
+        None => {
+            let error = anyhow::anyhow!(NO_CI_PROVIDER_MESSAGE);
+            if json_out {
+                msg::warn(&format!(
+                    "ci: {}",
+                    thegn_core::terminal_text::display_text(&error.to_string())
+                ));
+                return super::emit_json(&serde_json::json!({ "error": error.to_string() }));
+            }
+            return Err(anyhow::anyhow!(
+                inert_controls(&error.to_string()).into_owned()
+            ));
+        }
+    };
+    let detail = provider
+        .run_detail(&loc, run_id)
+        .map_err(|error| error.to_string());
+    let identity = crate::ci_refresh::log_fill_identity(&detail, run_id, job_id);
     let cached = (cfg.ci.log_cache_runs > 0)
         .then(|| {
             Db::open()
                 .ok()
-                .and_then(|db| db.get_ci_log(&key, run_id, job_id).ok().flatten())
+                .and_then(|db| {
+                    db.get_ci_log_for_attempt(&key, run_id, job_id, identity.attempt)
+                        .ok()
+                        .flatten()
+                })
         })
         .flatten();
-    let current_context = cached
-        .as_ref()
-        .and_then(|_| thegn_svc::ci::cache_context(&GitLoc::for_worktree(&wt), &cfg.ci));
     let cached = cached.filter(|entry| {
-        crate::ci_refresh::served_log_cache_hit(entry, run_id, job_id, current_context.as_deref())
+        crate::ci_refresh::served_log_cache_hit(entry, run_id, job_id, context.as_deref())
     });
     let entry = if let Some(mut entry) = cached {
         // Cache rows have already been redacted and bounded. Re-apply the
@@ -464,29 +486,6 @@ fn log(
     let entry = match entry {
         Some(entry) => entry,
         None => {
-            let loc = GitLoc::for_worktree(&wt);
-            let (provider, context) = match thegn_svc::ci::provider_and_context_for(&loc, &cfg.ci) {
-                Some(value) => value,
-                None => {
-                    let error = anyhow::anyhow!(NO_CI_PROVIDER_MESSAGE);
-                    if json_out {
-                        msg::warn(&format!(
-                            "ci: {}",
-                            thegn_core::terminal_text::display_text(&error.to_string())
-                        ));
-                        return super::emit_json(
-                            &serde_json::json!({ "error": error.to_string() }),
-                        );
-                    }
-                    return Err(anyhow::anyhow!(
-                        inert_controls(&error.to_string()).into_owned()
-                    ));
-                }
-            };
-            let detail = provider
-                .run_detail(&loc, run_id)
-                .map_err(|error| error.to_string());
-            let identity = crate::ci_refresh::log_fill_identity(&detail, run_id, job_id);
             for warning in &identity.warnings {
                 msg::warn(&thegn_core::terminal_text::display_text(warning));
             }
@@ -522,6 +521,7 @@ fn log(
             );
             entry.truncated |= raw.truncated;
             entry.head_sha = identity.head_sha;
+            entry.attempt = identity.attempt;
             entry.context = context.unwrap_or_default();
             if cfg.ci.log_cache_runs > 0
                 && thegn_core::ci_log::cacheable_log_entry(&entry)

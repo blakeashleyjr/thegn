@@ -74,13 +74,20 @@ CI state SHALL appear as a panel `Ci` section (recent runs + per-run state + sum
 
 ### Requirement: CI refresh runs off the event loop
 
-CI cache refresh SHALL run off-loop (`spawn_blocking` + channel + `TerminalWaker`) on switch and on a bounded interval, writing the `ci_runs_cache`, preserving the ~0% idle invariant.
+CI cache refresh SHALL run off-loop (`spawn_blocking` + channel + `TerminalWaker`) on switch and on a bounded interval, writing the `ci_runs_cache`, preserving the ~0% idle invariant. Every successful complete provider fetch SHALL advance the cache freshness timestamp, even when its branch and payload match the stored row.
 
 #### Scenario: Background CI poll
 
 - **WHEN** CI data is refreshed
 - **THEN** it runs off-loop and wakes the loop only with new data, adding no
   polling timeout
+
+#### Scenario: An unchanged run list is revalidated
+
+- **WHEN** a complete provider fetch returns the same branch and run payload
+  after the cached row expires
+- **THEN** the cache row receives a fresh `fetched_at` timestamp
+- **AND** a read within the configured TTL does not trigger another fetch
 
 ### Requirement: "Why did it fail" is AI-free
 
@@ -164,6 +171,12 @@ logs per worktree so the table stays bounded.
 - **WHEN** logs for more than `log_cache_runs` failed runs of one worktree
   have been cached
 - **THEN** the oldest runs' log rows are evicted on write
+
+#### Scenario: Logs from separate run attempts stay distinct
+
+- **WHEN** logs for two provider attempts of the same run and job are cached
+- **THEN** each attempt is stored under its own cache identity
+- **AND** a lookup for either attempt returns only that attempt's log
 
 ### Requirement: CI cache reads require known matching provider context
 

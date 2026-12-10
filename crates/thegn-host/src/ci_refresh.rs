@@ -667,6 +667,7 @@ pub(crate) fn ci_detail_warnings(detail: &thegn_svc::ci::CiRunDetail) -> Vec<Str
 pub(crate) struct LogFillIdentity {
     pub job_name: String,
     pub head_sha: String,
+    pub attempt: Option<u64>,
     pub warnings: Vec<String>,
 }
 
@@ -679,6 +680,7 @@ pub(crate) fn log_fill_identity(
         Err(error) => LogFillIdentity {
             job_name: String::new(),
             head_sha: String::new(),
+            attempt: None,
             warnings: vec![format!(
                 "CI run {run_id} detail is unavailable ({}); the log is shown without a job name or head and is not cached",
                 thegn_svc::lsp::sanitize_for_terminal(error)
@@ -690,6 +692,7 @@ pub(crate) fn log_fill_identity(
                 LogFillIdentity {
                     job_name: job.name.clone(),
                     head_sha: detail.run.sha.clone(),
+                    attempt: detail.run.attempt,
                     warnings,
                 }
             } else {
@@ -707,6 +710,7 @@ pub(crate) fn log_fill_identity(
                 LogFillIdentity {
                     job_name: String::new(),
                     head_sha: String::new(),
+                    attempt: detail.run.attempt,
                     warnings,
                 }
             }
@@ -1418,7 +1422,10 @@ fn ingest_failed_logs_with(args: IngestArgs<'_>) {
                 run_complete = false;
                 continue;
             }
-            let cached = db.get_ci_log(&key, &run.id, &job.id).ok().flatten();
+            let cached = db
+                .get_ci_log_for_attempt(&key, &run.id, &job.id, detail.run.attempt)
+                .ok()
+                .flatten();
             if cached.as_ref().is_some_and(|old| {
                 thegn_core::ci_log::cached_log_is_evidence_for(
                     old,

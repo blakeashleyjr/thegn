@@ -3802,14 +3802,40 @@ impl ControlApi for DaemonService {
                         "another ci.logs request for run {run_id_owned} job {job_id_owned} is still fetching; retry shortly"
                     ))
                 })?;
+            let identity_path = path.clone();
+            let identity_config = self.config.ci.clone();
+            let identity_run = run_id_owned.clone();
+            let identity_job = job_id_owned.clone();
+            let (current_context, identity) = tokio::task::spawn_blocking(move || {
+                let loc = thegn_core::remote::GitLoc::for_worktree(&identity_path);
+                let Some((provider, context)) =
+                    thegn_svc::ci::provider_and_context_for(&loc, &identity_config)
+                else {
+                    return (None, None);
+                };
+                let detail = provider
+                    .run_detail(&loc, &identity_run)
+                    .map_err(|error| error.to_string());
+                let identity = crate::ci_refresh::log_fill_identity(
+                    &detail,
+                    &identity_run,
+                    &identity_job,
+                );
+                (context, Some(identity))
+            })
+            .await
+            .map_err(|e| {
+                ControlError::Internal(anyhow::anyhow!("CI logs identity task join: {e}"))
+            })?;
             let cached = if self.config.ci.log_cache_runs > 0 {
                 self.with_db({
                     let key = key.clone();
                     let run_id = run_id_owned.clone();
                     let job_id = job_id_owned.clone();
+                    let attempt = identity.as_ref().and_then(|identity| identity.attempt);
                     move |db| {
                         use thegn_core::store::CacheStore;
-                        db.get_ci_log(&key, &run_id, &job_id)
+                        db.get_ci_log_for_attempt(&key, &run_id, &job_id, attempt)
                     }
                 })
                 .await
@@ -3818,29 +3844,12 @@ impl ControlApi for DaemonService {
             } else {
                 None
             };
-            let context = if cached.is_some() {
-                let context_path = path.clone();
-                let context_config = self.config.ci.clone();
-                Some(
-                    tokio::task::spawn_blocking(move || {
-                        let loc = thegn_core::remote::GitLoc::for_worktree(&context_path);
-                        thegn_svc::ci::cache_context(&loc, &context_config)
-                    })
-                    .await
-                    .map_err(|e| {
-                        ControlError::Internal(anyhow::anyhow!("CI logs task join: {e}"))
-                    })?,
-                )
-            } else {
-                None
-            }
-            .flatten();
             let cached = cached.filter(|entry| {
                 crate::ci_refresh::served_log_cache_hit(
                     entry,
                     &run_id_owned,
                     &job_id_owned,
-                    context.as_deref(),
+                    current_context.as_deref(),
                 )
             });
             if let Some(mut entry) = cached {
@@ -3898,14 +3907,16 @@ impl ControlApi for DaemonService {
                 ) else {
                     return Ok(None);
                 };
-                let detail = client
-                    .run_detail(&loc, &run_for_provider)
-                    .map_err(|error| error.to_string());
-                let identity = crate::ci_refresh::log_fill_identity(
-                    &detail,
-                    &run_for_provider,
-                    &job_for_provider,
-                );
+                let identity = identity.unwrap_or_else(|| {
+                    let detail = client
+                        .run_detail(&loc, &run_for_provider)
+                        .map_err(|error| error.to_string());
+                    crate::ci_refresh::log_fill_identity(
+                        &detail,
+                        &run_for_provider,
+                        &job_for_provider,
+                    )
+                });
                 let raw = client
                     .logs(&loc, &run_for_provider, &job_for_provider)
                     .map_err(|error| anyhow::anyhow!("CI provider: {error}"))?;
@@ -3924,6 +3935,7 @@ impl ControlApi for DaemonService {
                 );
                 entry.truncated |= raw_truncated;
                 entry.head_sha = identity.head_sha;
+                entry.attempt = identity.attempt;
                 entry.context = context.unwrap_or_default();
                 let warnings = identity
                     .warnings

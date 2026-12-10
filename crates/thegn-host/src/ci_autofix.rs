@@ -29,7 +29,12 @@ pub(crate) fn authorize(
     candidate: &thegn_core::ci_log::CiLogCandidate,
 ) {
     let Some(entry) = db
-        .get_ci_log(&candidate.worktree, &candidate.run_id, &candidate.job_id)
+        .get_ci_log_for_attempt(
+            &candidate.worktree,
+            &candidate.run_id,
+            &candidate.job_id,
+            candidate.attempt,
+        )
         .ok()
         .flatten()
     else {
