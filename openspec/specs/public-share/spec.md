@@ -6,6 +6,56 @@ TBD - created by archiving change bound-public-share-output. Update Purpose afte
 
 ## Requirements
 
+### Requirement: Bind sidecar ingress operations to the recorded runtime identity
+
+At VPN sidecar creation, the service SHALL persist the exact OCI runtime
+context, immutable container ID, owning worktree, placement and generation.
+Share up, status and down operations SHALL require that complete identity,
+re-read it before mutation, and attest that the runtime resolves the supplied
+sidecar name to the recorded container ID. They SHALL NOT probe alternate
+runtimes or hosts to find a same-named container. A generation change SHALL
+fence in-flight share operations and pending-teardown updates.
+
+#### Scenario: Restart reuses the recorded runtime identity
+
+- **WHEN** the service restarts and a share operation addresses an existing
+  VPN sidecar
+- **THEN** it reads the persisted runtime, container ID, worktree, placement
+  and generation before accessing the sidecar
+- **AND** it refuses the operation if the recorded identity is incomplete or
+  no longer matches
+
+#### Scenario: Same-named target on another runtime or host
+
+- **WHEN** another OCI engine or remote host contains a container with the
+  sidecar's supplied name
+- **THEN** share commands run only through the recorded runtime context and
+  only if that context attests the recorded immutable container ID
+- **AND** a mismatch is refused before a share command is sent
+
+### Requirement: Retain and surface unverified sidecar ingress teardown
+
+After every tailscale serve/funnel transition, the share service SHALL verify
+the effective ingress state on the recorded sidecar. A teardown SHALL succeed
+only after status confirms the requested port absent. If absence cannot be
+confirmed, the service SHALL return a typed retryable failure and retain the
+port in generation-fenced pending state until a later teardown verifies
+absence. `thegn share list` and `thegn doctor` SHALL surface that retry state.
+
+#### Scenario: Lost or partial transition response
+
+- **WHEN** an up or down command returns an error or unsuccessful completion
+- **THEN** the service reads effective state on the recorded sidecar and
+  reconciles only through that identity
+- **AND** uncertain exposure remains visible and retryable
+
+#### Scenario: Stale generation cannot clear pending teardown
+
+- **WHEN** an operation captured an earlier sidecar generation and a newer
+  generation is recorded before its pending-state update
+- **THEN** the old operation cannot mark or clear pending teardown for the new
+  generation
+
 ### Requirement: Reconcile uncertain sidecar serve startup
 
 When the command that starts tailscale serve/funnel returns a transport error
