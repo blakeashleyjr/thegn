@@ -162,13 +162,35 @@ running its action, use this dry-run command (see [[automations]]):
 thegn automations test <rule> --fixture test/fixtures/automation/inbox_item.json
 ```
 
-For a concrete review, first use `thegn inbox list --account work` to inspect
-the stored rows, then dry-run the matching rule against the fixture. It carries
-account `work`, command kind, item id `item-1` and label `urgent`; this checks
-rule matching and the planned action without fetching an account or changing
-the database. Check `thegn automations list` for the rule's effective autonomy
-and any cap note. A real item is submitted to rules only after that account's
-baseline poll.
+For the fixture dry run, define a named rule in global config or the active
+profile. This example matches the fixture's account, kind and label:
+
+```toml
+[[automations.rules]]
+name = "urgent-work-inbox"
+when = "inbox_item"
+autonomy = "review"
+
+[automations.rules.if]
+inbox_account = "work"
+inbox_kind = "command"
+inbox_label = "urgent"
+
+[automations.rules.then]
+cap = "notify.push"
+title = "Urgent inbox item"
+body = "Review the new work item"
+```
+
+Run the fixture command from the source checkout root, or pass an absolute
+fixture path. `thegn inbox list --account work` independently checks rows that
+already exist; it does not create a fixture item or a rule. The fixture dry run
+checks rule evaluation and the planned action without fetching an account or
+changing the database. `thegn automations test` finds the named rule in compiled
+config and resolves relative fixture paths from the current working directory.
+Check `thegn automations list` for the rule's effective autonomy and any cap
+note. A real item is submitted for rule evaluation only after that account's
+baseline poll, and policy may still skip a matching rule.
 
 ## Why calendar is separate
 

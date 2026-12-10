@@ -1619,7 +1619,7 @@
           "project": "Agent & Workflow Platform"
         }
       ],
-      "summary": "Config-only, review-capped autopilot.run on synthesized autopilot:<repo> rules; autopilot and Lead manual spawns count against shared budgets, budget refusal retries on later refresh, max_attempts bounds recovery; help and Lead guidance describe the shared ceiling, live verification open."
+      "summary": "Config-only, review-capped autopilot.run on synthesized autopilot:<repo> rules; autopilot and Lead manual spawns count against shared budgets; an admission-time spawn-budget refusal retries on later refresh, max_attempts bounds recovery; help and Lead guidance describe the shared ceiling, live verification open."
     },
     {
       "change": "gate-devcontainer-privileges",

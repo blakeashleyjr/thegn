@@ -28,10 +28,13 @@ rule events.
 #### Scenario: New item after the baseline
 
 - **WHEN** a later successful poll finds a previously unseen, valid item
-- **THEN** the daemon records its sanitized notification and submits one
-  `inbox_item` fact containing the sanitized account, kind, id, URL, labels
-  and title
-- **AND** a matching inbox rule runs at no more than `review` autonomy
+- **THEN** the daemon submits one `inbox_item` fact containing the sanitized
+  account, kind, id, URL, labels and title for evaluation against matching
+  inbox rules
+- **AND** notification routing may omit the stored row while the fact is still
+  submitted
+- **AND** a matching rule may be skipped by policy, including budget or pause
+- **AND** any admitted run is capped at `review` autonomy
 
 #### Scenario: Normalized fixture item
 
