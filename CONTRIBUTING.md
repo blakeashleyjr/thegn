@@ -22,7 +22,10 @@ invariants see [the development reference](DEVELOPMENT.md).
   behavior needs tests, and changes to actions, keybinds, zones, or panel
   sections need the relevant `docs/help/` page updated in the same change.
 - Every bug fix needs a regression test that fails without the fix. If an
-  existing test already caught it, name that test in the commit message.
+  existing test already caught it, name that test in the commit message. See
+  [writing regression tests](DEVELOPMENT.md#regression-tests) for the repo's
+  test locations, a worked example, the rule for intentional expectation
+  changes, and the PTY / frame assertion helpers.
 - Contributions are dual-licensed MIT OR Apache-2.0 (see [License](#license)).
 
 ## Prerequisites
