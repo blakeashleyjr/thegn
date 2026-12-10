@@ -5738,12 +5738,31 @@ fn warm_pool_report(cfg: &Config) {
         let age = spare["age_secs"]
             .as_u64()
             .map_or_else(|| "?".to_string(), |seconds| seconds.to_string());
-        let reason = spare["reason"].as_str().unwrap_or("unknown reason");
+        let reason = spare["reason"]
+            .as_str()
+            .map(sanitize_warm_pool_reason)
+            .unwrap_or_else(|| "unknown reason".to_string());
         outln!("    {sandbox}  {state}  repo={repo} env={env} age={age}s  — {reason}");
     }
     outln!(
         "  resolve       thegn will not destroy these on its own; check each sandbox in its provider's console or CLI and destroy it there if nothing uses it"
     );
+}
+
+fn sanitize_warm_pool_reason(reason: &str) -> String {
+    let sanitized = crate::provision_recover::sanitize_detail(reason);
+    let mut redacted = String::with_capacity(sanitized.len());
+    let mut rest = sanitized.as_str();
+    while let Some(index) = rest.find("http://").or_else(|| rest.find("https://")) {
+        redacted.push_str(&rest[..index]);
+        let url_end = rest[index..]
+            .find(char::is_whitespace)
+            .map_or(rest.len(), |offset| index + offset);
+        redacted.push_str("[URL redacted]");
+        rest = &rest[url_end..];
+    }
+    redacted.push_str(rest);
+    redacted.chars().take(200).collect()
 }
 
 const DOCTOR_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -9035,6 +9054,16 @@ mod tests {
         assert!(report.is_object());
         assert_eq!(report["state_db"], "no database yet");
         assert!(report["spares"].is_array());
+    }
+
+    #[test]
+    fn warm_pool_reason_redacts_terminal_controls_and_sensitive_urls() {
+        let reason = sanitize_warm_pool_reason(
+            "inventory failed at https://api.example.invalid/v1?token=secret\u{1b}[31m",
+        );
+        assert!(reason.contains("[URL redacted]"));
+        assert!(!reason.contains("secret"));
+        assert!(!reason.contains('\u{1b}'));
     }
 
     #[test]

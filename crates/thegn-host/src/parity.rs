@@ -128,6 +128,7 @@ fn output_tail(output: &str) -> &str {
 struct ReplayFailure {
     stage: thegn_core::syncstate::ReplayStage,
     detail: String,
+    sprites_exec_404: bool,
 }
 
 impl std::fmt::Display for ReplayFailure {
@@ -400,6 +401,13 @@ pub(crate) fn failure_note(error: &anyhow::Error) -> &'static str {
     }
 }
 
+/// Preserve the typed Sprites handshake cause through parity's replay wrapper.
+pub(crate) fn sprites_exec_404(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ReplayFailure>()
+        .is_some_and(|failure| failure.sprites_exec_404)
+}
+
 /// Bring the sandbox clone to full parity with the LOCAL worktree at `wt_host`:
 /// replay unpushed commits (a thin `git bundle … HEAD --not --remotes`), restore
 /// uncommitted tracked changes (`git diff HEAD --binary`), and lay down untracked
@@ -451,6 +459,9 @@ pub(crate) fn apply_local_parity_mode(
             .map_err(|error| {
             anyhow::Error::new(ReplayFailure {
                 stage: ReplayStage::ArtifactValidation,
+                sprites_exec_404: thegn_svc::provider::is_sprites_exec_handshake_status(
+                    &error, 404,
+                ),
                 detail: format!(
                     "staging directory {dir} could not be created privately: {}",
                     output_tail(&error.to_string())
@@ -460,6 +471,7 @@ pub(crate) fn apply_local_parity_mode(
     if code != 0 {
         return Err(anyhow::Error::new(ReplayFailure {
             stage: ReplayStage::ArtifactValidation,
+            sprites_exec_404: false,
             detail: format!(
                 "staging directory {dir} could not be created privately: {}",
                 output_tail(&output)
@@ -494,6 +506,9 @@ pub(crate) fn apply_local_parity_mode(
                 let error_detail = e.to_string();
                 anyhow::Error::new(ReplayFailure {
                     stage: ReplayStage::Exec,
+                    sprites_exec_404: thegn_svc::provider::is_sprites_exec_handshake_status(
+                        &e, 404,
+                    ),
                     detail: format!(
                         "{}; uploaded artifacts retained in {dir}",
                         output_tail(&error_detail)
@@ -503,6 +518,7 @@ pub(crate) fn apply_local_parity_mode(
     if code != 0 {
         return Err(anyhow::Error::new(ReplayFailure {
             stage: ReplayStage::from_marker(&output).unwrap_or(ReplayStage::Exec),
+            sprites_exec_404: false,
             detail: format!(
                 "{}{}; uploaded artifacts retained in {dir}",
                 ReplayStage::from_marker(&output)
@@ -702,6 +718,7 @@ mod tests {
             let error = anyhow::Error::new(ReplayFailure {
                 stage,
                 detail: "fixture".to_string(),
+                sprites_exec_404: false,
             });
             assert_eq!(failure_note(&error), expected_note, "stage {stage:?}");
         }

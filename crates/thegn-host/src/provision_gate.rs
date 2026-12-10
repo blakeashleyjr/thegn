@@ -861,8 +861,13 @@ pub fn claim_spare(
             let checkout = crate::agent::block_on_provider(|| async {
                 provider.run_exec(&name, &argv, None, &[]).await
             });
-            if let Err(reason) = claim_command_result(checkout, "branch checkout") {
-                let reason = diagnose_sprites_exec_404(provider, &name, reason);
+            if let Err(failure) = claim_command_result(checkout, "branch checkout") {
+                let reason = diagnose_sprites_exec_404(
+                    &provider,
+                    &name,
+                    failure.reason,
+                    failure.sprites_exec_404,
+                );
                 quarantine_claim_failure(&db, &name, worktree, &reason);
                 return None;
             }
@@ -876,10 +881,17 @@ pub fn claim_spare(
                 crate::parity::apply_local_parity(&provider, &name, worktree, &workdir, &[]);
             crate::parity::record_outcome(worktree, &result);
             if let Err(e) = &result {
-                let reason = format!(
-                    "local parity failed: {e:#}; {}",
-                    crate::parity::failure_note(e)
-                );
+                let reason = if crate::parity::sprites_exec_404(e) {
+                    diagnose_sprites_exec_404(
+                        &provider,
+                        &name,
+                        "local parity failed (Sprites exec WebSocket handshake returned HTTP 404)"
+                            .into(),
+                        true,
+                    )
+                } else {
+                    format!("local parity failed; {}", crate::parity::failure_note(e))
+                };
                 quarantine_claim_failure(&db, &name, worktree, &reason);
                 return None;
             }
@@ -1034,14 +1046,33 @@ enum ClaimPublish {
     Quarantine(String),
 }
 
-fn claim_command_result(result: anyhow::Result<(i32, String)>, action: &str) -> Result<(), String> {
+struct ClaimCommandFailure {
+    reason: String,
+    sprites_exec_404: bool,
+}
+
+fn claim_command_result(
+    result: anyhow::Result<(i32, String)>,
+    action: &str,
+) -> Result<(), ClaimCommandFailure> {
     match result {
         Ok((0, _)) => Ok(()),
-        Ok((code, output)) => Err(format!(
-            "{action} exited with status {code}: {}",
-            output.trim()
-        )),
-        Err(error) => Err(format!("{action} failed: {error:#}")),
+        Ok((code, _)) => Err(ClaimCommandFailure {
+            reason: format!("{action} exited with status {code}"),
+            sprites_exec_404: false,
+        }),
+        Err(error) => {
+            let sprites_exec_404 =
+                thegn_svc::provider::is_sprites_exec_handshake_status(&error, 404);
+            Err(ClaimCommandFailure {
+                reason: if sprites_exec_404 {
+                    format!("{action} failed (Sprites exec WebSocket handshake returned HTTP 404)")
+                } else {
+                    format!("{action} failed (provider exec error)")
+                },
+                sprites_exec_404,
+            })
+        }
     }
 }
 
@@ -1049,16 +1080,38 @@ fn diagnose_sprites_exec_404(
     provider: &thegn_svc::provider::Provider,
     name: &str,
     reason: String,
+    is_handshake_404: bool,
 ) -> String {
-    if provider.kind() != Some(thegn_core::config::EnvProviderKind::Sprites)
-        || !reason.contains("exec ws connect")
-        || !reason.contains("404")
-    {
+    diagnose_sprites_exec_404_with_inventory(
+        provider.kind(),
+        name,
+        reason,
+        is_handshake_404,
+        || {
+            let result = crate::agent::block_on_provider(|| async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), provider.list())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("inventory lookup timed out"))?
+            });
+            match result {
+                Err(_) => Err("inventory lookup failed or timed out".to_string()),
+                Ok(names) => Ok(names),
+            }
+        },
+    )
+}
+
+fn diagnose_sprites_exec_404_with_inventory(
+    provider_kind: Option<thegn_core::config::EnvProviderKind>,
+    name: &str,
+    reason: String,
+    is_handshake_404: bool,
+    inventory_lookup: impl FnOnce() -> Result<Vec<String>, String>,
+) -> String {
+    if provider_kind != Some(thegn_core::config::EnvProviderKind::Sprites) || !is_handshake_404 {
         return reason;
     }
-    let inventory = crate::agent::block_on_provider(|| async { provider.list().await })
-        .map_err(|error| format!("{error:#}"));
-    sprites_exec_404_diagnosis(reason, name, inventory)
+    sprites_exec_404_diagnosis(reason, name, inventory_lookup())
 }
 
 fn sprites_exec_404_diagnosis(
@@ -1068,13 +1121,13 @@ fn sprites_exec_404_diagnosis(
 ) -> String {
     match inventory {
         Ok(names) if names.iter().any(|listed| listed == name) => format!(
-            "{reason}; Sprite is present in Sprites inventory, so the exec WebSocket route was rejected (possible Sprites API endpoint change)"
+            "{reason}; Sprite is present in Sprites inventory, so its exec WebSocket route was rejected (possible Sprites API endpoint change)"
         ),
         Ok(_) => format!(
             "{reason}; Sprite is absent from Sprites inventory (stale warm-pool ledger entry)"
         ),
         Err(error) => format!(
-            "{reason}; could not distinguish a missing Sprite from an exec API change because inventory lookup failed: {error:#}"
+            "{reason}; could not distinguish a missing Sprite from an exec API change because {error}"
         ),
     }
 }
@@ -1093,7 +1146,8 @@ fn claim_publish_decision(
 }
 
 fn quarantine_claim_failure(db: &thegn_core::db::Db, name: &str, worktree: &str, reason: &str) {
-    let quarantine_status = match db.quarantine_pool_spare(name, "claiming", reason) {
+    let safe_reason = safe_claim_reason(reason);
+    let quarantine_status = match db.quarantine_pool_spare(name, "claiming", &safe_reason) {
         Ok(()) => "the spare is quarantined".to_string(),
         Err(error) => {
             tracing::warn!(target: "thegn::lifecycle", %name, error = %error, "failed to quarantine warm-pool claim");
@@ -1101,8 +1155,24 @@ fn quarantine_claim_failure(db: &thegn_core::db::Db, name: &str, worktree: &str,
         }
     };
     thegn_core::msg::warn(&format!(
-        "warm pool: claim of spare {name} for {worktree} failed ({reason}); {quarantine_status} and a fresh sandbox will be provisioned"
+        "warm pool: claim of spare {name} for {worktree} failed ({safe_reason}); {quarantine_status} and a fresh sandbox will be provisioned"
     ));
+}
+
+fn safe_claim_reason(reason: &str) -> String {
+    let sanitized = crate::provision_recover::sanitize_detail(reason);
+    let mut redacted = String::with_capacity(sanitized.len());
+    let mut rest = sanitized.as_str();
+    while let Some(index) = rest.find("http://").or_else(|| rest.find("https://")) {
+        redacted.push_str(&rest[..index]);
+        let url_end = rest[index..]
+            .find(char::is_whitespace)
+            .map_or(rest.len(), |offset| index + offset);
+        redacted.push_str("[URL redacted]");
+        rest = &rest[url_end..];
+    }
+    redacted.push_str(rest);
+    redacted.chars().take(200).collect()
 }
 
 fn claim_egress_gate(
@@ -1499,12 +1569,18 @@ mod tests {
         assert!(
             claim_command_result(Ok((1, "branch missing".into())), "checkout")
                 .unwrap_err()
-                .contains("status 1: branch missing")
+                .reason
+                .contains("status 1")
         );
+        let raw = "exec failed: https://api.example.invalid/path?token=secret\u{1b}[31m";
+        let failure = claim_command_result(Err(anyhow::anyhow!(raw)), "checkout").unwrap_err();
+        assert!(!failure.reason.contains("secret"));
+        assert!(!failure.reason.contains('\u{1b}'));
         assert!(
             claim_command_result(Err(anyhow::anyhow!("provider unavailable")), "checkout")
                 .unwrap_err()
-                .contains("provider unavailable")
+                .reason
+                .contains("provider exec error")
         );
     }
 
@@ -1534,12 +1610,137 @@ mod tests {
         );
         assert!(inconclusive.contains("could not distinguish"));
 
-        let unrelated = sprites_exec_404_diagnosis(
-            "branch checkout failed: git returned status 1".into(),
+        let inventory_calls = std::cell::Cell::new(0);
+        let unrelated = diagnose_sprites_exec_404_with_inventory(
+            Some(thegn_core::config::EnvProviderKind::Sprites),
             "pool-spare",
-            Ok(Vec::new()),
+            "branch checkout exited with status 1".into(),
+            false,
+            || {
+                inventory_calls.set(inventory_calls.get() + 1);
+                Ok(Vec::new())
+            },
         );
-        assert_eq!(unrelated, "branch checkout failed: git returned status 1");
+        assert_eq!(unrelated, "branch checkout exited with status 1");
+        assert_eq!(inventory_calls.get(), 0);
+    }
+
+    #[test]
+    fn sprites_exec_404_warm_claim_quarantines_and_doctor_reports_inventory_diagnosis() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use thegn_core::store::{PoolStore, WorkspaceStore};
+
+        fn run_claim(inventory_has_spare: bool) -> (String, Option<String>) {
+            let _state = thegn_core::testenv::IsolatedState::with_env(&[(
+                "TG_TEST_SPRITES_CLAIM_TOKEN",
+                "test-token",
+            )]);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let inventory = if inventory_has_spare {
+                r#"{"sprites":[{"name":"pool-spare"}],"has_more":false}"#
+            } else {
+                r#"{"sprites":[],"has_more":false}"#
+            };
+            let server = std::thread::spawn(move || {
+                for request_number in 0..2 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                        .unwrap();
+                    let mut request = Vec::new();
+                    let mut chunk = [0_u8; 1024];
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let count = stream.read(&mut chunk).unwrap();
+                        assert_ne!(count, 0, "request ended before headers completed");
+                        request.extend_from_slice(&chunk[..count]);
+                    }
+                    let request_line = String::from_utf8_lossy(&request)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                    let response = if request_number == 0 {
+                        assert!(request_line.contains("/sprites/pool-spare/exec"));
+                        "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                            .to_string()
+                    } else {
+                        assert!(request_line.starts_with("GET /v1/sprites"));
+                        format!(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{inventory}",
+                            inventory.len()
+                        )
+                    };
+                    stream.write_all(response.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                }
+            });
+
+            let repo = std::env::temp_dir().join(format!("thegn-claim-repo-{}", std::process::id()));
+            let worktree = std::env::temp_dir().join(format!("thegn-claim-wt-{}", std::process::id()));
+            let repo = repo.to_string_lossy().into_owned();
+            let worktree = worktree.to_string_lossy().into_owned();
+            let db = thegn_core::db::Db::open().unwrap();
+            db.put_worktree("tab", &repo, &worktree, "main", None, None)
+                .unwrap();
+            db.set_worktree_env(&worktree, "sprites").unwrap();
+            db.insert_pool_spare("pool-spare", &repo, "sprites")
+                .unwrap();
+            db.set_pool_spare_ready("pool-spare", None, "lock-hash")
+                .unwrap();
+
+            let mut cfg = thegn_core::config::Config::default();
+            cfg.env.insert(
+                "sprites".into(),
+                thegn_core::config::EnvConfig {
+                    placement: thegn_core::config::PlacementMode::Provider,
+                    provider: thegn_core::config::EnvProviderConfig {
+                        provider: "sprites".into(),
+                        api_base: format!("http://{address}/v1"),
+                        api_key_env: "TG_TEST_SPRITES_CLAIM_TOKEN".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+
+            assert!(claim_spare(
+                &cfg,
+                &worktree,
+                std::path::Path::new(&repo),
+                "sprites",
+                Some("main"),
+            )
+            .is_none());
+            server.join().unwrap();
+            assert_eq!(db.worktree_provider_sandbox(&worktree).unwrap(), None);
+            let report = crate::cmd::doctor::doctor_json(&cfg);
+            let reason = report["warm_pool"]["spares"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            (reason, db.pool_spare_by_name("pool-spare").unwrap().map(|row| row.state))
+        }
+
+        let (present_reason, present_state) = run_claim(true);
+        assert_eq!(present_state.as_deref(), Some("quarantined"));
+        assert!(present_reason.contains("present in Sprites inventory"));
+
+        let (missing_reason, missing_state) = run_claim(false);
+        assert_eq!(missing_state.as_deref(), Some("quarantined"));
+        assert!(missing_reason.contains("stale warm-pool ledger"));
+    }
+
+    #[test]
+    fn safe_claim_reason_redacts_urls_and_terminal_controls() {
+        let reason = safe_claim_reason(
+            "inventory failed at https://api.example.invalid/v1?token=secret\u{1b}[31m",
+        );
+        assert!(reason.contains("[URL redacted]"));
+        assert!(!reason.contains("secret"));
+        assert!(!reason.contains('\u{1b}'));
+        assert!(reason.chars().count() <= 200);
     }
 
     #[test]
