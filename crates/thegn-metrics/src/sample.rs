@@ -370,7 +370,7 @@ impl StatsSampler {
                     .sys
                     .cpus()
                     .iter()
-                    .map(|c| pct_u8(c.cpu_usage()))
+                    .map(|c| pct_u8(c.usage()))
                     .collect();
             } else {
                 self.cpu_primed = true;
@@ -438,14 +438,21 @@ impl StatsSampler {
             #[cfg(not(target_os = "linux"))]
             {
                 self.nets.refresh(false);
-                Some(crate::net_kind::aggregate(
-                    self.nets.iter().map(|(name, data)| {
+                let readings: Vec<_> = self
+                    .nets
+                    .iter()
+                    .map(|(name, data)| {
                         (
-                            name.as_str(),
+                            name.to_string_lossy().into_owned(),
                             (data.received() as f64 / dt_net) as u64,
                             (data.transmitted() as f64 / dt_net) as u64,
                         )
-                    }),
+                    })
+                    .collect();
+                Some(crate::net_kind::aggregate(
+                    readings
+                        .iter()
+                        .map(|(name, rx, tx)| (name.as_str(), *rx, *tx)),
                     &self.net_classes,
                     &self.net_up,
                     cfg!(target_os = "linux"),

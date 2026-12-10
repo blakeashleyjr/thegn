@@ -250,16 +250,17 @@ pub fn read_battery_power(_base: &std::path::Path) -> (Option<f32>, Option<u64>)
 ///   `capacity == 0`       → `Empty`
 ///   `fully_charged`       → `Full`
 ///   otherwise             → `Unknown`
-/// so on macOS `Unknown` is reachable *only* with a charger attached — it is the
-/// charge-capped state. Elsewhere `Unknown` genuinely means unknown, and
-/// claiming AC would be inventing information, so it stays false there.
+/// A charge-capped battery is `Paused` on macOS and that state explicitly means
+/// the charger is attached. `Unknown` also implies a charger on macOS because
+/// the disconnected arm is checked first. Elsewhere `Unknown` genuinely means
+/// unknown, and claiming AC would be inventing information, so it stays false.
 /// (Gated with its caller: `starship-battery` is only a dependency off Linux,
 /// where the native sysfs reader answers this from the adapter directly.)
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn state_means_on_ac(state: starship_battery::State, macos: bool) -> bool {
     use starship_battery::State;
     match state {
-        State::Charging | State::Full => true,
+        State::Charging | State::Full | State::Paused => true,
         State::Discharging | State::Empty => false,
         State::Unknown => macos,
     }
@@ -318,10 +319,11 @@ mod starship_tests {
 
     #[test]
     fn a_charge_capped_mac_still_reads_as_on_ac() {
-        // The regression: plugged in, charge-limited to 80%, not charging. The
-        // crate maps that to `Unknown` (its `!external_connected → Discharging`
-        // arm is checked first, so `Unknown` implies a charger IS attached), and
-        // the old `Charging | Full` test called it "on battery".
+        // On macOS, `Paused` describes a plugged-in battery at its charge limit.
+        // The older `Charging | Full` test incorrectly called it "on battery".
+        assert!(state_means_on_ac(State::Paused, true));
+        // `Unknown` also implies a charger is attached on macOS because the
+        // `!external_connected → Discharging` arm is checked first.
         assert!(state_means_on_ac(State::Unknown, true));
         // Off macOS that inference doesn't hold, so don't claim it.
         assert!(!state_means_on_ac(State::Unknown, false));
@@ -330,6 +332,7 @@ mod starship_tests {
         for macos in [true, false] {
             assert!(state_means_on_ac(State::Charging, macos));
             assert!(state_means_on_ac(State::Full, macos));
+            assert!(state_means_on_ac(State::Paused, macos));
             assert!(!state_means_on_ac(State::Discharging, macos));
             assert!(!state_means_on_ac(State::Empty, macos));
         }
