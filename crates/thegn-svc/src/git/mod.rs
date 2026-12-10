@@ -503,23 +503,22 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
         // On a local loc keep the cheap `std::fs` read.
         let rebasing = if let Some(gd) = &local_gitdir {
             let merge = probe_file(&gd.join("rebase-merge/onto"))?;
-            if merge {
-                true
-            } else {
-                probe_file(&gd.join("rebase-apply/onto"))?
-            }
+            let apply = probe_file(&gd.join("rebase-apply/onto"))?;
+            merge || apply
         } else if crate::bridge::for_loc(loc).is_some() {
             bridged_rebase_in_progress(loc)?
         } else {
             remote_rebase_marker(|rel| loc.read_git_path_checked(rel))?
         };
+        let cherry_pick_in_progress = exists("CHERRY_PICK_HEAD")?;
+        let revert_in_progress = exists("REVERT_HEAD")?;
         let kind = if merge_in_progress {
             Some((MergeKind::Merge, "MERGE_HEAD"))
         } else if rebasing {
             Some((MergeKind::Rebase, "REBASE_HEAD"))
-        } else if exists("CHERRY_PICK_HEAD")? {
+        } else if cherry_pick_in_progress {
             Some((MergeKind::CherryPick, "CHERRY_PICK_HEAD"))
-        } else if exists("REVERT_HEAD")? {
+        } else if revert_in_progress {
             Some((MergeKind::Revert, "REVERT_HEAD"))
         } else {
             None
@@ -972,9 +971,10 @@ fn bridged_rebase_in_progress(loc: &GitLoc) -> Result<bool> {
 }
 
 fn remote_rebase_marker(read: impl Fn(&str) -> std::io::Result<Option<Vec<u8>>>) -> Result<bool> {
+    let mut present = false;
     for rel in ["rebase-merge/onto", "rebase-apply/onto"] {
         match read(rel) {
-            Ok(Some(_)) => return Ok(true),
+            Ok(Some(_)) => present = true,
             Ok(None) => {}
             Err(error) => {
                 return Err(
@@ -983,7 +983,7 @@ fn remote_rebase_marker(read: impl Fn(&str) -> std::io::Result<Option<Vec<u8>>>)
             }
         }
     }
-    Ok(false)
+    Ok(present)
 }
 
 /// Classify Git's expected absence exit (1) separately from transport,
@@ -998,8 +998,9 @@ fn classify_presence_exit(exit: i32, probe: &str) -> Result<bool> {
 
 /// Test for a state file while preserving filesystem errors other than absence.
 fn probe_file(path: &Path) -> Result<bool> {
-    match std::fs::metadata(path) {
-        Ok(metadata) => Ok(metadata.is_file()),
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(true),
+        Ok(_) => anyhow::bail!("git state marker is not a regular file: {}", path.display()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error).with_context(|| format!("stat git state file {}", path.display())),
     }
@@ -1725,8 +1726,8 @@ pub(crate) fn sum_entries(entries: &[DiffEntry]) -> (u32, u32) {
 }
 
 /// Parse `git rev-list --left-right --count @{u}...HEAD` output
-/// (`"<behind>\t<ahead>"`) into `(ahead, behind)`. Shared by
-/// [`CliGit::ahead_behind`] and the batched [`GitBackend::glyph_reads`].
+/// (`"<behind>\t<ahead>"`) into `(ahead, behind)`. Used by
+/// [`CliGit::ahead_behind`] for direct and SSH/provider reads.
 fn parse_ahead_behind(out: &str) -> Option<(usize, usize)> {
     let mut it = out.split_whitespace();
     let behind = it.next().and_then(|s| s.parse().ok());
@@ -1737,37 +1738,99 @@ fn parse_ahead_behind(out: &str) -> Option<(usize, usize)> {
     }
 }
 
-/// Parse the optional upstream counts from `git status --porcelain=v2
-/// --branch`. The successful status command omits `branch.ab` when no upstream
-/// is configured; malformed or duplicate records are read failures.
-fn parse_status_ahead_behind(out: &str) -> Result<Option<(usize, usize)>> {
+/// Parse file rows and optional upstream counts from one
+/// `git status --porcelain=v2 --branch -z` observation.
+fn parse_status_v2(out: &str) -> Result<(Vec<FileStatus>, Option<(usize, usize)>, String)> {
+    let (headers, records) = out
+        .split_once('\n')
+        .context("git status omitted branch headers")?;
+    let mut oid = false;
+    let mut head = false;
+    let mut branch = None;
+    let mut upstream = false;
     let mut counts = None;
-    for line in out.lines() {
-        let Some(value) = line.strip_prefix("# branch.ab ") else {
-            continue;
-        };
-        anyhow::ensure!(
-            counts.is_none(),
-            "git status returned duplicate branch.ab records"
-        );
-        let mut fields = value.split_ascii_whitespace();
-        let ahead = fields
-            .next()
-            .and_then(|field| field.strip_prefix('+'))
-            .and_then(|number| number.parse::<usize>().ok())
-            .context("git status returned malformed ahead count")?;
-        let behind = fields
-            .next()
-            .and_then(|field| field.strip_prefix('-'))
-            .and_then(|number| number.parse::<usize>().ok())
-            .context("git status returned malformed behind count")?;
-        anyhow::ensure!(
-            fields.next().is_none(),
-            "git status returned extra branch.ab fields"
-        );
-        counts = Some((ahead, behind));
+    for line in headers.lines() {
+        if let Some(value) = line.strip_prefix("# branch.oid ") {
+            anyhow::ensure!(
+                !oid && !value.trim().is_empty(),
+                "git status returned a malformed branch.oid record"
+            );
+            oid = true;
+        } else if let Some(value) = line.strip_prefix("# branch.head ") {
+            anyhow::ensure!(
+                !head && !value.trim().is_empty(),
+                "git status returned a malformed branch.head record"
+            );
+            head = true;
+            branch = Some(value.to_string());
+        } else if let Some(value) = line.strip_prefix("# branch.upstream ") {
+            anyhow::ensure!(
+                !upstream && !value.trim().is_empty(),
+                "git status returned a malformed branch.upstream record"
+            );
+            upstream = true;
+        } else if let Some(value) = line.strip_prefix("# branch.ab ") {
+            anyhow::ensure!(
+                counts.is_none(),
+                "git status returned duplicate branch.ab records"
+            );
+            let mut fields = value.split_ascii_whitespace();
+            let ahead = fields
+                .next()
+                .and_then(|field| field.strip_prefix('+'))
+                .and_then(|number| number.parse::<usize>().ok())
+                .context("git status returned malformed ahead count")?;
+            let behind = fields
+                .next()
+                .and_then(|field| field.strip_prefix('-'))
+                .and_then(|number| number.parse::<usize>().ok())
+                .context("git status returned malformed behind count")?;
+            anyhow::ensure!(
+                fields.next().is_none(),
+                "git status returned extra branch.ab fields"
+            );
+            counts = Some((ahead, behind));
+        }
     }
-    Ok(counts)
+    anyhow::ensure!(oid && head, "git status omitted required branch headers");
+    anyhow::ensure!(
+        upstream == counts.is_some(),
+        "git status returned an inconsistent upstream/count pair"
+    );
+    let mut rows = Vec::new();
+    for (index, record) in records
+        .split_terminator('\0')
+        .filter(|record| !record.is_empty())
+        .enumerate()
+    {
+        let fields: Vec<_> = record
+            .splitn(if record.starts_with("u ") { 11 } else { 9 }, ' ')
+            .collect();
+        let (xy, path) = match fields.first().copied() {
+            Some("?") => (
+                "??",
+                record
+                    .strip_prefix("? ")
+                    .context("status v2 untracked row omitted path")?,
+            ),
+            Some("1") if fields.len() == 9 => (fields[1], fields[8]),
+            Some("u") if fields.len() == 11 => (fields[1], fields[10]),
+            Some("2") => anyhow::bail!("status v2 rename row despite --no-renames"),
+            _ => anyhow::bail!("status v2 row {index} has an unknown or malformed record type"),
+        };
+        let flags = xy.as_bytes();
+        anyhow::ensure!(
+            flags.len() == 2 && flags.is_ascii(),
+            "status v2 row has malformed XY flags"
+        );
+        rows.push(FileStatus {
+            staged: flags[0] as char,
+            unstaged: flags[1] as char,
+            path: path.to_string(),
+        });
+    }
+    let branch = branch.context("git status omitted branch.head value")?;
+    Ok((rows, counts, branch))
 }
 
 /// Backstop staleness bound for [`glyph_base`]'s per-loc cache. A repo's default
@@ -2232,9 +2295,7 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
     if let Some(b) = crate::bridge::for_loc(loc) {
         let branch_range = base.as_ref().map(|b| format!("{b}...HEAD"));
         let mut specs: Vec<Vec<&str>> = vec![
-            vec!["status", "--porcelain=v1", "-z", "--no-renames"],
-            vec!["rev-list", "--left-right", "--count", "@{u}...HEAD"],
-            vec!["rev-parse", "--abbrev-ref", "HEAD"],
+            vec!["status", "--porcelain=v2", "--branch", "-z", "--no-renames"],
             // Uncommitted working-tree stat (staged + unstaged) vs HEAD.
             vec![
                 "diff",
@@ -2246,8 +2307,7 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
                 "HEAD",
             ],
         ];
-        // Total branch change vs the repo's LOCAL default branch; a non-zero
-        // exit is "no base" — data, not an error. Keep its index explicit so
+        // Total branch change vs the repo's LOCAL default branch. Keep its index explicit so
         // the optional submodule read can be omitted without shifting it.
         let branch_diff_idx = if let Some(range) = &branch_range {
             let idx = specs.len();
@@ -2264,12 +2324,6 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
         } else {
             None
         };
-        let meta_ahead_behind_range = base.as_ref().map(|base| format!("{base}...HEAD"));
-        let meta_ahead_behind_idx = meta_ahead_behind_range.as_ref().map(|range| {
-            let idx = specs.len();
-            specs.push(vec!["rev-list", "--left-right", "--count", range.as_str()]);
-            idx
-        });
         let meta_log_idx = {
             let idx = specs.len();
             specs.push(vec!["log", "-1", "--format=%ct%x00%an%x00%s", "HEAD"]);
@@ -2279,8 +2333,6 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
         if include_submodules {
             specs.push(vec!["submodule", "status", "--recursive"]);
         }
-        let upstream_status_idx = specs.len();
-        specs.push(vec!["status", "--porcelain=v2", "--branch"]);
         let want = specs.len();
         let cmds: Vec<Vec<String>> = specs
             .iter()
@@ -2288,41 +2340,52 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
             .collect();
         match b.exec_batch(&cmds, &[]) {
             Ok(r) if r.len() == want => {
-                let ahead_behind = match r.get(upstream_status_idx) {
-                    Some(result) if result.exit == 0 => parse_status_ahead_behind(&result.stdout),
-                    Some(result) => Err(anyhow::anyhow!(
-                        "git status upstream read failed: {}",
-                        result.stderr.trim()
-                    )),
-                    None => Err(anyhow::anyhow!(
-                        "git status upstream result missing from batch"
-                    )),
-                };
-                let branch = if r[2].exit == 0 {
-                    Ok(r[2].stdout.trim().to_string())
+                let parsed_status = if r[0].exit == 0 {
+                    parse_status_v2(&r[0].stdout)
                 } else {
-                    Err(anyhow::anyhow!(
-                        "git rev-parse failed: {}",
-                        r[2].stderr.trim()
-                    ))
+                    Err(anyhow::anyhow!("git status failed: {}", r[0].stderr.trim()))
                 };
-                let uncommitted = if r[3].exit == 0 {
-                    typed_numstat_z(r[3].stdout.as_bytes())
+                let status = parsed_status
+                    .as_ref()
+                    .map(|(rows, _, _)| rows.clone())
+                    .map_err(|error| anyhow::anyhow!(error.to_string()));
+                let ahead_behind = parsed_status
+                    .as_ref()
+                    .map(|(_, counts, _)| *counts)
+                    .map_err(|error| anyhow::anyhow!(error.to_string()));
+                let branch = parsed_status
+                    .as_ref()
+                    .map(|(_, _, branch)| {
+                        if branch == "(detached)" {
+                            "HEAD".to_string()
+                        } else {
+                            branch.clone()
+                        }
+                    })
+                    .map_err(|error| anyhow::anyhow!(error.to_string()));
+                let uncommitted = if r[1].exit == 0 {
+                    typed_numstat_z(r[1].stdout.as_bytes())
                 } else {
-                    Err(anyhow::anyhow!("git diff failed: {}", r[3].stderr.trim()))
+                    Err(anyhow::anyhow!("git diff failed: {}", r[1].stderr.trim()))
                 };
                 // Absent when no base resolved (the 5th command wasn't sent).
                 let branch_diff = if let Some(idx) = branch_diff_idx {
-                    r.get(idx)
-                        .filter(|res| res.exit == 0)
-                        .map(|res| typed_numstat_z(res.stdout.as_bytes()))
-                        .transpose()
+                    match r.get(idx) {
+                        Some(res) if res.exit == 0 => {
+                            typed_numstat_z(res.stdout.as_bytes()).map(Some)
+                        }
+                        Some(res) => Err(anyhow::anyhow!(
+                            "git branch diff failed: {}",
+                            res.stderr.trim()
+                        )),
+                        None => Err(anyhow::anyhow!("git branch diff result missing from batch")),
+                    }
                 } else {
                     Ok(None)
                 };
                 let submodule_dirty = if let Some(idx) = submodule_status_idx {
                     match r.get(idx) {
-                        Some(res) if res.exit == 0 && r[0].exit == 0 => {
+                        Some(res) if res.exit == 0 && status.is_ok() => {
                             submodule::dirty_from_outputs(&res.stdout, &r[0].stdout)
                                 .map_err(|e| anyhow::anyhow!(e))
                         }
@@ -2340,11 +2403,6 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
                 } else {
                     Ok(false)
                 };
-                let status = if r[0].exit == 0 {
-                    parse_status_porcelain(&r[0].stdout)
-                } else {
-                    Err(anyhow::anyhow!("git status failed: {}", r[0].stderr.trim()))
-                };
                 let dirty_files = status
                     .as_ref()
                     .map(|status| {
@@ -2352,26 +2410,6 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
                     })
                     .map_err(|error| anyhow::anyhow!("{error}"));
                 let meta = (|| -> Result<BranchMeta> {
-                    let detached = branch.as_ref().is_ok_and(|branch| branch == "HEAD");
-                    let meta_ahead_behind = if detached {
-                        None
-                    } else if let Some(idx) = meta_ahead_behind_idx {
-                        let result = r.get(idx).context("git rev-list metadata result missing")?;
-                        anyhow::ensure!(
-                            result.exit == 0,
-                            "git rev-list metadata failed: {}",
-                            result.stderr.trim()
-                        );
-                        Some(
-                            branch_meta::parse_ahead_behind(
-                                &result.stdout,
-                                branch_meta::META_COUNT_CAP,
-                            )
-                            .context("git rev-list metadata was malformed")?,
-                        )
-                    } else {
-                        None
-                    };
                     let log_result = r
                         .get(meta_log_idx)
                         .context("git log metadata result missing")?;
@@ -2382,7 +2420,10 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
                     );
                     let log = branch_meta::parse_log_record(log_result.stdout.as_bytes())?;
                     let dirty_files = dirty_files?;
-                    Ok(branch_meta::from_parts(meta_ahead_behind, log, dirty_files))
+                    // The batch budget is five commands. Preserve upstream
+                    // counts in their own field, and leave default-base counts
+                    // unknown rather than label upstream counts as base counts.
+                    Ok(branch_meta::from_parts(None, log, dirty_files))
                 })();
                 return Some(GlyphReads {
                     dirty: status
@@ -3016,11 +3057,13 @@ impl GitBackend for CliGit {
                     &format!("branch.{}.merge", branch.trim()),
                 ],
             )?;
-            anyhow::ensure!(
-                code != 0,
-                "configured upstream cannot be resolved to a tracking ref"
-            );
-            return Ok(None);
+            match code {
+                1 => return Ok(None), // git config --get: key is absent
+                0 => anyhow::bail!("configured upstream cannot be resolved to a tracking ref"),
+                other => {
+                    anyhow::bail!("git config --get branch merge ref exited with status {other}")
+                }
+            }
         }
         let (exit, out) = run_status(
             loc,
@@ -3876,22 +3919,53 @@ mod tests {
     }
 
     #[test]
-    fn bridged_upstream_status_distinguishes_absence_and_counts() {
+    fn bridged_status_parses_zero_counts_and_absent_upstream() {
         assert_eq!(
-            parse_status_ahead_behind("# branch.oid abc\n# branch.head main\n# branch.ab +5 -2\n")
-                .unwrap(),
-            Some((5, 2))
+            parse_status_v2("# branch.oid abc\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +0 -0\n").unwrap(),
+            (Vec::new(), Some((0, 0)), "main".to_string())
         );
         assert_eq!(
-            parse_status_ahead_behind("# branch.oid abc\n# branch.head main\n").unwrap(),
-            None
+            parse_status_v2("# branch.oid abc\n# branch.head main\n").unwrap(),
+            (Vec::new(), None, "main".to_string())
         );
     }
 
     #[test]
-    fn bridged_upstream_status_rejects_malformed_counts() {
-        assert!(parse_status_ahead_behind("# branch.ab +x -2\n").is_err());
-        assert!(parse_status_ahead_behind("# branch.ab +1 -2\n# branch.ab +0 -0\n").is_err());
+    fn bridged_status_rejects_missing_upstream_counts_and_malformed_headers() {
+        assert!(
+            parse_status_v2(
+                "# branch.oid abc\n# branch.head main\n# branch.upstream origin/main\n"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_status_v2("# branch.oid abc\n# branch.head main\n# branch.ab +1 -2\n").is_err()
+        );
+        assert!(parse_status_v2("").is_err());
+        assert!(parse_status_v2("# branch.oid abc\n# branch.ab +x -2\n").is_err());
+        assert!(
+            parse_status_v2(
+                "# branch.oid abc\n# branch.head main\n# branch.ab +1 -2\n# branch.ab +0 -0\n"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn bridged_status_keeps_file_rows_in_the_same_observation() {
+        let out = "# branch.oid abc\n# branch.head main\n1 .M N... 100644 100644 100644 abc def tracked file.txt\0? untracked.txt\0";
+        let (rows, counts, branch) = parse_status_v2(out).unwrap();
+        assert_eq!(branch, "main");
+        assert_eq!(counts, None);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (rows[0].unstaged, rows[0].path.as_str()),
+            ('M', "tracked file.txt")
+        );
+        assert_eq!(
+            (rows[1].staged, rows[1].unstaged, rows[1].path.as_str()),
+            ('?', '?', "untracked.txt")
+        );
     }
 
     #[test]
@@ -6117,6 +6191,16 @@ mod tests {
             }
         });
         assert!(result.unwrap());
+    }
+
+    #[test]
+    fn remote_rebase_marker_reads_second_candidate_after_first_is_present() {
+        let result = super::remote_rebase_marker(|rel| match rel {
+            "rebase-merge/onto" => Ok(Some(b"abc".to_vec())),
+            "rebase-apply/onto" => Err(std::io::Error::other("injected read failure")),
+            _ => unreachable!(),
+        });
+        assert!(result.is_err());
     }
 }
 

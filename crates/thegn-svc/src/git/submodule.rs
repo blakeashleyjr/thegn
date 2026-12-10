@@ -14,7 +14,7 @@ use thegn_core::submodule::{
     parse_submodule_status,
 };
 
-use super::{FileStatus, parse_status_porcelain, run, run_status, run_text_strict, run_w};
+use super::{FileStatus, parse_status_porcelain, run, run_text_strict, run_w};
 
 /// Recursive initialization is blocked until the complete nested metadata
 /// closure can be pinned and approved at the executing repository authority.
@@ -110,29 +110,38 @@ pub(crate) fn parse_raw_diffs(output: &str) -> Result<Vec<SubmoduleDiff>> {
 
 fn has_gitmodules(loc: &GitLoc) -> Result<bool> {
     match loc {
-        GitLoc::Local(path) => match std::fs::metadata(path.join(".gitmodules")) {
-            Ok(metadata) if metadata.is_file() => Ok(true),
-            Ok(_) => anyhow::bail!(".gitmodules exists but is not a regular file"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error).context("stat .gitmodules"),
-        },
-        // A remote/provider checkout cannot be inspected with local fs APIs.
-        // The committed root-level file is the useful lifecycle signal there.
-        // `ls-tree` succeeds with empty output when the path is absent, while
-        // repository, bridge, and transport errors remain errors.
-        _ => {
-            let (exit, out) = super::run_status(
-                loc,
-                &["ls-tree", "--name-only", "-z", "HEAD", "--", ".gitmodules"],
-            )?;
+        GitLoc::Local(path) => {
+            anyhow::ensure!(path.is_dir(), "selected submodule worktree is unavailable");
             anyhow::ensure!(
-                exit == 0,
-                "git ls-tree .gitmodules exited with status {exit}"
+                thegn_core::git_memo::git_dir(path).is_some(),
+                "selected path is not a valid worktree"
             );
-            match out.as_str() {
-                "" => Ok(false),
-                ".gitmodules\0" => Ok(true),
-                _ => anyhow::bail!("git ls-tree .gitmodules returned malformed output"),
+            match std::fs::symlink_metadata(path.join(".gitmodules")) {
+                Ok(metadata) if metadata.is_file() => Ok(true),
+                Ok(_) => anyhow::bail!(".gitmodules exists but is not a regular file"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error).context("stat .gitmodules"),
+            }
+        }
+        // A remote/provider checkout cannot be inspected with local fs APIs.
+        // Prefer the worktree file; if absent, inspect the index so staged
+        // metadata is visible before commit. Never use HEAD as the authority.
+        _ => {
+            let (exit, _) = super::run_status(loc, &["config", "-f", ".gitmodules", "--list"])?;
+            match exit {
+                0 => Ok(true),
+                1 => {
+                    let (index_exit, _) =
+                        super::run_status(loc, &["cat-file", "-e", ":.gitmodules"])?;
+                    match index_exit {
+                        0 => Ok(true),
+                        1 => Ok(false),
+                        other => anyhow::bail!(
+                            "git cat-file index metadata probe exited with status {other}"
+                        ),
+                    }
+                }
+                other => anyhow::bail!("git config .gitmodules probe exited with status {other}"),
             }
         }
     }
@@ -247,7 +256,11 @@ pub(crate) fn dirty_from_states(states: &[SubmoduleState]) -> bool {
 }
 
 pub(crate) fn dirty_from_outputs(submodule_output: &str, ordinary_output: &str) -> Result<bool> {
-    let ordinary = parse_status_porcelain(ordinary_output)?;
+    let ordinary = if ordinary_output.starts_with("# ") {
+        super::parse_status_v2(ordinary_output)?.0
+    } else {
+        parse_status_porcelain(ordinary_output)?
+    };
     let mut states = parse_submodule_status(submodule_output)
         .map_err(|e| anyhow::anyhow!("parse submodule status: {e}"))?;
     for state in &mut states {
@@ -280,7 +293,8 @@ fn ancestor(loc: &GitLoc, older: &str, newer: &str) -> Result<Option<bool>> {
     match exit {
         0 => Ok(Some(true)),
         1 => Ok(Some(false)),
-        _ => Ok(None),
+        128 => anyhow::bail!("git merge-base could not read an object: {}", older),
+        other => anyhow::bail!("git merge-base ancestor probe exited with status {other}"),
     }
 }
 
@@ -321,14 +335,7 @@ pub(crate) fn summary(
     let range = format!("{from}..{to}");
     let (exit, output) =
         super::run_status(loc, &["log", "--format=%h", "--max-count", &cap_s, &range])?;
-    if exit != 0 {
-        return Ok(SubmoduleSummary::bounded(
-            direction,
-            Vec::new(),
-            limit,
-            true,
-        ));
-    }
+    anyhow::ensure!(exit == 0, "git submodule log exited with status {exit}");
     Ok(SubmoduleSummary::bounded(
         direction,
         output
@@ -534,6 +541,21 @@ mod tests {
         let repo = TestRepo::new("submodule-states-invalid-gitmodules");
         std::fs::create_dir(repo.dir.join(".gitmodules")).unwrap();
         assert!(states(&repo.loc()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_gitmodules_link_is_an_error_not_absence() {
+        let repo = TestRepo::new("submodule-states-dangling-gitmodules");
+        std::os::unix::fs::symlink("missing-target", repo.dir.join(".gitmodules")).unwrap();
+        assert!(states(&repo.loc()).is_err());
+    }
+
+    #[test]
+    fn missing_worktree_is_an_error_not_empty_submodule_state() {
+        let repo = TestRepo::new("submodule-states-missing-worktree");
+        let missing = GitLoc::Local(repo.dir.join("missing-checkout"));
+        assert!(states(&missing).is_err());
     }
 
     #[test]
