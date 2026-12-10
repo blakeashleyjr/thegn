@@ -509,13 +509,7 @@ impl DiagnosticsSender {
     /// pending value for it is superseded and the document is marked lost;
     /// without it, the whole stream is marked lost. Either way the host never
     /// presents the previous state as current.
-    pub fn mark_lost(
-        &self,
-        root: &Path,
-        identity: &str,
-        generation: u64,
-        path: Option<&Path>,
-    ) {
+    pub fn mark_lost(&self, root: &Path, identity: &str, generation: u64, path: Option<&Path>) {
         let Some(mut state) = self.shared.lock() else {
             return;
         };
@@ -528,8 +522,7 @@ impl DiagnosticsSender {
         }
         state.health.dropped = state.health.dropped.saturating_add(1);
         match path.filter(|path| {
-            !path.as_os_str().is_empty()
-                && path.as_os_str().as_encoded_bytes().len() <= limits::MAX_IDENTITY_BYTES
+            !path.as_os_str().is_empty() && path_bytes(path) <= limits::MAX_IDENTITY_BYTES
         }) {
             Some(path) => {
                 let key = DiagnosticKey {
