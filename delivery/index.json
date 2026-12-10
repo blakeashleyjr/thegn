@@ -2461,7 +2461,7 @@
           "project": "Agent & Workflow Platform"
         }
       ],
-      "summary": "Worker-authored overlap waivers are rejected, and landed prerequisites remain successful; immutable chunk identity, dependency generations, and pair-bound approvals remain follow-up work."
+      "summary": "Worker-authored overlap waivers remain non-authoritative; after references now resolve canonical paths or unique same-stage basename aliases, with newest-attempt and Done/Merged/Landed semantics. Added resolver regression is unrun; immutable run/DAG identity, pair-bound approvals, resume checks, and public provenance remain open."
     },
     {
       "change": "remote-daily-loop",

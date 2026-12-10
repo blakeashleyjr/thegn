@@ -2073,6 +2073,18 @@ impl Db {
                     let verdict =
                         crate::pipeline_chunk::verdict(&prepared.scope, &active, &after.done);
                     let mut reasons = Vec::new();
+                    let new_stem = std::path::Path::new(&prepared.path)
+                        .file_stem()
+                        .and_then(|stem| stem.to_str());
+                    for reference in &prepared.scope.after {
+                        if reference == &prepared.path
+                            || new_stem.is_some_and(|stem| reference == stem)
+                        {
+                            reasons.push(format!(
+                                "after {reference} refers to the claimed chunk itself"
+                            ));
+                        }
+                    }
                     match verdict {
                         crate::pipeline_chunk::ScopeVerdict::Conflict { overlaps } => {
                             for (i, pairs) in overlaps {
@@ -3532,6 +3544,47 @@ mod tests {
             db.dispatch_chunk_scope(id).unwrap(),
             Some(vec!["src/forced.rs".into()])
         );
+    }
+
+    #[test]
+    fn transactional_chunk_claim_rejects_self_dependency_by_path_or_alias() {
+        let db = Db::open_memory().unwrap();
+        for (path, reference) in [
+            ("code/chunk-1.md", "code/chunk-1.md"),
+            ("code/chunk-1.md", "chunk-1"),
+        ] {
+            let prepared = crate::pipeline_chunk::PreparedChunkAdmission {
+                path: path.into(),
+                scope: crate::pipeline_chunk::ChunkScope {
+                    after: vec![reference.into()],
+                    ..Default::default()
+                },
+                siblings: vec![],
+            };
+            let result = db
+                .claim_dispatch_admitted(
+                    crate::issue::NewDispatch {
+                        stage: Some("code"),
+                        chunk_path: Some(path),
+                        ..crate::issue::NewDispatch::new(
+                            "linear:THE-504",
+                            "/wt/self-dependency",
+                            "claude",
+                        )
+                    },
+                    10,
+                    None,
+                    Some(&prepared),
+                    None,
+                )
+                .unwrap()
+                .unwrap_err();
+            let DispatchAdmissionDecision::ScopeRefused(reason) = result else {
+                panic!("expected a self-dependency refusal, got {result:?}");
+            };
+            assert!(reason.contains("refers to the claimed chunk itself"), "{reason}");
+        }
+        assert!(db.list_dispatches().unwrap().is_empty());
     }
 
     #[test]
