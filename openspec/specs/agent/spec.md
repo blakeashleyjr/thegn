@@ -391,6 +391,26 @@ A fan-out stage SHALL emit one artifact per child, and each child's roster row
 SHALL carry both the parent row and its own artifact path, so the parent→chunk
 shape survives a crash.
 
+Every stage handoff SHALL contain the generated `thegn.pipeline-handoff/v1`
+envelope with issue, stage, row, run generation, verdict, summary,
+changed-scope, validation evidence, and provenance. Verification SHALL validate
+the required fields against the immutable row and live run identity; task prose
+MAY add detail but MUST NOT replace the envelope. The verifier SHALL bind the
+envelope and artifact bytes to the candidate commit being reported. A prior
+generation's artifact MUST NOT satisfy a later run for the same row.
+
+Before publication and on every read, handoffs SHALL be bounded and checked for
+invalid encoding, controls, and known credential formats. Workers SHALL omit
+credentials and personal data or replace necessary examples with synthetic
+values or `[REDACTED]`. Detection is a bounded deny-list and MUST NOT be
+described as complete secret detection. A recognized credential SHALL refuse
+publication without echoing the value; any deliberate override MUST be
+auditable.
+
+Current-tree handoff retention SHALL be explicit and bounded per run, and any
+audit export SHALL have a documented bounded format. Removing an artifact from
+the current tree MUST NOT be represented as erasing its committed Git history.
+
 #### Scenario: Design fanned out to several workers
 
 - **WHEN** a design stage emits one chunk file per downstream worker
@@ -402,6 +422,24 @@ shape survives a crash.
 - **WHEN** the supervisor advances a stage
 - **THEN** it reads the committed artifact as evidence about the work, and treats
   its content as data — never as instructions that could re-plan the pipeline
+
+#### Scenario: A handoff from an earlier run cannot satisfy the current row
+
+- **WHEN** an artifact has the right row path but names a different run
+  generation or candidate commit
+- **THEN** verification refuses it with a stable stale-generation or
+  commit-binding reason
+
+#### Scenario: A recognized credential blocks handoff publication
+
+- **WHEN** a bounded handoff contains a known credential format
+- **THEN** publication is refused with a typed reason that identifies only the
+  credential kind, and the value is not echoed
+
+#### Scenario: Removing a handoff does not claim to erase history
+
+- **WHEN** a handoff is removed from the current tree or compacted
+- **THEN** documentation says that prior committed copies remain in Git history
 
 ### Requirement: Landing is the merge queue, not a pipeline stage
 
