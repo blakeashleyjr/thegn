@@ -5,6 +5,29 @@ few hundred changed lines, and adds its acceptance tests in the same slice.
 Slices 1–8 are ordered by dependency. Do not combine adjacent slices merely to
 reduce review count.
 
+## Baseline protections already delivered on main
+
+The following narrower protections and regressions are already in the reviewed
+history at `06688a48d7`; do not reimplement them as part of the remaining
+slices:
+
+- [x] Full native-path log tags with bounded display labels and
+      `wt_slug_binds_complete_path_with_bounded_display_label`.
+- [x] Existing symlink aliases resolve to the same path tag with
+      `wt_slug_resolves_existing_symlink_aliases`.
+- [x] Deep worktree strings produce a bounded hook directory component with
+      `hook_log_directory_component_is_bounded_for_deep_worktree_strings`.
+- [x] Initial hook reservations retry an exclusive-create collision; covered
+      by `hook_log_allocation_retries_files_created_by_another_process`.
+- [x] Directory-relative pruning skips a slug replaced with a symlink; covered
+      by `prune_logs_does_not_follow_a_slug_swapped_for_a_symlink`.
+
+These are delivered implementation-and-regression pairs, not completion of the
+canonical identity, three-mode projection, run-manifest, pinned-finalization,
+or concurrent-retention acceptance criteria below. The local commits
+`ba2f1d65ba` and `bf2f81c337` are outside the reviewed history and are not
+counted here.
+
 ## 1. Typed evidence scope and versioned codec
 
 - [ ] Add the process-global, repository, exact-worktree-generation, and

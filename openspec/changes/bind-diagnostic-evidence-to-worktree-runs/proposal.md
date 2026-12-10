@@ -54,8 +54,9 @@ evidence stays explicitly ambiguous.
 
 ## Impact
 
-- OpenSpec: adds requirements to `diagnostics` and `workspace` for persisted
-  evidence scope, exact projection, and hook-run artifacts.
+- OpenSpec: adds requirements to `diagnostics` for persisted evidence scope,
+  exact projection, and hook-run artifacts. It does not change the `workspace`
+  spec.
 - Code slices: `thegn-core` identity/evidence codecs and log/ring parsers;
   `thegn-host` attribution, panel projections, and hook artifact lifecycle.
 - No config key, CLI verb, database schema, or help page is introduced by the
