@@ -7,6 +7,16 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.159] — 2026-12-10
+
+alpha.158 was tagged but never published: its macOS build failed. This release carries everything in
+alpha.158 plus the fix.
+
+### Fixed
+
+- macOS builds again after the dependency refresh: the system metrics code follows the new `sysinfo` CPU and
+  network-interface APIs, and a battery held at its charge limit now counts as on AC power.
+
 ## [0.1.0-alpha.158] — 2026-12-10
 
 Panes start reliably again after a reboot, the Lead no longer needs `pasta` and runs on macOS, every dependency is on its newest release, and a large new test sweep.
