@@ -345,6 +345,99 @@ fn a_nonexistent_path_inside_a_registered_workspace_is_rejected_without_changes(
 }
 
 #[test]
+fn run_rejects_a_nonexistent_path_before_creating_a_backup() {
+    let state = IsolatedState::new();
+    let db = Db::open().unwrap();
+    let app = seed(&db, state.root(), "app");
+    drop(db);
+    let before = dump(&db_file(&state));
+    let malformed = Path::new(&app.repo).join("does-not-exist");
+
+    let error = run(
+        &Config::default(),
+        ForgetArgs {
+            paths: vec![malformed.to_string_lossy().into_owned()],
+            apply: true,
+            ..ForgetArgs::default()
+        },
+    )
+    .unwrap_err();
+
+    assert!(
+        format!("{error:#}").contains("no registered workspace matches"),
+        "{error:#}"
+    );
+    assert_eq!(dump(&db_file(&state)), before);
+    let state_dir = state.state_home().join("thegn");
+    assert!(std::fs::read_dir(state_dir).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("forget-backup-")
+    }));
+}
+
+#[test]
+fn run_rejects_an_invalid_copy_selection_before_seeding_the_destination() {
+    let state = IsolatedState::new();
+    let (source, app, _, _) = source_db(&state);
+    let malformed = Path::new(&app.repo).join("does-not-exist");
+
+    let error = run(
+        &Config::default(),
+        ForgetArgs {
+            paths: vec![malformed.to_string_lossy().into_owned()],
+            apply: true,
+            copy_from: Some(source),
+            ..ForgetArgs::default()
+        },
+    )
+    .unwrap_err();
+
+    assert!(
+        format!("{error:#}").contains("no registered workspace matches"),
+        "{error:#}"
+    );
+    assert!(!db_file(&state).exists());
+}
+
+#[test]
+fn run_rejects_an_existing_path_that_escapes_a_registered_workspace() {
+    let state = IsolatedState::new();
+    let db = Db::open().unwrap();
+    let app = seed(&db, state.root(), "app");
+    seed(&db, state.root(), "lib");
+    let outside = state.root().join("repos").join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let before = dump(&db_file(&state));
+    let escaping = Path::new(&app.repo)
+        .join("..")
+        .join("outside")
+        .to_string_lossy()
+        .into_owned();
+    drop(db);
+
+    let error = run(
+        &Config::default(),
+        ForgetArgs {
+            paths: vec![escaping],
+            apply: true,
+            ..ForgetArgs::default()
+        },
+    )
+    .unwrap_err();
+
+    assert!(
+        format!("{error:#}").contains("no registered workspace matches"),
+        "{error:#}"
+    );
+    let db = Db::open().unwrap();
+    assert_eq!(registered(&db).len(), 2);
+    assert_eq!(dump(&db_file(&state)), before);
+}
+
+#[test]
 fn dry_run_changes_nothing() {
     let state = IsolatedState::new();
     let db = Db::open().unwrap();
