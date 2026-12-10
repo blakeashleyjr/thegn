@@ -106,3 +106,45 @@ should stay within a few hundred changed lines including focused tests.
   sources and exactly one expected snapshot. Keep the gate open where provider
   credentials or a provider API cannot support a required proof; do not mark
   live coverage complete based on mocks.
+
+## Residual review findings and required evidence
+
+These are acceptance criteria, not evidence of completed behavior. Keep them
+unchecked until the named test or live-provider proof exists. Implementation
+of the durable path is blocked on THE-438 (canonical authority/resource
+identity), THE-524 (authenticated account/controller ownership), and THE-439
+(atomic spend reservation and ambiguous-create reconciliation). Snapshot
+proof also depends on THE-442; process termination proof depends on THE-251.
+
+- Create outcomes: add `create_rejected_is_terminal_without_source`,
+  `create_accepted_lost_response_reconciles_same_generation`,
+  `create_malformed_response_reconciles_before_retry`, and
+  `ready_wait_failure_keeps_cleanup_pending`; assert no second POST after any
+  uncertain response.
+- Cleanup ownership: add `same_named_replacement_is_never_deleted`,
+  `account_or_controller_collision_is_quarantined`,
+  `missing_or_unreadable_operation_state_keeps_reservation`,
+  `disk_full_before_provider_effect_sends_no_request`, and
+  `delete_failure_retries_until_exact_generation_absent`.
+- Reaper arbitration: add `abandoned_creating_bake_is_taken_over`,
+  `abandoned_ready_cleanup_pending_bake_is_taken_over`,
+  `active_bake_claim_is_not_reaped`, and
+  `resume_racing_cleanup_has_one_owner`.
+- Snapshot attribution: add
+  `single_concurrent_image_does_not_prove_bake_output`,
+  `delayed_snapshot_readiness_keeps_same_action`,
+  `successful_action_without_image_stays_pending`,
+  `snapshot_failure_preserves_cleanup_obligation`, and
+  `accepted_lost_snapshot_response_never_sends_second_request`. If a provider
+  cannot prove operation-specific output identity, publication remains
+  pending under THE-442 and provider capability follow-up.
+- Process and operator surfaces: add
+  `timeout_and_cancel_wait_for_owned_descendants`,
+  `primary_and_delete_errors_are_both_persisted`, and
+  `unavailable_inventory_keeps_source_cost_visible`; remote process proof
+  remains a THE-251 integration dependency.
+- Live provider proof remains open in THE-526 until native Hetzner and
+  DigitalOcean drills inventory before and after forced ambiguity and delete
+  retries, showing zero source instances and exactly the intended snapshot.
+  Hetzner live proof is also a dependency of THE-142. Mocks do not close either
+  gate.

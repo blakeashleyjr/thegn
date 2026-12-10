@@ -56,12 +56,16 @@ transport error remains pending until queried under the exact bound authority.
 For create, retry first queries by provider idempotency/request identity or
 lists by the unique reserved generation label. It may issue another POST only
 when the provider contract proves the earlier request was rejected or absent
-and the same reservation/generation remains active. For snapshot, persist the
-action identity before polling and reconcile it after response loss; where a
-provider offers no retrievable action identity, use a complete, authenticated,
-generation-bound before/after inventory that identifies exactly one new image.
-Ambiguous or incomplete results stay pending; they never publish an arbitrary
-image id or issue a second snapshot.
+and the same reservation/generation remains active. For snapshot, persist a
+pre-POST request marker and action identity before polling and reconcile it
+after response loss. A one-image inventory difference is insufficient when a
+concurrent image may be visible while this operation's image is delayed.
+Accept an output only when it is bound to this request/action, or when a
+terminal-ready image has an operation-specific identity under the bound
+authority. If the provider cannot supply that proof, keep publication pending
+and record the provider dependency; do not issue a second snapshot. Retain
+stale or duplicate outputs until ownership and retention rules prove they are
+safe to delete.
 
 Shutdown accepts only a positively parsed stopped state. Snapshot publication
 requires terminal provider readiness, exact source generation and image/spec
@@ -76,15 +80,21 @@ cleanup obligation and reservation.
 The host reaper scans operation records before generic VPS orphan/lifetime
 logic. It cleans up only records whose authenticated account, controller, API
 authority, source generation, and reservation all match. It never infers that a
-live source is safe because a generic registry row says `ready`. A missing
+live source is safe because a generic registry row says `ready`. Incomplete
+`ready` records can also describe an active bake: the CLI's live claim and
+process identity fence takeover, and cancellation/generic expiry use the same
+ownership decision. A reaper may take over only an abandoned claim whose
+process is proven stopped or absent. `cleanup-pending` is retryable. A missing
 operation record, identity mismatch, or incomplete inventory is quarantined;
 no foreign resource is deleted.
 
 Bake subprocess execution uses the bounded process-tree contract from THE-251.
-The stage driver persists `scripts-running` before launch and records exit,
-timeout, or cancellation. It must confirm the entire owned local/remote tree
-has stopped before poweroff, snapshot, or deletion can advance. Cancellation
-requests stop work and enter source cleanup; it does not waive cleanup.
+The stage driver persists `scripts-running` and a recoverable process identity
+before launch and records exit, timeout, or cancellation. It must confirm the
+entire owned local/remote tree has stopped before poweroff, snapshot, or
+deletion can advance. Cancellation requests stop work and enter source
+cleanup; it does not waive cleanup. When remote process termination cannot be
+proven, keep cleanup pending and track the missing proof under THE-251.
 
 CLI `status`, `resume`, and `cancel` operate on the stable operation id and
 generation. Status reports stages, source/snapshot identities, last primary

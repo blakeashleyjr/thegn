@@ -2647,7 +2647,7 @@
           "project": "Host Lifecycle & Reliability"
         }
       ],
-      "summary": "Specify durable image-bake ownership, restart reconciliation, verified snapshot publication, and terminal source cleanup."
+      "summary": "Specify resumable image-bake ownership and cleanup. Rust implementation, acceptance tests, and native Hetzner/DigitalOcean leak proofs remain open in THE-526; Hetzner live proof is a dependency of THE-142."
     },
     {
       "change": "resurrect-model-proxy",
