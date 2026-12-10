@@ -117,3 +117,29 @@
   milestone tasks are still open, including broad chrome coverage, shared
   relative-time/configured-date formatting, localized help lookup, CLI locale
   invariance, and pseudolocale visual coverage.
+
+## Review fix pass — 2026-12-10 (source `acbe3a8cac`)
+
+- The calendar header now hides the right label unless the complete navigation
+  group and separator fit. `header_chip_never_overlaps_the_navigation_target`
+  covers the reported 25-cell left group and 20-cell chip;
+  `header_render_widths_and_hit_rects_share_the_same_geometry` covers narrow,
+  threshold, and wide next-month/today targets. Rendering and hit testing call
+  the same width calculation; these are geometry unit tests, not a frozen-time
+  pseudolocale render test.
+- Border titles pass through `neutralize_bidi_controls` before measurement and
+  painting. `card_neutralizes_bidi_controls_and_preserves_ordinary_rtl_text`
+  covers hostile controls and ordinary Hebrew text at the card painter.
+- Updated `docs/help/known-limitations.md` to describe boundary neutralization,
+  unchanged pane content, left-to-right layout, and restart-to-change-locale.
+- The calendar lookup/render path, remaining native prose migration, shared
+  relative-time and strftime-name formatting, localized page trees, and
+  cross-locale machine-output acceptance tests remain open. Their reviewer
+  cases have not been verified by this pass.
+- No build, test, or full workspace CI was run because the lane forbids local
+  build/test commands. The prior Mac bridge SSH permission failure remains the
+  last recorded remote validation result; no platform exclusions or successful
+  full-CI receipt are available. Keep this change active and do not archive it.
+- The required lane ratchet script completed without an `ERROR` line, and
+  `git diff --check` passed. Neither result substitutes for the still-open
+  render, host-test, or full-CI acceptance gates above.

@@ -48,8 +48,10 @@ detail; if the two differ, `KNOWN_ISSUES.md` is newer.
 
 - **The TUI has partial localization and left-to-right layout only.** English
   and Japanese catalogs are available, but some chrome remains English. Right-
-  to-left locales are not shipped; bidi formatting controls in chrome data are
-  neutralized. Changing `[ui] language` takes effect after restarting the host.
+  to-left locales are not shipped; bidi formatting controls are removed from
+  host-composed chrome text while ordinary RTL letters remain intact. Pane
+  terminal content is passed through unchanged. Changing `[ui] language` takes
+  effect after restarting the host.
 
 - **The tab strip has no overflow indicator.** Use navigation to reach hidden
   tabs; they return when the strip widens.

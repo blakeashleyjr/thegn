@@ -208,8 +208,8 @@ pub(crate) fn move_to_folder(folder: &str) -> String {
     thegn_core::i18n::lookup_with_args("palette-move-to-folder", &args)
 }
 
-/// Localized calendar month label. Invalid month numbers stay empty, matching
-/// the calendar section's previous defensive behavior.
+/// Localized calendar month label. Invalid month numbers stay empty; current
+/// `NaiveDate` callers only supply months in the range 1 through 12.
 pub(crate) fn calendar_month(month: u32) -> String {
     let key = match month {
         1 => "calendar-month-january",
