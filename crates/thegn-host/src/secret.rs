@@ -26,7 +26,7 @@ use thegn_core::secret_audit::{SecretAudit, SecretOutcome};
 use thegn_core::secret_store::{SecretBackendCaps, SecretBackendKind, SecretError, SecretStore};
 use thegn_core::secretref::{BareAs, SecretRef};
 
-const MAX_SECRET_BYTES: u64 = 64 * 1024;
+pub(crate) const MAX_SECRET_BYTES: u64 = 64 * 1024;
 const MAX_ACCOUNT_BYTES: usize = 1024;
 const MAX_INDEX_BYTES: u64 = 64 * 1024;
 const MAX_INDEX_ENTRIES: usize = 4096;
@@ -39,7 +39,7 @@ const SECRETS_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2)
 
 #[cfg(test)]
 thread_local! {
-    /// Test-only override of [`SECRETS_LOCK_WAIT`] for the calling thread, so
+    /// Test-only override of `SECRETS_LOCK_WAIT` for the calling thread, so
     /// busy-path tests do not sleep the full production wait.
     static SECRETS_LOCK_WAIT_OVERRIDE: std::cell::Cell<Option<std::time::Duration>> =
         const { std::cell::Cell::new(None) };
@@ -676,7 +676,7 @@ pub fn keyring_available() -> bool {
 /// not slow, it is stuck.
 const KEYRING_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// [`probe_keyring`] with a hard deadline. `false` when the store doesn't answer.
+/// `probe_keyring` with a hard deadline. `false` when the store doesn't answer.
 ///
 /// The deadline is load-bearing, not defensive. macOS's keychain call can block
 /// **forever** when it wants to show an authorization prompt and there is no GUI
@@ -701,7 +701,7 @@ fn probe_keyring_bounded() -> bool {
 
 /// The unbounded probe: a round-trip on a throwaway account is the only honest
 /// answer — a keyring can be present, reachable, and still refuse to store.
-/// Always call it through [`probe_keyring_bounded`].
+/// Always call it through `probe_keyring_bounded`.
 fn probe_keyring() -> bool {
     let probe = "__thegn_keyring_probe__";
     match keyring::Entry::new(KEYRING_SERVICE, probe) {
@@ -1063,7 +1063,7 @@ fn keyring_set(account: &str, token: &str, hold: Option<KeyringHold>) -> Keyring
     )
 }
 
-/// See [`keyring_set`] for the `hold` contract.
+/// See `keyring_set` for the `hold` contract.
 fn keyring_del(account: &str, hold: Option<KeyringHold>) -> KeyringMutation {
     let account = account.to_string();
     run_held_mutation(
@@ -1697,7 +1697,7 @@ pub fn resolve_mcp_env(value: &str, consumer: &str) -> Result<String, String> {
     resolve_ref_for(&reference, consumer).ok_or_else(|| match &reference {
         SecretRef::Keyring { account } => format!(
             "keyring entry `{account}` is not set — add it with \
-             `thegn mcp secret set {account} <value>` (agents never see the value)"
+             `printf %s "$TOKEN" | thegn mcp secret set {account}` (agents never see the value)"
         ),
         _ => format!(
             "secret ref `{}` is unreadable, unset, or empty",
@@ -1967,12 +1967,12 @@ impl SecretsLock {
     }
 }
 
-/// Live [`KeyringHold`]s in this process, so a busy lock can say that an
+/// Live `KeyringHold`s in this process, so a busy lock can say that an
 /// earlier keyring operation is what still holds it.
 static KEYRING_HOLDS_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// A clone of the secrets lock file moved into a keyring job (see
-/// [`SecretsLock::op_hold`]).
+/// `SecretsLock::op_hold`).
 struct KeyringHold {
     _file: std::fs::File,
 }
@@ -3082,7 +3082,6 @@ mod tests {
         started_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .unwrap();
-        assert!(result.is_err());
         assert!(result.unwrap_err().message().contains("unknown"));
         assert!(matches!(
             lock_secrets_in(temp.path()),

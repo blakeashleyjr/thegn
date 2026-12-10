@@ -256,9 +256,13 @@ key rotation is unfinished. The message points to `thegn secret ssh rotate`;
 nothing is changed.
 Keyring operations run on one worker. While an earlier keyring call is stuck
 past its timeout, further keyring operations fail at once without starting,
-and nothing is written to a file instead. `thegn mcp secret set` and `rm`
-update the keyring and MCP secret index under one lock; a corrupt index is
-refused before the keyring is touched.
+and nothing is written to a file instead. `thegn mcp secret set <name>` reads
+the value from bounded stdin input; it is never accepted as an argv argument.
+`set` and `rm` hold the MCP index lock while changing the keyring and index, and
+a corrupt index is refused before the keyring is touched. The keyring mutation
+lock is scoped to the configured secrets directory; separate
+`THEGN_CONFIG_DIR` values can still race, and a timed-out or failed index write
+can leave the index out of sync with a late keyring completion.
 
 The index records a generation and checks it again before publishing. If it
 changed concurrently, `set` or `rm` is refused with

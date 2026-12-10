@@ -52,11 +52,14 @@ deadline so no launch or cleanup wedges; presence caching MUST never cache a
 secret value. A keyring call that started but exceeded its deadline MUST be
 reported as outcome-unknown rather than unavailable or missing. Presence checks
 MUST NOT cache an outcome-unknown result as a stable absent credential.
-Keyring mutations through every host `SecretStore` entry point MUST share the
-cross-process secrets lock, and the worker MUST retain that lock until a timed
-out mutation reaches a terminal result. A conflicting mutation MUST fail or
-wait truthfully while that lock remains held; it MUST NOT be accepted and later
-overtaken by the timed-out operation.
+Keyring mutations through host `SecretStore` entry points MUST be serialized
+through a cross-process lock, and the worker MUST retain that lock until a timed
+out mutation reaches a terminal result. The current lock is rooted in the
+configured secrets directory, so this guarantee applies to processes sharing
+that directory; processes using different `THEGN_CONFIG_DIR` values are not yet
+covered. A conflicting mutation MUST fail or wait truthfully while that lock
+remains held; it MUST NOT be accepted and later overtaken by the timed-out
+operation.
 
 #### Scenario: One seam serves MCP and the rest of the shell
 
@@ -85,11 +88,12 @@ overtaken by the timed-out operation.
 - **THEN** the resolver and audit outcome report `outcome_unknown`, and a
   presence check does not cache that result as a stable absence
 
-#### Scenario: A timed-out SecretStore mutation blocks conflicting mutations
+#### Scenario: A timed-out SecretStore mutation blocks same-root mutations
 
 - **WHEN** a keyring `set` or `del` times out after starting
 - **THEN** its worker keeps the cross-process secrets lock until the OS call
-  returns, so a later mutation cannot be accepted and then overtaken by it
+  returns, so a mutation using the same configured secrets directory cannot
+  be accepted and then overtaken by it
 
 ### Requirement: Secret values never persist in config, argv, logs, or the DB
 

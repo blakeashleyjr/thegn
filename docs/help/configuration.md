@@ -115,8 +115,9 @@ thegn cannot tell whether a running instance re-reads a key, it says restart.
 
 Keyring operations have a bounded wait. If an operation times out after
 starting, the broker reports an unknown outcome; presence checks do not cache
-that result as absent, and conflicting mutations are refused until the earlier
-operation finishes.
+that result as absent. Mutations sharing one configured secrets directory are
+refused until the earlier operation finishes. Separate `THEGN_CONFIG_DIR`
+values do not yet share this lock.
 
 - `[theme]` — `accent` recolors every surface; presets cycle with
   `Ctrl-Alt-t`; color/glyph fidelity degrade automatically per terminal.
