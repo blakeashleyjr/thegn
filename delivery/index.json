@@ -412,7 +412,7 @@
           "project": "Agent & Workflow Platform"
         }
       ],
-      "summary": "Daemon-only native inbox (IMAP, Todoist, command), secret-ref credentials, sanitized untrusted items, baseline without rule events, crash-deduplicated emits, review-capped inbox rules and producers.status; local fixture/source review recorded, live verification open."
+      "summary": "Daemon-only native inbox (IMAP, Todoist, command), secret-ref credentials, sanitized untrusted items, baseline without rule events, crash-deduplicated emits, review-capped inbox rules and producers.status; help and Lead guidance cover intake and fixture dry-run, live verification open."
     },
     {
       "change": "add-network-allowlist-fail-closed",
@@ -1643,7 +1643,7 @@
           "project": "Agent & Workflow Platform"
         }
       ],
-      "summary": "Config-only, review-capped autopilot.run on synthesized autopilot:<repo> rules; autopilot and Lead manual spawns count against shared budgets, budget refusal retries on later refresh, max_attempts bounds recovery; live verification open."
+      "summary": "Config-only, review-capped autopilot.run on synthesized autopilot:<repo> rules; autopilot and Lead manual spawns count against shared budgets; an admission-time spawn-budget refusal retries on later refresh, max_attempts bounds recovery; help and Lead guidance describe the shared ceiling, live verification open."
     },
     {
       "change": "gate-devcontainer-privileges",
