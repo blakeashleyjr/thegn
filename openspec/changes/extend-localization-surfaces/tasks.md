@@ -100,3 +100,20 @@
   `7e96777df945ea6b1573e0c9b7195ef30ce8a66d`. Results remain unverified until
   the Mac bridge can connect. Strict OpenSpec validation, rustfmt, and
   `git diff --check` passed locally.
+
+## Handoff — 2026-12-10
+
+- Added catalog-backed month and short weekday labels to the calendar popup,
+  forecast rows, and clock rows. The English catalog values preserve the
+  previous labels; the Japanese catalog uses localized month and weekday
+  names. `calendar_name_catalog_entries_cover_english_and_japanese` pins the
+  resource values.
+- Documented that locale selection takes effect after restart and that the
+  current interface is partial and left-to-right. The bidi draw-boundary tests
+  already present in `chrome_tests.rs` remain evidence for control
+  neutralization. An end-to-end ordinary RTL text case remains open.
+- The required lint ratchet script completed without an `ERROR` line. No
+  builds or tests were run under the lane's machine constraint. Remaining
+  milestone tasks are still open, including broad chrome coverage, shared
+  relative-time/configured-date formatting, localized help lookup, CLI locale
+  invariance, and pseudolocale visual coverage.

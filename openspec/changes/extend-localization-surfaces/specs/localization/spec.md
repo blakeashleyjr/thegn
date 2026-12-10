@@ -105,6 +105,13 @@ Relative ages, durations, and the month/weekday names thegn draws SHALL render t
 - **WHEN** the masthead date widget renders its configured `%a %b %-d` under a locale with translated name tables
 - **THEN** the weekday/month names come from the locale tables while the user's configured token structure and numerics are unchanged
 
+#### Scenario: Calendar popup names follow the active catalog
+
+- **WHEN** the calendar popup renders a month title, weekday header, or short
+  date under `ja-JP`
+- **THEN** month and weekday names come from the Japanese catalog while the
+  `en-US` output remains byte-compatible with its previous English labels
+
 ### Requirement: RTL locales are withheld and RTL user data is neutralized
 
 thegn SHALL NOT embed an RTL locale until it has a terminal-bidi rendering story (an RTL `[ui] language` value resolves with per-key fallback to en-US); bidi control characters (U+202A–U+202E, U+2066–U+2069, LRM/RLM) in user-supplied strings MUST be neutralized at the chrome compose edge so they cannot reorder or spoof thegn-drawn text, while pane content passes through untouched.

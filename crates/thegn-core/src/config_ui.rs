@@ -260,7 +260,8 @@ impl DetailField {
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct UiConfig {
-    /// Language code (e.g. "en-US", "ja-JP"). "auto" to detect from system.
+    /// Language code (e.g. "en-US", "ja-JP"). "auto" detects from the system;
+    /// this is resolved at startup, so changing it takes effect after restart.
     pub language: String,
     /// Ask before destructive project worktree actions (deleting a worktree from disk via the sidebar).
     #[serde(rename = "confirm_delete_project", alias = "confirm_delete_workspace")]

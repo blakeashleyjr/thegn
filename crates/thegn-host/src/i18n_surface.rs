@@ -208,6 +208,77 @@ pub(crate) fn move_to_folder(folder: &str) -> String {
     thegn_core::i18n::lookup_with_args("palette-move-to-folder", &args)
 }
 
+/// Localized calendar month label. Invalid month numbers stay empty, matching
+/// the calendar section's previous defensive behavior.
+pub(crate) fn calendar_month(month: u32) -> String {
+    let key = match month {
+        1 => "calendar-month-january",
+        2 => "calendar-month-february",
+        3 => "calendar-month-march",
+        4 => "calendar-month-april",
+        5 => "calendar-month-may",
+        6 => "calendar-month-june",
+        7 => "calendar-month-july",
+        8 => "calendar-month-august",
+        9 => "calendar-month-september",
+        10 => "calendar-month-october",
+        11 => "calendar-month-november",
+        12 => "calendar-month-december",
+        _ => return String::new(),
+    };
+    thegn_core::t!(key)
+}
+
+/// Localized abbreviated month label used in compact date strings.
+pub(crate) fn calendar_month_short(month: u32) -> String {
+    let key = match month {
+        1 => "calendar-month-january-short",
+        2 => "calendar-month-february-short",
+        3 => "calendar-month-march-short",
+        4 => "calendar-month-april-short",
+        5 => "calendar-month-may-short",
+        6 => "calendar-month-june-short",
+        7 => "calendar-month-july-short",
+        8 => "calendar-month-august-short",
+        9 => "calendar-month-september-short",
+        10 => "calendar-month-october-short",
+        11 => "calendar-month-november-short",
+        12 => "calendar-month-december-short",
+        _ => return String::new(),
+    };
+    thegn_core::t!(key)
+}
+
+/// Localized short weekday name, indexed Monday through Sunday.
+pub(crate) fn calendar_weekday(weekday_from_monday: u32) -> String {
+    let key = match weekday_from_monday {
+        0 => "calendar-weekday-mon-short",
+        1 => "calendar-weekday-tue-short",
+        2 => "calendar-weekday-wed-short",
+        3 => "calendar-weekday-thu-short",
+        4 => "calendar-weekday-fri-short",
+        5 => "calendar-weekday-sat-short",
+        6 => "calendar-weekday-sun-short",
+        _ => return String::new(),
+    };
+    thegn_core::t!(key)
+}
+
+/// Localized two-column weekday label for the calendar grid header.
+pub(crate) fn calendar_weekday_header(weekday_from_monday: u32) -> String {
+    let key = match weekday_from_monday {
+        0 => "calendar-weekday-mon-two",
+        1 => "calendar-weekday-tue-two",
+        2 => "calendar-weekday-wed-two",
+        3 => "calendar-weekday-thu-two",
+        4 => "calendar-weekday-fri-two",
+        5 => "calendar-weekday-sat-two",
+        6 => "calendar-weekday-sun-two",
+        _ => return String::new(),
+    };
+    thegn_core::t!(key)
+}
+
 /// Localize a shipped action id. An unknown id has no trustworthy catalog key,
 /// so retain its caller-provided canonical label and emit one diagnostic.
 pub(crate) fn action_label(id: &str, canonical: &str) -> String {
@@ -261,6 +332,18 @@ mod tests {
         assert_eq!(lookup("ja-JP", action.message_key), "新しいワークツリー");
         assert_eq!(lookup("ja-JP", StatusText::Offline.key()), "オフライン");
         assert_eq!(lookup("ja-JP", PaletteText::Title.key()), "ジャンプ");
+    }
+
+    #[test]
+    fn calendar_name_catalog_entries_cover_english_and_japanese() {
+        assert_eq!(lookup("en-US", "calendar-month-january"), "January");
+        assert_eq!(lookup("ja-JP", "calendar-month-january"), "1月");
+        assert_eq!(lookup("en-US", "calendar-month-january-short"), "Jan");
+        assert_eq!(lookup("ja-JP", "calendar-month-january-short"), "1月");
+        assert_eq!(lookup("en-US", "calendar-weekday-mon-short"), "Mon");
+        assert_eq!(lookup("ja-JP", "calendar-weekday-mon-short"), "月");
+        assert_eq!(lookup("en-US", "calendar-weekday-mon-two"), "Mo");
+        assert_eq!(lookup("ja-JP", "calendar-weekday-mon-two"), "月");
     }
 
     #[test]

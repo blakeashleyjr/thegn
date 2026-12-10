@@ -304,6 +304,15 @@ Press `Ctrl-q` again to confirm; any other key cancels. Daemon-backed panes
 survive a quit either way. Set it to `false` to quit at once. A change applies
 the next time you press `Ctrl-q` (no restart needed).
 
+## Interface language: `[ui] language`
+
+`[ui] language` accepts `en-US`, `ja-JP`, or `auto` (the default). `auto`
+uses the system locale when a supported catalog is available; an unsupported
+language falls back to English. Locale is selected once when the host starts,
+so restart thegn after changing this setting. The initial interface remains
+left-to-right; right-to-left languages are not shipped yet. Some TUI surfaces
+are still English while localization coverage is being completed.
+
 ## Background measurement: `[loc]` and `[disk]`
 
 Both scanners fill a cache in the state database. LOC recounts on first sight
