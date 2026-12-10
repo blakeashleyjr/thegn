@@ -302,8 +302,12 @@ fn serve(
     // Current config as JSON with secrets masked, plus its schema.
     let mut config_val = serde_json::to_value(cfg).unwrap_or(serde_json::Value::Null);
     redact(&mut config_val);
-    let schema =
-        serde_json::to_value(schemars::schema_for!(Config)).unwrap_or(serde_json::Value::Null);
+    let schema = serde_json::to_value(
+        schemars::generate::SchemaSettings::draft07()
+            .into_generator()
+            .into_root_schema_for::<thegn_core::config::Config>(),
+    )
+    .unwrap_or(serde_json::Value::Null);
 
     let docs = vec![
         DocResource {
@@ -1606,7 +1610,6 @@ fn install(cfg: &Config, name: &str, unsafe_host_install: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use thegn_core::config::Config;
     use super::allowed_state_caps;
     use super::explain_key;
     use super::fetch_state;
@@ -1615,6 +1618,7 @@ mod tests {
     use super::issue_write_call;
     use super::routed_params;
     use super::with_terminal_search_opt_in;
+    use thegn_core::config::Config;
     use thegn_core::control::ScopeSet;
 
     const READ_CAPS: &[&str] = &[

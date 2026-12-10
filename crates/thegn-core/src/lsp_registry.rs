@@ -184,8 +184,7 @@ fn overlay_notice_text(source: &str) -> String {
 /// and safe anywhere. Malformed input ⇒ `false` (no panic).
 pub fn overlay_declares_lsp(body: &str, format: &str) -> bool {
     match format {
-        "toml" => body
-            .parse::<toml::Value>()
+        "toml" => toml::from_str::<toml::Value>(body)
             .ok()
             .is_some_and(|v| v.get("lsp").is_some()),
         "yaml" | "yml" => serde_saphyr::from_str::<serde_json::Value>(body)

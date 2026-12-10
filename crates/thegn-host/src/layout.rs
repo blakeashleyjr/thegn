@@ -11,6 +11,9 @@ use crate::compositor::Rect;
 /// Width thresholds (in columns) below which a surface auto-collapses.
 pub const PANEL_MIN_COLS: usize = 100;
 pub const SIDEBAR_MIN_COLS: usize = 76;
+/// Minimum dimensions for the full terminal workspace frame.
+pub const MIN_TERMINAL_COLS: usize = 20;
+pub const MIN_TERMINAL_ROWS: usize = 5;
 
 /// Default surface extents.
 pub const MASTHEAD_ROWS: usize = 1;

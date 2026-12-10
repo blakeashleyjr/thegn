@@ -155,7 +155,7 @@ fn parse_commit_metas_with_limits(
 
     let mut commits = Vec::with_capacity(fields.len() / 6);
     let mut seen = std::collections::HashSet::with_capacity(fields.len() / 6);
-    for record in fields.chunks_exact(6) {
+    for record in fields.as_chunks::<6>().0 {
         let oid = record[0];
         if !is_object_id(oid) {
             anyhow::bail!("git log returned invalid commit object id: {oid:?}");

@@ -194,6 +194,81 @@ mod tests {
     }
 
     #[test]
+    fn deprecated_key_warning_is_suppressed_once_per_source() {
+        let mut seen = Recent::default();
+        let source = fingerprint(("config.toml", "workspaces_dir = \"/legacy\""));
+        let message = "deprecated config key `workspaces_dir`; use `projects_dir`";
+        let callsite = ("config.rs", 73, message);
+
+        assert!(seen.admit(source, callsite));
+        assert!(!seen.admit(source, callsite));
+    }
+
+    #[test]
+    fn deprecated_key_warning_is_emitted_once_when_loading_same_legacy_file() {
+        #[derive(Clone)]
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct RestoreTui(bool);
+        impl Drop for RestoreTui {
+            fn drop(&mut self) {
+                crate::msg::set_tui_active(self.0);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("thegn-config-warning-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let body = "workspaces_dir = \"/legacy\"\n";
+        std::fs::write(&path, body).unwrap();
+
+        let capture = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || Capture(writer.clone()))
+            .finish();
+        let restore_tui = RestoreTui(crate::msg::tui_active());
+        crate::msg::set_tui_active(true);
+        let _restore_tui = restore_tui;
+        tracing::subscriber::with_default(subscriber, || {
+            crate::config::Config::try_load_layered(
+                &crate::config::MapEnv::default(),
+                &[],
+                Some(path.clone()),
+            )
+            .unwrap();
+            crate::config::Config::try_load_layered(
+                &crate::config::MapEnv::default(),
+                &[],
+                Some(path.clone()),
+            )
+            .unwrap();
+        });
+
+        let log = String::from_utf8(capture.lock().unwrap().clone()).unwrap();
+        let warning = format!(
+            "config: deprecated config key `workspaces_dir`; use `projects_dir` (accepted for {} stable releases; removal: {})",
+            crate::config_compat::LEGACY_RELEASE_WINDOW,
+            crate::config_compat::LEGACY_REMOVAL_RELEASE
+        );
+        assert_eq!(log.matches(&warning).count(), 1, "{log}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn memory_is_bounded_and_evicted_diagnostics_can_recur() {
         let mut seen = Recent::default();
         for i in 0..MAX_DIAGNOSTICS + 10 {

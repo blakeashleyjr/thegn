@@ -238,11 +238,13 @@ fn land_branch_pinned_with_options(
     } else {
         None
     };
-    let trusted_audit = trusted.as_ref().map(|(id, source, target)| TrustedGateAudit {
-        attestation_id: id.to_string(),
-        source_oid: source.clone(),
-        target_base_oid: target.clone(),
-    });
+    let trusted_audit = trusted
+        .as_ref()
+        .map(|(id, source, target)| TrustedGateAudit {
+            attestation_id: id.to_string(),
+            source_oid: source.clone(),
+            target_base_oid: target.clone(),
+        });
     let branch_loc = branch_loc_for(worktree, branch_loc_override)?;
     let outcome = if let Some((attestation_id, folded_commit, target_tip)) = trusted {
         let outcome = integrate::attempt_land_trusted(
@@ -952,10 +954,11 @@ mod landed_row_tests {
         .unwrap();
 
         let row = db.list_merge_queue().unwrap().pop().unwrap();
-        assert!(row
-            .error_detail
-            .as_deref()
-            .is_some_and(|detail| detail.contains("attestation-17")));
+        assert!(
+            row.error_detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("attestation-17"))
+        );
         let provenance = db
             .merge_landed_provenance(WORKTREE)
             .unwrap()

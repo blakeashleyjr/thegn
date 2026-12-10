@@ -34,7 +34,7 @@ pub struct GridCell {
 
 /// A borrowing view of a cell — same fields as [`GridCell`] but the glyph is a
 /// `&str` into the emulator's own grid instead of an owned `String`. The render
-/// hot path ([`crate::compositor::compose_pane`]) reads every visible cell every
+/// hot path (`compose_pane`) reads every visible cell every
 /// frame and only ever appends the glyph to a run buffer, so borrowing here
 /// avoids a heap allocation per cell per frame (vt100 stores glyphs inline, so
 /// `Cell::contents()` is already a cheap borrow).
@@ -61,7 +61,7 @@ pub enum CellColor {
 }
 
 /// A `Copy` cell for the reusable-buffer snapshot path: the glyph is a plain
-/// `char`, exactly what [`conv_cell`] reduces alacritty's cell to before
+/// `char`, exactly what `conv_cell` reduces alacritty's cell to before
 /// calling `.to_string()` on it. The `String` per cell was ~10k mallocs per
 /// 200×50 pane per composed frame — pure overhead, since the compositor only
 /// ever appends the glyph to a run buffer.
@@ -294,10 +294,7 @@ pub struct EventProxy {
 const MAX_TERMINAL_TITLE_CHARS: usize = 128;
 
 fn safe_terminal_title(raw: &str) -> String {
-    let bounded: String = raw
-        .chars()
-        .take(MAX_TERMINAL_TITLE_CHARS * 4)
-        .collect();
+    let bounded: String = raw.chars().take(MAX_TERMINAL_TITLE_CHARS * 4).collect();
     crate::chrome_text::chrome_safe_text(&bounded)
         .chars()
         .take(MAX_TERMINAL_TITLE_CHARS)
@@ -320,7 +317,7 @@ impl EventProxy {
 /// versus per-pane bookkeeping.
 static TITLE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The current title generation (see [`TITLE_GEN`]).
+/// The current title generation (see `TITLE_GEN`).
 pub fn title_generation() -> u64 {
     TITLE_GEN.load(Ordering::Relaxed)
 }
@@ -351,7 +348,7 @@ pub struct AlacrittyEmulator {
     /// Shared with the [`EventProxy`] inside `term`; holds the last OSC title.
     title: Arc<Mutex<Option<String>>>,
     /// The cursor read inside the last [`PaneEmulator::grid_snapshot`] lock,
-    /// packed `row << 16 | col` ([`NO_SNAP_CURSOR`] until the first snapshot).
+    /// packed `row << 16 | col` (`NO_SNAP_CURSOR` until the first snapshot).
     /// An atomic because the compositor holds only `&dyn PaneEmulator`, and it
     /// keeps the render hot path lock-free — same pattern as the undercurl
     /// atomic in `seg.rs` and the caps atomics in `caps.rs`.
@@ -1109,27 +1106,6 @@ mod tests {
     }
 
     #[test]
-    fn one_cell_update_composes_only_damaged_rows_on_a_large_pane() {
-        let mut e = AlacrittyEmulator::new(60, 200, 0);
-        let mut surface = termwiz::surface::Surface::new(202, 62);
-        let rect = crate::compositor::Rect {
-            x: 1,
-            y: 1,
-            cols: 200,
-            rows: 60,
-        };
-        crate::compositor::compose_damaged_pane(&mut surface, &e, rect);
-
-        e.advance(b"x");
-        let composed_rows = crate::compositor::compose_damaged_pane(&mut surface, &e, rect);
-        assert!(
-            !composed_rows.is_empty(),
-            "the update damages at least one row"
-        );
-        assert!(composed_rows.len() <= 2);
-    }
-
-    #[test]
     fn cursor_packing_round_trips_to_the_grid_edges() {
         for (row, col) in [(0u16, 0u16), (0, 65534), (65534, 0), (4095, 511)] {
             assert_eq!(unpack_cursor(pack_cursor(row, col)), (row, col));
@@ -1214,6 +1190,25 @@ mod tests {
 
         e.scroll_reset();
         assert_eq!(e.scrollback(), 0);
+    }
+
+    #[test]
+    fn scrolled_view_stays_on_the_same_lines_when_output_arrives() {
+        let mut e = AlacrittyEmulator::new(3, 20, 100);
+        for i in 1..=8 {
+            e.advance(format!("line{i}\r\n").as_bytes());
+        }
+
+        e.scroll_up(1);
+        let pinned: Vec<String> = (0..3).map(|r| e.row_text(r).unwrap_or_default()).collect();
+        assert!(e.scrollback() > 0, "one row enters scrollback");
+
+        for i in 9..=12 {
+            e.advance(format!("line{i}\r\n").as_bytes());
+        }
+
+        let after_output: Vec<String> = (0..3).map(|r| e.row_text(r).unwrap_or_default()).collect();
+        assert_eq!(after_output, pinned, "new output must not move the view");
     }
 
     #[test]
@@ -1528,36 +1523,5 @@ mod tests {
         assert!(row.contains("safe"));
         assert!(!row.contains("javascript:"));
         assert!(!row.contains("file:///"));
-    }
-
-    #[test]
-    fn hostile_pane_output_corpus_is_filtered_and_bounded() {
-        let mut clipboard = crate::queries::clipboard::Clipboard::default();
-        clipboard.feed(b"\x1b]52;c;U0VDUkVU\x07", false);
-        assert!(!clipboard.has_pending(), "pane writes are denied by default");
-
-        let colors = crate::queries::PaneColors {
-            fg: (237, 240, 248),
-            bg: (11, 14, 22),
-        };
-        let mut queries = crate::queries::QueryParser::default();
-        for hostile in [
-            b"\x1bP$qm\x1b\\".as_slice(),
-            b"\x1b[?6n".as_slice(),
-            b"\x1b[?c".as_slice(),
-            b"\x1b]8;;javascript:alert(1)\x07".as_slice(),
-            b"\x1b]8;;file:///etc/passwd\x07".as_slice(),
-        ] {
-            assert!(
-                queries.feed(hostile, (4, 9), (24, 80), colors).is_empty(),
-                "hostile sequence must not generate PTY input: {hostile:?}"
-            );
-        }
-
-        let raw_title = format!("safe\u{202e}{}", "x".repeat(10_000));
-        let title = safe_terminal_title(&raw_title);
-        assert!(title.starts_with("safe"));
-        assert!(!title.contains('\u{202e}'));
-        assert!(title.chars().count() <= MAX_TERMINAL_TITLE_CHARS);
     }
 }

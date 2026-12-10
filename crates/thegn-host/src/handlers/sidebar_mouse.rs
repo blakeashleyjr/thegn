@@ -2185,8 +2185,18 @@ mod tests {
     #[test]
     fn clicking_the_header_sort_chip_opens_the_sort_menu() {
         let (mut model, rect) = fixture();
-        let (_, cx, ccols) =
+        let (label, cx, ccols) =
             crate::sidebar_view::sort_chip(&model, rect).expect("chip fits the fixture width");
+        let mut surface = termwiz::surface::Surface::new(rect.x + rect.cols, rect.y + rect.rows);
+        crate::sidebar_view::draw_sidebar(&mut surface, rect, &model);
+        let painted: Vec<char> = surface
+            .screen_chars_to_string()
+            .lines()
+            .nth(rect.y)
+            .unwrap_or_default()
+            .chars()
+            .collect();
+        assert_eq!(painted[cx..cx + ccols].iter().collect::<String>(), label);
 
         let press = |model: &mut crate::chrome::FrameModel, mx: usize, my: usize| {
             on_left_press(
@@ -2202,7 +2212,7 @@ mod tests {
             )
         };
 
-        for mx in [cx, cx + ccols - 1] {
+        for mx in cx..cx + ccols {
             assert!(
                 matches!(
                     press(&mut model, mx, rect.y),
@@ -2260,6 +2270,28 @@ mod tests {
             .layout
             .expect("layout chip fits the fixture width");
         assert_eq!(label, "grouped");
+        let mut surface = termwiz::surface::Surface::new(rect.x + rect.cols, rect.y + rect.rows);
+        crate::sidebar_view::draw_sidebar(&mut surface, rect, &model);
+        let painted: Vec<char> = surface
+            .screen_chars_to_string()
+            .lines()
+            .nth(rect.y)
+            .unwrap_or_default()
+            .chars()
+            .collect();
+        assert_eq!(
+            painted[lx..lx + label.len()].iter().collect::<String>(),
+            label
+        );
+        for x in lx..lx + label.len() {
+            let mut candidate = model.clone();
+            let mut candidate_sidebar = SidebarState::default();
+            press(&mut candidate_sidebar, &mut candidate, x);
+            assert!(
+                candidate_sidebar.view.flat,
+                "layout cell {x} switches to flat"
+            );
+        }
         let out = press(&mut sb, &mut model, lx);
         assert!(!matches!(out, PressOut::Outcome(SidebarOutcome::SortMenu)));
         assert!(sb.view.flat, "a click on `grouped` switches to flat");
@@ -2343,7 +2375,21 @@ mod tests {
             .mode
             .expect("the mode chip fits at 60 columns");
         assert!(label.starts_with("full"), "{label:?}");
-        for x in [mx, mx + mcols - 1] {
+        let mut surface = termwiz::surface::Surface::new(rect.x + rect.cols, rect.y + rect.rows);
+        crate::sidebar_view::draw_sidebar(&mut surface, rect, &model);
+        let painted: Vec<char> = surface
+            .screen_chars_to_string()
+            .lines()
+            .nth(rect.y)
+            .unwrap_or_default()
+            .chars()
+            .collect();
+        assert!(
+            painted[mx..mx + mcols]
+                .iter()
+                .all(|cell| !cell.is_whitespace())
+        );
+        for x in mx..mx + mcols {
             let out = on_left_press(
                 &mut MouseUi::default(),
                 &mut sb,

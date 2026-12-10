@@ -255,7 +255,7 @@ fn source_digest(
                     hash_field(&mut hasher, file_digest(&worktree.join(name)).as_bytes());
                 }
             }
-            format!("{:x}", hasher.finalize())
+            crate::util::hex_lower(hasher.finalize())
         }
         SourceKind::ToolchainPins => {
             let mut hasher = Sha256::new();
@@ -263,7 +263,7 @@ fn source_digest(
                 hash_field(&mut hasher, name.as_bytes());
                 hash_field(&mut hasher, file_digest(&worktree.join(&name)).as_bytes());
             }
-            format!("{:x}", hasher.finalize())
+            crate::util::hex_lower(hasher.finalize())
         }
         _ => match &source.path {
             Some(path) => file_digest(&worktree.join(path)),
@@ -294,7 +294,7 @@ fn image_key(platform: &str, source: &BuilderSource, digest: &str) -> String {
         .unwrap_or_default();
     hash_field(&mut hasher, path.as_bytes());
     hash_field(&mut hasher, digest.as_bytes());
-    format!("{:x}", hasher.finalize())
+    crate::util::hex_lower(hasher.finalize())
 }
 
 fn dockerfile_tag(worktree: &Path, path: &Path, digest: &str) -> String {
@@ -326,7 +326,7 @@ fn hash_field(hasher: &mut Sha256, value: &[u8]) {
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+    crate::util::hex_lower(hasher.finalize())
 }
 
 #[cfg(test)]

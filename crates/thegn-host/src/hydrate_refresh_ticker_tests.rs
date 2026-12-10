@@ -502,7 +502,10 @@ fn idle_tick_schedules_no_new_wake() {
     let mut fixture = Fixture::start(&configured());
     fixture.advance_to(1);
 
-    assert!(fixture.events.is_empty(), "an idle slot schedules no refresh");
+    assert!(
+        fixture.events.is_empty(),
+        "an idle slot schedules no refresh"
+    );
     assert_eq!(
         fixture.wakes.load(Ordering::Relaxed),
         0,

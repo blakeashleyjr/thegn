@@ -2023,7 +2023,10 @@ mod tests {
         let mut dirty_panes = HashSet::new();
 
         mark_visible_pane_damage(&visible, &mut dirty_panes, 1);
-        assert!(dirty_panes.is_empty(), "hidden output must not damage the frame");
+        assert!(
+            dirty_panes.is_empty(),
+            "hidden output must not damage the frame"
+        );
 
         mark_visible_pane_damage(&visible, &mut dirty_panes, 2);
         assert_eq!(dirty_panes, HashSet::from([2]));
@@ -2042,7 +2045,10 @@ mod tests {
             ..Default::default()
         };
         feed_pane_clipboard_output(&mut clipboard, output, &consented);
-        assert!(clipboard.has_pending(), "explicit opt-in admits a valid set");
+        assert!(
+            clipboard.has_pending(),
+            "explicit opt-in admits a valid set"
+        );
     }
 
     #[test]
@@ -2414,8 +2420,16 @@ mod tests {
         let generation = b.take_tagged_slice_into(1, usize::MAX, &mut scratch);
         assert_eq!(generation, 0);
         assert_eq!(scratch, b"next chunk");
-        assert_eq!(scratch.capacity(), capacity, "the next slice reuses storage");
-        assert_eq!(scratch.as_ptr(), storage, "the coalescing allocation is reused");
+        assert_eq!(
+            scratch.capacity(),
+            capacity,
+            "the next slice reuses storage"
+        );
+        assert_eq!(
+            scratch.as_ptr(),
+            storage,
+            "the coalescing allocation is reused"
+        );
     }
 
     #[test]

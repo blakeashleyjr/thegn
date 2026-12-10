@@ -6,7 +6,7 @@
 //!
 //! - Every remote read is `VercelProvider::reaper_view` (a GET that never
 //!   resumes), so a pass never buys compute.
-//! - A `creating` record older than [`CREATING_STALE_SECS`] is a crashed create:
+//! - A `creating` record older than `CREATING_STALE_SECS` is a crashed create:
 //!   best-effort delete of whatever landed, then drop the record.
 //! - Records stamped for another provider account (or whose account cannot be
 //!   computed) are quarantined before any provider call.
@@ -14,7 +14,7 @@
 //! - Every failure keeps the ledger record; "done" means the remote is stopped
 //!   or deleted (THE-2019).
 //! - Orphans (listed by Vercel, absent from the ledger) are reported in the
-//!   [`KeptReport`](crate::reaper_policy::KeptReport) and never deleted here.
+//!   `KeptReport` and never deleted here.
 //!
 //! No subprocess anywhere: the soak exec ceiling for this path is 0.
 
@@ -212,47 +212,54 @@ fn reap_unambiguous(pc: &EnvProviderConfig, kept: &mut crate::reaper_policy::Kep
             Outcome::Kept(message) => kept.keep(&rec.name, message),
         }
     }
-    // Orphans: listed by Vercel (lane 4's inventory is scoped to this
-    // controller's tagged sandboxes) but absent from the ledger. Report only.
+    match crate::agent::block_on_provider(|| async { provider.sandbox_inventory().await }) {
+        Ok(report) => report_inventory_orphans(&view, report, kept),
+        Err(error) => kept.keep(
+            KIND,
+            format!("vercel reaper: inventory unavailable ({error:#}); orphan check skipped"),
+        ),
+    }
+}
+
+/// Report controller-scoped inventory rows missing from a readable ledger.
+/// This path is report-only; lifecycle calls are reserved for ledger records.
+fn report_inventory_orphans(
+    view: &registry::LedgerView,
+    report: thegn_svc::provider::InventoryReport,
+    kept: &mut crate::reaper_policy::KeptReport,
+) {
+    if !has_vercel_work(view) {
+        return;
+    }
     let known: HashSet<&str> = view
         .records
         .iter()
         .map(|r| r.name.as_str())
         .chain(view.unreadable.iter().map(String::as_str))
         .collect();
-    match crate::agent::block_on_provider(|| async { provider.sandbox_inventory().await }) {
-        Ok(report) => {
-            let rows =
-                match report {
-                    thegn_svc::provider::InventoryReport::Complete(rows) => rows,
-                    thegn_svc::provider::InventoryReport::Partial { rows, reason } => {
-                        kept.keep(KIND, format!(
-                        "vercel reaper: inventory partial ({reason}); orphan check incomplete"
-                    ));
-                        rows
-                    }
-                };
-            let ids: Vec<String> = rows.into_iter().map(|r| r.id).collect();
-            let invalid = ids
-                .iter()
-                .filter(|id| !thegn_core::vercel::admit::valid_sandbox_name(id))
-                .count();
-            if invalid > 0 {
-                kept.keep(
-                    KIND,
-                    format!(
-                        "vercel reaper: {invalid} listed sandbox name(s) failed validation; not shown"
-                    ),
-                );
-            }
-            for name in orphans(&ids, &known) {
-                kept.keep(&name, orphan_message(&name));
-            }
+    let rows = match report {
+        thegn_svc::provider::InventoryReport::Complete(rows) => rows,
+        thegn_svc::provider::InventoryReport::Partial { rows, reason } => {
+            kept.keep(
+                KIND,
+                format!("vercel reaper: inventory partial ({reason}); orphan check incomplete"),
+            );
+            rows
         }
-        Err(error) => kept.keep(
+    };
+    let ids: Vec<String> = rows.into_iter().map(|row| row.id).collect();
+    let invalid = ids
+        .iter()
+        .filter(|id| !thegn_core::vercel::admit::valid_sandbox_name(id))
+        .count();
+    if invalid > 0 {
+        kept.keep(
             KIND,
-            format!("vercel reaper: inventory unavailable ({error:#}); orphan check skipped"),
-        ),
+            format!("vercel reaper: {invalid} listed sandbox name(s) failed validation; not shown"),
+        );
+    }
+    for name in orphans(&ids, &known) {
+        kept.keep(&name, orphan_message(&name));
     }
 }
 
@@ -515,7 +522,7 @@ fn reconcile_record(
     }
 }
 
-/// A crashed create (`creating` past [`CREATING_STALE_SECS`] by the local
+/// A crashed create (`creating` past `CREATING_STALE_SECS` by the local
 /// intent clock): delete whatever landed, then drop the record. A sandbox that
 /// is confirmed absent is dropped without a delete.
 fn reconcile_creating(
@@ -1008,6 +1015,51 @@ mod tests {
         let fake = Fake::new(Ok(Some(sandbox(SessionStatus::Running, ms(600)))));
         assert_eq!(run(&record("ready", ""), &fake, true), Outcome::Stopped);
         assert_eq!(fake.calls(), ["view", "stop", "mark_expired"]);
+    }
+
+    #[test]
+    fn live_session_under_lifetime_is_kept() {
+        let fake = Fake::new(Ok(Some(sandbox(SessionStatus::Running, ms(60)))));
+        assert_eq!(run(&record("ready", ""), &fake, true), Outcome::Idle);
+        assert_eq!(fake.calls(), ["view"]);
+    }
+
+    #[test]
+    fn vercel_orphan_with_live_session_kept() {
+        let live = sandbox(SessionStatus::Running, ms(60));
+        assert_eq!(live.status, SessionStatus::Running);
+        assert_eq!(
+            live.tags.get("thegn-controller").map(String::as_str),
+            Some("ctl-1")
+        );
+        let fake_inventory = || {
+            thegn_svc::provider::InventoryReport::Complete(vec![thegn_svc::provider::SandboxInfo {
+                id: live.name.clone(),
+                state: Some("running".into()),
+                ..Default::default()
+            }])
+        };
+        let empty = registry::LedgerView {
+            records: Vec::new(),
+            unreadable: Vec::new(),
+        };
+        let mut skipped = crate::reaper_policy::KeptReport::default();
+        report_inventory_orphans(&empty, fake_inventory(), &mut skipped);
+        assert!(skipped.entries().is_empty());
+
+        let unrelated = registry::LedgerView {
+            records: vec![registry::VpsRecord {
+                name: "tg-other".into(),
+                ..record("ready", "")
+            }],
+            unreadable: Vec::new(),
+        };
+        let mut kept = crate::reaper_policy::KeptReport::default();
+        report_inventory_orphans(&unrelated, fake_inventory(), &mut kept);
+        assert!(kept.entries().iter().any(|(name, message)| {
+            name == &live.name && message.contains("orphan") && message.contains("not deleted")
+        }));
+        assert_eq!(live.status, SessionStatus::Running);
     }
 
     #[test]

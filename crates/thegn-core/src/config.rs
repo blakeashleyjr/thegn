@@ -256,23 +256,21 @@ macro_rules! config_enum {
         // macro defines is strict-checked by `config validate` by
         // construction, no hand-maintained key list.
         impl schemars::JsonSchema for $name {
-            fn schema_name() -> String {
+            fn schema_name() -> std::borrow::Cow<'static, str> {
                 stringify!($name).into()
             }
             fn json_schema(
-                _: &mut schemars::r#gen::SchemaGenerator,
-            ) -> schemars::schema::Schema {
-                let mut obj = schemars::schema::SchemaObject {
-                    instance_type: Some(schemars::schema::InstanceType::String.into()),
-                    enum_values: Some(vec![$( serde_json::Value::from($canon) ),+]),
-                    ..Default::default()
-                };
+                _: &mut schemars::SchemaGenerator,
+            ) -> schemars::Schema {
                 // Every spelling (canonical + aliases) of each reserved
                 // variant, so the strict walker can reject an alias of a
                 // reserved kind too.
                 let mut reserved: Vec<&'static str> = Vec::new();
                 $( if false $(|| $res)? { reserved.push($canon); $( reserved.push($alias); )* } )+
-                obj.extensions.insert(
+                let mut schema = serde_json::Map::new();
+                schema.insert("type".to_string(), serde_json::Value::from("string"));
+                schema.insert("enum".to_string(), serde_json::json!([$($canon),+]));
+                schema.insert(
                     crate::config_validate::ENUM_MARKER.to_string(),
                     serde_json::json!({
                         "kind": $kind,
@@ -282,7 +280,7 @@ macro_rules! config_enum {
                         "reserved": reserved,
                     }),
                 );
-                schemars::schema::Schema::Object(obj)
+                schema.into()
             }
         }
 
@@ -2556,30 +2554,23 @@ pub struct KeybindConfig {
     pub emacs: BTreeMap<String, String>,
 }
 
-// Schemars 0.8 loses the flattened map's additionalProperties when it
-// coexists with named mode maps. Describe the actual serde shape explicitly.
+// Schemars loses the flattened map's additionalProperties when it coexists
+// with named mode maps. Describe the actual serde shape explicitly.
 impl schemars::JsonSchema for KeybindConfig {
-    fn schema_name() -> String {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
         "KeybindConfig".into()
     }
 
-    fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
-        use schemars::schema::{InstanceType, ObjectValidation, SchemaObject};
-        let chord = generator.subschema_for::<String>();
-        let mode = generator.subschema_for::<BTreeMap<String, String>>();
-        SchemaObject {
-            instance_type: Some(InstanceType::Object.into()),
-            object: Some(Box::new(ObjectValidation {
-                properties: ["vim_normal", "vim_insert", "emacs"]
-                    .into_iter()
-                    .map(|name| (name.to_string(), mode.clone()))
-                    .collect(),
-                additional_properties: Some(Box::new(chord)),
-                ..Default::default()
-            })),
-            ..Default::default()
-        }
-        .into()
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "object",
+            "properties": {
+                "vim_normal": { "type": "object", "additionalProperties": { "type": "string" } },
+                "vim_insert": { "type": "object", "additionalProperties": { "type": "string" } },
+                "emacs": { "type": "object", "additionalProperties": { "type": "string" } }
+            },
+            "additionalProperties": { "type": "string" }
+        })
     }
 }
 
@@ -3854,37 +3845,23 @@ impl AppsConfig {
 struct AppTabId;
 
 impl schemars::JsonSchema for AppTabId {
-    fn schema_name() -> String {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
         "AppTabId".into()
     }
 
-    // Schemars 0.8 spells "inline me rather than emit a `$ref`" as
-    // `is_referenceable() -> false`; `inline_schema` is the 1.x name and is not a
-    // member of this trait (E0407).
-    fn is_referenceable() -> bool {
-        false
+    // Keep this tiny schema inline at each use site, as it was before the
+    // Schemars 1.x API migration.
+    fn inline_schema() -> bool {
+        true
     }
 
-    fn json_schema(_: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
-        schemars::schema::Schema::Object(schemars::schema::SchemaObject {
-            instance_type: Some(schemars::schema::InstanceType::String.into()),
-            subschemas: Some(Box::new(schemars::schema::SubschemaValidation {
-                any_of: Some(vec![
-                    schemars::schema::Schema::Object(schemars::schema::SchemaObject {
-                        enum_values: Some(vec!["work".into(), "observe".into()]),
-                        ..Default::default()
-                    }),
-                    schemars::schema::Schema::Object(schemars::schema::SchemaObject {
-                        string: Some(Box::new(schemars::schema::StringValidation {
-                            pattern: Some("^plugin:[A-Za-z0-9._-]+:[A-Za-z0-9._-]+$".into()),
-                            ..Default::default()
-                        })),
-                        ..Default::default()
-                    }),
-                ]),
-                ..Default::default()
-            })),
-            ..Default::default()
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "anyOf": [
+                { "enum": ["work", "observe"] },
+                { "pattern": "^plugin:[A-Za-z0-9._-]+:[A-Za-z0-9._-]+$" }
+            ]
         })
     }
 }
@@ -7406,7 +7383,9 @@ impl Config {
     /// precedence over scope inferred from branch and issue-link history.
     pub fn repo_has_explicit_issue_scope(&self, repo_root: &std::path::Path) -> bool {
         self.repo_has_explicit_issue_selection(repo_root)
-            || !self.repo_explicit_issue_scope_accounts(repo_root).is_empty()
+            || !self
+                .repo_explicit_issue_scope_accounts(repo_root)
+                .is_empty()
     }
 
     /// Whether the repo overlay explicitly selects providers or accounts.
@@ -7442,8 +7421,16 @@ impl Config {
                     .as_ref()
                     .is_some_and(|pin| &account.project_key == pin),
                 crate::config_issues::IssueProviderKind::Kaneo => {
-                    scope.kaneo.project_id.as_ref().is_some_and(|pin| &account.project_id == pin)
-                        || scope.kaneo.workspace_id.as_ref().is_some_and(|pin| &account.workspace_id == pin)
+                    scope
+                        .kaneo
+                        .project_id
+                        .as_ref()
+                        .is_some_and(|pin| &account.project_id == pin)
+                        || scope
+                            .kaneo
+                            .workspace_id
+                            .as_ref()
+                            .is_some_and(|pin| &account.workspace_id == pin)
                 }
                 _ => false,
             })
@@ -8215,15 +8202,16 @@ mod usage_default_tests {
             usage: cfg,
             ..Config::default()
         };
-        assert!(stable
-            .clamp_to_channel(crate::channel::Channel::Stable)
-            .is_empty());
+        assert!(
+            stable
+                .clamp_to_channel(crate::channel::Channel::Stable)
+                .is_empty()
+        );
         assert!(!stable.usage.enabled);
 
-        let mut shipped: Config = toml::from_str(include_str!(
-            "../../../config/config.toml.example"
-        ))
-        .expect("shipped example config parses");
+        let mut shipped: Config =
+            toml::from_str(include_str!("../../../config/config.toml.example"))
+                .expect("shipped example config parses");
         let clamp_notes = shipped.clamp_to_channel(crate::channel::Channel::Stable);
         assert!(
             clamp_notes.iter().all(|feature| feature.id() != "usage"),

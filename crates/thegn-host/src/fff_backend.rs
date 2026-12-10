@@ -466,7 +466,8 @@ pub fn fuzzy_rank(needle: &str, haystacks: &[&str]) -> Vec<(usize, u16)> {
     if needle.is_empty() {
         return (0..haystacks.len()).map(|i| (i, 0)).collect();
     }
-    let mut matches = neo_frizbee::match_list(needle, haystacks, &neo_frizbee::Config::default());
+    let mut matcher = neo_frizbee::Matcher::new(needle, &neo_frizbee::Config::default());
+    let mut matches = matcher.match_list(haystacks);
     // `Match: Ord` is (score desc, index asc) — best-first.
     matches.sort_unstable();
     matches

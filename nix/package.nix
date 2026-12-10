@@ -36,12 +36,10 @@
   gh,
   gdu,
   coreutils,
-  # Sandbox helpers (Linux only): `bwrap` for sandboxed panes and the Lead, and
-  # `pasta` (passt) for the Lead's isolated network namespace. Appended to PATH
+  # Sandbox helper (Linux only): `bwrap` for sandboxed panes and the Lead. Appended to PATH
   # as a FALLBACK (`--suffix`), so a system `bwrap` (which may be a setuid
   # wrapper on hosts without unprivileged user namespaces) still wins.
   bubblewrap,
-  passt,
   # yazi's preview/runtime tools (passed pinned from the flake); injected onto
   # PATH so previews work inside the file-manager drawer.
   yaziDeps ? [],
@@ -65,7 +63,7 @@
   version ? (builtins.fromTOML (builtins.readFile ../Cargo.toml)).workspace.package.version,
 }: let
   runtimeDeps = [git fzf gum lazygit yazi delta gh gdu coreutils] ++ yaziDeps;
-  sandboxDeps = lib.optionals stdenv.hostPlatform.isLinux [bubblewrap passt];
+  sandboxDeps = lib.optionals stdenv.hostPlatform.isLinux [bubblewrap];
   sandboxArgs =
     lib.optionalString (sandboxDeps != [])
     " --suffix PATH : ${lib.makeBinPath sandboxDeps}";

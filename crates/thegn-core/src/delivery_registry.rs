@@ -57,7 +57,11 @@ pub fn register(
 ) -> Result<RegistryFiles, String> {
     validate_change_name(registration.change)?;
     validate_issue(registration.issue)?;
-    if format!("{} lane change.", registration.issue).chars().count() < 20 {
+    if format!("{} lane change.", registration.issue)
+        .chars()
+        .count()
+        < 20
+    {
         return Err("issue id is too short for the schema's 20-character summary minimum".into());
     }
     if registration.project.trim().is_empty() {
@@ -69,7 +73,9 @@ pub fn register(
     validate_index(&index)?;
     validate_issues(&issues)?;
     if !index["projects"].as_array().is_some_and(|projects| {
-        projects.iter().any(|value| value.as_str() == Some(registration.project))
+        projects
+            .iter()
+            .any(|value| value.as_str() == Some(registration.project))
     }) {
         return Err(format!("unknown project {:?}", registration.project));
     }
@@ -110,12 +116,18 @@ pub fn register(
         let Some(existing) = existing.as_object_mut() else {
             return Err("delivery entry must be an object".into());
         };
-        let owners = existing.get_mut("owners").and_then(Value::as_array_mut)
+        let owners = existing
+            .get_mut("owners")
+            .and_then(Value::as_array_mut)
             .ok_or_else(|| "delivery entry owners must be an array".to_string())?;
         let owner = json!({"issue": registration.issue, "project": registration.project});
-        if !owners.contains(&owner) { owners.push(owner); }
-        owners.sort_by(|a, b| (string_field(a, "issue"), string_field(a, "project"))
-            .cmp(&(string_field(b, "issue"), string_field(b, "project"))));
+        if !owners.contains(&owner) {
+            owners.push(owner);
+        }
+        owners.sort_by(|a, b| {
+            (string_field(a, "issue"), string_field(a, "project"))
+                .cmp(&(string_field(b, "issue"), string_field(b, "project")))
+        });
         existing.insert("lifecycle".into(), json!(lifecycle));
         if promote {
             // A retry must preserve the ratchet's original seven-day archive window.
@@ -140,7 +152,10 @@ pub fn register(
             return Err("issue entry must be an object".into());
         };
         if existing.get("project").and_then(Value::as_str) != Some(registration.project) {
-            return Err(format!("issue {} already belongs to another project", registration.issue));
+            return Err(format!(
+                "issue {} already belongs to another project",
+                registration.issue
+            ));
         }
     } else {
         issue_rows.push(Value::Object(issue_entry));
@@ -156,7 +171,9 @@ pub fn register(
         row.remove("no_spec_rationale");
     }
     if issue_row.get("changes").is_none() {
-        issue_row.as_object_mut().ok_or_else(|| "issue entry must be an object".to_string())?
+        issue_row
+            .as_object_mut()
+            .ok_or_else(|| "issue entry must be an object".to_string())?
             .insert("changes".into(), Value::Array(Vec::new()));
     }
     let changes = array_mut(issue_row, "changes")?;
@@ -167,7 +184,9 @@ pub fn register(
         changes.push(json!(registration.change));
     }
     changes.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
-    issue_rows.sort_by(|left, right| compare_issue_ids(string_field(left, "issue"), string_field(right, "issue")));
+    issue_rows.sort_by(|left, right| {
+        compare_issue_ids(string_field(left, "issue"), string_field(right, "issue"))
+    });
 
     validate_index(&index)?;
     validate_issues(&issues)?;
@@ -207,7 +226,7 @@ pub fn reconcile(index_text: &str, changes: &[ChangeState]) -> Result<ReconcileR
         .filter(|change| change.all_tasks_ticked)
         .filter(|change| {
             rows.iter().any(|row| {
-            string_field(row, "change") == change.name
+                string_field(row, "change") == change.name
                     && string_field(row, "lifecycle") == "active"
             })
         })
@@ -234,8 +253,7 @@ pub fn tasks_all_ticked(tasks: Option<&str>) -> bool {
         .filter_map(|line| {
             let rest = line.strip_prefix("- [")?;
             let (state, tail) = rest.split_once(']')?;
-            (state.len() == 1 && matches!(state, " " | "x" | "X"))
-                .then_some((state, tail))
+            (state.len() == 1 && matches!(state, " " | "x" | "X")).then_some((state, tail))
         })
         .collect();
     !boxes.is_empty() && boxes.iter().all(|(state, _)| *state != " ")
@@ -281,10 +299,7 @@ fn array_mut<'a>(value: &'a mut Value, key: &str) -> Result<&'a mut Vec<Value>, 
 }
 
 fn string_field<'a>(value: &'a Value, key: &str) -> &'a str {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
+    value.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
 fn compare_issue_ids(left: &str, right: &str) -> std::cmp::Ordering {
@@ -295,9 +310,11 @@ fn compare_issue_ids(left: &str, right: &str) -> std::cmp::Ordering {
 
 fn parse_strict(text: &str, name: &str) -> Result<Value, String> {
     let mut deserializer = serde_json::Deserializer::from_str(text);
-    let value = StrictValue::deserialize(&mut deserializer)
+    let value =
+        StrictValue::deserialize(&mut deserializer).map_err(|error| format!("{name}: {error}"))?;
+    deserializer
+        .end()
         .map_err(|error| format!("{name}: {error}"))?;
-    deserializer.end().map_err(|error| format!("{name}: {error}"))?;
     Ok(value.0)
 }
 
@@ -311,25 +328,52 @@ impl<'de> Deserialize<'de> for StrictValue {
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("a JSON value without duplicate object keys")
             }
-            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> { Ok(StrictValue(Value::Bool(value))) }
-            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> { Ok(StrictValue(Value::Number(value.into()))) }
-            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> { Ok(StrictValue(Value::Number(value.into()))) }
-            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
-                serde_json::Number::from_f64(value).map(Value::Number).map(StrictValue).ok_or_else(|| E::custom("non-finite number"))
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(StrictValue(Value::Bool(value)))
             }
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> { Ok(StrictValue(Value::String(value.into()))) }
-            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> { Ok(StrictValue(Value::String(value))) }
-            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(StrictValue(Value::Null)) }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(StrictValue(Value::Null)) }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(StrictValue(Value::Number(value.into())))
+            }
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(StrictValue(Value::Number(value.into())))
+            }
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                serde_json::Number::from_f64(value)
+                    .map(Value::Number)
+                    .map(StrictValue)
+                    .ok_or_else(|| E::custom("non-finite number"))
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(StrictValue(Value::String(value.into())))
+            }
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(StrictValue(Value::String(value)))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(StrictValue(Value::Null))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(StrictValue(Value::Null))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
                 let mut values = Vec::new();
-                while let Some(value) = seq.next_element::<StrictValue>()? { values.push(value.0); }
+                while let Some(value) = seq.next_element::<StrictValue>()? {
+                    values.push(value.0);
+                }
                 Ok(StrictValue(Value::Array(values)))
             }
-            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
                 let mut values = Map::new();
                 while let Some((key, value)) = map.next_entry::<String, StrictValue>()? {
-                    if values.contains_key(&key) { return Err(serde::de::Error::custom(format!("duplicate key {key:?}"))); }
+                    if values.contains_key(&key) {
+                        return Err(serde::de::Error::custom(format!("duplicate key {key:?}")));
+                    }
                     values.insert(key, value.0);
                 }
                 Ok(StrictValue(Value::Object(values)))
@@ -340,92 +384,240 @@ impl<'de> Deserialize<'de> for StrictValue {
 }
 
 fn validate_index(value: &Value) -> Result<(), String> {
-    validate_root(value, "index", &["$schema", "schema_version", "projects", "entries"], &["schema_version", "projects", "entries"])?;
-    if value["schema_version"] != 1 { return Err("index.schema_version must equal 1".into()); }
-    let projects = value["projects"].as_array().ok_or("index.projects must be an array")?;
-    if projects.is_empty() { return Err("index.projects must not be empty".into()); }
+    validate_root(
+        value,
+        "index",
+        &["$schema", "schema_version", "projects", "entries"],
+        &["schema_version", "projects", "entries"],
+    )?;
+    if value["schema_version"] != 1 {
+        return Err("index.schema_version must equal 1".into());
+    }
+    let projects = value["projects"]
+        .as_array()
+        .ok_or("index.projects must be an array")?;
+    if projects.is_empty() {
+        return Err("index.projects must not be empty".into());
+    }
     let mut seen_projects = BTreeSet::new();
     for project in projects {
-        let name = project.as_str().filter(|name| !name.is_empty()).ok_or("index project must be a nonempty string")?;
-        if !seen_projects.insert(name) { return Err(format!("duplicate index project {name:?}")); }
+        let name = project
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .ok_or("index project must be a nonempty string")?;
+        if !seen_projects.insert(name) {
+            return Err(format!("duplicate index project {name:?}"));
+        }
     }
-    let entries = value["entries"].as_array().ok_or("index.entries must be an array")?;
-    if entries.is_empty() { return Err("index.entries must not be empty".into()); }
+    let entries = value["entries"]
+        .as_array()
+        .ok_or("index.entries must be an array")?;
+    if entries.is_empty() {
+        return Err("index.entries must not be empty".into());
+    }
     let mut seen = BTreeSet::new();
     for (i, row) in entries.iter().enumerate() {
-        validate_object(row, &format!("index.entries[{i}]"), &["change", "lifecycle", "disposition", "owners", "untracked_rationale", "successors", "archive_path", "delivered_at", "summary"], &["change", "lifecycle", "disposition", "owners", "summary"])?;
+        validate_object(
+            row,
+            &format!("index.entries[{i}]"),
+            &[
+                "change",
+                "lifecycle",
+                "disposition",
+                "owners",
+                "untracked_rationale",
+                "successors",
+                "archive_path",
+                "delivered_at",
+                "summary",
+            ],
+            &["change", "lifecycle", "disposition", "owners", "summary"],
+        )?;
         let change = str_field(row, "change", "change name")?;
         validate_change_name(change)?;
-        if !seen.insert(change) { return Err(format!("duplicate index change {change:?}")); }
-        if !["proposed", "active", "delivered-awaiting-archive", "archived"].contains(&str_field(row, "lifecycle", "lifecycle")?) { return Err("invalid delivery lifecycle".into()); }
-        if !["alpha-delivery", "strategic-unstarted", "residual-split", "superseded-retire", "verification-gated"].contains(&str_field(row, "disposition", "disposition")?) { return Err("invalid delivery disposition".into()); }
-        if str_field(row, "summary", "summary")?.chars().count() < 20 { return Err("delivery summary must contain at least 20 characters".into()); }
-        if let Some(date) = row.get("delivered_at") { validate_date(date.as_str().ok_or("delivered_at must be a string")?)?; }
-        if let Some(path) = row.get("archive_path") { validate_archive_path(path.as_str().ok_or("archive_path must be a string")?)?; }
-        if let Some(reason) = row.get("untracked_rationale") && reason.as_str().is_none_or(|s| s.chars().count() < 20) { return Err("untracked_rationale must contain at least 20 characters".into()); }
-        let owners = row["owners"].as_array().ok_or("delivery owners must be an array")?;
+        if !seen.insert(change) {
+            return Err(format!("duplicate index change {change:?}"));
+        }
+        if ![
+            "proposed",
+            "active",
+            "delivered-awaiting-archive",
+            "archived",
+        ]
+        .contains(&str_field(row, "lifecycle", "lifecycle")?)
+        {
+            return Err("invalid delivery lifecycle".into());
+        }
+        if ![
+            "alpha-delivery",
+            "strategic-unstarted",
+            "residual-split",
+            "superseded-retire",
+            "verification-gated",
+        ]
+        .contains(&str_field(row, "disposition", "disposition")?)
+        {
+            return Err("invalid delivery disposition".into());
+        }
+        if str_field(row, "summary", "summary")?.chars().count() < 20 {
+            return Err("delivery summary must contain at least 20 characters".into());
+        }
+        if let Some(date) = row.get("delivered_at") {
+            validate_date(date.as_str().ok_or("delivered_at must be a string")?)?;
+        }
+        if let Some(path) = row.get("archive_path") {
+            validate_archive_path(path.as_str().ok_or("archive_path must be a string")?)?;
+        }
+        if let Some(reason) = row.get("untracked_rationale")
+            && reason.as_str().is_none_or(|s| s.chars().count() < 20)
+        {
+            return Err("untracked_rationale must contain at least 20 characters".into());
+        }
+        let owners = row["owners"]
+            .as_array()
+            .ok_or("delivery owners must be an array")?;
         let mut seen_owners = BTreeSet::new();
         for owner in owners {
-            validate_object(owner, "delivery owner", &["issue", "project"], &["issue", "project"])?;
+            validate_object(
+                owner,
+                "delivery owner",
+                &["issue", "project"],
+                &["issue", "project"],
+            )?;
             let issue = str_field(owner, "issue", "owner issue")?;
             validate_issue(issue)?;
             let project = str_field(owner, "project", "owner project")?;
-            if project.is_empty() { return Err("owner project must not be empty".into()); }
-            if !seen_owners.insert((issue, project)) { return Err("duplicate delivery owner".into()); }
+            if project.is_empty() {
+                return Err("owner project must not be empty".into());
+            }
+            if !seen_owners.insert((issue, project)) {
+                return Err("duplicate delivery owner".into());
+            }
         }
     }
     Ok(())
 }
 
 fn validate_issues(value: &Value) -> Result<(), String> {
-    validate_root(value, "issues", &["$schema", "schema_version", "scope", "issues"], &["schema_version", "scope", "issues"])?;
-    if value["schema_version"] != 1 { return Err("issues.schema_version must equal 1".into()); }
-    if str_field(value, "scope", "issues.scope")?.chars().count() < 20 { return Err("issues.scope must contain at least 20 characters".into()); }
-    let rows = value["issues"].as_array().ok_or("issues.issues must be an array")?;
-    if rows.is_empty() { return Err("issues.issues must not be empty".into()); }
+    validate_root(
+        value,
+        "issues",
+        &["$schema", "schema_version", "scope", "issues"],
+        &["schema_version", "scope", "issues"],
+    )?;
+    if value["schema_version"] != 1 {
+        return Err("issues.schema_version must equal 1".into());
+    }
+    if str_field(value, "scope", "issues.scope")?.chars().count() < 20 {
+        return Err("issues.scope must contain at least 20 characters".into());
+    }
+    let rows = value["issues"]
+        .as_array()
+        .ok_or("issues.issues must be an array")?;
+    if rows.is_empty() {
+        return Err("issues.issues must not be empty".into());
+    }
     let mut seen = BTreeSet::new();
     for (i, row) in rows.iter().enumerate() {
-        validate_object(row, &format!("issues.issues[{i}]"), &["issue", "project", "changes", "no_spec_rationale"], &["issue", "project", "changes"])?;
+        validate_object(
+            row,
+            &format!("issues.issues[{i}]"),
+            &["issue", "project", "changes", "no_spec_rationale"],
+            &["issue", "project", "changes"],
+        )?;
         let issue = str_field(row, "issue", "issue id")?;
         validate_issue(issue)?;
-        if !seen.insert(issue) { return Err(format!("duplicate issue {issue:?}")); }
-        if str_field(row, "project", "issue project")?.is_empty() { return Err("issue project must not be empty".into()); }
-        let changes = row["changes"].as_array().ok_or("issue changes must be an array")?;
+        if !seen.insert(issue) {
+            return Err(format!("duplicate issue {issue:?}"));
+        }
+        if str_field(row, "project", "issue project")?.is_empty() {
+            return Err("issue project must not be empty".into());
+        }
+        let changes = row["changes"]
+            .as_array()
+            .ok_or("issue changes must be an array")?;
         let mut change_names = BTreeSet::new();
         for change in changes {
             let name = change.as_str().ok_or("issue change must be a string")?;
             validate_change_name(name)?;
-            if !change_names.insert(name) { return Err(format!("duplicate issue change {name:?}")); }
+            if !change_names.insert(name) {
+                return Err(format!("duplicate issue change {name:?}"));
+            }
         }
-        if let Some(reason) = row.get("no_spec_rationale") && reason.as_str().is_none_or(|s| s.chars().count() < 20) { return Err("no_spec_rationale must contain at least 20 characters".into()); }
+        if let Some(reason) = row.get("no_spec_rationale")
+            && reason.as_str().is_none_or(|s| s.chars().count() < 20)
+        {
+            return Err("no_spec_rationale must contain at least 20 characters".into());
+        }
     }
     Ok(())
 }
 
-fn validate_root(value: &Value, label: &str, allowed: &[&str], required: &[&str]) -> Result<(), String> {
+fn validate_root(
+    value: &Value,
+    label: &str,
+    allowed: &[&str],
+    required: &[&str],
+) -> Result<(), String> {
     validate_object(value, label, allowed, required)
 }
-fn validate_object(value: &Value, label: &str, allowed: &[&str], required: &[&str]) -> Result<(), String> {
-    let object = value.as_object().ok_or_else(|| format!("{label} must be an object"))?;
-    for key in required { if !object.contains_key(*key) { return Err(format!("{label} is missing {key}")); } }
-    for key in object.keys() { if !allowed.contains(&key.as_str()) { return Err(format!("{label} has unsupported field {key}")); } }
+fn validate_object(
+    value: &Value,
+    label: &str,
+    allowed: &[&str],
+    required: &[&str],
+) -> Result<(), String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| format!("{label} must be an object"))?;
+    for key in required {
+        if !object.contains_key(*key) {
+            return Err(format!("{label} is missing {key}"));
+        }
+    }
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("{label} has unsupported field {key}"));
+        }
+    }
     Ok(())
 }
 fn str_field<'a>(value: &'a Value, key: &str, label: &str) -> Result<&'a str, String> {
-    value.get(key).and_then(Value::as_str).ok_or_else(|| format!("{label} must be a string"))
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{label} must be a string"))
 }
 fn validate_date(date: &str) -> Result<(), String> {
-    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").map(|_| ()).map_err(|_| format!("invalid delivered_at date {date:?}"))
+    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+        .map(|_| ())
+        .map_err(|_| format!("invalid delivered_at date {date:?}"))
 }
 fn validate_archive_path(path: &str) -> Result<(), String> {
-    let valid = path.strip_prefix("openspec/changes/archive/").and_then(|rest| rest.strip_suffix('/')).is_some_and(|rest| {
-        let Some((_, slug)) = rest.split_once('-') else { return false; };
-        let split = rest.splitn(4, '-').collect::<Vec<_>>();
-        split.len() == 4 && split[0].len() == 4 && split[1].len() == 2 && split[2].len() == 2
-            && split.iter().take(3).all(|part| part.bytes().all(|b| b.is_ascii_digit()))
-            && validate_change_name(split[3]).is_ok() && !slug.is_empty()
-    });
-    if valid { Ok(()) } else { Err(format!("invalid archive_path {path:?}")) }
+    let valid = path
+        .strip_prefix("openspec/changes/archive/")
+        .and_then(|rest| rest.strip_suffix('/'))
+        .is_some_and(|rest| {
+            let Some((_, slug)) = rest.split_once('-') else {
+                return false;
+            };
+            let split = rest.splitn(4, '-').collect::<Vec<_>>();
+            split.len() == 4
+                && split[0].len() == 4
+                && split[1].len() == 2
+                && split[2].len() == 2
+                && split
+                    .iter()
+                    .take(3)
+                    .all(|part| part.bytes().all(|b| b.is_ascii_digit()))
+                && validate_change_name(split[3]).is_ok()
+                && !slug.is_empty()
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(format!("invalid archive_path {path:?}"))
+    }
 }
 
 fn pretty_if_changed(value: &Value, original: &str, ledger: &str) -> Result<String, String> {
@@ -447,18 +639,36 @@ fn pretty_registry_json(value: &Value, context: &str, depth: usize) -> Result<St
             let order: &[&str] = match context {
                 "index" => &["$schema", "schema_version", "projects", "entries"],
                 "issues" => &["$schema", "schema_version", "scope", "issues"],
-                "entries" => &["change", "lifecycle", "archive_path", "delivered_at", "disposition", "owners", "untracked_rationale", "successors", "summary"],
+                "entries" => &[
+                    "change",
+                    "lifecycle",
+                    "archive_path",
+                    "delivered_at",
+                    "disposition",
+                    "owners",
+                    "untracked_rationale",
+                    "successors",
+                    "summary",
+                ],
                 "issues_rows" => &["issue", "project", "changes", "no_spec_rationale"],
                 "owners" => &["issue", "project"],
                 _ => &[],
             };
             let mut keys: Vec<&String> = map.keys().collect();
             keys.sort_by(|a, b| {
-                let ai = order.iter().position(|key| key == &a.as_str()).unwrap_or(usize::MAX);
-                let bi = order.iter().position(|key| key == &b.as_str()).unwrap_or(usize::MAX);
+                let ai = order
+                    .iter()
+                    .position(|key| key == &a.as_str())
+                    .unwrap_or(usize::MAX);
+                let bi = order
+                    .iter()
+                    .position(|key| key == &b.as_str())
+                    .unwrap_or(usize::MAX);
                 ai.cmp(&bi).then_with(|| a.cmp(b))
             });
-            if keys.is_empty() { return Ok("{}".into()); }
+            if keys.is_empty() {
+                return Ok("{}".into());
+            }
             let mut parts = Vec::with_capacity(keys.len());
             for key in keys {
                 let child_context = match (context, key.as_str()) {
@@ -474,7 +684,9 @@ fn pretty_registry_json(value: &Value, context: &str, depth: usize) -> Result<St
             Ok(format!("{{\n{}\n{}}}", parts.join(",\n"), indent(depth)))
         }
         Value::Array(items) => {
-            if items.is_empty() { return Ok("[]".into()); }
+            if items.is_empty() {
+                return Ok("[]".into());
+            }
             let mut parts = Vec::with_capacity(items.len());
             for item in items {
                 let child_context = match context {
@@ -483,7 +695,11 @@ fn pretty_registry_json(value: &Value, context: &str, depth: usize) -> Result<St
                     "owners" => "owners",
                     _ => "",
                 };
-                parts.push(format!("{}{}", indent(depth + 1), pretty_registry_json(item, child_context, depth + 1)?));
+                parts.push(format!(
+                    "{}{}",
+                    indent(depth + 1),
+                    pretty_registry_json(item, child_context, depth + 1)?
+                ));
             }
             Ok(format!("[\n{}\n{}]", parts.join(",\n"), indent(depth)))
         }

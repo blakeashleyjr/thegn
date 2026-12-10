@@ -67,7 +67,9 @@ fn persisted_merge_error_details_are_redacted() {
         },
     )
     .unwrap();
-    let detail = row(&db).error_detail.expect("replacement error detail was saved");
+    let detail = row(&db)
+        .error_detail
+        .expect("replacement error detail was saved");
     assert!(detail.contains("gate rejected"), "{detail}");
     assert!(!detail.contains(sentinel), "{detail}");
 }

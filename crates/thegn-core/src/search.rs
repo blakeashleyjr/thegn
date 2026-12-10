@@ -12,7 +12,7 @@
 //! [`SearchEngine::append_async_matches`] / [`SearchEngine::finish_async_results`]
 //! install the streamed results.
 
-use neo_frizbee::{Config, match_list};
+use neo_frizbee::{Config, Matcher};
 use regex::RegexBuilder;
 use std::collections::HashMap;
 use std::time::SystemTime;
@@ -676,7 +676,8 @@ impl SearchEngine {
                         }
                         let hay: Vec<&str> = lines.iter().map(|f| f.2).collect();
                         let base = chunk * CANCEL_STRIDE;
-                        for m in match_list(&trimmed, &hay, &Config::default()) {
+                        let mut matcher = Matcher::new(trimmed.as_str(), &Config::default());
+                        for m in matcher.match_list(&hay) {
                             hits.push((base + m.index as usize, m.score as u32, None));
                         }
                     }
@@ -825,7 +826,8 @@ mod tests {
                 }
                 MatchMode::Fuzzy => {
                     let hay: Vec<&str> = flat.iter().map(|f| f.2).collect();
-                    for m in match_list(&trimmed, &hay, &Config::default()) {
+                    let mut matcher = Matcher::new(trimmed.as_str(), &Config::default());
+                    for m in matcher.match_list(&hay) {
                         hits.push((m.index as usize, m.score as u32, None));
                     }
                 }

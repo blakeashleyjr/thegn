@@ -21,7 +21,7 @@ See [[sandboxing]] and [[getting-started]].
   Homebrew installs `thegn` and the `tg` alias.
 - **Linux x86_64 release archive:** download the GNU or musl archive, verify it,
   and put `thegn` and `thegn-musl` together on your `PATH`. The commands are
-  under [Release archive](#release-archive) below. Use the musl archive on older
+  under **Release archive** below. Use the musl archive on older
   distributions.
 - **Nix:** `nix profile install github:blakeashleyjr/thegn`, or
   `nix run github:blakeashleyjr/thegn` to try it with nothing installed.
@@ -43,6 +43,12 @@ launch. Keep both binaries side by side. Homebrew downloads are not quarantined.
 Windows has no published binary. On Windows, install the Linux archive inside
 WSL2 instead; [[wsl2]] has the steps. Run `thegn doctor` after installing to
 check your setup.
+
+`thegn doctor` also shows the last update check result: whether an applicable
+release was found, no applicable release was found, or the request failed. When
+that release is newer than the running version, doctor reports the available
+upgrade separately. Startup checks run in the background and are disabled with
+`[update] check = false`.
 
 ## Before you start
 
@@ -98,7 +104,7 @@ brew update
 brew upgrade thegn
 ```
 
-Then follow [Finish the upgrade](#finish-the-upgrade).
+Then follow **Finish the upgrade**.
 
 ### Release archive
 

@@ -1260,10 +1260,12 @@ mod tests {
         assert!(help.contains("On Vercel it defaults to `none`"));
         assert!(help.contains("your own config explicitly opts in"));
         assert!(help.contains("Only in a terminal pane or a headless session"));
-        assert!(help.contains("| `upload` | copies your login file(s) into sandbox memory (tmpfs)"));
+        assert!(
+            help.contains("| `upload` | copies your login file(s) into sandbox memory (tmpfs)")
+        );
         assert!(help.contains("`thegn env down` stops or deletes the sandbox"));
-        assert!(help.contains(
-            "The bridge removes its login directory when the terminal session ends"
-        ));
+        assert!(
+            help.contains("The bridge removes its login directory when the terminal session ends")
+        );
     }
 }

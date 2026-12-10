@@ -131,6 +131,20 @@ clobbering uncommitted work.
 - **THEN** the target ref is not advanced and the row is marked `ready` for a
   later explicit land
 
+### Requirement: Queue views prioritize actionable rows
+
+Thegn SHALL order merge-queue view rows by status priority, then by enqueue
+time oldest first within a priority. Blocked rows precede working rows, which
+precede queued or ready rows; landed and unrecognized statuses follow those
+active rows. This view ordering does not change the drain's oldest-queued-first
+processing order.
+
+#### Scenario: Higher-priority rows precede older lower-priority rows
+
+- **WHEN** a queue view contains a newer blocked row and an older ready row
+- **THEN** the blocked row is shown first, with rows of the same priority ordered
+  oldest enqueue time first
+
 ### Requirement: Host-run merge gate results are labeled untrusted
 
 When a merge gate runs without an isolated runner, user-facing gate results
@@ -846,10 +860,13 @@ filter/setup transformations. Tracked mtimes may change on every attempt.
 
 ### Requirement: One operator transition table for retry, remove and clear
 
-Merge-queue operators SHALL follow one transition table: claimed rows refuse
-every operator operation; retry re-queues only held statuses; remove and clear
-delete any unclaimed row. Clear SHALL remove every unclaimed row in the repo and
-report each claimed row it keeps.
+Merge-queue operators SHALL follow the authoritative transition matrix:
+claimed rows refuse every operator operation; retry re-queues only held
+statuses; remove and clear delete known unclaimed rows. Unknown rows SHALL be
+retained and reported as typed conflicts, including during clear. Clear SHALL
+remove every known unclaimed row in the repo and report each claimed or unknown
+row it keeps. Row identity SHALL remain unique across deletion and re-enqueue,
+so a stale operator request cannot act on a replacement row.
 
 #### Scenario: Retry refuses a ready row
 
@@ -863,11 +880,11 @@ report each claimed row it keeps.
 - **THEN** the operation is refused and the row, including its commit
   provenance, remains unchanged
 
-#### Scenario: Clear removes unclaimed rows and reports a claimed row
+#### Scenario: Clear removes known unclaimed rows and reports retained rows
 
 - **WHEN** a repo clear encounters one claimed row among unclaimed rows
-- **THEN** it removes every unclaimed row and retains the claimed row
-- **AND** it reports the removed count and the worktree it kept
+- **THEN** it removes every known unclaimed row and retains claimed and unknown rows
+- **AND** it reports the removed count and each retained worktree with its conflict
 
 ### Requirement: The merge queue is manageable from the panel section
 

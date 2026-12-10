@@ -57,14 +57,10 @@ pub(crate) struct SourceSnapshot {
 }
 
 impl SourceSnapshot {
-    /// True when this snapshot still describes `history` exactly: same pane,
-    /// same label, same line count and same write count (a rewrite of a line
-    /// bumps the write count, so an in-place edit is not missed).
+    /// True when this snapshot still describes `history` exactly. The rendered
+    /// screen snapshot can rewrite text without changing its line count.
     fn matches(&self, id: u32, label: &str, history: &HistoryBuffer) -> bool {
-        self.id == id
-            && self.label == label
-            && self.history.len() == history.len()
-            && self.history.total_pushed() == history.total_pushed()
+        self.id == id && self.label == label && self.history.iter().eq(history.iter())
     }
 }
 

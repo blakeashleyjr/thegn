@@ -1115,7 +1115,7 @@
       "disposition": "verification-gated",
       "owners": [],
       "untracked_rationale": "Task-supplied THE-2434 is outside the reviewed active issue inventory; the lane has no Linear connector to establish its project owner.",
-      "summary": "Bounded HEAD image-blob lookup is implemented; the user-facing comparison workflow and Mac bridge verification remain."
+      "summary": "The bounded HEAD image-blob reader rejects enclosing-repository fallback and capped blob output does not leak captured bytes. Reader regressions cover linked worktrees and cap boundaries; the comparison UI and terminal verification remain open."
     },
     {
       "change": "complete-devcontainer-support",

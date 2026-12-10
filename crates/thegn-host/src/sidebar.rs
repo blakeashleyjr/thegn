@@ -1434,10 +1434,13 @@ pub fn build_rows(
         // "Other" row emitted after the folders, `hide` drops them. The active
         // worktree is never hidden: under `hide` it stays inline.
         let external_mode = view.display.external_worktrees;
-        let inline = |g: &Group| g.folder_gone || match external_mode {
-            ExternalWorktrees::Show => true,
-            ExternalWorktrees::Group => !g.external,
-            ExternalWorktrees::Hide => !g.external || g.active,
+        let inline = |g: &Group| {
+            g.folder_gone
+                || match external_mode {
+                    ExternalWorktrees::Show => true,
+                    ExternalWorktrees::Group => !g.external,
+                    ExternalWorktrees::Hide => !g.external || g.active,
+                }
         };
 
         // Folders section: home → loose → folders by `position`. Filed
@@ -1476,7 +1479,7 @@ pub fn build_rows(
             .filter(|g| {
                 !g.folder_gone
                     && g.folder_id
-                    .is_none_or(|fid| !rendered_folder_ids.contains(&fid))
+                        .is_none_or(|fid| !rendered_folder_ids.contains(&fid))
                     && inline(g)
             })
             .collect();
@@ -2059,7 +2062,10 @@ fn push_pipeline_leaf(
             )
         });
     row.kind = RowKind::PipelineWorktree;
-    let pin_label = row.label.strip_suffix(" [folder gone]").unwrap_or(&row.label);
+    let pin_label = row
+        .label
+        .strip_suffix(" [folder gone]")
+        .unwrap_or(&row.label);
     row.pin_key = format!("{}/{}", context.group_slug, pin_label);
     row.label = if row.folder_gone {
         format!("{label} [folder gone]")

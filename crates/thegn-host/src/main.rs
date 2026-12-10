@@ -1122,34 +1122,76 @@ fn is_terminal_hangup(error: &anyhow::Error) -> bool {
     })
 }
 
+/// A command refusal whose text is deliberately safe to show to the user.
+/// Callers must pass only fixed wording and validated identifiers, never
+/// implementation diagnostics or arbitrary error chains.
+#[derive(Debug)]
+pub(crate) struct PublicRefusal(String);
+
+impl std::fmt::Display for PublicRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PublicRefusal {}
+
+pub(crate) fn public_refusal(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(PublicRefusal(message.into()))
+}
+
 /// Keep implementation details from an error chain out of the terminal while
 /// preserving only refusals identified by fixed contexts or typed causes.
 fn user_error_message(error: &anyhow::Error) -> String {
+    if let Some(refusal) = error.downcast_ref::<PublicRefusal>() {
+        return refusal.to_string();
+    }
+    if crate::cmd::session::is_public_request_error(error) {
+        return error.to_string();
+    }
     let chain = error.chain().map(ToString::to_string).collect::<Vec<_>>();
-    if chain.iter().any(|cause| cause == "thegn-refusal:browser-bundle-open") {
+    if chain
+        .iter()
+        .any(|cause| cause == "thegn-refusal:browser-bundle-open")
+    {
         return concat!(
             "serve.browser_bundle_dir cannot be opened; check the configured ",
             "browser bundle directory and retry."
         )
         .to_string();
     }
-    if chain.iter().any(|cause| cause == "thegn-refusal:browser-bundle-not-directory") {
+    if chain
+        .iter()
+        .any(|cause| cause == "thegn-refusal:browser-bundle-not-directory")
+    {
         return concat!(
             "serve.browser_bundle_dir must name an existing directory; check the ",
             "configured browser bundle directory and retry."
         )
         .to_string();
     }
-    if chain.iter().any(|cause| cause == "thegn-refusal:foreign-daemon-scope") {
+    if chain
+        .iter()
+        .any(|cause| cause == "thegn-refusal:foreign-daemon-scope")
+    {
         return "The pane daemon belongs to a different state directory; select the matching state directory and retry.".to_string();
     }
-    if chain.iter().any(|cause| cause == "thegn-refusal:merge-remove-claimed") {
+    if chain
+        .iter()
+        .any(|cause| cause == "thegn-refusal:merge-remove-claimed")
+    {
         return "The merge-queue row is being worked by a drain; remove it after the drain finishes.".to_string();
     }
-    if chain.iter().any(|cause| cause == "thegn-refusal:merge-retry-claimed") {
+    if chain
+        .iter()
+        .any(|cause| cause == "thegn-refusal:merge-retry-claimed")
+    {
         return "The merge-queue row is being worked by a drain; retry it after the drain finishes.".to_string();
     }
-    if error.downcast_ref::<crate::merge_ops::ClearKeptClaimed>().is_some() {
+    if error
+        .downcast_ref::<crate::merge_ops::ClearKeptClaimed>()
+        .is_some()
+    {
         return "The merge queue kept rows claimed by an active drain. Clear again after the drain finishes.".to_string();
     }
     "The command could not complete. Check the command options and current daemon state, then retry."
@@ -1245,10 +1287,55 @@ mod user_error_tests {
         assert!(!message.contains("unknown configured agent"));
         assert!(!message.contains("/private/worktree"));
     }
+
+    #[test]
+    fn typed_public_refusal_is_displayed_verbatim() {
+        let error = super::public_refusal("the refusal names a validated row 42");
+        let message = user_error_message(&error);
+        assert_eq!(message, "the refusal names a validated row 42");
+    }
+
+    #[test]
+    fn missing_open_worktree_keeps_its_typed_safe_cli_wording() {
+        let error = crate::cmd::session::missing_open_worktree_error();
+        assert_eq!(
+            user_error_message(&error),
+            "session open requires --worktree"
+        );
+    }
+
+    #[test]
+    fn unrelated_open_error_cannot_select_the_unknown_agent_public_refusal() {
+        let actual_refusal = crate::cmd::session::stage_open_public_refusal(42);
+        assert_eq!(
+            user_error_message(&actual_refusal),
+            "dispatch 42 session open did not complete; inspect the row status and daemon configuration"
+        );
+        let error = anyhow::anyhow!(
+            "filesystem failure for /private/worktree mentioning unknown configured agent"
+        );
+        let message = user_error_message(&error);
+        assert!(message.contains("Check the command options"));
+        assert!(!message.contains("unknown configured agent"));
+        assert!(!message.contains("/private/worktree"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn hidden_lead_netbridge_entry_dispatches_to_the_platform_runner() {
+        let error = super::dispatch_lead_netbridge(&[]).unwrap_err();
+        assert!(error.to_string().contains("needs -- before its command"));
+    }
 }
 
 fn run_main() -> anyhow::Result<()> {
     run::mark_process_start();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__lead-netbridge")) {
+        let args = std::env::args().skip(2).collect::<Vec<_>>();
+        let code = dispatch_lead_netbridge(&args)?;
+        std::process::exit(code.clamp(0, 255) as i32);
+    }
     // Private worker bypasses normal config/channel/UI startup. Only an
     // explicit parent launch can feed the bounded request on stdin.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--voice-worker")) {
@@ -1523,6 +1610,11 @@ fn run_main() -> anyhow::Result<()> {
     result
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn dispatch_lead_netbridge(args: &[String]) -> anyhow::Result<i32> {
+    platform::run_lead_netbridge(args)
+}
+
 fn background_qos() {
     crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
 }
@@ -1554,6 +1646,7 @@ fn experimental_command(command: &Command) -> Option<(&'static str, thegn_core::
     use thegn_core::channel::Feature;
     Some(match command {
         Command::Host { .. } => ("host", Feature::Providers),
+        Command::Lead { .. } => ("lead", Feature::Lead),
         Command::Placement { .. } => ("placement", Feature::Placement),
         // Plain `serve`, `attach`, `pair` and `session` (client/server over the
         // TCP/unix control API) are stable. Only the separate direct-iroh
@@ -1618,7 +1711,10 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
     if let Some((verb, feat)) = experimental_command(&command)
         && !feat.allowed_in(channel)
     {
-        anyhow::bail!("{}", stable_refusal_message(verb, feat.id()));
+        return Err(crate::public_refusal(stable_refusal_message(
+            verb,
+            feat.id(),
+        )));
     }
     // Tidy owns its own no-init DB admission: preview must not enter configured
     // startup (which opens and prunes the writable state store) before choosing

@@ -8,6 +8,8 @@ parent: sandboxing
 
 > **Stable since alpha.132.** Vercel Sandbox environments are opt-in and require
 > a Vercel access token plus team and project IDs. See [[release-channels]].
+> For the stable remote-offload overview and readiness checks, see
+> [[remote-offload]].
 
 An environment with `provider = "vercel"` runs a worktree in a Vercel Sandbox
 microVM. thegn drives it through Vercel's HTTP API and a hidden `thegn
@@ -38,8 +40,14 @@ size = "2"
   Only the host is written, never the URL query or the ticket.
 - Network egress is **denied by default**: a new sandbox cannot reach any
   host. `egress = "registries"` allows only package registries and git hosts;
-  `egress = "allow-all"` opens it. See [Network egress](#network-egress).
+  `egress = "allow-all"` opens it. See **Network egress** below.
 - `max_instances` defaults to 2; `max_lifetime_secs` defaults to 24 hours.
+- `max_instances` counts the union of relevant ledger records and
+  controller-tagged sandboxes in the account inventory. Stopped sandboxes and
+  tagged orphans both occupy slots. A full local ledger or incomplete provider
+  listing can refuse creation. Set a higher value in `[env.<name>.provider]`
+  to raise the cap; `0` selects the default of 2. This is an instance limit,
+  not a spend cap.
 
 ## What works
 
@@ -72,21 +80,28 @@ resize or full-screen programs.
 
 ## Cost
 
-Vercel bills usage. A stopped sandbox costs no compute or memory, but its snapshot storage still bills (thegn does not estimate that or data transfer). A session is created
-with a 30 minute timeout and is extended only while a thegn bridge is running,
-never at idle. Cost shown in thegn is an upper-bound estimate.
+Vercel bills usage. A stopped sandbox costs no compute or memory, but its
+snapshot storage still bills. `thegn fleet cost` estimates snapshot storage
+for the current session; it does not estimate data transfer. A session is
+created with a 30 minute timeout and is extended only while a thegn bridge is
+running, never at idle. Cost shown in thegn is an upper-bound estimate.
 
 ## Teardown and results
 
-At the lifetime ceiling thegn stops the sandbox and deletes it seven days later,
-or at once when its worktree is gone. Pull work back first:
+At the configured `max_lifetime_secs` ceiling, the background Vercel reaper
+stops a billing sandbox so compute drops to zero, then deletes the sandbox and
+its snapshots after a seven-day grace period. Cleanup happens on an eligible
+background pass while a thegn client is active; the reaper does not resume
+sandboxes. A recorded sandbox whose owner is proven gone can be deleted before
+the ceiling. Unknown provider age prevents deletion. Pull work back before
+deletion:
 
 ```sh
 thegn env pull
 ```
 
 `thegn env down --stop` parks the sandbox without deleting it. A stop and the
-lifetime ceiling both run before any resume.
+lifetime ceiling both run before terminal resume.
 
 ## Stop, resume and expired snapshots
 
@@ -96,9 +111,11 @@ lifetime ceiling both run before any resume.
   file transfers (uploads, downloads and the login upload). It happens only
   when Vercel refused the request before starting anything, so nothing runs or
   is written twice; a second refusal is reported as the error.
-- If Vercel reports that a stopped sandbox's saved snapshot has expired, thegn
-  refuses to resume it and says to destroy it (`thegn env down`) and create a
-  new one. thegn never deletes it on its own.
+- A stopped sandbox past the configured lifetime ceiling is refused for
+  terminal resume. An explicit `thegn env pull` can still wake it. If a resume
+  fails because Vercel has expired its snapshot, thegn leaves the sandbox in
+  place at that time; the background reaper can still delete it under its own
+  rules.
 - Stopping a session that is already stopped counts as success.
 
 This fetches the bundle into `refs/thegn/pull/<worktree>`; only the lane's own
@@ -280,13 +297,21 @@ unless the owner overrides.
 ## Reaping orphans
 
 ```sh
-thegn env reap --provider vercel            # dry run: names, ages, tags, estimate
-thegn env reap --provider vercel --apply    # typed yes on a tty, or --yes
+thegn env reap --provider vercel               # dry run: names, ages, tags, estimate
+thegn env reap --provider vercel --apply       # typed yes on a tty
+thegn env reap --provider vercel --apply --yes # skip the prompt
 ```
 
-Only sandboxes tagged for this controller, with no ledger record and passing
-the tag proof, are deleted. A partial or unknown listing refuses `--apply`. It
-never runs on its own.
+This manual command handles orphaned sandboxes that Vercel lists with this
+controller's tag but the local ledger does not record. Each delete rechecks the
+tag; any ledger record keeps that sandbox off the orphan list. A partial or
+unknown listing refuses `--apply`, and a non-terminal run needs `--yes`. This
+orphan cleanup never runs automatically. The separate background lifetime
+reaper handles recorded sandboxes at their configured age. Sprites use a
+different ledger and reaping policy; see [[sprites]]. Applying the dry run
+deletes tag-proven orphans and their snapshots directly, without pulling Git
+commits or checking for dirty worktrees. Inspect the dry run and recover needed
+work before `--apply`.
 
 ## Unpulled results
 

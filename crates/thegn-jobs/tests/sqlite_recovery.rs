@@ -1,7 +1,8 @@
 use std::sync::{
-    Arc,
+    Arc, Barrier,
     atomic::{AtomicU64, Ordering},
 };
+use std::{sync::mpsc, time::Duration};
 
 use thegn_jobs::{AttemptRecord, AttemptUsage, CommitOutcome, Queue, QueueError};
 
@@ -79,4 +80,243 @@ fn sqlite_pool_loss_fences_old_worker_and_recovers_acknowledged_publication() {
             },
         ]
     );
+}
+
+#[test]
+fn job_claim_exclusive() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue.db");
+    let mut setup = Queue::open_with_clock(&path, || 10).unwrap();
+    setup.admit("run", "submit", "digest", 1_000).unwrap();
+    drop(setup);
+
+    let queue_a = Queue::open_with_clock(&path, || 10).unwrap();
+    let queue_b = Queue::open_with_clock(&path, || 10).unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    let barrier_a = barrier.clone();
+    let claim_a = std::thread::spawn(move || {
+        let mut queue = queue_a;
+        barrier_a.wait();
+        let result = queue.claim("run", "pool-a", "worker-a", 100);
+        (result, queue)
+    });
+    let barrier_b = barrier.clone();
+    let claim_b = std::thread::spawn(move || {
+        let mut queue = queue_b;
+        barrier_b.wait();
+        let result = queue.claim("run", "pool-b", "worker-b", 100);
+        (result, queue)
+    });
+    let (result_a, queue_a) = claim_a.join().unwrap();
+    let (result_b, queue_b) = claim_b.join().unwrap();
+
+    assert_ne!(result_a.is_ok(), result_b.is_ok());
+    assert!(result_a.is_ok() || result_b.is_ok());
+    assert!(
+        matches!(&result_a, Err(QueueError::Conflict))
+            || matches!(&result_b, Err(QueueError::Conflict))
+    );
+    let history = queue_a.history("run").unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].epoch, 1);
+    assert_eq!(queue_b.history("run").unwrap(), history);
+}
+
+#[test]
+fn old_schema_migration_is_serialized_and_preserves_claimable_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    let legacy = rusqlite::Connection::open(&path).unwrap();
+    legacy
+        .execute_batch(
+            "CREATE TABLE job_run(run_id TEXT PRIMARY KEY, submit_key TEXT NOT NULL UNIQUE,
+                request_digest TEXT NOT NULL, state TEXT NOT NULL, epoch INTEGER NOT NULL DEFAULT 0,
+                deadline_ms INTEGER NOT NULL);
+             CREATE TABLE job_attempt(run_id TEXT NOT NULL REFERENCES job_run(run_id),
+                epoch INTEGER NOT NULL, worker_id TEXT NOT NULL, pool_id TEXT NOT NULL, state TEXT NOT NULL,
+                expires_ms INTEGER NOT NULL, usage_json TEXT, fingerprint TEXT, receipt TEXT,
+                PRIMARY KEY(run_id,epoch));
+             CREATE TABLE job_artifact(run_id TEXT NOT NULL, epoch INTEGER NOT NULL, name TEXT NOT NULL,
+                digest TEXT NOT NULL, PRIMARY KEY(run_id,name),
+                FOREIGN KEY(run_id,epoch) REFERENCES job_attempt(run_id,epoch));
+             CREATE TABLE job_usage(run_id TEXT NOT NULL, epoch INTEGER NOT NULL, usage_json TEXT NOT NULL,
+                PRIMARY KEY(run_id,epoch), FOREIGN KEY(run_id,epoch) REFERENCES job_attempt(run_id,epoch));
+             INSERT INTO job_run(run_id,submit_key,request_digest,state,epoch,deadline_ms)
+                VALUES('legacy-run','legacy-submit','digest','queued',0,1000);",
+        )
+        .unwrap();
+    drop(legacy);
+
+    let barrier = Arc::new(Barrier::new(2));
+    let open = || {
+        let path = path.clone();
+        let barrier = barrier.clone();
+        std::thread::spawn(move || {
+            barrier.wait();
+            Queue::open_with_clock(path, || 10).map(|_| ()).is_ok()
+        })
+    };
+    let opener_a = open();
+    let opener_b = open();
+    assert!(opener_a.join().unwrap());
+    assert!(opener_b.join().unwrap());
+
+    let mut migrated = Queue::open_with_clock(&path, || 10).unwrap();
+    let attempt = migrated.claim("legacy-run", "pool", "worker", 100).unwrap();
+    assert_eq!(attempt.epoch, 1);
+    assert_eq!(migrated.history("legacy-run").unwrap().len(), 1);
+}
+
+#[test]
+fn job_retry_backoff_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue.db");
+    let now = Arc::new(AtomicU64::new(10));
+    let clock = now.clone();
+    let mut queue = Queue::open_with_clock(&path, move || clock.load(Ordering::SeqCst)).unwrap();
+    queue.admit("run", "submit", "digest", 1_000).unwrap();
+
+    let first = queue.claim("run", "pool", "worker-a", 100).unwrap();
+    queue.retry(&first, 50).unwrap();
+    assert_eq!(queue.history("run").unwrap()[0].state, "failed");
+    assert!(matches!(
+        queue.claim("run", "pool", "worker-b", 100),
+        Err(QueueError::Conflict)
+    ));
+
+    now.store(59, Ordering::SeqCst);
+    assert!(matches!(
+        queue.claim("run", "pool", "worker-b", 100),
+        Err(QueueError::Conflict)
+    ));
+    now.store(60, Ordering::SeqCst);
+    let second = queue.claim("run", "pool", "worker-b", 100).unwrap();
+    assert_eq!(second.epoch, first.epoch + 1);
+}
+
+#[test]
+fn retry_rechecks_expiry_after_waiting_for_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue.db");
+    let now = Arc::new(AtomicU64::new(10));
+    let clock = now.clone();
+    let mut queue = Queue::open_with_clock(&path, move || clock.load(Ordering::SeqCst)).unwrap();
+    queue.admit("run", "submit", "digest", 1_000).unwrap();
+    let attempt = queue.claim("run", "pool", "worker", 20).unwrap();
+    drop(queue);
+
+    let (clock_tx, clock_rx) = mpsc::channel();
+    let clock = now.clone();
+    let retry_queue = Queue::open_with_clock(&path, move || {
+        clock_tx.send(()).unwrap();
+        clock.load(Ordering::SeqCst)
+    })
+    .unwrap();
+    let mut lock_connection = rusqlite::Connection::open(&path).unwrap();
+    let lock = lock_connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let (started_tx, started_rx) = mpsc::channel();
+    let retry = std::thread::spawn(move || {
+        let mut queue = retry_queue;
+        started_tx.send(()).unwrap();
+        let result = queue.retry(&attempt, 50);
+        (result, queue)
+    });
+    started_rx.recv().unwrap();
+    let clock_called_while_locked = clock_rx.recv_timeout(Duration::from_millis(50)).is_ok();
+    now.store(31, Ordering::SeqCst);
+    lock.commit().unwrap();
+    let (result, recovered) = retry.join().unwrap();
+
+    assert!(!clock_called_while_locked);
+    assert!(matches!(result, Err(QueueError::Fenced)));
+    assert_eq!(
+        recovered.history("run").unwrap(),
+        vec![AttemptRecord {
+            run_id: "run".into(),
+            epoch: 1,
+            worker_id: "worker".into(),
+            pool_id: "pool".into(),
+            state: "leased".into(),
+        }]
+    );
+}
+
+#[test]
+fn terminal_state_immutable() {
+    for (run, terminal_state, attempt_state) in [
+        ("completed", "complete", "committed"),
+        ("cancelled", "cancelled", "cancelled"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let mut queue = Queue::open_with_clock(&path, || 10).unwrap();
+        queue.admit(run, "submit", "digest", 1_000).unwrap();
+        let attempt = queue.claim(run, "pool", "worker", 100).unwrap();
+        if terminal_state == "complete" {
+            queue
+                .publish(&attempt, "fingerprint", "receipt", &[])
+                .unwrap();
+        } else {
+            queue.cancel(run).unwrap();
+        }
+        drop(queue);
+
+        let mut reopened = Queue::open_with_clock(&path, || 10).unwrap();
+        assert!(matches!(
+            reopened.claim(run, "pool", "other-worker", 100),
+            Err(QueueError::Conflict)
+        ));
+        assert!(matches!(
+            reopened.retry(&attempt, 0),
+            Err(QueueError::Fenced)
+        ));
+        assert!(matches!(reopened.cancel(run), Err(QueueError::Conflict)));
+        assert_eq!(reopened.history(run).unwrap()[0].state, attempt_state);
+    }
+}
+
+#[test]
+fn cancel_running_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue.db");
+    let mut queue = Queue::open_with_clock(&path, || 10).unwrap();
+    queue.admit("run", "submit", "digest", 1_000).unwrap();
+    let attempt = queue.claim("run", "pool", "worker", 100).unwrap();
+
+    queue.cancel("run").unwrap();
+    assert_eq!(queue.history("run").unwrap()[0].state, "cancelled");
+    assert!(matches!(
+        queue.publish(&attempt, "fingerprint", "receipt", &[]),
+        Err(QueueError::Fenced)
+    ));
+    assert!(matches!(
+        queue.claim("run", "pool", "other-worker", 100),
+        Err(QueueError::Conflict)
+    ));
+}
+
+#[test]
+fn jobs_persist_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue.db");
+    let now = Arc::new(AtomicU64::new(10));
+    let clock = now.clone();
+    let mut queue = Queue::open_with_clock(&path, move || clock.load(Ordering::SeqCst)).unwrap();
+    queue.admit("run", "submit", "digest", 1_000).unwrap();
+    let first = queue.claim("run", "pool", "worker-a", 100).unwrap();
+    queue.retry(&first, 50).unwrap();
+    drop(queue);
+
+    let clock = now.clone();
+    let mut reopened = Queue::open_with_clock(&path, move || clock.load(Ordering::SeqCst)).unwrap();
+    assert_eq!(reopened.history("run").unwrap()[0].state, "failed");
+    assert!(matches!(
+        reopened.claim("run", "pool", "worker-b", 100),
+        Err(QueueError::Conflict)
+    ));
+    now.store(60, Ordering::SeqCst);
+    let second = reopened.claim("run", "pool", "worker-b", 100).unwrap();
+    assert_eq!(second.epoch, first.epoch + 1);
 }

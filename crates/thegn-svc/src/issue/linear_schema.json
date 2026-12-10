@@ -18,6 +18,7 @@
       "team": "Team",
       "labels": "IssueLabelConnection",
       "attachments": "AttachmentConnection",
+      "inverseRelations": "IssueRelationConnection",
       "comments": "CommentConnection",
       "parent": "Issue",
       "children": "IssueConnection",
@@ -50,6 +51,8 @@
     "IssueLabelConnection": { "nodes": "IssueLabel" },
     "CommentConnection": { "nodes": "Comment", "pageInfo": "PageInfo" },
     "IssueConnection": { "nodes": "Issue", "pageInfo": "PageInfo" },
+    "IssueRelationConnection": { "nodes": "IssueRelation", "pageInfo": "PageInfo" },
+    "IssueRelation": { "type": "String", "issue": "Issue", "relatedIssue": "Issue" },
     "Attachment": { "url": "String" },
     "AttachmentConnection": { "nodes": "Attachment" },
     "PageInfo": { "hasNextPage": "Boolean", "endCursor": "String" }

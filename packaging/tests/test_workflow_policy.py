@@ -890,7 +890,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.assertLess(write_index, workspace_cleanup_index)
                 upload_action = upload.get("uses", "").split(" #", maxsplit=1)[0]
                 self.assertEqual(
-                    "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+                    "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
                     upload_action,
                 )
                 self.assertEqual("steps.receipt.outcome == 'success'", upload.get("if"))
@@ -961,11 +961,11 @@ class WorkflowPolicyTests(unittest.TestCase):
                 if step.get("name") == f"Download {display} receipt by immutable artifact ID"
             )
             self.assertEqual(
-                "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+                "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
                 upload["uses"],
             )
             self.assertEqual(
-                "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c",
+                "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
                 download["uses"],
             )
             self.assertEqual("${{ secrets.GITHUB_TOKEN }}", download["with"]["github-token"])

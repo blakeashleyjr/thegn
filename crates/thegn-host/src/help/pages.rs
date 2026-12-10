@@ -56,10 +56,13 @@ pub const SOURCES: &[&str] = &[
     include_str!("../../../../docs/help/sandbox-resources.md"),
     include_str!("../../../../docs/help/sandbox-network.md"),
     include_str!("../../../../docs/help/environments.md"),
+    include_str!("../../../../docs/help/sprites.md"),
+    include_str!("../../../../docs/help/remote-offload.md"),
     include_str!("../../../../docs/help/sandbox-profiles.md"),
     include_str!("../../../../docs/help/sandbox-security-model.md"),
     include_str!("../../../../docs/help/vercel-sandbox.md"),
     include_str!("../../../../docs/help/plugins.md"),
+    include_str!("../../../../docs/help/plugin-sandboxing.md"),
     include_str!("../../../../docs/help/configuration.md"),
     include_str!("../../../../docs/help/skills.md"),
     include_str!("../../../../docs/help/agent-integrations.md"),
@@ -157,6 +160,81 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_sprites_help_page_is_registered_and_cross_linked() {
+        let (reg, errors) = build_registry(&thegn_core::config::Config::default());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            reg.page("sprites").is_some(),
+            "Sprites help page must be registered"
+        );
+
+        let backlinks = reg.backlinks("sprites");
+        assert!(
+            backlinks.iter().any(|page| page.as_str() == "index"),
+            "index must link to Sprites help"
+        );
+        assert!(
+            backlinks.iter().any(|page| page.as_str() == "environments"),
+            "environments must link to Sprites help"
+        );
+    }
+
+    #[test]
+    fn plugin_sandboxing_page_is_registered_linked_and_uses_security_model_terms() {
+        let (reg, errors) = build_registry(&thegn_core::config::Config::default());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            reg.page("plugin-sandboxing").is_some(),
+            "the plugin sandboxing page must be registered"
+        );
+        let security = SOURCES
+            .iter()
+            .find(|page| page.contains("\nid: sandbox-security-model\n"))
+            .expect("sandbox security model page");
+        let plugin_security = SOURCES
+            .iter()
+            .find(|page| page.contains("\nid: plugin-sandboxing\n"))
+            .expect("plugin sandboxing page");
+        assert!(
+            reg.backlinks("plugin-sandboxing")
+                .iter()
+                .any(|id| id.as_str() == "plugins")
+        );
+        assert!(
+            reg.backlinks("plugin-sandboxing")
+                .iter()
+                .any(|id| id.as_str() == "sandbox-security-model")
+        );
+        assert!(
+            reg.backlinks("sandbox-security-model")
+                .iter()
+                .any(|id| id.as_str() == "plugin-sandboxing")
+        );
+        for term in ["bwrap", "sandbox-exec", "trusted_native", "containment"] {
+            assert!(
+                security.contains(term) && plugin_security.contains(term),
+                "plugin and shared security pages should use the same {term} terminology"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_offload_page_is_registered_and_linked_from_related_help() {
+        let (reg, errors) = build_registry(&thegn_core::config::Config::default());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            reg.page("remote-offload").is_some(),
+            "the stable remote-offload page must be registered"
+        );
+        let backlinks = reg.backlinks("remote-offload");
+        for id in ["index", "environments", "vercel-sandbox", "troubleshooting"] {
+            assert!(
+                backlinks.iter().any(|backlink| backlink.as_str() == id),
+                "{id} must resolve to a backlink from the remote-offload page"
+            );
+        }
+    }
     /// treefmt runs prettier over `docs/help/`, which pads pipe tables into
     /// aligned columns (`| ---- | ------ |`). That form must still parse as a
     /// table — otherwise a formatting pass would silently turn every table on

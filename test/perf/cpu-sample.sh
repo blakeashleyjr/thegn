@@ -1307,7 +1307,7 @@ if [ -n "$WAKE_CEILING" ] && [ "$BUILD" != debug ]; then
     exit 2
   fi
 fi
-if [ -n "$CONTEXT_SWITCH_CEILING" ] && [ "$BUILD" != debug ] && \
+if [ -n "$CONTEXT_SWITCH_CEILING" ] && [ "$BUILD" != debug ] &&
   awk "BEGIN{exit !($CONTEXT_SWITCH_RATE > $CONTEXT_SWITCH_CEILING)}"; then
   echo "FAIL: client context switches/s=$CONTEXT_SWITCH_RATE exceeds ceiling=$CONTEXT_SWITCH_CEILING" >&2
   exit 2

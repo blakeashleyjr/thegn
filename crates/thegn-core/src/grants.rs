@@ -217,6 +217,18 @@ mod tests {
     }
 
     #[test]
+    fn admission_revoked_grant_denied() {
+        let action = Action::Npm("@modelcontextprotocol/server-git");
+        let admitted = Grants::new(vec![g("npm:install", "@modelcontextprotocol/*")]);
+        assert!(admitted.allows(&action));
+
+        // A refreshed declaration set with the grant removed no longer admits it.
+        let revoked = Grants::default();
+        assert!(!revoked.allows(&action));
+        assert!(revoked.deny_reason(&action).contains("npm:install"));
+    }
+
+    #[test]
     fn grant_deserializes_with_default_scope() {
         let grants: Vec<Grant> = toml::from_str::<std::collections::BTreeMap<String, Vec<Grant>>>(
             "g = [{ kind = \"npm:install\" }]",

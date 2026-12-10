@@ -610,7 +610,7 @@ fn numeric_options(src: &str) -> Vec<(String, String)> {
 fn schema_field(path: &str) -> Value {
     let schema = schemars::schema_for!(thegn_core::config::Config);
     let root = serde_json::to_value(&schema).expect("schema to json");
-    let defs = root["definitions"].as_object().expect("schema definitions");
+    let defs = root["$defs"].as_object().expect("schema definitions");
     let mut current = &root;
     for segment in path.split('.') {
         current = common::resolve(defs, current)
@@ -625,7 +625,7 @@ fn schema_field(path: &str) -> Value {
 fn schema_has_path(path: &str) -> bool {
     let schema = schemars::schema_for!(thegn_core::config::Config);
     let root = serde_json::to_value(&schema).expect("schema to json");
-    let defs = root["definitions"].as_object().expect("schema definitions");
+    let defs = root["$defs"].as_object().expect("schema definitions");
     let mut current = &root;
     for segment in path.split('.') {
         let resolved = common::resolve(defs, current);
@@ -1573,7 +1573,7 @@ fn schema_enums() -> Vec<(String, BTreeSet<String>)> {
     let schema = schemars::schema_for!(thegn_core::config::Config);
     let root = serde_json::to_value(&schema).unwrap();
     let mut out = Vec::new();
-    for (name, def) in root["definitions"].as_object().unwrap() {
+    for (name, def) in root["$defs"].as_object().unwrap() {
         let Some(marker) = def.get(thegn_core::config_validate::ENUM_MARKER) else {
             continue;
         };

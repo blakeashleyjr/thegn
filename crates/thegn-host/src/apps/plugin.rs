@@ -1048,11 +1048,13 @@ mod tests {
         );
         tile.on_visible(true);
         assert!(tile.pump());
-        assert!(shared
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .deliveries
-            .is_empty());
+        assert!(
+            shared
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .deliveries
+                .is_empty()
+        );
     }
 
     #[test]

@@ -389,11 +389,22 @@ pub static PANE_HPAD: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 /// horizontal padding. Degenerate rects collapse toward zero.
 pub fn inset(r: Rect) -> Rect {
     let pad = PANE_HPAD.load(std::sync::atomic::Ordering::Relaxed);
+    inset_with_padding(r, pad)
+}
+
+fn inset_with_padding(r: Rect, pad: usize) -> Rect {
+    let right = r.x.saturating_add(r.cols);
+    let bottom = r.y.saturating_add(r.rows);
+    let x = r.x.saturating_add(1).saturating_add(pad).min(right);
+    let y = r.y.saturating_add(1).min(bottom);
     Rect {
-        x: r.x + 1 + pad,
-        y: r.y + 1,
-        cols: r.cols.saturating_sub(2 + 2 * pad),
-        rows: r.rows.saturating_sub(2),
+        x,
+        y,
+        cols: right
+            .saturating_sub(x)
+            .saturating_sub(1)
+            .saturating_sub(pad),
+        rows: bottom.saturating_sub(y).saturating_sub(1),
     }
 }
 
@@ -993,6 +1004,33 @@ mod tests {
             expected_y += r.rows;
         }
         assert_eq!(expected_y, parent.y + parent.rows);
+    }
+
+    #[test]
+    fn padded_collapsed_pane_content_stays_inside_its_frame() {
+        let tree = pair(Dir::Row, [1, 2], [9.0, 1.0]);
+        let parent = Rect {
+            x: 0,
+            y: 0,
+            cols: 20,
+            rows: 8,
+        };
+
+        let frames = tree.layout(parent);
+        assert_eq!(
+            frames[1].1,
+            Rect {
+                x: 18,
+                y: 0,
+                cols: 2,
+                rows: 8
+            }
+        );
+        let content = inset_with_padding(frames[1].1, 2);
+        assert_eq!(content.x, 20);
+        assert_eq!(content.cols, 0);
+        assert!(content.x <= parent.x + parent.cols);
+        assert!(content.x + content.cols <= parent.x + parent.cols);
     }
 
     #[test]

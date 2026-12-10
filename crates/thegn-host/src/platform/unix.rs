@@ -5,6 +5,13 @@ use std::process::{Child, Command};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+#[cfg(target_os = "macos")]
+pub(crate) fn seatbelt_available() -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata("/usr/bin/sandbox-exec")
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
 #[cfg(all(test, feature = "iroh"))]
 pub(crate) fn make_world_readable_for_test(path: &std::path::Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -40,14 +47,6 @@ pub(crate) fn account_home() -> Option<std::path::PathBuf> {
         .ok()
         .flatten()
         .map(|u| u.dir)
-}
-
-/// The real uid and gid of this process.
-pub(crate) fn current_ids() -> Option<(u32, u32)> {
-    Some((
-        nix::unistd::getuid().as_raw(),
-        nix::unistd::getgid().as_raw(),
-    ))
 }
 
 /// Stable account identity for local audit records.
@@ -235,7 +234,10 @@ mod terminal_teardown_tests {
     }
 
     #[test]
-    #[expect(clippy::disallowed_methods, reason = "panic hook subprocess is isolated test coverage")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "panic hook subprocess is isolated test coverage"
+    )]
     fn panic_notice_eio_does_not_replace_original_panic() {
         let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
             .args([
@@ -286,7 +288,10 @@ mod terminal_teardown_tests {
     }
 
     #[test]
-    #[expect(clippy::disallowed_methods, reason = "fatal UI behavior is exercised in an isolated child")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fatal UI behavior is exercised in an isolated child"
+    )]
     fn fatal_ui_panic_subprocess_restores_pty_and_exits_101() {
         use std::os::unix::process::CommandExt as _;
 

@@ -122,7 +122,10 @@ enum Failure {
         paths: Vec<String>,
         submodule_conflicts: Vec<thegn_core::submodule::SubmoduleConflict>,
     },
-    Gate { target_base: String, log: String },
+    Gate {
+        target_base: String,
+        log: String,
+    },
 }
 
 #[derive(Debug)]
@@ -2855,14 +2858,7 @@ mod tests {
                 "printf 'gated\\n' >> {}; test -f repair.txt",
                 util::sh_quote(&gate_log.to_string_lossy())
             );
-            let out_ = drive_queue(
-                &mq,
-                &full,
-                &root,
-                &db,
-                vec![queued],
-                |_| {},
-            );
+            let out_ = drive_queue(&mq, &full, &root, &db, vec![queued], |_| {});
             assert_eq!(
                 out_.landed,
                 ["feat"],
@@ -2873,13 +2869,19 @@ mod tests {
             let prompt = std::fs::read_to_string(prompt_file).unwrap();
             assert!(prompt.contains("branch `feat`"), "{prompt}");
             assert!(prompt.contains("onto `main`"), "{prompt}");
-            assert!(prompt.contains(&before), "target base {before} missing: {prompt}");
+            assert!(
+                prompt.contains(&before),
+                "target base {before} missing: {prompt}"
+            );
             assert!(prompt.contains("base.txt"), "{prompt}");
             assert!(!outside.exists(), "sandbox allowed an outside write");
             assert_eq!(std::fs::read_to_string(gate_log).unwrap(), "gated\n");
             assert_eq!(db.list_merge_queue().unwrap()[0].agent_attempts, 1);
             assert_eq!(out(&feat_wt, &["log", "-1", "--format=%s"]), "resolved");
-            assert_eq!(std::fs::read_to_string(root.join("repair.txt")).unwrap(), "feat\n");
+            assert_eq!(
+                std::fs::read_to_string(root.join("repair.txt")).unwrap(),
+                "feat\n"
+            );
         }
 
         #[test]
@@ -2928,7 +2930,10 @@ mod tests {
             assert_eq!(outcome.landed, ["feat"], "{outcome:?}");
             let prompt = std::fs::read_to_string(prompt_file).unwrap();
             assert!(prompt.contains("Fix feat for main"), "{prompt}");
-            assert!(prompt.contains(&before), "target base {before} missing: {prompt}");
+            assert!(
+                prompt.contains(&before),
+                "target base {before} missing: {prompt}"
+            );
             assert!(prompt.contains("GATE-LOG-SENTINEL"), "{prompt}");
             assert_eq!(std::fs::read_to_string(gate_log).unwrap(), "run\nrun\n");
             assert_eq!(std::fs::read_to_string(agent_runs).unwrap(), "2");
@@ -3002,7 +3007,10 @@ mod tests {
             assert_eq!(outcome.needs_human, ["feat"]);
             assert!(outcome.landed.is_empty());
             assert_eq!(out(&root, &["rev-parse", "main"]), before, "main held");
-            assert_eq!(std::fs::read_to_string(attempts_file).unwrap(), "run\nrun\n");
+            assert_eq!(
+                std::fs::read_to_string(attempts_file).unwrap(),
+                "run\nrun\n"
+            );
             let row = db.list_merge_queue().unwrap().remove(0);
             assert_eq!(row.status, MqStatus::NeedsHuman.as_str());
             assert_eq!(row.agent_attempts, 2);
@@ -3042,23 +3050,17 @@ mod tests {
             mq.gate_on = false;
             mq.gate_command.clear();
 
-            let outcome = drive_queue(
-                &mq,
-                &Config::default(),
-                &root,
-                &db,
-                vec![queued],
-                |_| {},
-            );
+            let outcome = drive_queue(&mq, &Config::default(), &root, &db, vec![queued], |_| {});
 
             assert_eq!(outcome.gate_error, ["feat"]);
             assert_eq!(out(&root, &["rev-parse", "main"]), before_main);
             let row = db.list_merge_queue().unwrap().remove(0);
             assert_eq!(row.status, "gate_error");
-            assert!(row
-                .error_detail
-                .as_deref()
-                .is_some_and(|detail| detail.contains("trusted attestation")));
+            assert!(
+                row.error_detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("trusted attestation"))
+            );
         }
 
         #[test]
@@ -3070,14 +3072,7 @@ mod tests {
             let mut mq = cfg("", 1);
             mq.gate_command = "false".into();
 
-            let outcome = drive_queue(
-                &mq,
-                &Config::default(),
-                &root,
-                &db,
-                vec![queued],
-                |_| {},
-            );
+            let outcome = drive_queue(&mq, &Config::default(), &root, &db, vec![queued], |_| {});
 
             assert!(outcome.landed.is_empty());
             assert_eq!(outcome.gate_verdicts[0].verdict, "failed");

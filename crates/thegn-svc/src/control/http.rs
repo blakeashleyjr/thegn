@@ -12,10 +12,11 @@
 use axum::{
     Router,
     extract::{
-        ConnectInfo, FromRequestParts, Path, Query, State, WebSocketUpgrade,
+        ConnectInfo, FromRequestParts, Path, Query, Request, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{HeaderMap as HttpHeaderMap, StatusCode, header, request::Parts},
+    middleware::Next,
     response::{IntoResponse, Response, sse},
 };
 use base64::Engine as _;
@@ -179,11 +180,76 @@ pub fn router(state: ControlState) -> Router {
         .fold(Router::new(), |r, route| {
             r.route(route.path, (route.build)())
         });
+    let router = router.layer(axum::middleware::from_fn(normalize_http_rejection));
     let router = match cors {
         Some(layer) => router.layer(layer),
         None => router,
     };
     router.with_state(state)
+}
+
+/// Add HTTP rejection normalization around a fully assembled daemon router.
+///
+/// The host adds Tonic routes and may add a browser bundle after `router`,
+/// which replaces the control router's fallback. Wrapping the assembled
+/// router keeps unknown HTTP paths in the control error envelope while
+/// leaving successful Tonic fallback responses and browser assets intact.
+pub fn normalize_assembled_router(router: Router) -> Router {
+    router.layer(axum::middleware::from_fn(normalize_http_rejection))
+}
+
+/// Give framework-generated client errors the same stable JSON envelope as
+/// handler errors. Axum's extractors and router fallback otherwise return
+/// plain text, which leaves HTTP clients without a machine-readable code.
+async fn normalize_http_rejection(request: Request, next: Next) -> Response {
+    let request_is_grpc = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/grpc"));
+    let response = next.run(request).await;
+    let response_is_grpc = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/grpc"));
+    if response_is_grpc && !request_is_grpc {
+        return error_json(
+            StatusCode::NOT_FOUND,
+            ControlErrorCode::NotFound,
+            "unknown route",
+        );
+    }
+    if response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"))
+    {
+        return response;
+    }
+
+    let (code, fallback_message) = match response.status() {
+        StatusCode::BAD_REQUEST
+        | StatusCode::UNSUPPORTED_MEDIA_TYPE
+        | StatusCode::UNPROCESSABLE_ENTITY => (ControlErrorCode::BadRequest, "malformed request"),
+        StatusCode::NOT_FOUND => (ControlErrorCode::NotFound, "unknown route"),
+        StatusCode::PAYLOAD_TOO_LARGE => (
+            ControlErrorCode::ResourceExhausted,
+            "request body is too large",
+        ),
+        _ => return response,
+    };
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap_or_default();
+    let message = std::str::from_utf8(&body)
+        .ok()
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .unwrap_or(fallback_message);
+    error_json(status, code, message)
 }
 
 /// Build the CORS layer for a `cors_origins` allowlist, or `None` when it is
@@ -2428,6 +2494,12 @@ mod error_tests {
                 "not found: session s1",
             ),
             (
+                ControlError::InvalidArgument("bad shape".into()),
+                StatusCode::BAD_REQUEST,
+                ControlErrorCode::BadRequest,
+                "invalid argument: bad shape",
+            ),
+            (
                 ControlError::NoScope {
                     need: thegn_core::control::Scope::Read,
                 },
@@ -2440,6 +2512,24 @@ mod error_tests {
                 StatusCode::CONFLICT,
                 ControlErrorCode::Conflict,
                 "conflict: session s1",
+            ),
+            (
+                ControlError::FailedPrecondition("daemon is stopping".into()),
+                StatusCode::PRECONDITION_FAILED,
+                ControlErrorCode::FailedPrecondition,
+                "failed precondition: daemon is stopping",
+            ),
+            (
+                ControlError::ResourceExhausted("queue is full".into()),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                ControlErrorCode::ResourceExhausted,
+                "resource exhausted: queue is full",
+            ),
+            (
+                ControlError::Unavailable("provider is offline".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+                ControlErrorCode::Unavailable,
+                "unavailable: provider is offline",
             ),
             (
                 ControlError::Unimplemented("wait"),

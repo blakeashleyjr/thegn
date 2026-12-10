@@ -51,10 +51,23 @@ pub struct SystemInfo {
 impl SystemInfo {
     pub fn collect() -> Self {
         SystemInfo {
-            hostname: System::host_name(),
-            kernel: System::kernel_version(),
-            os_name: System::name(),
-            os_version: System::os_version(),
+            hostname: optional_system_info("hostname", System::host_name()),
+            kernel: optional_system_info("kernel version", System::kernel_version()),
+            os_name: optional_system_info("OS name", System::name()),
+            os_version: optional_system_info("OS version", System::os_version()),
+        }
+    }
+}
+
+fn optional_system_info<T, E: std::fmt::Display>(
+    field: &'static str,
+    result: Result<T, E>,
+) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            tracing::debug!(field, %error, "system information unavailable");
+            None
         }
     }
 }
@@ -208,18 +221,20 @@ impl StatsSampler {
     /// `disk` masthead widget (the worktrees dir).
     pub fn new(disk_path: std::path::PathBuf) -> Self {
         // Only the subsystems we read; processes are deliberately excluded.
-        let sys = System::new_with_specifics(refresh_kind_for_platform(cfg!(target_os = "linux")));
+        let sys = System::new_with_specifics(refresh_kind_for_platform(cfg!(target_os = "linux")))
+            .expect("initialize sysinfo stats sampler");
         let now = Instant::now();
         StatsSampler {
             sys,
             #[cfg(not(target_os = "linux"))]
-            nets: Networks::new_with_refreshed_list(),
+            nets: Networks::new_with_refreshed_list().expect("initialize sysinfo network sampler"),
             #[cfg(not(target_os = "linux"))]
-            disks: Disks::new_with_refreshed_list(),
+            disks: Disks::new_with_refreshed_list().expect("initialize sysinfo disk sampler"),
             #[cfg(target_os = "linux")]
             disk_aggregate: crate::disk_aggregate::DiskAggregate::new(),
             #[cfg(not(target_os = "linux"))]
-            comps: Components::new_with_refreshed_list(),
+            comps: Components::new_with_refreshed_list()
+                .expect("initialize sysinfo component sampler"),
             gpu: GpuMonitor::new(),
             thermal: ThermalProbe::probe(),
             #[cfg(target_os = "linux")]
@@ -351,12 +366,7 @@ impl StatsSampler {
             self.sys.refresh_cpu_usage();
             if self.cpu_primed {
                 snap.cpu_pct = Some(pct_u8(self.sys.global_cpu_usage()));
-                snap.cpu_cores = self
-                    .sys
-                    .cpus()
-                    .iter()
-                    .map(|c| pct_u8(c.cpu_usage()))
-                    .collect();
+                snap.cpu_cores = self.sys.cpus().iter().map(|c| pct_u8(c.usage())).collect();
             } else {
                 self.cpu_primed = true;
             }
@@ -424,12 +434,13 @@ impl StatsSampler {
             {
                 self.nets.refresh(false);
                 Some(crate::net_kind::aggregate(
-                    self.nets.iter().map(|(name, data)| {
-                        (
-                            name.as_str(),
+                    // sysinfo 0.40 names interfaces with `OsString`; a non-UTF-8 name is skipped.
+                    self.nets.iter().filter_map(|(name, data)| {
+                        Some((
+                            name.to_str()?,
                             (data.received() as f64 / dt_net) as u64,
                             (data.transmitted() as f64 / dt_net) as u64,
-                        )
+                        ))
                     }),
                     &self.net_classes,
                     &self.net_up,
@@ -563,10 +574,11 @@ impl StatsSampler {
         // --- Load average + uptime (every tick; cheap) ---
         #[cfg(unix)]
         {
-            let la = System::load_average();
-            snap.load_avg = Some((la.one as f32, la.five as f32, la.fifteen as f32));
+            if let Ok(la) = System::load_average() {
+                snap.load_avg = Some((la.one as f32, la.five as f32, la.fifteen as f32));
+            }
         }
-        snap.uptime_secs = Some(System::uptime());
+        snap.uptime_secs = optional_system_info("uptime", System::uptime());
 
         // --- Per-process footprint (thegn + the pane daemon) ---
         // Only the specific PIDs are refreshed — sysinfo's cheap targeted path,
@@ -905,7 +917,11 @@ mod tests {
             &mut scratch,
             me,
             Some(Pid::from_u32(7)),
-            &[spec(7, "daemon-alias"), spec(42, "self-alias"), spec(9, "worker")],
+            &[
+                spec(7, "daemon-alias"),
+                spec(42, "self-alias"),
+                spec(9, "worker"),
+            ],
         );
         let capacity = scratch.capacity();
         assert_eq!(scratch, [Pid::from_u32(7), Pid::from_u32(9), me]);
@@ -917,9 +933,9 @@ mod tests {
 
     #[test]
     fn reaped_tracked_process_is_pruned_and_its_proc_fd_is_released() {
-        // This exercises sysinfo's Linux /proc handle cache. Other platforms
-        // have no /proc fd links to inspect, and the targeted refresh behavior
-        // is already covered by the platform-independent sampler tests.
+        // Sysinfo 0.40 reads process metadata without retaining per-process
+        // `/proc/<pid>/stat` descriptors. Other platforms have no `/proc` fd
+        // links to inspect, and targeted refresh is covered by portable tests.
         if !cfg!(target_os = "linux") {
             return;
         }
@@ -969,9 +985,9 @@ mod tests {
             "the live child should appear in the rollup"
         );
         assert!(process_was_cached, "sysinfo should track the live child");
-        assert!(
-            cached_fd_count > 0,
-            "sysinfo should cache the child's stat fd"
+        assert_eq!(
+            cached_fd_count, 0,
+            "sysinfo must not retain the child's /proc stat fd"
         );
         assert!(
             !after

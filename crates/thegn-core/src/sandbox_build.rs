@@ -39,8 +39,8 @@ pub struct SandboxBuild {
 pub fn dockerfile_sha256(path: &Path) -> io::Result<String> {
     let mut file = crate::fsperm::open_regular_file_nofollow(path)?;
     let mut hasher = Sha256::new();
-    io::copy(&mut file, &mut hasher)?;
-    Ok(format!("{:x}", hasher.finalize()))
+    hash_reader(&mut file, &mut hasher)?;
+    Ok(crate::util::hex_lower(hasher.finalize()))
 }
 
 /// Maximum build-context entries visited when computing an image tag.
@@ -176,7 +176,7 @@ pub(crate) fn context_sha256_bounded(
                     .len();
                 let mut file_hasher = Sha256::new();
                 let mut bounded = (&mut file).take(remaining.saturating_add(1));
-                let read = io::copy(&mut bounded, &mut file_hasher).map_err(|error| {
+                let read = hash_reader(&mut bounded, &mut file_hasher).map_err(|error| {
                     ContextDigestError::Io {
                         path: path.clone(),
                         error,
@@ -192,7 +192,7 @@ pub(crate) fn context_sha256_bounded(
                 state.hasher.update(read.to_be_bytes());
                 hash_field(
                     &mut state.hasher,
-                    format!("{:x}", file_hasher.finalize()).as_bytes(),
+                    crate::util::hex_lower(file_hasher.finalize()).as_bytes(),
                 );
             } else if metadata.file_type().is_symlink() {
                 state.hasher.update(*b"l");
@@ -242,7 +242,7 @@ pub(crate) fn context_sha256_bounded(
         });
     }
     walk(&canonical_root, Path::new(""), 0, &mut state)?;
-    Ok(format!("{:x}", state.hasher.finalize()))
+    Ok(crate::util::hex_lower(state.hasher.finalize()))
 }
 
 /// A stable, local image tag for a build. The versioned SHA-256 covers the
@@ -281,12 +281,28 @@ pub fn content_tag(
         .collect();
     let slug = slug.trim_matches('-');
     let slug = if slug.is_empty() { "img" } else { slug };
-    format!("thegn-dc-{slug}:{digest:x}")
+    format!(
+        "thegn-dc-{slug}:{digest_hex}",
+        digest_hex = crate::util::hex_lower(digest)
+    )
 }
 
 fn hash_field(hasher: &mut Sha256, value: &[u8]) {
     hasher.update((value.len() as u64).to_be_bytes());
     hasher.update(value);
+}
+
+fn hash_reader(reader: &mut impl Read, hasher: &mut Sha256) -> io::Result<u64> {
+    let mut buffer = [0; 8192];
+    let mut total = 0u64;
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(total);
+        }
+        hasher.update(&buffer[..read]);
+        total += read as u64;
+    }
 }
 
 fn hash_optional_field(hasher: &mut Sha256, value: Option<&str>) {
@@ -499,7 +515,7 @@ mod tests {
         std::fs::write(&dockerfile, bytes).unwrap();
         assert_eq!(
             dockerfile_sha256(&dockerfile).unwrap(),
-            format!("{:x}", Sha256::digest(bytes))
+            crate::util::hex_lower(Sha256::digest(bytes))
         );
 
         if !cfg!(unix) {

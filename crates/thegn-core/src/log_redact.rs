@@ -511,6 +511,100 @@ mod tests {
     }
 
     #[test]
+    fn redacts_each_token_format() {
+        for credential in crate::secret_test_corpus::CREDENTIALS {
+            let input = match credential.name {
+                "jwt" => format!("Authorization: Bearer {}", credential.value),
+                "ssh" => credential.value.to_string(),
+                _ => format!("{}={}", credential.key, credential.value),
+            };
+            let output = if credential.name == "ssh" {
+                redact_text(&input)
+            } else {
+                redact_text_line(&input)
+            };
+            assert!(
+                !output.contains(credential.value),
+                "leaked {}: {output}",
+                credential.name
+            );
+            assert!(
+                output.contains(REDACTED),
+                "{} was not masked: {output}",
+                credential.name
+            );
+            match credential.name {
+                "jwt" => assert!(
+                    output.contains(&format!("Authorization: Bearer {REDACTED}")),
+                    "{output}"
+                ),
+                "ssh" => assert!(
+                    !output.contains("FAKE_SSH_PRIVATE_KEY_MATERIAL"),
+                    "{output}"
+                ),
+                _ => assert!(
+                    output.contains(&format!("{}={REDACTED}", credential.key)),
+                    "{output}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn leaves_lookalikes() {
+        let input = concat!(
+            "PATH=/usr/bin ",
+            "AWS_ACCESS_KEY_ID=AKIAFAKEEXAMPLE ",
+            "GITHUB_REPOSITORY=example/project ",
+            "GITHUB_LABEL=ghp_FAKE0123456789abcdef0123456789abcdef ",
+            "VERCEL_PROJECT=vcp_FAKE0123456789abcdef0123456789 ",
+            "MODEL_ID=sk-proj-FAKE0123456789abcdef ",
+            "PUBLIC_NOTE=eyJhbGciOiJub25lIn0.eyJzdWIiOiJmYWtlIn0.FAKE_SIGNATURE ",
+            "SSH_PUBLIC_BLOB=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFAKEPUBLICKEY build-host-1 ",
+            "OPENAI_MODEL=gpt-test ",
+            "VERCEL_PROJECT=demo"
+        );
+        assert_eq!(redact_text_line(input), input);
+    }
+
+    #[test]
+    fn redaction_idempotent() {
+        let mut input = String::new();
+        for credential in crate::secret_test_corpus::CREDENTIALS {
+            match credential.name {
+                "jwt" => input.push_str(&format!("Authorization: Bearer {}\n", credential.value)),
+                "ssh" => input.push_str(&format!("{}\n", credential.value)),
+                _ => input.push_str(&format!("{}={}\n", credential.key, credential.value)),
+            }
+        }
+        let once = redact_text(&input);
+        for credential in crate::secret_test_corpus::CREDENTIALS {
+            assert!(!once.contains(credential.value), "{}", credential.name);
+            match credential.name {
+                "jwt" => assert!(
+                    once.contains(&format!("Authorization: Bearer {REDACTED}")),
+                    "{}",
+                    credential.name
+                ),
+                "ssh" => {
+                    assert!(once.contains(REDACTED), "{}", credential.name);
+                    assert!(
+                        !once.contains("FAKE_SSH_PRIVATE_KEY_MATERIAL"),
+                        "{}",
+                        credential.name
+                    );
+                }
+                _ => assert!(
+                    once.contains(&format!("{}={REDACTED}", credential.key)),
+                    "{}",
+                    credential.name
+                ),
+            }
+        }
+        assert_eq!(redact_text(&once), once);
+    }
+
+    #[test]
     fn command_summary_is_base_name_and_count() {
         let argv = vec![
             "/usr/local/bin/mytool".to_string(),

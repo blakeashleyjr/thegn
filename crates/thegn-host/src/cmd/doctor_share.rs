@@ -98,8 +98,11 @@ mod tests {
 
     #[test]
     fn share_errors_do_not_echo_internal_details() {
-        let output = lines(&[], &["SQL /home/foreign-user/state.db SENTINEL_TOKEN".into()])
-            .join("\n");
+        let output = lines(
+            &[],
+            &["SQL /home/foreign-user/state.db SENTINEL_TOKEN".into()],
+        )
+        .join("\n");
         assert!(output.contains("retry `thegn doctor`"));
         assert!(!output.contains("SQL"));
         assert!(!output.contains("foreign-user"));

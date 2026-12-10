@@ -57,7 +57,7 @@ like a failed refresh.
 Both Codex and Claude Code locate their _entire_ credential home from a single
 environment variable — `CODEX_HOME` and `CLAUDE_CONFIG_DIR`. That is how one
 machine comes to hold many logins side by side: thegn's own
-[account switcher](configuration.md) works by pointing those variables at
+[[configuration|account switcher]] works by pointing those variables at
 different directories, and Claude Code's profile convention parks them under
 `~/.claude-profiles/`. Two accounts that resolve to the same credential
 directory are refused rather than treated as separate logins. This includes
@@ -255,7 +255,7 @@ and month to date, split per backend/model. Costs the proxy computed from its
 price table are estimates, and the popup says so; a request with usage but no
 known price is not counted and the popup notes how many. With the model proxy
 disabled, or nothing recorded, there is no AI spend and the meter shows VM burn
-only. See [bars](bars.md).
+only. See [[bars]].
 
 ## MCP tools
 
@@ -293,15 +293,15 @@ scope is granted. `worktrees_create`, `merge_add`, and `merge_drain` require
 `git`; a server's configured scope ceiling and the `--scopes` argument both
 apply, so a caller cannot grant itself more authority by changing a tool call.
 
-| Tool                        | Scope  | What it does                                      |
-| --------------------------- | ------ | ------------------------------------------------- |
-| `worktrees_list`            | `read`  | List registered worktrees                         |
-| `worktrees_sandbox_profile` | `read`  | Read a worktree's pinned sandbox profile           |
-| `worktrees_open`            | `write` | Queue a focus request for a workspace              |
-| `worktrees_create`          | `git`   | Create a worktree through the daemon               |
-| `merge_list`                | `read`  | List the merge queue for a worktree's repository   |
-| `merge_add`                 | `git`   | Enqueue a worktree's branch                        |
-| `merge_drain`               | `git`   | Start the merge-queue drain for a repository       |
+| Tool                        | Scope   | What it does                                     |
+| --------------------------- | ------- | ------------------------------------------------ |
+| `worktrees_list`            | `read`  | List registered worktrees                        |
+| `worktrees_sandbox_profile` | `read`  | Read a worktree's pinned sandbox profile         |
+| `worktrees_open`            | `write` | Queue a focus request for a workspace            |
+| `worktrees_create`          | `git`   | Create a worktree through the daemon             |
+| `merge_list`                | `read`  | List the merge queue for a worktree's repository |
+| `merge_add`                 | `git`   | Enqueue a worktree's branch                      |
+| `merge_drain`               | `git`   | Start the merge-queue drain for a repository     |
 
 ### The overview reply
 
@@ -425,7 +425,7 @@ A Lead token is confined whatever its scopes. In short:
   notifications, approvals requests, its own rules and reading the merge queue
   work as their scopes say.
 
-The full list is in [sandboxing](sandboxing.md#what-the-lead-may-ask-the-daemon-to-do).
+The full list is in [[sandboxing]].
 
 To debug the wiring, `thegn mcp wire --lead` writes `mcp.json` and prints its
 path without starting anything. Because it mints a new token, a Lead that is

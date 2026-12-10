@@ -475,11 +475,7 @@ mod tests {
         let error = thegn_svc::inbox::InboxError::Api(
             "SQL /home/foreign-user/state.db SENTINEL_TOKEN".into(),
         );
-        let (output, ok) = render_test(
-            "imap",
-            &Err(error),
-            true,
-        );
+        let (output, ok) = render_test("imap", &Err(error), true);
         assert!(!ok);
         let Output::Json(value) = output else {
             panic!("expected JSON output");

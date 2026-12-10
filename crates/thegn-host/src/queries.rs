@@ -598,8 +598,7 @@ mod tests {
         assert!(a.feed(b"5n", (4, 9), (24, 80), COLORS).is_empty());
         assert_eq!(a.feed(b"\x1b[5n", (4, 9), (24, 80), COLORS), b"\x1b[0n");
         assert!(
-            b.feed(b"5n", (0, 0), (24, 80), COLORS)
-                .is_empty(),
+            b.feed(b"5n", (0, 0), (24, 80), COLORS).is_empty(),
             "pane b cannot complete pane a's partial CSI"
         );
     }
@@ -629,6 +628,34 @@ mod tests {
             assert!(
                 parser.feed(input, (4, 9), (24, 80), COLORS).is_empty(),
                 "unexpected PTY reply for {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hostile_pane_output_corpus_is_filtered_and_bounded() {
+        let mut clipboard = super::clipboard::Clipboard::default();
+        clipboard.feed(b"\x1b]52;c;U0VDUkVU\x07", false);
+        assert!(
+            !clipboard.has_pending(),
+            "pane writes are denied by default"
+        );
+
+        let colors = PaneColors {
+            fg: (237, 240, 248),
+            bg: (11, 14, 22),
+        };
+        let mut queries = QueryParser::default();
+        for hostile in [
+            b"\x1bP$qm\x1b\\".as_slice(),
+            b"\x1b[?6n".as_slice(),
+            b"\x1b[?c".as_slice(),
+            b"\x1b]8;;javascript:alert(1)\x07".as_slice(),
+            b"\x1b]8;;file:///etc/passwd\x07".as_slice(),
+        ] {
+            assert!(
+                queries.feed(hostile, (4, 9), (24, 80), colors).is_empty(),
+                "hostile sequence must not generate PTY input: {hostile:?}"
             );
         }
     }

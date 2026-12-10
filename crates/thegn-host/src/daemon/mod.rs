@@ -1683,8 +1683,16 @@ async fn run(
         );
     }
     if let Some(parent) = sock.parent() {
-        thegn_svc::ipc::prepare_control_directory(parent, cfg.serve.local_admin)
-            .with_context(|| format!("harden control directory {}", parent.display()))?;
+        thegn_svc::ipc::prepare_control_directory(parent, cfg.serve.local_admin).map_err(
+            |error| {
+                if let Some(refusal) = control_socket_parent_refusal(parent) {
+                    refusal
+                } else {
+                    anyhow::Error::new(error)
+                        .context(format!("harden control directory {}", parent.display()))
+                }
+            },
+        )?;
     }
     // Pre-check the `sun_path` bound. The compositor degrades to in-process
     // panes on this (see `handlers::startup::daemon_active`), but a DIRECT
@@ -1809,7 +1817,7 @@ async fn run(
         shared_layouts: Arc::new(std::sync::Mutex::new(HashMap::new())),
         layout_owners: Arc::new(std::sync::Mutex::new(HashMap::new())),
         actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
-            shutdown_serial: tokio::sync::Mutex::new(()),
+        shutdown_serial: tokio::sync::Mutex::new(()),
         accepting: std::sync::atomic::AtomicBool::new(true),
         tombs: Arc::new(tokio::sync::Mutex::new(
             thegn_core::graveyard::Graveyard::new(
@@ -1932,6 +1940,7 @@ async fn run(
             tonic::service::Routes::new(thegn_svc::control::grpc::ControlServer::new(local_grpc))
                 .into_axum_router(),
         );
+    let app = thegn_svc::control::http::normalize_assembled_router(app);
 
     // Serve mode: one policy-controlled TCP listener for HTTP/WS/SSE + gRPC,
     // with bearer tokens REQUIRED (never local_admin on TCP). Native transport
@@ -1991,6 +2000,7 @@ async fn run(
                 .into_axum_router(),
         );
         let tcp_app = with_browser_bundle(tcp_app, browser_bundle_dir);
+        let tcp_app = thegn_svc::control::http::normalize_assembled_router(tcp_app);
         #[cfg(feature = "iroh")]
         if opts.iroh_direct {
             let endpoint = thegn_svc::control::iroh::bind_direct(direct_control_secret()?).await?;
@@ -2124,6 +2134,17 @@ async fn run(
     // pipe-name seed (no fs entry), so this is a harmless no-op failure.
     let _ = std::fs::remove_file(&sock); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     result.context("daemon serve")
+}
+
+fn control_socket_parent_refusal(parent: &std::path::Path) -> Option<anyhow::Error> {
+    let is_symlink = std::fs::symlink_metadata(parent)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false);
+    is_symlink.then(|| {
+        crate::public_refusal(
+            "control socket parent must not be a symlink; move [daemon] socket into a private directory",
+        )
+    })
 }
 
 fn pid_alive(pid: i64) -> bool {
@@ -2381,13 +2402,92 @@ fn daemon_busy(sessions: usize, schedule_or_producer_armed: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn assembled_router_normalizes_fallback_and_serves_browser_assets() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt as _;
+
+        let bundle = tempfile::tempdir().unwrap();
+        std::fs::write(bundle.path().join("index.html"), "browser bundle").unwrap();
+        let app = axum::Router::new().merge(tonic::service::Routes::default().into_axum_router());
+        let app = super::with_browser_bundle(app, Some(bundle.path().to_path_buf()));
+        let app = thegn_svc::control::http::normalize_assembled_router(app);
+
+        let asset = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(asset.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(asset.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), b"browser bundle");
+
+        let unknown = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/not-a-route")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+        let bytes = axum::body::to_bytes(unknown.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let error: thegn_svc::control::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error.code, thegn_svc::control::ControlErrorCode::NotFound);
+
+        let grpc = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/unimplemented")
+                    .header("content-type", "application/grpc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(grpc.status(), StatusCode::OK);
+        assert!(
+            grpc.headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("application/grpc"))
+        );
+    }
+
     #[test]
     fn daemon_runtime_uses_the_configured_async_worker_floor() {
         let runtime = super::daemon_runtime().expect("build daemon runtime");
-        assert_eq!(runtime.metrics().num_workers(), super::DAEMON_RUNTIME_WORKERS);
+        assert_eq!(
+            runtime.metrics().num_workers(),
+            super::DAEMON_RUNTIME_WORKERS
+        );
     }
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_parent_symlink_refusal_uses_filesystem_type_not_error_text() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        let link = temp.path().join("parent");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let actual = control_socket_parent_refusal(&link).expect("symlink parent refusal");
+        assert!(crate::user_error_message(&actual).contains("must not be a symlink"));
+
+        let unrelated = temp.path().join("must not be a symlink");
+        std::fs::create_dir(&unrelated).unwrap();
+        assert!(control_socket_parent_refusal(&unrelated).is_none());
+    }
 
     #[cfg(unix)]
     #[test]

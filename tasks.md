@@ -957,13 +957,13 @@ via **R 693**), reconciled against proxy-measured spend._
 - [x] 298. Spend history + export _(audit rows incl. duration/TTFB; `thegn proxy stats --json`)_
 - [x] 299. Cost dashboards/charts _(TUI proxy dashboard `Ctrl Alt l` + `/stats` endpoint + CLI: spend, tokens/sec, p50/p95, per-backend/route/scope)_
 - [x] 300. Quota refresh tracking/forecast _(**live on main**, not excised — this
-       one never depended on the proxy: it reads each harness's own credential homes.
-       Per-account windows for every configured Claude/Codex login (auto-discovered
-       from `[usage] profile_roots` + `[[usage.accounts]]`), a statusbar gauge, `Alt u`
-       overlay, System ▸ Usage panel section, `[usage.alerts]` warn/crit thresholds
-       with hysteresis, SQLite history → trend sparkline + exhaustion forecast, and a
-       host-wide transcript token rollup. `thegn_core::usage`/`usage_alert`/
-       `usage_tokens`, `thegn_svc::usage`, `docs/help/ai-usage.md`)_
+      one never depended on the proxy: it reads each harness's own credential homes.
+      Per-account windows for every configured Claude/Codex login (auto-discovered
+      from `[usage] profile_roots` + `[[usage.accounts]]`), a statusbar gauge, `Alt u`
+      overlay, System ▸ Usage panel section, `[usage.alerts]` warn/crit thresholds
+      with hysteresis, SQLite history → trend sparkline + exhaustion forecast, and a
+      host-wide transcript token rollup. `thegn_core::usage`/`usage_alert`/
+      `usage_tokens`, `thegn_svc::usage`, `docs/help/ai-usage.md`)_
 
 ### W. Token reduction (rtk)
 
@@ -1267,16 +1267,16 @@ brokered creds and no open ports. This is what lets AR 541–543 reach any harne
 - [ ] 480. Workspace presets — comms/dev/personal
 - [ ] 540. Comms as a subprofile-aware subsystem — per-subprofile accounts/storage/creds (first consumer of H. 536–538; design `docs/superpowers/specs/2026-06-11-profiles-subprofiles-design.md`)
 - [x] 760. Weather in the date/time surfaces (THE-46) — optional `[weather]`, off by
-       default: `core::weather` (pure decode/units/staleness/glyph classes),
-       `svc::weather` seam (`wttr_in` keyless; `open_meteo`/`openweathermap`
-       reserved), `weather` masthead widget + calendar-popup block, last-good
-       snapshot cached in `ui_state` _(openspec `add-weather-widget`)_
+      default: `core::weather` (pure decode/units/staleness/glyph classes),
+      `svc::weather` seam (`wttr_in` keyless; `open_meteo`/`openweathermap`
+      reserved), `weather` masthead widget + calendar-popup block, last-good
+      snapshot cached in `ui_state` _(openspec `add-weather-widget`)_
 
 ### AN. Audit / logging / replay
 
 - [~] 481. Central event log (all sources)
 - [x] 482. Per-task replay — time-travel recording + scrub/search overlay (`Alt+r`) +
-       vim registers + replay-subsumed screen swap (`openspec/specs/time-travel`)
+      vim registers + replay-subsumed screen swap (`openspec/specs/time-travel`)
 - [x] 483. Session recording _(daemon-side `sessions.record` asciicast tee — survives detach, 0600, size-capped; + per-pane replay-ring `.cast` export; add-multiplexer-parity)_
 - [ ] 484. Exportable audit trail
 - [ ] 485. Searchable history
@@ -1405,7 +1405,7 @@ context — don't fight it)._
 - [ ] 574. Secret detection in prompts — block an API key/credential from being sent to a model `[AJ]` _(extends AJ 442)_
 - [ ] 575. PII/redaction on egress — scrub before prompts leave the box `[AJ]` _(extends AJ 442)_
 - [ ] 576. Per-policy content filtering — optional, off by default `[AJ]`
-       _(loop/runaway detection + kill-switch already S 251 / V 296 — now enforced at the one chokepoint all traffic crosses)_
+      _(loop/runaway detection + kill-switch already S 251 / V 296 — now enforced at the one chokepoint all traffic crosses)_
 
 **Observability, cost & eval:**
 
@@ -1581,7 +1581,7 @@ failure, no LLM. Folds in Z 332 and L 158. Validated on GitHub + GitLab first._
 - [ ] 713. Woodpecker provider — Woodpecker API (Drone fork); restart (Phase D)
 - [ ] 714. Jenkins provider — Jenkins JSON API + crumb, per-instance URL / basic-auth or token; build with params (Phase D)
 - [ ] 715. Argo provider — Argo Workflows (k8s / `argo` CLI) + Argo CD (`argocd` API); submit/resubmit/sync; k8s-context dependent (Phase D)
-       _(712–715: the `[ci] provider` kinds are `reserved` in `config_enum!` until implemented — strict validate rejects them, doctor lists them, and the dead `[ci.<kind>]` sub-tables were removed; implementing one = drop the `reserved` marker + a `client_for_system` arm.)_
+      _(712–715: the `[ci] provider` kinds are `reserved` in `config_enum!` until implemented — strict validate rejects them, doctor lists them, and the dead `[ci.<kind>]` sub-tables were removed; implementing one = drop the `reserved` marker + a `client_for_system` arm.)_
 - [ ] 716. Local `act` runner — run `.github/workflows` locally via `act`; stream logs into the run view (Phase E)
 - [ ] 717. Repo-health / CI-config detection — which CI files a worktree has, recent pass-rate, currently-running count; surfaced in the CI view header (Phase E)
 

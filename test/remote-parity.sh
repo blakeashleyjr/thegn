@@ -131,9 +131,32 @@ provider_session_prefix() {
   esac
 }
 
+ssh_prefix_from_config() {
+  SSH_CONFIG_JSON="$1" python3 -I -c '
+import json, os, sys
+config = json.loads(os.environ["SSH_CONFIG_JSON"])
+ssh = config.get("ssh") or {}
+host = (ssh.get("host") or config.get("host") or "").strip()
+if not host:
+    raise SystemExit("SSH environment has no configured host")
+args = ["ssh", "-tt", "-p", str(ssh.get("port") or 22)]
+for key, flag in (("ssh_config", "-F"), ("jump_host", "-J"), ("identity", "-i")):
+    value = (ssh.get(key) or "").strip()
+    if value:
+        args.extend((flag, value))
+if ssh.get("forward_agent"):
+    args.append("-A")
+args.extend(ssh.get("extra_args") or [])
+args.append(host)
+for arg in args:
+    sys.stdout.buffer.write(arg.encode() + b"\0")
+'
+}
+
 self_test_run() {
-  local test_tmp daemon_pid="" local_session="" remote_session="" status
+  local test_tmp daemon_pid="" local_session="" remote_session="" status TMP
   test_tmp="$(mktemp -d)"
+  TMP="$test_tmp"
   export XDG_STATE_HOME="$test_tmp/state" THEGN_DIR="$test_tmp/thegn"
   unset THEGN_CONFIG_DIR THEGN_CONTROL_ADDR THEGN_CONTROL_TOKEN
   mkdir -p "$XDG_STATE_HOME" "$THEGN_DIR" "$test_tmp/repo"
@@ -141,7 +164,7 @@ self_test_run() {
   local fake_ssh="$test_tmp/fake-ssh"
   cat >"$fake_ssh" <<'FAKE_SSH'
 #!/usr/bin/env bash
-printf '%s\n' "$*" >>"$RP_SSH_ARGS_LOG"
+printf '<%s>\n' "$@" >>"$RP_SSH_ARGS_LOG"
 for arg in "$@"; do
   command_line="$arg"
 done
@@ -151,7 +174,8 @@ FAKE_SSH
   export RP_SSH_ARGS_LOG="$test_tmp/ssh-args.log"
   : >"$RP_SSH_ARGS_LOG"
   provider=ssh
-  SSH_PREFIX=("$fake_ssh" -tt -p 22 fake-target)
+  mapfile -d '' -t SSH_PREFIX < <(ssh_prefix_from_config '{"ssh":{"host":"fake-target","port":2244,"ssh_config":"/tmp/ssh.conf","jump_host":"jump.example","identity":"/tmp/id","forward_agent":true,"extra_args":["-o","BatchMode=yes"]}}')
+  SSH_PREFIX[0]="$fake_ssh"
   provider_session_prefix ""
   ssh_output="$("${PROVIDER_PREFIX[@]}" /bin/sh -c 'printf ssh-bridge-self-test')"
   [ "$ssh_output" = "ssh-bridge-self-test" ] || {
@@ -159,13 +183,52 @@ FAKE_SSH
     rm -rf "$test_tmp"
     exit 1
   }
-  if ! grep -Fq -- "-tt -p 22 fake-target" "$RP_SSH_ARGS_LOG" ||
-    ! grep -Fq -- "ssh-bridge-self-test" "$RP_SSH_ARGS_LOG"; then
-    echo "self-test: fake SSH bridge did not receive target and command" >&2
+  if ! grep -Fxq -- '<-tt>' "$RP_SSH_ARGS_LOG" ||
+    ! grep -Fxq -- '<-p>' "$RP_SSH_ARGS_LOG" ||
+    ! grep -Fxq -- '<2244>' "$RP_SSH_ARGS_LOG" ||
+    ! grep -Fxq -- '<-F>' "$RP_SSH_ARGS_LOG" ||
+    ! grep -Fxq -- '</tmp/ssh.conf>' "$RP_SSH_ARGS_LOG" ||
+    ! grep -Fxq -- '<-J>' "$RP_SSH_ARGS_LOG" ||
+    ! grep -Fxq -- '<jump.example>' "$RP_SSH_ARGS_LOG" ||
+    ! grep -Fxq -- '<-i>' "$RP_SSH_ARGS_LOG" ||
+    ! grep -Fxq -- '</tmp/id>' "$RP_SSH_ARGS_LOG" ||
+    ! grep -Fxq -- '<-A>' "$RP_SSH_ARGS_LOG" ||
+    ! grep -Fxq -- '<BatchMode=yes>' "$RP_SSH_ARGS_LOG" ||
+    ! grep -Fxq -- '<fake-target>' "$RP_SSH_ARGS_LOG" ||
+    ! grep -Fxq -- '<printf ssh-bridge-self-test>' "$RP_SSH_ARGS_LOG"; then
+    echo "self-test: configured SSH bridge argv did not reach the stub" >&2
     rm -rf "$test_tmp"
     exit 1
   fi
+
+  fake_thegn="$test_tmp/fake-thegn"
+  cat >"$fake_thegn" <<'FAKE_THEGN'
+#!/usr/bin/env bash
+printf '<%s>\n' "$@" >>"$RP_SPRITES_ARGS_LOG"
+shift 2
+[ "${1:-}" = -- ] && shift
+exec "$@"
+FAKE_THEGN
+  chmod +x "$fake_thegn"
+  export RP_SPRITES_ARGS_LOG="$test_tmp/sprites-args.log"
+  : >"$RP_SPRITES_ARGS_LOG"
   provider=sprites
+  original_thegn_bin="$THEGN_BIN"
+  THEGN_BIN="$fake_thegn"
+  provider_session_prefix "self-sprite"
+  sprites_output="$("${PROVIDER_PREFIX[@]}" /bin/sh -c 'printf sprites-bridge-self-test')"
+  THEGN_BIN="$original_thegn_bin"
+  if [ "$sprites_output" != sprites-bridge-self-test ] ||
+    ! grep -Fxq -- '<sprite-exec>' "$RP_SPRITES_ARGS_LOG" ||
+    ! grep -Fxq -- '<self-sprite>' "$RP_SPRITES_ARGS_LOG" ||
+    ! grep -Fxq -- '<-->' "$RP_SPRITES_ARGS_LOG" ||
+    ! grep -Fxq -- '</bin/sh>' "$RP_SPRITES_ARGS_LOG" ||
+    ! grep -Fxq -- '<-c>' "$RP_SPRITES_ARGS_LOG" ||
+    ! grep -Fxq -- '<printf sprites-bridge-self-test>' "$RP_SPRITES_ARGS_LOG"; then
+    echo "self-test: Sprites bridge did not pass the ledger id and session command to the stub" >&2
+    rm -rf "$test_tmp"
+    exit 1
+  fi
 
   self_test_cleanup() {
     local rc="${1:-$?}"
@@ -212,9 +275,21 @@ print(json.dumps({"argv":json.loads(os.environ["SELF_ARGV_JSON"]),"cwd":os.envir
   # shellcheck disable=SC2016 # literal: the session shell expands $HOME, not this script
   export RP_THEGN_BIN="$THEGN_BIN" RP_LOCAL_SESSION="$local_session" RP_REMOTE_SESSION="$remote_session" RP_REPO="$test_tmp/repo" RP_TMP="$test_tmp" RP_PROVIDER="self-test" RP_SAMPLES="$samples" RP_KEEP_GOING=1 RP_IDLE_PROBE=0 RP_LOCAL_OPEN_MS=0 RP_REMOTE_OPEN_MS=0 RP_PROVIDER_QUIRK="" RP_LOCAL_ARGV_JSON="$self_argv_json" RP_REMOTE_ARGV_JSON="$self_argv_json" RP_REMOTE_WORKDIR_EXPR='$HOME/workspace' RP_ENV_NAME="self-test"
   set +e
-  python3 -I test/remote_parity.py
+  python3 -I test/remote_parity.py >"$test_tmp/parity.out" 2>&1
   status=$?
   set -e
+  cat "$test_tmp/parity.out"
+  if [ "$status" -ne 0 ] ||
+    ! grep -Fq "RUN SUMMARY" "$test_tmp/parity.out" ||
+    ! grep -Fxq "FAILED CASES: none" "$test_tmp/parity.out"; then
+    echo "self-test: passing parity fixture did not report FAILED CASES: none with exit 0" >&2
+    status=1
+  fi
+  if ! python3 -I test/remote_parity.py --self-test >"$test_tmp/parity-driver-selftest.out" 2>&1; then
+    cat "$test_tmp/parity-driver-selftest.out" >&2
+    echo "self-test: parity driver failure fixture did not preserve its summary and exit code" >&2
+    status=1
+  fi
   self_test_cleanup "$status"
 }
 
@@ -349,25 +424,7 @@ ssh)
   }
   while IFS= read -r -d '' ssh_arg; do
     SSH_PREFIX+=("$ssh_arg")
-  done < <(SSH_CONFIG_JSON="$ssh_config_json" python3 -I -c '
-import json, os, sys
-config = json.loads(os.environ["SSH_CONFIG_JSON"])
-ssh = config.get("ssh") or {}
-host = (ssh.get("host") or config.get("host") or "").strip()
-if not host:
-    raise SystemExit("SSH environment has no configured host")
-args = ["ssh", "-tt", "-p", str(ssh.get("port") or 22)]
-for key, flag in (("ssh_config", "-F"), ("jump_host", "-J"), ("identity", "-i")):
-    value = (ssh.get(key) or "").strip()
-    if value:
-        args.extend((flag, value))
-if ssh.get("forward_agent"):
-    args.append("-A")
-args.extend(ssh.get("extra_args") or [])
-args.append(host)
-for arg in args:
-    sys.stdout.buffer.write(arg.encode() + b"\0")
-') || {
+  done < <(ssh_prefix_from_config "$ssh_config_json") || {
     echo "remote-parity: invalid SSH environment config for $env_name" >&2
     exit 2
   }

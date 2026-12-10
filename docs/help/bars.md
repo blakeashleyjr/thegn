@@ -73,7 +73,7 @@ a `WEATHER` block carries the full reading. A reading past
 `[weather] stale_after_secs` dims rather than colouring — staleness is a
 caveat, not an alert — and past `hard_expiry_secs` the widget disappears
 entirely rather than show yesterday's sky. See
-[the calendar page](calendar.md) for the popup block.
+[[calendar|the calendar page]] for the popup block.
 
 The `fleet` widget shows the estimated hourly burn of your provider VMs
 (`$0.46/h`), from the same read as `thegn fleet list`: every API-provider
@@ -104,7 +104,7 @@ precedence over usage pricing.
 
 The meter is one combined burn: provider VMs plus **metered AI spend**, the
 pay-per-token cost the model proxy recorded over the trailing hour (see
-[AI account usage](ai-usage.md)). Subscription plans are not counted; they stay
+[[ai-usage|AI account usage]]). Subscription plans are not counted; they stay
 in the usage gauge. The hide-at-zero rule applies to the total. The popup adds
 a **metered AI** block with the AI burn, today (UTC), month to date, and a row
 per backend/model; it says when a cost is estimated from the price table or a
@@ -372,5 +372,5 @@ red past `crit_percent`. Unlike the badges above it is not silent when healthy: 
 reports a level, not an exception. Activating it — or `Alt-u`, the `open-usage`
 action — opens the per-account overlay.
 
-See [AI account usage](ai-usage.md) for tracking several accounts, where the
+See [[ai-usage|AI account usage]] for tracking several accounts, where the
 numbers come from, and the `[usage.alerts]` warning thresholds.

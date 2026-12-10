@@ -148,11 +148,12 @@ fn run(cwd: &Path, group_paths: &[PathBuf], start: Instant) -> (bool, usize) {
     // off-loop: inside the startup-heal thread — see clippy.toml
     let mut common_dir = thegn_core::util::git_cmd(cwd);
     common_dir.args(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-    if let Some(common_parent) = crate::bounded_git_probe::capture(common_dir, None, "startup common-dir probe")
-        .ok()
-        .and_then(|stdout| String::from_utf8(stdout).ok())
-        .map(|s| PathBuf::from(s.trim()))
-        .and_then(|p| p.parent().map(Path::to_path_buf))
+    if let Some(common_parent) =
+        crate::bounded_git_probe::capture(common_dir, None, "startup common-dir probe")
+            .ok()
+            .and_then(|stdout| String::from_utf8(stdout).ok())
+            .map(|s| PathBuf::from(s.trim()))
+            .and_then(|p| p.parent().map(Path::to_path_buf))
     {
         roots += 1;
         healed |= thegn_core::util::heal_main_checkout_worktree(&common_parent);

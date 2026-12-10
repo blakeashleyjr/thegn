@@ -432,9 +432,11 @@ mod tests {
             &panes,
         );
 
-        assert!(panes.table[&1]
-            .detach_flag_handle()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed)));
+        assert!(
+            panes.table[&1]
+                .detach_flag_handle()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        );
     }
 
     #[test]

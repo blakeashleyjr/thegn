@@ -31,11 +31,11 @@ pub mod issue;
 pub mod log;
 pub mod lsp;
 pub mod machine0;
+#[cfg(test)]
+mod network_inventory_ratchet_tests;
 mod op_budget;
 #[cfg(test)]
 mod platform_ratchet_tests;
-#[cfg(test)]
-mod network_inventory_ratchet_tests;
 pub mod plugin;
 pub mod projection;
 pub mod provider;

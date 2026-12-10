@@ -601,4 +601,37 @@ mod tests {
         assert_eq!(replaced, vec![0]);
         assert!(posted.into_inner().is_empty());
     }
+
+    #[test]
+    fn agent_launches_refresh_into_the_active_worktrees_complete_tab_strip() {
+        let mut session = session();
+        let mut model = crate::chrome::FrameModel::default();
+        let mut sidebar = crate::run::SidebarState::default();
+        let mut next_id = 100;
+        let mut spawn = fake_spawn(&mut next_id);
+
+        for (label, command) in [
+            ("agent opened", "agent-opened"),
+            ("agent resumed", "agent-resumed"),
+            ("agent forked", "agent-forked"),
+        ] {
+            let mut apply = launch_apply(false, &[command]);
+            apply.label = label.into();
+            let (focus, _) = apply_launch_with(apply, &mut session, &mut spawn, |_, _| {});
+            assert!(focus.is_some());
+            crate::handlers::switch::refresh_tab_model(&mut model, &session, &mut sidebar);
+        }
+
+        assert_eq!(model.worktree, "app/wt");
+        assert_eq!(
+            model.tabs,
+            vec![
+                "1".to_string(),
+                "2".to_string(),
+                "3".to_string(),
+                "4".to_string()
+            ]
+        );
+        assert_eq!(model.active_tab, 3);
+    }
 }

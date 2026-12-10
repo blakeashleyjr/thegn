@@ -449,7 +449,10 @@ mod spec {
             } else {
                 "PR search failed"
             };
-            assert!(lines.iter().any(|line| line.contains(pr_fragment)), "{lines:?}");
+            assert!(
+                lines.iter().any(|line| line.contains(pr_fragment)),
+                "{lines:?}"
+            );
             assert!(
                 lines.iter().any(|line| line.contains("[issues] accounts")),
                 "{lines:?}"

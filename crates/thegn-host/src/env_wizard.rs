@@ -192,6 +192,14 @@ impl EnvWizard {
 
     /// [`EnvWizard::new`] for an explicit release channel.
     fn new_in(cfg: &Config, channel: thegn_core::channel::Channel) -> Self {
+        Self::new_in_with_probe(cfg, channel, spawn_keyring_probe())
+    }
+
+    fn new_in_with_probe(
+        cfg: &Config,
+        channel: thegn_core::channel::Channel,
+        keyring: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    ) -> Self {
         let kinds = kinds_for(channel);
         let sandbox_rows = crate::palette::build_sandbox_palette(cfg)
             .into_iter()
@@ -220,7 +228,7 @@ impl EnvWizard {
             sandbox_rows,
             sandbox_sel: 0,
             egress_sel: 0,
-            keyring: spawn_keyring_probe(),
+            keyring,
         }
     }
 
@@ -232,6 +240,16 @@ impl EnvWizard {
 
     fn with_kind_in(cfg: &Config, kind: &str, channel: thegn_core::channel::Channel) -> Self {
         let mut w = Self::new_in(cfg, channel);
+        if let Some(i) = w.kinds.iter().position(|k| *k == kind) {
+            w.kind_sel = i;
+        }
+        w
+    }
+
+    #[cfg(test)]
+    fn with_kind_in_probe(cfg: &Config, kind: &str, channel: thegn_core::channel::Channel) -> Self {
+        let keyring = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(2));
+        let mut w = Self::new_in_with_probe(cfg, channel, keyring);
         if let Some(i) = w.kinds.iter().position(|k| *k == kind) {
             w.kind_sel = i;
         }
@@ -555,7 +573,11 @@ mod tests {
     use thegn_core::channel::Channel;
 
     fn wiz() -> EnvWizard {
-        EnvWizard::new_in(&Config::default(), Channel::Dev)
+        EnvWizard::new_in_with_probe(
+            &Config::default(),
+            Channel::Dev,
+            std::sync::Arc::new(std::sync::atomic::AtomicU8::new(2)),
+        )
     }
 
     #[test]
@@ -594,6 +616,115 @@ mod tests {
         for c in s.chars() {
             w.handle_key(&KeyCode::Char(c), Modifiers::NONE);
         }
+    }
+
+    fn frame(w: &EnvWizard) -> String {
+        let mut surface = Surface::new(100, 30);
+        w.render(&mut surface, crate::compositor::Rect::full(100, 30));
+        surface.screen_chars_to_string()
+    }
+
+    #[test]
+    fn wizard_step_frames_per_provider() {
+        let sprites = EnvWizard::with_kind_in_probe(&Config::default(), "sprites", Channel::Stable);
+        let sprites_frame = frame(&sprites);
+        for row in [
+            "new environment",
+            "kind    ‹ sprites ›",
+            "name    ❯ env name (e.g. fly-dev)",
+            "token   ❯ paste API token (stored securely)",
+            "region  ❯ · provider default",
+            "size    ❯ · provider default",
+            "image   ❯ · stock (or image:<ref> / snapshot:<id>)",
+        ] {
+            assert!(
+                sprites_frame.contains(row),
+                "missing {row:?} in:\n{sprites_frame}"
+            );
+        }
+
+        let mut vercel =
+            EnvWizard::with_kind_in_probe(&Config::default(), "vercel", Channel::Stable);
+        // Focus the egress selector so the frame includes its selected-value
+        // chevrons, matching the assertion below.
+        vercel.focus = Field::Egress;
+        let vercel_frame = frame(&vercel);
+        for row in [
+            // Only the focused selector (network, here) carries the ‹ › chevrons.
+            "kind    vercel",
+            "name    ❯ env name (e.g. fly-dev)",
+            "token   ❯ paste API token (stored securely)",
+            "team    ❯ team_… (Vercel team id)",
+            "project ❯ prj_… (Vercel project id)",
+            "region  ❯ · provider default",
+            "size    ❯ · provider default",
+            "image   ❯ · stock (or image:<ref> / snapshot:<id>)",
+            "network ‹ deny (recommended) ›",
+        ] {
+            assert!(
+                vercel_frame.contains(row),
+                "missing {row:?} in:\n{vercel_frame}"
+            );
+        }
+
+        let ssh = EnvWizard::with_kind_in_probe(&Config::default(), "ssh", Channel::Stable);
+        let ssh_frame = frame(&ssh);
+        assert!(ssh_frame.contains("kind    ‹ ssh ›"));
+        assert!(ssh_frame.contains("name    ❯ env name (e.g. fly-dev)"));
+        assert!(ssh_frame.contains("host    ❯ user@box:port"));
+        assert!(!ssh_frame.contains("token"));
+    }
+
+    #[test]
+    fn wizard_required_name_prompt_frame() {
+        let w = wiz();
+        assert_eq!(w.submit(), Outcome::Pending);
+        assert!(frame(&w).contains("env name (e.g. fly-dev)"));
+    }
+
+    #[test]
+    fn wizard_cancel_no_state_written() {
+        let _state = crate::testenv::IsolatedState::new();
+        let config_path = Config::path();
+        assert!(!config_path.exists());
+        let mut w = wiz();
+        w.focus = Field::Name;
+        typ(&mut w, "leave-untouched");
+        let mut slot = Some(w);
+        let mut model = crate::chrome::FrameModel::default();
+        let outcome = slot
+            .as_mut()
+            .expect("wizard is present")
+            .handle_key(&KeyCode::Escape, Modifiers::NONE);
+        apply_outcome(outcome, &mut slot, &mut model);
+        assert!(slot.is_none());
+        assert_eq!(model.status, "new environment cancelled");
+        assert!(!config_path.exists());
+    }
+
+    #[test]
+    fn wizard_back_preserves_input() {
+        let mut w = wiz();
+        assert_eq!(
+            w.handle_key(&KeyCode::Enter, Modifiers::NONE),
+            Outcome::Pending
+        );
+        assert_eq!(w.focus, Field::Name);
+        assert!(frame(&w).contains("name    ❯ env name"));
+        typ(&mut w, "keep-me");
+        assert_eq!(
+            w.handle_key(&KeyCode::Enter, Modifiers::NONE),
+            Outcome::Pending
+        );
+        assert_eq!(w.focus, Field::Token);
+        assert!(frame(&w).contains("token   ❯ paste API token"));
+        assert_eq!(
+            w.handle_key(&KeyCode::UpArrow, Modifiers::NONE),
+            Outcome::Pending
+        );
+        assert_eq!(w.focus, Field::Name);
+        assert_eq!(w.name, "keep-me");
+        assert!(frame(&w).contains("name    ❯ keep-me"));
     }
 
     #[test]

@@ -78,6 +78,45 @@ fn identical_content_republished_is_still_a_new_generation() {
 }
 
 #[test]
+fn admission_hash_change_requires_readmit() {
+    let store = AdmissionStore::new();
+    let original = store
+        .publish(candidate("branch_prefix = \"a/\"\n"), 0)
+        .unwrap();
+    let changed = store
+        .publish(candidate("branch_prefix = \"b/\"\n"), 1)
+        .unwrap();
+
+    assert_ne!(original.revision(), changed.revision());
+    assert_eq!(
+        store.authorize(&original.revision()).unwrap_err().reason,
+        StaleConfigReason::Superseded
+    );
+    assert_eq!(
+        store
+            .authorize(&changed.revision())
+            .unwrap()
+            .config()
+            .branch_prefix,
+        "b/"
+    );
+}
+
+#[test]
+fn admission_store_roundtrip() {
+    let store = AdmissionStore::new();
+    let published = store
+        .publish(candidate("branch_prefix = \"roundtrip/\"\n"), 0)
+        .unwrap();
+
+    let current = store.current().unwrap();
+    let displayed = store.display().unwrap();
+    assert_eq!(current.revision(), published.revision());
+    assert_eq!(displayed.revision(), published.revision());
+    assert_eq!(current.config().branch_prefix, "roundtrip/");
+}
+
+#[test]
 fn a_forged_generation_on_an_unpublished_candidate_is_refused() {
     let store = AdmissionStore::new();
     store

@@ -276,8 +276,12 @@
       "change": "add-job-contract-v0",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
-      "owners": [],
-      "untracked_rationale": "The 18 November architecture handoff and roadmap BC 764 own this increment. No Linear issue was supplied for the Jobs contract.",
+      "owners": [
+        {
+          "issue": "THE-2945",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
       "summary": "Shared input, result, directory, lease and handshake fixtures land first. Durable queue and executor conformance remain open."
     },
     {
@@ -408,7 +412,7 @@
           "project": "Agent & Workflow Platform"
         }
       ],
-      "summary": "Daemon-only native inbox (IMAP, Todoist, command), secret-ref credentials, sanitized untrusted items, baseline without rule events, crash-deduplicated emits, review-capped inbox rules and producers.status; local fixture/source review recorded, live verification open."
+      "summary": "Daemon-only native inbox (IMAP, Todoist, command), secret-ref credentials, sanitized untrusted items, baseline without rule events, crash-deduplicated emits, review-capped inbox rules and producers.status; help and Lead guidance cover intake and fixture dry-run, live verification open."
     },
     {
       "change": "add-network-allowlist-fail-closed",
@@ -1174,6 +1178,18 @@
       "archive_path": "openspec/changes/archive/2026-09-30-cache-demanded-devcontainer-probes/"
     },
     {
+      "change": "canonicalize-pipeline-roster-identities",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-262",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Define durable canonical tracker and registered-worktree identities across roster admission, migration, artifacts, attribution, and consumers."
+    },
+    {
       "change": "capture-local-input-roots",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -1448,6 +1464,18 @@
       "summary": "Complete runtime TUI localization and define plugin-visible string participation."
     },
     {
+      "change": "fence-merge-queue-transitions",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-229",
+          "project": "Alpha Reliability & State Compatibility"
+        }
+      ],
+      "summary": "Specify a typed, versioned and ownership-fenced merge-queue transition contract across mutation surfaces."
+    },
+    {
       "change": "file-pipeline-worktrees-by-default",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -1615,7 +1643,7 @@
           "project": "Agent & Workflow Platform"
         }
       ],
-      "summary": "Config-only, review-capped autopilot.run on synthesized autopilot:<repo> rules; autopilot and Lead manual spawns count against shared budgets, budget refusal retries on later refresh, max_attempts bounds recovery; live verification open."
+      "summary": "Config-only, review-capped autopilot.run on synthesized autopilot:<repo> rules; autopilot and Lead manual spawns count against shared budgets; an admission-time spawn-budget refusal retries on later refresh, max_attempts bounds recovery; help and Lead guidance describe the shared ceiling, live verification open."
     },
     {
       "change": "gate-devcontainer-privileges",
@@ -3023,6 +3051,18 @@
       "summary": "Terminal history search scores an owned snapshot on a worker with generation-safe results, deferred Enter and failure fallback; live frame-time check open."
     },
     {
+      "change": "terminal-search-rendered-history",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2237",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Terminal history overlay searches rendered emulator text so cursor movement and overwrites do not create false hits."
+    },
+    {
       "change": "the-2481",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",
@@ -3274,7 +3314,7 @@
           "project": "Distribution & Release Readiness"
         }
       ],
-      "summary": "Check stable GitHub releases daily and show a dismissible, install-specific upgrade notice."
+      "summary": "Check the ten-release GitHub list daily, select the newest applicable semantic version by build policy, retain both selections and ETag state, and report release found, no release found, or request error in doctor."
     },
     {
       "change": "usage-overlay-actions",

@@ -17,13 +17,13 @@ independently configured SSH environments.
 
 The report maps launch claims to output and strict applicability as follows:
 
-| Claim | Output | Strict applicability |
-| --- | --- | --- |
-| Sandbox backend selection, effective isolation, and floor admission | `sandbox.selected_backend`, `sandbox.containment`, and the text `selected` row | Fail when no candidate is admitted or the admitted class misses a refusing floor. |
-| Daemon identity and version | `identification.daemon` and `strict.daemon` | A verified version mismatch or a live endpoint with unavailable identity fails; no endpoint and an unavailable endpoint identity are reported states. |
-| SSH pane persistence | `ssh_persistence[]` and the text SSH persistence section | Fail when a reachable target has no persistence path after applying its configured mosh-to-SSH fallback. Unreachable probes are `unverified` and informational. |
-| Resident bridge | `resident_bridge` and `strict.claims.resident_bridge` | Fail only when remote/provider launch configuration requires the bridge; otherwise availability is informational. |
-| Replay, update checks, and usage gauge | `replay`, `update_check`, and `usage_gauge` | Informational. Gauge enablement and network consent are separate values. |
+| Claim                                                               | Output                                                                         | Strict applicability                                                                                                                                            |
+| ------------------------------------------------------------------- | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Sandbox backend selection, effective isolation, and floor admission | `sandbox.selected_backend`, `sandbox.containment`, and the text `selected` row | Fail when no candidate is admitted or the admitted class misses a refusing floor.                                                                               |
+| Daemon identity and version                                         | `identification.daemon` and `strict.daemon`                                    | A verified version mismatch or a live endpoint with unavailable identity fails; no endpoint and an unavailable endpoint identity are reported states.           |
+| SSH pane persistence                                                | `ssh_persistence[]` and the text SSH persistence section                       | Fail when a reachable target has no persistence path after applying its configured mosh-to-SSH fallback. Unreachable probes are `unverified` and informational. |
+| Resident bridge                                                     | `resident_bridge` and `strict.claims.resident_bridge`                          | Fail only when remote/provider launch configuration requires the bridge; otherwise availability is informational.                                               |
+| Replay, update checks, and usage gauge                              | `replay`, `update_check`, and `usage_gauge`                                    | Informational. Gauge enablement and network consent are separate values.                                                                                        |
 
 #### Scenario: Optional diagnostics do not fail strict mode
 

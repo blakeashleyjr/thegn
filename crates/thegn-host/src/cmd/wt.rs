@@ -1502,13 +1502,12 @@ fn is_linear_issue_key(key: &str) -> bool {
 }
 
 fn fetch_issue_error_message(issue_id: &str, error: &str, skipped: &[String]) -> String {
-    let account_hint = if error.contains("ambiguous across accounts")
-        || error.contains("AmbiguousAccount")
-    {
-        "; rerun with --account <name>"
-    } else {
-        ""
-    };
+    let account_hint =
+        if error.contains("ambiguous across accounts") || error.contains("AmbiguousAccount") {
+            "; rerun with --account <name>"
+        } else {
+            ""
+        };
     format!(
         "fetch issue {issue_id}: {error}{account_hint}{}",
         crate::cmd::issue::plugin_fetch_hint(skipped)
@@ -1665,7 +1664,15 @@ pub(super) fn rm(
     discard_sandbox: bool,
     legacy_force: bool,
 ) -> Result<()> {
-    rm_with(cfg, target, delete_branch, yes, discard_sandbox, legacy_force, true)
+    rm_with(
+        cfg,
+        target,
+        delete_branch,
+        yes,
+        discard_sandbox,
+        legacy_force,
+        true,
+    )
 }
 
 fn should_observe_remote_rows(force: bool, local_hit: bool) -> bool {
@@ -1947,9 +1954,7 @@ pub(super) fn rm_with(
         // Without a TTY there's no way to answer the prompt — refuse (non-zero)
         // rather than silently no-op on a piped/scripted invocation that forgot
         // --yes; an interactive decline is a clean abort.
-        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            anyhow::bail!("{prompt} refusing without a TTY — pass --yes to confirm");
-        }
+        require_rm_confirmation_tty(std::io::IsTerminal::is_terminal(&std::io::stdin()), &prompt)?;
         if !super::confirm(&prompt) {
             outln!("aborted");
             return Ok(());
@@ -2011,6 +2016,13 @@ pub(super) fn rm_with(
 
     if announce {
         outln!("{}", rm_success_line(&path, &message));
+    }
+    Ok(())
+}
+
+fn require_rm_confirmation_tty(has_tty: bool, prompt: &str) -> Result<()> {
+    if !has_tty {
+        anyhow::bail!("{prompt} refusing without a TTY — pass --yes to confirm");
     }
     Ok(())
 }
@@ -2138,9 +2150,20 @@ mod rm_tests {
     }
 
     #[test]
+    fn wt_rm_no_tty_no_force_exits_nonzero() {
+        let error = require_rm_confirmation_tty(false, "remove worktree /srv/work/feature?")
+            .expect_err("wt rm without --force must refuse without a TTY");
+        assert!(error.to_string().contains("refusing without a TTY"));
+        assert!(error.to_string().contains("pass --yes to confirm"));
+    }
+
+    #[test]
     fn rm_success_reports_provider_confirmed_absence() {
         assert_eq!(
-            rm_success_line("/wt/a", "removed; sandbox sprite-a is already gone; nothing was lost"),
+            rm_success_line(
+                "/wt/a",
+                "removed; sandbox sprite-a is already gone; nothing was lost"
+            ),
             "removed /wt/a; sandbox sprite-a is already gone; nothing was lost"
         );
         assert_eq!(rm_success_line("/wt/a", "removed"), "removed /wt/a");
@@ -2909,17 +2932,9 @@ mod folder_tests {
             )
             .unwrap()
         };
-        let create_started_at = thegn_core::util::now();
         let (first_path, filing_error) = create(&first_repo, "tg/default-one", None);
         assert!(filing_error.is_none());
         let first_record = db.worktree_record(&first_path).unwrap().unwrap();
-        let checked_at = thegn_core::util::now();
-        assert!(first_record.created_at > 0, "created_at should be recorded");
-        assert!(
-            first_record.created_at >= create_started_at && first_record.created_at <= checked_at,
-            "created_at should fall within create: {} (started {create_started_at}, checked {checked_at})",
-            first_record.created_at,
-        );
         let first_folder_id = first_record.folder_id.expect("configured default applied");
 
         let (repeat_path, filing_error) = create(&first_repo, "tg/default-two", None);
@@ -2977,6 +2992,47 @@ mod folder_tests {
                 .unwrap()
                 .folder_id,
             None
+        );
+
+        let _ = std::fs::remove_dir_all(scratch); // best-effort: test tmp cleanup
+    }
+
+    #[test]
+    fn wt_create_records_created_at() {
+        let scratch = std::env::temp_dir().join(format!("tg-wt-created-at-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch); // best-effort: test tmp cleanup
+        std::fs::create_dir_all(&scratch).unwrap();
+        let repo = temp_repo(&scratch, "repo");
+        let db = db();
+        db.put_workspace(&repo.to_string_lossy(), "repo", "repo")
+            .unwrap();
+        let cfg = Config {
+            worktrees_dir: scratch.join("checkouts").to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+
+        let create_started_at = thegn_core::util::now();
+        let (path, filing_error) = create_and_register(
+            &cfg,
+            &repo,
+            "tg/created-at",
+            "main",
+            WorktreeCreateOptions {
+                env: None,
+                profile: None,
+                folder: None,
+            },
+            &db,
+        )
+        .unwrap();
+        let checked_at = thegn_core::util::now();
+        assert!(filing_error.is_none(), "{filing_error:?}");
+        let record = db.worktree_record(&path).unwrap().unwrap();
+        assert!(record.created_at > 0, "created_at should be recorded");
+        assert!(
+            record.created_at >= create_started_at && record.created_at <= checked_at,
+            "created_at should fall within create: {} (started {create_started_at}, checked {checked_at})",
+            record.created_at,
         );
 
         let _ = std::fs::remove_dir_all(scratch); // best-effort: test tmp cleanup
