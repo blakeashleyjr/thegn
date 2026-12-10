@@ -14,7 +14,9 @@ Share up, status and down operations SHALL require that complete identity,
 re-read it before mutation, and attest that the runtime resolves the supplied
 sidecar name to the recorded container ID. They SHALL NOT probe alternate
 runtimes or hosts to find a same-named container. A generation change SHALL
-fence in-flight share operations and pending-teardown updates.
+fence in-flight share operations and pending-teardown updates. Remote
+placements SHALL remain refused until an authenticated executor can address
+the recorded endpoint and placement without relying on ambient engine context.
 
 #### Scenario: Restart reuses the recorded runtime identity
 
@@ -40,7 +42,10 @@ the effective ingress state on the recorded sidecar. A teardown SHALL succeed
 only after status confirms the requested port absent. If absence cannot be
 confirmed, the service SHALL return a typed retryable failure and retain the
 port in generation-fenced pending state until a later teardown verifies
-absence. `thegn share list` and `thegn doctor` SHALL surface that retry state.
+absence. `thegn share list` and `thegn doctor` SHALL surface that retry state,
+including when the share row is missing. A status reply SHALL have a
+recognized JSON shape; blank, malformed, or incomplete status SHALL NOT prove
+absence.
 
 #### Scenario: Lost or partial transition response
 
@@ -79,6 +84,22 @@ retryable teardown failure.
   report effective ingress state
 - **THEN** startup returns a typed unverified teardown failure so the caller
   retains visible retryable state
+
+### Requirement: Verify the requested Tailscale ingress configuration
+
+Before reporting a sidecar share as started, the service SHALL verify that the
+recorded sidecar reports an HTTPS handler for the requested port, that the
+handler proxies to the requested local port, and that funnel exposure matches
+the requested mode. Private `serve` startup SHALL fail closed if the handler
+is unexpectedly public.
+
+#### Scenario: Wrong handler target or exposure
+
+- **WHEN** status reports a missing handler, a different proxy target, or a
+  funnel for a private `serve` request
+- **THEN** startup is rejected and the service attempts verified teardown on
+  the recorded sidecar
+- **AND** an unverified teardown remains typed and retryable
 
 ### Requirement: Retain unverified exposure after a failed state commit
 

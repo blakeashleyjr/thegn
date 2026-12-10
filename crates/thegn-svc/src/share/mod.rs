@@ -611,6 +611,7 @@ pub struct ServePlan {
     pub down_argv: Vec<String>,
     pub scheme: String,
     pub port: u16,
+    pub local_port: u16,
 }
 
 mod sealed {
@@ -1004,6 +1005,7 @@ fn plan_tailscale(spec: &ShareSpec, t: &TailscaleShareConfig) -> ServePlan {
         down_argv,
         scheme: "https".into(),
         port,
+        local_port: spec.local_port,
     }
 }
 
@@ -1268,7 +1270,7 @@ fn serve_up_verify(
         bail!("share: could not read tailscale serve status");
     }
     let funnel = serve.up_argv.get(1).map(String::as_str) == Some("funnel");
-    if !serve_status_shows_url(&out, &dns, serve.port, funnel)? {
+    if !serve_status_shows_url(&out, &dns, serve.port, serve.local_port, funnel)? {
         bail!("share: tailscale serve status does not show {url}");
     }
     Ok(endpoint)
@@ -1335,9 +1337,6 @@ fn serve_down_with(
 fn serve_status_has_port(json: &str, port: u16) -> Result<bool> {
     use serde_json::Value;
 
-    if json.trim().is_empty() || json.trim() == "{}" {
-        return Ok(false);
-    }
     let status: Value =
         serde_json::from_str(json).context("share: parse tailscale serve status")?;
     if !status.is_object() {
@@ -1365,11 +1364,23 @@ fn serve_status_has_port(json: &str, port: u16) -> Result<bool> {
     if !found_section {
         bail!("share: unexpected tailscale serve status shape")
     }
+    if !status.get("TCP").is_some_and(Value::is_object)
+        || !status.get("Web").is_some_and(Value::is_object)
+        || !status.get("AllowFunnel").is_some_and(Value::is_object)
+    {
+        bail!("share: incomplete tailscale serve status shape")
+    }
     Ok(false)
 }
 
-/// Return whether status reports the exact public host and port for this serve.
-fn serve_status_shows_url(json: &str, dns: &str, port: u16, funnel: bool) -> Result<bool> {
+/// Return whether status reports the exact host, HTTPS handler, target and exposure.
+fn serve_status_shows_url(
+    json: &str,
+    dns: &str,
+    port: u16,
+    local_port: u16,
+    funnel: bool,
+) -> Result<bool> {
     use serde_json::Value;
 
     let status: Value =
@@ -1378,11 +1389,26 @@ fn serve_status_shows_url(json: &str, dns: &str, port: u16, funnel: bool) -> Res
         bail!("share: unexpected tailscale serve status shape")
     }
     let key = format!("{dns}:{port}");
-    let shows_url = status
+    let web = status
         .get("Web")
         .and_then(Value::as_object)
-        .is_some_and(|entries| entries.contains_key(&key));
-    if !shows_url {
+        .and_then(|entries| entries.get(&key));
+    let target = format!("http://127.0.0.1:{local_port}");
+    let shows_target = web
+        .and_then(|config| config.get("Handlers"))
+        .and_then(Value::as_object)
+        .and_then(|handlers| handlers.get("/"))
+        .and_then(|handler| handler.get("Proxy"))
+        .and_then(Value::as_str)
+        .is_some_and(|proxy| proxy.trim_end_matches('/') == target);
+    let https = status
+        .get("TCP")
+        .and_then(Value::as_object)
+        .and_then(|entries| entries.get(&port.to_string()))
+        .and_then(|handler| handler.get("HTTPS"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if !shows_target || !https {
         return Ok(false);
     }
     if funnel {
@@ -1393,7 +1419,12 @@ fn serve_status_shows_url(json: &str, dns: &str, port: u16, funnel: bool) -> Res
             .and_then(Value::as_bool)
             == Some(true));
     }
-    Ok(true)
+    Ok(status
+        .get("AllowFunnel")
+        .and_then(Value::as_object)
+        .and_then(|entries| entries.get(&key))
+        .and_then(Value::as_bool)
+        != Some(true))
 }
 
 /// Read the node's MagicDNS name from `tailscale status --json` in the sidecar.

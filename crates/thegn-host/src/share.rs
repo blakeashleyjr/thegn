@@ -1380,6 +1380,7 @@ mod tests {
                 down_argv: vec!["tailscale".into(), "serve".into(), "off".into()],
                 scheme: "https".into(),
                 port: 443,
+                local_port: 3000,
             },
         });
         sup.instances.push(ShareInstance {

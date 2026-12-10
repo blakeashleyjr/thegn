@@ -1232,6 +1232,16 @@ fn serve_down_errs_on_unparseable_status() {
 }
 
 #[test]
+fn serve_down_rejects_blank_status_as_unverified() {
+    let plan = serve_plan(thegn_core::config::TailscaleShareConfig::default(), 3000);
+    let result = serve_down_with(&[OciRuntime::podman()], &plan, |_, _| {
+        Ok((true, String::new()))
+    });
+    let error = result.expect_err("blank status cannot prove ingress absence");
+    assert!(is_teardown_unverified(&error), "{error:#}");
+}
+
+#[test]
 fn serve_down_errs_when_status_cannot_be_read() {
     let plan = serve_plan(thegn_core::config::TailscaleShareConfig::default(), 3000);
     let runtimes = [OciRuntime::podman()];
@@ -1254,7 +1264,7 @@ fn serve_down_ok_when_down_fails_but_status_lacks_the_port() {
         if argv == plan.down_argv.as_slice() {
             Ok((false, String::new()))
         } else {
-            Ok((true, "{}".into()))
+            Ok((true, r#"{"TCP":{},"Web":{},"AllowFunnel":{}}"#.into()))
         }
     });
     assert!(result.is_ok());
@@ -1285,7 +1295,7 @@ fn serve_up_uses_only_the_recorded_runtime_and_id() {
         {
             Ok((
                 true,
-                r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"node.example.ts.net:443":{}}}"#.into(),
+                r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"node.example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}}},"AllowFunnel":{}}"#.into(),
             ))
         } else {
             panic!("unexpected tailscale argv: {argv:?}")
@@ -1416,13 +1426,12 @@ fn serve_down_without_a_record_is_unverified() {
 #[test]
 fn serve_status_parser_cases() {
     for (json, expected) in [
-        ("", false),
-        ("{}", false),
-        (r#"{"TCP":{"443":{"HTTPS":true}}}"#, true),
-        (r#"{"Web":{"host.ts.net:443":{}}}"#, true),
-        (r#"{"AllowFunnel":{"host.ts.net:443":true}}"#, true),
+        (r#"{"TCP":{},"Web":{},"AllowFunnel":{}}"#, false),
+        (r#"{"TCP":{"443":{"HTTPS":true}},"Web":{},"AllowFunnel":{}}"#, true),
+        (r#"{"TCP":{},"Web":{"host.ts.net:443":{}},"AllowFunnel":{}}"#, true),
+        (r#"{"TCP":{},"Web":{},"AllowFunnel":{"host.ts.net:443":true}}"#, true),
         (
-            r#"{"TCP":{"8443":{"HTTPS":true}},"Web":{"host.ts.net:8443":{}}}"#,
+            r#"{"TCP":{"8443":{"HTTPS":true}},"Web":{"host.ts.net:8443":{}},"AllowFunnel":{}}"#,
             false,
         ),
     ] {
@@ -1432,6 +1441,8 @@ fn serve_status_parser_cases() {
             "{json}"
         );
     }
+    assert!(serve_status_has_port("", 443).is_err());
+    assert!(serve_status_has_port("{}", 443).is_err());
     assert!(serve_status_has_port("{broken", 443).is_err());
 }
 
@@ -1463,10 +1474,10 @@ fn serve_up_refuses_and_turns_off_a_serve_missing_from_status() {
             if serve_status_reads == 1 {
                 Ok((
                     true,
-                    r#"{"TCP":{"8443":{"HTTPS":true}},"Web":{"other.ts.net:443":{}}}"#.into(),
+                    r#"{"TCP":{"8443":{"HTTPS":true}},"Web":{"other.ts.net:443":{}},"AllowFunnel":{}}"#.into(),
                 ))
             } else {
-                Ok((true, "{}".into()))
+                Ok((true, r#"{"TCP":{},"Web":{},"AllowFunnel":{}}"#.into()))
             }
         } else if argv == plan.down_argv.as_slice() {
             Ok((true, String::new()))
@@ -1549,7 +1560,7 @@ fn serve_up_turns_off_the_serve_when_the_dns_lookup_fails() {
             .map(String::as_str)
             .eq(["tailscale", "serve", "status", "--json"])
         {
-            Ok((true, "{}".into()))
+            Ok((true, r#"{"TCP":{},"Web":{},"AllowFunnel":{}}"#.into()))
         } else {
             panic!("unexpected tailscale argv: {argv:?}")
         }
@@ -1564,11 +1575,15 @@ fn serve_up_turns_off_the_serve_when_the_dns_lookup_fails() {
 
 #[test]
 fn serve_status_shows_url_cases() {
-    for (json, dns, port, funnel, expected) in [
+    let private_handler = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}}},"AllowFunnel":{}}"#;
+    let public_handler = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}}},"AllowFunnel":{"node.ts.net:443":true}}"#;
+    let wrong_target = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:4000"}}}},"AllowFunnel":{}}"#;
+    for (json, dns, port, local_port, funnel, expected) in [
         (
-            r#"{"Web":{"node.ts.net:443":{}}}"#,
+            private_handler,
             "node.ts.net",
             443,
+            3000,
             false,
             Some(true),
         ),
@@ -1576,6 +1591,7 @@ fn serve_status_shows_url_cases() {
             r#"{"Web":{"other.ts.net:443":{}}}"#,
             "node.ts.net",
             443,
+            3000,
             false,
             Some(false),
         ),
@@ -1583,6 +1599,7 @@ fn serve_status_shows_url_cases() {
             r#"{"Web":{"node.ts.net:8443":{}}}"#,
             "node.ts.net",
             443,
+            3000,
             false,
             Some(false),
         ),
@@ -1590,32 +1607,37 @@ fn serve_status_shows_url_cases() {
             r#"{"TCP":{"443":{"HTTPS":true}}}"#,
             "node.ts.net",
             443,
+            3000,
             false,
             Some(false),
         ),
         (
-            r#"{"Web":{"node.ts.net:443":{}}}"#,
+            private_handler,
             "node.ts.net",
             443,
+            3000,
             true,
             Some(false),
         ),
         (
-            r#"{"Web":{"node.ts.net:443":{}},"AllowFunnel":{"node.ts.net:443":true}}"#,
+            public_handler,
             "node.ts.net",
             443,
+            3000,
             true,
             Some(true),
         ),
-        ("{broken", "node.ts.net", 443, false, None),
+        (wrong_target, "node.ts.net", 443, 3000, false, Some(false)),
+        (public_handler, "node.ts.net", 443, 3000, false, Some(false)),
+        ("{broken", "node.ts.net", 443, 3000, false, None),
     ] {
         match expected {
             Some(expected) => assert_eq!(
-                serve_status_shows_url(json, dns, port, funnel).unwrap(),
+                serve_status_shows_url(json, dns, port, local_port, funnel).unwrap(),
                 expected,
                 "{json}"
             ),
-            None => assert!(serve_status_shows_url(json, dns, port, funnel).is_err()),
+            None => assert!(serve_status_shows_url(json, dns, port, local_port, funnel).is_err()),
         }
     }
 }
