@@ -48,11 +48,27 @@
 
 ## Gate execution
 
-The supplied output contains review findings and a no-build compile review,
-but no compiler diagnostics or failing test output. Per instruction, no
-`cargo`, `just`, `nix`, `rustc`, build, or test command was run on this machine.
-The supplied reviewer notes report that `git diff --check` passed before this
-fix pass; this pass did not rerun it.
+The supplied Rust diagnostics came from five stale synthetic-exit calls in
+`crates/thegn-host/src/daemon/service.rs`. This lane changed
+`pipeline_retry::handle_exit` to accept `Option<i32>` so missing process exit
+codes can be represented. The integration branch's current signature confirms
+that type. Updated all five calls to pass `Some(1)`. The affected existing
+tests are `transport_retry_observer_stamps_waiting_human_and_note_never_terminal`,
+`unknown_exit_preserves_a_row_closed_concurrently_after_park`, and
+`exit_observer_records_the_native_id_fenced_to_its_run`.
+
+The `just test-dev-live` failure is unrelated to this lane: neither
+`scripts/dev_live.py` nor `test/dev_live_test.py` is changed by the lane. The
+fixture makes a temporary repository but does not create its required
+`instance-layout.txt`; `dev_paths()` reads that file relative to the patched
+temporary `__file__`, producing the reported `FileNotFoundError`. Left it
+unchanged as requested for unrelated failures.
+
+The `thegn-core` unused dependency warning is also in an untouched file;
+`crates/thegn-core/Cargo.toml` is unchanged by this lane. Left it unchanged.
+
+Per instruction, no `cargo`, `just`, `nix`, `rustc`, build, or test command was
+run on this machine. The supplied output contains no Rust test failures.
 
 ## Open questions
 
@@ -61,3 +77,6 @@ fix pass; this pass did not rerun it.
   reaches the daemon observer?
 - Which API/wire compatibility policy should govern exposing the shared
   category and retry disposition across all listed surfaces?
+- The integration run reports the dev-live fixture failure as a new recipe
+  failure; this review attributes it to the integration branch's fixture and
+  leaves it for its owning change.

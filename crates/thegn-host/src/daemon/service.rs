@@ -12130,10 +12130,10 @@ mod tests {
             .insert("s-limit".into(), tomb, now_ms());
 
         // Drive both synthetic exits through the observer's real path.
-        pipeline_retry::handle_exit(&svc, "s-retry", 1, None)
+        pipeline_retry::handle_exit(&svc, "s-retry", Some(1), None)
             .await
             .expect("transport exit handled");
-        pipeline_retry::handle_exit(&svc, "s-limit", 1, None)
+        pipeline_retry::handle_exit(&svc, "s-limit", Some(1), None)
             .await
             .expect("limit exit handled");
 
@@ -12223,7 +12223,7 @@ mod tests {
             })
         };
 
-        pipeline_retry::handle_exit(&svc, "s-race", 1, None)
+        pipeline_retry::handle_exit(&svc, "s-race", Some(1), None)
             .await
             .expect("transport exit handled");
         flipper.await.unwrap();
@@ -12331,12 +12331,12 @@ mod tests {
             };
             svc.tombs.lock().await.insert(sid.into(), t, now_ms());
         }
-        pipeline_retry::handle_exit(&svc, "s-cur", 1, None)
+        pipeline_retry::handle_exit(&svc, "s-cur", Some(1), None)
             .await
             .unwrap();
         // The row `other` has moved on to "s-new-run"; "s-old-run" is stale.
         // (No row carries it, so there is nothing to record against.)
-        pipeline_retry::handle_exit(&svc, "s-old-run", 1, None)
+        pipeline_retry::handle_exit(&svc, "s-old-run", Some(1), None)
             .await
             .unwrap();
         let db = svc.db.lock().unwrap();
