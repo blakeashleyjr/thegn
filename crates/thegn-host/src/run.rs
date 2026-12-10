@@ -21656,8 +21656,10 @@ async fn event_loop<T: Terminal>(
                     match w.handle_key(&k.key, k.modifiers) {
                         crate::terminal_wizard::Outcome::Pending => {}
                         crate::terminal_wizard::Outcome::Cancel => {
-                            terminal_wizard_ui = None;
-                            model.status = "new terminal cancelled".into();
+                            crate::terminal_wizard::apply_cancel(
+                                &mut terminal_wizard_ui,
+                                &mut model,
+                            );
                         }
                         crate::terminal_wizard::Outcome::Submit(mut choice) => {
                             terminal_wizard_ui = None;
