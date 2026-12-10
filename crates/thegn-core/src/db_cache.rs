@@ -143,8 +143,7 @@ impl CacheStore for Db {
         self.conn().execute(
             r#"INSERT INTO ci_runs_cache(worktree,branch,json,fetched_at)
                VALUES(?1,?2,?3,?4)
-               ON CONFLICT(worktree) DO UPDATE SET branch=?2, json=?3, fetched_at=?4
-               WHERE ci_runs_cache.branch IS NOT excluded.branch OR ci_runs_cache.json IS NOT excluded.json"#,
+               ON CONFLICT(worktree) DO UPDATE SET branch=?2, json=?3, fetched_at=?4"#,
             params![worktree, branch, json, util::now()],
         )?;
         Ok(())
@@ -783,6 +782,23 @@ mod tests {
     fn ci_runs_cache_entry_missing_row_is_none() {
         let db = Db::open_memory().unwrap();
         assert!(db.get_ci_cache_entry("/wt/missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn identical_ci_run_response_restamps_validation_time() {
+        let db = Db::open_memory().unwrap();
+        db.put_ci_cache("/wt/ci", "main", "[]").unwrap();
+        db.conn()
+            .execute(
+                "UPDATE ci_runs_cache SET fetched_at=-123 WHERE worktree='/wt/ci'",
+                [],
+            )
+            .unwrap();
+
+        db.put_ci_cache("/wt/ci", "main", "[]").unwrap();
+
+        let (_, _, fetched_at) = db.get_ci_cache_entry("/wt/ci").unwrap().unwrap();
+        assert!(fetched_at > -123, "successful revalidation advances its stamp");
     }
 
     #[test]

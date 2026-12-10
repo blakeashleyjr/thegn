@@ -3575,8 +3575,18 @@ fn idle_glyph_unchanged_flag_never_affects_background_rows() {
 fn across_skips_ci_cached_for_another_branch() {
     use thegn_core::store::{CacheStore, WorkspaceStore};
 
+    let gh_bin = tempfile::tempdir().unwrap();
+    let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
+    let repo = tempfile::tempdir().unwrap();
+    for args in [
+        &["init", "-q", "-b", "topic"][..],
+        &["remote", "add", "origin", "https://github.com/o/b.git"][..],
+    ] {
+        assert!(ls_files_run_git(repo.path(), args).unwrap().status.success());
+    }
+    let wt = repo.path().to_str().unwrap();
     let db = thegn_core::db::Db::open_memory().unwrap();
-    db.put_worktree("app/c", "/repo", "/wt/none", "topic", None, None)
+    db.put_worktree("app/c", "/repo", wt, "topic", None, None)
         .unwrap();
     let cache = serde_json::to_string(&thegn_core::ci::CiRunCache {
         runs: vec![thegn_core::ci::CiRun {
@@ -3584,17 +3594,17 @@ fn across_skips_ci_cached_for_another_branch() {
             state: thegn_core::ci::CiState::Fail,
             ..Default::default()
         }],
-        context: String::new(),
+        context: "github:github.com/o/b#account:41".into(),
         ..Default::default()
     })
     .unwrap();
-    db.put_ci_cache("/wt/none", "old-topic", &cache).unwrap();
+    db.put_ci_cache(wt, "topic", &cache).unwrap();
     let rows = db.worktrees().unwrap();
     for observation in [
-        crate::worktree_snapshot::BranchObservation::Branch("topic".into()),
         crate::worktree_snapshot::BranchObservation::Detached,
+        crate::worktree_snapshot::BranchObservation::Unavailable,
     ] {
-        let observed = std::collections::HashMap::from([("/wt/none".to_string(), observation)]);
+        let observed = std::collections::HashMap::from([(wt.to_string(), observation)]);
         let across = across_from_rows(
             &db,
             &rows,
@@ -3605,6 +3615,21 @@ fn across_skips_ci_cached_for_another_branch() {
 
         assert!(across.is_empty());
     }
+    let observed = std::collections::HashMap::from([(
+        wt.to_string(),
+        crate::worktree_snapshot::BranchObservation::Branch("topic".into()),
+    )]);
+    let across = across_from_rows(
+        &db,
+        &rows,
+        None,
+        &thegn_core::config::CiConfig::default(),
+        &observed,
+    );
+    assert!(
+        !across.is_empty(),
+        "matching observed branch keeps the failure"
+    );
 }
 
 #[test]
@@ -3656,6 +3681,62 @@ fn across_keeps_ci_cached_for_the_current_branch() {
     );
 
     assert!(!across.is_empty());
+}
+
+#[test]
+fn panel_withholds_cached_ci_when_live_branch_fails_after_header_warmup() {
+    use thegn_core::store::{CacheStore, WorkspaceStore};
+
+    let gh_bin = tempfile::tempdir().unwrap();
+    let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
+    let repo = tempfile::tempdir().unwrap();
+    for args in [
+        &["init", "-q", "-b", "topic"][..],
+        &["remote", "add", "origin", "https://github.com/o/b.git"][..],
+    ] {
+        assert!(ls_files_run_git(repo.path(), args).unwrap().status.success());
+    }
+    let wt = repo.path();
+    let wt_string = wt.to_str().unwrap();
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    db.put_worktree("app/c", "/repo", wt_string, "topic", None, None)
+        .unwrap();
+    let cache = serde_json::to_string(&thegn_core::ci::CiRunCache {
+        runs: vec![thegn_core::ci::CiRun {
+            id: "101".into(),
+            state: thegn_core::ci::CiState::Fail,
+            branch: "topic".into(),
+            ..Default::default()
+        }],
+        context: "github:github.com/o/b#account:41".into(),
+        requested_limit: thegn_core::config::CiConfig::default().max_runs,
+        ..Default::default()
+    })
+    .unwrap();
+    let cache_key = crate::ci_refresh::repo_branch_ci_cache_key(wt, "topic");
+    db.put_ci_cache(&cache_key, "topic", &cache).unwrap();
+    let header_key = thegn_core::remote::GitLoc::worktree_cache_key(wt);
+    crate::panel_header_cache::merge_header(
+        &header_key,
+        Ok("topic".into()),
+        Ok(None),
+        Ok(None),
+    );
+    std::fs::write(wt.join(".git/HEAD"), "not a valid HEAD\n").unwrap();
+
+    let panel = build_panel(
+        wt,
+        &db,
+        &HydrateHints::default(),
+        &thegn_core::config::Config::default(),
+    );
+
+    assert_eq!(panel.branch, "topic", "header keeps its last-known branch");
+    assert!(panel.ci_runs.is_empty(), "unknown live branch withholds runs");
+    assert!(panel
+        .ci_note
+        .as_deref()
+        .is_some_and(|note| note.contains("branch is unavailable")));
 }
 
 #[test]

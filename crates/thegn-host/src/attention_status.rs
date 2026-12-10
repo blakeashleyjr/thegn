@@ -772,7 +772,10 @@ mod tests {
         let ci = CiReader {
             cfg: &cfg,
             locations: &locations,
-            branches: &std::collections::HashMap::new(),
+            branches: &std::collections::HashMap::from([(
+                path.to_string(),
+                "topic".to_string(),
+            )]),
         };
         let session = session_with(&[("app/c", path)]);
         let mut status = crate::sidebar::SidebarStatus::default();
@@ -807,7 +810,10 @@ mod tests {
         let ci = CiReader {
             cfg: &cfg,
             locations: &locations,
-            branches: &std::collections::HashMap::new(),
+            branches: &std::collections::HashMap::from([(
+                path.to_string(),
+                "topic".to_string(),
+            )]),
         };
         let session = session_with(&[("app/c", path)]);
         let mut status = crate::sidebar::SidebarStatus::default();
@@ -834,7 +840,10 @@ mod tests {
         let ci = CiReader {
             cfg: &cfg,
             locations: &locations,
-            branches: &std::collections::HashMap::new(),
+            branches: &std::collections::HashMap::from([(
+                path.to_string(),
+                "topic".to_string(),
+            )]),
         };
         let session = session_with(&[("app/c", path)]);
         let mut status = crate::sidebar::SidebarStatus::default();

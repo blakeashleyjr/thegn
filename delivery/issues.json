@@ -507,6 +507,12 @@
       ]
     },
     {
+      "issue": "THE-543",
+      "project": "Alpha Reliability & State Compatibility",
+      "changes": [],
+      "no_spec_rationale": "THE-543 updates the existing CI inspection contract in place and does not create a separate OpenSpec change directory."
+    },
+    {
       "issue": "THE-588",
       "project": "Runtime Security & Host Architecture",
       "changes": [

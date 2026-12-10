@@ -906,7 +906,13 @@ fn run_ci_detail_request(request: &CiDetailRequest) {
         entry.context = context.clone().unwrap_or_default();
         if cfg.log_cache_runs > 0
             && thegn_core::ci_log::cacheable_log_entry(&entry)
+            && entry.attempt.is_some()
+            && !entry.context.is_empty()
             && let Some(db) = db.as_ref()
+            && !request
+                .token
+                .cancel
+                .load(std::sync::atomic::Ordering::Relaxed)
             && crate::hydrate_schedule::generation_is_current(generation.as_ref())
         {
             let _ = db.put_ci_log(&entry); // best-effort: the DB is a log cache; the drill still serves the fetched entry
