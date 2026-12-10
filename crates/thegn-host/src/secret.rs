@@ -528,20 +528,30 @@ pub fn forget_with_report(name: &str) -> ForgetReport {
     if let Ok(mut m) = presence_memo().lock() {
         m.clear();
     }
-    let dir = match secrets_dir_path() {
+    forget_with_dir_result(name, secrets_dir_path(), keyring_del)
+}
+
+fn forget_with_dir_result(
+    name: &str,
+    dir: Result<PathBuf>,
+    del: impl FnOnce(&str, Option<KeyringHold>) -> KeyringMutation,
+) -> ForgetReport {
+    let dir = match dir {
         Ok(dir) => dir,
         Err(error) => {
-            // No secrets dir means no lock file to serialize on; the keyring
-            // removal still runs (unlocked, as before) so an env deletion does
-            // not strand a keyring credential.
-            let keyring = keyring_removal(keyring_del(name, None));
+            // Without a secrets directory there is no shared lock file, so do
+            // not start a keyring mutation that could race another process.
+            let error = error.to_string();
             return ForgetReport {
-                keyring,
-                file: ForgetFileOutcome::Failed(error.to_string()),
+                keyring: ForgetKeyringOutcome::Failed(format!(
+                    "keyring removal not started because the secrets directory is unavailable: \
+                     {error}"
+                )),
+                file: ForgetFileOutcome::Failed(error),
             };
         }
     };
-    forget_in(&dir, name, keyring_del)
+    forget_in(&dir, name, del)
 }
 
 fn forget_in(
@@ -1356,16 +1366,40 @@ impl SecretStore for KeyringStore {
             }
         }
     }
-    // No secrets-lock hold here: the MCP callers already serialize these
-    // mutations across processes under the MCP index lock, and nothing takes
-    // the secrets lock and then the index lock, so adding it would only widen
-    // the lock graph without closing a gap for these accounts.
     fn set(&self, account: &str, value: &str) -> Result<(), SecretError> {
-        keyring_store_mutation_result(keyring_set(account, value, None), "write")
+        keyring_mutation_with_secrets_lock("write", |hold| {
+            keyring_set(account, value, hold)
+        })
     }
     fn del(&self, account: &str) -> Result<(), SecretError> {
-        keyring_store_mutation_result(keyring_del(account, None), "removal")
+        keyring_mutation_with_secrets_lock("removal", |hold| keyring_del(account, hold))
     }
+}
+
+/// Serialize every SecretStore mutation across processes. MCP callers also
+/// hold the names-index lock while publishing names, but that lock is released
+/// when a timed-out call returns; the worker's hold on this shared lock keeps a
+/// late keyring mutation from overlapping a later set or delete.
+fn keyring_mutation_with_secrets_lock(
+    verb: &'static str,
+    mutate: impl FnOnce(Option<KeyringHold>) -> KeyringMutation,
+) -> Result<(), SecretError> {
+    let dir = secrets_dir_path().map_err(|error| SecretError::unavailable(error.to_string()))?;
+    keyring_mutation_with_lock_in(&dir, verb, mutate)
+}
+
+fn keyring_mutation_with_lock_in(
+    dir: &std::path::Path,
+    verb: &'static str,
+    mutate: impl FnOnce(Option<KeyringHold>) -> KeyringMutation,
+) -> Result<(), SecretError> {
+    let lock = lock_secrets_in(dir).map_err(|error| SecretError::unavailable(error.to_string()))?;
+    let hold = lock
+        .op_hold()
+        .map_err(|error| SecretError::unavailable(format!("hold secrets lock: {error}")))?;
+    let outcome = mutate(Some(hold));
+    drop(lock);
+    keyring_store_mutation_result(outcome, verb)
 }
 
 /// The `0600`-file backend (also covers `file:PATH` targets like agenix/sops).
@@ -3020,6 +3054,58 @@ mod tests {
     }
 
     #[test]
+    fn secret_store_mutation_timeout_keeps_cross_process_lock_until_worker_finishes() {
+        let _wait = ShortLockWait::new();
+        let temp = private_temp();
+        let worker = KeyringWorker::new();
+        assert!(matches!(
+            worker.run("warm-up", std::time::Duration::from_secs(2), || true),
+            KeyringOutcome::Completed(true)
+        ));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let result = keyring_mutation_with_lock_in(temp.path(), "write", |hold| {
+            run_held_mutation(
+                &worker,
+                "test-write",
+                std::time::Duration::from_millis(200),
+                hold,
+                move || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                },
+            )
+        });
+
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert!(result.is_err());
+        assert!(result.unwrap_err().message().contains("unknown"));
+        assert!(matches!(
+            lock_secrets_in(temp.path()),
+            Err(SecretsLockError::KeyringRunning)
+        ));
+
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match lock_secrets_in(temp.path()) {
+                Ok(lock) => {
+                    drop(lock);
+                    break;
+                }
+                Err(SecretsLockError::KeyringRunning) if std::time::Instant::now() < deadline => {
+                    std::thread::yield_now();
+                }
+                Err(error) => panic!("secrets lock did not recover: {error}"),
+            }
+        }
+    }
+
+    #[test]
     fn timed_out_keyring_delete_hold_blocks_next_forget_until_dropped() {
         let _wait = ShortLockWait::new();
         let temp = private_temp();
@@ -3086,6 +3172,19 @@ mod tests {
         assert!(
             matches!(file_get_in(temp.path(), "acct"), Err(error) if error.message() == "acct")
         );
+    }
+
+    #[test]
+    fn forget_without_secrets_directory_does_not_start_keyring_delete() {
+        let mut called = false;
+        let report = forget_with_dir_result("acct", Err(anyhow::anyhow!("no parent")), |_, _| {
+            called = true;
+            KeyringOutcome::Completed(Ok(()))
+        });
+
+        assert!(!called);
+        assert!(matches!(report.keyring, ForgetKeyringOutcome::Failed(_)));
+        assert!(matches!(report.file, ForgetFileOutcome::Failed(_)));
     }
 
     #[test]
