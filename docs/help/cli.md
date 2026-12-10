@@ -472,8 +472,8 @@ optional `--timeout <ms>`; `--json` emits machine-readable output and timeouts
 exit 2. `session list --live` omits exited sessions. `session send --session
 SESSION [--enter] <text>` types text to the selected session; use `--key KEY`
 instead of text to send a key. `session split --session SESSION [--dir
-right|down] [PROGRAM ...]` opens a sibling pane. A bare `session record
-<session>` starts recording; `--status` queries status and `--stop` finalizes
+right|down] [PROGRAM ...]` opens a sibling pane. A bare
+`session record <session>` starts recording; `--status` queries status and `--stop` finalizes
 the recording. Native harness sessions can be forked with
 `session fork <session> --harness <harness>`.
 
