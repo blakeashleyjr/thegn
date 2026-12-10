@@ -9641,6 +9641,87 @@ async fn event_loop<T: Terminal>(
                     dirty = true;
                     continue;
                 }
+                SidebarOutcome::ForgetGoneRows { repo_path, paths } => {
+                    let count = paths.len();
+                    let forget_config = current_config.clone();
+                    let refresh = refresh_tx.clone();
+                    let forget_waker = waker.clone();
+                    let _forget_task = tokio::task::spawn_blocking(move || {
+                        let result = thegn_core::db::Db::open().and_then(|db| {
+                            let mut ambient_cache = std::collections::HashMap::new();
+                            let mut git_cache = std::collections::HashMap::new();
+                            for path in &paths {
+                                let Some(row) = db.worktree_record(path)? else {
+                                    continue;
+                                };
+                                if row.repo_root != repo_path {
+                                    continue;
+                                }
+                                let remote = crate::hydrate::row_is_remote_effective(
+                                    &db,
+                                    &forget_config,
+                                    &row.location,
+                                    row.env_name.as_deref(),
+                                    &row.repo_root,
+                                    &mut ambient_cache,
+                                );
+                                let checkout_present = remote
+                                    || crate::hydrate::checkout_present(
+                                        &row.worktree,
+                                        &row.repo_root,
+                                    );
+                                let path_exists = remote
+                                    || std::path::Path::new(&row.worktree)
+                                        .try_exists()
+                                        .unwrap_or(true);
+                                let git_listed = remote
+                                    || checkout_present
+                                    || crate::hydrate::row_is_git_listed(
+                                        &row.repo_root,
+                                        &row.worktree,
+                                        &mut git_cache,
+                                    );
+                                if crate::hydrate::is_folder_gone(
+                                    remote,
+                                    checkout_present,
+                                    path_exists,
+                                    git_listed,
+                                ) {
+                                    db.del_worktree(path)?;
+                                }
+                            }
+                            Ok(())
+                        });
+                        match result {
+                            Ok(()) => {
+                                tracing::info!(
+                                    target: "thegn::sidebar",
+                                    count,
+                                    repo = %repo_path,
+                                    "forgot gone worktree rows"
+                                );
+                                if let Err(error) = refresh.send(RefreshKind::Model) {
+                                    tracing::debug!(target: "thegn::sidebar", %error, "could not refresh after forgetting gone worktrees");
+                                }
+                            }
+                            Err(error) => tracing::warn!(
+                                target: "thegn::sidebar",
+                                %error,
+                                "could not forget gone worktree rows"
+                            ),
+                        }
+                        if let Err(error) = forget_waker.wake() {
+                            tracing::debug!(target: "thegn::sidebar", %error, "could not wake after forgetting gone worktrees");
+                        }
+                    });
+                    model.status = if count == 1 {
+                        "Checking the gone worktree row…".into()
+                    } else {
+                        format!("Checking {count} gone worktree rows…")
+                    };
+                    dirty = true;
+                    continue;
+                }
                 SidebarOutcome::DeleteFolder { folder_id, name } => {
                     active_menu = Some(menu::confirm_menu(
                         format!("Delete folder '{name}'?"),

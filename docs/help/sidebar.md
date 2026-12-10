@@ -81,6 +81,9 @@ A local worktree removed outside the running TUI stays visible with a dim
 leftover directory without a `.git` checkout marker is also marked gone. The row
 appears after the other worktrees in its repo so its stale registry entry is
 easy to identify. Remote worktrees are not judged by a local path check.
+Press `x` on a `folder gone` row to forget its registry entry. From the project
+menu, **Forget all gone worktrees** clears every such local row in that repo;
+both actions leave files and branches alone.
 
 ## Navigate
 

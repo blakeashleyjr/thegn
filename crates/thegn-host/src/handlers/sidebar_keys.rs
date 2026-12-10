@@ -50,6 +50,9 @@ pub(crate) enum SidebarOutcome {
         slug: String,
         display: String,
     },
+    /// Remove stale local registry rows after Git and the filesystem both
+    /// confirm that their checkout is gone. This never removes files or refs.
+    ForgetGoneRows { repo_path: String, paths: Vec<String> },
     /// Copy this text (a worktree path) to the system clipboard via OSC-52.
     CopyText(String),
     /// Hand the selected worktree row to the configured IDE without activating
@@ -147,6 +150,17 @@ fn worktree_mq_entries(
             v
         }
     }
+}
+
+fn gone_paths_for_repo(
+    worktrees: &[crate::sidebar::DbWorktree],
+    repo_path: &str,
+) -> Vec<String> {
+    worktrees
+        .iter()
+        .filter(|worktree| worktree.repo_path == repo_path && worktree.folder_gone)
+        .map(|worktree| worktree.path.clone())
+        .collect()
 }
 
 /// What `Action::NewWorktree` should do, given the sidebar cursor.
@@ -459,6 +473,13 @@ impl SidebarState {
                 if row.worktree_path.is_some() {
                     entries.push(e("copy-path", "Copy path", Some(chord_of(Id::CopyPath))));
                 }
+                if row.folder_gone {
+                    entries.push(e(
+                        "forget-gone-row",
+                        "Forget gone row",
+                        Some(chord_of(Id::ForgetGone)),
+                    ));
+                }
                 entries.push(e("info", "Info…", Some(chord_of(Id::Info))));
                 // Merge-queue controls (status-aware, mirroring the panel keys).
                 // Skipped for the home row (it sits on the target branch).
@@ -535,6 +556,14 @@ impl SidebarState {
                         )
                         .danger(),
                     );
+                }
+                if let Some(repo_path) = row.worktree_path.as_deref()
+                    && model.sidebar_db_worktrees.iter().any(|worktree| {
+                        worktree.repo_path == repo_path && worktree.folder_gone
+                    })
+                {
+                    entries.push(sep());
+                    entries.push(e("forget-gone-rows", "Forget all gone worktrees", None));
                 }
             }
             RowKind::Folder => {
@@ -920,6 +949,19 @@ impl SidebarState {
                 }
                 // An Essential-tier key must never silently no-op.
                 model.status = "Nothing to close or delete on this row".into();
+            }
+            Id::ForgetGone => {
+                if let Some(row) = self.selected_row(model)
+                    && row.folder_gone
+                    && let Some(path) = row.worktree_path.clone()
+                    && let Some(repo_path) = Self::workspace_repo_path(model, &row.workspace_slug)
+                {
+                    return SidebarOutcome::ForgetGoneRows {
+                        repo_path,
+                        paths: vec![path],
+                    };
+                }
+                model.status = "Only a folder gone worktree can be forgotten".into();
             }
             Id::Rename => {
                 if let Some(out) = self.rename_outcome(model, session) {
@@ -1513,6 +1555,29 @@ impl SidebarState {
                     return out;
                 }
             }
+            "forget-gone-row" => {
+                if let Some(row) = self.selected_row(model)
+                    && row.folder_gone
+                    && let Some(path) = row.worktree_path.clone()
+                    && let Some(repo_path) = Self::workspace_repo_path(model, &row.workspace_slug)
+                {
+                    return SidebarOutcome::ForgetGoneRows {
+                        repo_path,
+                        paths: vec![path],
+                    };
+                }
+            }
+            "forget-gone-rows" => {
+                if let Some(repo_path) = self
+                    .selected_row(model)
+                    .and_then(|row| row.worktree_path.clone())
+                {
+                    let paths = gone_paths_for_repo(&model.sidebar_db_worktrees, &repo_path);
+                    if !paths.is_empty() {
+                        return SidebarOutcome::ForgetGoneRows { repo_path, paths };
+                    }
+                }
+            }
             "copy-path" => {
                 if let Some(p) = self
                     .selected_row(model)
@@ -1682,6 +1747,30 @@ pub(crate) fn resolve_repo_root(
 mod tests {
     use super::*;
     use thegn_core::attention::MqStatus;
+
+    #[test]
+    fn bulk_forget_selects_only_gone_rows_from_the_chosen_repo() {
+        let row = |repo_path: &str, path: &str, folder_gone| crate::sidebar::DbWorktree {
+            slug: repo_path.into(),
+            branch: path.into(),
+            folder_gone,
+            repo_path: repo_path.into(),
+            tab_name: format!("{repo_path}/{path}"),
+            path: path.into(),
+            folder_id: None,
+            sandbox_backend: None,
+            env_name: None,
+            sandbox_profile: None,
+            env_degraded: false,
+            external: false,
+        };
+        let rows = vec![
+            row("/repo/a", "/gone/a", true),
+            row("/repo/a", "/live/a", false),
+            row("/repo/b", "/gone/b", true),
+        ];
+        assert_eq!(gone_paths_for_repo(&rows, "/repo/a"), vec!["/gone/a"]);
+    }
 
     #[test]
     fn model_repo_root_git_workspace() {

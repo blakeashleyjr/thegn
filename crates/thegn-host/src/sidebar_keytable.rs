@@ -58,6 +58,7 @@ pub enum SidebarKeyId {
     Mark,
     RowMenu,
     Delete,
+    ForgetGone,
     Rename,
     NewWorktree,
     NewWorkspace,
@@ -98,6 +99,7 @@ impl SidebarKeyId {
                 | I::Mark
                 | I::RowMenu
                 | I::Delete
+                | I::ForgetGone
                 | I::Rename
                 | I::NewWorktree
                 | I::Fork
@@ -238,6 +240,13 @@ pub const SIDEBAR_KEYS: &[SidebarKey] = &[
         // choice) — a bare "delete" label overstated the key.
         "close/delete",
         HintTier::Essential,
+    ),
+    k(
+        SidebarKeyId::ForgetGone,
+        &[KeyCode::Char('x')],
+        "x",
+        "forget gone row",
+        HintTier::Full,
     ),
     k(
         SidebarKeyId::RowMenu,
@@ -538,6 +547,15 @@ mod tests {
             assert!(!e.chord.is_empty(), "{:?} has no display chord", e.id);
             assert!(!e.label.is_empty(), "{:?} has no label", e.id);
         }
+    }
+
+    #[test]
+    fn x_is_the_gone_row_forget_key() {
+        assert_eq!(
+            resolve(&KeyCode::Char('x'), Modifiers::NONE),
+            Some(SidebarKeyId::ForgetGone)
+        );
+        assert!(SidebarKeyId::ForgetGone.is_cursor_relative());
     }
 
     #[test]
