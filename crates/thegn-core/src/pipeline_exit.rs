@@ -1,6 +1,6 @@
-//! Why a headless pipeline worker died, and what to do about it — the **pure**
-//! half of the transport-error retry (THE-86): classify a dead session's final
-//! screen, then decide whether the daemon may relaunch it.
+//! Pure helpers for interpreting pipeline worker exits and computing retry
+//! backoff. Screen-text classification is advisory only; the daemon does not
+//! use it as retry evidence and parks exits without a trusted typed category.
 //!
 //! # No-I/O doctrine
 //!
@@ -21,11 +21,10 @@
 //! cycling through attempts, not a fan-out; the human-driven resume mechanism
 //! (`session open --resume-work`) is what chains rows.
 
-/// What the final screen says about why the worker died.
+/// A category inferred by the legacy screen-text classifier.
 ///
-/// Transport failures are the daemon's to retry (a network hiccup is nobody's
-/// judgment call); usage-limit stops are the operator's (spending money is a
-/// human decision — the row parks for a person, never relaunches).
+/// This result is untrusted and cannot authorize a daemon retry. Transport
+/// hints may be useful for display, while limit hints suggest human review.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExitClass {
     /// A connection/network/provider-outage failure — retryable.
@@ -113,9 +112,8 @@ pub const DEFAULT_LIMIT_SIGNATURES: &[&str] = &[
     "http 429",
 ];
 
-/// Number of final non-empty screen lines inspected by the daemon classifier.
-/// The harness writes its own exit banner at the end of the screen; older
-/// issue, source, and build output is advisory context, not retry authority.
+/// Number of final non-empty screen lines inspected by the legacy classifier.
+/// This classifier is not used to authorize daemon retries.
 pub const CLASSIFY_TAIL_LINES: usize = 8;
 
 /// Backoff ceiling for [`decide`]: `backoff_ms * 2^(n-1)` never waits longer
@@ -128,14 +126,14 @@ pub const MAX_BACKOFF_MS: u64 = 60_000;
 pub const RETRY_NUDGE: &str =
     "You were interrupted by a transport error; continue where you left off.";
 
-/// Classify a dead worker's final screen.
+/// Infer an advisory category from a dead worker's final screen.
 ///
 /// `failed` is the exit gate: `false` (exit 0) classifies as `None` whatever
 /// the screen says — the artifact gate owns exit-0 verdicts, and a success
-/// must never be re-read as a failure by substring matching. `screen` is the
-/// flattened final screen (ANSI stripped); matching is substring and
-/// case-insensitive. Limits are checked before transport, and the first match
-/// within each category wins.
+/// must never be re-read as a failure by substring matching. Screen text is
+/// untrusted output and this result must not authorize a retry. Matching is
+/// case-insensitive substring matching. Limits are checked before transport,
+/// and the first match within each category wins.
 pub fn classify(failed: bool, screen: &str, sig: &ExitSignatures) -> Option<ExitClass> {
     if !failed {
         return None;
@@ -158,9 +156,9 @@ pub fn classify(failed: bool, screen: &str, sig: &ExitSignatures) -> Option<Exit
     None
 }
 
-/// Classify only the final `max_lines` non-empty lines of a failed worker's
-/// screen. Earlier screen contents can include user-controlled text and cannot
-/// authorize an automatic retry.
+/// Infer an advisory category from the final `max_lines` non-empty screen
+/// lines. Screen text is untrusted output and cannot authorize an automatic
+/// retry.
 pub fn classify_tail(
     failed: bool,
     screen: &str,

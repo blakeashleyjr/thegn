@@ -31,7 +31,7 @@
 //! never uses terminal text to make that decision or turn a guess into a verdict.
 //!
 //! The daemon as a whole now has exactly one narrow exception, in
-//! [`super::pipeline_reaper`]: it may close a row on `CloseDone`, which fires
+//! `pipeline_reaper`: it may close a row on `CloseDone`, which fires
 //! only when the artifact is committed, git-tracked, AND a report is filed —
 //! the same gate `dispatch set-status done` enforces. That is arithmetic on
 //! recorded facts rather than inference, which is precisely what separates it
