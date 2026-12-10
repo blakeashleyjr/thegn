@@ -2070,7 +2070,8 @@ command = "git diff"
 #                              #   because an absolute total is permanently red on a machine
 #                              #   with many worktrees — and a permanently-red threshold says
 #                              #   nothing.
-# scan_interval_secs = 45      # per-worktree size TTL; also drives the pump cadence. The active
+# scan_interval_secs = 45      # per-worktree size TTL; affects which rows are due, while the
+#                              #   pump has a fixed ten-minute quiet backstop. The active
 #                              #   worktree's `du` runs at most once per 120 s. Runs off the event
 #                              #   loop, cached in the DB; the lane idles between sweeps.
 # max_scan_per_round = 4       # worktrees `du`d per pump (walks, not rows examined: the examine

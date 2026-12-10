@@ -1962,7 +1962,7 @@ in {
     diskScanIntervalSecs = lib.mkOption {
       type = lib.types.nullOr (lib.types.ints.between 0 2678400);
       default = null;
-      description = "Per-worktree size TTL in seconds and the scan pump cadence; the active worktree is measured at most every 120 s. Unset (null) = the binary's default.";
+      description = "Per-worktree size TTL in seconds; the scan pump has a fixed ten-minute quiet backstop. The active worktree is measured at most every 120 s. Unset (null) = the binary's default.";
     };
 
     diskMaxScanPerRound = lib.mkOption {
