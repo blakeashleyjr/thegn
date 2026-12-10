@@ -255,3 +255,33 @@ class CiRunnerPolicyTests(unittest.TestCase):
             if isinstance(runner, str) and "CI_RUNS_ON" in runner:
                 with self.subTest(job=name):
                     self.assertIn("github.event_name == 'workflow_dispatch'", runner)
+
+    def test_registration_denies_external_workflow_even_when_readiness_is_unset(self) -> None:
+        setup = (ROOT / "scripts" / "ci" / "ageless-runner-setup.sh").read_text(
+            encoding="utf-8"
+        )
+        admission = re.search(
+            r"runner_admission_preflight\(\) \{(?P<body>.*?)\n\}", setup, re.DOTALL
+        )
+        self.assertIsNotNone(admission, "runner registration must have an admission gate")
+        assert admission is not None
+        self.assertIn("return 1", admission.group("body"))
+        self.assertIn("workflow admission is not verified", admission.group("body"))
+        self.assertIn("runner_admission_preflight || return 1", setup)
+
+        # Runner-group admission applies before workflow readiness or the
+        # workflow's own runs-on expression can route a job to a runner.
+        main_body = setup.split("main() {", maxsplit=1)[1]
+        admission_index = main_body.index("runner_admission_preflight || return 1")
+        token_index = main_body.index("prepare_registration_token")
+        install_index = main_body.index("install_runner_loop")
+        admission_blocks_registration = (
+            admission_index < token_index < install_index
+            and "workflow admission is not verified" in admission.group("body")
+        )
+        for workflow, readiness in (("ci.yml", "unset"), ("unapproved.yml", "true")):
+            with self.subTest(workflow=workflow, readiness=readiness):
+                self.assertTrue(
+                    admission_blocks_registration,
+                    "setup must refuse registration before any workflow can route to it",
+                )

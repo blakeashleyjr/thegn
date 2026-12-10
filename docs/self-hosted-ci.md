@@ -1,9 +1,11 @@
 # Self-hosted CI on ageless-studio
 
 The CI workflow is the source of truth for triggers, jobs, and runner labels.
-Linux jobs default to GitHub-hosted `ubuntu-latest`. Self-hosted runners are an
-explicit opt-in through `CI_RUNS_ON` plus the dispatch, ref, SHA, approved
-actor, readiness, and protected-environment gates documented below. The macOS
+Linux jobs default to GitHub-hosted `ubuntu-latest`. This workflow has
+dispatch, ref, SHA, approved actor, readiness, and protected-environment gates
+for self-hosted selection. Runner registration is separately disabled by
+setup until GitHub runner-group access is independently restricted to the
+approved workflow and ref. The macOS
 job uses GitHub-hosted `macos-15`; Windows jobs use `windows-latest`.
 
 ## Security prerequisites
@@ -21,9 +23,10 @@ persistent self-hosted runner gives that code access to its host account and
 may let it poison `/nix/store`, sccache, `CARGO_HOME`, and the runner's `_work`
 directory for later jobs.
 
-Keep Linux jobs on GitHub-hosted runners unless the self-hosted host is isolated
-from administrator credentials and unrelated workloads, and its credentials
-and caches are isolated or disposable between untrusted jobs. Require approval
+Keep Linux jobs on GitHub-hosted runners. The workflow gate only affects jobs
+in this workflow; other repository workflows may target a registered runner
+if GitHub runner-group access permits it. Setup therefore completes preflight
+and stops before installing or enabling broker services. Require approval
 for **all outside contributors** in Settings → Actions. Approval is a human
 gate; it does not isolate a runner or make approved code safe. If these
 prerequisites cannot be met, do not opt in. Do not infer a narrower trust
@@ -33,35 +36,20 @@ policy from repository visibility or collaborator status.
 
 The runner setup script is in `scripts/ci/ageless-runner-setup.sh`. Run it on
 ageless-studio as an operator account, never as root or `thegn-ci`. Setup
-creates a dedicated system account named `thegn-ci`, with no login shell and no
-sudo access. Repository-controlled jobs run as per-job systemd `DynamicUser`
-identities. The root-owned broker still reads the registration token and
-controls transient units, so its host privilege boundary requires operator
-review. On NixOS, add the declaration printed by the script to
+validates the dedicated `thegn-ci` account policy, but safe mode does not
+create the account or install services. The current broker template still
+runs as root and reads the repository administration token; it is not approved
+for deployment. On NixOS, add the declaration printed by the script to
 `configuration.nix` and rebuild. NixOS generates `/etc/systemd/system`, so the
 script prints the declarative user/group module and refuses to install units
 there.
 
-Place a repository administration PAT in `/etc/thegn-ci/registration.token`
-with owner `root:root` and mode `0600`, or provide `GH_PAT` once in the setup
-environment. The script writes that environment value directly to the
-root-only token file and removes it from its environment. The operator's `gh`
-login is not used, and the token is never stored in the runner account or
-passed to a job. `NIX_GITHUB_TOKEN` is optional: all flake inputs are public, so
-no token is needed. Keep it unset because setup refuses it and it is not written
-to a runner `nix.conf`. CI does not pass `NIX_GITHUB_TOKEN` to workflow code on
-hosted or self-hosted runners; handle a rate-limit failure without exposing a
-PAT to repository-controlled jobs.
-
-To enter the token without putting it in shell history, run:
-
-```sh
-sudo install -d -m 0700 -o root -g root /etc/thegn-ci
-read -rsp 'GitHub administration PAT: ' registration_token; printf '\n'
-printf '%s' "$registration_token" | sudo install -m 0600 -o root -g root /dev/stdin /etc/thegn-ci/registration.token
-unset registration_token
-bash scripts/ci/ageless-runner-setup.sh
-```
+Do not provision a repository administration PAT or run the legacy token
+installation procedure. The current root broker design keeps long-lived
+registration authority on the host and is blocked pending a dedicated broker
+identity and short-lived registration authority. `NIX_GITHUB_TOKEN` is
+unneeded because the flake inputs are public; CI does not pass it to workflow
+code on hosted runners.
 
 Setup refuses an unsafe runner account when it is the operator or root, belongs
 to `sudo`, `wheel`, `admin`, `docker`, `podman`, `libvirt`, `kvm`, or `lxd`, has
@@ -75,29 +63,31 @@ uninstall each old service with its runner directory's `sudo ./svc.sh stop`
 and `sudo ./svc.sh uninstall`, remove its systemd drop-in, then deregister it
 with `./config.sh remove --token <remove-token>` before retrying setup.
 
-The root-owned systemd template starts a broker loop for each runner. The loop
-obtains one JIT configuration and passes it to a transient systemd unit through
-`LoadCredential`; the value is not placed in the unit's argv or environment.
-Each job runs as a fresh `DynamicUser` in a disposable runtime directory with a
-synthetic HOME, minimal PATH, read-only runner source, hidden host homes and
-Thegn control paths, and a read-only host filesystem except for its runtime
-directory. The unit has a runtime limit and cgroup-wide termination. On the
-next loop iteration the runner source is recreated from the authenticated
-archive, and systemd discards the prior runtime directory.
+The old root-owned loop obtains a one-use JIT configuration and passes it to a
+transient systemd unit through `LoadCredential`. The JIT value stays out of the
+`systemd-run` command line and environment, but the runner launcher receives
+the value in its own argv through `run.sh --jitconfig`. That invocation remains
+part of the host execution boundary. Setup no longer installs or starts this
+loop.
 
-The Nix store remains shared but is read-only inside the job. There is no
-shared writable Cargo registry or sccache, and no cache bin directory on PATH.
-Setup runs `systemd-analyze verify` against the isolation properties before
-installing services. This checks the host's unit syntax support, not kernel
-enforcement or the behavior of the host's Nix daemon and configuration.
+The old job unit exposed the shared Nix store read-only, but did not hide the
+host Nix daemon socket. A client could ask that daemon to realize paths in the
+shared store outside the job cgroup. Setup now masks that socket in the
+rendered job policy and requires strict `systemd-analyze` verification plus a
+credential-free launch probe. It still does not provide a disposable Nix
+store/builder, a per-job bounded workspace, or proof that host systemd enforces
+the properties. These gaps keep registration disabled.
 
-Keep protected jobs secretless until a task-bound short-lived credential
-broker exists. Shared caches are not enabled for self-hosted jobs; authenticated
-cache inputs and independent artifact validation remain open. The fixture
-`test/fixtures/ci-runner/isolation-canary.sh` checks host visibility and
-cross-job HOME cleanup, but it must still run on ageless-studio in consecutive
-jobs on the same runner slot. Until that evidence and credential/cache review
-are recorded, keep `CI_RUNNER_ISOLATION_READY` unset.
+Keep protected jobs secretless until task-bound issuance checks event, actor,
+repository, ref, workflow SHA, and environment protection. Shared caches are
+not enabled for self-hosted jobs; authenticated cache inputs and independent
+artifact validation remain open. The current canary checks assumed paths and
+HOME cleanup, but is not evidence until trusted positive controls prove the
+host sentinels exist, a host-side verifier records descendant termination and
+workspace/executable disposal after cancellation, timeout, failure, and
+restart, and a trusted artifact is compared independently. Ageless-studio
+execution and receipts are pending operator action. Keep
+`CI_RUNNER_ISOLATION_READY` unset.
 
 ## Bootstrap artifacts are authenticated before execution
 
@@ -147,11 +137,12 @@ Pins are reviewed repository data, never fetched at run time. To move one:
 5. Run `just test-bootstrap`, which exercises the pins, the origin allowlist,
    archive validation, and every refusal without touching the network or sudo.
 
-Two isolation gaps remain open: all concurrent jobs use the same `thegn-ci`
-UID, so one job may inspect or modify another job's processes and files; and
-the account has no cron/at denial configured, so persistence through `crontab`
-or `at` has not been closed. Do not treat the shared runner as suitable for
-untrusted jobs until both are addressed.
+Further host gaps remain open: the broker loops run as root, cron and `at`
+persistence controls have not been verified, workspace storage has no per-job
+quota, and the broker still holds long-lived registration authority. Jobs use
+per-unit `DynamicUser` identities, but cross-job cleanup and isolation still
+need host evidence. Setup refuses to register or enable runners until these
+platform and host boundaries have independent evidence.
 
 ## Verify runners
 
@@ -182,8 +173,15 @@ environment: ${{ github.event_name == 'workflow_dispatch' && github.repository =
 
 ### Opt in to self-hosted Linux runners
 
-Only after the security prerequisites above are met, configure the trusted
-actor and approval gates, then set the runner labels:
+Do not opt in yet. Setup refuses registration even when
+`RUNNER_REGISTRATION_ENABLED=1`, because this repository cannot verify the
+GitHub runner-group workflow allowlist. Before any future opt-in, an operator
+must restrict runner-group access to the approved workflow and ref and
+independently verify that server-side policy. Workflow variables do not enforce
+that restriction.
+
+After every host and platform acceptance item is complete, configure the
+trusted actor and approval gates, then set the runner labels:
 
 ```sh
 gh variable set CI_RUNNER_APPROVED_ACTOR --body <account>
@@ -191,6 +189,7 @@ gh variable set CI_RUNNER_ISOLATION_READY --body true
 gh variable set CI_RUNS_ON --body '["self-hosted", "ageless"]'
 ```
 
+Do not set `CI_RUNNER_ISOLATION_READY` while acceptance evidence is pending.
 Every selected Linux job also uses the `self-hosted-ci` environment. Configure
 it with required trusted reviewers and a deployment branch rule limited to
 `main`. Pull requests, `pull_request_target`, `workflow_call`, forks, schedules,
@@ -201,10 +200,15 @@ select GitHub-hosted `ubuntu-latest`. Regression tests model these cases in
 
 ### Roll back to the GitHub-hosted default
 
-To remove the override and restore `ubuntu-latest`, run:
+To roll back selection and registration, stop and disable every
+`thegn-ci-runner@*.service`, deregister existing runners, and restrict the
+GitHub runner group to no workflows. Then remove the selection settings to
+restore `ubuntu-latest`:
 
 ```sh
 gh variable delete CI_RUNS_ON
+gh variable delete CI_RUNNER_ISOLATION_READY
+gh variable delete CI_RUNNER_APPROVED_ACTOR
 ```
 
 Inspect the current setting; the fallback shown for an unset variable is the
@@ -219,14 +223,9 @@ The `macos-15` and `windows-latest` jobs do not use `CI_RUNS_ON`.
 ## Host operations
 
 ```sh
-# Restart a root-owned runner loop; its next iteration starts a fresh JIT job
-sudo systemctl restart thegn-ci-runner@1.service
-
-# Refresh the runner payload and loop configuration
-bash scripts/ci/ageless-runner-setup.sh
-
-# Inspect the shared Nix store
-nix-collect-garbage -d
+# Inspect whether any legacy/current runner loop is still active
+systemctl list-units 'thegn-ci-runner@*.service' --all --no-pager
+gh api repos/blakeashleyjr/thegn/actions/runners --jq '.runners[]|{name,status}'
 
 # Remove runner loops, their root-only token, and runner data
 bash scripts/ci/ageless-runner-uninstall.sh
@@ -235,9 +234,9 @@ bash scripts/ci/ageless-runner-uninstall.sh
 REMOVE_USER=1 bash scripts/ci/ageless-runner-uninstall.sh
 ```
 
-The uninstaller handles the hardened ephemeral layout. For a legacy persistent
-installation, use the manual `svc.sh` and `config.sh remove` steps above before
-removing its old runner directory and drop-in.
+Keep all runner loops stopped and deregistered. The setup script only performs
+preflight and refuses to install services until the remaining platform gates
+have been verified.
 
 Self-hosted jobs queue while the runner loop is offline; see the rollback
 section above to restore GitHub-hosted Linux runners.

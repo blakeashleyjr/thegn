@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Configure root-owned JIT runner loops. Run this script as an operator; jobs
-# execute as the isolated, non-login thegn-ci account.
+# Preflight the legacy root-owned JIT runner design. Safe mode refuses to
+# register runners or install broker services until the platform gates pass.
 set -euo pipefail
 
 # shellcheck source=scripts/lib/bootstrap-artifacts.sh
@@ -52,6 +52,12 @@ RUNNER_UNIT_FILE="${RUNNER_UNIT_FILE:-/etc/systemd/system/thegn-ci-runner@.servi
 RUNNER_ARCHIVE_FILE="${RUNNER_ARCHIVE_FILE:-$RUNNER_BASE/$RUNNER_TARBALL}"
 NIX_GITHUB_TOKEN="${NIX_GITHUB_TOKEN:-}"
 GH_PAT="${GH_PAT:-}"
+
+# GitHub's workflow-level runner selection expression does not control other
+# workflows that can target a registered self-hosted runner. This repository
+# cannot prove the runner group's workflow allowlist from this setup process,
+# so registration stays disabled until that platform control is enforceable.
+RUNNER_REGISTRATION_ENABLED="${RUNNER_REGISTRATION_ENABLED:-0}"
 
 log() { printf '\033[1;36m▸ %s\033[0m\n' "$*"; }
 die() {
@@ -153,6 +159,15 @@ runner_preflight() {
     return 1
   fi
   return 0
+}
+
+runner_admission_preflight() {
+  if [ "$RUNNER_REGISTRATION_ENABLED" != 1 ]; then
+    die 'runner registration is disabled; configure and independently verify a GitHub runner group restricted to the approved workflow and ref before enabling registration'
+    return 1
+  fi
+  die 'runner registration cannot be enabled by this setup: GitHub runner-group workflow admission is not verified'
+  return 1
 }
 
 ensure_runner_account() {
@@ -318,7 +333,7 @@ while :; do
     -p "LoadCredential=jitconfig:$jit_file" \
     -p PrivateTmp=yes -p PrivateDevices=yes -p ProtectHome=tmpfs \
     -p ProtectSystem=strict -p "ReadWritePaths=/run/thegn-ci-job-$index" \
-    -p "InaccessiblePaths=$runner_base /run/user /run/thegn /home /root" \
+    -p "InaccessiblePaths=-$runner_base /run/user -/run/thegn /home /root /nix/var/nix/daemon-socket/socket" \
     -p "BindReadOnlyPaths=$dir:/run/thegn-ci-runner-source" \
     -p ProtectProc=invisible -p ProcSubset=pid -p NoNewPrivileges=yes \
     -p RestrictSUIDSGID=yes -p LockPersonality=yes \
@@ -327,7 +342,7 @@ while :; do
     -p "PartOf=thegn-ci-runner@$index.service" \
     -p "WorkingDirectory=/run/thegn-ci-job-$index" \
     --setenv="HOME=/run/thegn-ci-job-$index/home" --setenv="PATH=$minimal_path" \
-    -- /bin/bash -c 'set -e; cp -R --no-preserve=ownership /run/thegn-ci-runner-source/. "$RUNTIME_DIRECTORY/"; chmod -R u+w "$RUNTIME_DIRECTORY"; rm -rf "$RUNTIME_DIRECTORY/_work" "$RUNTIME_DIRECTORY/home"; mkdir -m 0700 "$RUNTIME_DIRECTORY/_work" "$RUNTIME_DIRECTORY/home"; exec "$RUNTIME_DIRECTORY/run.sh" --jitconfig "$(<"$CREDENTIALS_DIRECTORY/jitconfig")"' || {
+    -- /bin/bash -c 'set -e; cp -R --no-preserve=ownership /run/thegn-ci-runner-source/. "$RUNTIME_DIRECTORY/"; chmod -R u+w "$RUNTIME_DIRECTORY"; rm -rf "$RUNTIME_DIRECTORY/_work" "$RUNTIME_DIRECTORY/home"; mkdir -m 0700 "$RUNTIME_DIRECTORY/_work" "$RUNTIME_DIRECTORY/home"; exec /usr/bin/env -i HOME="$RUNTIME_DIRECTORY/home" PATH="$PATH" RUNTIME_DIRECTORY="$RUNTIME_DIRECTORY" CREDENTIALS_DIRECTORY="$CREDENTIALS_DIRECTORY" "$RUNTIME_DIRECTORY/run.sh" --jitconfig "$(<"$CREDENTIALS_DIRECTORY/jitconfig")"' || {
       status=$?
       rm -f -- "$jit_file"
       jit_file=""
@@ -389,7 +404,7 @@ PrivateDevices=yes
 ProtectHome=tmpfs
 ProtectSystem=strict
 ReadWritePaths=/run/thegn-ci-isolation-preflight
-InaccessiblePaths=/home /root /run/user
+InaccessiblePaths=/home /root /run/user -/run/thegn /nix/var/nix/daemon-socket/socket
 BindReadOnlyPaths=/etc/hosts:/run/thegn-ci-runner-source
 ProtectProc=invisible
 ProcSubset=pid
@@ -412,14 +427,42 @@ verify_job_isolation_support() {
     die 'systemd-analyze is required to validate the isolation unit before setup'
     return 1
   }
-  probe="$(mktemp --suffix=.service)"
-  render_job_isolation_probe >"$probe"
-  systemd-analyze verify "$probe" || status=$?
+  if ! probe="$(mktemp --suffix=.service)"; then
+    die 'cannot create a temporary systemd isolation unit for verification'
+    return 1
+  fi
+  if ! render_job_isolation_probe >"$probe"; then
+    rm -f -- "$probe"
+    die 'cannot write the temporary systemd isolation unit'
+    return 1
+  fi
+  systemd-analyze --recursive-errors=all verify "$probe" || status=$?
   rm -f -- "$probe"
   if [ "$status" -ne 0 ]; then
     die 'systemd rejected one or more required per-job isolation properties'
     return 1
   fi
+}
+
+probe_job_isolation_launch() {
+  local probe_home="/run/thegn-ci-isolation-probe-home-$$"
+  systemd-run --wait --collect --quiet --unit="thegn-ci-isolation-probe-$$" \
+    -p DynamicUser=yes -p "RuntimeDirectory=thegn-ci-isolation-probe-$$" \
+    -p RuntimeDirectoryPreserve=no -p RuntimeDirectoryMode=0700 \
+    -p PrivateTmp=yes -p PrivateDevices=yes -p ProtectHome=tmpfs \
+    -p ProtectSystem=strict \
+    -p "ReadWritePaths=/run/thegn-ci-isolation-probe-$$" \
+    -p "InaccessiblePaths=-$RUNNER_BASE /run/user -/run/thegn /home /root /nix/var/nix/daemon-socket/socket" \
+    -p ProtectProc=invisible -p ProcSubset=pid -p NoNewPrivileges=yes \
+    -p RestrictSUIDSGID=yes -p LockPersonality=yes \
+    -p ProtectKernelTunables=yes -p ProtectKernelModules=yes \
+    -p ProtectControlGroups=yes -p KillMode=control-group \
+    -p TimeoutStopSec=15s -p SendSIGKILL=yes -p RuntimeMaxSec=30s \
+    --setenv="HOME=$probe_home" --setenv='PATH=/usr/bin:/bin' \
+    -- /usr/bin/env -i "HOME=$probe_home" PATH=/usr/bin:/bin /bin/true || {
+      die 'credential-free systemd launch probe failed; required isolation may not be effective'
+      return 1
+    }
 }
 
 render_runner_env() {
@@ -763,6 +806,8 @@ main() {
     return 1
   }
   verify_job_isolation_support || return 1
+  probe_job_isolation_launch || return 1
+  runner_admission_preflight || return 1
   local tool
   for tool in curl tar jq; do command -v "$tool" >/dev/null || {
     die "missing '$tool'"
@@ -775,7 +820,6 @@ main() {
   install_nix_if_missing
   install_runner_payload
   install_runner_loop
-  log "done. Verify in GitHub Settings → Actions → Runners (expect $RUNNER_COUNT ephemeral runners)."
 }
 
 if [ "${THEGN_CI_SETUP_SOURCE_ONLY:-0}" != 1 ]; then main "$@"; fi
