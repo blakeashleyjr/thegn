@@ -147,7 +147,7 @@ the multiline consent prompt; `y` explicitly accepts, while Enter, `n`, or Esc
 leaves consent off. The prompt names both token destinations, the polling
 cadence, and the Anthropic restriction before the token is read.
 The findings behind these choices are recorded in the
-[usage source review](../usage-source-review.md).
+[usage source review](https://github.com/blakeashleyjr/thegn/blob/main/docs/usage-source-review.md).
 
 `[usage] hidden` is a list of account labels or credential-home paths excluded
 from the overlay and statusbar badge. It defaults to `[]`. Press `t` in the
