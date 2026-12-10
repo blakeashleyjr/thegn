@@ -787,6 +787,51 @@ fn concurrent_share_state_creation_agrees_on_one_manifest() {
     });
 }
 
+#[test]
+fn concurrent_share_state_creation_waits_out_a_staged_publisher() {
+    let temp = tempfile::tempdir().expect("temporary root");
+    let base = temp.path().join("state");
+    let worktree = temp.path().join("worktree");
+    std::fs::create_dir_all(&worktree).expect("worktree fixture");
+    let (staged_tx, staged_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+
+    std::thread::scope(|scope| {
+        let creator = scope.spawn(|| {
+            share_state_dir_at_with_staged_hook(
+                &base,
+                &worktree,
+                "bore",
+                3000,
+                8,
+                || {
+                    staged_tx.send(()).expect("signal staged manifest");
+                    resume_rx.recv().expect("resume staged publisher");
+                },
+            )
+        });
+        staged_rx.recv().expect("creator staged complete manifest");
+
+        // The first creator is paused after writing its manifest but before
+        // publishing the directory. A second process can publish its own
+        // complete directory without observing a partial owner manifest.
+        let contender = share_state_dir_at(&base, &worktree, "bore", 3000, 8);
+        resume_tx.send(()).expect("resume first publisher");
+        let contender = contender.expect("contender publishes complete state");
+        let manifest = std::fs::read(contender.join("owner.manifest"))
+            .expect("published owner manifest");
+        assert!(String::from_utf8_lossy(&manifest).starts_with("share-state-v1\n"));
+
+        assert_eq!(
+            creator
+                .join()
+                .expect("creator thread")
+                .expect("creator resolves race"),
+            contender
+        );
+    });
+}
+
 // ── frp ─────────────────────────────────────────────────────────────────────
 
 #[test]
