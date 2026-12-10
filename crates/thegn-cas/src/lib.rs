@@ -10,14 +10,15 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{Arc, Mutex, OnceLock, Weak, atomic::{AtomicU64, Ordering}},
 };
 
 static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
+static STORE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "WireDigest", deny_unknown_fields, rename_all = "camelCase")]
@@ -49,6 +50,7 @@ impl Digest {
 #[derive(Debug, Clone)]
 pub struct ObjectStore {
     root: PathBuf,
+    lock: Arc<Mutex<()>>,
 }
 
 impl ObjectStore {
@@ -58,21 +60,28 @@ impl ObjectStore {
         fs::create_dir_all(path)?;
         let metadata = fs::symlink_metadata(path)?;
         ensure!(metadata.is_dir(), "object store root must be a directory");
+        let path = fs::canonicalize(path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
         }
         // Retrying initialization must also complete the parent boundary if
         // an earlier open created this directory and failed before returning.
-        sync_directory(path)?;
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        sync_directory(parent)?;
+        sync_directory(&path)?;
+        // Sync each ancestor edge, including ancestors created by an earlier
+        // failed initialization. Canonicalization resolves symlinked parents.
+        let mut boundary = path.as_path();
+        while let Some(parent) = boundary.parent() {
+            sync_directory(parent)?;
+            boundary = parent;
+            if parent.parent().is_none() {
+                break;
+            }
+        }
         Ok(Self {
             root: path.to_path_buf(),
+            lock: store_lock(&path)?,
         })
     }
 
@@ -80,6 +89,10 @@ impl ObjectStore {
     /// Failed writes attempt to remove their private staging file; a failed
     /// cleanup may leave a staging entry, which collection ignores.
     pub fn put(&self, bytes: &[u8]) -> Result<Digest> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("object store lock poisoned"))?;
         self.put_with_writer(bytes, |file, bytes| file.write_all(bytes))
     }
 
@@ -193,10 +206,27 @@ impl ObjectStore {
 
     /// Removes stored objects not named by `referenced` and returns the count.
     ///
-    /// Callers must exclude object publication and reference changes for the
-    /// entire interval from taking the live-digest snapshot through this sweep.
+    /// Callers must keep external reference changes stable while this sweep
+    /// runs; store pin publication is serialized with the sweep internally.
     pub fn collect_garbage(&self, referenced: &[Digest]) -> Result<usize> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("object store lock poisoned"))?;
         let referenced = referenced.iter().map(Digest::hash).collect::<BTreeSet<_>>();
+        let pins_dir = self.root.join("pins");
+        let mut pinned = BTreeSet::new();
+        if pins_dir.exists() {
+            for entry in fs::read_dir(&pins_dir)? {
+                let bytes = fs::read(entry?.path())?;
+                for line in bytes.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
+                    let line = std::str::from_utf8(line)?;
+                    let hash = line.split_once(' ').map(|(hash, _)| hash).unwrap_or("");
+                    ensure!(is_digest_hash(hash), "invalid pin manifest");
+                    pinned.insert(hash.to_owned());
+                }
+            }
+        }
         let mut removed = 0;
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
@@ -204,7 +234,11 @@ impl ObjectStore {
             let Some(hash) = name.to_str() else {
                 continue;
             };
-            if !is_digest_hash(hash) || referenced.contains(hash) || !entry.file_type()?.is_file() {
+            if !is_digest_hash(hash)
+                || referenced.contains(hash)
+                || pinned.contains(hash)
+                || !entry.file_type()?.is_file()
+            {
                 continue;
             }
             fs::remove_file(entry.path())?;
@@ -212,11 +246,80 @@ impl ObjectStore {
         }
         Ok(removed)
     }
+
+    /// Verifies and durably pins the complete reachable directory closure.
+    /// `closure` must contain each root, directory, and file digest exactly once.
+    pub fn pin(&self, root: &Digest, closure: &[Digest]) -> Result<()> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("object store lock poisoned"))?;
+        let verified = self.verified_closure(root)?;
+        let supplied = closure
+            .iter()
+            .map(|digest| (digest.hash.clone(), digest.size_bytes))
+            .collect::<BTreeSet<_>>();
+        ensure!(supplied.len() == closure.len(), "duplicate digest in pin closure");
+        ensure!(supplied == verified, "pin closure does not match reachable objects");
+        sync_directory(&self.root)?;
+        let pins = self.root.join("pins");
+        fs::create_dir_all(&pins)?;
+        sync_directory(&self.root)?;
+        let pin = pins.join(root.hash());
+        let manifest = verified
+            .iter()
+            .map(|(hash, size)| format!("{hash} {size}\n"))
+            .collect::<String>();
+        if pin.exists() {
+            ensure!(fs::read(&pin)? == manifest.as_bytes(), "existing pin manifest is invalid");
+            sync_directory(&pins)?;
+            return Ok(());
+        }
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        let mut file = options.open(&pin)?;
+        file.write_all(manifest.as_bytes())?;
+        file.sync_all()?;
+        sync_directory(&pins)?;
+        Ok(())
+    }
+
+    fn verified_closure(&self, root: &Digest) -> Result<BTreeSet<(String, i64)>> {
+        let mut pending = vec![(root.clone(), true)];
+        let mut seen = BTreeSet::new();
+        while let Some((digest, is_directory)) = pending.pop() {
+            if !seen.insert((digest.hash.clone(), digest.size_bytes)) {
+                continue;
+            }
+            let bytes = self.read(&digest)?;
+            if is_directory {
+                let directory = Directory::decode(bytes.as_slice())?;
+                for file in directory.files { pending.push((file.digest.try_into()?, false)); }
+                for directory in directory.directories { pending.push((directory.digest.try_into()?, true)); }
+            }
+        }
+        Ok(seen)
+    }
+}
+
+fn store_lock(path: &Path) -> Result<Arc<Mutex<()>>> {
+    let locks = STORE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut locks = locks
+        .lock()
+        .map_err(|_| anyhow::anyhow!("store lock registry poisoned"))?;
+    if let Some(lock) = locks.get(path).and_then(Weak::upgrade) {
+        return Ok(lock);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(path.to_path_buf(), Arc::downgrade(&lock));
+    Ok(lock)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Digest, ObjectStore, inject_directory_sync_failure};
+    use super::{Digest, ObjectStore};
+    #[cfg(unix)]
+    use super::inject_directory_sync_failure;
     use std::{fs, io::Write, sync::mpsc, thread};
 
     #[test]
@@ -258,6 +361,8 @@ mod tests {
 
         assert!(ObjectStore::open(&root).is_err());
         assert!(root.is_dir());
+        inject_directory_sync_failure(parent.path(), 1);
+        assert!(ObjectStore::open(&root).is_err());
         assert!(ObjectStore::open(&root).is_ok());
     }
 
@@ -271,7 +376,107 @@ mod tests {
 
         assert!(store.put(b"durable object").is_err());
         assert!(parent.path().join(digest.hash()).is_file());
+        inject_directory_sync_failure(parent.path(), 1);
+        assert!(store.put(b"durable object").is_err());
         assert_eq!(store.put(b"durable object").unwrap(), digest);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_open_retry_syncs_ancestor_boundary() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("a/b/store");
+        let ancestor = parent.path().join("a");
+        inject_directory_sync_failure(&ancestor, 1);
+        assert!(ObjectStore::open(&root).is_err());
+        inject_directory_sync_failure(&ancestor, 1);
+        assert!(ObjectStore::open(&root).is_err());
+        assert!(ObjectStore::open(&root).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_accepts_symlinked_parent() {
+        let parent = tempfile::tempdir().unwrap();
+        let real = parent.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let alias = parent.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        assert!(ObjectStore::open(alias.join("store")).is_ok());
+    }
+
+    #[test]
+    fn pin_rejects_invalid_closures_and_collect_preserves_pin() {
+        let parent = tempfile::tempdir().unwrap();
+        let store = ObjectStore::open(parent.path()).unwrap();
+        let file = store.put(b"file").unwrap();
+        let nested_bytes = super::encode_directory(vec![(
+            "file".into(),
+            super::Entry::File {
+                digest: file.clone(),
+                executable: false,
+            },
+        )])
+        .unwrap();
+        let nested = store.put(&nested_bytes).unwrap();
+        let root_bytes = super::encode_directory(vec![(
+            "nested".into(),
+            super::Entry::Directory(nested.clone()),
+        )])
+        .unwrap();
+        let root = store.put(&root_bytes).unwrap();
+        let closure = vec![root.clone(), nested.clone(), file.clone()];
+
+        assert!(store
+            .pin(
+                &root,
+                &[root.clone(), nested.clone(), file.clone(), file.clone()]
+            )
+            .is_err());
+        assert!(store.pin(&root, &[root.clone(), nested.clone()]).is_err());
+        let assert_extra = Digest::of(b"extra");
+        assert!(store
+            .pin(
+                &root,
+                &[root.clone(), nested.clone(), file.clone(), assert_extra]
+            )
+            .is_err());
+        let false_size = Digest::try_from(super::WireDigest {
+            hash: file.hash().to_owned(),
+            size_bytes: file.size_bytes() + 1,
+        })
+        .unwrap();
+        assert!(store
+            .pin(&root, &[root.clone(), nested.clone(), false_size])
+            .is_err());
+        store.pin(&root, &closure).unwrap();
+        let extra = store.put(b"collect me").unwrap();
+        assert_eq!(store.collect_garbage(&[]).unwrap(), 1);
+        assert!(store.read(&root).is_ok());
+        assert!(store.read(&nested).is_ok());
+        assert!(store.read(&file).is_ok());
+        assert!(store.read(&extra).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pin_retry_syncs_published_pin_before_success() {
+        let parent = tempfile::tempdir().unwrap();
+        let store = ObjectStore::open(parent.path()).unwrap();
+        let root = store.put(&[]).unwrap();
+        inject_directory_sync_failure(&parent.path().join("pins"), 1);
+        assert!(store.pin(&root, std::slice::from_ref(&root)).is_err());
+        assert!(parent.path().join("pins").join(root.hash()).is_file());
+        inject_directory_sync_failure(&parent.path().join("pins"), 1);
+        assert!(store.pin(&root, std::slice::from_ref(&root)).is_err());
+        assert!(store.pin(&root, std::slice::from_ref(&root)).is_ok());
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn open_reports_unsupported_durability_without_directory_sync() {
+        let parent = tempfile::tempdir().unwrap();
+        assert!(ObjectStore::open(parent.path().join("store")).is_err());
     }
 
     #[cfg(unix)]
@@ -359,20 +564,23 @@ fn sync_directory(path: &Path) -> Result<()> {
 
 #[cfg(not(unix))]
 fn sync_directory(_path: &Path) -> Result<()> {
-    Ok(())
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "durable object storage requires directory sync support",
+    ).into())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     static FAIL_DIRECTORY_SYNC: std::cell::RefCell<Option<(PathBuf, usize)>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn inject_directory_sync_failure(path: &Path, occurrence: usize) {
     FAIL_DIRECTORY_SYNC.with(|fault| *fault.borrow_mut() = Some((path.to_owned(), occurrence)));
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn injected_sync_failure(path: &Path) -> Result<()> {
     use anyhow::bail;
     FAIL_DIRECTORY_SYNC.with(|fault| {
