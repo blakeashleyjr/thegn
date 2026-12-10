@@ -393,7 +393,7 @@ fn resolve_registered(rows: &[WorkspaceRow], arg: &str) -> Result<String> {
             return Ok(found);
         }
     }
-    if given.is_absolute() {
+    if given.is_absolute() && given.is_dir() {
         let containing = rows
             .iter()
             .filter(|row| {

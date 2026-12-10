@@ -130,6 +130,20 @@ Deleting a workspace SHALL require confirmation and MUST remove the database reg
 - **WHEN** the user deletes the only remaining workspace
 - **THEN** the session falls back to an empty home rather than leaving no context
 
+### Requirement: Forgetting a registered workspace by path is deliberate
+
+The offline `thegn repo forget` command SHALL resolve a nested path to a
+registered workspace only when that path names an existing directory, and MUST
+refuse an unmatched path without changing the registry. It MUST leave files
+and git worktrees untouched.
+
+#### Scenario: A nonexistent nested path does not forget its parent repo
+
+- **WHEN** `thegn repo forget --apply` receives a nonexistent path beneath a
+  registered workspace
+- **THEN** the command refuses and leaves the registry and filesystem
+  unchanged
+
 ### Requirement: A workspace may belong to a zone
 
 A workspace SHALL optionally belong to exactly one zone within its profile,

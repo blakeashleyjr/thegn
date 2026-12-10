@@ -317,6 +317,34 @@ fn a_directory_inside_a_registered_workspace_resolves_to_it() {
 }
 
 #[test]
+fn a_nonexistent_path_inside_a_registered_workspace_is_rejected_without_changes() {
+    let state = IsolatedState::new();
+    let db = Db::open().unwrap();
+    let app = seed(&db, state.root(), "app");
+    seed(&db, state.root(), "lib");
+    let before = dump(&db_file(&state));
+    let malformed = Path::new(&app.repo).join("does-not-exist");
+
+    let error = run_forget(
+        &db,
+        &state,
+        &ForgetArgs {
+            paths: vec![malformed.to_string_lossy().into_owned()],
+            apply: true,
+            ..ForgetArgs::default()
+        },
+    )
+    .unwrap_err();
+
+    assert!(
+        format!("{error:#}").contains("no registered workspace matches"),
+        "{error:#}"
+    );
+    assert_eq!(dump(&db_file(&state)), before);
+    assert!(app.marker.exists());
+}
+
+#[test]
 fn dry_run_changes_nothing() {
     let state = IsolatedState::new();
     let db = Db::open().unwrap();
