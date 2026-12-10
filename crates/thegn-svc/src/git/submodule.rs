@@ -4,7 +4,7 @@
 //! provider-side adapter. Summaries are local-object-only and never fetch as a
 //! side effect of rendering.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::HashMap;
 
 use thegn_core::remote::GitLoc;
@@ -14,7 +14,7 @@ use thegn_core::submodule::{
     parse_submodule_status,
 };
 
-use super::{FileStatus, parse_status_porcelain, run, run_text_strict, run_w};
+use super::{FileStatus, parse_status_porcelain, run, run_status, run_text_strict, run_w};
 
 /// Recursive initialization is blocked until the complete nested metadata
 /// closure can be pinned and approved at the executing repository authority.
@@ -108,13 +108,33 @@ pub(crate) fn parse_raw_diffs(output: &str) -> Result<Vec<SubmoduleDiff>> {
     Ok(diffs)
 }
 
-fn has_gitmodules(loc: &GitLoc) -> bool {
+fn has_gitmodules(loc: &GitLoc) -> Result<bool> {
     match loc {
-        GitLoc::Local(path) => path.join(".gitmodules").is_file(),
+        GitLoc::Local(path) => match std::fs::metadata(path.join(".gitmodules")) {
+            Ok(metadata) if metadata.is_file() => Ok(true),
+            Ok(_) => anyhow::bail!(".gitmodules exists but is not a regular file"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error).context("stat .gitmodules"),
+        },
         // A remote/provider checkout cannot be inspected with local fs APIs.
         // The committed root-level file is the useful lifecycle signal there.
-        _ => super::run_status(loc, &["cat-file", "-e", "HEAD:.gitmodules"])
-            .is_ok_and(|(exit, _)| exit == 0),
+        // `ls-tree` succeeds with empty output when the path is absent, while
+        // repository, bridge, and transport errors remain errors.
+        _ => {
+            let (exit, out) = super::run_status(
+                loc,
+                &["ls-tree", "--name-only", "-z", "HEAD", "--", ".gitmodules"],
+            )?;
+            anyhow::ensure!(
+                exit == 0,
+                "git ls-tree .gitmodules exited with status {exit}"
+            );
+            match out.as_str() {
+                "" => Ok(false),
+                ".gitmodules\0" => Ok(true),
+                _ => anyhow::bail!("git ls-tree .gitmodules returned malformed output"),
+            }
+        }
     }
 }
 
@@ -179,7 +199,7 @@ fn recorded_gitlinks(loc: &GitLoc) -> Result<HashMap<String, String>> {
 /// provider-side operation. An absent root .gitmodules is an empty state, not
 /// an error, so ordinary git views remain usable.
 pub(crate) fn states(loc: &GitLoc) -> Result<Vec<SubmoduleState>> {
-    if !has_gitmodules(loc) {
+    if !has_gitmodules(loc)? {
         return Ok(Vec::new());
     }
     let status_output = run(loc, &["submodule", "status", "--recursive"])?;
@@ -507,6 +527,13 @@ mod tests {
     fn states_without_gitmodules_is_empty_ok() {
         let repo = TestRepo::new("submodule-states-no-gitmodules");
         assert!(states(&repo.loc()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn invalid_gitmodules_metadata_is_an_error_not_absence() {
+        let repo = TestRepo::new("submodule-states-invalid-gitmodules");
+        std::fs::create_dir(repo.dir.join(".gitmodules")).unwrap();
+        assert!(states(&repo.loc()).is_err());
     }
 
     #[test]

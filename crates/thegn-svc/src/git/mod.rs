@@ -1737,6 +1737,39 @@ fn parse_ahead_behind(out: &str) -> Option<(usize, usize)> {
     }
 }
 
+/// Parse the optional upstream counts from `git status --porcelain=v2
+/// --branch`. The successful status command omits `branch.ab` when no upstream
+/// is configured; malformed or duplicate records are read failures.
+fn parse_status_ahead_behind(out: &str) -> Result<Option<(usize, usize)>> {
+    let mut counts = None;
+    for line in out.lines() {
+        let Some(value) = line.strip_prefix("# branch.ab ") else {
+            continue;
+        };
+        anyhow::ensure!(
+            counts.is_none(),
+            "git status returned duplicate branch.ab records"
+        );
+        let mut fields = value.split_ascii_whitespace();
+        let ahead = fields
+            .next()
+            .and_then(|field| field.strip_prefix('+'))
+            .and_then(|number| number.parse::<usize>().ok())
+            .context("git status returned malformed ahead count")?;
+        let behind = fields
+            .next()
+            .and_then(|field| field.strip_prefix('-'))
+            .and_then(|number| number.parse::<usize>().ok())
+            .context("git status returned malformed behind count")?;
+        anyhow::ensure!(
+            fields.next().is_none(),
+            "git status returned extra branch.ab fields"
+        );
+        counts = Some((ahead, behind));
+    }
+    Ok(counts)
+}
+
 /// Backstop staleness bound for [`glyph_base`]'s per-loc cache. A repo's default
 /// branch is effectively immutable, so this only bounds how long a repo that
 /// *gained* an `origin/HEAD` mid-session keeps serving the `main`/`master`
@@ -2246,6 +2279,8 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
         if include_submodules {
             specs.push(vec!["submodule", "status", "--recursive"]);
         }
+        let upstream_status_idx = specs.len();
+        specs.push(vec!["status", "--porcelain=v2", "--branch"]);
         let want = specs.len();
         let cmds: Vec<Vec<String>> = specs
             .iter()
@@ -2253,10 +2288,16 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
             .collect();
         match b.exec_batch(&cmds, &[]) {
             Ok(r) if r.len() == want => {
-                // A non-zero exit means "no upstream" — data, not an error.
-                let ahead_behind = Ok((r[1].exit == 0)
-                    .then(|| parse_ahead_behind(&r[1].stdout))
-                    .flatten());
+                let ahead_behind = match r.get(upstream_status_idx) {
+                    Some(result) if result.exit == 0 => parse_status_ahead_behind(&result.stdout),
+                    Some(result) => Err(anyhow::anyhow!(
+                        "git status upstream read failed: {}",
+                        result.stderr.trim()
+                    )),
+                    None => Err(anyhow::anyhow!(
+                        "git status upstream result missing from batch"
+                    )),
+                };
                 let branch = if r[2].exit == 0 {
                     Ok(r[2].stdout.trim().to_string())
                 } else {
@@ -3832,6 +3873,25 @@ mod tests {
         // the parser returns (ahead, behind).
         assert_eq!(parse_ahead_behind("2\t5"), Some((5, 2)));
         assert_eq!(parse_ahead_behind("0\t0"), Some((0, 0)));
+    }
+
+    #[test]
+    fn bridged_upstream_status_distinguishes_absence_and_counts() {
+        assert_eq!(
+            parse_status_ahead_behind("# branch.oid abc\n# branch.head main\n# branch.ab +5 -2\n")
+                .unwrap(),
+            Some((5, 2))
+        );
+        assert_eq!(
+            parse_status_ahead_behind("# branch.oid abc\n# branch.head main\n").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn bridged_upstream_status_rejects_malformed_counts() {
+        assert!(parse_status_ahead_behind("# branch.ab +x -2\n").is_err());
+        assert!(parse_status_ahead_behind("# branch.ab +1 -2\n# branch.ab +0 -0\n").is_err());
     }
 
     #[test]
