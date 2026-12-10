@@ -1452,6 +1452,18 @@
       "summary": "Complete runtime TUI localization and define plugin-visible string participation."
     },
     {
+      "change": "fence-merge-queue-transitions",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-229",
+          "project": "Alpha Reliability & State Compatibility"
+        }
+      ],
+      "summary": "Specify a typed, versioned and ownership-fenced merge-queue transition contract across mutation surfaces."
+    },
+    {
       "change": "file-pipeline-worktrees-by-default",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
