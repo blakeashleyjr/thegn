@@ -1005,6 +1005,18 @@
       "summary": "Bare target lanes can be reclaimed from verified owner markers; marker production and worktree-store verification remain open."
     },
     {
+      "change": "bind-diagnostic-evidence-to-worktree-runs",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-518",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Specify versioned canonical scope and bounded, exclusive hook-run evidence, split into independently mergeable implementation slices."
+    },
+    {
       "change": "bind-identity-commit-signing",
       "lifecycle": "active",
       "disposition": "residual-split",
