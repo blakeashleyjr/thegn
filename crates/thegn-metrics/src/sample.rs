@@ -366,12 +366,7 @@ impl StatsSampler {
             self.sys.refresh_cpu_usage();
             if self.cpu_primed {
                 snap.cpu_pct = Some(pct_u8(self.sys.global_cpu_usage()));
-                snap.cpu_cores = self
-                    .sys
-                    .cpus()
-                    .iter()
-                    .map(|c| pct_u8(c.usage()))
-                    .collect();
+                snap.cpu_cores = self.sys.cpus().iter().map(|c| pct_u8(c.usage())).collect();
             } else {
                 self.cpu_primed = true;
             }
