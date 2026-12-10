@@ -27,8 +27,8 @@ the page for whatever has focus.
 
 - [[getting-started]] — the mental model in two minutes
 - [[workspaces-and-worktrees]] — the core objects and their lifecycle
-- [[projects]] — group repos into programs
 - [[keybindings]] — every key, with _your_ rebinds applied
+- [[projects]] — group repos into programs
 - [[quick-reference]] — the core keys on one page, and the actions that delete things
 - [[best-practices]] — how thegn wants to be used
 - [[comparison]] — thegn next to tmux, Zellij, lazygit and VS Code worktrees
