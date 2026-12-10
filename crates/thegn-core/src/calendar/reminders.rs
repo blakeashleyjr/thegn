@@ -48,7 +48,7 @@ pub fn max_lead_mins(events: &[CalEvent], default_reminders: &[super::Reminder])
 /// A reminder that should fire now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DueReminder {
-    /// `"<source>/<uid>"`.
+    /// Canonical account/resource/series/recurrence identity from `CalEvent::id`.
     pub event_id: String,
     pub title: String,
     pub location: String,

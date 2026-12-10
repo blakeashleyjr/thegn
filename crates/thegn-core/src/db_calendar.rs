@@ -1218,6 +1218,34 @@ mod tests {
     }
 
     #[test]
+    fn reminder_claim_keeps_account_resource_series_and_recurrence_apart() {
+        let db = Db::open_memory().unwrap();
+        let identities = [
+            "acct-a:resource-a:series",
+            "acct-b:resource-a:series",
+            "acct-a:resource-b:series",
+            "acct-a:resource-a:other-series",
+            "acct-a:resource-a:series:recurrence-1",
+        ];
+        for event_id in identities {
+            let reminder = crate::calendar::DueReminder {
+                event_id: event_id.to_owned(),
+                title: "event".to_owned(),
+                location: String::new(),
+                url: String::new(),
+                occurrence_start_ms: 1_000,
+                trigger_mins: 10,
+                starts_in_mins: 0,
+            };
+            assert!(
+                db.claim_calendar_reminder(&reminder.source_ref(), 5_000)
+                    .unwrap(),
+                "event identity must participate in the reminder key: {event_id}"
+            );
+        }
+    }
+
+    #[test]
     fn reminder_claim_prunes_only_claims_past_retention() {
         let db = Db::open_memory().unwrap();
         let source_ref = "cal:acct/series@1000+10";
