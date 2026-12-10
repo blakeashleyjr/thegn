@@ -3044,6 +3044,25 @@ pub(crate) fn verify_v124_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v125: retain why a warm-pool spare was quarantined so `thegn doctor` can
+/// distinguish a missing provider resource from a provider/API failure.
+pub(crate) fn migrate_v125(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "pool_spares", "quarantine_reason") {
+        conn.execute(
+            "ALTER TABLE pool_spares ADD COLUMN quarantine_reason TEXT",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_v125_schema(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "pool_spares", "quarantine_reason") {
+        bail!("pool_spares.quarantine_reason is missing");
+    }
+    Ok(())
+}
+
 fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
     let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
     let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
@@ -7711,5 +7730,17 @@ mod tests {
             [],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn v125_adds_pool_quarantine_reason_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute("CREATE TABLE pool_spares (sandbox_name TEXT PRIMARY KEY)", [])
+            .unwrap();
+
+        assert!(super::verify_v125_schema(&conn).is_err());
+        super::migrate_v125(&conn).unwrap();
+        super::migrate_v125(&conn).unwrap();
+        super::verify_v125_schema(&conn).unwrap();
     }
 }

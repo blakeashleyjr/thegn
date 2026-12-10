@@ -5674,7 +5674,9 @@ fn warm_pool_rows_json(
                     "claimed, but no worktree is bound to it (its worktree was deleted or closed)"
                         .into()
                 }
-                "quarantined" => "quarantined (left for the operator)".into(),
+                "quarantined" => row.quarantine_reason.clone().unwrap_or_else(|| {
+                    "quarantined (left for the operator; cause not recorded)".into()
+                }),
                 state => format!("state {state}"),
             };
             serde_json::json!({
@@ -8989,6 +8991,7 @@ mod tests {
                 repo_path: "/repo".into(),
                 env_name: "sprites".into(),
                 state: "claimed".into(),
+                quarantine_reason: None,
                 checkpoint_id: Some("cp".into()),
                 lock_hash: Some("lock".into()),
                 created_at: 1_000,
@@ -8999,6 +9002,7 @@ mod tests {
                 repo_path: "/repo".into(),
                 env_name: "gone".into(),
                 state: "quarantined".into(),
+                quarantine_reason: Some("Sprite absent from inventory".into()),
                 checkpoint_id: None,
                 lock_hash: None,
                 created_at: 2_000,
@@ -9019,7 +9023,7 @@ mod tests {
             report[1]["reason"]
                 .as_str()
                 .unwrap()
-                .contains("quarantined")
+                .contains("Sprite absent from inventory")
         );
         assert!(report[1]["age_secs"].is_null());
     }

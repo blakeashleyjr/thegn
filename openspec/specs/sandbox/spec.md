@@ -1991,6 +1991,15 @@ leave the worktree unbound so the caller can provision a fresh sandbox.
 - **THEN** the spare is quarantined, the claim is not published, and the caller
   falls back to fresh provisioning
 
+#### Scenario: Sprites exec returns 404 during claim
+
+- **WHEN** a claimed Sprite's exec WebSocket returns HTTP 404 during branch
+  checkout
+- **THEN** thegn checks whether the Sprite remains in provider inventory,
+  records whether it is missing or its exec route was rejected, and exposes
+  that diagnosis in `thegn doctor`; an unavailable inventory check is recorded
+  as inconclusive
+
 #### Scenario: Local parity fails during claim
 
 - **WHEN** local parity cannot be applied to a claimed spare

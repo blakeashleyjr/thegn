@@ -862,6 +862,7 @@ pub fn claim_spare(
                 provider.run_exec(&name, &argv, None, &[]).await
             });
             if let Err(reason) = claim_command_result(checkout, "branch checkout") {
+                let reason = diagnose_sprites_exec_404(provider, &name, reason);
                 quarantine_claim_failure(&db, &name, worktree, &reason);
                 return None;
             }
@@ -1044,6 +1045,40 @@ fn claim_command_result(result: anyhow::Result<(i32, String)>, action: &str) -> 
     }
 }
 
+fn diagnose_sprites_exec_404(
+    provider: &thegn_svc::provider::Provider,
+    name: &str,
+    reason: String,
+) -> String {
+    if provider.kind() != Some(thegn_core::config::EnvProviderKind::Sprites)
+        || !reason.contains("exec ws connect")
+        || !reason.contains("404")
+    {
+        return reason;
+    }
+    let inventory = crate::agent::block_on_provider(|| async { provider.list().await })
+        .map_err(|error| format!("{error:#}"));
+    sprites_exec_404_diagnosis(reason, name, inventory)
+}
+
+fn sprites_exec_404_diagnosis(
+    reason: String,
+    name: &str,
+    inventory: Result<Vec<String>, String>,
+) -> String {
+    match inventory {
+        Ok(names) if names.iter().any(|listed| listed == name) => format!(
+            "{reason}; Sprite is present in Sprites inventory, so the exec WebSocket route was rejected (possible Sprites API endpoint change)"
+        ),
+        Ok(_) => format!(
+            "{reason}; Sprite is absent from Sprites inventory (stale warm-pool ledger entry)"
+        ),
+        Err(error) => format!(
+            "{reason}; could not distinguish a missing Sprite from an exec API change because inventory lookup failed: {error:#}"
+        ),
+    }
+}
+
 fn claim_publish_decision(
     location: &anyhow::Result<()>,
     tenancy: &anyhow::Result<()>,
@@ -1058,7 +1093,7 @@ fn claim_publish_decision(
 }
 
 fn quarantine_claim_failure(db: &thegn_core::db::Db, name: &str, worktree: &str, reason: &str) {
-    let quarantine_status = match db.quarantine_pool_spare(name, "claiming") {
+    let quarantine_status = match db.quarantine_pool_spare(name, "claiming", reason) {
         Ok(()) => "the spare is quarantined".to_string(),
         Err(error) => {
             tracing::warn!(target: "thegn::lifecycle", %name, error = %error, "failed to quarantine warm-pool claim");
@@ -1474,6 +1509,40 @@ mod tests {
     }
 
     #[test]
+    fn sprites_exec_404_diagnosis_distinguishes_missing_sprite_from_route_failure() {
+        let reason = "branch checkout failed: sprites: exec ws connect: HTTP error: 404 Not Found";
+        let present = sprites_exec_404_diagnosis(
+            reason.into(),
+            "pool-spare",
+            Ok(vec!["pool-spare".into()]),
+        );
+        assert!(present.contains("present in Sprites inventory"));
+        assert!(present.contains("endpoint change"));
+
+        let missing = sprites_exec_404_diagnosis(
+            reason.into(),
+            "pool-spare",
+            Ok(Vec::new()),
+        );
+        assert!(missing.contains("absent from Sprites inventory"));
+        assert!(missing.contains("stale warm-pool ledger"));
+
+        let inconclusive = sprites_exec_404_diagnosis(
+            reason.into(),
+            "pool-spare",
+            Err("inventory unavailable".into()),
+        );
+        assert!(inconclusive.contains("could not distinguish"));
+
+        let unrelated = sprites_exec_404_diagnosis(
+            "branch checkout failed: git returned status 1".into(),
+            "pool-spare",
+            Ok(Vec::new()),
+        );
+        assert_eq!(unrelated, "branch checkout failed: git returned status 1");
+    }
+
+    #[test]
     fn tenancy_rebind_failure_restores_location_and_tenancy() {
         use thegn_core::capacity::ResourceReq;
         use thegn_core::host::HostId;
@@ -1670,6 +1739,7 @@ mod tests {
             repo_path: "/r".into(),
             env_name: "sprites".into(),
             state: state.into(),
+            quarantine_reason: None,
             checkpoint_id: None,
             lock_hash: lock.map(str::to_string),
             created_at: 0,
