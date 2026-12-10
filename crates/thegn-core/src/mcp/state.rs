@@ -1711,7 +1711,13 @@ impl<'a> StateRouter<'a> {
         // `sessions.open` and Lead dispatches remain subject to daemon auth,
         // which can authorize a different target worktree.
         let mutating = lookup(spec.cap).is_some_and(|c| scope_of(c) != Scope::Read);
+        // These reads are worktree selectors themselves: sandbox profile
+        // lookup inspects a registered worktree, and merge queue state is
+        // exposed per repository. Keep their explicit target semantics; the
+        // remaining worktree-bearing reads are confined to this server.
+        let scoped_read = !matches!(spec.cap, "worktrees.sandbox_profile" | "merge.list");
         if !mutating
+            && scoped_read
             && let (Some(scope), Some(target)) = (
                 self.worktree_scope.as_deref(),
                 args.get("worktree").and_then(Value::as_str),
@@ -1805,13 +1811,6 @@ fn shrink_result(value: &mut Value) -> bool {
                 if shrink_result(child) {
                     return true;
                 }
-            }
-            if let Some(key) = map.keys().next_back().cloned() {
-                if key == "truncated" {
-                    return false;
-                }
-                map.remove(&key);
-                return true;
             }
             false
         }

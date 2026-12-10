@@ -192,7 +192,7 @@ fn lead_native_mcp_acceptance_is_isolated_and_operator_boundaries_hold() {
             "agent_done",
             "fixture:the2171",
             "synthetic disposable acceptance row",
-            "",
+            fixture.root.path().to_str().expect("fixture path is UTF-8"),
         )
         .expect("insert fixture-owned notification");
     drop(db);

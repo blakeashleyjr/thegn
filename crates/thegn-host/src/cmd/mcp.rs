@@ -350,7 +350,7 @@ fn serve(
         .build()?;
     let fetch = |cap: &str, args: &serde_json::Value| {
         rt.block_on(fetch_state(cfg, cap, args, &fetch_worktree))
-            .map_err(|error| state_fetch_jsonrpc_error(error))
+            .map_err(state_fetch_jsonrpc_error)
     };
 
     let router = DocsRouter::new(
@@ -906,7 +906,7 @@ async fn fetch_state(
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
             let reply = c
-                .search_sessions(query, scope, worktree.as_deref(), regex)
+                .search_sessions(query, scope, worktree, regex)
                 .await
                 .map_err(|error| error.to_string())?;
             serde_json::to_value(reply).map_err(|error| error.to_string())
