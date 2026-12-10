@@ -520,6 +520,108 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_navigation_uses_tiled_chrome_geometry() {
+        use crate::center::{Branch, Move};
+        use crate::focus::{FocusMove, NavMove, RouteCtx, resolve_nav, route};
+
+        // At 80×60, the tiled center is 47×56 beside a 32-column sidebar,
+        // while fullscreen uses an 80×56 center. The one-cell width difference
+        // changes the nearest pane below pane 1 in this equal-weight layout.
+        let tiled_chrome = crate::layout::compute_full(
+            80,
+            60,
+            true,
+            false,
+            false,
+            crate::layout::PanelWidth::Normal,
+            32,
+            false,
+            0.0,
+            0,
+            false,
+        );
+        let fullscreen_chrome = crate::layout::compute_full_bars(
+            80,
+            60,
+            false,
+            false,
+            false,
+            crate::layout::PanelWidth::Normal,
+            32,
+            false,
+            0.0,
+            0,
+            false,
+            true,
+            true,
+        );
+        assert_eq!((tiled_chrome.center.cols, tiled_chrome.center.rows), (47, 56));
+        assert_eq!(
+            (fullscreen_chrome.center.cols, fullscreen_chrome.center.rows),
+            (80, 56)
+        );
+
+        let mut tab = crate::session::Tab::new("1");
+        tab.center = CenterTree::Split {
+            dir: Dir::Row,
+            children: vec![
+                Branch {
+                    weight: 1.0,
+                    child: CenterTree::Split {
+                        dir: Dir::Col,
+                        children: vec![
+                            Branch {
+                                weight: 1.0,
+                                child: CenterTree::Leaf(1),
+                            },
+                            Branch {
+                                weight: 1.0,
+                                child: CenterTree::Leaf(2),
+                            },
+                        ],
+                    },
+                },
+                Branch {
+                    weight: 1.0,
+                    child: CenterTree::Leaf(3),
+                },
+            ],
+        };
+
+        let tiled_layout = nav_layout(Some(&tab), tiled_chrome.center);
+        let fullscreen_layout = nav_layout(Some(&tab), fullscreen_chrome.center);
+        assert_eq!(
+            crate::center::neighbor(&tiled_layout, 1, Move::Down),
+            Some(3)
+        );
+        assert_eq!(
+            crate::center::neighbor(&fullscreen_layout, 1, Move::Down),
+            Some(2)
+        );
+
+        // Alt+Down resolves through `resolve_nav`; Ctrl+Down enters `route`
+        // directly. Both must receive the tiled geometry while fullscreen.
+        tab.grow = Grow::Fullscreen;
+        let geometry = nav_layout(Some(&tab), tiled_chrome.center);
+        assert_eq!(
+            resolve_nav(true, Move::Down, &geometry, 1),
+            NavMove::Focus(Move::Down)
+        );
+        let routed = route(
+            Zone::Center,
+            Move::Down,
+            &RouteCtx {
+                sidebar_visible: true,
+                panel_visible: false,
+                drawer_visible: false,
+                layout: &geometry,
+                focused_pane: 1,
+            },
+        );
+        assert_eq!(routed, FocusMove::CenterPane(3));
+    }
+
+    #[test]
     fn nav_layout_reaches_collapsed_members_of_a_real_stack() {
         use crate::center::{Move, neighbor};
         let mut tab = crate::session::Tab::new("1");
