@@ -25,7 +25,7 @@ fn platform_cfgs_live_in_platform_modules() {
     );
 }
 
-/// Keep the hostile pane-output corpus present in the emulator test module.
+/// Keep the hostile pane-output corpus present in the query parser test module.
 #[test]
 fn hostile_pane_output_corpus_is_ratchet_pinned() {
     file_ratchet(
@@ -33,7 +33,7 @@ fn hostile_pane_output_corpus_is_ratchet_pinned() {
         "terminal-hostile-corpus-ratchet.txt",
         &[],
         |key, body| {
-            key == "emulator.rs"
+            key == "queries.rs"
                 && body.contains("fn hostile_pane_output_corpus_is_filtered_and_bounded")
         },
         "Keep the THE-2996 hostile pane-output corpus regression test; update the ratchet only when an equivalent corpus replaces it.",
