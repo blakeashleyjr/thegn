@@ -21,6 +21,18 @@ fn registry() -> &'static Mutex<Vec<Row>> {
     REG.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+fn plugin_allowed_by_scope(
+    cfg: &thegn_core::config::IssuesConfig,
+    plugin: &str,
+    label: &str,
+    route_account: &str,
+) -> bool {
+    !cfg.accounts_restricted
+        || cfg.active_accounts().iter().any(|allowed| {
+            allowed.name == plugin || allowed.name == label || allowed.name == route_account
+        })
+}
+
 /// Guard a router-held adapter against use after its bridge is removed from
 /// the published provider set.
 struct LiveBackend {
@@ -148,6 +160,13 @@ pub(crate) fn set_issue_providers(rows: Vec<Row>) {
 /// immutable id), so a router built on any thread gets the current set and
 /// dropping an old router releases its generation's identity.
 pub(crate) fn issue_backends() -> Vec<(String, Box<dyn IssueBackend>)> {
+    issue_backends_with_ids()
+        .into_iter()
+        .map(|(_, account, backend)| (account, backend))
+        .collect()
+}
+
+fn issue_backends_with_ids() -> Vec<(String, String, Box<dyn IssueBackend>)> {
     let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.iter()
         .filter_map(|(plugin, account, bridge, caps)| {
@@ -159,6 +178,7 @@ pub(crate) fn issue_backends() -> Vec<(String, Box<dyn IssueBackend>)> {
                 }
             };
             Some((
+                plugin.clone(),
                 account.clone(),
                 Box::new(LiveBackend {
                     inner: backend,
@@ -166,16 +186,36 @@ pub(crate) fn issue_backends() -> Vec<(String, Box<dyn IssueBackend>)> {
                 }) as Box<dyn IssueBackend>,
             ))
         })
-        .collect()
+    .collect()
 }
 
 /// Append every registered plugin issue provider to `router`.
 pub(crate) fn extend_issue_router(router: &mut thegn_svc::issue::IssueRouter) {
-    for (account, backend) in issue_backends() {
-        if let Err(error) = router.push_backend(account, backend) {
+    extend_issue_router_scoped(router, None);
+}
+
+fn extend_issue_router_scoped(
+    router: &mut thegn_svc::issue::IssueRouter,
+    cfg: Option<&thegn_core::config::IssuesConfig>,
+) {
+    for (plugin, account, backend) in issue_backends_with_ids() {
+        let route_account = format!("plugin-{plugin}");
+        if cfg.is_some_and(|cfg| !plugin_allowed_by_scope(cfg, &plugin, &account, &route_account)) {
+            continue;
+        }
+        if let Err(error) = router.push_backend_with_display_account(route_account, account, backend) {
             tracing::warn!(error = %error, "rejecting invalid issue provider registration");
         }
     }
+}
+
+/// Build the daemon's issue router from config and the current plugin snapshot.
+pub(crate) fn daemon_issue_router(
+    cfg: &thegn_core::config::IssuesConfig,
+) -> thegn_svc::issue::IssueRouter {
+    let mut router = thegn_svc::issue::IssueRouter::from_config(cfg);
+    extend_issue_router_scoped(&mut router, Some(cfg));
+    router
 }
 
 #[cfg(test)]
@@ -183,6 +223,37 @@ mod tests {
     // The registry is process-global, and the suite runs tests in parallel —
     // exercise set/get in ONE test so nothing races the shared slot.
     use super::*;
+
+    #[test]
+    fn plugin_enrollment_obeys_repo_account_scope() {
+        let allowed = thegn_core::config::IssuesConfig {
+            accounts_restricted: true,
+            issue_accounts: vec![thegn_core::config::IssueAccount {
+                name: "Team tracker".into(),
+                provider: thegn_core::config::IssueProviderKind::Linear,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(plugin_allowed_by_scope(
+            &allowed,
+            "demo",
+            "Team tracker",
+            "plugin-demo"
+        ));
+
+        let excluded = thegn_core::config::IssuesConfig {
+            accounts_restricted: true,
+            issue_accounts: Vec::new(),
+            ..Default::default()
+        };
+        assert!(!plugin_allowed_by_scope(
+            &excluded,
+            "demo",
+            "Team tracker",
+            "plugin-demo"
+        ));
+    }
 
     #[test]
     fn registry_round_trips_and_replaces() {
@@ -216,6 +287,72 @@ mod tests {
             IssueError::Api(message)
                 if message.contains("plugin issue provider handle is stale")
         ));
+
+        // Daemon routers use the same live registry and preserve the
+        // contribution's account label when composing it with config.
+        let (session, _rx) = fake_session();
+        let first = ProviderBridge::new(session, std::time::Duration::from_millis(50));
+        set_issue_providers(vec![(
+            "demo".into(),
+            "Team tracker".into(),
+            first.clone(),
+            IssueCaps::default(),
+        )]);
+
+        let router = daemon_issue_router(&thegn_core::config::IssuesConfig::default());
+        assert!(router.is_configured());
+        assert_eq!(router.provider_ids(), vec!["plugin:demo"]);
+        let listed_ref =
+            thegn_core::issue::IssueRef::new("plugin:demo", "plugin-demo", "plugin:demo:issue-1")
+                .unwrap();
+        assert_eq!(listed_ref.account, "plugin-demo");
+        let listed = runtime.block_on(router.list_per_provider(&IssueFilter::default()));
+        assert_eq!(listed[0].0, "Team tracker");
+
+        let allowed_scope = thegn_core::config::IssuesConfig {
+            accounts_restricted: true,
+            issue_accounts: vec![thegn_core::config::IssueAccount {
+                name: "Team tracker".into(),
+                provider: thegn_core::config::IssueProviderKind::Linear,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(daemon_issue_router(&allowed_scope)
+            .provider_ids()
+            .contains(&"plugin:demo"));
+        let excluded_scope = thegn_core::config::IssuesConfig {
+            accounts_restricted: true,
+            issue_accounts: Vec::new(),
+            ..Default::default()
+        };
+        assert!(daemon_issue_router(&excluded_scope).provider_ids().is_empty());
+
+        // Replacing the registry generation makes an already-built daemon
+        // router stale before it can dispatch into the old plugin session.
+        let (replacement_session, _replacement_rx) = fake_session();
+        let replacement = ProviderBridge::new(
+            replacement_session,
+            std::time::Duration::from_millis(50),
+        );
+        set_issue_providers(vec![(
+            "demo".into(),
+            "demo-account".into(),
+            replacement,
+            IssueCaps::default(),
+        )]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let error = runtime
+            .block_on(router.get_issue("plugin:demo:1"))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            IssueError::Api(message) if message.contains("handle is stale")
+        ));
+        set_issue_providers(Vec::new());
     }
 
     fn fake_session() -> (thegn_svc::plugin::SessionWriter, ()) {

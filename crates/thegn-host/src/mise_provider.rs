@@ -133,7 +133,7 @@ fn remote_cache_key(worktree: &str, loc: &GitLoc) -> String {
             hasher.update(path.as_bytes());
         }
     }
-    format!("{:x}", hasher.finalize())
+    thegn_core::util::hex_lower(hasher.finalize())
 }
 
 fn remote_cache_path(worktree: &str, loc: &GitLoc) -> PathBuf {

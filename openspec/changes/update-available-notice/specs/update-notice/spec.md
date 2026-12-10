@@ -2,16 +2,19 @@
 
 ## Purpose
 
-Describe how stable releases notify users of newer public releases without
-making startup or rendering depend on network availability.
+Describe how the appropriate public release channel notifies users of newer
+releases without making startup or rendering depend on network availability.
 
 ## Requirements
 
-### Requirement: Check and present newer stable releases
+### Requirement: Check and present newer releases
 
-Stable builds SHALL check the latest public GitHub release at most once per day
-in the background, cache the result in the state directory, and fail silently
-when the network is unavailable. The request SHALL have a five-second timeout
+Builds SHALL check the latest applicable public GitHub release at most once per
+day in the background, cache the result in the state directory, and fail
+silently when the network is unavailable. The request SHALL list up to ten
+releases, ignore drafts, and select the newest by semantic version. A prerelease
+build SHALL consider prereleases and stable releases; a stable build SHALL
+consider stable releases only. The request SHALL have a five-second timeout
 that covers request and response-body reads, and SHALL NOT delay startup or the
 first rendered frame. Stable builds SHALL enable checks by default. The check
 SHALL be disabled by `[update] check = false`; `THEGN_UPDATE_CHECK=false` SHALL
@@ -22,20 +25,44 @@ precedence over environment `true`. Dev-channel builds SHALL skip by default
 unless config, environment or CLI explicitly enables checking. The TUI SHALL
 apply config changes after restart. `thegn doctor` SHALL synchronously refresh
 the same cache when checking is enabled. The client SHALL make exactly one
-direct GET to the documented endpoint: redirects, retries and system proxies
+direct GET to `https://api.github.com/repos/blakeashleyjr/thegn/releases?per_page=10`: redirects, retries and system proxies
 SHALL be disabled. The request SHALL have no body and SHALL send exactly
-`Host`, `Accept: */*` and `User-Agent: thegn/<version>`; no account credentials,
-cookies, proxy authorization or other application data SHALL be sent. Invalid
+`Host`, `Accept: */*`, `User-Agent: thegn/<version>`, and `If-None-Match` when
+a cached ETag is available; `304 Not Modified` SHALL reuse the cached selection
+and refresh its check time. No account credentials, cookies, proxy authorization
+or other application data SHALL be sent. Invalid
 response bodies or release tags SHALL be ignored without replacing a previous
 valid release. When a release is newer than the running version, the statusbar
 SHALL show a dismissible notice and `thegn doctor` SHALL report the version and
-an install-appropriate upgrade command.
+an install-appropriate upgrade command. Doctor SHALL also report whether the
+last check found no applicable release or failed with a request error.
 
 #### Scenario: Newer release is available
 
-- **WHEN** a stable build receives a newer release tag
+- **WHEN** a build receives a newer applicable release tag
 - **THEN** the statusbar shows an update notice and doctor reports its version
   and upgrade command
+
+#### Scenario: Running prerelease build sees prereleases
+
+- **WHEN** a prerelease build checks a release list containing a newer
+  prerelease
+- **THEN** the prerelease is considered and doctor reports it as available
+
+#### Scenario: Stable build ignores prereleases
+
+- **WHEN** a stable build checks a release list containing only prereleases
+- **THEN** it reports no applicable release
+
+#### Scenario: Draft is listed
+
+- **WHEN** a release list contains a draft with a higher version
+- **THEN** the draft is ignored
+
+#### Scenario: Doctor reports check outcome
+
+- **WHEN** the latest check found no applicable release or the request failed
+- **THEN** doctor reports `no release found` or `request error` respectively
 
 #### Scenario: Network is unavailable
 

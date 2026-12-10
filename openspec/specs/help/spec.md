@@ -15,6 +15,25 @@ Every `docs/help/*.md` page SHALL be embedded via `help::pages::SOURCES` and eve
 - **WHEN** a page is added to `docs/help/` without an `include_str!` in `SOURCES`
 - **THEN** `every_help_page_is_registered` fails
 
+### Requirement: Help pages render within common terminal widths
+
+Every registered help page, including generated pages, SHALL render at 60 and
+100 columns without a panic or a line wider than the requested width. Rendering
+MUST preserve every complete heading and the ordered contents and boundaries
+of code blocks, wrapping long text rather than clipping it. Width checks MUST
+measure the rendered segment runs and repeated fill glyphs. Every rendered
+internal link MUST resolve to a registered page. Representative index,
+environments and troubleshooting rendered body rows SHALL have golden coverage
+alongside their heading outlines.
+
+#### Scenario: Render the registered corpus
+
+- **WHEN** the renderer is given every page from the help registry at 60 or
+  100 columns
+- **THEN** every rendered line fits, full headings and ordered code-block
+  contents remain visible, representative body layouts match their goldens,
+  and internal links point to registered pages
+
 ### Requirement: Actions, zones and panel contexts are documented
 
 Every bindable action id SHALL be claimed by some non-generated page's `actions:` list and MUST be mentioned in that page's body (by chord, id or a distinctive label word); every `zone:*` context SHALL be claimed by a page; every `panel:*` context SHALL be claimed or pinned in `test/help-context-ratchet.txt`. The action and prose allowlists (`test/help-ratchet.txt`, `test/help-prose-ratchet.txt`) are shrink-only.

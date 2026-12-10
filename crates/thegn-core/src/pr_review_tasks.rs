@@ -360,7 +360,10 @@ fn source_key(
     hash_field(&mut hasher, context.repository.as_bytes());
     hash_field(&mut hasher, pr_number.to_string().as_bytes());
     hash_field(&mut hasher, source_id.as_bytes());
-    format!("{kind}:sha256:{:x}", hasher.finalize())
+    format!(
+        "{kind}:sha256:{}",
+        crate::util::hex_lower(hasher.finalize())
+    )
 }
 
 fn thread_revision(snapshot: &PrReviewSnapshot, thread: &ReviewThread) -> String {
@@ -511,7 +514,10 @@ fn hash_field(hasher: &mut Sha256, value: &[u8]) {
 }
 
 fn digest(canonical: &str) -> String {
-    format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()))
+    format!(
+        "sha256:{}",
+        crate::util::hex_lower(Sha256::digest(canonical.as_bytes()))
+    )
 }
 
 fn requested_change_review(snapshot: &PrReviewSnapshot) -> Option<&PrReview> {

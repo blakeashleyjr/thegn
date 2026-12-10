@@ -71,7 +71,10 @@ fn acquire_scope_lease_in(lock_dir: &Path, key_path: &Path) -> Result<ScopeLease
     let mut digest = Sha256::new();
     digest.update(b"thegn-ssh-rotation-lease-v1\0");
     digest.update(key_path.as_os_str().as_encoded_bytes());
-    let path = lock_dir.join(format!("{:x}.lock", digest.finalize()));
+    let path = lock_dir.join(format!(
+        "{}.lock",
+        thegn_core::util::hex_lower(digest.finalize())
+    ));
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())

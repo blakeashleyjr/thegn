@@ -33,7 +33,7 @@ fn display_label(
         && stored == ordinal
         && let Some(title) = terminal_title.and_then(clean_terminal_title)
     {
-        return title;
+        return format!("{ordinal} {title}");
     }
     stored.to_owned()
 }
@@ -115,8 +115,13 @@ mod tests {
             "Review"
         );
         assert_eq!(
-            display_label("1", "1", Some("Agent task"), true),
-            "Agent task"
+            display_label(
+                "1",
+                "1",
+                Some("✳ Amazon Abbott settlement claim form · home"),
+                true
+            ),
+            "1 Amazon Abbott settlement claim form · home"
         );
         assert_eq!(display_label("1", "1", Some("/tmp/project"), true), "1");
         assert_eq!(display_label("1", "1", Some("Agent task"), false), "1");

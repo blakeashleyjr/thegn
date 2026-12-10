@@ -888,7 +888,9 @@ fn attribute_sysinfo_rows<'a>(
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn scan_proc(targets: &[(PathBuf, String)]) -> BTreeMap<String, BTreeMap<u32, u64>> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
-    let mut sys = sysinfo::System::new();
+    let Ok(mut sys) = sysinfo::System::new() else {
+        return BTreeMap::new();
+    };
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,

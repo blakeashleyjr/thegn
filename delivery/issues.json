@@ -834,6 +834,13 @@
       ]
     },
     {
+      "issue": "THE-2237",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "terminal-search-rendered-history"
+      ]
+    },
+    {
       "issue": "THE-2242",
       "project": "Workspace Product & Observability",
       "changes": [
@@ -1326,6 +1333,13 @@
       "project": "Distribution & Release Readiness",
       "changes": [
         "the-2817"
+      ]
+    },
+    {
+      "issue": "THE-2945",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-job-contract-v0"
       ]
     },
     {

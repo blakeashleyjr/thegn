@@ -1126,30 +1126,48 @@ fn is_terminal_hangup(error: &anyhow::Error) -> bool {
 /// preserving only refusals identified by fixed contexts or typed causes.
 fn user_error_message(error: &anyhow::Error) -> String {
     let chain = error.chain().map(ToString::to_string).collect::<Vec<_>>();
-    if chain.iter().any(|cause| cause == "thegn-refusal:browser-bundle-open") {
+    if chain
+        .iter()
+        .any(|cause| cause == "thegn-refusal:browser-bundle-open")
+    {
         return concat!(
             "serve.browser_bundle_dir cannot be opened; check the configured ",
             "browser bundle directory and retry."
         )
         .to_string();
     }
-    if chain.iter().any(|cause| cause == "thegn-refusal:browser-bundle-not-directory") {
+    if chain
+        .iter()
+        .any(|cause| cause == "thegn-refusal:browser-bundle-not-directory")
+    {
         return concat!(
             "serve.browser_bundle_dir must name an existing directory; check the ",
             "configured browser bundle directory and retry."
         )
         .to_string();
     }
-    if chain.iter().any(|cause| cause == "thegn-refusal:foreign-daemon-scope") {
+    if chain
+        .iter()
+        .any(|cause| cause == "thegn-refusal:foreign-daemon-scope")
+    {
         return "The pane daemon belongs to a different state directory; select the matching state directory and retry.".to_string();
     }
-    if chain.iter().any(|cause| cause == "thegn-refusal:merge-remove-claimed") {
+    if chain
+        .iter()
+        .any(|cause| cause == "thegn-refusal:merge-remove-claimed")
+    {
         return "The merge-queue row is being worked by a drain; remove it after the drain finishes.".to_string();
     }
-    if chain.iter().any(|cause| cause == "thegn-refusal:merge-retry-claimed") {
+    if chain
+        .iter()
+        .any(|cause| cause == "thegn-refusal:merge-retry-claimed")
+    {
         return "The merge-queue row is being worked by a drain; retry it after the drain finishes.".to_string();
     }
-    if error.downcast_ref::<crate::merge_ops::ClearKeptClaimed>().is_some() {
+    if error
+        .downcast_ref::<crate::merge_ops::ClearKeptClaimed>()
+        .is_some()
+    {
         return "The merge queue kept rows claimed by an active drain. Clear again after the drain finishes.".to_string();
     }
     "The command could not complete. Check the command options and current daemon state, then retry."
@@ -1245,10 +1263,23 @@ mod user_error_tests {
         assert!(!message.contains("unknown configured agent"));
         assert!(!message.contains("/private/worktree"));
     }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn hidden_lead_netbridge_entry_dispatches_to_the_platform_runner() {
+        let error = super::dispatch_lead_netbridge(&[]).unwrap_err();
+        assert!(error.to_string().contains("needs -- before its command"));
+    }
 }
 
 fn run_main() -> anyhow::Result<()> {
     run::mark_process_start();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__lead-netbridge")) {
+        let args = std::env::args().skip(2).collect::<Vec<_>>();
+        let code = dispatch_lead_netbridge(&args)?;
+        std::process::exit(code.clamp(0, 255) as i32);
+    }
     // Private worker bypasses normal config/channel/UI startup. Only an
     // explicit parent launch can feed the bounded request on stdin.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--voice-worker")) {
@@ -1521,6 +1552,11 @@ fn run_main() -> anyhow::Result<()> {
     // down its alternate screen and maps Retryable to exit 2. Returning here
     // also lets the runtime, profile lock, and other guards unwind normally.
     result
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn dispatch_lead_netbridge(args: &[String]) -> anyhow::Result<i32> {
+    platform::run_lead_netbridge(args)
 }
 
 fn background_qos() {

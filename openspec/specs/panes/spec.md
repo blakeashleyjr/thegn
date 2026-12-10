@@ -309,6 +309,35 @@ gestures MUST use the same rects the renderer drew.
 - **WHEN** the user drag-selects inside a zoomed pane
 - **THEN** the selection starts at the cell under the pointer in that pane
 
+### Requirement: Host-side drag selection pins a normal pane's viewport
+
+When a host-side text selection starts in a normal-screen pane at the live
+tail, thegn SHALL pin the viewport before anchoring the selection. If the pane
+is already scrolled, the existing viewport SHALL be preserved. The selection
+anchor and cursor SHALL remain attached to the same text as output arrives, and
+release-to-copy SHALL extract those same cells. A plain click SHALL discard its
+temporary pin. New output SHALL continue to enter the emulator while the
+viewport remains on the same content.
+
+After a non-empty selection is released, the pane SHALL remain paused until the
+user reaches the live tail, types in the pane, or the short pause timeout
+expires. While paused, the pane SHALL show `paused · N new lines` and a control
+that jumps directly to the live tail. `Alt-Shift-s` SHALL toggle following for
+reading or keyboard selection. `PageDown` and `Shift-PageDown` scroll toward
+the live tail.
+
+For an alternate-screen pane, a host-side drag SHALL freeze the painted frame
+through release and copy from that frame while PTY output continues to be
+recorded. When frame freezing is unavailable, the user-facing guidance SHALL
+point to `Alt-r` replay.
+
+#### Scenario: Streaming output arrives during a selection drag
+
+- **WHEN** the user starts a host-side drag selection in a normal-screen pane
+  and the pane continues to print
+- **THEN** both selection endpoints and release-to-copy remain attached to the
+  same text until the pane resumes following
+
 ### Requirement: Native touch snapshots reduce to stable terminal gestures
 
 The frontend-neutral input boundary SHALL reduce timestamped contact snapshots
@@ -401,7 +430,10 @@ shows the lifted tab and an insertion marker, then moves the pressed tab to the
 insertion slot under the pointer. The insertion slot includes the positions
 before the first and after the last tab. A click switches tabs only on release
 without pointer movement, and Esc cancels an armed drag. Releasing outside the
-tab strip cancels. thegn SHALL provide
+tab strip cancels. A tab drag SHALL cancel if the group's tab order or
+membership changes before release, if the release is not part of the held left
+button gesture, or if left-button motion has been idle for three seconds.
+thegn SHALL provide
 `break-pane-to-tab` (default `Ctrl+Alt+Shift+b`) that moves the focused pane
 into a new tab right after the active one, and `move-pane-to-prev-tab` /
 `move-pane-to-next-tab` (default `Ctrl+Alt+Shift+←/→`) that move the focused
@@ -423,6 +455,17 @@ alive, and the resulting tab order and membership persist with the layout.
 
 - **WHEN** a tab chip is dragged and Esc is pressed before release
 - **THEN** the tab order remains unchanged and mouse capture ends
+
+#### Scenario: Cancelling a tab drag after the tab layout changes
+
+- **WHEN** a tab is lifted and another tab is added, removed, or reordered
+- **THEN** releasing the pointer leaves the current tab order unchanged
+
+#### Scenario: Cancelling an interrupted or idle tab drag
+
+- **WHEN** a tab lift receives a release without its original left-button press
+  or has had no left-button motion for three seconds
+- **THEN** the tab order remains unchanged
 
 #### Scenario: Reordering a tab with the keyboard
 
@@ -466,15 +509,17 @@ panel content, and MUST NOT take rows from the Lead footer.
 ### Requirement: Tab chips can use an agent's terminal title
 
 When a tab has its default ordinal title, the tab strip SHALL display the
-focused pane's cleaned terminal title when `[ui] tab_title_from_terminal` is
-true (default). Custom tab titles SHALL take precedence. The cleanup SHALL
-remove spinner prefixes and ignore titles that are only folder paths.
+focused pane's cleaned terminal title prefixed by its tab ordinal when
+`[ui] tab_title_from_terminal` is true (default). Custom tab titles SHALL take
+precedence. The cleanup SHALL remove spinner prefixes and ignore titles that
+are only folder paths.
 
 #### Scenario: A terminal title names a default tab
 
 - **WHEN** a focused pane sets a terminal title for a tab with its default
   ordinal title
-- **THEN** the tab chip shows the cleaned terminal title on the next redraw
+- **THEN** the tab chip shows its ordinal followed by the cleaned terminal
+  title on the next redraw
 
 #### Scenario: Custom and path-only titles are ignored
 
@@ -495,7 +540,12 @@ distinguishable, and SHALL keep the active tab visible. If even minimum-width
 titles do not fit, it SHALL show a contiguous window containing the active tab
 and report the hidden tab counts on either side.
 It SHALL show separate directional counts when both controls fit and a combined
-hidden count when the strip is too narrow for both controls.
+hidden count when the strip is too narrow for both controls. The layout SHALL
+reserve enough cells for the active chip and a hidden-count control whenever
+both can physically fit, even if that requires shortening the active title
+below the normal minimum. When the strip cannot physically fit both, it SHALL
+show the active chip alone. A worktree label SHALL yield space to the active
+chip when the masthead is narrow.
 Overflow chips SHALL be clickable to select a hidden adjacent tab, and the
 strip SHALL route vertical wheel input to adjacent tabs while keeping the
 selected tab visible. Hovering an abbreviated chip SHALL show its full title in
@@ -534,6 +584,18 @@ the status line and restore the prior status when the pointer leaves.
 - **WHEN** the pointer enters or moves over an abbreviated tab chip
 - **THEN** the status line shows that tab's full title
 - **AND** leaving the tab strip restores the status that preceded the hover
+
+### Requirement: The tab strip reflects newly focused tabs before redraw
+
+When a saved preset opens a new tab in the active worktree, the masthead tab
+strip SHALL immediately list that tab and mark it as active. The strip SHALL
+derive its labels and active index from the live session after tab creation.
+
+#### Scenario: Opening a saved preset focuses a visible tab
+
+- **WHEN** a saved preset creates and focuses a new tab
+- **THEN** the next frame lists the new tab in the active worktree's strip
+- **AND** highlights the newly focused tab
 
 ### Requirement: A focused pane's split can be rotated
 

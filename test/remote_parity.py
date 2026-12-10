@@ -20,6 +20,7 @@ import re
 import shutil
 import statistics
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -1014,8 +1015,8 @@ def summary_slash(key):
     return "/".join(summary_text(item) for item in value)
 
 
-def main():
-    cases = [
+def main(cases_override=None, probe_hosts=True):
+    cases = cases_override if cases_override is not None else [
         ("P01", case_p01), ("P02", case_p02), ("P03", case_p03), ("P04", case_p04),
         ("P05", case_p05), ("P06", case_p06), ("P07", case_p07), ("P08", case_p08),
         ("P09", case_p09), ("P10", case_p10), ("P11", case_p11), ("P12", case_p12),
@@ -1024,14 +1025,15 @@ def main():
         ("P20B", case_p20b),
         ("P21", case_p21), ("P22", case_p22), ("P23", case_p23),
     ]
-    try:
-        host_values, _, _ = command_case("P00H", "uname -n")
-        HOSTS[:] = [host_values[0][0].strip(), host_values[1][0].strip()]
-        if not all(HOSTS):
-            raise RuntimeError("uname -n did not return both hostnames")
-    except Exception as exc:
-        print(f"FAIL P00H: {clip(norm(str(exc)))}", flush=True)
-        failed.append("P00H")
+    if probe_hosts:
+        try:
+            host_values, _, _ = command_case("P00H", "uname -n")
+            HOSTS[:] = [host_values[0][0].strip(), host_values[1][0].strip()]
+            if not all(HOSTS):
+                raise RuntimeError("uname -n did not return both hostnames")
+        except Exception as exc:
+            print(f"FAIL P00H: {clip(norm(str(exc)))}", flush=True)
+            failed.append("P00H")
     for case, function in cases:
         before = len(failed)
         safe(case, function)
@@ -1058,5 +1060,36 @@ def main():
         raise SystemExit(1)
 
 
+def self_test():
+    from contextlib import redirect_stdout
+    from io import StringIO
+
+    fixtures = (("passing", "none", 0), ("failing", "P00TEST", 1))
+    for label, expected_cases, expected_status in fixtures:
+        results.clear()
+        failed.clear()
+        METRICS.clear()
+        output = StringIO()
+        if expected_status == 0:
+            function = lambda: result("P00TEST", "PASS")
+        else:
+            function = lambda: result("P00TEST", "FAIL")
+        actual_status = 0
+        try:
+            with redirect_stdout(output):
+                main([("P00TEST", function)], probe_hosts=False)
+        except SystemExit as exc:
+            actual_status = int(exc.code)
+        expected_summary = f"FAILED CASES: {expected_cases}"
+        if actual_status != expected_status or expected_summary not in output.getvalue().splitlines():
+            raise SystemExit(f"parity self-test {label} fixture had wrong summary or exit status")
+    print("remote-parity driver self-test: PASS")
+
+
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--self-test"]:
+        self_test()
+    elif sys.argv[1:]:
+        raise SystemExit("usage: remote_parity.py [--self-test]")
+    else:
+        main()

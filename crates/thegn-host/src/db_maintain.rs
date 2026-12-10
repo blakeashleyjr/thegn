@@ -526,15 +526,14 @@ fn convert_round(
     busy: Duration,
     convert: impl FnOnce(&Db, Duration) -> anyhow::Result<thegn_core::ConvertOutcome>,
 ) {
-    let attempt =
-        match state
-            .attempts
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                (current < MAX_AUTO_ATTEMPTS).then_some(current + 1)
-            }) {
-            Ok(previous) => previous + 1,
-            Err(_) => return,
-        };
+    let attempt = match state
+        .attempts
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            (current < MAX_AUTO_ATTEMPTS).then_some(current + 1)
+        }) {
+        Ok(previous) => previous + 1,
+        Err(_) => return,
+    };
     let before_mb = space.file_bytes().div_ceil(MIB);
     // Announce only the first attempt: a busy retry every pass must not
     // become a toast storm.

@@ -43,9 +43,8 @@ pub fn normalize(body: &str) -> Result<NormalizedToml, String> {
 
 pub fn normalize_admission(body: &str) -> Result<NormalizedToml, NormalizeError> {
     crate::config_budget::scan(body.as_bytes()).map_err(NormalizeError::Budget)?;
-    let mut value: toml::Value = body
-        .parse()
-        .map_err(|error| NormalizeError::Parse(format!("{error}")))?;
+    let mut value: toml::Value =
+        toml::from_str(body).map_err(|error| NormalizeError::Parse(format!("{error}")))?;
     crate::config_budget::check_toml_value(&value).map_err(NormalizeError::Budget)?;
     let mut diagnostics = Vec::new();
     let root = value
@@ -79,20 +78,15 @@ pub fn normalize_admission(body: &str) -> Result<NormalizedToml, NormalizeError>
 
     normalize_project_tables(root, &mut diagnostics);
 
-    // Bound serialized output before handing the String to TOML's serializer.
+    // Preflight the encoded size arithmetic before TOML's serializer allocates.
     // Header paths repeat for every descendant table, so account for the full
     // inherited path at each node rather than a fixed depth multiplier.
-    let encoded_bound = encoded_upper_bound(&value).map_err(NormalizeError::Budget)?;
-    let mut body = String::with_capacity(encoded_bound);
-    let initial_capacity = body.capacity();
+    let _encoded_bound = encoded_upper_bound(&value).map_err(NormalizeError::Budget)?;
+    let mut buffer = toml::ser::Buffer::new();
     value
-        .serialize(toml::ser::Serializer::new(&mut body))
+        .serialize(toml::ser::Serializer::new(&mut buffer))
         .map_err(|error| NormalizeError::Serialize(format!("cannot normalize config: {error}")))?;
-    if body.capacity() > initial_capacity {
-        return Err(NormalizeError::Budget(
-            crate::config_budget::BudgetError::AggregateBytes,
-        ));
-    }
+    let body = buffer.to_string();
     if body.len() > crate::config_budget::MAX_NORMALIZED_BYTES {
         return Err(NormalizeError::Budget(
             crate::config_budget::BudgetError::AggregateBytes,
@@ -320,7 +314,7 @@ mod tests {
             "[\"quoted.key\"]\n\"\\t\" = \"\\u0000\"\n",
         ];
         for source in sources {
-            let value: toml::Value = source.parse().unwrap();
+            let value: toml::Value = toml::from_str(source).unwrap();
             let bound = encoded_upper_bound(&value).unwrap();
             let serialized = toml::to_string(&value).unwrap();
             assert!(serialized.len() <= bound, "source={source:?} bound={bound}");
@@ -345,7 +339,7 @@ base_branch = "develop"
 "#,
         )
         .unwrap();
-        let cfg: toml::Value = out.body.parse().unwrap();
+        let cfg: toml::Value = toml::from_str(&out.body).unwrap();
         assert_eq!(cfg["projects_dir"].as_str(), Some("canonical"));
         assert!(cfg.get("workspaces_dir").is_none());
         assert_eq!(cfg["ui"]["confirm_delete_project"].as_bool(), Some(false));
@@ -385,6 +379,17 @@ base_branch = "develop"
         assert_eq!(
             canonical_key("tracker.workspace_id"),
             "tracker.workspace_id"
+        );
+    }
+
+    #[test]
+    fn deprecated_key_warns_once() {
+        let normalized = normalize("workspaces_dir = \"/legacy\"\n").unwrap();
+        assert_eq!(
+            normalized.diagnostics,
+            vec![format!(
+                "deprecated config key `workspaces_dir`; use `projects_dir` (accepted for {LEGACY_RELEASE_WINDOW} stable releases; removal: {LEGACY_REMOVAL_RELEASE})"
+            )]
         );
     }
 }

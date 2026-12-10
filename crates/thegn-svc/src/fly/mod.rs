@@ -694,10 +694,6 @@ impl FlyProvider {
     /// A failed read keeps the ledger intact so the next pass can retry.
     pub async fn reaper_creation_time(&self, name: &str, machine_id: &str) -> Result<i64> {
         registry::checked_name(name)?;
-        anyhow::ensure!(
-            !machine_id.is_empty(),
-            "fly: pending create has no authoritative machine identity"
-        );
         let account = thegn_core::managed_ssh::account_label(&self.spec.key_path);
         let custody = thegn_core::managed_ssh::read("fly", &account, name)
             .context("fly: read persisted managed ownership before age reconciliation")?;
@@ -724,10 +720,6 @@ impl FlyProvider {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<serde_json::Value>>,
     {
-        anyhow::ensure!(
-            !machine_id.is_empty(),
-            "fly: authoritative machine identity is missing"
-        );
         let custody = custody.context(
             "fly: persisted managed ownership is absent; quarantine before inventory read",
         )?;
@@ -741,8 +733,13 @@ impl FlyProvider {
             "fly: persisted managed ownership does not match current identity; quarantine before inventory read"
         );
         let inventory = read_inventory().await?;
-        machines::reaper_creation_time(&inventory, name, machine_id, &host_label())
-            .map_err(anyhow::Error::msg)
+        let host = host_label();
+        if machine_id.is_empty() {
+            machines::pending_reaper_creation_time(&inventory, name, &host)
+        } else {
+            machines::reaper_creation_time(&inventory, name, machine_id, &host)
+        }
+        .map_err(anyhow::Error::msg)
     }
 
     /// Delete the Fly app without retiring local ownership records. Reapers use
@@ -918,6 +915,16 @@ impl RemoteProvider for FlyProvider {
                     );
                 }
             };
+            // Persist the identity needed to reconcile a create that crashes
+            // before its response ID reaches the ready record.
+            thegn_core::managed_ssh::record_authorized(
+                "fly",
+                &thegn_core::managed_ssh::account_label(&self.spec.key_path),
+                &name,
+                &self.spec.key_path,
+                &self.spec.pubkey,
+            )
+            .context("fly: record managed SSH custody before create")?;
             let app = app_name(&name);
 
             // `ensure_app` is the FIRST resource-creating call: until it succeeds no
@@ -933,6 +940,12 @@ impl RemoteProvider for FlyProvider {
             intent_guard.preserve();
             if let Err(e) = self.ensure_app(&app, &admitted.org_slug).await {
                 if e.to_string().contains("failed (4") {
+                    thegn_core::managed_ssh::record_revoked(
+                        "fly",
+                        &thegn_core::managed_ssh::account_label(&self.spec.key_path),
+                        &name,
+                    )
+                    .context("fly: retire SSH custody after app creation was rejected")?;
                     registry::remove(&name);
                 }
                 return Err(e);
@@ -983,14 +996,6 @@ impl RemoteProvider for FlyProvider {
                 worktree: String::new(),
             })?;
             self.ips.lock().unwrap().insert(name.clone(), ip.clone());
-            thegn_core::managed_ssh::record_authorized(
-                "fly",
-                &thegn_core::managed_ssh::account_label(&self.spec.key_path),
-                &name,
-                &self.spec.key_path,
-                &self.spec.pubkey,
-            )
-            .context("fly: record managed SSH key custody")?;
             Ok(SandboxHandle {
                 id: name,
                 exec: ExecKind::Ssh(SshTarget::plain(ip, machines::SSH_PORT, false)),

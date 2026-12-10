@@ -19,11 +19,11 @@ pub struct ApiVersion {
 // The wire representation is a string; the unchanged Deserialize implementation
 // owns the three-u32 grammar. Deriving from the Rust fields describes an object.
 impl schemars::JsonSchema for ApiVersion {
-    fn schema_name() -> String {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
         "ApiVersion".into()
     }
 
-    fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         <String as schemars::JsonSchema>::json_schema(generator)
     }
 }
@@ -3039,15 +3039,10 @@ enabled = false
     #[test]
     fn api_version_schema_matches_unchanged_string_wire_format() {
         let schema = schemars::schema_for!(ApiVersion);
-        assert_eq!(
-            <ApiVersion as schemars::JsonSchema>::schema_name(),
-            "ApiVersion"
-        );
-        assert_eq!(
-            schema.schema.instance_type,
-            Some(schemars::schema::InstanceType::String.into())
-        );
-        assert!(schema.schema.object.is_none());
+        assert_eq!(<ApiVersion as schemars::JsonSchema>::schema_name(), "ApiVersion");
+        let schema = schema.to_value();
+        assert_eq!(schema["type"], "string");
+        assert!(schema.get("properties").is_none());
         let version = ApiVersion::new(1, 2, 3);
         let encoded = serde_json::to_string(&version).unwrap();
         assert_eq!(encoded, r#""1.2.3""#);

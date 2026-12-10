@@ -28,6 +28,11 @@ const SCOPE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_DAEMON_TOTAL_DEADLINE: Duration = SCOPE_PROBE_TIMEOUT;
 /// The spawn wait is bounded by the 3 s already promised by its timeout error.
 pub(super) const SPAWN_WAIT_DEADLINE: Duration = Duration::from_secs(3);
+/// Re-probe cadence while waiting for a spawned daemon. A socket-directory
+/// event wakes the wait early; this tick covers a directory that could not be
+/// watched (on a fresh boot it does not exist until the daemon creates it) and
+/// any event the watcher misses.
+const SPAWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -81,11 +86,13 @@ fn classify_scope_reply(reply: Result<Value>, expected: &[String]) -> ScopeCheck
         Err(error) => {
             if error
                 .downcast_ref::<thegn_svc::control::client::ControlBoundError>()
-                .is_some_and(|bound| matches!(
-                    *bound,
-                    thegn_svc::control::client::ControlBoundError::ConnectTimeout
-                        | thegn_svc::control::client::ControlBoundError::RequestTimeout
-                ))
+                .is_some_and(|bound| {
+                    matches!(
+                        *bound,
+                        thegn_svc::control::client::ControlBoundError::ConnectTimeout
+                            | thegn_svc::control::client::ControlBoundError::RequestTimeout
+                    )
+                })
             {
                 return ScopeCheck::TimedOut;
             }
@@ -289,18 +296,24 @@ async fn scan_startup_candidates(
 async fn startup_scan(dcfg: &DaemonConfig) -> CandidateScan {
     super::reconcile_legacy_socket(dcfg);
     let scopes = super::scope_aliases();
-    let discovery = tokio::time::timeout(SCOPE_PROBE_TIMEOUT, tokio::task::spawn_blocking({
-        let scopes = scopes.clone();
-        move || {
-            let db = Db::open().ok()?;
-            Some(
-                scopes
-                    .iter()
-                    .filter_map(|scope| thegn_svc::control::client::discover(&db, scope, now_ms()))
-                    .collect::<Vec<_>>(),
-            )
-        }
-    })).await;
+    let discovery = tokio::time::timeout(
+        SCOPE_PROBE_TIMEOUT,
+        tokio::task::spawn_blocking({
+            let scopes = scopes.clone();
+            move || {
+                let db = Db::open().ok()?;
+                Some(
+                    scopes
+                        .iter()
+                        .filter_map(|scope| {
+                            thegn_svc::control::client::discover(&db, scope, now_ms())
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            }
+        }),
+    )
+    .await;
     let (discovered, discovery_incomplete) = match discovery {
         Ok(Ok(Some(discovered))) => (discovered, false),
         Ok(Ok(None)) | Ok(Err(_)) | Err(_) => (Vec::new(), true),
@@ -332,7 +345,10 @@ async fn startup_scan(dcfg: &DaemonConfig) -> CandidateScan {
 
 fn startup_refusal(scan: &CandidateScan, sock_label: &str) -> Option<anyhow::Error> {
     if scan.discovery == DiscoveryStatus::Incomplete {
-        return Some(anyhow!("pane daemon discovery did not complete within {}s; not starting another daemon (retry, or run `thegn daemon stop`)", SCOPE_PROBE_TIMEOUT.as_secs()));
+        return Some(anyhow!(
+            "pane daemon discovery did not complete within {}s; not starting another daemon (retry, or run `thegn daemon stop`)",
+            SCOPE_PROBE_TIMEOUT.as_secs()
+        ));
     }
     if !scan.unassessed.is_empty() {
         return Some(anyhow!(
@@ -403,13 +419,11 @@ async fn wait_for_spawned_daemon(
             Ok(StopProbe::Ours) => return SpawnWait::Up,
             Ok(StopProbe::Foreign(actual)) => return SpawnWait::Foreign(actual),
             Ok(StopProbe::NotRunning) | Ok(StopProbe::Unverified(_)) => {
-                if tokio::time::timeout_at(deadline_at, ready.recv())
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_none()
-                {
-                    return SpawnWait::TimedOut;
+                let tick = (tokio::time::Instant::now() + SPAWN_POLL_INTERVAL).min(deadline_at);
+                // A closed channel means no watcher: sleep out the tick instead
+                // of spinning on an always-ready `recv`.
+                if let Ok(None) = tokio::time::timeout_at(tick, ready.recv()).await {
+                    tokio::time::sleep_until(tick).await;
                 }
             }
             Err(_) => return SpawnWait::TimedOut,
@@ -493,7 +507,9 @@ pub(crate) async fn verify_local_daemon(
             Err(scope_mismatch_error(&client_socket_label(&client), &actual))
         }
         ScopeCheck::NotOurs => Err(no_daemon_error()),
-        ScopeCheck::TimedOut => Err(anyhow!("pane daemon scope probe timed out; endpoint remains unverified")),
+        ScopeCheck::TimedOut => Err(anyhow!(
+            "pane daemon scope probe timed out; endpoint remains unverified"
+        )),
     }
 }
 
@@ -585,8 +601,22 @@ pub(crate) async fn ensure_daemon(dcfg: &DaemonConfig) -> Result<ControlClient> 
         .context("resolving this executable's path for daemon spawn")?;
     let mut cmd = thegn_core::util::detached(&exe.to_string_lossy());
     cmd.arg("daemon").arg("--socket").arg(&sock);
-    let (_socket_watcher, mut ready) = watch_socket_parent(&sock)
-        .context("watching daemon socket directory during startup")?;
+    // The watch only shortens the wait. On a fresh boot the runtime directory
+    // does not exist until the daemon creates it, so a failed watch falls back
+    // to polling rather than refusing to start the daemon at all.
+    let (_socket_watcher, mut ready) = match watch_socket_parent(&sock) {
+        Ok((watcher, ready)) => (Some(watcher), ready),
+        Err(error) => {
+            tracing::debug!(
+                target: "thegn::daemon",
+                socket = %sock.display(),
+                error = %format!("{error:#}"),
+                "daemon socket directory not watchable yet; polling for the spawned daemon"
+            );
+            let (_no_watcher, ready) = tokio_mpsc::channel(1);
+            (None, ready)
+        }
+    };
     let child = cmd.spawn().context("spawn pane daemon")?;
     let probe_dcfg = dcfg.clone();
     let last_probe_socket = std::sync::Arc::new(std::sync::Mutex::new(sock.clone()));
@@ -641,15 +671,23 @@ async fn terminate_spawned_daemon(mut child: std::process::Child) {
     match child.try_wait() {
         Ok(Some(_)) => return,
         Ok(None) => {}
-        Err(error) => tracing::debug!(target: "thegn::daemon", %error, "could not inspect pane daemon before startup cleanup"),
+        Err(error) => {
+            tracing::debug!(target: "thegn::daemon", %error, "could not inspect pane daemon before startup cleanup")
+        }
     }
     if let Err(error) = child.kill() {
         tracing::debug!(target: "thegn::daemon", %error, "could not stop pane daemon that missed startup deadline");
     }
     match tokio::task::spawn_blocking(move || child.wait()).await {
-        Ok(Ok(status)) => tracing::debug!(target: "thegn::daemon", %status, "reaped pane daemon after startup deadline"),
-        Ok(Err(error)) => tracing::warn!(target: "thegn::daemon", %error, "could not reap pane daemon after startup deadline"),
-        Err(error) => tracing::warn!(target: "thegn::daemon", %error, "pane daemon cleanup waiter failed"),
+        Ok(Ok(status)) => {
+            tracing::debug!(target: "thegn::daemon", %status, "reaped pane daemon after startup deadline")
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(target: "thegn::daemon", %error, "could not reap pane daemon after startup deadline")
+        }
+        Err(error) => {
+            tracing::warn!(target: "thegn::daemon", %error, "pane daemon cleanup waiter failed")
+        }
     }
 }
 
@@ -1420,7 +1458,44 @@ mod tests {
         .await;
 
         assert!(matches!(result, SpawnWait::TimedOut));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // No readiness events: the wait re-probes on the poll tick until the deadline.
+        assert!(calls.load(Ordering::SeqCst) > 1);
+    }
+
+    /// Fresh boot: the socket directory does not exist yet, so no watcher can be
+    /// installed and the readiness channel is closed. The wait must poll until the
+    /// daemon answers, not time out on the closed channel.
+    #[tokio::test(start_paused = true)]
+    async fn spawn_wait_polls_when_the_socket_directory_is_unwatched() {
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let probe_calls = calls.clone();
+        let (no_watcher, mut ready) = tokio_mpsc::channel::<()>(1);
+        drop(no_watcher);
+        let result = wait_for_spawned_daemon(
+            SPAWN_WAIT_DEADLINE,
+            move || {
+                let calls = probe_calls.clone();
+                Box::pin(async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) < 3 {
+                        StopProbe::NotRunning
+                    } else {
+                        StopProbe::Ours
+                    }
+                })
+            },
+            &mut ready,
+        )
+        .await;
+
+        assert!(matches!(result, SpawnWait::Up));
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn an_unwatchable_socket_directory_is_an_error_the_caller_can_survive() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("missing").join("daemon.sock");
+        assert!(watch_socket_parent(&socket).is_err());
     }
 
     #[test]
@@ -1918,10 +1993,12 @@ mod tests {
             unverified: Vec::new(),
             discovery: DiscoveryStatus::Incomplete,
         };
-        assert!(startup_refusal(&incomplete, "/configured.sock")
-            .unwrap()
-            .to_string()
-            .contains("discovery did not complete"));
+        assert!(
+            startup_refusal(&incomplete, "/configured.sock")
+                .unwrap()
+                .to_string()
+                .contains("discovery did not complete")
+        );
 
         let unassessed = CandidateScan {
             found: None,
@@ -1945,9 +2022,7 @@ mod tests {
             discovery: DiscoveryStatus::Complete,
         };
         let refusal = startup_refusal(&configured_foreign, "/configured.sock").unwrap();
-        assert!(
-            format!("{refusal:#}").contains("belongs to a different state directory")
-        );
+        assert!(format!("{refusal:#}").contains("belongs to a different state directory"));
 
         let other_foreign = CandidateScan {
             found: None,

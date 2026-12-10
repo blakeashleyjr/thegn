@@ -127,7 +127,7 @@ fn scanner_accepts_literal_quotes_before_multiline_terminators() {
                 crate::config_budget::scan(source.as_bytes()).is_ok(),
                 "{source:?}"
             );
-            let parsed: toml::Value = source.parse().unwrap();
+            let parsed: toml::Value = toml::from_str(&source).unwrap();
             assert_eq!(parsed["x"].as_str().unwrap().len(), 5 + trailing_quotes - 3);
         }
     }
@@ -877,6 +877,33 @@ fn revision_changes_for_sources_and_host_snapshot_without_exposing_secret_values
 }
 
 #[test]
+fn admission_channel_clamp() {
+    let env = TestEnv::default();
+    let overrides = Vec::new();
+    let host_snapshot = hosts();
+    let admitted = admit(AdmissionInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes(
+            "base",
+            false,
+            b"[[agents]]\nname = \"agent\"\ncommand = \"claude\"\n\n[lead]\nagent = \"agent\"\n",
+        ),
+        profile: None,
+        env: &env,
+        overrides: &overrides,
+        hosts: &host_snapshot,
+        paths: &path_context(),
+    })
+    .expect("config with Lead enabled should admit");
+
+    let mut config = admitted.config().clone();
+    let clamped = config.clamp_to_channel(crate::channel::Channel::Stable);
+
+    assert_eq!(clamped, [crate::channel::Feature::Lead]);
+    assert!(config.lead.is_none());
+}
+
+#[test]
 fn failed_admission_never_constructs_an_admitted_config() {
     let env = TestEnv::default();
     let overrides = Vec::new();
@@ -1267,7 +1294,7 @@ fn only_the_configuration_layers_relax_unknown_keys() {
     assert!(
         !crate::config_validate::validate_schema_value_with_root(
             &row,
-            &schemars::schema_for!(crate::host_config::HostConfig),
+            &crate::schema_compat::RootSchema::for_type::<crate::host_config::HostConfig>(),
         )
         .is_empty()
     );

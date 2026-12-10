@@ -250,6 +250,18 @@ pub(crate) fn config_source_kind(metadata: &std::fs::Metadata) -> &'static str {
     }
 }
 
+/// Lowercase hex of `bytes` — the form `format!("{:x}", digest)` produced before digest 0.11, whose output type
+/// (a hybrid-array `Array`) no longer implements `LowerHex`. Use for every digest/hash rendered as hex.
+pub fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}"); // writing to a String cannot fail
+    }
+    out
+}
+
 pub fn slugify(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_dash = false;
@@ -1498,7 +1510,14 @@ pub fn git_common_dir(worktree: &Path) -> PathBuf {
                 gitdir.join(cd)
             };
         }
-        // Fallback: `<gitdir>/../..` is `<canonical>/.git`.
+        // A submodule's gitdir lives directly under `<superproject>/.git/modules`
+        // and is itself the common directory. Its linked worktrees point back
+        // here with `commondir`, but the checkout has no `commondir` file.
+        if gitdir.join("objects").is_dir() {
+            return gitdir;
+        }
+        // Fallback for linked worktrees without a `commondir` file:
+        // `<gitdir>/../..` is `<canonical>/.git`.
         if let Some(parent2) = gitdir.parent().and_then(Path::parent) {
             return parent2.to_path_buf();
         }
@@ -2206,7 +2225,7 @@ fn platform_hostname() -> Option<String> {
 
 #[cfg(not(target_os = "linux"))]
 fn platform_hostname() -> Option<String> {
-    sysinfo::System::host_name()
+    sysinfo::System::host_name().ok()
 }
 
 #[cfg(test)]

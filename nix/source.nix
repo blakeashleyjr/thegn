@@ -16,6 +16,7 @@
 #   - `docs/help/**`, `docs/cli.md`   ← thegn-host help pages
 #   - `docs/api/**`                   ← thegn-core tests/plugin_api_wire.rs snapshot
 #   - `LICENSE-MIT`, `LICENSE-APACHE` ← installed package license texts
+#   - `instance-layout.txt`           ← crates/thegn-core/src/instance.rs
 #
 # If you add an `include_str!` that reaches outside `crates/`, add its path here
 # or the sandboxed build fails with a missing file. Prefer whole directories
@@ -36,6 +37,7 @@
     "docs/cli.md"
     "docs/api"
     "README.md"
+    "instance-layout.txt" # crates/thegn-core/src/instance.rs include_str!
   ];
   # Keep a path when it IS an allowed root, lives under one, or is a parent on
   # the way to one — nix has to descend `docs/` to reach `docs/help`.

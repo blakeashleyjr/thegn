@@ -209,7 +209,10 @@ fn legacy_subprofile_db_file_name(name: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(b"thegn-subprofile-v1\0");
     digest.update(name.as_bytes());
-    format!("{prefix}--{:x}.db", digest.finalize())
+    format!(
+        "{prefix}--{}.db",
+        thegn_core::util::hex_lower(digest.finalize())
+    )
 }
 
 /// Stable storage ID for a human-readable subsystem or subprofile name.
@@ -223,7 +226,7 @@ fn storage_identity_id(domain: &str, name: &str) -> String {
     digest.update([0]);
     let canonical_name: String = name.nfc().collect();
     digest.update(canonical_name.as_bytes());
-    format!("v1-{:x}", digest.finalize())
+    format!("v1-{}", thegn_core::util::hex_lower(digest.finalize()))
 }
 
 fn subsystem_storage_component(name: &str) -> String {
