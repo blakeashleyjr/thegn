@@ -71,6 +71,100 @@ pub(crate) fn migrate_v35(conn: &Connection) {
     let _ = conn.execute("ALTER TABLE hosts ADD COLUMN last_headroom INTEGER", []);
 }
 
+/// v125: persist the canonical versioned authority beside each host definition.
+/// Legacy ambiguity is refused without changing any row; the error names the
+/// alias so an operator can resolve it before the schema version advances.
+pub(crate) fn migrate_v125(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let mut columns = std::collections::BTreeSet::new();
+    {
+        let mut statement = tx.prepare("PRAGMA table_info(hosts)")?;
+        for row in statement.query_map([], |row| row.get::<_, String>(1))? {
+            columns.insert(row?);
+        }
+    }
+    for column in ["authority_json", "authority_digest"] {
+        if !columns.contains(column) {
+            tx.execute_batch(&format!("ALTER TABLE hosts ADD COLUMN {column} TEXT"))?;
+        }
+    }
+    let mut rows = Vec::new();
+    {
+        let mut statement = tx.prepare(
+            "SELECT host_id, name, config_json, authority_json, authority_digest
+               FROM hosts WHERE config_json IS NOT NULL ORDER BY host_id",
+        )?;
+        for row in statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })? {
+            rows.push(row?);
+        }
+    }
+    let mut aliases = std::collections::BTreeMap::<String, usize>::new();
+    for (_, name, _, _, _) in &rows {
+        *aliases.entry(name.clone()).or_default() += 1;
+    }
+    if let Some((name, _)) = aliases.iter().find(|(_, count)| **count > 1) {
+        anyhow::bail!(
+            "legacy host alias {name:?} has multiple stored bindings; operator resolution is required"
+        );
+    }
+    for (host_id, name, config_json, authority_json, authority_digest) in rows {
+        crate::host_config::validate_host_alias(&name).map_err(|error| {
+            anyhow::anyhow!(
+                "legacy host alias {name:?} is invalid ({error}); operator resolution is required"
+            )
+        })?;
+        if host_id != HostId::named(&name).as_str() {
+            anyhow::bail!(
+                "legacy host alias {name:?} has a mismatched host id; operator resolution is required"
+            );
+        }
+        let config = serde_json::from_str::<crate::host_config::HostConfig>(&config_json)
+            .map_err(|_| anyhow::anyhow!("legacy host alias {name:?} has unreadable authority material; operator resolution is required"))?;
+        let authority = crate::host_config::CanonicalHostAuthority::from_config(&config);
+        let manifest = serde_json::to_string(&authority)?;
+        let digest = authority.digest();
+        match (authority_json, authority_digest) {
+            (None, None) => {
+                tx.execute(
+                    "UPDATE hosts SET authority_json=?2, authority_digest=?3 WHERE host_id=?1",
+                    params![host_id, manifest, digest],
+                )?;
+            }
+            (Some(stored), Some(stored_digest))
+                if stored == manifest && stored_digest == digest => {}
+            _ => anyhow::bail!(
+                "legacy host alias {name:?} has a conflicting authority manifest; operator resolution is required"
+            ),
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn verify_v125_schema(conn: &Connection) -> Result<()> {
+    let incomplete: i64 = conn.query_row(
+        "SELECT count(*) FROM hosts WHERE config_json IS NOT NULL
+         AND (authority_json IS NULL OR authority_digest IS NULL)",
+        [],
+        |row| row.get(0),
+    )?;
+    if incomplete != 0 {
+        anyhow::bail!(
+            "schema v125 incomplete: {incomplete} host definitions lack authority manifests"
+        );
+    }
+    conn.prepare("SELECT authority_json, authority_digest FROM hosts LIMIT 0")?;
+    Ok(())
+}
+
 /// One persisted host. `state` is always a durable checkpoint.
 #[derive(Debug, Clone)]
 pub struct HostRow {
@@ -166,6 +260,70 @@ fn check_stored_authority(
             host_authority_summary(&existing_config),
             host_authority_summary(hc),
         );
+    }
+    Ok(())
+}
+
+fn check_stored_manifest(
+    name: &str,
+    manifest: Option<&str>,
+    digest: Option<&str>,
+    expected: &crate::host_config::CanonicalHostAuthority,
+) -> Result<()> {
+    let stored = manifest.and_then(|json| {
+        serde_json::from_str::<crate::host_config::CanonicalHostAuthority>(json).ok()
+    });
+    let expected_digest = expected.digest();
+    if stored.as_ref() != Some(expected) || digest != Some(expected_digest.as_str()) {
+        anyhow::bail!(
+            "host alias {name:?} has a missing or inconsistent canonical authority manifest; operator resolution is required"
+        );
+    }
+    Ok(())
+}
+
+fn check_tailnet_claim(
+    tx: &rusqlite::Transaction<'_>,
+    name: &str,
+    candidate: &crate::host_config::HostConfig,
+) -> Result<()> {
+    use crate::host_config::HostReach;
+    if candidate.reach != HostReach::Ssh {
+        return Ok(());
+    }
+    let target = candidate
+        .ssh
+        .host
+        .rsplit_once('@')
+        .map_or(candidate.ssh.host.as_str(), |(_, hostname)| hostname);
+    let target = crate::host_config::canonical_host_name(target);
+    let mut statement = tx.prepare(
+        "SELECT name, config_json FROM hosts WHERE config_json IS NOT NULL AND name != ?1",
+    )?;
+    let rows = statement.query_map(params![name], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (existing_name, json) = row?;
+        let Ok(existing) = serde_json::from_str::<crate::host_config::HostConfig>(&json) else {
+            continue;
+        };
+        if existing.reach != HostReach::Ssh {
+            continue;
+        }
+        let host = existing
+            .ssh
+            .host
+            .rsplit_once('@')
+            .map_or(existing.ssh.host.as_str(), |(_, hostname)| hostname);
+        if crate::host_config::canonical_host_name(host) == target
+            && (candidate.tailnet_node_id.is_some() || existing.tailnet_node_id.is_some())
+            && candidate.tailnet_node_id != existing.tailnet_node_id
+        {
+            anyhow::bail!(
+                "tailnet DNS target is already claimed by host alias {existing_name:?} with a different or missing node identity"
+            );
+        }
     }
     Ok(())
 }
@@ -329,9 +487,14 @@ impl HostStore for Db {
         hc: &crate::host_config::HostConfig,
         now: i64,
     ) -> Result<()> {
+        crate::host_config::validate_host_alias(name).map_err(anyhow::Error::msg)?;
         let id = HostId::named(name);
         let json = serde_json::to_string(hc)?;
+        let authority = crate::host_config::CanonicalHostAuthority::from_config(hc);
+        let authority_json = serde_json::to_string(&authority)?;
+        let authority_digest = authority.digest();
         let tx = self.conn().unchecked_transaction()?;
+        check_tailnet_claim(&tx, name, hc)?;
         let existing: Option<Option<String>> = tx
             .query_row(
                 "SELECT config_json FROM hosts WHERE host_id=?1",
@@ -341,6 +504,12 @@ impl HostStore for Db {
             .optional()?;
         if let Some(Some(existing_json)) = &existing {
             check_stored_authority(name, existing_json, hc)?;
+            let stored: (Option<String>, Option<String>) = tx.query_row(
+                "SELECT authority_json, authority_digest FROM hosts WHERE host_id=?1",
+                params![id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            check_stored_manifest(name, stored.0.as_deref(), stored.1.as_deref(), &authority)?;
         } else if existing == Some(None) {
             let occupied: bool = tx.query_row(
                 "SELECT state != 'unknown'
@@ -363,14 +532,16 @@ impl HostStore for Db {
             }
         }
         tx.execute(
-            "INSERT INTO hosts (host_id, name, reach_kind, state, config_json, updated_at)
-             VALUES (?1, ?2, ?3, 'unknown', ?4, ?5)
+            "INSERT INTO hosts (host_id, name, reach_kind, state, config_json, updated_at, authority_json, authority_digest)
+             VALUES (?1, ?2, ?3, 'unknown', ?4, ?5, ?6, ?7)
              ON CONFLICT(host_id) DO UPDATE SET
                name = excluded.name,
                reach_kind = excluded.reach_kind,
                config_json = excluded.config_json,
-               updated_at = excluded.updated_at",
-            params![id.as_str(), name, hc.reach.as_str(), json, now],
+               updated_at = excluded.updated_at,
+               authority_json = excluded.authority_json,
+               authority_digest = excluded.authority_digest",
+            params![id.as_str(), name, hc.reach.as_str(), json, now, authority_json, authority_digest],
         )?;
         tx.commit()?;
         Ok(())
@@ -382,9 +553,14 @@ impl HostStore for Db {
         hc: &crate::host_config::HostConfig,
         now: i64,
     ) -> Result<bool> {
+        crate::host_config::validate_host_alias(name).map_err(anyhow::Error::msg)?;
         let id = HostId::named(name);
         let json = serde_json::to_string(hc)?;
+        let authority = crate::host_config::CanonicalHostAuthority::from_config(hc);
+        let authority_json = serde_json::to_string(&authority)?;
+        let authority_digest = authority.digest();
         let tx = self.conn().unchecked_transaction()?;
+        check_tailnet_claim(&tx, name, hc)?;
         let existing: Option<Option<String>> = tx
             .query_row(
                 "SELECT config_json FROM hosts WHERE host_id=?1",
@@ -395,6 +571,12 @@ impl HostStore for Db {
         let mut cleared_state = false;
         if let Some(Some(existing_json)) = &existing {
             check_stored_authority(name, existing_json, hc)?;
+            let stored: (Option<String>, Option<String>) = tx.query_row(
+                "SELECT authority_json, authority_digest FROM hosts WHERE host_id=?1",
+                params![id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            check_stored_manifest(name, stored.0.as_deref(), stored.1.as_deref(), &authority)?;
         } else if existing.is_some() {
             cleared_state = tx.query_row(
                 "SELECT state != 'unknown'
@@ -426,14 +608,16 @@ impl HostStore for Db {
             tx.execute("DELETE FROM hosts WHERE host_id=?1", params![id.as_str()])?;
         }
         tx.execute(
-            "INSERT INTO hosts (host_id, name, reach_kind, state, config_json, updated_at)
-             VALUES (?1, ?2, ?3, 'unknown', ?4, ?5)
+            "INSERT INTO hosts (host_id, name, reach_kind, state, config_json, updated_at, authority_json, authority_digest)
+             VALUES (?1, ?2, ?3, 'unknown', ?4, ?5, ?6, ?7)
              ON CONFLICT(host_id) DO UPDATE SET
                name = excluded.name,
                reach_kind = excluded.reach_kind,
                config_json = excluded.config_json,
-               updated_at = excluded.updated_at",
-            params![id.as_str(), name, hc.reach.as_str(), json, now],
+               updated_at = excluded.updated_at,
+               authority_json = excluded.authority_json,
+               authority_digest = excluded.authority_digest",
+            params![id.as_str(), name, hc.reach.as_str(), json, now, authority_json, authority_digest],
         )?;
         tx.commit()?;
         Ok(cleared_state)
@@ -616,6 +800,104 @@ mod tests {
             },
             ..crate::host_config::HostConfig::default()
         }
+    }
+
+    fn legacy_manifest_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE hosts(host_id TEXT PRIMARY KEY, name TEXT NOT NULL, config_json TEXT);",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn v125_backfills_legacy_authority_manifests_idempotently() {
+        let conn = legacy_manifest_db();
+        let config = ssh_host("me@box.example", 22);
+        let json = serde_json::to_string(&config).unwrap();
+        conn.execute(
+            "INSERT INTO hosts(host_id,name,config_json) VALUES(?1,?2,?3)",
+            params![HostId::named("box").as_str(), "box", json],
+        )
+        .unwrap();
+        migrate_v125(&conn).unwrap();
+        migrate_v125(&conn).unwrap();
+        verify_v125_schema(&conn).unwrap();
+        let (manifest, digest): (String, String) = conn
+            .query_row(
+                "SELECT authority_json, authority_digest FROM hosts WHERE name='box'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let expected = crate::host_config::CanonicalHostAuthority::from_config(&config);
+        assert_eq!(
+            serde_json::from_str::<crate::host_config::CanonicalHostAuthority>(&manifest).unwrap(),
+            expected
+        );
+        assert_eq!(digest, expected.digest());
+    }
+
+    #[test]
+    fn v125_refuses_duplicate_legacy_aliases_without_a_row_order_winner() {
+        for reversed in [false, true] {
+            let conn = legacy_manifest_db();
+            let first = serde_json::to_string(&ssh_host("me@first.example", 22)).unwrap();
+            let second = serde_json::to_string(&ssh_host("me@second.example", 22)).unwrap();
+            let rows = if reversed {
+                [("z-id", &second), ("a-id", &first)]
+            } else {
+                [("a-id", &first), ("z-id", &second)]
+            };
+            for (id, json) in rows {
+                conn.execute(
+                    "INSERT INTO hosts(host_id,name,config_json) VALUES(?1,'same',?2)",
+                    params![id, json],
+                )
+                .unwrap();
+            }
+            assert!(migrate_v125(&conn).is_err());
+            let count: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM hosts WHERE config_json IS NOT NULL",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 2);
+            let columns: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM pragma_table_info('hosts') WHERE name='authority_json'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                columns, 0,
+                "failed migration must roll back its schema change"
+            );
+        }
+    }
+
+    #[test]
+    fn tailnet_node_claim_is_checked_inside_host_definition_write() {
+        let db = db();
+        let mut first = ssh_host("me@box.example.", 22);
+        first.tailnet_node_id = Some("node:first".into());
+        db.put_host_def("first", &first, 1).unwrap();
+
+        let mut competing = ssh_host("me@BOX.EXAMPLE", 22);
+        competing.tailnet_node_id = Some("node:second".into());
+        assert!(db.put_host_def("second", &competing, 2).is_err());
+        assert_eq!(db.host_defs().unwrap().len(), 1);
+
+        let manual = ssh_host("you@manual.example", 22);
+        db.put_host_def("manual", &manual, 3).unwrap();
+        let mut promotion = ssh_host("you@MANUAL.EXAMPLE.", 22);
+        promotion.tailnet_node_id = Some("node:promoted".into());
+        assert!(db.put_host_def("promoted", &promotion, 4).is_err());
+        assert_eq!(db.host_defs().unwrap().len(), 2);
     }
 
     #[test]

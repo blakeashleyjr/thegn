@@ -81,13 +81,36 @@ node ID.
 
 ### Requirement: Host aliases disambiguate distinct saved authorities
 
-When a default host alias is already occupied by another authority, enrollment
-SHALL append the first 128 bits of the SHA-256 authority digest. The readable
-prefix SHALL be shortened as needed to keep the alias within the persisted
-alias length limit.
+Generated default host aliases SHALL include the first 128 bits of the
+versioned SHA-256 authority digest. The readable prefix SHALL be shortened as
+needed to keep the alias within the persisted alias length limit.
+
+Enrollment SHALL refuse when the resulting digest-qualified alias is already
+occupied by another authority or reserved by a declarative host. It SHALL leave
+the saved definition unchanged and ask the user to choose an explicit alias.
 
 #### Scenario: Distinct authorities derive the same readable alias
 
-- **WHEN** two distinct authorities derive the same default alias
-- **THEN** the second alias includes a 128-bit authority digest suffix and
-  remains valid within the persisted alias length limit
+- **WHEN** a host receives a generated default alias
+- **THEN** the alias includes a 128-bit authority digest suffix and remains
+  valid within the persisted alias length limit
+
+#### Scenario: The generated alias is already occupied
+
+- **WHEN** the digest-qualified alias is held by another authority or a
+  declarative host
+- **THEN** enrollment fails without changing the saved definition and asks the
+  user to choose an explicit alias
+
+#### Scenario: Legacy persisted aliases are ambiguous
+
+- **WHEN** migration finds multiple stored bindings for one alias or an
+  invalid persisted alias
+- **THEN** migration preserves the rows, rolls back its schema changes, and
+  reports the alias that needs operator resolution
+
+#### Scenario: Concurrent tailnet promotions claim one DNS target
+
+- **WHEN** promotions for the same normalized DNS target carry different node
+  IDs
+- **THEN** at most one claim is persisted and the competing write fails

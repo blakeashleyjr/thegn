@@ -23,6 +23,9 @@ pub const DEFAULT_PROBE_TTL_SECS: i64 = 900;
 
 /// Maximum encoded length for a persisted host alias.
 pub const HOST_ALIAS_MAX_BYTES: usize = 128;
+const HOST_AUTHORITY_DIGEST_HEX_CHARS: usize = 32;
+const HOST_ALIAS_DIGEST_SEPARATOR_BYTES: usize = 1;
+const HOST_AUTHORITY_DIGEST_DOMAIN: &[u8] = b"thegn-host-authority-v1\0";
 
 config_enum! {
     /// `[host.<n>] reach` — how thegn reaches this host.
@@ -89,38 +92,113 @@ pub struct HostConfig {
     pub cloud: HostCloudConfig,
 }
 
-/// Compare the connection authority behind two host definitions. Display and
-/// provisioning preferences intentionally do not participate: re-adding the
-/// same machine may update its image or install consent without rebinding the
-/// host name to a different authority.
+/// Stable, versioned identity material for one host transport authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanonicalHostAuthority {
+    /// Canonicalization format version.
+    pub version: u8,
+    /// Transport family.
+    pub reach: HostReach,
+    /// Ordered, normalized transport-specific fields.
+    pub material: Vec<String>,
+}
+
+impl CanonicalHostAuthority {
+    /// Build the canonical identity material for a host definition.
+    pub fn from_config(hc: &HostConfig) -> Self {
+        let material = match hc.reach {
+            HostReach::Local => vec![],
+            HostReach::Ssh => {
+                let (user, host) = ssh_authority_parts(&hc.ssh.host);
+                let mut fields = vec![
+                    user,
+                    canonical_host_name(host),
+                    effective_ssh_port(hc.ssh.port).to_string(),
+                    hc.ssh.transport.as_str().to_string(),
+                    hc.ssh.ssh_config.trim().to_string(),
+                    canonical_ssh_option(&hc.ssh.jump_host),
+                    hc.ssh.identity.trim().to_string(),
+                ];
+                fields.extend(hc.ssh.extra_args.iter().cloned());
+                fields.push(
+                    hc.tailnet_node_id
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string(),
+                );
+                fields
+            }
+            HostReach::Iroh => vec![
+                hc.iroh.ticket.trim().to_string(),
+                hc.iroh.user.trim().to_string(),
+                hc.iroh.ssh_port.to_string(),
+            ],
+            HostReach::Cloud => vec![
+                hc.cloud.provider.trim().to_ascii_lowercase(),
+                hc.cloud.api_base.trim().to_string(),
+                hc.cloud.template.trim().to_string(),
+                hc.cloud.api_key_env.trim().to_string(),
+            ],
+        };
+        Self {
+            version: 1,
+            reach: hc.reach,
+            material,
+        }
+    }
+
+    /// Hash the versioned canonical identity into lowercase SHA-256 hex.
+    pub fn digest(&self) -> String {
+        let encoded = serde_json::to_vec(self).expect("canonical host authority serializes");
+        let mut digest = Sha256::new();
+        digest.update(HOST_AUTHORITY_DIGEST_DOMAIN);
+        digest.update(encoded);
+        crate::util::hex_lower(digest.finalize())
+    }
+}
+
+fn effective_ssh_port(port: u16) -> u16 {
+    if port == 0 { 22 } else { port }
+}
+
+fn ssh_authority_parts(authority: &str) -> (String, &str) {
+    authority.rsplit_once('@').map_or_else(
+        || (String::new(), authority.trim()),
+        |(user, host)| (user.to_string(), host.trim()),
+    )
+}
+
+/// Normalize an IP literal or DNS name using the URL host parser's IDNA rules.
+pub fn canonical_host_name(host: &str) -> String {
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        return ip.to_string();
+    }
+    let dns = unbracketed.trim_end_matches('.');
+    match url::Host::parse(dns) {
+        Ok(url::Host::Domain(name)) => name.to_ascii_lowercase(),
+        _ => dns.to_ascii_lowercase(),
+    }
+}
+
+fn canonical_ssh_option(value: &str) -> String {
+    let value = value.trim();
+    if value.contains('@') {
+        let (user, host) = ssh_authority_parts(value);
+        format!("{user}@{}", canonical_host_name(host))
+    } else {
+        canonical_host_name(value)
+    }
+}
+
+/// Compare the normalized connection authority behind two host definitions.
+/// Display and provisioning preferences intentionally do not participate.
 pub fn same_host_authority(a: &HostConfig, b: &HostConfig) -> bool {
-    if a.reach != b.reach {
-        return false;
-    }
-    match a.reach {
-        HostReach::Local => true,
-        HostReach::Ssh => {
-            a.ssh.host == b.ssh.host
-                && a.ssh.port == b.ssh.port
-                && a.ssh.transport == b.ssh.transport
-                && a.ssh.ssh_config == b.ssh.ssh_config
-                && a.ssh.jump_host == b.ssh.jump_host
-                && a.ssh.identity == b.ssh.identity
-                && a.ssh.extra_args == b.ssh.extra_args
-                && a.tailnet_node_id == b.tailnet_node_id
-        }
-        HostReach::Iroh => {
-            a.iroh.ticket == b.iroh.ticket
-                && a.iroh.user == b.iroh.user
-                && a.iroh.ssh_port == b.iroh.ssh_port
-        }
-        HostReach::Cloud => {
-            a.cloud.provider == b.cloud.provider
-                && a.cloud.api_base == b.cloud.api_base
-                && a.cloud.template == b.cloud.template
-                && a.cloud.api_key_env == b.cloud.api_key_env
-        }
-    }
+    CanonicalHostAuthority::from_config(a) == CanonicalHostAuthority::from_config(b)
 }
 
 /// Validate the single-segment name used to identify a persisted host.
@@ -150,38 +228,7 @@ pub fn validate_host_alias(name: &str) -> Result<(), String> {
 /// [`same_host_authority`]. Provisioning preferences and display settings are
 /// deliberately excluded.
 pub fn host_authority_digest(hc: &HostConfig) -> String {
-    let encoded = match hc.reach {
-        HostReach::Ssh => serde_json::to_vec(&(
-            hc.reach.as_str(),
-            &hc.ssh.host,
-            hc.ssh.port,
-            &hc.ssh.transport,
-            &hc.ssh.ssh_config,
-            &hc.ssh.jump_host,
-            &hc.ssh.identity,
-            &hc.ssh.extra_args,
-            &hc.tailnet_node_id,
-        )),
-        HostReach::Iroh => serde_json::to_vec(&(
-            hc.reach.as_str(),
-            &hc.iroh.ticket,
-            &hc.iroh.user,
-            hc.iroh.ssh_port,
-        )),
-        HostReach::Cloud => serde_json::to_vec(&(
-            hc.reach.as_str(),
-            &hc.cloud.provider,
-            &hc.cloud.api_base,
-            &hc.cloud.template,
-            &hc.cloud.api_key_env,
-        )),
-        HostReach::Local => serde_json::to_vec(&(hc.reach.as_str(),)),
-    }
-    .expect("host authority serializes");
-    let mut digest = Sha256::new();
-    digest.update(b"thegn-host-authority-v1\0");
-    digest.update(encoded);
-    crate::util::hex_lower(digest.finalize())
+    CanonicalHostAuthority::from_config(hc).digest()
 }
 
 /// Select a stable, collision-resistant alias for a host authority.
@@ -191,23 +238,32 @@ pub fn default_host_alias(
     db_defs: &[(String, HostConfig)],
     config_only: &dyn Fn(&str) -> bool,
 ) -> Result<String, String> {
+    default_host_alias_with_digest(derived, hc, db_defs, config_only, &host_authority_digest)
+}
+
+fn default_host_alias_with_digest(
+    derived: &str,
+    hc: &HostConfig,
+    db_defs: &[(String, HostConfig)],
+    config_only: &dyn Fn(&str) -> bool,
+    digest_for: &dyn Fn(&HostConfig) -> String,
+) -> Result<String, String> {
     if let Some((alias, _)) = db_defs.iter().find(|(_, def)| same_host_authority(def, hc)) {
         validate_host_alias(alias)
             .map_err(|error| format!("{error}; pass --name to choose a valid alias"))?;
         return Ok(alias.clone());
     }
     let db_taken = |name: &str| db_defs.iter().any(|(stored, _)| stored == name);
-    let alias = if !db_taken(derived) && !config_only(derived) {
-        derived.to_string()
-    } else {
-        let digest = host_authority_digest(hc);
-        let prefix_len = HOST_ALIAS_MAX_BYTES - 33;
-        let prefix = derived
-            .get(..derived.len().min(prefix_len))
-            .unwrap_or("")
-            .trim_end_matches('-');
-        format!("{prefix}-{}", &digest[..32])
-    };
+    let digest = digest_for(hc);
+    let prefix_len =
+        HOST_ALIAS_MAX_BYTES - HOST_AUTHORITY_DIGEST_HEX_CHARS - HOST_ALIAS_DIGEST_SEPARATOR_BYTES;
+    let prefix = derived
+        .get(..derived.len().min(prefix_len))
+        .unwrap_or("")
+        .trim_end_matches('-');
+    let prefix = if prefix.is_empty() { "host" } else { prefix };
+    let qualified = format!("{prefix}-{}", &digest[..HOST_AUTHORITY_DIGEST_HEX_CHARS]);
+    let alias = qualified;
     validate_host_alias(&alias)
         .map_err(|error| format!("{error}; pass --name to choose a valid alias"))?;
     if db_taken(&alias) || config_only(&alias) {
@@ -464,8 +520,14 @@ pub fn parse_host_target(
     }
     // user@host[:port]
     let (rest, port) = match t.rsplit_once(':') {
-        Some((r, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => {
-            (r, p.parse::<u16>().map_err(|_| format!("bad port {p:?}"))?)
+        Some((r, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+            let host = r.rsplit_once('@').map_or(r, |(_, host)| host);
+            let bracketed_ipv6_port = host.starts_with('[') && host.ends_with(']');
+            if !bracketed_ipv6_port && host.contains(':') {
+                (t, 22)
+            } else {
+                (r, p.parse::<u16>().map_err(|_| format!("bad port {p:?}"))?)
+            }
         }
         _ => (t, 22),
     };
@@ -1120,9 +1182,10 @@ mod tests {
     #[test]
     fn host_alias_default_uses_a_free_slug() {
         let (_, hc) = parse_host_target("me@free.example", None).unwrap();
+        let alias = default_host_alias("free-example", &hc, &[], &|_| false).unwrap();
         assert_eq!(
-            default_host_alias("free-example", &hc, &[], &|_| false).unwrap(),
-            "free-example"
+            alias,
+            format!("free-example-{}", &host_authority_digest(&hc)[..32])
         );
     }
 
@@ -1154,20 +1217,61 @@ mod tests {
             })
             .is_err_and(|error| error.contains("--name"))
         );
-        assert!(
-            default_host_alias(&"a".repeat(HOST_ALIAS_MAX_BYTES + 1), &hc, &[], &|_| false)
-                .is_err_and(|error| error.contains("--name"))
-        );
+        assert!(validate_host_alias(&"a".repeat(HOST_ALIAS_MAX_BYTES + 1)).is_err());
         let long_derived = "a".repeat(HOST_ALIAS_MAX_BYTES + 1);
+        let occupied_name = "a".repeat(HOST_ALIAS_MAX_BYTES);
+        let (_, different_authority) = parse_host_target("me@other.test", None).unwrap();
         let bounded = default_host_alias(
             &long_derived,
             &hc,
-            &[(long_derived.clone(), hc.clone())],
+            &[(occupied_name, different_authority)],
             &|_| false,
         )
         .unwrap();
         assert_eq!(bounded.len(), HOST_ALIAS_MAX_BYTES);
+        assert_eq!(
+            bounded,
+            format!("{}-{}", "a".repeat(95), &host_authority_digest(&hc)[..32])
+        );
         assert!(validate_host_alias(&bounded).is_ok());
+    }
+
+    #[test]
+    fn ssh_authority_canonicalization_handles_case_users_ports_and_ip_literals() {
+        let (_, upper) = parse_host_target("Alice@BOX.Example.:22", None).unwrap();
+        let (_, lower) = parse_host_target("Alice@box.example", None).unwrap();
+        let (_, other_user) = parse_host_target("alice@box.example", None).unwrap();
+        let (_, other_port) = parse_host_target("Alice@box.example:2200", None).unwrap();
+        assert!(same_host_authority(&upper, &lower));
+        assert!(!same_host_authority(&upper, &other_user));
+        assert!(!same_host_authority(&upper, &other_port));
+        let (_, punctuated) = parse_host_target("Alice@a.b", None).unwrap();
+        let (_, dashed) = parse_host_target("Alice@a-b", None).unwrap();
+        assert!(!same_host_authority(&punctuated, &dashed));
+        assert_ne!(
+            host_authority_digest(&punctuated),
+            host_authority_digest(&dashed)
+        );
+
+        let (_, ipv4) = parse_host_target("me@192.0.2.1", None).unwrap();
+        let (_, ipv4_canonical) = parse_host_target("me@192.0.2.1:22", None).unwrap();
+        let (_, ipv6) = parse_host_target("me@[2001:db8::1]:22", None).unwrap();
+        let (_, ipv6_canonical) = parse_host_target("me@2001:0db8:0:0:0:0:0:1", None).unwrap();
+        assert!(same_host_authority(&ipv4, &ipv4_canonical));
+        assert!(same_host_authority(&ipv6, &ipv6_canonical));
+
+        let (_, unicode) = parse_host_target("me@bücher.example", None).unwrap();
+        let (_, idna) = parse_host_target("me@xn--bcher-kva.example", None).unwrap();
+        assert!(same_host_authority(&unicode, &idna));
+    }
+
+    #[test]
+    fn ssh_target_parser_does_not_treat_ipv6_final_segment_as_a_port() {
+        let (_, host) = parse_host_target("me@2001:db8::22", None).unwrap();
+        assert_eq!(host.ssh.port, 22);
+        assert_eq!(host.ssh.host, "me@2001:db8::22");
+        let (_, bracketed) = parse_host_target("me@[2001:db8::22]:2222", None).unwrap();
+        assert_eq!(bracketed.ssh.port, 2222);
     }
 
     #[test]
@@ -1236,6 +1340,23 @@ mod tests {
         assert_ne!(
             host_authority_digest(&ssh),
             host_authority_digest(&changed_node)
+        );
+    }
+
+    #[test]
+    fn host_alias_digest_collision_still_compares_full_iroh_authority() {
+        let (_, first) = parse_host_target("dumbpipe:ticket-one", Some("me")).unwrap();
+        let (_, second) = parse_host_target("dumbpipe:ticket-two", Some("me")).unwrap();
+        let same_digest = |_hc: &HostConfig| "0".repeat(64);
+        let defs = vec![(
+            "iroh-00000000000000000000000000000000".into(),
+            first.clone(),
+        )];
+        assert!(same_host_authority(&first, &first));
+        assert!(!same_host_authority(&first, &second));
+        assert!(
+            default_host_alias_with_digest("iroh", &second, &defs, &|_| false, &same_digest,)
+                .is_err()
         );
     }
 

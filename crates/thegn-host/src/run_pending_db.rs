@@ -88,7 +88,7 @@ pub(crate) enum HostAddThen {
 pub(crate) struct HostAddRequest {
     pub(crate) name: String,
     pub(crate) hc: thegn_core::host_config::HostConfig,
-    pub(crate) cfg_has_name: bool,
+    pub(crate) reserved_aliases: Vec<String>,
     pub(crate) then: HostAddThen,
     pub(crate) now: i64,
 }
@@ -393,7 +393,7 @@ fn host_add_job(
             db,
             &request.name,
             &request.hc,
-            request.cfg_has_name,
+            &request.reserved_aliases,
             request.now,
         );
         run_host_add(request, result, |result| {
@@ -976,18 +976,23 @@ mod tests {
             thegn_core::host_config::parse_host_target("alice@host.example", None).unwrap();
         let db = thegn_core::db::Db::open_memory().unwrap();
         let (stored_name, defs) =
-            crate::handlers::wizard::store_host_def(&db, &name, &hc, false, 123).unwrap();
-        assert_eq!(stored_name, name);
+            crate::handlers::wizard::store_host_def(&db, &name, &hc, &[], 123).unwrap();
+        assert!(stored_name.starts_with(&format!("{name}-")));
         assert!(
             defs.iter()
-                .any(|(stored, config)| stored == &name && config.ssh.host == hc.ssh.host)
+                .any(|(stored, config)| stored == &stored_name && config.ssh.host == hc.ssh.host)
         );
 
         let (config_name, config_hc) =
             thegn_core::host_config::parse_host_target("bob@config-only.example", None).unwrap();
-        let (config_alias, config_defs) =
-            crate::handlers::wizard::store_host_def(&db, &config_name, &config_hc, true, 124)
-                .unwrap();
+        let (config_alias, config_defs) = crate::handlers::wizard::store_host_def(
+            &db,
+            &config_name,
+            &config_hc,
+            std::slice::from_ref(&config_name),
+            124,
+        )
+        .unwrap();
         assert!(config_alias.starts_with("config-only-example-"));
         assert!(
             config_defs
@@ -998,7 +1003,7 @@ mod tests {
             db.host_defs()
                 .unwrap()
                 .iter()
-                .any(|(stored, _)| stored == &name)
+                .any(|(stored, _)| stored == &stored_name)
         );
         assert!(
             !db.host_defs()
@@ -1009,13 +1014,30 @@ mod tests {
         assert!(!config_defs.iter().any(|(stored, _)| stored == &config_name));
 
         let (readded_name, readded) =
-            crate::handlers::wizard::store_host_def(&db, &name, &hc, true, 125).unwrap();
-        assert_eq!(readded_name, name);
+            crate::handlers::wizard::store_host_def(&db, &name, &hc, &[], 125).unwrap();
+        assert_eq!(readded_name, stored_name);
         assert!(
             readded
                 .iter()
-                .any(|(stored, config)| stored == &name && config.ssh.host == hc.ssh.host)
+                .any(|(stored, config)| stored == &stored_name && config.ssh.host == hc.ssh.host)
         );
+    }
+
+    #[test]
+    fn wizard_refuses_a_generated_alias_reserved_by_declarative_config() {
+        use thegn_core::store::HostStore as _;
+
+        let (derived, hc) =
+            thegn_core::host_config::parse_host_target("alice@reserved.example", None).unwrap();
+        let alias = format!(
+            "{derived}-{}",
+            &thegn_core::host_config::host_authority_digest(&hc)[..32]
+        );
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        assert!(
+            crate::handlers::wizard::store_host_def(&db, &derived, &hc, &[alias], 123).is_err()
+        );
+        assert!(db.host_defs().unwrap().is_empty());
     }
 
     #[test]
@@ -1025,7 +1047,7 @@ mod tests {
         let request = |name: String, hc: thegn_core::host_config::HostConfig| HostAddRequest {
             name,
             hc,
-            cfg_has_name: false,
+            reserved_aliases: Vec::new(),
             then: HostAddThen::Panel,
             now: 123,
         };
@@ -1117,7 +1139,7 @@ mod tests {
         let request = HostAddRequest {
             name: name.clone(),
             hc: hc.clone(),
-            cfg_has_name: false,
+            reserved_aliases: Vec::new(),
             then: HostAddThen::Panel,
             now: 123,
         };
@@ -1140,7 +1162,7 @@ mod tests {
             HostAddRequest {
                 name: name.clone(),
                 hc,
-                cfg_has_name: false,
+                reserved_aliases: Vec::new(),
                 then: HostAddThen::Panel,
                 now: 123,
             },
@@ -1216,7 +1238,7 @@ mod tests {
                 HostAddRequest {
                     name,
                     hc,
-                    cfg_has_name: false,
+                    reserved_aliases: Vec::new(),
                     then: HostAddThen::Panel,
                     now: 123,
                 },

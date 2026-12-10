@@ -255,7 +255,8 @@ mod db_open_memo;
 /// v122: stores whether the merge-gate result used the sealed runner.
 /// v123: quarantines invalid legacy pipeline lease identities and constrains stored identity bytes.
 /// v124: durable lane queue rows and lane event log (THE-2963).
-pub const SCHEMA_VERSION: i64 = 124;
+/// v125: canonical versioned authority manifests on persisted host definitions (THE-517).
+pub const SCHEMA_VERSION: i64 = 125;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -1242,11 +1243,15 @@ impl Db {
     }
 
     fn worktree_repo_path_is_empty(&self, worktree: &str) -> Result<bool> {
-        Ok(self.conn().query_row(
-            "SELECT repo_path IS NULL OR repo_path = '' FROM worktrees WHERE worktree = ?1",
-            [worktree],
-            |row| row.get(0),
-        ).optional()?.unwrap_or(false))
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT repo_path IS NULL OR repo_path = '' FROM worktrees WHERE worktree = ?1",
+                [worktree],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
     }
 
     fn worktree_location_is_local(&self, worktree: &str) -> Result<bool> {
@@ -1258,9 +1263,9 @@ impl Db {
     }
 
     fn worktree_has_active_dispatch(&self, worktree: &str) -> Result<bool> {
-        let mut stmt = self.conn().prepare(
-            "SELECT status FROM agent_dispatches WHERE worktree_path = ?1",
-        )?;
+        let mut stmt = self
+            .conn()
+            .prepare("SELECT status FROM agent_dispatches WHERE worktree_path = ?1")?;
         let statuses = stmt.query_map([worktree], |row| row.get::<_, String>(0))?;
         for status in statuses {
             if crate::issue::AgentDispatchStatus::parse(&status?).is_active() {
@@ -2186,6 +2191,7 @@ impl Db {
                     crate::db_migrate::verify_v117_schema(&conn)?;
                     crate::db_migrate::verify_v118_schema(&conn)?;
                     crate::db_migrate::verify_v124_schema(&conn)?;
+                    crate::host_db::verify_v125_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -2936,6 +2942,7 @@ impl Db {
         crate::db_migrate::migrate_v121(&conn)?;
         crate::db_migrate::migrate_v123(&conn)?;
         crate::db_migrate::migrate_v124(&conn)?;
+        crate::host_db::migrate_v125(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -3050,6 +3057,7 @@ impl Db {
         // instead of skipping a migration that never completed.
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v124_schema(&conn)?;
+            crate::host_db::verify_v125_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {

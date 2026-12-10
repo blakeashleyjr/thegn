@@ -34,6 +34,7 @@ pub enum HostCompositionError {
     Source(HostDefinitionReadError),
     Bounds,
     InvalidFinalConfig,
+    AuthorityConflict(String),
 }
 
 impl fmt::Display for HostCompositionError {
@@ -42,6 +43,10 @@ impl fmt::Display for HostCompositionError {
             Self::Source(error) => write!(f, "host source refused: {error}"),
             Self::Bounds => f.write_str("host composition exceeds checked data or work limits"),
             Self::InvalidFinalConfig => f.write_str("composed host configuration is invalid"),
+            Self::AuthorityConflict(name) => write!(
+                f,
+                "config and saved host alias {name:?} refer to different authorities"
+            ),
         }
     }
 }
@@ -87,6 +92,13 @@ pub fn compose_host_definitions_checked(
     // Admit before merge as well as afterward: no knowingly oversized input is
     // expanded. Neither pass clones effective automation configurations.
     admit(config)?;
+    for (name, saved) in hosts.definitions() {
+        if let Some(declared) = config.host.get(name)
+            && !crate::host_config::same_host_authority(declared, saved)
+        {
+            return Err(HostCompositionError::AuthorityConflict(name.clone()));
+        }
+    }
     #[cfg(test)]
     config_validate::semantic_observation::record("config_clone");
     let mut config = config.clone();
