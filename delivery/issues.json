@@ -324,6 +324,13 @@
       ]
     },
     {
+      "issue": "THE-262",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "canonicalize-pipeline-roster-identities"
+      ]
+    },
+    {
       "issue": "THE-305",
       "project": "Runtime Security & Host Architecture",
       "changes": [
