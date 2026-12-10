@@ -333,8 +333,14 @@ The database maintains itself; there is nothing to configure. Only a UI
 process runs maintenance (never the daemon), on the disk worker thread, behind
 the `locks/db-maintain.lock` file in the state directory, so two UIs never
 maintain at once. A pass runs at most every 10 minutes, the first one at least
-120 seconds after the first frame. Each pass does bounded retention, a sweep of
-stale state files (such as old `pty-shutdown/` entries), then one of:
+120 seconds after the first frame. Each pass does bounded retention, then one
+state-file sweep, then one of:
+
+- The retention policy removes `pty-shutdown/*.json` notes older than 14 days
+  and caps a complete listing at 500 entries. It also removes `thegn.db.bak-*`
+  copies older than 30 days while keeping the newest listed copy. A pass reads
+  at most 4,096 entries per store and removes at most 256 files total; it
+  leaves other state files alone.
 
 - A legacy (non-incremental) database up to 256 MiB live is converted with a
   full `VACUUM`, at most 3 attempts per process. It needs `2 * live + 64 MiB`
