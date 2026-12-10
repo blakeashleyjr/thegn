@@ -115,6 +115,17 @@ fn nonempty(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn private_capture_dir() -> anyhow::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("tg-parity-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(builder.tempdir()?)
+}
+
 fn output_tail(output: &str) -> &str {
     const MAX_BYTES: usize = 2 * 1024;
     let mut start = output.len().saturating_sub(MAX_BYTES);
@@ -453,7 +464,7 @@ pub(crate) fn apply_local_parity_mode(
         // No git metadata (a bare directory) — nothing to mirror.
         return Ok(());
     }
-    let tmp = tempfile::Builder::new().prefix("tg-parity-").tempdir()?;
+    let tmp = private_capture_dir()?;
     let captured = capture_coherent(|| fingerprint(wt), || capture(wt, tmp.path(), mode))?;
     if !captured.has_bundle && captured.patch.is_none() && !captured.has_tar {
         // Clean working tree with nothing unpushed — the origin clone is parity.
@@ -737,8 +748,27 @@ mod tests {
         let bytes = b"private parity artifact";
         let manifest = manifest_for_artifacts(&[("patch".to_string(), bytes.to_vec())]);
         assert!(verify_uploaded_artifact("patch", &manifest[0], bytes).is_ok());
-        assert!(verify_uploaded_artifact("patch", &manifest[0], b"altered").is_err());
+        let same_length_mismatch = b"PRIVATE parity artifact";
+        assert_eq!(same_length_mismatch.len(), bytes.len());
+        assert!(
+            verify_uploaded_artifact("patch", &manifest[0], same_length_mismatch).is_err(),
+            "same-length content changes must fail the digest check"
+        );
         assert!(verify_uploaded_artifact("tar", &manifest[0], bytes).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_capture_directory_is_owner_only_when_created() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = private_capture_dir().unwrap();
+        let mode = std::fs::metadata(directory.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
     }
 
     #[test]
