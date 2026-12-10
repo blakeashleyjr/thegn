@@ -61,6 +61,7 @@ pub const SOURCES: &[&str] = &[
     include_str!("../../../../docs/help/sandbox-security-model.md"),
     include_str!("../../../../docs/help/vercel-sandbox.md"),
     include_str!("../../../../docs/help/plugins.md"),
+    include_str!("../../../../docs/help/plugin-sandboxing.md"),
     include_str!("../../../../docs/help/configuration.md"),
     include_str!("../../../../docs/help/skills.md"),
     include_str!("../../../../docs/help/agent-integrations.md"),
@@ -156,6 +157,45 @@ mod tests {
             index.contains("[[wsl2]]"),
             "index must point Windows users at the WSL2 page"
         );
+    }
+
+    #[test]
+    fn plugin_sandboxing_page_is_registered_linked_and_uses_security_model_terms() {
+        let (reg, errors) = build_registry(&thegn_core::config::Config::default());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            reg.page("plugin-sandboxing").is_some(),
+            "the plugin sandboxing page must be registered"
+        );
+        let security = SOURCES
+            .iter()
+            .find(|page| page.contains("\nid: sandbox-security-model\n"))
+            .expect("sandbox security model page");
+        let plugin_security = SOURCES
+            .iter()
+            .find(|page| page.contains("\nid: plugin-sandboxing\n"))
+            .expect("plugin sandboxing page");
+        assert!(
+            reg.backlinks("plugin-sandboxing")
+                .iter()
+                .any(|id| id.as_str() == "plugins")
+        );
+        assert!(
+            reg.backlinks("plugin-sandboxing")
+                .iter()
+                .any(|id| id.as_str() == "sandbox-security-model")
+        );
+        assert!(
+            reg.backlinks("sandbox-security-model")
+                .iter()
+                .any(|id| id.as_str() == "plugin-sandboxing")
+        );
+        for term in ["bwrap", "sandbox-exec", "trusted_native", "containment"] {
+            assert!(
+                security.contains(term) && plugin_security.contains(term),
+                "plugin and shared security pages should use the same {term} terminology"
+            );
+        }
     }
 
     #[test]
