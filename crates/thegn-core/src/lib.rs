@@ -100,6 +100,7 @@ pub mod config_skills;
 pub mod config_theme;
 pub mod config_ui;
 pub mod config_validate;
+mod schema_compat;
 pub mod config_voice;
 pub mod config_vpn;
 pub mod config_weather;
@@ -329,6 +330,7 @@ pub mod pipeline_resume;
 pub mod pipeline_run;
 pub mod pipeline_supervise;
 pub mod pipeline_validate;
+pub mod pipeline_verdict;
 pub mod placement;
 #[cfg(test)]
 mod platform_ratchet_tests;
@@ -429,6 +431,8 @@ pub mod secret_store;
 // The typed secret-reference vocabulary (keyring/env/file/literal), parsed once
 // at config load; redacted Debug, no Display/Serialize of a literal value.
 pub mod secretref;
+#[cfg(test)]
+mod secret_test_corpus;
 pub mod semantic;
 pub mod semantic_graph;
 pub mod series;

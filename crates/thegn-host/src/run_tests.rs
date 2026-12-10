@@ -2,6 +2,26 @@ use super::*;
 use crate::hydrate::load_or_seed_session;
 
 #[test]
+fn host_minimum_frame_survives_damage_and_normal_frame_returns_after_resize() {
+    let mut undersized = Surface::new(12, 6);
+    assert!(render_minimum_size_frame(&mut undersized, 12, 6));
+    undersized.add_change(termwiz::surface::Change::CursorPosition {
+        x: termwiz::surface::Position::Absolute(0),
+        y: termwiz::surface::Position::Absolute(0),
+    });
+    undersized.add_change(termwiz::surface::Change::Text("overlay damage".into()));
+    assert!(render_minimum_size_frame(&mut undersized, 12, 6));
+    assert!(undersized.screen_chars_to_string().contains("Terminal"));
+    assert!(!undersized.screen_chars_to_string().contains("overlay"));
+
+    let mut resized = Surface::new(20, 5);
+    assert!(!render_minimum_size_frame(&mut resized, 20, 5));
+    let rendered = resized.screen_chars_to_string();
+    assert!(!rendered.contains("Terminal too small"));
+    assert!(rendered.trim().is_empty());
+}
+
+#[test]
 fn terminal_input_loss_distinguishes_eof_from_retryable_errors() {
     let eof = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
     assert!(terminal_input_was_lost(&eof));
@@ -3616,6 +3636,34 @@ fn new_tab_stays_within_the_worktree_and_tabbar_scopes_to_it() {
     refresh_tab_model(&mut model, &session, &mut sb);
     assert_eq!(model.worktree, "app/home");
     assert_eq!(model.active_tab, 1);
+}
+
+#[test]
+fn preset_tab_creation_updates_the_live_tab_strip_before_redraw() {
+    let mut session = two_worktree_session();
+    let mut model = build_initial_model(&session, None);
+    let mut sb = SidebarState::default();
+
+    for _ in 0..3 {
+        add_preset_tab(&mut session, &mut model, &mut sb);
+    }
+
+    assert_eq!(model.worktree, "app/home");
+    assert_eq!(
+        model.tabs,
+        vec![
+            "1".to_string(),
+            "2".to_string(),
+            "3".to_string(),
+            "4".to_string(),
+        ]
+    );
+    assert_eq!(model.active_tab, 3);
+    assert_eq!(
+        session.active_group().unwrap().active_tab,
+        model.active_tab,
+        "the focused live tab is the highlighted tab"
+    );
 }
 
 #[test]

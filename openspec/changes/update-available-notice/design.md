@@ -1,10 +1,15 @@
 # Design
 
-The host performs a bounded unauthenticated request to the GitHub latest
-release endpoint on a detached worker. A state-directory cache suppresses
-requests for 24 hours. Failures are silent and preserve a previously cached
-version. Version ordering recognizes numeric `alpha.N` prereleases and stable
-releases.
+The host performs a bounded unauthenticated request for the ten most recent
+GitHub releases on a detached worker. It skips drafts and selects the highest
+applicable version by semantic version precedence: prerelease builds consider
+prereleases and stable releases, while stable builds consider stable tags only
+and require GitHub's `prerelease` flag to be clear. A state-directory cache
+retains both selections, the ETag and the 24-hour check time so binaries that
+share a state directory do not invalidate each other's TTL. A fresh empty
+selection is cached as `no release found`; malformed data and request failures
+preserve the previous valid fallback. Doctor reports `release found`, `no
+release found`, or `request error`, and can refresh synchronously.
 
 The worker publishes its result to the loop-owned statusbar through the refresh
 channel. The notice can be dismissed for the running process. Doctor uses the

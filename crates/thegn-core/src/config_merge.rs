@@ -57,11 +57,11 @@ enum MergeStrategyRuleSchema {
 }
 
 impl JsonSchema for MergeStrategyRule {
-    fn schema_name() -> String {
-        "MergeStrategyRule".to_owned()
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "MergeStrategyRule".into()
     }
 
-    fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         MergeStrategyRuleSchema::json_schema(generator)
     }
 }

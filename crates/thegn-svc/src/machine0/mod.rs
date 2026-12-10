@@ -2081,13 +2081,16 @@ fn flake_generation_digest(files: &[(String, Vec<u8>)], attr: Option<&str>) -> S
     if let Some(attr) = attr {
         digest.update(attr.as_bytes());
     }
-    format!("{:x}", digest.finalize())
+    thegn_core::util::hex_lower(digest.finalize())
 }
 
 fn flake_identity_for(tree_digest: Option<&str>, flake: &str) -> String {
     match tree_digest {
         Some(digest) => format!("tree:{digest}"),
-        None => format!("ref:{:x}", Sha256::digest(flake.trim().as_bytes())),
+        None => format!(
+            "ref:{}",
+            thegn_core::util::hex_lower(Sha256::digest(flake.trim().as_bytes()))
+        ),
     }
 }
 

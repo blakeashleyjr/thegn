@@ -1434,7 +1434,7 @@ fn reap_ssh_sessions_for_teardown(
     clippy::disallowed_methods,
     reason = "bounded 3 s ssh call on the removal path; wait() only reaps a child already killed"
 )]
-fn reap_ssh_worktree_sessions_with_program(
+pub(crate) fn reap_ssh_worktree_sessions_with_program(
     target: &thegn_core::remote::SshTarget,
     remote_path: &str,
     program: &str,
@@ -1473,7 +1473,7 @@ mod remote_session_reaper_tests {
     use thegn_core::remote::SshTarget;
 
     #[test]
-    fn ssh_worktree_teardown_invokes_fake_ssh_for_the_remote_worktree() {
+    fn reap_on_wt_rm_kills_dtach_and_removes_socket() {
         let scratch = tempfile::tempdir().unwrap();
         let log = scratch.path().join("ssh.log");
         let fake_ssh = scratch.path().join("ssh");
@@ -1506,7 +1506,68 @@ mod remote_session_reaper_tests {
         let arguments = std::fs::read_to_string(log).unwrap();
         assert!(arguments.contains("test-host.invalid\n"), "{arguments}");
         assert!(arguments.contains("/srv/work/feature"), "{arguments}");
-        assert!(arguments.contains("mosh-server"), "{arguments}");
+        assert!(arguments.contains("(dtach|mosh-server)"), "{arguments}");
+        assert!(arguments.contains("kill -TERM \"$pid\""), "{arguments}");
+        assert!(arguments.contains(".cache/thegn/dtach/*) rel="), "{arguments}");
+        assert!(arguments.contains("*/*|.|.."), "{arguments}");
+    }
+
+    #[test]
+    fn reap_on_env_teardown_covers_all_worktrees() {
+        let scratch = tempfile::tempdir().unwrap();
+        let log = scratch.path().join("ssh.log");
+        let fake_ssh = scratch.path().join("ssh");
+        std::fs::write(
+            &fake_ssh,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> {}\n",
+                thegn_core::util::sh_quote(&log.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&fake_ssh).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&fake_ssh, permissions).unwrap();
+
+        for path in ["/srv/work/alpha", "/srv/work/beta"] {
+            let target = SshTarget::plain("test-host.invalid".into(), 22, false);
+            super::reap_ssh_worktree_sessions_with_program(
+                &target,
+                path,
+                fake_ssh.to_str().unwrap(),
+            )
+            .unwrap();
+        }
+
+        let arguments = std::fs::read_to_string(log).unwrap();
+        for path in ["/srv/work/alpha", "/srv/work/beta"] {
+            assert!(arguments.contains(path), "{arguments}");
+        }
+        assert_eq!(
+            arguments.matches("(dtach|mosh-server)").count(),
+            2,
+            "{arguments}"
+        );
+        assert_eq!(arguments.matches("rm -f --").count(), 4, "{arguments}");
+    }
+
+    #[test]
+    fn reap_ignores_other_worktrees_sockets() {
+        let command = crate::remote_session_reaper::ssh_command_with_program(
+            &SshTarget::plain("test-host.invalid".into(), 22, false),
+            "/srv/work/feature",
+            "ssh",
+        );
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(args.contains("worktree_command"), "{args}");
+        assert!(args.contains("length(worktree)"), "{args}");
+        assert!(args.contains("suffix == \"/\""), "{args}");
+        assert!(args.contains(".cache/thegn/dtach/*"), "{args}");
+        assert!(args.contains("*/*|.|.."), "{args}");
     }
 }
 

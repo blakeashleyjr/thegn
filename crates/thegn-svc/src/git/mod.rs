@@ -109,7 +109,10 @@ fn unborn_head_empty_tree(loc: &GitLoc) -> Result<Option<String>> {
         return Ok(None);
     }
     let (exit, format) = run_status(loc, &["rev-parse", "--show-object-format"])?;
-    anyhow::ensure!(exit == 0, "git rev-parse --show-object-format exited with status {exit}");
+    anyhow::ensure!(
+        exit == 0,
+        "git rev-parse --show-object-format exited with status {exit}"
+    );
     Ok(Some(empty_tree_oid(format.trim()).to_string()))
 }
 
@@ -1852,7 +1855,7 @@ fn repo_execution_identity(loc: &GitLoc) -> RepoExecutionIdentity {
             feed(path.as_bytes());
         }
     }
-    RepoExecutionIdentity(format!("{:x}", hash.finalize()))
+    RepoExecutionIdentity(thegn_core::util::hex_lower(hash.finalize()))
 }
 
 /// Whether the cached base must be re-probed now, or can be served as-is. Pure,
@@ -4524,7 +4527,10 @@ mod tests {
 
     #[test]
     fn empty_tree_oid_follows_the_object_format() {
-        assert_eq!(empty_tree_oid("sha1"), "4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+        assert_eq!(
+            empty_tree_oid("sha1"),
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        );
         assert_eq!(
             empty_tree_oid("sha256"),
             "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"

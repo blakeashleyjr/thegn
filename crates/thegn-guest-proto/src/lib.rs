@@ -1,6 +1,6 @@
 //! Guest wire framing shared by nodes and control planes.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use prost::Message;
 use sha2::Sha256;
 use std::io::{self, Read, Write};

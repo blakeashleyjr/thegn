@@ -265,6 +265,60 @@ mod tests {
     }
 
     #[test]
+    fn backoff_never_overflows() {
+        let cfg = BackoffConfig {
+            initial: Duration::MAX,
+            multiplier: f64::MAX,
+            ceiling: Duration::MAX,
+            jitter: 0.0,
+        };
+
+        for failures in [0, 1, 2, 3, u32::MAX] {
+            assert_eq!(backoff_ramp(cfg, failures), Duration::MAX);
+            assert_eq!(
+                backoff_from_config_jittered(cfg, failures, i64::MAX),
+                Duration::MAX
+            );
+        }
+    }
+
+    #[test]
+    fn jitter_within_bounds() {
+        let cfg = BackoffConfig {
+            initial: Duration::from_secs(20),
+            multiplier: 2.0,
+            ceiling: Duration::from_secs(100),
+            jitter: 0.25,
+        };
+        let base = backoff_ramp(cfg, 1);
+        let jitter_max = Duration::from_secs(10);
+
+        assert_eq!(base, Duration::from_secs(40));
+        assert_eq!(
+            backoff_from_config_jittered(cfg, 1, 0),
+            base - jitter_max
+        );
+        assert_eq!(
+            backoff_from_config_jittered(cfg, 1, -1),
+            base + jitter_max - Duration::from_nanos(1)
+        );
+
+        // 1.5s base at factor 1.0: the most negative jitter (-1.5s) would reach
+        // zero, so the result is the 1s floor rather than the raw sum.
+        let floor_cfg = BackoffConfig {
+            initial: Duration::from_millis(1500),
+            multiplier: 2.0,
+            ceiling: Duration::from_secs(100),
+            jitter: 1.0,
+        };
+        assert_eq!(
+            backoff_from_config_jittered(floor_cfg, 0, 0),
+            SECOND,
+            "negative jitter is floored at one second"
+        );
+    }
+
+    #[test]
     fn classify_from_reason_string() {
         assert_eq!(
             classify_exhaustion("HTTP 401 (auth)", 0),

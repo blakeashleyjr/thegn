@@ -434,15 +434,23 @@ fn render_receipt(
     );
     writeln!(out, "duration: {duration}").expect("write to String");
     writeln!(out, "cost: {}", cost_text(summary)).expect("write to String");
-    if result.log_tail.is_empty() {
+    if result.truncated {
+        writeln!(out, "log (incomplete; earlier output was dropped or the stream ended early):")
+            .expect("write to String");
+        if result.log_tail.is_empty() {
+            write!(out, "(empty)").expect("write to String");
+        } else {
+            write!(
+                out,
+                "{}",
+                thegn_core::ci_log::inert_controls(result.log_tail.trim_end())
+            )
+            .expect("write to String");
+        }
+    } else if result.log_tail.is_empty() {
         write!(out, "log: (empty)").expect("write to String");
     } else {
-        if result.truncated {
-            writeln!(out, "log (earlier output was dropped; last part only):")
-                .expect("write to String");
-        } else {
-            writeln!(out, "log:").expect("write to String");
-        }
+        writeln!(out, "log:").expect("write to String");
         write!(
             out,
             "{}",

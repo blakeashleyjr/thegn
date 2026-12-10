@@ -168,6 +168,7 @@ pub(crate) trait ReapApi {
 }
 
 /// An account listing with its completeness explicit.
+#[derive(Clone)]
 pub(crate) enum Listing {
     Complete(Vec<SandboxInfo>),
     Partial(String),
@@ -775,11 +776,17 @@ mod tests {
             self.listing
                 .lock()
                 .unwrap()
-                .take()
-                .expect("listed once per account")
+                .clone()
+                .expect("listed once per account per pass")
         }
         fn destroy(&self, name: &str) -> Result<()> {
             self.destroys.lock().unwrap().push(name.to_string());
+            if let Some(Listing::Complete(rows)) = self.listing.lock().unwrap().as_mut() {
+                rows.retain(|row| row.id != name);
+            }
+            if let Some(scope) = &self.scope {
+                ledger::forget(scope, name)?;
+            }
             Ok(())
         }
     }
@@ -836,7 +843,7 @@ mod tests {
 
     #[test]
     fn pass_destroys_exactly_the_over_lifetime_idle_sprite() {
-        let _state = thegn_core::testenv::IsolatedState::new();
+        let _state = crate::testenv::IsolatedState::new();
         let fake = seed();
         let summary = pass(
             &[reap_env("sx", &fake, true, 3600)],
@@ -861,12 +868,171 @@ mod tests {
     }
 
     #[test]
+    fn reaper_inventory_cases_are_table_driven() {
+        // Background-pass activity evidence is offline worktree binding plus
+        // inventory status; the Tasks API keep-awake heartbeat is not polled.
+        #[derive(Clone, Copy)]
+        struct Case {
+            name: &'static str,
+            recorded: bool,
+            status: &'static str,
+            listed: bool,
+            expected_destroyed: bool,
+            expected_record_after: bool,
+            expected_forgotten: bool,
+        }
+        let cases = [
+            Case {
+                name: "sx-idle",
+                recorded: true,
+                status: "cold",
+                listed: true,
+                expected_destroyed: true,
+                expected_record_after: false,
+                expected_forgotten: false,
+            },
+            Case {
+                name: "sx-unledgered",
+                recorded: false,
+                status: "cold",
+                listed: true,
+                expected_destroyed: false,
+                expected_record_after: false,
+                expected_forgotten: false,
+            },
+            Case {
+                name: "sx-bound",
+                recorded: true,
+                status: "warm",
+                listed: true,
+                expected_destroyed: false,
+                expected_record_after: true,
+                expected_forgotten: false,
+            },
+            Case {
+                name: "sx-running",
+                recorded: true,
+                status: "running",
+                listed: true,
+                expected_destroyed: false,
+                expected_record_after: true,
+                expected_forgotten: false,
+            },
+            Case {
+                name: "sx-gone",
+                recorded: true,
+                status: "cold",
+                listed: false,
+                expected_destroyed: false,
+                expected_record_after: false,
+                expected_forgotten: true,
+            },
+        ];
+        let _state = crate::testenv::IsolatedState::new();
+        let mut rows = Vec::new();
+        for case in cases {
+            if case.recorded {
+                write(case.name, "ready", NOW_S - 7200, "ctl-a");
+            }
+            if case.listed {
+                let mut inventory_row = row(case.name, Some(case.status));
+                // The reaper keeps a sprite at exactly the lifetime boundary;
+                // make this fixture one second older so it is a destroy case.
+                inventory_row.created_at_ms = Some(NOW_MS - 3_601_000);
+                rows.push(inventory_row);
+            }
+        }
+        let fake = fake(Listing::Complete(rows));
+        let bound = BoundSet::with(&[("sx-bound", "/wt/bound")], &[]);
+        let summary = pass(&[reap_env("sx", &fake, true, 3600)], &bound, NOW_MS);
+        let expected_destroyed: Vec<String> = cases
+            .iter()
+            .filter(|case| case.expected_destroyed)
+            .map(|case| case.name.to_string())
+            .collect();
+        assert_eq!(*fake.destroys.lock().unwrap(), expected_destroyed);
+        assert_eq!(summary.destroyed, expected_destroyed);
+        assert_eq!(summary.kept, vec![("sx-bound".into(), "/wt/bound".into())]);
+        assert_eq!(summary.running, vec!["sx-running"]);
+        let expected_forgotten: Vec<String> = cases
+            .iter()
+            .filter(|case| case.expected_forgotten)
+            .map(|case| case.name.to_string())
+            .collect();
+        assert_eq!(summary.forgotten, expected_forgotten);
+        for case in cases {
+            let inventory = fake.listing.lock().unwrap().clone().unwrap();
+            let remains_in_inventory = match inventory {
+                Listing::Complete(rows) => rows.iter().any(|row| row.id == case.name),
+                Listing::Partial(_) | Listing::Unknown(_) => unreachable!(),
+            };
+            assert_eq!(
+                remains_in_inventory,
+                case.listed && !case.expected_destroyed,
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                registry::read_checked(case.name).unwrap().is_some(),
+                case.expected_record_after,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn reaper_drops_stale_ledger_row() {
+        let _state = crate::testenv::IsolatedState::new();
+        write("sx-gone", "ready", NOW_S - 600, "ctl-a");
+        let fake = fake(Listing::Complete(Vec::new()));
+
+        let summary = pass(
+            &[reap_env("sx", &fake, true, 3600)],
+            &BoundSet::default(),
+            NOW_MS,
+        );
+
+        assert!(fake.destroys.lock().unwrap().is_empty());
+        assert_eq!(summary.forgotten, vec!["sx-gone"]);
+        assert!(registry::read_checked("sx-gone").unwrap().is_none());
+    }
+
+    #[test]
+    fn reaper_is_idempotent() {
+        let _state = crate::testenv::IsolatedState::new();
+        write("sx-gone", "ready", NOW_S - 600, "ctl-a");
+        write("sx-old", "ready", NOW_S - 7200, "ctl-a");
+        let fake = fake(Listing::Complete(vec![row("sx-old", Some("cold"))]));
+        let envs = [reap_env("sx", &fake, true, 3600)];
+
+        let first = pass(&envs, &BoundSet::default(), NOW_MS);
+        assert!(matches!(
+            fake.listing.lock().unwrap().as_ref().unwrap(),
+            Listing::Complete(rows) if rows.is_empty()
+        ));
+        assert!(registry::read_checked("sx-old").unwrap().is_none());
+        let second = pass(&envs, &BoundSet::default(), NOW_MS);
+
+        assert_eq!(first.destroyed, vec!["sx-old"]);
+        assert_eq!(first.forgotten, vec!["sx-gone"]);
+        assert_eq!(second, Summary::default());
+        assert_eq!(*fake.destroys.lock().unwrap(), vec!["sx-old"]);
+        assert!(matches!(
+            fake.listing.lock().unwrap().as_ref().unwrap(),
+            Listing::Complete(rows) if rows.is_empty()
+        ));
+        assert!(registry::read_checked("sx-old").unwrap().is_none());
+        assert_eq!(fake.lists.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
     fn pass_partial_or_unknown_listing_deletes_nothing() {
         for listing in [
             Listing::Partial("page cap".into()),
             Listing::Unknown("503".into()),
         ] {
-            let _state = thegn_core::testenv::IsolatedState::new();
+            let _state = crate::testenv::IsolatedState::new();
             write("sx-old", "ready", NOW_S - 7200, "ctl-a");
             write("sx-gone", "ready", NOW_S - 600, "ctl-a");
             let fake = fake(listing);
@@ -884,7 +1050,7 @@ mod tests {
 
     #[test]
     fn pass_lists_once_per_account_and_respects_a_non_opted_in_sibling() {
-        let _state = thegn_core::testenv::IsolatedState::new();
+        let _state = crate::testenv::IsolatedState::new();
         write("sx-old", "ready", NOW_S - 7200, "ctl-a");
         let fake = fake(Listing::Complete(vec![row("sx-old", Some("warm"))]));
         // Two envs on one account; one does not opt in, so no lifetime applies.
@@ -903,7 +1069,7 @@ mod tests {
 
     #[test]
     fn pass_with_no_scope_or_no_opt_in_does_no_io() {
-        let _state = thegn_core::testenv::IsolatedState::new();
+        let _state = crate::testenv::IsolatedState::new();
         let unscoped = Arc::new(Fake {
             scope: None,
             listing: Mutex::new(None),
@@ -926,7 +1092,7 @@ mod tests {
 
     #[test]
     fn pass_keeps_a_bound_over_lifetime_sprite() {
-        let _state = thegn_core::testenv::IsolatedState::new();
+        let _state = crate::testenv::IsolatedState::new();
         let fake = seed();
         let bound = BoundSet::with(&[("sx-old", "/wt/sx")], &[]);
         let summary = pass(&[reap_env("sx", &fake, true, 3600)], &bound, NOW_MS);
@@ -937,7 +1103,7 @@ mod tests {
 
     #[test]
     fn pass_keeps_all_when_a_binding_is_unresolved() {
-        let _state = thegn_core::testenv::IsolatedState::new();
+        let _state = crate::testenv::IsolatedState::new();
         let fake = seed();
         let bound = BoundSet::with(&[], &["/wt/unresolved"]);
         let summary = pass(&[reap_env("sx", &fake, true, 3600)], &bound, NOW_MS);

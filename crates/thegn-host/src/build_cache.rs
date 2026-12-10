@@ -578,10 +578,8 @@ pub(crate) fn build_env_vars(cfg: &Config, repo_root: &Path) -> Vec<(String, Str
     }
     if !cfg.disk.shared_target_dir.is_empty() {
         let shared_root = resolve_build_path(&cfg.disk.shared_target_dir, repo_root);
-        let worktree_key = format!(
-            "{:x}",
-            Sha256::digest(repo_root.as_os_str().as_encoded_bytes())
-        );
+        let worktree_key =
+            thegn_core::util::hex_lower(Sha256::digest(repo_root.as_os_str().as_encoded_bytes()));
         let target = Path::new(&shared_root).join(format!("worktree-{}", &worktree_key[..16]));
         if let Err(error) = prepare_shared_target_lane(&target, repo_root) {
             tracing::warn!(
@@ -781,7 +779,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let regular = temp.path().join("fallback.log");
         std::fs::write(&regular, b"0123456789").unwrap();
-        assert_eq!(read_bounded_regular_file(&regular, 4), Some(b"0123".to_vec()));
+        assert_eq!(
+            read_bounded_regular_file(&regular, 4),
+            Some(b"0123".to_vec())
+        );
 
         #[cfg(unix)]
         {
@@ -805,7 +806,7 @@ mod tests {
         let env = build_env_vars(&cfg, &repo);
         let shared_target = repo.join("shared-target").join(format!(
             "worktree-{}",
-            &format!("{:x}", Sha256::digest(repo.as_os_str().as_encoded_bytes()))[..16]
+            &thegn_core::util::hex_lower(Sha256::digest(repo.as_os_str().as_encoded_bytes()))[..16]
         ));
         // The configured shared directory provides one base, with local crate
         // outputs isolated by worktree so Cargo cannot reuse another checkout's rlib.
@@ -1233,11 +1234,8 @@ mod tests {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         let fallback_log = temp.path().join("fallback.log");
-        let wrapper = write_fail_soft_wrapper_in(
-            &fake_sccache.to_string_lossy(),
-            temp.path(),
-        )
-        .unwrap();
+        let wrapper =
+            write_fail_soft_wrapper_in(&fake_sccache.to_string_lossy(), temp.path()).unwrap();
 
         #[expect(
             clippy::disallowed_methods,
@@ -1269,8 +1267,10 @@ mod tests {
         assert!(transport_failure.success());
         assert!(compiler_log.exists());
         assert_eq!(std::fs::read(&protected_target).unwrap(), b"keep me");
-        assert!(std::fs::symlink_metadata(&fallback_log)
-            .is_ok_and(|metadata| metadata.file_type().is_file()));
+        assert!(
+            std::fs::symlink_metadata(&fallback_log)
+                .is_ok_and(|metadata| metadata.file_type().is_file())
+        );
         assert!(
             std::fs::read_to_string(&fallback_log)
                 .is_ok_and(|log| log.contains("retried compiler directly"))

@@ -760,6 +760,82 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn wall_clock_timeout_terminates_job_and_reaps_leader() {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args([
+            "/C",
+            "start /B ping -n 30 127.0.0.1 >NUL & ping -n 30 127.0.0.1 >NUL",
+        ]);
+        let limits = Limits {
+            stdout: Stream::Tail { cap: 64 },
+            stderr: Stream::Tail { cap: 64 },
+            kill_settle: Duration::from_secs(3),
+            ..Limits::silent(Duration::from_millis(500))
+        };
+        let result = run(&mut cmd, &limits, &AtomicBool::new(false));
+        assert!(matches!(&result.end, End::TimedOut));
+        assert_eq!(result.containment, Containment::ProcessGroup);
+        assert_eq!(result.group, GroupState::Terminated);
+        assert!(matches!(&result.leader, Leader::Reaped(_)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_bounds_stdout_and_stderr_with_distinct_output() {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/Q", "/C", "echo stdout-marker& echo stderr-marker 1>&2"]);
+        let limits = Limits {
+            stdout: Stream::Head { cap: 6 },
+            stderr: Stream::Head { cap: 6 },
+            ..Limits::silent(Duration::from_secs(5))
+        };
+        let result = run(&mut cmd, &limits, &AtomicBool::new(false));
+        assert!(result.success());
+        assert_eq!(result.stdout.bytes, b"stdout");
+        assert_eq!(result.stderr.bytes, b"stderr");
+        assert!(result.stdout.truncated);
+        assert!(result.stderr.truncated);
+        assert!(result.stdout.total > 6);
+        assert!(result.stderr.total > 6);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_maps_nonzero_numeric_exit_code() {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/C", "exit /b 7"]);
+        let result = run(
+            &mut cmd,
+            &Limits::silent(Duration::from_secs(5)),
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(&result.end, End::LeaderExited));
+        assert!(matches!(result.exit_status().and_then(|status| status.code()), Some(7)));
+        assert!(matches!(
+            result.error(),
+            Some(crate::ProcError::NonZero(status)) if status.code() == Some(7)
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_reports_not_found_on_spawn_failure() {
+        let result = run(
+            &mut Command::new("thegn-proc-no-such-program.exe"),
+            &Limits::silent(Duration::from_secs(1)),
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(
+            result.error(),
+            Some(crate::ProcError::Spawn {
+                kind: std::io::ErrorKind::NotFound,
+                ..
+            })
+        ));
+    }
+
     #[test]
     fn head_append_keeps_first_bytes_and_drains_without_limiting() {
         let mut capture = Capture::default();
@@ -884,7 +960,10 @@ mod tests {
         assert_eq!(handoff_run.error(), plain.error());
         assert!(matches!(
             handoff_run.error(),
-            Some(crate::ProcError::Spawn { .. })
+            Some(crate::ProcError::Spawn {
+                kind: std::io::ErrorKind::NotFound,
+                ..
+            })
         ));
     }
 }

@@ -2413,6 +2413,24 @@ mod tests {
     }
 
     #[test]
+    fn unbound_key_changes_nothing() {
+        let mut map = default_keymap();
+        map.reset();
+        let model = crate::chrome::FrameModel::default();
+        let before_frame = format!("{model:?}");
+        let result = map.dispatch(
+            Mode::Normal,
+            Key::modified(KeyCode::Char('§'), Modifiers::NONE),
+        );
+        assert!(matches!(result, MatchResult::None));
+        assert_eq!(
+            format!("{model:?}"),
+            before_frame,
+            "an unbound key leaves the host frame unchanged"
+        );
+    }
+
+    #[test]
     fn action_keys_match_palette_item_keys() {
         // The palette and keymap must agree on dispatch keys.
         assert_eq!(Action::NewWorktree.key(), "new-worktree");

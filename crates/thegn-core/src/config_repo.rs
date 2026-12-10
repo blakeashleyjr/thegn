@@ -250,7 +250,7 @@ pub fn discover_repo_overlay(repo_root: &Path) -> RepoOverlayDiscovery {
 pub fn parse_overlay_value(body: &str, format: OverlayFormat) -> Result<serde_json::Value, String> {
     match format {
         OverlayFormat::Toml => {
-            let value: toml::Value = body.parse::<toml::Value>().map_err(|e| e.to_string())?;
+            let value: toml::Value = toml::from_str(body).map_err(|e| e.to_string())?;
             serde_json::to_value(value).map_err(|e| e.to_string())
         }
         OverlayFormat::Yaml => {

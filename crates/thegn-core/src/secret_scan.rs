@@ -321,6 +321,47 @@ token = "env:GITLAB_TOKEN"
     }
 
     #[test]
+    fn scanned_secret_values_are_never_displayed() {
+        let mut toml = String::new();
+        for (index, credential) in crate::secret_test_corpus::CREDENTIALS.iter().enumerate() {
+            toml.push_str(&format!(
+                "\n[[issues.issue_accounts]]\nname = \"fake-{index}\"\n\
+                 provider = \"linear\"\ntoken = {:?}\n",
+                credential.value
+            ));
+        }
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let refs = secret_refs(&cfg);
+        let issue_refs: Vec<_> = refs
+            .iter()
+            .filter(|reference| reference.path.starts_with("issues.issue_accounts["))
+            .collect();
+        assert_eq!(issue_refs.len(), crate::secret_test_corpus::CREDENTIALS.len());
+        for (index, credential) in crate::secret_test_corpus::CREDENTIALS.iter().enumerate() {
+            let path = format!("issues.issue_accounts[fake-{index}].token");
+            let reference = issue_refs.iter().find(|reference| reference.path == path);
+            let Some(reference) = reference else {
+                panic!("missing literal ref for {} at {path}", credential.name);
+            };
+            assert!(reference.reference.is_literal(), "{}", credential.name);
+            assert_eq!(
+                reference.reference.expose_literal(),
+                Some(credential.value),
+                "{}",
+                credential.name
+            );
+        }
+        let debug = format!("{refs:?}");
+        for credential in crate::secret_test_corpus::CREDENTIALS {
+            assert!(
+                !debug.contains(credential.value),
+                "secret scan debug leaked {}",
+                credential.name
+            );
+        }
+    }
+
+    #[test]
     fn calendar_tokens_are_scanned_for_remote_accounts_only() {
         let cfg: Config = toml::from_str(
             r#"

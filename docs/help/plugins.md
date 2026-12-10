@@ -188,7 +188,7 @@ A resident API 0.4 plugin can contribute an `AppTab` with a `surface` and the
 `surface:app` capability. The tab id is `plugin:<plugin>:<contribution>` and
 can be selected with `[apps] default_tab` or ordered with `tab_order`. App tabs
 are available on both stable and dev channels. An app-tab plugin is resident
-third-party code; `background:sync` requires `trusted_native = true`.
+third-party code.
 
 Inside a plugin app, your configured quit, detach, palette, and help chords
 remain available, as do the Alt tab-switch chords. Other input goes to the app.
@@ -197,8 +197,8 @@ F2 (`plugin-app-drafts`) opens draft recovery and F3
 unknown. Both actions are rebindable. F2 and F3 pass through to terminal
 programs in the Work tab.
 
-Set `background = true` together with the `background:sync` capability to let
-a hidden app keep syncing. This requires `trusted_native = true`.
+For a resident plugin, set `background = true` and declare the
+`background:sync` capability to let a hidden app keep syncing.
 
 ## Previewing app plugins
 
@@ -255,9 +255,12 @@ refused. An issue plugin's update reply is checked against the requested
 fields. A listing over 1000 rows is reported as partial, and a reply naming
 one issue id twice is refused.
 
-The standalone `thegn doctor` does not start resident plugins, but it lists
-the trust and containment state of each enabled plugin. Use `thegn plugin list` and
-`thegn plugin check` to inspect and validate plugin declarations.
+The standalone `thegn doctor` does not start resident plugins. Use
+`thegn plugin list --json` or `thegn plugin check` to inspect per-plugin
+containment; the human-readable plugin list shows trust, validation status,
+source, and `gated by`, with a generic containment note. The human-readable
+doctor report shows trust and `gated_by`; `thegn doctor --json` includes
+per-plugin containment and detailed admission status.
 
 Plugin issue providers are served only by the running UI; the standalone
 `thegn issue list --status …` uses only your configured `[issues]` accounts
@@ -271,11 +274,14 @@ The manifest's capabilities and the plugin's `scopes` gate what the host does fo
 it over the protocol; the plugin sandbox (below) is what contains the process.
 Surfaces require their capability (e.g. `surface:statusbar`),
 and `host.call` requests (invoking a host capability like `worktrees.list` by
-catalog id) are checked against the plugin's `scopes` — the same `read`/`write`/`git`/
-`merge_add`/`exec`/`admin` lattice as control-API tokens. `merge_add` is the
-narrow, worktree-bound remote-enqueue grant. `write`, `git`, `merge_add`, and `exec` are
-independent; `admin` implies all scopes. Undeclared means denied, and every
-denial is audited. `tools.run` is the current exec-scoped plugin call;
+catalog id) require the exact declared `control:<catalog-id>` capability, a
+capability exposed to plugins, and a configured scope that satisfies the
+control-API `read`/`write`/`git`/`merge_add`/`exec`/`admin` lattice. `write`,
+`git`, and `exec` each satisfy `read`; `git` also satisfies `merge_add`; and
+`admin` satisfies every scope check. `merge_add` is the narrow, worktree-bound
+remote-enqueue grant, though plugin `merge.add` calls are always refused.
+Undeclared means denied, and every denial is audited. `tools.run` is the
+current exec-scoped plugin call;
 `launch.preset` remains CLI-first and is not advertised to plugins until its
 generic control route exists.
 
@@ -290,6 +296,9 @@ undelivered. Dispatcher pressure is warned once per plugin per drain.
 
 ## The plugin sandbox
 
+For how plugin grants are admitted, what they do and do not authorize, and
+where to inspect the decision, see [[plugin-sandboxing]].
+
 Every plugin without `trusted_native = true` runs sandboxed: under
 bubblewrap (`bwrap`), the same sandbox the Lead agent uses, on Linux, and
 under a Seatbelt profile thegn generates for that plugin and runs through
@@ -299,12 +308,15 @@ under a Seatbelt profile thegn generates for that plugin and runs through
   cache directories, the agent harness homes (`~/.claude`, `~/.codex`,
   `~/.pi`), `$XDG_RUNTIME_DIR` and the daemon's control-socket directory are
   hidden. The plugin sees its own directory (or configured `cwd`) and its
-  program read-only, and its `THEGN_PLUGIN_STATE_DIR` read-write. Anything
-  else needs an `fs` capability naming an absolute path: `fs:/srv/notes`
-  (read-only) or `fs:rw:/srv/out` (read-write). A grant that is `/`, contains
-  your home directory, or reaches into or contains one of the hidden thegn,
-  harness or control directories is refused. On Linux the rest of the host is
-  read-only and `/tmp` is private. On macOS every other path is denied except
+  program read-only by default, and its `THEGN_PLUGIN_STATE_DIR` read-write. A
+  permitted writable grant can cover the plugin directory or program. An
+  `fs` capability names an absolute path: `fs:/srv/notes` (read-only) or
+  `fs:rw:/srv/out` (read-write). Ordinary subpaths of your home may be
+  granted; a grant covering all of home or an ancestor of home is refused.
+  Grants overlapping in either direction with protected thegn, harness or
+  control directories are refused. On Linux the host root is read-only by
+  default and `/tmp` is private, so readable host paths do not all need a
+  grant. On macOS every other path is denied except
   the read-only system paths a process needs to start and run system tools:
   `/bin`, `/sbin`, `/usr` (`bin`, `sbin`, `lib`, `libexec`, `share`,
   `local`), `/opt/homebrew`, `/nix/store`, `/System/Library`, the system
@@ -324,22 +336,31 @@ under a Seatbelt profile thegn generates for that plugin and runs through
   it may ask the host for.
 
 A plugin loads sandboxed without `trusted_native` only when every capability
-it declares can be enforced: `surface:`, `control:`, `host:` and
-`background:` (protocol permissions), `fs:` and `network:any`. thegn refuses
-the plugin with a message naming the missing piece when the platform sandbox
-is missing or cannot start, or when a capability cannot be enforced. The
-message also names the escape hatch:
+it declares can be enforced: the host protocol checks `surface:`, `control:`,
+`host:` and `background:` (protocol permissions), while the OS sandbox enforces
+`fs:` and `network:any`. For instance, `background:sync` takes effect for a
+resident plugin when `background = true` and the capability is declared.
+thegn refuses the plugin with a message naming the missing piece when the
+platform sandbox is missing or cannot start, or when a capability cannot be
+enforced. The message also names the escape hatch:
 `trusted_native = true` in the user's `[[plugins]]` entry runs the plugin
 unsandboxed with your full user authority, as before. A directory plugin
-cannot trust itself: a `trusted_native` value in its `plugin.toml` is ignored
-and reported as `trusted_native in plugin.toml ignored`.
+cannot trust itself: `trusted_native = true` in its `plugin.toml` is ignored
+and reported as `trusted_native in plugin.toml ignored`; an explicit `false`
+produces no such diagnostic.
 
-`thegn plugin list` shows `sandboxed`, `trusted-native` or `refused-untrusted`
-for each enabled plugin, with `containment` `bwrap`, `sandbox-exec` or `none`;
-`thegn plugin check` prints the refusal. The `Plugins` section in
-`thegn doctor` lists each enabled plugin's id, source, trust state,
-containment, admission status and `gated_by` capabilities; its JSON report
-includes the same rows.
+`thegn plugin list --json` includes per-plugin `containment`; its
+human-readable form shows trust, validation status, source, and `gated by`,
+then a generic containment note. `thegn plugin check` prints admission or
+refusal details and negotiated manifest grants. Its `granted` and `missing`
+lists do not report OS enforcement: configured filesystem or network
+capabilities can appear under `missing` even when the sandbox can honor them,
+and a refused plugin can still show negotiated grants. Invalid and disabled
+entries may omit negotiation details. The check runs before launch-time path
+validation and environment resolution, so success does not guarantee that the
+plugin will start or that its grants are active. The human-readable `Plugins`
+section in `thegn doctor` shows trust and `gated_by`; `thegn doctor --json`
+includes per-plugin containment and detailed admission status.
 
 Crashed resident plugins restart with backoff (three attempts, then disabled
 until a config reload that changes `[[plugins]]` or a read-on-use key). A pending restart is cancelled when the plugin is

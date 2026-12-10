@@ -2,6 +2,7 @@
 
 - [x] 1.1 Implement strict YAML inputs, terminal result types, structural JSON Schema export and the portable feature set. Exercise defaults, rejected combinations and the RFC's sharded example.
 - [x] 1.2 Pin canonical REAPI directory bytes, digest and executable-bit behavior with a golden fixture.
+- [ ] 1.2b Add verified filesystem object storage with atomic publication, deduplication and reference-aware collection.
 - [x] 1.3 Implement pure lease transitions and a portable expiry, reassignment and commit-replay vector.
 - [x] 1.4 Specify the guest Hello envelope, bounded reader/writer and current/previous protocol/spec negotiation with a golden frame.
 

@@ -51,10 +51,9 @@ Each of these is a real dependency of the workspace, not a wish list.
   daemon, provider calls and model downloads.
 - **zbus and keyring.** Media control over D-Bus and the OS credential store.
 - **Fluent.** The localisation system the interface strings go through.
-- **bubblewrap, passt, podman and Docker.** The sandbox runs on whichever of
-  these you have: bubblewrap for the lightweight Linux sandbox, passt for
-  rootless networking, and podman, Docker or Apple's `container` for the OCI
-  backends. See [[sandbox-backends]].
+- **bubblewrap, podman and Docker.** The sandbox runs on whichever of these you
+  have: bubblewrap for the lightweight Linux sandbox, and podman, Docker or
+  Apple's `container` for the OCI backends. See [[sandbox-backends]].
 - **git, lazygit, yazi, fzf, gum, delta, gh and gdu.** Not linked in, but the
   Nix package puts them on `PATH` and the drawers and pickers lean on them.
   yazi's `git.yazi` plugin is bundled verbatim (MIT, yazi-rs). difftastic

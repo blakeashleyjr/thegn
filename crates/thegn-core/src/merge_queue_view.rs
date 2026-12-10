@@ -4,6 +4,7 @@
 //! which queue tier is worth showing and whether a measured token fits.
 
 use crate::attention::MqStatus;
+use crate::db::MergeQueueRow;
 
 /// The highest active merge-queue tier represented by a workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +22,28 @@ pub enum MqTier {
 pub struct MqRollup {
     pub tier: MqTier,
     pub count: usize,
+}
+
+/// Order queue rows for display by status priority, then oldest enqueue time.
+/// This is a view policy; the drain independently keeps its oldest-first order.
+pub fn ordered_rows(rows: &[MergeQueueRow]) -> Vec<&MergeQueueRow> {
+    let mut ordered: Vec<_> = rows.iter().collect();
+    ordered.sort_by_key(|row| (row_priority(&row.status), row.queued_at));
+    ordered
+}
+
+fn row_priority(status: &str) -> u8 {
+    match MqStatus::parse(status) {
+        Some(MqStatus::Deferred
+        | MqStatus::GateFailed
+        | MqStatus::GateError
+        | MqStatus::AgentBlocked
+        | MqStatus::NeedsHuman) => 0,
+        Some(MqStatus::Folding | MqStatus::Verifying | MqStatus::AgentRunning) => 1,
+        Some(MqStatus::Queued | MqStatus::Ready) => 2,
+        Some(MqStatus::Landed) => 3,
+        None => 4,
+    }
 }
 
 /// Fold queue statuses to the highest-priority non-silent tier.
@@ -149,6 +172,37 @@ mod tests {
                 count: 2
             })
         );
+    }
+
+    #[test]
+    fn queue_orders_by_priority_then_age() {
+        fn row(branch: &str, status: &str, queued_at: i64) -> MergeQueueRow {
+            MergeQueueRow {
+                worktree: format!("/wt/{branch}"),
+                branch: branch.to_owned(),
+                target_branch: "main".to_owned(),
+                status: status.to_owned(),
+                queued_at,
+                updated_at: queued_at,
+                result_oid: None,
+                conflict_paths: None,
+                error_detail: None,
+                location: "local".to_owned(),
+                agent_attempts: 0,
+                isolated: false,
+            }
+        }
+
+        let rows = [
+            row("lower-tier", "ready", 1),
+            row("newer-blocked", "needs_human", 30),
+            row("older-blocked", "gate_failed", 20),
+        ];
+        let ordered: Vec<_> = ordered_rows(&rows)
+            .into_iter()
+            .map(|row| row.branch.as_str())
+            .collect();
+        assert_eq!(ordered, ["older-blocked", "newer-blocked", "lower-tier"]);
     }
 
     #[test]

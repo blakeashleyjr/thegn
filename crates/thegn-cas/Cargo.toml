@@ -11,12 +11,13 @@ description = "Canonical directory objects and digests for Thegn Jobs"
 workspace = true
 
 [dependencies]
-schemars = "0.8"
+schemars = "1.2"
 prost.workspace = true
 serde.workspace = true
-sha2 = "0.10"
+sha2 = "0.11"
 hex = "0.4"
 anyhow.workspace = true
+libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

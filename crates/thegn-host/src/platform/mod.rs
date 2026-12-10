@@ -23,6 +23,41 @@ mod windows;
 #[cfg(windows)]
 pub use windows::*;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "../lead/netbridge.rs"]
+mod lead_netbridge;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn run_lead_netbridge(args: &[String]) -> anyhow::Result<i32> {
+    lead_netbridge::run_from_args(args)
+}
+
+pub(crate) fn lead_sandbox_available() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    let (bwrap, seatbelt) = (thegn_core::lead_sandbox::bwrap_available(), false);
+    #[cfg(target_os = "macos")]
+    let (bwrap, seatbelt) = (false, unix::seatbelt_available());
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let (bwrap, seatbelt) = (false, false);
+    thegn_core::lead_sandbox::sandbox_available_for(std::env::consts::OS, bwrap, seatbelt)
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn symlink_dir_for_test(
+    target: &std::path::Path,
+    link: &std::path::Path,
+) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn symlink_dir_for_test(
+    target: &std::path::Path,
+    link: &std::path::Path,
+) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_dir(target, link)
+}
+
 pub(crate) fn unix_socket_live(path: &std::path::Path) -> bool {
     #[cfg(unix)]
     {
@@ -50,9 +85,7 @@ pub(crate) fn terminal_input_error_is_lost(error: &std::io::Error) -> bool {
     }
 }
 
-pub(crate) fn create_private_file_new(
-    path: &std::path::Path,
-) -> std::io::Result<std::fs::File> {
+pub(crate) fn create_private_file_new(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         unix::create_private_file_new(path)
@@ -417,12 +450,6 @@ pub(crate) fn account_home() -> Option<std::path::PathBuf> {
     None
 }
 
-/// The real `(uid, gid)` of this process. `None` where unavailable.
-#[cfg(unix)]
-pub(crate) fn current_ids() -> Option<(u32, u32)> {
-    unix::current_ids()
-}
-
 /// Stable account identity for local audit records.
 #[cfg(unix)]
 pub(crate) fn current_actor_identity() -> Option<String> {
@@ -437,11 +464,6 @@ pub(crate) fn current_actor_identity() -> Option<String> {
 
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn current_actor_identity() -> Option<String> {
-    None
-}
-
-#[cfg(not(unix))]
-pub(crate) fn current_ids() -> Option<(u32, u32)> {
     None
 }
 
@@ -531,16 +553,12 @@ pub(crate) fn contains_live_state_alias(
 ) -> anyhow::Result<bool> {
     #[cfg(unix)]
     {
-        fn visit(
-            path: &std::path::Path,
-            live: &[std::fs::Metadata],
-        ) -> anyhow::Result<bool> {
+        fn visit(path: &std::path::Path, live: &[std::fs::Metadata]) -> anyhow::Result<bool> {
             use std::os::unix::fs::MetadataExt;
             let metadata = std::fs::symlink_metadata(path)?;
-            if live
-                .iter()
-                .any(|candidate| candidate.dev() == metadata.dev() && candidate.ino() == metadata.ino())
-            {
+            if live.iter().any(|candidate| {
+                candidate.dev() == metadata.dev() && candidate.ino() == metadata.ino()
+            }) {
                 return Ok(true);
             }
             if metadata.is_dir() {

@@ -7,6 +7,8 @@
 //! The dispatcher in `task::parse_task_outcome` selects a parser from the task's
 //! `Ingestion` mode so adding a structured runner never touches the text path.
 
+#[cfg(test)]
+pub mod frame;
 pub mod json;
 pub mod model;
 pub mod report;

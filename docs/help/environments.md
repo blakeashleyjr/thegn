@@ -33,6 +33,8 @@ is not a provider env and is not listed), and the wizard offers only `local`,
 `ssh`, `sprites` and `vercel`. Where this page
 says "on the dev channel" about provider behaviour, the same behaviour applies
 to Sprites and Vercel environments on the stable channel.
+For a concise setup, readiness, cost, and failure guide, see
+[[remote-offload]].
 
 For a Vercel sandbox health probe, name its provider environment explicitly:
 `thegn fleet inspect <sandbox> --env <name> --probe`. Plain `fleet inspect`
@@ -903,6 +905,9 @@ default for experimental providers.
   only after the pane shows the probe's known shell prompt. It fails when the
   pane reports this machine's hostname (a silent local fallback) and refuses
   to drive a TUI if any config or state path escapes the throwaway directory.
+  A probe `SKIP` exits successfully by default; `--require-prompt` makes every
+  `SKIP` exit nonzero, including when the ready command does not run after a
+  prompt appears. The JSON status remains `SKIP` in either mode.
 
 Latency and throughput are measured and printed, not held to fixed budgets.
 

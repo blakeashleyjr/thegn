@@ -47,7 +47,10 @@ fn container_lease_path(
     digest.update(env_name.as_bytes());
     digest.update(b"\0");
     digest.update(container.as_bytes());
-    lock_dir.join(format!("{:x}.lock", digest.finalize()))
+    lock_dir.join(format!(
+        "{}.lock",
+        thegn_core::util::hex_lower(digest.finalize())
+    ))
 }
 
 fn acquire_container_lease_in(

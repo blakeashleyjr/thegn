@@ -1240,7 +1240,7 @@ mod tests {
     // The loose all-preset floors (`every_preset_keeps_copy_legible`) and the
     // filled-chip check (`filled_chip_text_is_legible_on_every_hue`) are
     // subsumed by the exhaustive contrast contract:
-    // `theme_contrast::tests::every_shipped_preset_satisfies_the_contrast_contract`
+    // `theme_contrast::tests::every_builtin_theme_meets_contrast_for_core_pairs`
     // sweeps every preset × the full rule table (readable tiers on all five
     // surfaces, the ghost/structural floors, chip text, hues-as-text,
     // affordances, and the selection tint) — one source of floors.

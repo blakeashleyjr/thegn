@@ -64,6 +64,7 @@ the page for whatever has focus.
 - [[release-channels]] — stable vs dev, and what's gated
 - [[debugging]] — diagnose thegn and inspect its debugger limits
 - [[troubleshooting]] — symptom first: what you see and what to do
+- [[remote-offload]] — stable remote execution setup and troubleshooting
 - [[known-limitations]] — what does not work yet
 - [[privacy]] — what stays on your machine and what can leave it
 - [[media]] — the now-playing controls
