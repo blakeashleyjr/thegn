@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::task::Poll;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -158,11 +159,11 @@ impl MprisZbus {
         let proxy = self.props_proxy(bus).await?;
         let iface = InterfaceName::try_from(PLAYLISTS_IFACE)
             .map_err(|e| MediaError::Backend(e.to_string()))?;
-        proxy
-            .get(iface, "PlaylistCount")
-            .await
-            .map(|_| true)
-            .map_err(|e| MediaError::Backend(e.to_string()))
+        match proxy.get(iface, "PlaylistCount").await {
+            Ok(_) => Ok(true),
+            Err(error) if is_missing_tracklist_error(&error) => Ok(false),
+            Err(error) => Err(MediaError::Backend(error.to_string())),
+        }
     }
 
     async fn has_tracklist(&self, bus: &str) -> Result<bool, MediaError> {
@@ -319,9 +320,9 @@ impl MediaBackend for MprisZbus {
                 Ok(available) => available,
                 Err(error) => {
                     if first_playlist_failure(&self.playlist_warned, &bus) {
-                        tracing::debug!(target: "thegn::media", bus = %bus, %error, "MPRIS playlist capability unavailable");
+                        tracing::debug!(target: "thegn::media", bus = %bus, %error, "MPRIS playlist capability probe failed");
                     }
-                    false
+                    return Err(error);
                 }
             };
             let state = parse_state(tail(&bus), &player);
@@ -390,12 +391,12 @@ impl MediaBackend for MprisZbus {
 
     fn playlist_page(&self) -> BoxFuture<'_, Result<PlaylistPage, MediaError>> {
         Box::pin(async move {
-            let bus = self.active_player().await?.ok_or(MediaError::NoPlayer)?;
+            let (bus, owner) = self.selected_owner().await?;
             // GetPlaylists(index, max, order, reverse) -> a(oss)
             let reply = self
                 .conn
                 .call_method(
-                    Some(bus.as_str()),
+                    Some(owner.as_str()),
                     MPRIS_PATH,
                     Some(PLAYLISTS_IFACE),
                     "GetPlaylists",
@@ -412,7 +413,7 @@ impl MediaBackend for MprisZbus {
                 .body()
                 .deserialize()
                 .map_err(|e| MediaError::Backend(e.to_string()))?;
-            let reported = match self.props_proxy(&bus).await {
+            let reported = match self.props_proxy(&owner).await {
                 Ok(proxy) => match InterfaceName::try_from(PLAYLISTS_IFACE) {
                     Ok(iface) => match proxy.get(iface, "PlaylistCount").await {
                         Ok(value) => match u32::try_from(value) {
@@ -439,7 +440,7 @@ impl MediaBackend for MprisZbus {
             };
             let rows = lists
                 .into_iter()
-                .map(|(path, name, _icon)| (path.as_str().to_string(), name))
+                .map(|(path, name, _icon)| (playlist_id_for_owner(&owner, path.as_str()), name))
                 .collect();
             Ok(playlist_page_from(rows, reported))
         })
@@ -447,20 +448,26 @@ impl MediaBackend for MprisZbus {
 
     fn activate_playlist<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), MediaError>> {
         Box::pin(async move {
-            let (_, owner) = self.selected_owner().await?;
+            let (owner, path) = split_playlist_id(id).ok_or_else(|| {
+                MediaError::Backend("playlist selection has no owner lease".into())
+            })?;
             let path =
-                OwnedObjectPath::try_from(id).map_err(|e| MediaError::Backend(e.to_string()))?;
-            self.conn
-                .call_method(
-                    Some(owner.as_str()),
-                    MPRIS_PATH,
-                    Some(PLAYLISTS_IFACE),
-                    "ActivatePlaylist",
-                    &(path,),
-                )
-                .await
-                .map(|_| ())
-                .map_err(map_mutation_method_error)
+                OwnedObjectPath::try_from(path).map_err(|e| MediaError::Backend(e.to_string()))?;
+            let mut call = std::pin::pin!(self.conn.call_method(
+                Some(owner),
+                MPRIS_PATH,
+                Some(PLAYLISTS_IFACE),
+                "ActivatePlaylist",
+                &(path,),
+            ));
+            std::future::poll_fn(|cx| {
+                match crate::mpv::dispatch_mutation(|| call.as_mut().poll(cx)) {
+                    Ok(poll) => poll.map_err(map_mutation_method_error),
+                    Err(error) => Poll::Ready(Err(error)),
+                }
+            })
+            .await
+            .map(|_| ())
         })
     }
 
@@ -1006,6 +1013,15 @@ fn playlist_page_from(rows: Vec<(String, String)>, reported: Option<u32>) -> Pla
     PlaylistPage { items, total }
 }
 
+fn playlist_id_for_owner(owner: &str, path: &str) -> String {
+    format!("{owner}|{path}")
+}
+
+fn split_playlist_id(id: &str) -> Option<(&str, &str)> {
+    let (owner, path) = id.split_once('|')?;
+    (owner.starts_with(':') && path.starts_with('/')).then_some((owner, path))
+}
+
 fn queue_metadata_window(paths: &[OwnedObjectPath]) -> &[OwnedObjectPath] {
     &paths[..paths.len().min(MAX_QUEUE_ITEMS)]
 }
@@ -1197,6 +1213,17 @@ mod tests {
             .collect();
         let page = playlist_page_from(rows, Some(50));
         assert_eq!(page.total, MAX_PLAYLISTS);
+    }
+
+    #[test]
+    fn playlist_ids_retain_the_unique_owner_and_object_path() {
+        let id = playlist_id_for_owner(":1.42", "/playlist/7");
+        assert_eq!(split_playlist_id(&id), Some((":1.42", "/playlist/7")));
+        assert_eq!(split_playlist_id("/playlist/7"), None);
+        assert_eq!(
+            split_playlist_id("org.mpris.MediaPlayer2.vlc|/playlist/7"),
+            None
+        );
     }
 
     #[test]
