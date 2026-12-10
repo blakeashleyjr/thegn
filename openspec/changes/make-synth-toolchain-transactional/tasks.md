@@ -8,10 +8,10 @@ THE-251 are in flight, but they do not declare those dependencies satisfied.
 
 ## 1. Typed canonical package admission
 
-- [ ] 1.1 Add bounded typed package paths and a fallible request constructor in
+- [x] 1.1 Add bounded typed package paths and a fallible request constructor in
   `thegn-core`; preserve documented defaults/override/extra ordering and use
   bounded near-linear deduplication.
-- [ ] 1.2 Add boundary limits for count, per-value bytes, aggregate input bytes,
+- [x] 1.2 Add boundary limits for count, per-value bytes, aggregate input bytes,
   and rendered flake bytes; reject before rendering allocation or effects.
 - [ ] 1.3 Integrate authoritative config-admission rules from THE-505 when
   available; until then, label local checks as defense in depth.

@@ -457,11 +457,21 @@ fn synth_init(req: &envplan::EnvRequirements, cfg: &Config, worktree: &str) -> O
     {
         return None;
     }
-    let packages = toolchain::packages_for(&req.languages, &cfg.toolchain);
+    let packages = match toolchain::packages_for(&req.languages, &cfg.toolchain) {
+        Ok(packages) => packages,
+        Err(reason) => {
+            return Some(format!(
+                "echo {} >&2; false",
+                thegn_core::util::sh_quote(&format!("thegn-synth: rejected: {reason}"))
+            ));
+        }
+    };
     if packages.is_empty() {
         return None;
     }
-    let dir = toolchain::synth_dir(&packages);
+    let Ok(dir) = toolchain::synth_dir(&packages) else {
+        return Some("echo 'thegn-synth: rejected: invalid package request' >&2; false".into());
+    };
     let ready = toolchain::synth_ready_test(&packages);
     // Best-effort eval: a cold/missing devshell leaves the base-image shell.
     Some(format!(

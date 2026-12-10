@@ -821,6 +821,26 @@ pub fn plan(req: &EnvRequirements, opts: &PlanOpts) -> EnvPlan {
     };
     let mut steps = Vec::new();
     let needs_nix = nix_required(req, opts);
+    let synth_packages = if tier == Tier::SynthNix {
+        match crate::toolchain::packages_for(&req.languages, &opts.toolchain) {
+            Ok(packages) => packages,
+            Err(reason) => {
+                return EnvPlan {
+                    tier,
+                    steps: vec![ProvisionStep {
+                        id: "toolchain".into(),
+                        label: "Reject synthesized toolchain configuration".into(),
+                        kind: StepKind::Exec(format!(
+                            "echo {} >&2; exit 1",
+                            crate::util::sh_quote(&format!("thegn-synth: rejected: {reason}"))
+                        )),
+                    }],
+                };
+            }
+        }
+    } else {
+        Vec::new()
+    };
 
     // 1. Workspace dir.
     steps.push(ProvisionStep {
@@ -981,11 +1001,10 @@ pub fn plan(req: &EnvRequirements, opts: &PlanOpts) -> EnvPlan {
             if needs_nix {
                 steps.push(nix_verify_step());
             }
-            let packages = crate::toolchain::packages_for(&req.languages, &opts.toolchain);
             steps.push(ProvisionStep {
                 id: "toolchain".into(),
                 label: "Synthesize toolchain (nix)".into(),
-                kind: StepKind::Exec(crate::toolchain::synth_dir_script(&packages)),
+                kind: StepKind::Exec(crate::toolchain::synth_dir_script(&synth_packages)),
             });
         }
         Tier::Languages => {
@@ -2217,12 +2236,42 @@ mod tests {
         assert!(nix < tc, "nix before toolchain: {ids:?}");
         assert!(!ids.contains(&"languages"), "no apt fallback: {ids:?}");
         // The toolchain step targets the hashed synth dir for this package set.
-        let pkgs = crate::toolchain::packages_for(&req.languages, &PlanOpts::default().toolchain);
-        let dir = crate::toolchain::synth_dir(&pkgs);
+        let pkgs = crate::toolchain::packages_for(
+            &req.languages,
+            &PlanOpts::default().toolchain,
+        )
+        .unwrap();
+        let dir = crate::toolchain::synth_dir(&pkgs).unwrap();
         let StepKind::Exec(script) = &p.steps[tc].kind else {
             panic!("toolchain step is Exec");
         };
         assert!(script.contains(&dir), "targets {dir}: {script}");
+    }
+
+    #[test]
+    fn plan_rejects_invalid_synth_config_before_scheduling_nix() {
+        let req = EnvRequirements {
+            languages: vec![Language::Python],
+            ..Default::default()
+        };
+        let opts = PlanOpts {
+            toolchain: crate::toolchain::ToolchainConfig {
+                python: vec!["python3; false".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let p = plan(&req, &opts);
+        assert_eq!(p.tier, Tier::SynthNix);
+        assert_eq!(p.steps.len(), 1);
+        assert!(!p.steps.iter().any(|step| step.id == "workspace"));
+        assert!(!p.steps.iter().any(|step| step.id == "nix"));
+        let rejection = p.steps.iter().find(|step| step.id == "toolchain").unwrap();
+        let StepKind::Exec(script) = &rejection.kind else {
+            panic!("toolchain rejection is an executable step");
+        };
+        assert!(script.contains("rejected"));
+        assert!(!script.contains("nix "));
     }
 
     #[test]
