@@ -395,6 +395,17 @@ pub(super) fn handle_exec_websocket(
             return;
         }
         socket.flush().unwrap_or_default();
+        // Drain the client's close handshake before dropping the TCP stream.
+        // Closing with unread client data can make Linux send an RST and discard
+        // the replay frames that were just written.
+        if socket
+            .get_ref()
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .is_err()
+        {
+            return;
+        }
+        while socket.read().is_ok() {}
         return;
     }
     if !output.is_empty() {
@@ -420,6 +431,17 @@ pub(super) fn handle_exec_websocket(
         return;
     }
     socket.flush().unwrap_or_default(); // best-effort: test mock: the client may already have hung up
+    // The client can still be sending stdin EOF and its close response after it
+    // receives the exit frame. Drain that traffic so dropping the socket does
+    // not produce a TCP reset that races the provider's frame reader.
+    if socket
+        .get_ref()
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .is_err()
+    {
+        return;
+    }
+    while socket.read().is_ok() {}
 }
 
 /// The recorded real responses, keyed by (method, path-without-query).
