@@ -1081,7 +1081,7 @@ mod hook_tests {
             vec![thegn_core::usage::UsageWindow::new("weekly", 40.0, None)],
         );
         assert_eq!(
-            automatic_backend_for_retry(&backends, &[available.clone()], &excluded)
+            automatic_backend_for_retry(&backends, std::slice::from_ref(&available), &excluded)
                 .map(|backend| backend.name.as_str()),
             Some("unknown")
         );

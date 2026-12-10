@@ -580,7 +580,7 @@ fn codex_app_server_snapshot(home: &Path) -> Result<Option<serde_json::Value>, (
     let child = std::sync::Arc::new(Mutex::new(child));
     let watchdog_child = std::sync::Arc::clone(&child);
     let (finish_tx, finish_rx) = std::sync::mpsc::channel();
-    let watchdog = std::thread::spawn(move || {
+    let watchdog = thegn_core::thread_name::spawn_named("thegn-codex-wd", move || {
         if finish_rx.recv_timeout(FETCH_TIMEOUT).is_err() {
             let mut child = watchdog_child
                 .lock()
@@ -1507,7 +1507,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = UsageHome {
             provider: "codex".into(),
-            dir: dir.path().to_path_buf(),
+            dir: dir.path().join("missing-codex-home"),
             origin: HomeOrigin::Configured,
             label: None,
         };
