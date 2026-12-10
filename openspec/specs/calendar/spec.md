@@ -369,14 +369,33 @@ optional `RECURRENCE-ID` SHALL identify the occurrence it overrides. The
 plugin event model SHALL accept and serialize `recurrence_id` as an optional
 field, with older events that omit it retaining their existing meaning.
 Host event IDs SHALL include the calendar source/account and the normalized
-recurrence instance when present, so a master, its overrides, and matching
-UIDs from separate accounts cannot collide.
+provider resource when present and the normalized recurrence instance when
+present, so masters, their overrides, same-UID resources, and matching UIDs
+from separate accounts cannot collide. Identity fields SHALL be encoded
+unambiguously, and timed recurrence IDs SHALL retain accepted subsecond
+precision.
 
 During expansion, a detached override SHALL replace only the generated
 occurrence with the same normalized recurrence ID, including when its new
 start moves to another date. A cancelled detached override SHALL suppress
-only that generated occurrence. Component order SHALL NOT change the parsed
-components or the expanded calendar ordering.
+only that generated occurrence. Windowed cache reads and ICS admission SHALL
+retain detached components when either the replacement span or original slot
+is relevant. Components with equal sequence and identity SHALL be ordered
+deterministically so snapshots and deltas select the same value. Component
+order SHALL NOT change parsed components or expanded calendar ordering.
+
+#### Scenario: An override moves across a query boundary
+
+- **WHEN** an occurrence in August moves to September
+- **THEN** an August query retains the override to suppress the original slot,
+  and a September query returns the moved occurrence
+
+#### Scenario: Same series UID exists in two CalDAV resources
+
+- **WHEN** two opaque resource hrefs in one account contain the same UID and
+  recurrence key
+- **THEN** updating or deleting one resource leaves the other resource's
+  cached component available
 
 #### Scenario: A recurring series has multiple detached components
 

@@ -72,7 +72,7 @@ impl CalendarStore for Db {
         // Bounded in practice — masters are a small fraction of rows.
         let mut sql = String::from(
             "SELECT account, json FROM calendar_events \
-             WHERE (recurring = 1 OR (start_ms < ?1 AND end_ms > ?2))",
+             WHERE (recurring = 1 OR rid <> '' OR (start_ms < ?1 AND end_ms > ?2))",
         );
         if !accounts.is_empty() {
             sql.push_str(" AND account IN (");
@@ -273,7 +273,11 @@ impl CalendarStore for Db {
         // Recurrence masters are never pruned by age — an old DTSTART still
         // generates today's occurrences.
         Ok(self.conn().execute(
-            "DELETE FROM calendar_events WHERE recurring = 0 AND end_ms < ?1",
+            "DELETE FROM calendar_events WHERE recurring = 0 AND end_ms < ?1 \
+             AND (rid = '' OR CASE WHEN length(rid) = 8 \
+                 THEN rid < strftime('%Y%m%d', ?1 / 1000, 'unixepoch') \
+                 ELSE substr(rid, 1, 8) < strftime('%Y%m%d', ?1 / 1000, 'unixepoch') \
+             END)",
             params![before_ms],
         )?)
     }
@@ -376,15 +380,16 @@ fn upsert_calendar_rows(conn: &Connection, account: &str, rows: &[CalendarRow]) 
     let now = util::now();
     let mut stmt = conn.prepare_cached(
         r#"INSERT INTO calendar_events
-             (account, uid, rid, calendar, start_ms, end_ms, recurring, json, fetched_at, href)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-           ON CONFLICT(account, uid, rid) DO UPDATE SET
-             calendar = ?4, start_ms = ?5, end_ms = ?6,
-             recurring = ?7, json = ?8, fetched_at = ?9, href = ?10"#,
+             (account, resource_key, uid, rid, calendar, start_ms, end_ms, recurring, json, fetched_at, href)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+           ON CONFLICT(account, resource_key, uid, rid) DO UPDATE SET
+             calendar = ?5, start_ms = ?6, end_ms = ?7,
+             recurring = ?8, json = ?9, fetched_at = ?10, href = ?11"#,
     )?;
     for row in rows {
         stmt.execute(params![
             account,
+            row.href.as_deref().unwrap_or(""),
             row.uid,
             row.recurrence_key,
             row.calendar,
@@ -403,12 +408,13 @@ fn insert_replacement_rows(conn: &Connection, account: &str, rows: &[CalendarRow
     let now = util::now();
     let mut stmt = conn.prepare_cached(
         r#"INSERT OR REPLACE INTO calendar_events
-             (account, uid, rid, calendar, start_ms, end_ms, recurring, json, fetched_at, href)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"#,
+             (account, resource_key, uid, rid, calendar, start_ms, end_ms, recurring, json, fetched_at, href)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"#,
     )?;
     for row in rows {
         stmt.execute(params![
             account,
+            row.href.as_deref().unwrap_or(""),
             row.uid,
             row.recurrence_key,
             row.calendar,
@@ -933,6 +939,56 @@ mod tests {
         );
         let observed = events(&db, "acct");
         assert!(observed.is_empty(), "rows: {observed:?}");
+    }
+
+    #[test]
+    fn same_series_in_two_resources_keeps_independent_rows_on_update_and_delete() {
+        let db = Db::open_memory().unwrap();
+        let resource_row = |href: &str, title: &str| CalendarRow {
+            uid: "shared-series".into(),
+            recurrence_key: "".into(),
+            href: Some(href.into()),
+            json: format!(r#"{{"uid":"shared-series","title":"{title}"}}"#),
+            ..row("shared-series")
+        };
+        db.put_calendar_events(
+            "acct",
+            &[
+                resource_row("/opaque/one", "one"),
+                resource_row("/opaque/two", "two"),
+            ],
+        )
+        .unwrap();
+        db.put_calendar_events("acct", &[resource_row("/opaque/one", "one updated")])
+            .unwrap();
+        db.delete_calendar_events_by_href("acct", &[("/opaque/one".into(), "ignored".into())])
+            .unwrap();
+
+        let rows = events(&db, "acct");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].contains("\"title\":\"two\""));
+        let href: String = db
+            .conn()
+            .query_row(
+                "SELECT href FROM calendar_events WHERE account = 'acct'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(href, "/opaque/two");
+    }
+
+    #[test]
+    fn pruning_uses_the_original_slot_for_an_override_moved_earlier() {
+        let db = Db::open_memory().unwrap();
+        let mut moved = row("series");
+        moved.recurrence_key = "20301015T090000Z".into();
+        moved.start_ms = 1;
+        moved.end_ms = 2;
+        db.put_calendar_events("acct", &[moved]).unwrap();
+
+        assert_eq!(db.prune_calendar_events(1_000_000_000_000).unwrap(), 0);
+        assert_eq!(events(&db, "acct").len(), 1);
     }
 
     #[test]
