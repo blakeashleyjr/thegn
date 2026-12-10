@@ -56,6 +56,7 @@ pub const SOURCES: &[&str] = &[
     include_str!("../../../../docs/help/sandbox-resources.md"),
     include_str!("../../../../docs/help/sandbox-network.md"),
     include_str!("../../../../docs/help/environments.md"),
+    include_str!("../../../../docs/help/sprites.md"),
     include_str!("../../../../docs/help/remote-offload.md"),
     include_str!("../../../../docs/help/sandbox-profiles.md"),
     include_str!("../../../../docs/help/sandbox-security-model.md"),
@@ -160,6 +161,28 @@ mod tests {
     }
 
     #[test]
+    fn the_sprites_help_page_is_registered_and_cross_linked() {
+        let (reg, errors) = build_registry(&thegn_core::config::Config::default());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            reg.page("sprites").is_some(),
+            "Sprites help page must be registered"
+        );
+
+        let backlinks = reg.backlinks("sprites");
+        assert!(
+            backlinks.iter().any(|page| page.as_str() == "index"),
+            "index must link to Sprites help"
+        );
+        assert!(
+            backlinks
+                .iter()
+                .any(|page| page.as_str() == "environments"),
+            "environments must link to Sprites help"
+        );
+    }
+
+    #[test]
     fn plugin_sandboxing_page_is_registered_linked_and_uses_security_model_terms() {
         let (reg, errors) = build_registry(&thegn_core::config::Config::default());
         assert!(errors.is_empty(), "{errors:?}");
@@ -214,7 +237,6 @@ mod tests {
             );
         }
     }
-
     /// treefmt runs prettier over `docs/help/`, which pads pipe tables into
     /// aligned columns (`| ---- | ------ |`). That form must still parse as a
     /// table — otherwise a formatting pass would silently turn every table on

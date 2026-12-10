@@ -1,0 +1,191 @@
+---
+id: sprites
+title: Sprites
+parent: environments
+---
+
+# Sprites
+
+Sprites are persistent remote environments backed by the Sprites API. They are
+available on the stable channel. See [[environments]] for shared provider
+behavior and [[sandboxing]] for the environment model.
+
+## Setup and token
+
+Create a token in your Sprites account and expose it to thegn as an environment
+variable. `SPRITES_TOKEN` is the default variable name:
+
+```bash
+read -rsp 'Sprites token: ' SPRITES_TOKEN; export SPRITES_TOKEN; echo
+thegn env create sprites --provider sprites --token-env SPRITES_TOKEN
+thegn env test sprites
+thegn env set sprites
+```
+
+`env create` writes a reference to the variable in your user config; it does
+not copy the token. The token is resolved when the provider is used. You can
+choose another variable name with `--token-env NAME`, or configure
+`api_key_env = "env:NAME"` under `[env.sprites.provider]`. Keep the token out
+of config files and repositories. With the environment-variable method, the
+variable must reach the process that launches the Sprites worktree. The
+**New environment…** wizard can store the token as a secret instead.
+
+The same environment can be created in the **New environment…** wizard. The
+provider's REST API is enough for provisioning and lifecycle management; thegn
+ships its resident bridge with release archives and Homebrew installations.
+You do not need to preinstall the Sprites CLI for the default bridge mode.
+
+## Create and open a sprite
+
+Bind a worktree and open its environment:
+
+```sh
+thegn env set sprites --worktree /path/to/worktree
+thegn env up --worktree /path/to/worktree
+```
+
+`env up` creates the sprite when it does not exist, seeds it from the local
+worktree, and runs environment setup. The default `id` pattern gives each
+worktree a distinct sprite name. The filesystem persists while the sprite is
+asleep; opening it wakes it. `thegn env down --worktree PATH` pulls Git commits
+back before attempting destruction. Sprites suspend themselves while idle.
+
+## Keep data in the sprite or sync it
+
+Provider environments default to `data = "in_env"`: work happens in the
+sprite's persistent filesystem. For sync mode, use a dedicated environment
+whose literal provider ID names the target sprite:
+
+```toml
+[env.sprite-sync]
+placement = "provider"
+data = "sync"
+
+[env.sprite-sync.provider]
+provider = "sprites"
+id = "my-sprite"
+api_key_env = "env:SPRITES_TOKEN"
+```
+
+Bind the worktree to `sprite-sync`. Sync pushes the local worktree when a
+session starts and pulls changes back when the worktree closes. This pull-back
+is separate from `env down`, which pulls Git commits before attempting to
+destroy the sprite. If a sync pull-back fails, thegn keeps a journal entry and
+the sprite; it does not discard the failed result.
+
+Retry retained pull-backs with:
+
+```sh
+thegn env sync-retry
+```
+
+The command retries each failed pull-back once and never destroys a sandbox.
+Use `thegn env sync-retry --json` for machine-readable output.
+The Environments panel also has **Retry failed pull-backs**. Check the result
+in its summary; failures remain available for another retry.
+
+## Reattach to an existing sprite
+
+When the same controller and account have a ledger record, `env up` reuses the
+recorded sprite. Marker recovery on reattach, snapshot or restore requires the
+marker's sprite name and account to match, and the current controller to own
+the lease or the foreign lease to have lapsed.
+
+For an existing sprite without a usable marker, explicitly adopt it:
+
+```sh
+thegn env adopt my-sprite --env sprites
+```
+
+On a terminal, type the sprite name to confirm. For a non-interactive run, add
+`--yes`. Adoption records ownership for this controller; it does not change
+the sprite itself. From then on thegn can destroy it through lifecycle cleanup,
+so only adopt a sprite you are willing to put under this controller's
+management. Its configured lifetime starts at adoption time. For an arbitrary
+adopted name, configure the environment ID to that exact name, bind the
+worktree, then run `env up`; otherwise `env up` uses the default name derived
+for the worktree:
+
+```toml
+[env.adopted]
+placement = "provider"
+
+[env.adopted.provider]
+provider = "sprites"
+id = "my-sprite"
+api_key_env = "env:SPRITES_TOKEN"
+```
+
+```sh
+thegn env set adopted --worktree /path/to/worktree
+thegn env up --worktree /path/to/worktree
+```
+
+## Reap and lifetime limits
+
+`thegn env reap --provider sprites` is a dry run. It reports unrecorded sprites,
+stale ledger entries, and recorded sprites past their configured lifetime. To
+apply safe cleanup:
+
+```sh
+thegn env reap --provider sprites --apply
+```
+
+On a terminal, type `yes` when prompted; non-interactive runs must add `--yes`.
+Inspect the dry run and recover any needed work before applying: manual reap
+can destroy an unbound, over-lifetime sprite even while it is running, without
+a Git pull or dirty-worktree check. Apply requires complete provider listings
+and a readable ownership ledger. It never deletes unrecorded sprites, and it
+keeps an over-lifetime sprite while a registered worktree is bound to it. It
+removes a stale record when a complete listing confirms its sprite is gone.
+List unrecorded sprites read-only with:
+
+```sh
+thegn env reap --provider sprites --unrecorded
+```
+
+This cannot be combined with `--apply`.
+
+Sprites do not have a lifetime reaper enabled by default. Set
+`max_lifetime_secs` and `lifetime_reap = true` in `[env.sprites.provider]` to
+opt into background destruction. It destroys only over-age `ready` records
+whose API status is `cold` or `warm`; it keeps worktree-bound sprites and
+sprites with unresolved worktree bindings. For environments sharing one
+account, every environment must opt in with a valid positive ceiling, and the
+largest configured ceiling applies. Without the opt-in, age does not trigger
+automatic destruction.
+
+## Capacity and spend visibility
+
+Sprites have a fixed 8 vCPU. `size`, `min_vcpu`, `gpu` and `nvme` do not change
+that. `min_ram_gb` sets a memory limit in MiB at creation. Set `max_instances`
+to cap the sprites this controller records in its local ledger; `0` (the
+default) means unlimited. Creation and adoption both count against the cap.
+Sprites from other controllers or without records are not part of that cap.
+
+For example, this caps the account's recorded sprites at three and enables a
+one-day background lifetime reaper:
+
+```toml
+[env.sprites.provider]
+max_instances = 3
+max_lifetime_secs = 86400
+lifetime_reap = true
+```
+
+The instance cap is not a dollar budget. Configure fleet burn warnings and a
+provisioning gate separately:
+
+```toml
+[placement.fleet_budget.sprites]
+warn_hourly = 2.0
+max_hourly = 5.0
+```
+
+`warn_hourly` appears in fleet cost reporting and the masthead. `max_hourly`
+gates estimated fleet burn when provisioning a new worktree; reuse bypasses the
+gate, and an incomplete or failed inventory can refuse provisioning while the
+maximum is set. This estimate is separate from the account usage report.
+`thegn fleet cost` also reads Sprites usage; its per-sprite prices require a
+`sprites` entry in `[placement.price]`. See [[environments]] for the account
+usage report and cost details.
