@@ -32,9 +32,12 @@ policy from repository visibility or collaborator status.
 ## One-time setup
 
 The runner setup script is in `scripts/ci/ageless-runner-setup.sh`. Run it on
-ageless-studio as an operator account, never as root or `thegn-ci`. The runner
-uses a dedicated system account named `thegn-ci`, with no login shell and no
-sudo access. On NixOS, add the declaration printed by the script to
+ageless-studio as an operator account, never as root or `thegn-ci`. Setup
+creates a dedicated system account named `thegn-ci`, with no login shell and no
+sudo access. Repository-controlled jobs run as per-job systemd `DynamicUser`
+identities. The root-owned broker still reads the registration token and
+controls transient units, so its host privilege boundary requires operator
+review. On NixOS, add the declaration printed by the script to
 `configuration.nix` and rebuild. NixOS generates `/etc/systemd/system`, so the
 script prints the declarative user/group module and refuses to install units
 there.
@@ -72,20 +75,29 @@ uninstall each old service with its runner directory's `sudo ./svc.sh stop`
 and `sudo ./svc.sh uninstall`, remove its systemd drop-in, then deregister it
 with `./config.sh remove --token <remove-token>` before retrying setup.
 
-The root-owned systemd template starts a root-owned loop for each runner. Each
-iteration deletes and recreates that runner's `_work` directory and HOME with
-mode `0700`, asks GitHub for an encoded JIT configuration, and launches exactly
-one ephemeral job in a transient systemd unit as `thegn-ci`. The unit applies
-CPU and memory limits; its cgroup owns the job's descendants. GitHub removes
-the ephemeral runner after its single job, and the loop obtains a fresh JIT
-configuration for the next job. The JIT value is single-use and appears in the
-argv of the `thegn-ci`-owned runner process.
+The root-owned systemd template starts a broker loop for each runner. The loop
+obtains one JIT configuration and passes it to a transient systemd unit through
+`LoadCredential`; the value is not placed in the unit's argv or environment.
+Each job runs as a fresh `DynamicUser` in a disposable runtime directory with a
+synthetic HOME, minimal PATH, read-only runner source, hidden host homes and
+Thegn control paths, and a read-only host filesystem except for its runtime
+directory. The unit has a runtime limit and cgroup-wide termination. On the
+next loop iteration the runner source is recreated from the authenticated
+archive, and systemd discards the prior runtime directory.
 
-The Nix multi-user daemon and `/nix/store` remain shared. There is no shared
-writable Cargo registry or sccache, no runner cache bin directory on PATH, and
-each job's HOME is wiped before use. Untrusted-event rejection, task-bound
-short-lived credentials for protected jobs, authenticated shared caches, and
-canary jobs also remain open on THE-414.
+The Nix store remains shared but is read-only inside the job. There is no
+shared writable Cargo registry or sccache, and no cache bin directory on PATH.
+Setup runs `systemd-analyze verify` against the isolation properties before
+installing services. This checks the host's unit syntax support, not kernel
+enforcement or the behavior of the host's Nix daemon and configuration.
+
+Keep protected jobs secretless until a task-bound short-lived credential
+broker exists. Shared caches are not enabled for self-hosted jobs; authenticated
+cache inputs and independent artifact validation remain open. The fixture
+`test/fixtures/ci-runner/isolation-canary.sh` checks host visibility and
+cross-job HOME cleanup, but it must still run on ageless-studio in consecutive
+jobs on the same runner slot. Until that evidence and credential/cache review
+are recorded, keep `CI_RUNNER_ISOLATION_READY` unset.
 
 ## Bootstrap artifacts are authenticated before execution
 

@@ -42,6 +42,30 @@ SHALL remain read-only.
   executing repository code
 - **AND** CI workflow code SHALL NOT receive the optional Nix token
 
+### Requirement: Every self-hosted job has a disposable host boundary
+
+The runner broker SHALL launch each job in a fresh systemd `DynamicUser` with
+a disposable runtime directory and synthetic HOME. The job SHALL receive only
+its runtime directory as writable host state, a read-only runner source tree,
+and a minimal PATH. The job unit SHALL hide host homes, sibling runner state,
+and Thegn control paths, and SHALL terminate its full cgroup on stop or timeout.
+Setup SHALL fail closed when `systemd-analyze verify` rejects a required unit
+property. The host Nix store may be shared only as read-only state inside jobs.
+
+#### Scenario: Job completion discards its writable state
+
+- **WHEN** a self-hosted job exits, is cancelled, reaches its runtime limit, or
+  its runner loop restarts
+- **THEN** systemd SHALL stop the job's cgroup and discard its runtime directory
+- **AND** a following job SHALL receive a fresh HOME and workspace
+
+This repository-side boundary does not prove the host kernel enforces every
+restriction. Operators SHALL keep self-hosted readiness disabled until a
+same-slot host canary proves host-secret denial, cross-job cleanup, and
+descendant termination. Protected jobs SHALL remain secretless until a
+task-bound credential broker exists; caches SHALL remain disabled unless their
+inputs are authenticated and artifacts are independently validated.
+
 This scheduling policy does not establish that repository code is safe or that
 the host runtime, caches, or credentials are isolated. Those remain separate
 THE-414 acceptance gates and require runtime evidence before readiness is

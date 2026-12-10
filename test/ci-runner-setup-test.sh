@@ -274,15 +274,18 @@ case_legacy_home() {
 case_runner_wipes() {
   local rendered
   rendered="$(render_runner_loop)"
-  grep -Fq 'rm -rf -- "$work" "$job_home"' <<<"$rendered" &&
-    grep -Fq 'install -d -m 0700 -o "$runner_user" -g "$runner_group" "$work" "$job_home"' <<<"$rendered"
+  grep -Fq 'RuntimeDirectoryPreserve=no' <<<"$rendered" &&
+    grep -Fq 'rm -rf -- "$dir"' <<<"$rendered" &&
+    grep -Fq 'rm -rf "$RUNTIME_DIRECTORY/_work" "$RUNTIME_DIRECTORY/home"' <<<"$rendered" &&
+    grep -Fq 'cp -R --no-preserve=ownership' <<<"$rendered"
 }
 # shellcheck disable=SC2016  # literal text of the rendered loop
 case_runner_jit() {
   local rendered
   rendered="$(render_runner_loop)"
   grep -Fq '/generate-jitconfig' <<<"$rendered" &&
-    grep -Fq -- '--jitconfig "$jit"' <<<"$rendered" &&
+    grep -Fq -- '--jitconfig' <<<"$rendered" &&
+    grep -Fq 'CREDENTIALS_DIRECTORY/jitconfig' <<<"$rendered" &&
     ! grep -Fq -- '--replace' <<<"$rendered"
 }
 # shellcheck disable=SC2016  # literal text of the rendered loop
@@ -290,9 +293,27 @@ case_runner_unit() {
   local rendered
   rendered="$(render_runner_loop)"
   grep -Fq 'systemd-run --wait' <<<"$rendered" &&
-    grep -Fq -- '--uid="$runner_user"' <<<"$rendered" &&
     grep -Fq -- '--unit="thegn-ci-job-$index"' <<<"$rendered" &&
-    grep -Fq -- '-p PrivateTmp=yes -p ProtectHome=read-only -p NoNewPrivileges=yes' <<<"$rendered"
+    grep -Fq -- '-p DynamicUser=yes' <<<"$rendered" &&
+    grep -Fq -- '-p KillMode=control-group' <<<"$rendered" &&
+    grep -Fq -- '-p ProtectSystem=strict' <<<"$rendered"
+}
+case_isolation_preflight_covers_runtime_properties() {
+  local probe
+  probe="$(render_job_isolation_probe)"
+  [[ $probe == *'DynamicUser=yes'* && $probe == *'RuntimeDirectoryPreserve=no'* &&
+    $probe == *'ProtectSystem=strict'* && $probe == *'InaccessiblePaths=/home /root /run/user'* &&
+    $probe == *'KillMode=control-group'* && $probe == *'RuntimeMaxSec=60min'* ]]
+}
+case_isolation_canary_checks_host_and_cross_job_boundaries() {
+  local canary="$ROOT/test/fixtures/ci-runner/isolation-canary.sh"
+  grep -Fq 'CARGO_HOME' "$canary" &&
+    grep -Fq 'GH_PAT' "$canary" &&
+    grep -Fq 'registration.token' "$canary" &&
+    grep -Fq '/var/lib/thegn-ci/runners/runner-1' "$canary" &&
+    grep -Fq '/run/thegn' "$canary" &&
+    grep -Fq 'thegn-canary-write-probe' "$canary" &&
+    grep -Fq 'a file persisted into the next job HOME' "$canary"
 }
 case_runner_no_token_to_job() {
   local rendered job_line
@@ -560,6 +581,8 @@ assert_case preflight_refuses_legacy_home case_legacy_home
 assert_case runner_loop_wipes_work_and_home case_runner_wipes
 assert_case runner_loop_uses_jitconfig_not_replace case_runner_jit
 assert_case runner_loop_runs_job_in_transient_unit case_runner_unit
+assert_case setup_preflights_required_systemd_isolation_properties case_isolation_preflight_covers_runtime_properties
+assert_case isolation_canary_covers_host_and_cross_job_boundaries case_isolation_canary_checks_host_and_cross_job_boundaries
 assert_case runner_loop_keeps_token_off_argv case_runner_token_off_argv
 assert_case pinned_installer_executes_only_matching_bytes case_verified_installer_runs_matching_bytes
 assert_case nix_bootstrap_uses_reviewed_version_size_and_digest case_nix_bootstrap_uses_reviewed_pin
