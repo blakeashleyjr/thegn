@@ -408,7 +408,8 @@ repo-root `.thegn.toml` overrides settings for that repo.
 
 ## The Lead's sandbox
 
-The Lead (`[lead]`, experimental) runs its agent under bubblewrap. Its
+The Lead (`[lead]`, experimental) runs its agent under bubblewrap on Linux and
+Seatbelt (`/usr/bin/sandbox-exec`) on macOS. Its
 `[sandbox]` settings do not apply. It always uses this fixed layout:
 
 - **Read-only:** the whole host filesystem, including every repo and worktree.
@@ -419,9 +420,9 @@ The Lead (`[lead]`, experimental) runs its agent under bubblewrap. Its
   there). The Lead never writes your `~/.claude`; log in once inside the Lead.
   The Lead starts in the notes dir.
 - **Hidden:** `$XDG_RUNTIME_DIR`, the daemon socket dir, the state `run` dir,
-  every control-socket location and `/tmp` are replaced with empty dirs. The
-  rootful docker and podman sockets and the system D-Bus socket are hidden
-  too. `THEGN_CONTROL_SOCKET`,
+  every control-socket location and, on Linux, `/tmp` are replaced with empty
+  dirs. The rootful docker and podman sockets and the system D-Bus socket are
+  hidden too. `THEGN_CONTROL_SOCKET`,
   `DBUS_SESSION_BUS_ADDRESS`, `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY`
   and `XAUTHORITY` are unset.
   `~/.ssh`, `~/.gnupg`, `~/.config/gh`, `~/.config/glab-cli`,
@@ -432,9 +433,13 @@ The Lead (`[lead]`, experimental) runs its agent under bubblewrap. Its
   are the only Lead-owned paths re-exposed inside these masks.
 - **thegn's state is hidden:** `$XDG_STATE_HOME/thegn`, `$XDG_DATA_HOME/thegn`,
   `$XDG_CACHE_HOME/thegn`, thegn's home (`~/.thegn` or `$THEGN_DIR`) and the
-  legacy pre-rename dirs are replaced with empty dirs. That covers the
-  database, logs, scrollback, gate target dirs, provider ssh keys and other
-  workers' transcripts. Registered repos beneath them come back read-only.
+  legacy pre-rename dirs are hidden. Linux replaces them with empty dirs;
+  Seatbelt returns permission denied for masked paths. It does not create an
+  empty-directory view, and configured masks under `/tmp` remain active on
+  macOS. That covers the database, logs, scrollback, gate target dirs, provider
+  ssh keys and other workers' transcripts. A registered repo whose root is
+  beneath one of these state masks remains masked: its root may be named by a
+  literal read grant, but its contents are not re-exposed.
   The agent homes `~/.claude`, `~/.codex` and `~/.pi` are hidden the same way,
   and `~/.claude.json` reads as empty. Only three things come back inside
   them: the notes dir and the private agent home (writable), and the Lead's
@@ -446,30 +451,34 @@ The Lead (`[lead]`, experimental) runs its agent under bubblewrap. Its
 - **Reading state:** the Lead sees thegn's state only through its tools:
   `overview.get`, `notifications.list`, `sessions.snapshot`,
   `automations.runs` and `approvals.list`.
-- **Network (`[lead] network = "isolated"`, the default):** the Lead runs in
-  its own network namespace through `pasta` (from the passt package). It has
-  outbound internet, so the model API and remote MCP servers work. Host
-  loopback services are out of reach, and so are abstract unix sockets,
-  including the X11 display socket, because they belong to the host's
-  namespace. Only the Lead listener port is forwarded, at the same
-  `127.0.0.1:<port>`, so the Lead still reaches the daemon with its own scoped
-  token. A generated `resolv.conf` replaces `/etc/resolv.conf` inside the
-  sandbox and names pasta's DNS forwarder (`169.254.1.1`), which relays to
-  your host resolver. Your host's LAN address stays reachable.
+- **Network (`[lead] network = "isolated"`, the default):** bwrap gives the
+  Lead its own network namespace. Outbound HTTP and HTTPS go through a host
+  proxy that resolves names on the host and refuses a destination when any
+  resolved address is loopback, unspecified, link-local, RFC1918, carrier-grade
+  NAT or IPv6 unique-local. It connects to one of the checked addresses, so a
+  second DNS lookup cannot change the destination.
+  Host loopback services and abstract unix sockets, including X11, are not
+  reachable. A scoped control bridge connects the Lead's loopback control
+  address to the daemon listener. DNS resolution happens on the host.
+- On macOS, Seatbelt allows the Lead to reach only the host proxy port and the
+  daemon's Lead control listener. The proxy is bound to loopback for the Lead
+  tab's lifetime and applies the same public-address checks as Linux. Another
+  local process can connect to that proxy while it is open; it receives only
+  the same public-only egress available to that process already.
+- Seatbelt uses `(allow default)` to support agent harnesses and macOS system
+  services. The Lead can therefore access the logged-in user's keychain. This
+  is an owner decision for the macOS implementation.
 - **Network (`[lead] network = "host"`):** this legacy value is refused. It
   would let the Lead reach every loopback service and abstract unix socket,
-  including an X11 display. Set `network = "isolated"` and install `pasta`.
+  including an X11 display. Set `network = "isolated"`.
 
 The daemon's unix socket, which grants admin to any process of your user, is
 out of reach in the admitted isolated sandbox.
 
 thegn refuses to open the Lead when:
 
-- bwrap is missing. The error is "the Lead needs bwrap (Linux); not available
-  here". It never falls back to a host shell.
-- The network is `isolated` and pasta is missing. The error is "the Lead's
-  isolated network needs pasta (passt); install it before launching the Lead".
-  It never falls back to the host network on its own.
+- Linux bwrap or macOS `/usr/bin/sandbox-exec` is missing. The error names the
+  required platform sandbox. It never falls back to a host shell.
 - The network is `host`. The Lead refuses to launch because that setting
   exposes host loopback services and abstract unix sockets.
 - `[lead] notes_dir` or an agent state dir is inside a registered repo or

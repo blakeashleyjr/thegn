@@ -23,3 +23,8 @@ host that is unreachable MUST produce a warning without preventing removal.
 
 - **WHEN** the remote session reaper runs after the worktree's session is gone
 - **THEN** it succeeds without changing unrelated sessions
+
+#### Scenario: Tear down an SSH environment
+
+- **WHEN** `env down` pulls back and removes an SSH worktree
+- **THEN** it attempts to reap that worktree's dtach/mosh masters and sockets before removing its remote directory

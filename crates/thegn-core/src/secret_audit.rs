@@ -99,7 +99,7 @@ mod tests {
     use super::*;
     use crate::secretref::BareAs;
 
-    const SENTINEL: &str = "SENTINEL_sk-live-0xC0FFEE_leak";
+    const SENTINEL: &str = "FAKE_TOKEN_SENTINEL_0xC0FFEE";
 
     #[test]
     fn outcome_strings_and_ok() {

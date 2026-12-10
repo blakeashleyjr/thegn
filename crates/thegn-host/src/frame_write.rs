@@ -199,6 +199,223 @@ pub(crate) fn is_transient_io(io: &std::io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::emulator::{AlacrittyEmulator, PaneEmulator};
+    use crate::render_plan::{Damage, Overlays, RenderPlan};
+    use std::sync::{Arc, Mutex};
+    use termwiz::surface::{Position, Surface};
+
+    struct Replay {
+        model: crate::chrome::FrameModel,
+        overlay: Option<crate::detail::DetailOverlay>,
+        cols: usize,
+        rows: usize,
+    }
+
+    fn render_model(
+        replay: &Replay,
+        pane: &AlacrittyEmulator,
+        cols: usize,
+        rows: usize,
+    ) -> Surface {
+        let sidebar_cols = if replay.model.sidebar_rail {
+            crate::layout::RAIL_COLS
+        } else {
+            crate::layout::SIDEBAR_COLS
+        };
+        let layout = crate::layout::compute_full(
+            cols,
+            rows,
+            true,
+            false,
+            false,
+            crate::layout::PanelWidth::Normal,
+            sidebar_cols,
+            false,
+            0.0,
+            0,
+            false,
+        );
+        let mut surface = Surface::new(cols, rows);
+        crate::chrome::clear_frame(&mut surface);
+        let tree = crate::center::CenterTree::single(1);
+        let panel_ui = crate::panel::PanelUi::default();
+        crate::chrome::render_tab(
+            &mut surface,
+            &layout,
+            &tree,
+            1,
+            &replay.model,
+            &panel_ui,
+            |id| (id == 1).then_some(pane as &dyn PaneEmulator),
+            &|_| "shell".to_string(),
+            &|_| None,
+        );
+        if let Some(overlay) = &replay.overlay {
+            overlay.render(&mut surface, crate::compositor::Rect::full(cols, rows));
+        }
+        surface
+    }
+
+    fn submit(
+        writer: &crate::frame_writer::FrameWriter,
+        wire: &mut crate::wire::WireRenderer,
+        changes: &[Change],
+    ) {
+        let mut encoded = String::new();
+        wire.render(changes, &mut encoded);
+        assert!(writer.submit_frame(encoded.into_bytes(), None));
+    }
+
+    fn blank_row(surface: &mut Surface, row: usize, cols: usize) {
+        surface.add_change(Change::CursorPosition {
+            x: Position::Absolute(0),
+            y: Position::Absolute(row),
+        });
+        let mut attrs = termwiz::cell::CellAttributes::default();
+        attrs.set_background(crate::chrome::col(crate::chrome::S::Bg0));
+        surface.add_change(Change::AllAttributes(attrs));
+        surface.add_change(Change::Text(" ".repeat(cols)));
+    }
+
+    fn assert_incremental_matches_full(
+        mut replay: Replay,
+        next_size: (usize, usize),
+        damage: Damage,
+        transition: impl FnOnce(&mut Replay),
+    ) {
+        let (cols_a, rows_a) = (replay.cols, replay.rows);
+        let (cols_b, rows_b) = next_size;
+        let mut pane = AlacrittyEmulator::new(rows_a as u16, cols_a as u16, 0);
+        if (cols_a, rows_a) == next_size {
+            pane.advance(b"frame A pane content");
+        }
+        let mut frame_a = render_model(&replay, &pane, cols_a, rows_a);
+        if (cols_a, rows_a) != next_size {
+            // The old terminal leaves its cursor on row 6 after this write.
+            // Alacritty scrolls it to row 4 when the physical screen shrinks.
+            blank_row(&mut frame_a, 4, cols_a);
+            frame_a.add_change(Change::CursorPosition {
+                x: Position::Absolute(0),
+                y: Position::Absolute(6),
+            });
+            frame_a.add_change(Change::Text("bottom".to_string()));
+        }
+        let mut front = Surface::new(cols_a, rows_a);
+        let initial_clear = Change::ClearScreen(crate::chrome::col(crate::chrome::S::Bg0));
+        let seq = front.add_change(initial_clear.clone());
+        front.flush_changes_older_than(seq);
+        let first_diff = front.diff_screens(&frame_a);
+        front.add_changes(first_diff.clone());
+        let mut first = vec![initial_clear];
+        first.extend(first_diff);
+
+        let incremental = Arc::new(Mutex::new(AlacrittyEmulator::new(
+            rows_a as u16,
+            cols_a as u16,
+            0,
+        )));
+        let mut wire = crate::wire::WireRenderer::new();
+        let writer = crate::frame_writer::FrameWriter::spawn_with(true, true, |_| {}, {
+            let incremental = Arc::clone(&incremental);
+            move |bytes| {
+                incremental.lock().unwrap().advance(bytes);
+                Ok(())
+            }
+        });
+        submit(&writer, &mut wire, &first);
+
+        transition(&mut replay);
+        replay.cols = cols_b;
+        replay.rows = rows_b;
+        if (cols_a, rows_a) != (cols_b, rows_b) {
+            pane.resize(rows_b as u16, cols_b as u16);
+            incremental
+                .lock()
+                .unwrap()
+                .resize(rows_b as u16, cols_b as u16);
+        }
+        let mut frame_b = render_model(&replay, &pane, cols_b, rows_b);
+        if (cols_a, rows_a) != (cols_b, rows_b) {
+            blank_row(&mut frame_b, 4, cols_b);
+        }
+        let overlays = Overlays {
+            layers: replay.overlay.is_some(),
+            ..Overlays::default()
+        };
+        let plan = crate::render_plan::plan(&damage, &overlays);
+        assert!(!matches!(plan, RenderPlan::Skip));
+
+        let resizing = (cols_a, rows_a) != (cols_b, rows_b);
+        let mut changes = Vec::new();
+        if resizing {
+            // Match the run-loop resize/full-repaint path: the terminal may
+            // reflow old cells, then the frame clear and a fresh baseline heal it.
+            front.resize(cols_b, rows_b);
+            assert!(
+                front
+                    .diff_region(0, 4, cols_b, 1, &frame_b, 0, 4)
+                    .is_empty(),
+                "the resized baseline does not notice row 4's scrolled stale cell"
+            );
+            front = Surface::new(cols_b, rows_b);
+            wire.invalidate();
+            let clear = Change::ClearScreen(crate::chrome::col(crate::chrome::S::Bg0));
+            let seq = front.add_change(clear.clone());
+            front.flush_changes_older_than(seq);
+            changes.push(clear);
+        }
+        if matches!(plan, RenderPlan::Incremental { sidebar: true, .. }) && !resizing {
+            if let Some(sidebar) = crate::layout::compute(cols_b, rows_b, true, false).sidebar {
+                let mut scratch = frame_a.clone();
+                crate::sidebar_view::draw_sidebar(&mut scratch, sidebar, &replay.model);
+                changes.extend(front.diff_region(
+                    sidebar.x,
+                    sidebar.y,
+                    sidebar.cols,
+                    sidebar.rows,
+                    &scratch,
+                    sidebar.x,
+                    sidebar.y,
+                ));
+            }
+        } else {
+            changes.extend(front.diff_screens(&frame_b));
+        }
+        submit(&writer, &mut wire, &changes);
+
+        let mut reference_surface = frame_b;
+        let full_changes = crate::compositor::full_repaint_changes(&mut reference_surface);
+        let reference = Arc::new(Mutex::new(AlacrittyEmulator::new(
+            rows_b as u16,
+            cols_b as u16,
+            0,
+        )));
+        let reference_writer = crate::frame_writer::FrameWriter::spawn_with(true, true, |_| {}, {
+            let reference = Arc::clone(&reference);
+            move |bytes| {
+                reference.lock().unwrap().advance(bytes);
+                Ok(())
+            }
+        });
+        let mut reference_wire = crate::wire::WireRenderer::new();
+        let mut reference_changes = vec![Change::ClearScreen(crate::chrome::col(
+            crate::chrome::S::Bg0,
+        ))];
+        reference_changes.extend(full_changes);
+        submit(&reference_writer, &mut reference_wire, &reference_changes);
+
+        let incremental = incremental.lock().unwrap();
+        let reference = reference.lock().unwrap();
+        for row in 0..rows_b as u16 {
+            for col in 0..cols_b as u16 {
+                assert_eq!(
+                    incremental.cell(row, col),
+                    reference.cell(row, col),
+                    "incremental screen differs from full render at ({col}, {row})"
+                );
+            }
+        }
+    }
 
     #[cfg(unix)] // raw-errno classification is unix-only
     #[test]
@@ -318,6 +535,103 @@ mod tests {
             .render(&[Change::Text("hello".into())], 80, 24)
             .unwrap();
         assert!(bytes.windows(5).any(|window| window == b"hello"));
+    }
+
+    #[test]
+    fn diff_flush_equals_full_render_after_tab_close() {
+        let model = crate::chrome::FrameModel {
+            tabs: vec!["alpha".into(), "beta".into()],
+            ..Default::default()
+        };
+        assert_incremental_matches_full(
+            Replay {
+                model,
+                overlay: None,
+                cols: 40,
+                rows: 12,
+            },
+            (40, 12),
+            Damage {
+                chrome: true,
+                ..Damage::default()
+            },
+            |replay| {
+                replay.model.tabs.pop();
+            },
+        );
+    }
+
+    #[test]
+    fn diff_flush_equals_full_render_after_overlay_dismiss() {
+        let model = crate::chrome::FrameModel {
+            tabs: vec!["alpha".into()],
+            ..Default::default()
+        };
+        assert_incremental_matches_full(
+            Replay {
+                model,
+                overlay: Some(crate::detail::usage_loading(80, 8)),
+                cols: 80,
+                rows: 24,
+            },
+            (80, 24),
+            Damage {
+                chrome: true,
+                ..Damage::default()
+            },
+            |replay| {
+                replay.overlay = None;
+            },
+        );
+    }
+
+    #[test]
+    fn diff_flush_equals_full_render_after_resize() {
+        let model = crate::chrome::FrameModel {
+            tabs: vec!["alpha".into()],
+            ..Default::default()
+        };
+        assert_incremental_matches_full(
+            Replay {
+                model,
+                overlay: None,
+                cols: 24,
+                rows: 8,
+            },
+            (24, 5),
+            Damage {
+                full: true,
+                ..Damage::default()
+            },
+            |replay| {
+                replay.model.status = "resized".into();
+            },
+        );
+    }
+
+    #[test]
+    fn diff_flush_equals_full_render_after_sidebar_collapse() {
+        let model = crate::chrome::FrameModel {
+            sidebar_rail: false,
+            ..Default::default()
+        };
+        assert_incremental_matches_full(
+            Replay {
+                model,
+                overlay: None,
+                cols: 40,
+                rows: 12,
+            },
+            (40, 12),
+            Damage {
+                chrome: true,
+                ..Damage::default()
+            },
+            |replay| {
+                replay.model.sidebar_rail = true;
+                replay.model.sidebar_mode = crate::layout::SidebarMode::Rail;
+            },
+        );
     }
 
     #[test]

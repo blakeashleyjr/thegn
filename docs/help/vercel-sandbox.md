@@ -8,6 +8,8 @@ parent: sandboxing
 
 > **Stable since alpha.132.** Vercel Sandbox environments are opt-in and require
 > a Vercel access token plus team and project IDs. See [[release-channels]].
+> For the stable remote-offload overview and readiness checks, see
+> [[remote-offload]].
 
 An environment with `provider = "vercel"` runs a worktree in a Vercel Sandbox
 microVM. thegn drives it through Vercel's HTTP API and a hidden `thegn

@@ -127,23 +127,47 @@ pub(crate) fn check_bwrap(available: bool) -> Check {
     )
 }
 
-pub(crate) fn check_pasta(isolated: bool, available: bool) -> Check {
-    if !isolated {
-        return check(
-            "pasta",
-            Level::Fail,
-            "network = \"host\" is refused",
-            Some("set [lead] network = \"isolated\""),
-        );
+pub(crate) fn check_sandbox(available: Result<(), String>) -> Check {
+    check_sandbox_for(std::env::consts::OS, available)
+}
+
+fn check_sandbox_for(platform: &str, available: Result<(), String>) -> Check {
+    if platform == "linux" {
+        return check_bwrap(available.is_ok());
     }
-    pass_or(
-        "pasta",
-        available,
-        Level::Fail,
-        "pasta available (isolated network)",
-        "pasta is not available for the isolated network",
-        Some("install passt (required for the isolated Lead network)"),
-    )
+    let name = if platform == "macos" {
+        "sandbox-exec"
+    } else {
+        "platform sandbox"
+    };
+    match available {
+        Ok(()) => check("sandbox", Level::Ok, format!("{name} available"), None),
+        Err(reason) => check(
+            "sandbox",
+            Level::Fail,
+            reason,
+            Some(if platform == "linux" {
+                "install bubblewrap"
+            } else if platform == "macos" {
+                "macOS provides sandbox-exec"
+            } else {
+                "this platform is unsupported"
+            }),
+        ),
+    }
+}
+
+pub(crate) fn check_network(network: thegn_core::config_lead::LeadNetwork) -> Check {
+    if network == thegn_core::config_lead::LeadNetwork::Host {
+        check(
+            "network",
+            Level::Fail,
+            "[lead] network = \"host\" exposes host loopback services and is refused",
+            Some("set [lead] network = \"isolated\""),
+        )
+    } else {
+        check("network", Level::Ok, "Lead network is isolated", None)
+    }
 }
 
 pub(crate) struct DaemonFacts {
@@ -639,12 +663,8 @@ pub(crate) fn inspect(cfg: &Config) -> LeadReadiness {
         checks.push(check_account(
             lead.account.as_deref().filter(|a| !a.trim().is_empty()),
         ));
-        checks.push(check_bwrap(thegn_core::lead_sandbox::bwrap_available()));
-        let isolated = lead.network == thegn_core::config_lead::LeadNetwork::Isolated;
-        checks.push(check_pasta(
-            isolated,
-            thegn_core::lead_net::pasta_available(),
-        ));
+        checks.push(check_sandbox(crate::platform::lead_sandbox_available()));
+        checks.push(check_network(lead.network));
         let probe = if cfg.daemon.enabled {
             super::doctor::probe_daemon_channel(cfg)
         } else {
@@ -988,10 +1008,41 @@ mod tests {
     }
 
     #[test]
-    fn pasta_ok_miss_and_host() {
-        assert_eq!(lv(&check_pasta(true, true)), Level::Ok);
-        assert_eq!(lv(&check_pasta(true, false)), Level::Fail);
-        assert_eq!(lv(&check_pasta(false, false)), Level::Fail);
+    fn mac_sandbox_doctor_output_names_seatbelt() {
+        let check = check_sandbox_for(
+            "macos",
+            Err("the Lead needs /usr/bin/sandbox-exec (macOS); not available here".into()),
+        );
+        assert!(check.text.contains("sandbox-exec"));
+        assert!(!check.text.contains("bwrap") && !check.text.contains("pasta"));
+        assert!(
+            check
+                .fix
+                .as_ref()
+                .is_some_and(|fix| fix.contains("sandbox-exec"))
+        );
+        let text = lines(&LeadReadiness {
+            checks: vec![check],
+            unconfigured: false,
+        })
+        .join("\n");
+        assert!(
+            text.contains("sandbox-exec") && !text.contains("bwrap") && !text.contains("pasta")
+        );
+        let ready = check_sandbox_for("macos", Ok(()));
+        assert_eq!(ready.text, "sandbox-exec available");
+    }
+
+    #[test]
+    fn legacy_host_network_remains_a_readiness_failure() {
+        assert_eq!(
+            check_network(thegn_core::config_lead::LeadNetwork::Host).level,
+            Level::Fail
+        );
+        assert_eq!(
+            check_network(thegn_core::config_lead::LeadNetwork::Isolated).level,
+            Level::Ok
+        );
     }
 
     #[test]
@@ -1311,5 +1362,7 @@ mod tests {
         assert_eq!(c["level"], "fail");
         assert_eq!(c["fix"], "install bubblewrap");
         assert!(c["text"].is_string());
+        let output = lines(&r).join("\n");
+        assert!(!output.contains("pasta") && !output.contains("passt"));
     }
 }

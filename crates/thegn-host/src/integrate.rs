@@ -655,7 +655,7 @@ fn configured_conflict_drivers(
         "invalid git check-attr output"
     );
     let mut matches = BTreeMap::new();
-    for item in fields.chunks_exact(3) {
+    for item in fields.as_chunks::<3>().0 {
         let path = std::str::from_utf8(item[0])?.to_owned();
         let value = std::str::from_utf8(item[2])?;
         if refused.names.contains(value) || (value == "unspecified" && refused.default.is_some()) {
@@ -1228,7 +1228,7 @@ fn parse_raw_tree_changes(stdout: &[u8]) -> Option<Vec<RawTreeChange>> {
         return None;
     }
     let mut changes = Vec::with_capacity(fields.len() / 2);
-    for record in fields[..fields.len() - 1].chunks_exact(2) {
+    for record in fields[..fields.len() - 1].as_chunks::<2>().0 {
         let metadata = record[0];
         let path = record[1];
         if path.is_empty() || metadata.first() != Some(&b':') {
@@ -6850,13 +6850,8 @@ mod tests {
         repo.feature("b1", "a.txt", "a\n");
         let before = repo.out(&["rev-parse", "main"]);
 
-        let outcome = attempt_land(
-            &cfg(""),
-            &repo.dir,
-            "b1",
-            &GitLoc::Local(repo.dir.clone()),
-        )
-        .unwrap();
+        let outcome =
+            attempt_land(&cfg(""), &repo.dir, "b1", &GitLoc::Local(repo.dir.clone())).unwrap();
 
         assert!(matches!(
             outcome,
@@ -6963,7 +6958,13 @@ mod tests {
         .unwrap(); // land it
         // A second attempt sees b1's tip already an ancestor of main.
         assert!(matches!(
-            attempt_land(&cfg("true"), &repo.dir, "b1", &GitLoc::Local(repo.dir.clone())).unwrap(),
+            attempt_land(
+                &cfg("true"),
+                &repo.dir,
+                "b1",
+                &GitLoc::Local(repo.dir.clone())
+            )
+            .unwrap(),
             AttemptOutcome::UpToDate { .. }
         ));
     }

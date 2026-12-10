@@ -735,7 +735,8 @@ Ctrl-C cancels the job: Sprites stops the recipe's process tree, while Vercel
 honours a cancel only before dispatch, so an interrupted Vercel run waits for
 the recipe to end or reach its deadline. The receipt shows the completion, the
 source digest, the duration and an estimated cost from the runner's ledger, and
-the last 16 KiB of output (marked when earlier output was dropped). Exit codes:
+the last 16 KiB of output (marked when the stream ended early or earlier output
+was dropped). Exit codes:
 the recipe's own code, `130` cancelled, `124` deadline, `128 + n` killed by
 signal `n`, and `1` when no outcome was proven or the run was refused; an
 unproven run may have executed, so check the ledger before retrying, while

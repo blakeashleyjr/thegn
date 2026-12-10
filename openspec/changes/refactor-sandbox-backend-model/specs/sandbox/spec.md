@@ -95,6 +95,15 @@ attach SHALL be refused before provider sync or remote worktree transfer.
   configuration remains hidden, and the worktree is usable with repo-local Git
   configuration
 
+#### Scenario: Standard panes hide credentials and sibling repositories
+
+- **WHEN** a standard pane runs with canary files under `~/.ssh`, `~/.aws`,
+  `~/.config/gh`, `~/.gnupg`, `~/.keychain`, other thegn profile directories,
+  and a sibling repository, plus readable canaries in the active thegn and
+  Claude profiles
+- **THEN** those paths are invisible while the active profiles stay readable,
+  writes outside the worktree fail, and writes inside the worktree succeed
+
 #### Scenario: A backend that cannot hide HOME is refused
 
 - **WHEN** a sealed profile resolves to the host process, a Windows backend, `file_access = "all"`, or a mount covering `$HOME`
@@ -109,6 +118,8 @@ attach SHALL be refused before provider sync or remote worktree transfer.
 
 - **WHEN** a sealed backend enforces HOME isolation with deny rules and reports `HomeView::Denied`
 - **THEN** the backend satisfies the sealed-home requirement because host HOME contents are denied even though names remain visible
+
+This B23 qualification means enforced denial of host HOME contents satisfies the HOME condition even when host HOME names remain visible. All other sealed-launch refusal conditions above remain in force.
 
 ## ADDED Requirements
 

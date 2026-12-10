@@ -3549,7 +3549,7 @@ mod tests {
                 .all(|started| started.len() == MAX_INFLIGHT_ONE_SHOTS),
             "each pass must start exactly the cap; starts by pass: {passes:?}"
         );
-        for pair in passes.chunks_exact(2) {
+        for pair in passes.as_chunks::<2>().0 {
             let started: BTreeSet<_> = pair.iter().flatten().cloned().collect();
             let expected: BTreeSet<_> = (0..count).map(|index| format!("fair-{index}")).collect();
             assert_eq!(

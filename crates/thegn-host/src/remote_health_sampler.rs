@@ -262,10 +262,32 @@ pub(crate) fn visit(
     match sample_from(prober.probe(&target.env, &target.id)) {
         Err(reason) => {
             schedule.failed(&key, now_ms);
+            remote_health::global().record_error(&target.worktree, reason.clone(), now_ms);
             Visit::ProbeFailed(reason)
         }
         Ok(sample) => match record_sample(db, target, &sample, schedule.was_cold(&key), now_ms) {
             Ok(events) => {
+                let lifetime_left = lifetime_left_secs(
+                    target.created_ms,
+                    target.max_lifetime_secs,
+                    now_ms,
+                );
+                let warning = events
+                    .first()
+                    .map(|event| remote_health::warning(noun(&target.provider), event))
+                    .or_else(|| {
+                        lifetime_left.and_then(|left| {
+                            remote_health::lifetime_warning(noun(&target.provider), left)
+                        })
+                    });
+                let lifetime_left = lifetime_left.and_then(|left| u64::try_from(left).ok());
+                remote_health::global().record(
+                    &target.worktree,
+                    sample,
+                    now_ms,
+                    warning,
+                    lifetime_left,
+                );
                 schedule.sampled(&key, now_ms, cadence(attached));
                 Visit::Sampled(events)
             }
@@ -468,6 +490,16 @@ mod tests {
         ))
     }
 
+    fn sample(boot: &str, mem_cur: u64) -> HealthSample {
+        HealthSample {
+            boot_id: Some(boot.into()),
+            uptime_secs: Some(100),
+            cgroup_mem_max_bytes: Some(4_000_000_000),
+            cgroup_mem_current_bytes: Some(mem_cur),
+            ..HealthSample::default()
+        }
+    }
+
     fn target(state: &str) -> Target {
         Target {
             env: "sx".into(),
@@ -660,6 +692,103 @@ mod tests {
             panic!("expected a failure");
         };
         assert_eq!(reason, "the health probe exited 127");
+    }
+
+    #[test]
+    fn flapping_probe_keeps_last_sample_until_recovery() {
+        let db = Db::open_memory().unwrap();
+        let fake = Fake::new(vec![
+            Err(anyhow::anyhow!("timed out")),
+            probe("boot-a", 1_000),
+            Err(anyhow::anyhow!("connection reset")),
+            probe("boot-b", 2_000),
+        ]);
+        let mut schedule = Schedule::default();
+        let t = target("running");
+
+        assert!(matches!(
+            visit(&db, &fake, &mut schedule, &t, true, NOW),
+            Visit::ProbeFailed(_)
+        ));
+        assert_eq!(db.remote_health("sx/s1").unwrap(), None);
+
+        assert!(matches!(
+            visit(&db, &fake, &mut schedule, &t, true, NOW + 300_000),
+            Visit::Sampled(_)
+        ));
+        assert!(matches!(
+            visit(&db, &fake, &mut schedule, &t, true, NOW + 600_000),
+            Visit::ProbeFailed(_)
+        ));
+        let last_good = db.remote_health("sx/s1").unwrap().unwrap();
+        assert_eq!(last_good.sample, Some(sample("boot-a", 1_000)));
+        assert_eq!(last_good.prev_sample, None);
+
+        assert!(matches!(
+            visit(&db, &fake, &mut schedule, &t, true, NOW + 900_000),
+            Visit::Sampled(_)
+        ));
+        let recovered = db.remote_health("sx/s1").unwrap().unwrap();
+        assert_eq!(recovered.sample, Some(sample("boot-b", 2_000)));
+        assert_eq!(recovered.prev_sample, Some(sample("boot-a", 1_000)));
+        assert_eq!(*fake.calls.borrow(), 4);
+    }
+
+    #[test]
+    fn sampler_recovery_updates_sidebar_badge_input() {
+        let db = Db::open_memory().unwrap();
+        let fake = Fake::new(vec![
+            probe("boot-a", 3_800_000_000),
+            probe("boot-b", 100_000_000),
+            Err(anyhow::anyhow!("connection reset")),
+            probe("boot-b", 100_000_000),
+        ]);
+        let mut schedule = Schedule::default();
+        let mut t = target("running");
+        t.worktree = "/remote-health-sampler-recovery-test".into();
+        let cache = remote_health::global();
+        cache.remove(&t.worktree);
+
+        assert!(matches!(
+            visit(&db, &fake, &mut schedule, &t, true, NOW),
+            Visit::Sampled(_)
+        ));
+        assert!(matches!(
+            visit(&db, &fake, &mut schedule, &t, true, NOW + 300_000),
+            Visit::Sampled(_)
+        ));
+        assert_eq!(
+            cache.badge(&t.worktree),
+            Some((
+                remote_health::HealthLevel::Warn,
+                Some(
+                    "sprite restarted: likely out of memory (3.8 GB of 4.0 GB used before the restart)"
+                        .into()
+                )
+            ))
+        );
+
+        assert!(matches!(
+            visit(&db, &fake, &mut schedule, &t, true, NOW + 600_000),
+            Visit::ProbeFailed(_)
+        ));
+        assert_eq!(
+            cache.badge(&t.worktree),
+            Some((
+                remote_health::HealthLevel::Unknown,
+                Some("the health probe could not run: connection reset".into())
+            ))
+        );
+
+        assert!(matches!(
+            visit(&db, &fake, &mut schedule, &t, true, NOW + 900_000),
+            Visit::Sampled(_)
+        ));
+        assert_eq!(
+            cache.badge(&t.worktree),
+            Some((remote_health::HealthLevel::Ok, None))
+        );
+        cache.remove(&t.worktree);
     }
 
     #[test]

@@ -1127,7 +1127,7 @@ fn token_path_in(dir: &std::path::Path, name: &str) -> Result<PathBuf> {
     let mut hasher = Sha256::new();
     hasher.update(b"thegn-secret-account-v2\0");
     hasher.update(name.as_bytes());
-    let identity = format!("{:x}", hasher.finalize());
+    let identity = thegn_core::util::hex_lower(hasher.finalize());
     Ok(dir.join(format!("{safe}-{identity}.token")))
 }
 

@@ -271,6 +271,21 @@ mod tests {
     }
 
     #[test]
+    fn invalidated_panel_header_uses_the_new_header() {
+        let path = "/wt/panel-header-invalidation";
+        merge_header(path, Ok("old-branch".into()), Ok(None), Ok(None));
+        remove_worktree(path);
+
+        let cold = merge_header(path, Err(()), Err(()), Err(()));
+        assert_eq!(cold.branch, "—", "an invalidated entry must not survive a failed read");
+
+        merge_header(path, Ok("new-branch".into()), Ok(None), Ok(None));
+        let header = merge_header(path, Err(()), Err(()), Err(()));
+
+        assert_eq!(header.branch, "new-branch");
+    }
+
+    #[test]
     fn first_failure_with_no_prior_falls_back_to_dash() {
         let HeaderMerge {
             branch: b,

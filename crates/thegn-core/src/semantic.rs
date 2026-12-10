@@ -306,8 +306,8 @@ pub fn parse_entities(source: &str, lang: Lang) -> Vec<Entity> {
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(&g.query, tree.root_node(), bytes);
     while let Some(m) = matches.next() {
-        let def = m.captures.iter().find(|c| c.index == def_idx);
-        let name = m.captures.iter().find(|c| c.index == name_idx);
+        let def = m.captures().iter().find(|c| c.index == def_idx);
+        let name = m.captures().iter().find(|c| c.index == name_idx);
         let (Some(def), Some(name)) = (def, name) else {
             continue;
         };

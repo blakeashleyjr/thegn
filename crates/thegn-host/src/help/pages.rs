@@ -56,6 +56,7 @@ pub const SOURCES: &[&str] = &[
     include_str!("../../../../docs/help/sandbox-resources.md"),
     include_str!("../../../../docs/help/sandbox-network.md"),
     include_str!("../../../../docs/help/environments.md"),
+    include_str!("../../../../docs/help/remote-offload.md"),
     include_str!("../../../../docs/help/sandbox-profiles.md"),
     include_str!("../../../../docs/help/sandbox-security-model.md"),
     include_str!("../../../../docs/help/vercel-sandbox.md"),
@@ -193,6 +194,23 @@ mod tests {
             assert!(
                 security.contains(term) && plugin_security.contains(term),
                 "plugin and shared security pages should use the same {term} terminology"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_offload_page_is_registered_and_linked_from_related_help() {
+        let (reg, errors) = build_registry(&thegn_core::config::Config::default());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            reg.page("remote-offload").is_some(),
+            "the stable remote-offload page must be registered"
+        );
+        let backlinks = reg.backlinks("remote-offload");
+        for id in ["index", "environments", "vercel-sandbox", "troubleshooting"] {
+            assert!(
+                backlinks.iter().any(|backlink| backlink.as_str() == id),
+                "{id} must resolve to a backlink from the remote-offload page"
             );
         }
     }

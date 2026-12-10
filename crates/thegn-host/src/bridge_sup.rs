@@ -235,7 +235,7 @@ impl ResidentBridge {
 
 /// Bind the remote path to the digest of the exact local executable bytes.
 pub fn resident_bridge_for(data: &[u8]) -> ResidentBridge {
-    let sha256 = format!("{:x}", Sha256::digest(data));
+    let sha256 = thegn_core::util::hex_lower(Sha256::digest(data));
     ResidentBridge::from_digest(&sha256).expect("SHA-256 digest is lowercase hex")
 }
 
@@ -345,7 +345,7 @@ impl LocalBridgeReport {
             hasher.update(&buffer[..read]);
             bytes += read as u64;
         }
-        let digest = format!("{:x}", hasher.finalize());
+        let digest = thegn_core::util::hex_lower(hasher.finalize());
         Self::Present {
             path: path.to_path_buf(),
             bytes,

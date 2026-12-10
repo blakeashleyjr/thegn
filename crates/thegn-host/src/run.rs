@@ -6877,6 +6877,19 @@ fn apply_layout_to_active_tab(
     Some(focus)
 }
 
+/// Add and focus the tab used by a saved preset, then keep the masthead model
+/// in sync with the live session before the next frame is drawn.
+fn add_preset_tab(
+    session: &mut crate::session::Session,
+    model: &mut crate::chrome::FrameModel,
+    sb: &mut SidebarState,
+) {
+    if let Some(active) = session.active_group_mut() {
+        active.add_tab();
+    }
+    refresh_tab_model(model, session, sb);
+}
+
 /// Dispatch a preset launch into the active worktree. Saved layouts are read
 /// on the DB writer and applied by the pending DB drain; command launches
 /// resolve off the loop and are delivered to the `launch_rx` drain.
@@ -8302,6 +8315,10 @@ async fn event_loop<T: Terminal>(
     // grid selection). Drags highlight within ONE pane only and auto-copy
     // (OSC 52) on release, zellij-style.
     let mut mouse_left_down = false;
+    // A selection press may temporarily pin a pane one row above its live
+    // tail. Remember whether the user already had a scrolled view so a bare
+    // click can undo only the pin introduced by that press.
+    let mut mouse_selection_start_offset: Option<usize> = None;
     let mut tab_hover = crate::chrome::TabHoverState::default();
     let mut panel_drill_drag: Option<usize> = None;
     // Panel-separator drag: press on the separator BAND (the separator column
@@ -10161,9 +10178,13 @@ async fn event_loop<T: Terminal>(
         }
         // OOB capacity releases pulse the existing terminal waker; retrying
         // here keeps this path independent of cell composition and timers.
-        pending_preview_oob
-            .retry(|bytes| writer.try_submit_oob(crate::frame_writer::OobKind::Graphics, bytes));
-        let corner_visible = corner.is_some()
+        if cols >= crate::layout::MIN_TERMINAL_COLS && rows >= crate::layout::MIN_TERMINAL_ROWS {
+            pending_preview_oob
+                .retry(|bytes| writer.try_submit_oob(crate::frame_writer::OobKind::Graphics, bytes));
+        }
+        let corner_visible = cols >= crate::layout::MIN_TERMINAL_COLS
+            && rows >= crate::layout::MIN_TERMINAL_ROWS
+            && corner.is_some()
             && corner_kitty
             && !corner_occluded
             && !crate::preview_retry::corner_occluded(
@@ -10305,6 +10326,10 @@ async fn event_loop<T: Terminal>(
         // switch was invisible here and the env chips stayed stale.
         let current_key = crate::hydrate::active_slice_key(&session);
         if last_active_worktree.as_deref() != Some(current_key.as_path()) {
+            if crate::chrome::cancel_tab_lift_on_transition(&mut tab_lift, &mut model.status) {
+                tab_lift_discard_until_release = mouse_left_down;
+                dirty = true;
+            }
             // On-loop CPU of the whole worktree-change block (bridge connect,
             // test-cache sync, cache fill, prefetch fan-out, watcher retarget):
             // `Subsys::Switch` only times `refresh_tab_model`, so without this
@@ -12005,9 +12030,7 @@ async fn event_loop<T: Terminal>(
                             dirty = true;
                         }
                         run_pending_db::PresetDrainPlan::Apply(spec) => {
-                            if let Some(active) = session.active_group_mut() {
-                                active.add_tab();
-                            }
+                            add_preset_tab(&mut session, &mut model, &mut sb);
                             let outcome = run_pending_db::plan_preset_apply(
                                 apply_layout_to_active_tab(
                                     &spec,
@@ -17747,7 +17770,13 @@ async fn event_loop<T: Terminal>(
             // A wheel scroll whose fast path was refused is plain chrome damage.
             let mut damage = damage;
             crate::render_plan::fold_refused_wheel(&mut damage, scroll_dirty, scroll_fast);
-            let frame_plan = crate::render_plan::plan(&damage, &overlays);
+            let too_small = cols < crate::layout::MIN_TERMINAL_COLS
+                || rows < crate::layout::MIN_TERMINAL_ROWS;
+            let frame_plan = if too_small {
+                crate::render_plan::RenderPlan::Full
+            } else {
+                crate::render_plan::plan(&damage, &overlays)
+            };
             // Caret bookkeeping is per FULL frame only: the incremental paths
             // deliberately skip the overlay stack, so they must inherit the last
             // full frame's covers and claim rather than clear them and lose the
@@ -17805,7 +17834,9 @@ async fn event_loop<T: Terminal>(
                     })
                     .unwrap_or_default()
             };
-            if fast_select && !clear_on_next_frame {
+            if render_minimum_size_frame(&mut scratch, cols, rows) {
+                pane_diff_rects.clear();
+            } else if fast_select && !clear_on_next_frame {
                 if let Some((sp, sel)) = mouse_sel.as_ref() {
                     let frames = tree.layout_framed(chrome.center);
                     let target = if let Some(d) = drawer
@@ -18139,130 +18170,132 @@ async fn event_loop<T: Terminal>(
                     );
                 }
             } // end full-compose else (fast_select reuses the prior scratch)
-            let screen = Rect {
-                x: 0,
-                y: 0,
-                cols,
-                rows,
-            };
-            if let Some(pal) = &palette {
-                pal.render(&mut scratch, screen);
-            }
-            if let Some(sr) = &search_replace {
-                sr.render(&mut scratch, screen);
-            }
-            // Replay overlay paints the scratch grid over the center, below the
-            // search overlay/menus.
-            if let Some(ref ov) = replay
-                && let Some(rec) = panes.table.get(&ov.pane_id()).and_then(|p| p.recording())
-            {
-                ov.render(&mut scratch, chrome.center, rec);
-            }
-            // Search overlay is composited above the center, below menus.
-            if let Some(ref ov) = search {
-                let rect = search_overlay_rect(chrome.center);
-                ov.render(&mut scratch, rect);
-            }
-            if let Some(m) = &active_menu {
-                m.render(&mut scratch, screen);
-            }
-            if let Some(m) = &rollback {
-                let preview = m.preview_for(&panel_ui.hunks);
-                m.render(&mut scratch, screen, &preview);
-            }
-            if let Some((inp, _)) = &git_input {
-                inp.render(&mut scratch, screen);
-            }
-            if let Some((inp, _)) = &host_input {
-                inp.render(&mut scratch, screen);
-            }
-            if let Some(w) = &wizard_ui {
-                w.render(&mut scratch, screen);
-            }
-            if let Some(w) = &terminal_wizard_ui {
-                w.render(&mut scratch, screen);
-            }
-            if let Some(w) = &env_wizard_ui {
-                w.render(&mut scratch, screen);
-            }
-            onboarding.render(&mut scratch, screen);
-            if let Some(p) = &workspace_picker {
-                p.render(&mut scratch, screen);
-            }
-            // Worktree-creation progress renders as the new tab's loading splash.
-            // The hover preview floats above the panel, below modal input.
-            if let Some(hp) = &hover_popup {
-                hp.render(&mut scratch, screen);
-            }
-            // A bar-item detail popup/modal sits above the rest of the chrome
-            // overlays but below which-key/toasts (which stay topmost).
-            if let Some(d) = &bar_detail {
-                d.render(&mut scratch, screen);
-            }
-            // The system monitor is a modal at the same layer — drawn after the
-            // popup it may have been opened from, so an expanding popup never
-            // shows through.
-            if let Some(m) = &monitor {
-                m.render(&mut scratch, screen);
-            }
-            // The pipeline board is a modal at the same layer, drawn after the
-            // monitor so the two can never half-overlap.
-            if let Some(b) = &board {
-                b.render(&mut scratch, screen);
-            }
-            // The full-screen PR view sits at the same modal layer.
-            if let Some(v) = &pr_view {
-                v.render(&mut scratch, screen);
-            }
-            // The in-app diff viewer shares that modal layer.
-            if let Some(v) = &diff_view {
-                v.render(&mut scratch, screen);
-            }
-            if let Some(builder) = &theme_builder {
-                crate::handlers::theme_builder::render(builder, &mut scratch, screen, &chrome);
-            }
-            if let Some(h) = help_overlay.as_mut() {
-                h.render(&mut scratch, screen);
-            }
-            if !which_key.is_empty() {
-                crate::keyhint::render_which_key(
-                    &mut scratch,
-                    screen,
-                    &crate::keyhint::WhichKeyView {
-                        prefix: &which_key_prefix,
-                        rows: &which_key,
-                        filter: which_key_filter.as_ref(),
-                    },
-                );
-            }
-            // Toasts float above everything else — last in, top of the stack.
-            toasts.render(&mut scratch, screen);
-            // Predictive local echo: paint the focused pane's not-yet-confirmed
-            // keystrokes (dim, at its cursor) onto `scratch` just before the diff,
-            // so they appear instantly on a high-latency link and clear naturally
-            // when the server's authoritative output lands (which retires them).
-            // The focused pane is dirtied by the keystroke hook, so its rect is in
-            // the bounded diff and the overlay cells flush this frame.
-            if focus.center()
-                && let Some(p) = panes.table.get(&focused)
-            {
-                let pred = p.predicted();
-                if !pred.is_empty()
-                    && let Some((_, _, prect)) = tree
-                        .layout_framed(chrome.center)
-                        .into_iter()
-                        .find(|(id, _, _)| *id == focused)
+            if !too_small {
+                let screen = Rect {
+                    x: 0,
+                    y: 0,
+                    cols,
+                    rows,
+                };
+                if let Some(pal) = &palette {
+                    pal.render(&mut scratch, screen);
+                }
+                if let Some(sr) = &search_replace {
+                    sr.render(&mut scratch, screen);
+                }
+                // Replay overlay paints the scratch grid over the center, below the
+                // search overlay/menus.
+                if let Some(ref ov) = replay
+                    && let Some(rec) = panes.table.get(&ov.pane_id()).and_then(|p| p.recording())
                 {
-                    // The snapshot cursor, not the live one: the overlay must
-                    // sit on the grid this frame composed (see below).
-                    let (cur_row, cur_col) = p.emulator().snapshot_cursor();
-                    crate::compositor::overlay_predicted(
+                    ov.render(&mut scratch, chrome.center, rec);
+                }
+                // Search overlay is composited above the center, below menus.
+                if let Some(ref ov) = search {
+                    let rect = search_overlay_rect(chrome.center);
+                    ov.render(&mut scratch, rect);
+                }
+                if let Some(m) = &active_menu {
+                    m.render(&mut scratch, screen);
+                }
+                if let Some(m) = &rollback {
+                    let preview = m.preview_for(&panel_ui.hunks);
+                    m.render(&mut scratch, screen, &preview);
+                }
+                if let Some((inp, _)) = &git_input {
+                    inp.render(&mut scratch, screen);
+                }
+                if let Some((inp, _)) = &host_input {
+                    inp.render(&mut scratch, screen);
+                }
+                if let Some(w) = &wizard_ui {
+                    w.render(&mut scratch, screen);
+                }
+                if let Some(w) = &terminal_wizard_ui {
+                    w.render(&mut scratch, screen);
+                }
+                if let Some(w) = &env_wizard_ui {
+                    w.render(&mut scratch, screen);
+                }
+                onboarding.render(&mut scratch, screen);
+                if let Some(p) = &workspace_picker {
+                    p.render(&mut scratch, screen);
+                }
+                // Worktree-creation progress renders as the new tab's loading splash.
+                // The hover preview floats above the panel, below modal input.
+                if let Some(hp) = &hover_popup {
+                    hp.render(&mut scratch, screen);
+                }
+                // A bar-item detail popup/modal sits above the rest of the chrome
+                // overlays but below which-key/toasts (which stay topmost).
+                if let Some(d) = &bar_detail {
+                    d.render(&mut scratch, screen);
+                }
+                // The system monitor is a modal at the same layer — drawn after the
+                // popup it may have been opened from, so an expanding popup never
+                // shows through.
+                if let Some(m) = &monitor {
+                    m.render(&mut scratch, screen);
+                }
+                // The pipeline board is a modal at the same layer, drawn after the
+                // monitor so the two can never half-overlap.
+                if let Some(b) = &board {
+                    b.render(&mut scratch, screen);
+                }
+                // The full-screen PR view sits at the same modal layer.
+                if let Some(v) = &pr_view {
+                    v.render(&mut scratch, screen);
+                }
+                // The in-app diff viewer shares that modal layer.
+                if let Some(v) = &diff_view {
+                    v.render(&mut scratch, screen);
+                }
+                if let Some(builder) = &theme_builder {
+                    crate::handlers::theme_builder::render(builder, &mut scratch, screen, &chrome);
+                }
+                if let Some(h) = help_overlay.as_mut() {
+                    h.render(&mut scratch, screen);
+                }
+                if !which_key.is_empty() {
+                    crate::keyhint::render_which_key(
                         &mut scratch,
-                        prect,
-                        cur_row,
-                        cur_col,
-                        pred,
+                        screen,
+                        &crate::keyhint::WhichKeyView {
+                            prefix: &which_key_prefix,
+                            rows: &which_key,
+                            filter: which_key_filter.as_ref(),
+                        },
                     );
+                }
+                // Toasts float above everything else — last in, top of the stack.
+                toasts.render(&mut scratch, screen);
+                // Predictive local echo: paint the focused pane's not-yet-confirmed
+                // keystrokes (dim, at its cursor) onto `scratch` just before the diff,
+                // so they appear instantly on a high-latency link and clear naturally
+                // when the server's authoritative output lands (which retires them).
+                // The focused pane is dirtied by the keystroke hook, so its rect is in
+                // the bounded diff and the overlay cells flush this frame.
+                if focus.center()
+                    && let Some(p) = panes.table.get(&focused)
+                {
+                    let pred = p.predicted();
+                    if !pred.is_empty()
+                        && let Some((_, _, prect)) = tree
+                            .layout_framed(chrome.center)
+                            .into_iter()
+                            .find(|(id, _, _)| *id == focused)
+                    {
+                        // The snapshot cursor, not the live one: the overlay must
+                        // sit on the grid this frame composed (see below).
+                        let (cur_row, cur_col) = p.emulator().snapshot_cursor();
+                        crate::compositor::overlay_predicted(
+                            &mut scratch,
+                            prect,
+                            cur_row,
+                            cur_col,
+                            pred,
+                        );
+                    }
                 }
             }
             // Flush path: diff `scratch` against our own `front` buffer and
@@ -18357,7 +18390,9 @@ async fn event_loop<T: Terminal>(
             // gets it is decided below by `caret::resolve_frame`, against what
             // this frame actually painted — not against a list of modals, which
             // is what drifted and let the caret blink on top of the help box.
-            let (pane_caret, pane_cursor_shape) = if app_tile_active {
+            let (pane_caret, pane_cursor_shape) = if too_small {
+                (None, termwiz::surface::CursorShape::Default)
+            } else if app_tile_active {
                 let top = chrome.divider.y + chrome.divider.rows;
                 (
                     app_host.active_cursor_in_band(top, cols, chrome.statusbar.y),
@@ -18504,12 +18539,13 @@ async fn event_loop<T: Terminal>(
             // blank the video on occlusion, retaining only the latest complete
             // child update for replay after the overlay clears.
             if corner.is_some() && corner_kitty {
-                let occluded_now = crate::preview_retry::corner_occluded(
-                    !crate::caret::no_popup_covers(),
-                    app_tile_active,
-                    mouse_sel.is_some(),
-                    replay.is_some(),
-                );
+                let occluded_now = too_small
+                    || crate::preview_retry::corner_occluded(
+                        !crate::caret::no_popup_covers(),
+                        app_tile_active,
+                        mouse_sel.is_some(),
+                        replay.is_some(),
+                    );
                 if occluded_now && !corner_occluded {
                     pending_corner_oob.occlude();
                 }
@@ -18549,7 +18585,7 @@ async fn event_loop<T: Terminal>(
                         .panel
                         .map(|r| crate::chrome::panel_body_rect(&model, r)),
                     open_preview,
-                    overlays.any(),
+                    overlays.any() || too_small,
                     corner_kitty,
                 );
                 pending_preview_oob.offer(blob, |bytes| {
@@ -18637,6 +18673,11 @@ async fn event_loop<T: Terminal>(
             toasts.next_expiry(),
             std::time::Instant::now(),
         );
+        let timeout = crate::idle_poll::fold_deadline(
+            timeout,
+            tab_lift.and_then(crate::chrome::tab_lift_deadline),
+            std::time::Instant::now(),
+        );
         let mut polled = match pending_input.pop_front() {
             Some(ev) => Ok(Some(ev)),
             None => {
@@ -18657,6 +18698,15 @@ async fn event_loop<T: Terminal>(
         };
         let residue_expired =
             residue_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline);
+        if crate::chrome::expire_tab_lift(
+            &mut tab_lift,
+            &mut tab_lift_discard_until_release,
+            &mut mouse_left_down,
+            &mut model.status,
+            std::time::Instant::now(),
+        ) {
+            dirty = true;
+        }
         if residue_expired {
             residue_deadline = None;
             if residue.has_pending_introducer()
@@ -18920,7 +18970,21 @@ async fn event_loop<T: Terminal>(
                     && !m.mouse_buttons.contains(MouseButtons::HORZ_WHEEL)
                 {
                     if left {
+                        if crate::chrome::tab_lift_is_stale(lift, std::time::Instant::now()) {
+                            tab_lift = None;
+                            tab_lift_discard_until_release = true;
+                            mouse_left_down = true;
+                            crate::chrome::clear_tab_drag_hint(&mut model.status);
+                            dirty = true;
+                            continue;
+                        }
                         lift.moved |= (mx, my) != (lift.press_x, lift.press_y);
+                        crate::chrome::record_tab_lift_motion(
+                            &mut lift,
+                            mx,
+                            my,
+                            std::time::Instant::now(),
+                        );
                         lift.insertion = if chrome.center_tabs.contains(mx, my) {
                             crate::chrome::center_tab_insertion_index(
                                 &model,
@@ -18935,7 +18999,7 @@ async fn event_loop<T: Terminal>(
                             model.status = "release to move tab · Esc cancels".into();
                         }
                         dirty = true;
-                    } else {
+                    } else if crate::chrome::is_tab_lift_release_report(&m.mouse_buttons) {
                         tab_lift = None;
                         let moved = lift.moved || (mx, my) != (lift.press_x, lift.press_y);
                         lift.moved = moved;
@@ -18946,6 +19010,7 @@ async fn event_loop<T: Terminal>(
                             lift,
                             mx,
                             my,
+                            mouse_left_down,
                         );
                         match result {
                             crate::chrome::TabLiftRelease::Clicked(_) => {
@@ -18971,6 +19036,10 @@ async fn event_loop<T: Terminal>(
                         mouse_left_down = false;
                         crate::chrome::clear_tab_drag_hint(&mut model.status);
                         dirty = true;
+                    } else {
+                        // Bare motion and other-button reports are not the
+                        // release for this left-button gesture.
+                        tab_lift = Some(lift);
                     }
                     continue;
                 }
@@ -19645,6 +19714,7 @@ async fn event_loop<T: Terminal>(
                         need_relayout = true;
                     }
                     mouse_sel = None;
+                    mouse_selection_start_offset = None;
                     search_walk = None;
                     if let Some((id, content)) = hit_pane {
                         // Interacting with the terminal clears selections
@@ -19657,6 +19727,23 @@ async fn event_loop<T: Terminal>(
                         if let Some(tab) = session.active_tab_mut() {
                             let op = crate::session::SessionOp::FocusPane { pane: id };
                             let _ = tab.apply_op(&op);
+                        }
+                        // Pin the normal-screen viewport before recording the
+                        // selection anchor. Alacritty keeps a non-bottom display
+                        // offset stable as new output arrives, so one row is
+                        // enough to stop the live tail from moving under a drag.
+                        // The alternate screen has no scrollback to pin.
+                        let start_offset = panes
+                            .table
+                            .get(&id)
+                            .map(|pane| pane.emulator().scrollback())
+                            .unwrap_or(0);
+                        mouse_selection_start_offset = Some(start_offset);
+                        if start_offset == 0
+                            && let Some(pane) = panes.table.get_mut(&id)
+                            && !pane.emulator().alt_screen()
+                        {
+                            pane.scroll_up(1);
                         }
                         // Anchor in absolute grid lines (screen row - viewport
                         // offset) so the selection stays glued to its content as
@@ -19926,12 +20013,13 @@ async fn event_loop<T: Terminal>(
                         }
                         // Arm a tab lift without switching: chip widths stay
                         // fixed until release confirms a click or drag.
-                        if let Some(lift) = crate::chrome::begin_tab_lift(
+                        if let Some(lift) = crate::chrome::begin_tab_lift_from_mouse_report(
                             &session,
                             &model,
                             chrome.center_tabs,
                             mx,
                             my,
+                            &m.mouse_buttons,
                         ) {
                             tab_lift = Some(lift);
                             focus.zone = crate::focus::Zone::Center;
@@ -20582,47 +20670,57 @@ async fn event_loop<T: Terminal>(
                     }
                     // Release: auto-copy a non-empty selection (zellij-style).
                     mouse_selecting = false;
-                    match mouse_sel.as_ref() {
-                        Some((_, sel)) if sel.anchor == sel.cursor => {
-                            mouse_sel = None; // a plain click — nothing to copy
+                    // Copy the pane ID out of the borrowed selection before
+                    // clearing it; the click path then mutates `mouse_sel`.
+                    let click_pane = mouse_sel
+                        .as_ref()
+                        .and_then(|(id, sel)| (sel.anchor == sel.cursor).then_some(*id));
+                    if let Some(id) = click_pane {
+                        mouse_sel = None; // a plain click — nothing to copy
+                        // A click must not leave the one-row drag pin in
+                        // place. Preserve a viewport that was already
+                        // scrolled before the press.
+                        if mouse_selection_start_offset == Some(0)
+                            && let Some(pane) = panes.table.get_mut(&id)
+                        {
+                            pane.scroll_reset();
                         }
-                        Some((id, sel)) => {
-                            if let Some(p) = panes.table.get(id) {
-                                let text = crate::copymode::extract(p.emulator(), sel);
-                                if !text.trim().is_empty() {
-                                    // OSC52 reaches the outer terminal (and over
-                                    // SSH); the native tool hits the local
-                                    // clipboard directly for terminals that
-                                    // ignore OSC52. Belt and braces.
-                                    pending_clipboard_oob
-                                        .offer(crate::copymode::osc52(&text), |bytes| {
-                                            writer.try_submit_host_clipboard(bytes)
-                                        });
-                                    let copy_result = crate::clipboard::copy(&text);
-                                    // Also land in the default register (persisted),
-                                    // so `PasteRegister "` recalls it across restarts.
-                                    store_yank(
-                                        &mut registers,
-                                        thegn_core::registers::DEFAULT,
-                                        text.clone(),
-                                        keymap.config().clipboard.persist_registers,
-                                    );
-                                    match copy_result {
-                                        Ok(()) => toasts.info(
-                                            "Copying text to clipboard…",
-                                            std::time::Instant::now(),
-                                        ),
-                                        Err(error) => toasts.info_ttl(
-                                            format!("Clipboard copy failed: {error}"),
-                                            std::time::Instant::now(),
-                                            std::time::Duration::from_secs(5),
-                                        ),
-                                    }
-                                }
+                    } else if let Some((id, sel)) = mouse_sel.as_ref()
+                        && let Some(p) = panes.table.get(id)
+                    {
+                        let text = crate::copymode::extract(p.emulator(), sel);
+                        if !text.trim().is_empty() {
+                            // OSC52 reaches the outer terminal (and over
+                            // SSH); the native tool hits the local
+                            // clipboard directly for terminals that
+                            // ignore OSC52. Belt and braces.
+                            pending_clipboard_oob
+                                .offer(crate::copymode::osc52(&text), |bytes| {
+                                    writer.try_submit_host_clipboard(bytes)
+                                });
+                            let copy_result = crate::clipboard::copy(&text);
+                            // Also land in the default register (persisted),
+                            // so `PasteRegister "` recalls it across restarts.
+                            store_yank(
+                                &mut registers,
+                                thegn_core::registers::DEFAULT,
+                                text.clone(),
+                                keymap.config().clipboard.persist_registers,
+                            );
+                            match copy_result {
+                                Ok(()) => toasts.info(
+                                    "Copying text to clipboard…",
+                                    std::time::Instant::now(),
+                                ),
+                                Err(error) => toasts.info_ttl(
+                                    format!("Clipboard copy failed: {error}"),
+                                    std::time::Instant::now(),
+                                    std::time::Duration::from_secs(5),
+                                ),
                             }
                         }
-                        None => {}
                     }
+                    mouse_selection_start_offset = None;
                     dirty = true;
                 }
                 mouse_left_down = left;
@@ -20671,8 +20769,11 @@ async fn event_loop<T: Terminal>(
                 }
                 // The help overlay is modal: it owns every key while open.
                 if let Some(h) = help_overlay.as_mut() {
-                    match h.handle_key(&k.key, k.modifiers) {
-                        crate::help::HelpOutcome::Close => help_overlay = None,
+                    let outcome = h.handle_key(&k.key, k.modifiers);
+                    match outcome {
+                        crate::help::HelpOutcome::Close => {
+                            crate::handlers::overlay::dismiss(&mut help_overlay, &mut dirty);
+                        }
                         // `o`: dock the current page into the panel's Help
                         // section (same shape as OpenMergeQueueSection).
                         crate::help::HelpOutcome::OpenInPanel => {
@@ -21555,8 +21656,10 @@ async fn event_loop<T: Terminal>(
                     match w.handle_key(&k.key, k.modifiers) {
                         crate::terminal_wizard::Outcome::Pending => {}
                         crate::terminal_wizard::Outcome::Cancel => {
-                            terminal_wizard_ui = None;
-                            model.status = "new terminal cancelled".into();
+                            crate::terminal_wizard::apply_cancel(
+                                &mut terminal_wizard_ui,
+                                &mut model,
+                            );
                         }
                         crate::terminal_wizard::Outcome::Submit(mut choice) => {
                             terminal_wizard_ui = None;
@@ -22314,7 +22417,8 @@ async fn event_loop<T: Terminal>(
                             return Ok(());
                         }
                     }
-                    match m.handle_key(&k.key, k.modifiers) {
+                    let outcome = m.handle_key(&k.key, k.modifiers);
+                    match outcome {
                         menu::MenuOutcome::Pending => {}
                         menu::MenuOutcome::Cancel => {
                             // Dismissing the first-launch keymap picker (item
@@ -22352,7 +22456,7 @@ async fn event_loop<T: Terminal>(
                                 prewarm_failed.remove(&(target.group.clone(), target.tab));
                                 model.status = "Retrying environment bring-up…".into();
                             }
-                            active_menu = None;
+                            crate::handlers::overlay::dismiss(&mut active_menu, &mut dirty);
                             if let Some(v) = pr_view.as_mut() {
                                 v.pending_handoff = None;
                             }
@@ -23553,7 +23657,7 @@ async fn event_loop<T: Terminal>(
                     // Convert to the borrow shape the engine expects.
                     let srcs_ref: Vec<(u32, &str, &thegn_core::history::HistoryBuffer)> = srcs
                         .iter()
-                        .map(|(id, label, buf)| (*id, label.as_str(), *buf))
+                        .map(|(id, label, buf)| (*id, label.as_str(), buf))
                         .collect();
                     let agents =
                         crate::search_sources::agent_pane_ids(&srcs, &panes, &current_config);
@@ -23571,7 +23675,7 @@ async fn event_loop<T: Terminal>(
                             );
                             let srcs_ref: Vec<(u32, &str, &thegn_core::history::HistoryBuffer)> =
                                 srcs.iter()
-                                    .map(|(id, label, buf)| (*id, label.as_str(), *buf))
+                                    .map(|(id, label, buf)| (*id, label.as_str(), buf))
                                     .collect();
                             let agents = crate::search_sources::agent_pane_ids(
                                 &srcs,
@@ -23618,7 +23722,7 @@ async fn event_loop<T: Terminal>(
                 if let Some(o) = search_replace.as_mut() {
                     match o.handle_key(&k.key, k.modifiers) {
                         crate::search_overlay::Outcome::Close => {
-                            search_replace = None;
+                            crate::handlers::overlay::dismiss(&mut search_replace, &mut dirty);
                         }
                         crate::search_overlay::Outcome::Apply => {
                             if o.is_structural() {
@@ -23686,9 +23790,8 @@ async fn event_loop<T: Terminal>(
                     if drawer_picker {
                         match k.key {
                             KeyCode::Escape => {
-                                palette = None;
+                                crate::handlers::overlay::dismiss(&mut palette, &mut dirty);
                                 drawer_picker = false;
-                                dirty = true;
                                 continue;
                             }
                             KeyCode::Enter => {
@@ -23757,12 +23860,13 @@ async fn event_loop<T: Terminal>(
                         continue;
                     }
                     if session_cancel_key(p, &k.key, k.modifiers) {
-                        palette = None;
-                        dirty = true;
+                        crate::handlers::overlay::dismiss(&mut palette, &mut dirty);
                         continue;
                     }
                     match k.key {
-                        KeyCode::Escape => palette = None,
+                        KeyCode::Escape => {
+                            crate::handlers::overlay::dismiss(&mut palette, &mut dirty);
+                        }
                         KeyCode::Tab => {
                             let (mode, query) = p.cycle_mode();
                             drop(query);
@@ -24634,17 +24738,13 @@ async fn event_loop<T: Terminal>(
                 // Panel zone: Tab/Shift+Tab cycle panel tabs (Git → Work → System).
                 if forced_palette_action.is_none()
                     && focus.panel()
-                    && k.modifiers.is_empty()
-                    && k.key == KeyCode::Tab
+                    && crate::panel::handle_tab_key(
+                        &mut panel_ui,
+                        &k.key,
+                        k.modifiers,
+                        model.panel.repo_presence,
+                    )
                 {
-                    let next_tab = if model.panel.repo_presence
-                        == crate::panel::RepoPresence::NotARepo
-                    {
-                        panel_ui.tab.next_without_git()
-                    } else {
-                        panel_ui.tab.next()
-                    };
-                    panel_ui.switch_tab(next_tab);
                     persist_panel_state(&panel_ui);
                     dirty = true;
                     continue;
@@ -24825,23 +24925,6 @@ async fn event_loop<T: Terminal>(
                         dirty = true;
                         continue;
                     }
-                }
-                if forced_palette_action.is_none()
-                    && focus.panel()
-                    && k.modifiers == Modifiers::SHIFT
-                    && k.key == KeyCode::Tab
-                {
-                    let previous_tab = if model.panel.repo_presence
-                        == crate::panel::RepoPresence::NotARepo
-                    {
-                        panel_ui.tab.prev_without_git()
-                    } else {
-                        panel_ui.tab.prev()
-                    };
-                    panel_ui.switch_tab(previous_tab);
-                    persist_panel_state(&panel_ui);
-                    dirty = true;
-                    continue;
                 }
                 let paging_key = matches!(
                     k.key,
@@ -29982,13 +30065,10 @@ async fn event_loop<T: Terminal>(
                                 // → full-window fullscreen → tiled; on the
                                 // sidebar/panel, the older zone-zoom toggle. The
                                 // center level lives on the active tab.
-                                let mut no_tab = crate::center::Grow::Tiled;
-                                let grow = match session.active_tab_mut() {
-                                    Some(t) => &mut t.grow,
-                                    None => &mut no_tab,
-                                };
-                                model.status = crate::handlers::pane_zoom::cycle_or_zoom(
-                                    &mut zoom, grow, &focus,
+                                model.status = crate::handlers::pane_zoom::toggle_active_tab(
+                                    &mut zoom,
+                                    &mut session,
+                                    &focus,
                                 );
                                 eff_zoom = crate::handlers::pane_zoom::effective_zoom(
                                     zoom,
@@ -30283,6 +30363,8 @@ async fn event_loop<T: Terminal>(
                             // their ids, so no PTY is touched — only the layout.
                             Action::MoveTabLeft | Action::MoveTabRight => {
                                 if session.move_active_tab(action == Action::MoveTabRight) {
+                                    tab_lift = None;
+                                    crate::chrome::clear_tab_drag_hint(&mut model.status);
                                     refresh_tab_model(&mut model, &session, &mut sb);
                                     persist_session_layout(&mut session, &panes);
                                     need_relayout = true;
@@ -30290,6 +30372,8 @@ async fn event_loop<T: Terminal>(
                             }
                             Action::BreakPaneToTab => {
                                 if session.break_pane_to_tab(focused) {
+                                    tab_lift = None;
+                                    crate::chrome::clear_tab_drag_hint(&mut model.status);
                                     focus.zone = crate::focus::Zone::Center;
                                     refresh_tab_model(&mut model, &session, &mut sb);
                                     persist_session_layout(&mut session, &panes);
@@ -30305,6 +30389,8 @@ async fn event_loop<T: Terminal>(
                                     focused,
                                     action == Action::MovePaneToNextTab,
                                 ) {
+                                    tab_lift = None;
+                                    crate::chrome::clear_tab_drag_hint(&mut model.status);
                                     focus.zone = crate::focus::Zone::Center;
                                     refresh_tab_model(&mut model, &session, &mut sb);
                                     persist_session_layout(&mut session, &panes);
@@ -30923,6 +31009,8 @@ async fn event_loop<T: Terminal>(
                                 // placeholder, but pane-0 is the very first shell
                                 // ever spawned, so it already exists and gets
                                 // shared with the new tab if we don't override it.
+                                tab_lift = None;
+                                crate::chrome::clear_tab_drag_hint(&mut model.status);
                                 if let Some(g) = session.active_group_mut() {
                                     g.add_tab();
                                 }
@@ -30955,7 +31043,7 @@ async fn event_loop<T: Terminal>(
                                 );
                             }
                             Action::CloseTab => {
-                                if crate::handlers::close::close_tab(
+                                let close_blocked = crate::handlers::close::close_tab(
                                     &mut crate::handlers::close::CloseCtx {
                                         session: &mut session,
                                         panes: &mut panes,
@@ -30980,15 +31068,20 @@ async fn event_loop<T: Terminal>(
                                         shell_watchdog_fired: &mut shell_watchdog_fired,
                                         shell_watchdog_extended: &mut shell_watchdog_extended,
                                     },
-                                ) {
+                                );
+                                if close_blocked {
                                     dirty = true;
                                     continue;
                                 }
+                                crate::chrome::cancel_tab_lift_on_transition(
+                                    &mut tab_lift,
+                                    &mut model.status,
+                                );
                             }
                             Action::Close => {
                                 // Smart "close this": pane if the tab is split,
                                 // else the tab. Shift escalates to CloseWorktree.
-                                if crate::handlers::close::close_smart(
+                                let close_blocked = crate::handlers::close::close_smart(
                                     &mut crate::handlers::close::CloseCtx {
                                         session: &mut session,
                                         panes: &mut panes,
@@ -31013,10 +31106,15 @@ async fn event_loop<T: Terminal>(
                                         shell_watchdog_fired: &mut shell_watchdog_fired,
                                         shell_watchdog_extended: &mut shell_watchdog_extended,
                                     },
-                                ) {
+                                );
+                                if close_blocked {
                                     dirty = true;
                                     continue;
                                 }
+                                crate::chrome::cancel_tab_lift_on_transition(
+                                    &mut tab_lift,
+                                    &mut model.status,
+                                );
                             }
                             Action::CloseWorktree => {
                                 // Remove a worktree group via the shared
@@ -31107,7 +31205,7 @@ async fn event_loop<T: Terminal>(
                             }
                             Action::SearchPane => {
                                 // Open an incremental search overlay scoped to
-                                // the focused pane's history. The prime scan runs
+                                // the focused pane's rendered history. The prime scan runs
                                 // on the search worker, not this loop.
                                 let max = keymap.config().search.max_results;
                                 let mut overlay = crate::search::SearchOverlay::new(
@@ -31127,7 +31225,7 @@ async fn event_loop<T: Terminal>(
                                     &thegn_core::history::HistoryBuffer,
                                 )> = srcs
                                     .iter()
-                                    .map(|(id, label, buf)| (*id, label.as_str(), *buf))
+                                    .map(|(id, label, buf)| (*id, label.as_str(), buf))
                                     .collect();
                                 let agents = crate::search_sources::agent_pane_ids(
                                     &srcs,
@@ -31160,7 +31258,7 @@ async fn event_loop<T: Terminal>(
                                     &thegn_core::history::HistoryBuffer,
                                 )> = srcs
                                     .iter()
-                                    .map(|(id, label, buf)| (*id, label.as_str(), *buf))
+                                    .map(|(id, label, buf)| (*id, label.as_str(), buf))
                                     .collect();
                                 let agents = crate::search_sources::agent_pane_ids(
                                     &srcs,
@@ -31991,6 +32089,16 @@ async fn event_loop<T: Terminal>(
             Ok(_) => {}
         }
     }
+}
+
+/// Compose the only content allowed on a terminal below the supported frame size.
+/// Returns true so callers can suppress every incremental painter and cursor.
+fn render_minimum_size_frame(surface: &mut Surface, cols: usize, rows: usize) -> bool {
+    if cols >= crate::layout::MIN_TERMINAL_COLS && rows >= crate::layout::MIN_TERMINAL_ROWS {
+        return false;
+    }
+    crate::chrome::render_too_small_frame(surface, cols, rows);
+    true
 }
 
 #[allow(dead_code)]

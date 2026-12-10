@@ -11,10 +11,10 @@ description = "Versioned guest handshake and bounded protobuf framing for Thegn 
 workspace = true
 
 [dependencies]
-hmac = "0.12"
+hmac = "0.13"
 prost.workspace = true
-sha2 = "0.10"
+sha2 = "0.11"
 
 [build-dependencies]
-prost-build = "0.13"
+prost-build = "0.14"
 protox.workspace = true

@@ -847,7 +847,7 @@ pub fn subscribe_daemon_events(
                         EventFrame::SessionExit { session, code } => {
                             let (worktree, error_was_active, final_state) = sessions
                                 .remove(session)
-                                .map_or((None, false, String::new()), |(worktree, error, state)| (worktree, error, state));
+                                .unwrap_or((None, false, String::new()));
                             if let Some(wt) = worktree.as_deref() {
                                 let others = sessions.values().filter(|(other, _, _)| other.as_deref() == Some(wt)).count();
                                 spawn_exit_pull_back(&boot, wt, others);

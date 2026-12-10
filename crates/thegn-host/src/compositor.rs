@@ -610,6 +610,27 @@ mod tests {
     }
 
     #[test]
+    fn one_cell_update_composes_only_damaged_rows_on_a_large_pane() {
+        let mut emu = AlacrittyEmulator::new(60, 200, 0);
+        let mut surface = Surface::new(202, 62);
+        let rect = Rect {
+            x: 1,
+            y: 1,
+            cols: 200,
+            rows: 60,
+        };
+        compose_damaged_pane(&mut surface, &emu, rect);
+
+        emu.advance(b"x");
+        let composed_rows = compose_damaged_pane(&mut surface, &emu, rect);
+        assert!(
+            !composed_rows.is_empty(),
+            "the update damages at least one row"
+        );
+        assert!(composed_rows.len() <= 2);
+    }
+
+    #[test]
     #[ignore = "pre-existing: borrowing and owning accessors differ on wide glyph spacer cells"]
     fn cell_ref_matches_cell() {
         // The borrowing accessor must agree with the owning one on glyph + style

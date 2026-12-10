@@ -15,7 +15,7 @@
 
 use std::sync::OnceLock;
 
-use schemars::schema::{InstanceType, RootSchema, Schema, SchemaObject, SingleOrVec};
+use crate::schema_compat::{InstanceType, RootSchema, Schema, SchemaObject, SingleOrVec};
 
 use crate::config::Config;
 
@@ -27,7 +27,7 @@ pub const ENUM_MARKER: &str = "x-thegn-enum";
 /// for schema metadata; these are not installed as an effective Config.
 fn config_schema() -> &'static RootSchema {
     static SCHEMA: OnceLock<RootSchema> = OnceLock::new();
-    SCHEMA.get_or_init(|| schemars::schema_for!(Config))
+    SCHEMA.get_or_init(RootSchema::for_type::<Config>)
 }
 
 /// Strictly validate a raw `config.toml` body, collecting human-readable errors
@@ -294,7 +294,7 @@ pub fn validate_diagnostics_with_policy(
     // failures. Preserve it here: admission and `config validate` share this
     // diagnostic path, so neither should turn a located parser error into a
     // source-free category.
-    if let Err(error) = body.parse::<toml::Value>() {
+    if let Err(error) = toml::from_str::<toml::Value>(body) {
         let location = error.span().map(|span| source_location(body, span.start));
         return vec![ValidationDiagnostic {
             severity: ValidationSeverity::Error,
@@ -318,7 +318,7 @@ pub fn validate_diagnostics_with_policy(
         .iter()
         .map(|message| ValidationDiagnostic {
             severity: ValidationSeverity::Warning,
-            message: message.clone(),
+            message: locate_compat_diagnostic(body, message.clone()),
         })
         .collect();
     let (errors, ignorable) = split_unknown_keys(validate_normalized(&normalized.body), policy);
@@ -476,15 +476,17 @@ fn invalid_deny_ref_patterns(cfg: &Config) -> Vec<String> {
     check("sandbox.git.deny_refs", &cfg.sandbox.git.deny_refs);
     for (name, profile) in &cfg.profiles {
         if let Some(git) = &profile.sandbox.git
-            && let Some(patterns) = &git.deny_refs {
-                check(&format!("profiles.{name}.sandbox.git.deny_refs"), patterns);
-            }
+            && let Some(patterns) = &git.deny_refs
+        {
+            check(&format!("profiles.{name}.sandbox.git.deny_refs"), patterns);
+        }
     }
     for (name, env) in &cfg.env {
         if let Some(git) = &env.sandbox.git
-            && let Some(patterns) = &git.deny_refs {
-                check(&format!("env.{name}.sandbox.git.deny_refs"), patterns);
-            }
+            && let Some(patterns) = &git.deny_refs
+        {
+            check(&format!("env.{name}.sandbox.git.deny_refs"), patterns);
+        }
     }
     invalid
 }
@@ -545,6 +547,27 @@ fn locate_diagnostic(body: &str, message: String) -> String {
     }
 }
 
+/// Attach a compatibility warning to the original legacy key's value span.
+fn locate_compat_diagnostic(body: &str, message: String) -> String {
+    let Some((_, remainder)) = message.split_once("deprecated config key `") else {
+        return message;
+    };
+    let Some((path, _)) = remainder.split_once('`') else {
+        return message;
+    };
+    let Ok(document) = toml_edit::Document::<&str>::parse(body) else {
+        return message;
+    };
+    let Some(parts) = diagnostic_path_parts(path) else {
+        return message;
+    };
+    let Some(offset) = table_span_at_path(document.as_table(), &parts).map(|span| span.start)
+    else {
+        return message;
+    };
+    format!("{message} ({})", source_location(body, offset))
+}
+
 #[derive(Clone, Copy)]
 enum DiagnosticPathPart<'a> {
     Key(&'a str),
@@ -570,7 +593,9 @@ fn diagnostic_path_parts(path: &str) -> Option<Vec<DiagnosticPathPart<'_>>> {
                     parts.push(DiagnosticPathPart::Key(&path[start..index]));
                 }
                 let close = path[index + 1..].find(']')? + index + 1;
-                parts.push(DiagnosticPathPart::Index(path[index + 1..close].parse().ok()?));
+                parts.push(DiagnosticPathPart::Index(
+                    path[index + 1..close].parse().ok()?,
+                ));
                 index = close + 1;
                 if bytes.get(index) == Some(&b'.') {
                     index += 1;
@@ -631,7 +656,9 @@ fn value_span_at_path(
         DiagnosticPathPart::Key(key) => {
             value_span_at_path(value.as_inline_table()?.get(key)?, rest)
         }
-        DiagnosticPathPart::Index(index) => value_span_at_path(value.as_array()?.get(*index)?, rest),
+        DiagnosticPathPart::Index(index) => {
+            value_span_at_path(value.as_array()?.get(*index)?, rest)
+        }
     }
 }
 
@@ -741,7 +768,7 @@ fn mount_exposure_warnings(
 
 fn validate_normalized(body: &str) -> Vec<String> {
     let mut errs = Vec::new();
-    let val: toml::Value = match body.parse() {
+    let val: toml::Value = match toml::from_str(body) {
         Ok(v) => v,
         Err(e) => return vec![format!("TOML syntax error: {e}")],
     };
@@ -1294,7 +1321,7 @@ pub(crate) mod semantic_observation {
 pub(crate) fn validate_schema_value<T: schemars::JsonSchema>(
     value: &serde_json::Value,
 ) -> Vec<String> {
-    let root = schemars::schema_for!(T);
+    let root = RootSchema::for_type::<T>();
     validate_schema_value_with_root(value, &root)
 }
 
@@ -2241,7 +2268,7 @@ mod tests {
         // (ExternalWorktrees) — group/show/hide for worktrees thegn did not
         // create.
         // 106 → 107 (THE-2220): `[lead] network` (LeadNetwork) — the Lead
-        // sandbox's network namespace (isolated via pasta, or host).
+        // sandbox's network namespace (isolated, or a refused legacy host mode).
         // 107 → 108 (THE-2233): `[env.<name>.provider] model_credentials`
         // (ModelCredentials) — the Vercel credential mode.
         // 108 → 109 (THE-2200): `[merge_queue] gate_sandbox` (GateSandbox) —
@@ -2368,13 +2395,13 @@ mod tests {
             ..Default::default()
         };
         let one_of = SchemaObject {
-            subschemas: Some(Box::new(schemars::schema::SubschemaValidation {
+            subschemas: Some(Box::new(crate::schema_compat::SubschemaValidation {
                 one_of: Some(vec![Schema::Object(string), Schema::Object(object)]),
                 ..Default::default()
             })),
             ..Default::default()
         };
-        let root = schemars::schema_for!(StrictStringDocument);
+        let root = RootSchema::for_type::<StrictStringDocument>();
         let mut errs = Vec::new();
         walk_object(
             &one_of,
@@ -2413,7 +2440,7 @@ pre_create = [
     #[test]
     fn app_tabs_are_schema_listed_and_unknown_ids_are_actionable() {
         let schema = serde_json::to_value(schemars::schema_for!(Config)).unwrap();
-        let apps = &schema["definitions"]["AppsConfig"];
+        let apps = &schema["$defs"]["AppsConfig"];
         for id_schema in [
             &apps["properties"]["default_tab"],
             &apps["properties"]["tab_order"]["items"],
@@ -2602,7 +2629,7 @@ template = "image:registry.example/dev:1"
 
     #[test]
     fn schema_marker_lists_reserved_spellings() {
-        let root = schemars::schema_for!(crate::config::Config);
+        let root = RootSchema::for_type::<crate::config::Config>();
         let def = root
             .definitions
             .get("CiProviderKind")
@@ -2658,14 +2685,14 @@ template = "image:registry.example/dev:1"
     }
 
     #[test]
-    fn unknown_keys_fail_strict_validation_with_a_hint() {
-        let errs = validate_str("[sandbox]\nenabeld = true\n");
-        assert_eq!(errs.len(), 1, "{errs:?}");
-        assert!(
-            errs[0].starts_with("sandbox.enabeld: unknown key"),
-            "{errs:?}"
+    fn unknown_key_suggests_nearest() {
+        assert_eq!(
+            validate_str("[sandbox]\nenabeld = true\n"),
+            vec![
+                "sandbox.enabeld: unknown key (did you mean `enabled`?) (line 2, column 11)"
+                    .to_string()
+            ]
         );
-        assert!(errs[0].contains("did you mean `enabled`"), "{errs:?}");
         // Top level, no close match.
         let errs = validate_str("zzz_not_a_key = 1\n");
         assert_eq!(
@@ -2689,6 +2716,44 @@ template = "image:registry.example/dev:1"
             Some("worktrees_dir")
         );
         assert_eq!(nearest_key("totally", ["worktrees_dir"].into_iter()), None);
+    }
+
+    #[test]
+    fn wrong_type_names_key_and_line() {
+        assert_eq!(
+            validate_str("[sandbox]\nenabled = \"false\"\n"),
+            vec![
+                "config would be rejected on load: invalid value type; sandbox.enabled: expected boolean, got string (line 2, column 11)"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn deprecated_key_warning_keeps_legacy_value_location() {
+        let body = "# retained legacy setting\n\nworkspaces_dir = \"/legacy\"\n";
+        assert_eq!(
+            validate_diagnostics(body),
+            vec![ValidationDiagnostic {
+                severity: ValidationSeverity::Warning,
+                message: format!(
+                    "deprecated config key `workspaces_dir`; use `projects_dir` (accepted for {} stable releases; removal: {}) (line 3, column 18)",
+                    crate::config_compat::LEGACY_RELEASE_WINDOW,
+                    crate::config_compat::LEGACY_REMOVAL_RELEASE
+                ),
+            }]
+        );
+    }
+
+    #[test]
+    fn out_of_range_names_key_and_line() {
+        assert_eq!(
+            validate_str("[activity]\nquiet_grace_secs = 315360001\n"),
+            vec![
+                "activity.quiet_grace_secs: duration must be in 0..=315360000 in the field's documented units (got 315360001) (line 2, column 20)"
+                    .to_string()
+            ]
+        );
     }
 
     #[test]
@@ -3516,7 +3581,7 @@ on_blocked = "escalate"
     /// Rust variant identifiers.
     #[test]
     fn published_schema_advertises_canonical_strings() {
-        let picker = schemars::schema_for!(crate::config::Picker);
+        let picker = RootSchema::for_type::<crate::config::Picker>();
         let values: Vec<&str> = picker
             .schema
             .enum_values
@@ -3526,7 +3591,7 @@ on_blocked = "escalate"
             .collect();
         assert_eq!(values, ["auto", "gum", "fzf", "select"]);
 
-        let wm = schemars::schema_for!(crate::config::WorktreeMode);
+        let wm = RootSchema::for_type::<crate::config::WorktreeMode>();
         let values: Vec<&str> = wm
             .schema
             .enum_values

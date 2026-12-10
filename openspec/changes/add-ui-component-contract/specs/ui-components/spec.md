@@ -30,6 +30,12 @@ Every element's hit targets SHALL share one span signature — a screen rectangl
 - **WHEN** the pin strip is migrated to the element contract
 - **THEN** each chip emits a hit span from its painting build and a click activates that pin
 
+#### Scenario: Click geometry follows the painted frame
+
+- **WHEN** the sidebar scrolls or the terminal resizes
+- **THEN** each painted tab and sidebar row resolves to its action from the current geometry, and
+  cells outside the current hit regions resolve to no action
+
 ### Requirement: Element migration is ratcheted
 
 Legacy chrome draw sites that compose outside the element contract (raw `draw_text` with manual x math, hit tables not emitted by their painter) SHALL be pinned in a shrink-only allowlist (`test/element-ratchet.txt`) checked by the lint gate, with the same mechanics as the existing architecture ratchets: a new ad-hoc draw site fails the gate naming the contract, migrating a site deletes its line, and the file only shrinks. Overlays and the sidebar renderer migrate opportunistically under the ratchet rather than being rewritten in one change.

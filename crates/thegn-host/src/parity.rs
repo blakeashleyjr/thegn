@@ -989,7 +989,7 @@ mod tests {
         for ((name, bytes), entry) in artifacts.iter().zip(manifest) {
             assert_eq!(&entry.name, name);
             assert_eq!(entry.bytes, bytes.len() as u64);
-            let expected = format!("{:x}", Sha256::digest(bytes));
+            let expected = thegn_core::util::hex_lower(Sha256::digest(bytes));
             assert_eq!(entry.sha256, expected);
         }
     }
