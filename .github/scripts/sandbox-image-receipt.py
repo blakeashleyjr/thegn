@@ -148,6 +148,25 @@ def check_workflow(path: Path) -> None:
         if not ref.startswith("./") and not re.search(r"@[0-9a-f]{40}(?:\s|$)", ref):
             errors.append(f"action reference {number}: mutable or unpinned {ref}")
 
+    for match in re.finditer(
+        r"^(\s*)uses:\s*actions/checkout@[^\s]+(?:\s+#.*)?$", text, re.MULTILINE
+    ):
+        indent = len(match.group(1))
+        block = []
+        for line in text[match.end() :].splitlines():
+            if line.strip() and len(line) - len(line.lstrip()) <= indent:
+                break
+            block.append(line)
+        if not re.search(
+            r"^\s+ref:\s*(?:refs/heads/main|\$\{\{\s*needs\.admit\.outputs\.sha\s*\}\})\s*$",
+            "\n".join(block),
+            re.MULTILINE,
+        ):
+            errors.append(
+                f"line {text.count(chr(10), 0, match.start()) + 1}: "
+                "checkout must name the admitted main ref or commit"
+            )
+
     def job_block(name: str) -> str:
         start = re.search(rf"^  {name}:\s*$", text, re.MULTILINE)
         if start is None:
@@ -234,6 +253,23 @@ def self_test() -> None:
             raise AssertionError(f"accepted invalid tag: {candidate!r}")
     for candidate in ("v1", "A", "a_b.c-9", "9" * 64):
         assert validate_tag(candidate) == candidate
+
+    workflow_path = Path(__file__).parents[1] / "workflows" / "sandbox-image.yml"
+    workflow = workflow_path.read_text(encoding="utf-8")
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "sandbox-image.yml"
+        path.write_text(
+            workflow + "\n      - uses: actions/checkout@" + "a" * 40 + "\n",
+            encoding="utf-8",
+        )
+        try:
+            check_workflow(path)
+        except ValueError as exc:
+            if "checkout must name the admitted main ref or commit" not in str(exc):
+                raise
+        else:
+            raise AssertionError("accepted an unbound source checkout")
+
     manifest = {
         "schemaVersion": 2,
         "manifests": [
