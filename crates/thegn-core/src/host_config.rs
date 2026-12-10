@@ -201,7 +201,12 @@ pub fn default_host_alias(
         derived.to_string()
     } else {
         let digest = host_authority_digest(hc);
-        format!("{derived}-{}", &digest[..12])
+        let prefix_len = HOST_ALIAS_MAX_BYTES - 33;
+        let prefix = derived
+            .get(..derived.len().min(prefix_len))
+            .unwrap_or("")
+            .trim_end_matches('-');
+        format!("{prefix}-{}", &digest[..32])
     };
     validate_host_alias(&alias)
         .map_err(|error| format!("{error}; pass --name to choose a valid alias"))?;
@@ -1082,9 +1087,9 @@ mod tests {
         assert!(resolved.starts_with("a-b-"));
         assert_eq!(
             resolved,
-            format!("a-b-{}", &host_authority_digest(&second)[..12])
+            format!("a-b-{}", &host_authority_digest(&second)[..32])
         );
-        assert_eq!(resolved.len(), "a-b-".len() + 12);
+        assert_eq!(resolved.len(), "a-b-".len() + 32);
         assert!(
             resolved["a-b-".len()..]
                 .bytes()
@@ -1127,13 +1132,13 @@ mod tests {
         let resolved =
             default_host_alias("example-test", &hc, &[], &|name| name == "example-test").unwrap();
         assert!(resolved.starts_with("example-test-"));
-        assert_eq!(resolved.len(), "example-test-".len() + 12);
+        assert_eq!(resolved.len(), "example-test-".len() + 32);
     }
 
     #[test]
-    fn host_alias_suffix_collision_and_overlong_default_refuse() {
+    fn host_alias_suffix_collision_and_long_derived_alias_is_bounded() {
         let (_, hc) = parse_host_target("me@example.test", None).unwrap();
-        let suffix = format!("example-test-{}", &host_authority_digest(&hc)[..12]);
+        let suffix = format!("example-test-{}", &host_authority_digest(&hc)[..32]);
         let (_, other_authority) = parse_host_target("me@other.test", None).unwrap();
         let defs = vec![
             ("example-test".into(), other_authority.clone()),
@@ -1153,6 +1158,16 @@ mod tests {
             default_host_alias(&"a".repeat(HOST_ALIAS_MAX_BYTES + 1), &hc, &[], &|_| false)
                 .is_err_and(|error| error.contains("--name"))
         );
+        let long_derived = "a".repeat(HOST_ALIAS_MAX_BYTES + 1);
+        let bounded = default_host_alias(
+            &long_derived,
+            &hc,
+            &[(long_derived.clone(), hc.clone())],
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(bounded.len(), HOST_ALIAS_MAX_BYTES);
+        assert!(validate_host_alias(&bounded).is_ok());
     }
 
     #[test]

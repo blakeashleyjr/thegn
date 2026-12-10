@@ -78,3 +78,16 @@ node ID.
 - **WHEN** discovery reports a previously promoted MagicDNS target with a
   different node ID
 - **THEN** promotion fails without changing the saved host definition
+
+### Requirement: Host aliases disambiguate distinct saved authorities
+
+When a default host alias is already occupied by another authority, enrollment
+SHALL append the first 128 bits of the SHA-256 authority digest. The readable
+prefix SHALL be shortened as needed to keep the alias within the persisted
+alias length limit.
+
+#### Scenario: Distinct authorities derive the same readable alias
+
+- **WHEN** two distinct authorities derive the same default alias
+- **THEN** the second alias includes a 128-bit authority digest suffix and
+  remains valid within the persisted alias length limit
