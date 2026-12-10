@@ -288,8 +288,7 @@ pub fn pull(
     let mut temp = begin_pull(dir)?;
     crate::voice_runtime::run(async {
         let operation = async {
-            crate::install_ring_crypto_provider();
-            let client = reqwest::Client::builder()
+            let client = crate::reqwest_client_builder()
                 .timeout(std::time::Duration::from_secs(1800))
                 .connect_timeout(std::time::Duration::from_secs(15))
                 .https_only(true)

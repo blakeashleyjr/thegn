@@ -250,18 +250,22 @@ async fn cli_serve_tcp_pairs_and_requires_a_token() {
     let pairing = pairing.expect("serve prints its startup pairing URL within 20s");
     assert_eq!(pairing.port, addr.port());
 
-    thegn_svc::install_ring_crypto_provider();
-    let public = reqwest::get(format!("http://{addr}/")).await.unwrap();
+    let http = thegn_svc::reqwest_client();
+    let public = http.get(format!("http://{addr}/")).send().await.unwrap();
     assert_eq!(public.status(), reqwest::StatusCode::OK);
     assert_eq!(public.text().await.unwrap(), "isolated-browser-bundle");
-    thegn_svc::install_ring_crypto_provider();
-    let nested = reqwest::get(format!("http://{addr}/assets/nested/app.js"))
+    let nested = http
+        .get(format!("http://{addr}/assets/nested/app.js"))
+        .send()
         .await
         .unwrap();
     assert_eq!(nested.status(), reqwest::StatusCode::OK);
     assert_eq!(nested.text().await.unwrap(), "nested-browser-asset");
-    thegn_svc::install_ring_crypto_provider();
-    let protected = reqwest::get(format!("http://{addr}/v1/me")).await.unwrap();
+    let protected = http
+        .get(format!("http://{addr}/v1/me"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(protected.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     let socket = fixture.socket_path();

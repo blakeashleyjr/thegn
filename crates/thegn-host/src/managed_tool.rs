@@ -1535,8 +1535,7 @@ pub(crate) fn managed_install_unavailable(tool: &ManagedTool) -> Option<String> 
 /// Stream an asset into an owner-only temporary file, enforcing response and
 /// body deadlines, a hard byte cap, and the shipped digest before returning it.
 fn download_to(url: &str, dir: &Path, expected_digest: &str) -> Result<NamedTempFile> {
-    thegn_svc::install_ring_crypto_provider();
-    let client = reqwest::blocking::Client::builder()
+    let client = thegn_svc::blocking_reqwest_client_builder()
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             let url = attempt.url();
             let trusted_host = matches!(

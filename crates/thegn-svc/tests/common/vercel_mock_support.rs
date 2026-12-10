@@ -131,8 +131,7 @@ impl Mock {
     pub(crate) fn client_with_token(&self, token: &str) -> VercelClient {
         // Same redirect policy as the production provider client; only ambient
         // proxies are dropped so loopback requests reach the mock.
-        thegn_svc::install_ring_crypto_provider();
-        let http = reqwest::Client::builder()
+        let http = crate::reqwest_client_builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()

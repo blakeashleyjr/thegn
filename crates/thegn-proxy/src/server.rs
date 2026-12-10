@@ -578,8 +578,7 @@ mod tests {
             .await
             .unwrap();
         });
-        thegn_svc::install_ring_crypto_provider();
-        let client = reqwest::Client::new();
+        let client = thegn_svc::reqwest_client();
         let mut request = client
             .post(format!("http://{address}{endpoint}"))
             .header("content-type", "application/json");

@@ -2456,12 +2456,11 @@ fn websocket_url(origin: &str, path: &str) -> Result<String> {
 ///
 /// `ControlClient::new` remains infallible for existing command paths, but a
 /// builder failure is retained as a typed error and surfaced by the first
-/// request. There is deliberately no fallback: `reqwest::Client::new()` would
+/// request. There is deliberately no fallback: `crate::reqwest_client()` would
 /// restore the default redirect policy and violate the control transport
 /// contract.
 fn build_http_client() -> std::result::Result<reqwest::Client, ControlTransportError> {
-    crate::install_ring_crypto_provider();
-    reqwest::Client::builder()
+    crate::reqwest_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
         .build()

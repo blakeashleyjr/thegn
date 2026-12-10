@@ -614,8 +614,7 @@ pub fn poll_backoff_error() -> Option<ForgeError> {
 fn shared_http_client() -> Result<&'static reqwest::Client, ForgeError> {
     HTTP_CLIENT
         .get_or_init(|| {
-            crate::install_ring_crypto_provider();
-            reqwest::Client::builder()
+            crate::reqwest_client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .no_gzip()
                 .no_brotli()

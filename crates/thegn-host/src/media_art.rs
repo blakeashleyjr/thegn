@@ -242,8 +242,7 @@ async fn fetch_http_with(start: &str, policy: &FetchPolicy) -> Result<Vec<u8>, R
             Some(ip) if policy.admits_test_endpoint(ip, port) => Host::Ip,
             _ => admit_url(&url)?,
         };
-        thegn_svc::install_ring_crypto_provider();
-        let mut builder = reqwest::Client::builder()
+        let mut builder = thegn_svc::reqwest_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .connect_timeout(CONNECT_TIMEOUT)

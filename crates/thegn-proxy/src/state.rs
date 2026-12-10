@@ -68,14 +68,13 @@ impl AppState {
         now_ms: i64,
         deadlines: UpstreamDeadlines,
     ) -> Arc<Self> {
-        thegn_svc::install_ring_crypto_provider();
         Arc::new(Self {
             config,
             health: Arc::new(Health::new()),
             limiter: Arc::new(RateLimiter::new()),
             inflight: Arc::new(InflightTracker::new()),
             metrics: Arc::new(Metrics::new()),
-            client: reqwest::Client::builder()
+            client: thegn_svc::reqwest_client_builder()
                 .connect_timeout(deadlines.connect)
                 .build()
                 .expect("upstream deadline policy builds a reqwest client"),

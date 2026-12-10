@@ -40,11 +40,10 @@ impl LokiSource {
         read_timeout: std::time::Duration,
         total_timeout: std::time::Duration,
     ) -> Self {
-        thegn_svc::install_ring_crypto_provider();
         Self {
             base_url: base_url.into(),
             token: token.into(),
-            client: reqwest::Client::builder()
+            client: thegn_svc::reqwest_client_builder()
                 .connect_timeout(connect_timeout)
                 .read_timeout(read_timeout)
                 .timeout(total_timeout)

@@ -193,8 +193,7 @@ fn run_supervisor(config: MetricsConfig, mut outbox: MetricsOutbox) {
     crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
     let interval = Duration::from_secs_f64(config.interval_secs.max(1.0));
     let timeout = Duration::from_millis(config.timeout_ms.clamp(100, 30_000));
-    thegn_svc::install_ring_crypto_provider();
-    let client = reqwest::blocking::Client::builder()
+    let client = thegn_svc::blocking_reqwest_client_builder()
         .timeout(timeout)
         .build();
 

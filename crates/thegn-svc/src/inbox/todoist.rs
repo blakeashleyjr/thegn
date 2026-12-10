@@ -55,8 +55,7 @@ impl TodoistBackend {
         )
         .filter(|t| !t.trim().is_empty())
         .ok_or_else(|| InboxError::Auth("token could not be resolved".into()))?;
-        crate::install_ring_crypto_provider();
-        let client = reqwest::Client::builder()
+        let client = crate::reqwest_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .no_gzip()

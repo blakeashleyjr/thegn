@@ -1,39 +1,67 @@
 #!/usr/bin/env python3
-"""Require ring provider setup immediately before every reqwest client build."""
+"""Require reqwest client construction to use the shared TLS builders."""
 
 from pathlib import Path
+import re
 import sys
 
 
-patterns = (
-    "reqwest::Client::builder()",
-    "reqwest::Client::new()",
-    "reqwest::blocking::Client::builder()",
-    "reqwest::blocking::Client::new()",
-    "reqwest::get(",
-    "reqwest::blocking::get(",
-)
-alias_builder_files = {
-    Path("crates/thegn-svc/src/http.rs"),
-    Path("crates/thegn-svc/src/issue/http.rs"),
-    Path("crates/thegn-svc/src/issue/kaneo_auth.rs"),
-}
+allowed = Path("crates/thegn-svc/src/lib.rs")
 errors = []
+comment = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
+direct_construction = re.compile(
+    r"\breqwest\s*::\s*(?:blocking\s*::\s*)?"
+    r"(?:Client\s*::\s*(?:builder|new|default)|ClientBuilder\s*::\s*default)\s*\("
+    r"|\breqwest\s*::\s*(?:blocking\s*::\s*)?get\s*\("
+)
 
 for path in Path("crates").rglob("*.rs"):
-    lines = path.read_text().splitlines()
-    for index, line in enumerate(lines):
-        if line.lstrip().startswith("//"):
-            continue
-        construction = any(pattern in line for pattern in patterns)
-        if path in alias_builder_files and "Client::builder()" in line:
-            construction = True
-        provider_setup_nearby = any(
-            "install_ring_crypto_provider();" in prior_line
-            for prior_line in lines[max(0, index - 10) : index]
+    source = comment.sub("", path.read_text())
+    if path == allowed:
+        expected = (
+            "reqwest::Client::builder()",
+            "reqwest::blocking::Client::builder()",
         )
-        if construction and not provider_setup_nearby:
-            errors.append(f"{path}:{index + 1}: reqwest construction lacks preceding provider setup")
+        for construction in expected:
+            if source.count(construction) != 1:
+                errors.append(f"{path}: expected one shared construction site: {construction}")
+            source = source.replace(construction, "")
+        unqualified = re.compile(
+            r"(?<![\w:])(?:Client\s*::\s*(?:builder|new|default)"
+            r"|ClientBuilder\s*::\s*default)\s*\("
+        )
+        if direct_construction.search(source) or unqualified.search(source):
+            errors.append(f"{path}: unexpected reqwest client construction outside shared builders")
+        continue
+
+    aliases = {"Client", "ClientBuilder"}
+    for imported in re.finditer(r"use\s+reqwest\s*::\s*(?:blocking\s*::\s*)?\{([^}]+)\}", source):
+        for item in imported.group(1).split(","):
+            match = re.fullmatch(
+                r"\s*(?:blocking\s*::\s*)?(Client|ClientBuilder)"
+                r"(?:\s+as\s+(\w+))?\s*",
+                item,
+            )
+            if match:
+                aliases.add(match.group(2) or match.group(1))
+    for imported in re.finditer(
+        r"use\s+reqwest\s*::\s*(?:blocking\s*::\s*)?(Client|ClientBuilder)"
+        r"(?:\s+as\s+(\w+))?\s*;",
+        source,
+    ):
+        aliases.add(imported.group(2) or imported.group(1))
+
+    patterns = [direct_construction]
+    for alias in aliases:
+        methods = r"(?:builder|new|default)" if alias != "ClientBuilder" else "default"
+        patterns.append(re.compile(rf"(?<![\w:]){re.escape(alias)}\s*::\s*{methods}\s*\("))
+
+    for pattern in patterns:
+        match = pattern.search(source)
+        if match:
+            line = source.count("\n", 0, match.start()) + 1
+            errors.append(f"{path}:{line}: use the shared reqwest client builder")
+            break
 
 if errors:
     print("\n".join(f"ERROR: {error}" for error in errors), file=sys.stderr)
