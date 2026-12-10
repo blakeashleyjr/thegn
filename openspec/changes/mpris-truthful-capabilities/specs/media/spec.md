@@ -37,7 +37,17 @@ that produced them; activation SHALL reject an owner or queue generation change.
 Player controls SHALL use the unique owner observed by the last successful
 snapshot and reject a different selected owner; absolute position changes SHALL
 also reject a track ID that no longer matches the selected player's current
-track.
+track. Position and playlist IDs SHALL carry a bounded owner token from the
+snapshot or listing that produced them. Queue item IDs SHALL carry the observed
+TrackList signal revision and a bounded row index, rather than embedding an
+unbounded object path. Queue reads SHALL reject a revision change while the
+page is assembled, and activation SHALL recheck the revision immediately before
+`GoTo`.
+
+`GoTo` has no compare-and-set argument, so a TrackList mutation can still race
+between the final revision check and the method call. This residual protocol
+race is covered by the media fake-service acceptance matrix when that fixture
+is available.
 
 #### Scenario: Player has no TrackList
 
@@ -69,3 +79,11 @@ track.
 
 - **WHEN** the selected owner or TrackList changes after a queue item is listed
 - **THEN** activating the old item returns stale without navigating the player
+
+#### Scenario: TrackList changes during queue assembly or before navigation
+
+- **WHEN** a TrackList signal advances the observed revision while a page is
+  assembled or after its item is listed
+- **THEN** the page read or activation returns stale before `GoTo`
+- **AND** the remaining check-to-call race is documented because `GoTo` has no
+  compare-and-set argument
