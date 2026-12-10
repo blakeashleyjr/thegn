@@ -1146,6 +1146,9 @@ fn user_error_message(error: &anyhow::Error) -> String {
     if let Some(refusal) = error.downcast_ref::<PublicRefusal>() {
         return refusal.to_string();
     }
+    if crate::cmd::session::is_public_request_error(error) {
+        return error.to_string();
+    }
     let chain = error.chain().map(ToString::to_string).collect::<Vec<_>>();
     if chain
         .iter()
@@ -1290,6 +1293,28 @@ mod user_error_tests {
         let error = super::public_refusal("the refusal names a validated row 42");
         let message = user_error_message(&error);
         assert_eq!(message, "the refusal names a validated row 42");
+    }
+
+    #[test]
+    fn missing_open_worktree_keeps_its_typed_safe_cli_wording() {
+        let error = crate::cmd::session::missing_open_worktree_error();
+        assert_eq!(user_error_message(&error), "session open requires --worktree");
+    }
+
+    #[test]
+    fn unrelated_open_error_cannot_select_the_unknown_agent_public_refusal() {
+        let actual_refusal = crate::cmd::session::stage_open_public_refusal(42);
+        assert_eq!(
+            user_error_message(&actual_refusal),
+            "dispatch 42 session open did not complete; inspect the row status and daemon configuration"
+        );
+        let error = anyhow::anyhow!(
+            "filesystem failure for /private/worktree mentioning unknown configured agent"
+        );
+        let message = user_error_message(&error);
+        assert!(message.contains("Check the command options"));
+        assert!(!message.contains("unknown configured agent"));
+        assert!(!message.contains("/private/worktree"));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1618,6 +1643,7 @@ fn experimental_command(command: &Command) -> Option<(&'static str, thegn_core::
     use thegn_core::channel::Feature;
     Some(match command {
         Command::Host { .. } => ("host", Feature::Providers),
+        Command::Lead { .. } => ("lead", Feature::Lead),
         Command::Placement { .. } => ("placement", Feature::Placement),
         // Plain `serve`, `attach`, `pair` and `session` (client/server over the
         // TCP/unix control API) are stable. Only the separate direct-iroh

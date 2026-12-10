@@ -1394,9 +1394,7 @@ pub(crate) fn open_preflight(
     headless: bool,
 ) -> Result<()> {
     if issue.is_some() && worktree.is_none() {
-        return Err(crate::public_refusal(
-            "session open with --issue requires --worktree",
-        ));
+        return Err(missing_open_worktree_error());
     }
     if let Some(track_issue) = track {
         if issue.is_some() {
@@ -2049,10 +2047,7 @@ pub(crate) async fn open_stage_dispatch(
             })
         }
         Err(e) => {
-            let unknown_agent = e
-                .chain()
-                .any(|cause| cause.to_string().contains("unknown configured agent"));
-            let (reconciled, row_error) =
+            let (_reconciled, row_error) =
                 match fail_reserved_row(&db, row_id, &format!("open failed: {e}")) {
                     Ok(session) => {
                         let teardown = match session {
@@ -2072,10 +2067,7 @@ pub(crate) async fn open_stage_dispatch(
                 Some(error) => Err(e).with_context(|| {
                     format!("dispatch {row_id} failed; row reconciliation failed: {error:#}")
                 }),
-                None if unknown_agent => Err(crate::public_refusal(format!(
-                    "dispatch {row_id} failed; unknown configured agent; row marked failed{reconciled}"
-                ))),
-                None => Err(e).with_context(|| format!("dispatch {row_id} failed{reconciled}")),
+                None => Err(stage_open_public_refusal(row_id)),
             }
         }
     }
@@ -2577,8 +2569,18 @@ fn required_open_worktree(worktree: Option<&str>) -> Result<&str> {
     worktree.ok_or_else(missing_open_worktree_error)
 }
 
-fn missing_open_worktree_error() -> anyhow::Error {
+pub(crate) fn missing_open_worktree_error() -> anyhow::Error {
     anyhow::Error::new(SessionRequestError::MissingOpenWorktree)
+}
+
+pub(crate) fn is_public_request_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<SessionRequestError>().is_some()
+}
+
+pub(crate) fn stage_open_public_refusal(row_id: i64) -> anyhow::Error {
+    crate::public_refusal(format!(
+        "dispatch {row_id} session open did not complete; inspect the row status and daemon configuration"
+    ))
 }
 
 fn missing_dispatch_error(row_id: i64) -> anyhow::Error {

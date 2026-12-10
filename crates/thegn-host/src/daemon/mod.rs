@@ -1685,10 +1685,8 @@ async fn run(
     if let Some(parent) = sock.parent() {
         thegn_svc::ipc::prepare_control_directory(parent, cfg.serve.local_admin).map_err(
             |error| {
-                if error.to_string().contains("must not be a symlink") {
-                    crate::public_refusal(
-                        "control socket parent must not be a symlink; move [daemon] socket into a private directory",
-                    )
+                if let Some(refusal) = control_socket_parent_refusal(parent) {
+                    refusal
                 } else {
                     anyhow::Error::new(error)
                         .context(format!("harden control directory {}", parent.display()))
@@ -2138,6 +2136,17 @@ async fn run(
     result.context("daemon serve")
 }
 
+fn control_socket_parent_refusal(parent: &std::path::Path) -> Option<anyhow::Error> {
+    let is_symlink = std::fs::symlink_metadata(parent)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false);
+    is_symlink.then(|| {
+        crate::public_refusal(
+            "control socket parent must not be a symlink; move [daemon] socket into a private directory",
+        )
+    })
+}
+
 fn pid_alive(pid: i64) -> bool {
     crate::platform::pid_alive(pid)
 }
@@ -2460,6 +2469,22 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_parent_symlink_refusal_uses_filesystem_type_not_error_text() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        let link = temp.path().join("parent");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let actual = control_socket_parent_refusal(&link).expect("symlink parent refusal");
+        assert!(crate::user_error_message(&actual).contains("must not be a symlink"));
+
+        let unrelated = temp.path().join("must not be a symlink");
+        std::fs::create_dir(&unrelated).unwrap();
+        assert!(control_socket_parent_refusal(&unrelated).is_none());
+    }
 
     #[cfg(unix)]
     #[test]
