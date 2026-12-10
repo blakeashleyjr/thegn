@@ -1153,10 +1153,10 @@ fn foreign_or_unknown_owner_refuses_and_keeps_the_container() {
 }
 
 #[test]
-fn slug_colliding_worktrees_get_a_foreign_verdict() {
+fn container_names_separate_slug_aliases_and_profiles() {
     let first = "/w/feat-a";
     let second = "/w/feat_a";
-    assert_eq!(container_name(first), container_name(second));
+    assert_ne!(container_name(first), container_name(second));
     let first_label = crate::sandbox_manage::worktree_label_value(first.as_bytes());
     let second_label = crate::sandbox_manage::worktree_label_value(second.as_bytes());
     assert_ne!(first_label, second_label);
@@ -1166,6 +1166,50 @@ fn slug_colliding_worktrees_get_a_foreign_verdict() {
             first.as_bytes()
         ))
     );
+    assert_ne!(
+        container_name_with_profile("/c", Some("a-b")),
+        container_name_with_profile("/b-c", Some("a")),
+        "profile/worktree delimiter aliases must not share a name"
+    );
+    for (left, right) in [
+        ("/repo/a/b", "/repo/a-b"),
+        ("/repo/a-b", "/repo/a_b"),
+        ("/repo/a_b", "/repo/A_B"),
+        ("/repo/café", "/repo/cafe\u{301}"),
+    ] {
+        assert_ne!(container_name(left), container_name(right));
+    }
+    assert!(container_name("").len() <= 96);
+    assert!(container_name(&format!("/repo/{}", "x".repeat(4096))).len() <= 96);
+}
+
+#[cfg(unix)]
+#[test]
+fn container_name_for_path_preserves_non_utf8_identity() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let first = std::path::PathBuf::from(std::ffi::OsString::from_vec(b"/repo/a\xff".to_vec()));
+    let second = std::path::PathBuf::from(std::ffi::OsString::from_vec(b"/repo/a\xfe".to_vec()));
+    assert_ne!(
+        crate::sandbox::container_name_for_path(&first),
+        crate::sandbox::container_name_for_path(&second)
+    );
+}
+
+#[test]
+fn hashed_names_do_not_alias_companion_suffix_worktrees() {
+    let worktree = "/repo/alpha";
+    for suffix in [
+        crate::sandbox::AGENT_CONTAINER_SUFFIX,
+        crate::sandbox::VPN_SIDECAR_SUFFIX,
+    ] {
+        let suffixed = format!("{worktree}{suffix}");
+        assert_ne!(
+            container_name(worktree),
+            container_name(&suffixed),
+            "a worktree ending in {suffix} must have a distinct main-container name"
+        );
+    }
 }
 
 #[test]

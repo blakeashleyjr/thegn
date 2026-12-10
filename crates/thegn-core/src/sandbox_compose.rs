@@ -56,8 +56,8 @@ pub(crate) fn down_argv_for(
     Some(argv)
 }
 
-/// Compose projects use a path-specific suffix while ordinary OCI container
-/// names retain their historic slug-only form.
+/// Compose projects add a path-specific suffix to the already path-bound OCI
+/// name so service resources remain distinct from containers in other worktrees.
 pub(crate) fn hashed_project_name(name: &str, worktree: &Path) -> String {
     format!(
         "{name}-{}",

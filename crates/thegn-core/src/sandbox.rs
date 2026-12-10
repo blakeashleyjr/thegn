@@ -3021,26 +3021,76 @@ pub fn add_nix_daemon_access(spec: &mut SandboxSpec) -> bool {
 /// Name prefix for every container thegn creates (per-worktree sandboxes).
 pub const CONTAINER_PREFIX: &str = "thegn-";
 
-/// The deterministic per-worktree container name, derived from the worktree path
-/// so the create site (pick_agent) and `teardown` (close_worktree) always agree —
-/// local or remote, no DB slug lookup needed.
-pub fn container_name(worktree: &str) -> String {
-    format!("{CONTAINER_PREFIX}{}", util::slugify(worktree))
+/// Return a versioned SHA-256 token for a worktree's exact platform path bytes.
+/// The token is stable across process restarts and does not normalize case,
+/// separators, punctuation, or Unicode.
+fn worktree_name_digest(worktree: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"thegn.sandbox-worktree-name.v2\0");
+    hasher.update((worktree.len() as u64).to_be_bytes());
+    hasher.update(worktree);
+    crate::util::hex_lower(hasher.finalize())
 }
 
-/// Per-profile variant: `thegn-{profile}-{slug}` when a profile is active.
-/// Falls back to [`container_name`] when `profile` is `None` or `"default"`.
+fn sandbox_name_prefix(value: &str, max_chars: usize) -> String {
+    let slug = util::slugify(value);
+    let prefix: String = slug.chars().take(max_chars).collect();
+    if prefix.is_empty() {
+        "sandbox".to_string()
+    } else {
+        prefix
+    }
+}
+
+/// The deterministic, bounded per-worktree container name. The readable prefix
+/// is only a hint; the versioned digest binds the name to the exact path bytes.
+pub fn container_name(worktree: &str) -> String {
+    let digest = worktree_name_digest(worktree.as_bytes());
+    format!(
+        "{CONTAINER_PREFIX}v2-{}-{digest}",
+        sandbox_name_prefix(worktree, 16)
+    )
+}
+
+/// Per-profile variant when a profile is active. It binds the profile and
+/// worktree together in a length-delimited digest. Falls back to `container_name`
+/// when `profile` is `None` or `"default"`.
 pub fn container_name_with_profile(worktree: &str, profile: Option<&str>) -> String {
     match profile {
         Some(p) if !p.is_empty() && p != "default" => {
+            use sha2::{Digest, Sha256};
+
+            let worktree_bytes = worktree.as_bytes();
+            let mut hasher = Sha256::new();
+            hasher.update(b"thegn.sandbox-profile-name.v2\0");
+            hasher.update((p.len() as u64).to_be_bytes());
+            hasher.update(p.as_bytes());
+            hasher.update((worktree_bytes.len() as u64).to_be_bytes());
+            hasher.update(worktree_bytes);
+            let pair_digest = crate::util::hex_lower(hasher.finalize());
+            let worktree_digest = worktree_name_digest(worktree_bytes);
             format!(
-                "{CONTAINER_PREFIX}{}-{}",
-                util::slugify(p),
-                util::slugify(worktree)
+                "{CONTAINER_PREFIX}v2-{}-{}-{worktree_digest}-{pair_digest}",
+                sandbox_name_prefix(p, 12),
+                sandbox_name_prefix(worktree, 12),
             )
         }
         _ => container_name(worktree),
     }
+}
+
+/// Construct a name from a platform path without requiring it to be UTF-8.
+/// This is the lossless entry point for callers that already hold a `Path`.
+pub fn container_name_for_path(worktree: &std::path::Path) -> String {
+    let bytes = worktree.as_os_str().as_encoded_bytes();
+    let display = worktree.to_string_lossy();
+    format!(
+        "{CONTAINER_PREFIX}v2-{}-{}",
+        sandbox_name_prefix(&display, 16),
+        worktree_name_digest(bytes),
+    )
 }
 
 /// Container name derived from the config profile used by the create site.
@@ -6813,7 +6863,8 @@ pub fn identify_orphans(active_worktrees: &[String], containers: &[String]) -> V
         .map(|worktree| {
             let slug = util::slugify(worktree);
             let hashed = format!("{slug}-{}", util::short_hash(worktree, 6));
-            vec![slug, hashed]
+            let digest = worktree_name_digest(worktree.as_bytes());
+            vec![slug, hashed, digest]
         })
         .collect();
 
@@ -6821,6 +6872,12 @@ pub fn identify_orphans(active_worktrees: &[String], containers: &[String]) -> V
         active_bases.iter().any(|bases| {
             bases.iter().any(|base| {
                 if rest == base || rest.ends_with(&format!("-{base}")) {
+                    return true;
+                }
+                // V2 profile names carry the exact worktree digest before the
+                // profile/worktree-pair digest. Keep them without interpreting
+                // any user-controlled suffix as a companion role.
+                if base.len() == 64 && rest.contains(&format!("-{base}-")) {
                     return true;
                 }
                 let suffix = rest.strip_prefix(base).or_else(|| {
