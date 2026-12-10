@@ -431,9 +431,10 @@ pub(super) fn handle_exec_websocket(
         return;
     }
     socket.flush().unwrap_or_default(); // best-effort: test mock: the client may already have hung up
-    // The client can still be sending stdin EOF and its close response after it
-    // receives the exit frame. Drain that traffic so dropping the socket does
-    // not produce a TCP reset that races the provider's frame reader.
+    // The client sends an initial Ping before reading exec frames, and can
+    // still send stdin EOF and its close response after receiving the exit.
+    // Drain that traffic so dropping the socket does not produce a TCP reset
+    // that races the provider's frame reader.
     if socket
         .get_ref()
         .set_read_timeout(Some(std::time::Duration::from_secs(2)))
