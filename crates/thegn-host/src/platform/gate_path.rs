@@ -998,13 +998,15 @@ mod tests {
             Ok(_) => panic!("unsafe ancestor was admitted"),
         };
 
-        assert!(error.to_string().contains(&format!("path {:?}", root.path())));
-        assert!(error
-            .to_string()
-            .contains(&format!(
-                "owner uid {}",
-                std::os::unix::fs::MetadataExt::uid(&metadata)
-            )));
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("path {:?}", root.path()))
+        );
+        assert!(error.to_string().contains(&format!(
+            "owner uid {}",
+            std::os::unix::fs::MetadataExt::uid(&metadata)
+        )));
         assert!(error.to_string().contains("mode 775"));
     }
 
