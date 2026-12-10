@@ -1093,17 +1093,16 @@ pub(crate) fn scope_refusal_public_message(reason: &str) -> String {
         .and_then(safe_repo_relative_name);
     let mut rows = Vec::new();
     for (index, token) in reason.split_whitespace().enumerate() {
-        if token.trim_matches(|c: char| !c.is_ascii_alphanumeric()) == "row"
-            || token.trim_matches(|c: char| !c.is_ascii_alphanumeric()) == "rows"
+        if (token.trim_matches(|c: char| !c.is_ascii_alphanumeric()) == "row"
+            || token.trim_matches(|c: char| !c.is_ascii_alphanumeric()) == "rows")
+            && let Some(next) = reason.split_whitespace().nth(index + 1)
         {
-            if let Some(next) = reason.split_whitespace().nth(index + 1) {
-                for id in next
-                    .split(|c: char| !c.is_ascii_digit())
-                    .filter(|part| !part.is_empty())
-                {
-                    if !rows.iter().any(|seen| seen == id) {
-                        rows.push(id.to_string());
-                    }
+            for id in next
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|part| !part.is_empty())
+            {
+                if !rows.iter().any(|seen| seen == id) {
+                    rows.push(id.to_string());
                 }
             }
         }

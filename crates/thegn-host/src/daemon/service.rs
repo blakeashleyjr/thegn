@@ -10225,6 +10225,7 @@ mod tests {
         let error = anyhow::Error::new(crate::cmd::dispatch::DoneGateRefused {
             id: 7,
             reasons: vec!["x".into()],
+            evidence: vec![thegn_core::pipeline_run::VerifyRefusal::TrustedGateUnproven],
         });
         assert!(matches!(
             map_dispatch_status_error(error),
