@@ -191,6 +191,9 @@ missing or unavailable; presence checks do not cache that result as absent.
   `conditional_create = false` only for a compatible store that rejects that
   request header. Each hibernation capture uses its own immutable id with a
   128-bit random generation suffix, even when captures share a HEAD and second.
+  Snapshot authority keys are versioned and scoped to the controller database
+  and canonical repository/worktree paths. Older lossy snapshot prefixes are
+  quarantined and are not considered during restore.
 - `[placement.fleet_budget.<provider>]` — hourly burn budgets per provider
   (`fly`, `sprites`, `daytona`, `hetzner`, `digitalocean`, `machine0`),
   checked against the `thegn fleet cost` estimate. `warn_hourly` turns the

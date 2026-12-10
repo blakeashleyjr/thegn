@@ -42,8 +42,7 @@ impl FsSnapshotStore {
     fn prepare_dir(&self, dir: &Path) -> Result<()> {
         // Do not chmod ancestors such as /tmp or /home. Validate the configured
         // root, then each store-owned component below it independently.
-        thegn_core::fsperm::ensure_private_dir(&self.root)
-            .with_context(|| format!("prepare private snapshot root {}", self.root.display()))?;
+        self.prepare_root()?;
         let relative = dir
             .strip_prefix(&self.root)
             .context("snapshot path escaped store root")?;
@@ -76,6 +75,43 @@ impl FsSnapshotStore {
                 format!("prepare private snapshot directory {}", current.display())
             })?;
         }
+        Ok(())
+    }
+
+    fn prepare_root(&self) -> Result<()> {
+        let root = if self.root.is_absolute() {
+            self.root.clone()
+        } else {
+            std::env::current_dir()?.join(&self.root)
+        };
+        let mut current = PathBuf::from(std::path::MAIN_SEPARATOR.to_string());
+        for component in root.components().skip(1) {
+            current.push(component.as_os_str());
+            match fs::symlink_metadata(&current) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                    anyhow::bail!(
+                        "refusing non-directory snapshot root component {}",
+                        current.display()
+                    );
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir(&current).with_context(|| {
+                        format!("create snapshot root component {}", current.display())
+                    })?;
+                    if let Some(parent) = current.parent() {
+                        sync_directory(parent)?;
+                    }
+                    sync_directory(&current)?;
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("stat {}", current.display()));
+                }
+            }
+        }
+        thegn_core::fsperm::ensure_private_dir(&root)
+            .with_context(|| format!("prepare private snapshot root {}", root.display()))?;
+        sync_directory(&root)?;
         Ok(())
     }
 
@@ -167,6 +203,7 @@ impl FsSnapshotStore {
     fn read_file(path: &Path) -> Result<Vec<u8>> {
         let mut file = thegn_core::fsperm::open_regular_file_nofollow(path)
             .with_context(|| format!("open snapshot file {}", path.display()))?;
+        check_private_file(&file, path)?;
         let mut bytes = Vec::new();
         Read::by_ref(&mut file)
             .take(MAX_SNAPSHOT_FILE_BYTES + 1)
@@ -201,6 +238,7 @@ fn create_staging_file(dir: &Path, name: &str) -> Result<(PathBuf, File)> {
                 if !thegn_core::fsperm::owned_by_current_user(&meta) {
                     anyhow::bail!("snapshot staging file is owned by another user");
                 }
+                check_private_file(&file, &path)?;
                 return Ok((path, file));
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -230,11 +268,45 @@ fn check_private_directory(path: &Path, meta: &fs::Metadata) -> Result<()> {
             path.display()
         );
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o022 != 0 {
+            anyhow::bail!(
+                "snapshot directory {} is group- or world-writable",
+                path.display()
+            );
+        }
+    }
+    #[cfg(not(unix))]
     if thegn_core::fsperm::mode_bits(path)?.is_some_and(|mode| mode & 0o022 != 0) {
         anyhow::bail!(
             "snapshot directory {} is group- or world-writable",
             path.display()
         );
+    }
+    Ok(())
+}
+
+fn check_private_file(file: &File, path: &Path) -> Result<()> {
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("stat opened snapshot file {}", path.display()))?;
+    if !metadata.is_file() || !thegn_core::fsperm::owned_by_current_user(&metadata) {
+        anyhow::bail!(
+            "snapshot file {} is not an owner-owned regular file",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.mode() & 0o077 != 0 || metadata.nlink() != 1 {
+            anyhow::bail!(
+                "snapshot file {} is not private or has multiple links",
+                path.display()
+            );
+        }
     }
     Ok(())
 }
