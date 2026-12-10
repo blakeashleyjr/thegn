@@ -35,6 +35,11 @@ host-install option.
 - **THEN** the installer runs without bubblewrap and the CLI warns that it has
   host access
 
+#### Scenario: Installer output is redacted before presentation
+
+- **WHEN** a managed npm or Cargo installer writes output
+- **THEN** the CLI and diagnostic logs expose only bounded, redacted output
+
 ### Requirement: A managed tool is described by a declarative spec
 
 thegn SHALL represent each externally-acquired tool as a declarative

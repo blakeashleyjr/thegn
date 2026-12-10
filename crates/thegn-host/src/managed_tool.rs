@@ -625,6 +625,14 @@ fn tail_text(out: &Capture, err: &Capture) -> String {
     }
 }
 
+fn rendered_setup_output(captured: &Captured) -> String {
+    [captured.stdout.render(), captured.stderr.render()]
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// How a `thegn_proc` run ended, reduced to what decides the [`RunError`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EndKind {
@@ -806,12 +814,13 @@ fn run_bounded_with_cancel(
 /// runs in its own process group (a background group that opens `/dev/tty`
 /// would be stopped by SIGTTIN until the deadline). On the CLI, SIGINT/SIGTERM
 /// are forwarded to that group. Because output is piped, tools that draw
-/// progress bars on a TTY (npm, cargo) fall back to plain line output. Output is always captured (bounded, redacted) and
-/// the whole process tree is owned and killed on deadline; on the CLI the
-/// output is additionally echoed live, while under the TUI it is only logged so
-/// npm progress never paints over the alt-screen frame. Shared by the pi setup
-/// and generic tool installs. `fail` is the message when the child exits
-/// non-zero. Bounded by [`SETUP_CMD_TIMEOUT`].
+/// progress bars on a TTY (npm, cargo) fall back to plain line output. Output
+/// is always captured (bounded, redacted) and the whole process tree is owned
+/// and killed on deadline; on the CLI the
+/// bounded redacted output is shown after the process exits, while under the
+/// TUI it is logged so npm progress never paints over the alt-screen frame.
+/// Shared by the pi setup and generic tool installs. `fail` is the message
+/// when the child exits non-zero. Bounded by `SETUP_CMD_TIMEOUT`.
 // CLI path or off-loop (sprite provisioning runs it from spawn_blocking); the
 // blocking wait never happens on the event loop.
 pub fn run_setup_cmd(mut cmd: Command, ctx: &str, fail: &str) -> Result<()> {
@@ -820,7 +829,10 @@ pub fn run_setup_cmd(mut cmd: Command, ctx: &str, fail: &str) -> Result<()> {
         .env("SSH_ASKPASS_REQUIRE", "never")
         .env("GIT_ASKPASS", "true")
         .env("npm_config_progress", "false");
-    match run_bounded(&mut cmd, Limits::setup(), !tui) {
+    static NO_CANCEL: AtomicBool = AtomicBool::new(false);
+    let interrupt = (!tui).then(crate::platform::InterruptGuard::install);
+    let cancel = interrupt.as_ref().map_or(&NO_CANCEL, |guard| guard.flag());
+    match run_bounded_with_cancel(&mut cmd, Limits::setup(), cancel) {
         Ok(c) => {
             if c.pipe_held {
                 tracing::warn!(
@@ -837,6 +849,11 @@ pub fn run_setup_cmd(mut cmd: Command, ctx: &str, fail: &str) -> Result<()> {
                     stderr = %c.stderr.render(),
                     "managed-tool setup subprocess output (captured; not painted on the frame)"
                 );
+            } else if !tui {
+                let output = rendered_setup_output(&c);
+                if !output.is_empty() {
+                    let _ = writeln!(std::io::stderr(), "{output}");
+                }
             }
             Ok(())
         }
@@ -3045,6 +3062,24 @@ mod tests {
         };
         assert!(tail.contains("boom"));
         assert!(!tail.contains(&canary));
+    }
+
+    #[test]
+    fn cli_setup_output_is_redacted_before_presentation() {
+        let canary = format!("gh{}_{}", "p", "abcdefghijklmnopqrstuvwxyz0123456789");
+        let mut captured = Captured {
+            stdout: Capture::default(),
+            stderr: Capture::default(),
+            pipe_held: false,
+        };
+        captured
+            .stderr
+            .push(format!("installing token={canary}\n").as_bytes());
+
+        let rendered = rendered_setup_output(&captured);
+        assert!(rendered.contains("installing"));
+        assert!(!rendered.contains(&canary));
+        assert!(rendered.contains("***redacted***"));
     }
 
     #[test]
