@@ -345,19 +345,10 @@ fn fold_cred_dir(
     overrides.insert(home_env.to_string(), dir.to_string());
 }
 
-/// The managed HOME dir for a bundle's Tier-2/3 dotfiles
-/// (`$XDG_STATE_HOME/thegn/bundles/<slug>/home`).
-pub fn managed_home(bundle_name: &str) -> std::path::PathBuf {
-    util::xdg_state_home()
-        .join("thegn")
-        .join("bundles")
-        .join(util::slugify(bundle_name))
-        .join("home")
-}
-
-/// Resolve a managed home only when the configured bundle name has an
-/// unambiguous non-empty legacy slug. The readable legacy layout remains in use
-/// for names that have exactly one claimant.
+/// Resolve a managed HOME under a versioned identity derived from the exact
+/// bundle name, owning zone, and serialized bundle generation. The display
+/// prefix is readable; the digest is the path identity. Legacy slug homes are
+/// deliberately left untouched because their owner cannot be proven.
 pub fn managed_home_checked(cfg: &Config, bundle_name: &str) -> Option<std::path::PathBuf> {
     let slug = util::slugify(bundle_name);
     if slug.is_empty()
@@ -369,7 +360,26 @@ pub fn managed_home_checked(cfg: &Config, bundle_name: &str) -> Option<std::path
     {
         return None;
     }
-    Some(managed_home(bundle_name))
+    let bundle = cfg.bundle.get(bundle_name)?;
+    let generation = serde_json::to_vec(bundle).ok()?;
+    use sha2::{Digest, Sha256};
+    let mut identity = Sha256::new();
+    identity.update(b"thegn-managed-bundle-home-v1\0");
+    identity.update(bundle_name.as_bytes());
+    identity.update([0]);
+    identity.update(bundle.zone.as_bytes());
+    identity.update([0]);
+    identity.update(generation);
+    let digest = util::hex_lower(identity.finalize());
+    let prefix = &slug[..slug.len().min(40)];
+    let component = format!("v1-{prefix}-{}", &digest[..32]);
+    Some(
+        util::xdg_state_home()
+            .join("thegn")
+            .join("bundles")
+            .join(component)
+            .join("home"),
+    )
 }
 
 /// Dotfile effects for exactly the bundles authorized by composition.
@@ -1756,7 +1766,10 @@ mod tests {
         cfg.bundle.insert("work".into(), b);
         set_active(&db, Bind::Global, "/wt", None, "work").unwrap();
         let r = compose(&cfg, &db, "/wt", None, None);
-        let home = managed_home("work").to_string_lossy().into_owned();
+        let home = managed_home_checked(&cfg, "work")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         assert_eq!(get(&r.overrides, "HOME"), Some(home.as_str()));
         assert!(r.ensure_dirs.iter().any(|d| d == &home));
         assert!(r.mounts.iter().any(|m| m.dest == home));
@@ -1791,7 +1804,42 @@ mod tests {
         punctuation.bundle.insert("!!!".into(), Bundle::default());
         assert!(managed_home_checked(&punctuation, "!!!").is_none());
         assert!(managed_home_checked(&Config::default(), &"a".repeat(300)).is_none());
-        assert!(managed_home_checked(&Config::default(), "work").is_some());
+        let mut valid = Config::default();
+        valid.bundle.insert("work".into(), Bundle::default());
+        assert!(managed_home_checked(&valid, "work").is_some());
+    }
+
+    #[test]
+    fn managed_home_identity_is_versioned_and_zone_bound() {
+        let mut cfg = Config::default();
+        cfg.bundle.insert(
+            "client-a".into(),
+            Bundle {
+                zone: "client-a".into(),
+                ..Bundle::default()
+            },
+        );
+        cfg.bundle.insert(
+            "client-b".into(),
+            Bundle {
+                zone: "client-b".into(),
+                ..Bundle::default()
+            },
+        );
+
+        let client_a = managed_home_checked(&cfg, "client-a").unwrap();
+        let client_b = managed_home_checked(&cfg, "client-b").unwrap();
+        assert_ne!(client_a, client_b);
+        assert!(client_a
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("v1-client-a-"));
+
+        cfg.bundle.get_mut("client-a").unwrap().zone = "renamed-zone".into();
+        assert_ne!(client_a, managed_home_checked(&cfg, "client-a").unwrap());
     }
 
     #[cfg(unix)]

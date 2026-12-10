@@ -86,3 +86,16 @@ signature could not be recorded.
 
 - **WHEN** dotfiles have been published but their signature cannot be written
 - **THEN** materialization returns an error and the pane launch is refused
+
+### Requirement: Managed bundle homes use versioned identities
+
+A managed bundle HOME path SHALL include a readable display prefix and a
+collision-resistant identity derived from the exact bundle name, owning zone,
+and serialized bundle generation. A change to the bundle's zone or generation
+SHALL select a different HOME path. Legacy slug-only homes SHALL NOT be reused
+without an ownership proof.
+
+#### Scenario: Bundle HOME changes with its zone
+
+- **WHEN** a bundle's owning zone changes
+- **THEN** its managed HOME resolves to a different versioned identity path
