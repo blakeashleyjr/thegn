@@ -628,6 +628,19 @@ def self_test() -> int:
     argv, message = plan("push", ["--secret", "NIX_GITHUB_TOKEN=abc"], ["?? .github/actions/evil/action.yml"], "abc123")
     cases.append(("credential-untracked-action-refused", argv is None and ".github/actions/evil/action.yml" in message))
 
+    argv, message = plan(
+        "push",
+        ["--secret", "NIX_GITHUB_TOKEN=abc"],
+        [" M .github/actions/ci-setup/action.yml"],
+        "abc123",
+    )
+    cases.append(
+        (
+            "credential-modified-local-action-refused",
+            argv is None and ".github/actions/ci-setup/action.yml" in message,
+        )
+    )
+
     argv, message = plan("push", ["--secret", "NIX_GITHUB_TOKEN=abc"], None, "abc123")
     cases.append(("credential-without-git-refused", argv is None and "need git" in message))
 
@@ -660,6 +673,40 @@ def self_test() -> int:
             and clean_message == "",
         )
     )
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        temp_root = Path(temp_dir)
+        (temp_root / ".actrc").write_text(
+            "-P ubuntu-latest=img/x@sha256:" + "a" * 64 + "\n"
+        )
+        saved_root = ROOT
+        saved_user_actrc_tokens = user_actrc_tokens
+        saved_execvp = os.execvp
+        executions: list[list[str]] = []
+        try:
+            globals()["ROOT"] = temp_root
+            globals()["user_actrc_tokens"] = lambda _env: []
+            os.execvp = lambda _program, command: executions.append(command)
+            secret_file_results: list[tuple[int, list[str]]] = []
+            for secret_contents in (None, "", "NIX_GITHUB_TOKEN=legacy\n"):
+                secret_file = temp_root / ".secrets"
+                if secret_contents is None:
+                    secret_file.unlink(missing_ok=True)
+                else:
+                    secret_file.write_text(secret_contents)
+                executions.clear()
+                secret_file_results.append((main(["push"]), list(executions)))
+        finally:
+            globals()["ROOT"] = saved_root
+            globals()["user_actrc_tokens"] = saved_user_actrc_tokens
+            os.execvp = saved_execvp
+        expected = ["act", "push", "--rm", "--secret-file", os.devnull]
+        cases.append(
+            (
+                "missing-blank-and-populated-secrets-files-remain-anonymous",
+                secret_file_results == [(127, [expected])] * 3,
+            )
+        )
 
     argv, _ = plan("push", ["-j", "lint"], None, None)
     cases.append(("job-flag-passthrough", argv == ["act", "push", "-j", "lint", "--rm", "--secret-file", os.devnull]))

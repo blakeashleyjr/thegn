@@ -106,7 +106,9 @@ pinned by its index digest, and `linux/amd64` keeps runs identical on Apple
 silicon. The current guard admits only the exact digest in `.actrc`, including
 for user actrc and command-line mappings. Wiring this local image to THE-413's
 shared digest-admission/update mechanism remains follow-up work; the guard does
-not stop a clean but unreviewed revision from changing `.actrc` itself.
+not stop a clean but unreviewed revision from changing `.actrc` itself. If the
+shared THE-413 image admission is unavailable, this local pin is not an
+independent approval of the image.
 `just act` and `just act-job` refuse runs unless every selected image matches
 the pinned digest, and reject overrides that change or add platform mappings.
 Runs are anonymous by default, even
@@ -121,8 +123,10 @@ the token's GitHub permission set; use the narrowest token suitable for public
 read rate-limit access. A credentialed run refuses unless `.github/` and the
 repository's `.actrc` match HEAD, and prints the HEAD it is bound to. That is a
 clean-checkout boundary, not an approved revision identity; the guard does not
-verify a revision against a trusted branch or admission record. Other
-uncommitted files still run. The guard reads the user actrc files at `~/.actrc` and
+verify a revision against a trusted branch or admission record, so credentialed
+execution is not yet bound to an approved workflow and local-action revision.
+Other uncommitted files still run. The guard reads the user actrc files at
+`~/.actrc` and
 `$XDG_CONFIG_HOME/act/actrc` (default `~/.config/act/actrc`), where act can also
 read secret or reuse flags. An existing user actrc that cannot be read refuses
 the run and names only its path. Every run uses `--rm`, and the guard refuses
@@ -139,7 +143,9 @@ passes `--rm`, so act removes its containers after a failed run. The token is
 unnecessary for anonymous access to current public flake inputs. Disposable
 containers limit cross-run state retention, but act still relies on the local
 container engine and its host configuration; this is not a VM boundary or a
-proof that untrusted workflow code is harmless to the developer machine.
+proof that untrusted workflow code is harmless to the developer machine. The
+guard has no separate quarantine step for an interrupted run; inspect and
+remove a leftover container with `just act-clean` before another run.
 
 ### Caveats
 
