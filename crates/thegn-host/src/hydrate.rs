@@ -4382,6 +4382,14 @@ fn local_repo_presence(cwd: &std::path::Path) -> bool {
         return *found;
     }
 
+    let found = local_repo_presence_from(cwd, None);
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(cwd.to_path_buf(), (Instant::now(), found));
+    }
+    found
+}
+
+fn local_repo_presence_from(cwd: &std::path::Path, boundary: Option<&std::path::Path>) -> bool {
     let mut found = false;
     let mut path = cwd;
     loop {
@@ -4397,6 +4405,9 @@ fn local_repo_presence(cwd: &std::path::Path) -> bool {
                 break;
             }
         }
+        if boundary == Some(path) {
+            break;
+        }
         let Some(parent) = path.parent() else {
             break;
         };
@@ -4404,9 +4415,6 @@ fn local_repo_presence(cwd: &std::path::Path) -> bool {
             break;
         }
         path = parent;
-    }
-    if let Ok(mut cache) = cache.lock() {
-        cache.insert(cwd.to_path_buf(), (Instant::now(), found));
     }
     found
 }
