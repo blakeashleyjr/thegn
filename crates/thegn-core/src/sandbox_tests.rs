@@ -571,6 +571,28 @@ fn mount_drift_cleanup_refuses_launch_for_each_fake_engine_outcome() {
 }
 
 #[test]
+fn missing_container_confirmation_requires_a_backend_engine_response() {
+    use crate::sandbox::{Backend, inspect_reports_missing_container};
+
+    assert!(inspect_reports_missing_container(
+        Backend::Docker,
+        "Error: No such object: abc123"
+    ));
+    assert!(inspect_reports_missing_container(
+        Backend::Podman,
+        "Error: no such container abc123"
+    ));
+    assert!(!inspect_reports_missing_container(
+        Backend::Docker,
+        "kubectl exec: container not found"
+    ));
+    assert!(!inspect_reports_missing_container(
+        Backend::Docker,
+        "ssh: connection refused: no such object: abc123"
+    ));
+}
+
+#[test]
 fn memory_limit_on_macos_local_host_warns_not_refuses() {
     // Backend::None is the existing local host path; this tree has no distinct
     // Seatbelt backend yet. The unavailable availability cap is advisory.

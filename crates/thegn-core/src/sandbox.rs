@@ -3699,6 +3699,19 @@ pub(crate) fn remove_container(spec: &SandboxSpec) -> Option<bool> {
     run_control_owned(spec, &rm, PROBE_TIMEOUT)
 }
 
+/// Best-effort removal for cleanup callers that do not need to report status.
+/// The post-create drift path uses `remove_and_confirm_container` instead.
+pub(crate) fn remove_container_best_effort(spec: &SandboxSpec) {
+    if remove_container(spec).is_none() {
+        tracing::debug!(
+            target: "thegn::sandbox",
+            container = %spec.name,
+            backend = spec.backend.label(),
+            "best-effort container removal timed out or could not start"
+        );
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RemovalConfirmation {
     Removed,
@@ -3737,7 +3750,7 @@ fn remove_and_confirm_container(spec: &SandboxSpec) -> RemovalConfirmation {
             container = %spec.name,
             backend = spec.backend.label(),
             ?result,
-            "mount-drift cleanup could not confirm container removal; left for the reaper"
+            "mount-drift cleanup could not confirm container removal"
         );
     }
     result
@@ -3753,17 +3766,37 @@ fn container_inspect_presence(spec: &SandboxSpec) -> Option<bool> {
     let full = spec.placement.control_argv(&inspect);
     match output_and_stderr_with_timeout(&full, PROBE_TIMEOUT) {
         Some((true, _, _)) => Some(true),
-        Some((false, _, stderr)) if inspect_reports_missing_container(&stderr) => Some(false),
+        Some((false, _, stderr)) if inspect_reports_missing_container(spec.backend, &stderr) => {
+            Some(false)
+        }
         Some((false, _, _)) | None => None,
     }
 }
 
-fn inspect_reports_missing_container(stderr: &str) -> bool {
+fn inspect_reports_missing_container(backend: Backend, stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
-    lower.contains("no such object")
-        || lower.contains("no such container")
-        || lower.contains("no container with name or id")
-        || lower.contains("container not found")
+    if [
+        "connection refused",
+        "connection timed out",
+        "could not resolve hostname",
+        "unable to connect",
+        "unable to upgrade connection",
+        "error dialing backend",
+        "ssh: connect to host",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return false;
+    }
+    match backend {
+        Backend::Docker => lower.contains("no such object:"),
+        Backend::Podman | Backend::PodmanRootful => {
+            lower.contains("no such container") || lower.contains("no container with name or id")
+        }
+        Backend::Apple => lower.contains("no container with name or id"),
+        _ => false,
+    }
 }
 
 pub(crate) fn mount_drift_cleanup_error(
@@ -3774,13 +3807,13 @@ pub(crate) fn mount_drift_cleanup_error(
     let detail = match cleanup {
         RemovalConfirmation::Removed => format!("container '{container}' was removed"),
         RemovalConfirmation::RemoveFailed => format!(
-            "removal of container '{container}' failed; cleanup was recorded for the reaper"
+            "removal of container '{container}' failed; manual cleanup may be required"
         ),
         RemovalConfirmation::StillPresent => format!(
-            "container '{container}' is still present after a successful remove command; cleanup was recorded for the reaper"
+            "container '{container}' is still present after a successful remove command; manual cleanup may be required"
         ),
         RemovalConfirmation::Unconfirmed => format!(
-            "removal of container '{container}' could not be confirmed; cleanup was recorded for the reaper"
+            "removal of container '{container}' could not be confirmed; manual cleanup may be required"
         ),
     };
     format!("sandbox mount drift after create: {why}; {detail}; the launch was refused")
@@ -4125,7 +4158,7 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
             "sandbox: container '{}' policy, image or mounts changed (config changed); recreating",
             spec.name
         ));
-        drop(remove_container(spec));
+        remove_container_best_effort(spec);
     }
     // Build the image now (synchronous, correct ordering) when a Dockerfile
     // build was requested — the tag is `spec.image`, so the run below finds it.
@@ -4201,7 +4234,7 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
     // containers work. Retry without keep-id so an explicit rootless Podman
     // selection still produces a real container instead of forcing host use.
     if spec.backend == Backend::Podman {
-        drop(remove_container(spec));
+        remove_container_best_effort(spec);
         let (retry, stdin) = oci_create_argv_and_stdin(
             spec,
             oci_create_opts_with_keep_id(spec, false)?,

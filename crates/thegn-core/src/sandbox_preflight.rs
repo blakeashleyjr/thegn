@@ -127,7 +127,7 @@ pub(crate) fn preflight_exec_with(spec: &SandboxSpec, run: &PreflightRunner) -> 
                     .compose_spec()
                     .is_some_and(|compose| compose.has_service())
                 {
-                    drop(crate::sandbox::remove_container(spec));
+                    crate::sandbox::remove_container_best_effort(spec);
                 }
                 return Err(failure.one_line());
             }
