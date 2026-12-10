@@ -418,6 +418,9 @@ unverified and SHALL be reported as host-process isolation. For local Compose,
 runtime inspection SHALL attest every container ID returned by the project
 listing before the requested isolation class is reported; missing, extra, or
 mismatched inspected IDs SHALL downgrade the report to host-process isolation.
+OCI preflight and Compose startup refusals SHALL retain distinct timeout,
+output-limit, spawn, supervision, and read failure classes; captured output
+exceeding its bound SHALL be reported as an output-limit refusal.
 A kept OCI container SHALL be reused for a sealed spec only when it carries
 `thegn.seal_home=1` and binds exactly the required mounts, and a
 non-sealed spec SHALL NOT reuse a sealed container. The devenv `/nix` bind SHALL

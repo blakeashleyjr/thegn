@@ -235,6 +235,9 @@ pub(crate) fn teardown_projects_for(
 pub(crate) enum ComposeError {
     Unsupported { backend: &'static str },
     Spawn,
+    Supervise(thegn_proc::ProcError),
+    Wait(thegn_proc::ProcError),
+    Read(thegn_proc::ProcError),
     Timeout,
     Exit { code: Option<i32>, stderr: String },
     OutputLimit,
@@ -248,6 +251,9 @@ impl fmt::Display for ComposeError {
                 write!(f, "Compose is unsupported for backend '{backend}'")
             }
             Self::Spawn => write!(f, "unable to run Compose command"),
+            Self::Supervise(error) => write!(f, "unable to supervise Compose command: {error}"),
+            Self::Wait(error) => write!(f, "unable to wait for Compose command: {error}"),
+            Self::Read(error) => write!(f, "unable to read Compose output: {error}"),
             Self::Timeout => write!(f, "Compose command timed out"),
             Self::Exit { code, stderr } => write!(
                 f,
@@ -261,6 +267,14 @@ impl fmt::Display for ComposeError {
 }
 
 impl std::error::Error for ComposeError {}
+
+fn compose_capture_failure(error: thegn_proc::ProcError) -> ComposeError {
+    match error {
+        thegn_proc::ProcError::OutputLimit(_) => ComposeError::OutputLimit,
+        error @ thegn_proc::ProcError::Read { .. } => ComposeError::Read(error),
+        error => ComposeError::Wait(error),
+    }
+}
 
 /// Host source in the effective Compose model reaches a path protected by thegn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1496,23 +1510,25 @@ pub(crate) fn run_up_checked(
     );
     let (up_success, up_code) = match &up_outcome {
         ProcOutcome::Exited { status, .. } => (status.success(), status.code()),
-        ProcOutcome::Timeout => return Err(ComposeError::Timeout),
-        ProcOutcome::Spawn | ProcOutcome::Wait | ProcOutcome::Read => {
-            return Err(ComposeError::Spawn);
-        }
+        ProcOutcome::Timeout(_) => return Err(ComposeError::Timeout),
+        ProcOutcome::OutputLimit(_) => return Err(ComposeError::OutputLimit),
+        ProcOutcome::Spawn(_) => return Err(ComposeError::Spawn),
+        ProcOutcome::Supervise(error) => return Err(ComposeError::Supervise(error.clone())),
+        ProcOutcome::Wait(error) => return Err(ComposeError::Wait(error.clone())),
+        ProcOutcome::Read(error) => return Err(ComposeError::Read(error.clone())),
     };
     if !up_success {
         let stderr = up_outcome
-            .into_stderr()
+            .try_into_stderr()
             .map(|(_, stderr)| stderr)
-            .unwrap_or_else(|| "<stderr truncated>".into());
+            .unwrap_or_else(|_| "<stderr truncated>".into());
         return Err(ComposeError::Exit {
             code: up_code,
             stderr,
         });
     }
-    if up_outcome.into_stderr().is_none() {
-        return Err(ComposeError::OutputLimit);
+    if let Err(error) = up_outcome.try_into_stderr() {
+        return Err(compose_capture_failure(error));
     }
 
     let ps_outcome = run_bounded(
@@ -1525,22 +1541,26 @@ pub(crate) fn run_up_checked(
     );
     let (ps_success, ps_code) = match &ps_outcome {
         ProcOutcome::Exited { status, .. } => (status.success(), status.code()),
-        ProcOutcome::Timeout => return Err(ComposeError::Timeout),
-        ProcOutcome::Spawn | ProcOutcome::Wait | ProcOutcome::Read => {
-            return Err(ComposeError::Spawn);
-        }
+        ProcOutcome::Timeout(_) => return Err(ComposeError::Timeout),
+        ProcOutcome::OutputLimit(_) => return Err(ComposeError::OutputLimit),
+        ProcOutcome::Spawn(_) => return Err(ComposeError::Spawn),
+        ProcOutcome::Supervise(error) => return Err(ComposeError::Supervise(error.clone())),
+        ProcOutcome::Wait(error) => return Err(ComposeError::Wait(error.clone())),
+        ProcOutcome::Read(error) => return Err(ComposeError::Read(error.clone())),
     };
     if !ps_success {
         let stderr = ps_outcome
-            .into_stderr()
+            .try_into_stderr()
             .map(|(_, stderr)| stderr)
-            .unwrap_or_else(|| "<stderr truncated>".into());
+            .unwrap_or_else(|_| "<stderr truncated>".into());
         return Err(ComposeError::Exit {
             code: ps_code,
             stderr,
         });
     }
-    let (_, running) = ps_outcome.into_stdout().ok_or(ComposeError::OutputLimit)?;
+    let (_, running) = ps_outcome
+        .try_into_stdout()
+        .map_err(compose_capture_failure)?;
     if running.trim().is_empty() {
         return Err(ComposeError::NotRunning);
     }
@@ -1570,7 +1590,12 @@ fn up_attested(
     );
     let status = match &inspection {
         ProcOutcome::Exited { status, .. } => Some((status.success(), status.code())),
-        ProcOutcome::Timeout | ProcOutcome::Spawn | ProcOutcome::Wait | ProcOutcome::Read => None,
+        ProcOutcome::Timeout(_)
+        | ProcOutcome::OutputLimit(_)
+        | ProcOutcome::Spawn(_)
+        | ProcOutcome::Supervise(_)
+        | ProcOutcome::Wait(_)
+        | ProcOutcome::Read(_) => None,
     };
     if !blocked_env.is_empty() && !matches!(status, Some((true, _))) {
         return Err(anyhow::anyhow!(
@@ -1579,8 +1604,8 @@ fn up_attested(
     }
     let mut inspected_config = None;
     let verified = match status {
-        Some((true, _)) => match inspection.into_stdout() {
-            Some((true, output)) => {
+        Some((true, _)) => match inspection.try_into_stdout() {
+            Ok((true, output)) => {
                 match protected_binds_with_classes(&output, &guard.protected, &guard.classes) {
                     Ok(Some(refusal)) => return Err(anyhow::Error::new(refusal)),
                     Ok(None) => {}
@@ -1606,7 +1631,7 @@ fn up_attested(
                 inspected_config = Some(output);
                 None
             }
-            Some((false, _)) | None => {
+            Ok((false, _)) | Err(_) => {
                 return Err(anyhow::anyhow!(
                     "effective Compose config could not be verified: output exceeded its size limit"
                 ));
@@ -1614,8 +1639,12 @@ fn up_attested(
         },
         Some((false, code)) => Some(format!("Compose config exited with status {code:?}")),
         None => match inspection {
-            ProcOutcome::Timeout => Some("Compose config inspection timed out".into()),
-            ProcOutcome::Spawn | ProcOutcome::Wait | ProcOutcome::Read => {
+            ProcOutcome::Timeout(_) => Some("Compose config inspection timed out".into()),
+            ProcOutcome::Spawn(_)
+            | ProcOutcome::OutputLimit(_)
+            | ProcOutcome::Supervise(_)
+            | ProcOutcome::Wait(_)
+            | ProcOutcome::Read(_) => {
                 Some("Compose config inspection could not run".into())
             }
             ProcOutcome::Exited { .. } => Some("Compose config inspection failed".into()),
@@ -1830,6 +1859,24 @@ mod tests {
         assert_eq!(
             ComposeError::Spawn.to_string(),
             "unable to run Compose command"
+        );
+        assert_eq!(
+            ComposeError::Supervise(thegn_proc::ProcError::Supervise {
+                message: "waitid failed".into(),
+            })
+            .to_string(),
+            "unable to supervise Compose command: could not observe the process: waitid failed"
+        );
+        assert_eq!(
+            ComposeError::Wait(thegn_proc::ProcError::Cancelled).to_string(),
+            "unable to wait for Compose command: cancelled"
+        );
+        assert_eq!(
+            ComposeError::Read(thegn_proc::ProcError::Read {
+                which: thegn_proc::Which::Stderr,
+            })
+            .to_string(),
+            "unable to read Compose output: could not read stderr to EOF"
         );
         assert_eq!(
             ComposeError::Timeout.to_string(),
@@ -2494,6 +2541,15 @@ mod tests {
             run_up_checked(
                 &shell("true"),
                 &shell("head -c 5000 /dev/zero"),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            ),
+            Err(ComposeError::OutputLimit)
+        );
+        assert_eq!(
+            run_up_checked(
+                &shell("head -c 70000 /dev/zero >&2"),
+                &shell("echo unused"),
                 Duration::from_secs(1),
                 Duration::from_secs(1),
             ),
