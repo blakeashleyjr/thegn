@@ -100,9 +100,81 @@ grep -Fq "PROVIDER=ssh" "$TMP/ssh.out"
 grep -Fq "thegn config get env.box --json" "$ssh_calls"
 grep -Fq "thegn env set box" "$ssh_calls"
 
-grep -Fq 'for _ in $(seq 1 120); do' "$SCRIPT"
-grep -Fq 'self_test_cleanup 1' "$SCRIPT"
-grep -Fq 'local cleanup_local_session="${local_session:-}"' "$SCRIPT"
-grep -Fq 'local cleanup_remote_session="${remote_session:-}"' "$SCRIPT"
+startup_bin="$TMP/startup-bin"
+mkdir -p "$startup_bin"
+cat >"$startup_bin/thegn" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+"daemon")
+  printf '%s\n' "$$" >"$STUB_DAEMON_PID_FILE"
+  printf '%s\n' "${THEGN_DIR%/*}" >"$STUB_SCRATCH_FILE"
+  sleep 30 &
+  child_pid=$!
+  trap 'kill "$child_pid" 2>/dev/null || true; wait "$child_pid" 2>/dev/null || true' EXIT TERM INT
+  wait "$child_pid"
+  ;;
+"daemon stop") exit 0 ;;
+"session list --json")
+  if [ "${STUB_SESSION_MODE:-ready-after}" = stall ]; then
+    printf '%s\n' "$$" >"$STUB_PROBE_PID_FILE"
+    exec sleep 10
+  fi
+  probes=0
+  [ ! -f "$STUB_PROBE_COUNT_FILE" ] || read -r probes <"$STUB_PROBE_COUNT_FILE"
+  probes=$((probes + 1))
+  printf '%s\n' "$probes" >"$STUB_PROBE_COUNT_FILE"
+  [ "$probes" -lt "${STUB_READY_AFTER_PROBES:-31}" ] && exit 1
+  printf '%s\n' '[]'
+  ;;
+esac
+exit 0
+STUB
+chmod +x "$startup_bin/thegn"
+
+run_startup_self_test() {
+  label="$1"
+  shift
+  startup_start="$(python3 -I -c 'import time; print(time.monotonic())')"
+  set +e
+  env THEGN_BIN="$startup_bin/thegn" \
+    STUB_DAEMON_PID_FILE="$TMP/$label.daemon-pid" \
+    STUB_SCRATCH_FILE="$TMP/$label.scratch" \
+    STUB_PROBE_PID_FILE="$TMP/$label.probe-pid" \
+    STUB_PROBE_COUNT_FILE="$TMP/$label.probe-count" \
+    RP_SELF_TEST_STARTUP_ONLY=1 "$@" bash "$SCRIPT" --self-test \
+    >"$TMP/$label.out" 2>&1
+  STARTUP_SELF_TEST_RC=$?
+  set -e
+  STARTUP_SELF_TEST_ELAPSED="$(STARTUP_START="$startup_start" python3 -I -c 'import os, time; print(time.monotonic() - float(os.environ["STARTUP_START"]))')"
+}
+
+run_startup_self_test ready-after-old-cutoff \
+  RP_SELF_TEST_STARTUP_TIMEOUT_SECONDS=3 RP_SELF_TEST_RETRY_INTERVAL_SECONDS=0.01 \
+  STUB_SESSION_MODE=ready-after STUB_READY_AFTER_PROBES=31
+[ "$STARTUP_SELF_TEST_RC" -eq 0 ]
+[ "$(cat "$TMP/ready-after-old-cutoff.probe-count")" -eq 31 ]
+scratch_path="$(cat "$TMP/ready-after-old-cutoff.scratch")"
+[ ! -e "$scratch_path" ]
+daemon_pid="$(cat "$TMP/ready-after-old-cutoff.daemon-pid")"
+! kill -0 "$daemon_pid" 2>/dev/null
+
+run_startup_self_test never-ready \
+  RP_SELF_TEST_STARTUP_TIMEOUT_SECONDS=0.25 RP_SELF_TEST_RETRY_INTERVAL_SECONDS=0.05 \
+  STUB_SESSION_MODE=stall
+[ "$STARTUP_SELF_TEST_RC" -eq 1 ]
+grep -Fq 'self-test: daemon did not answer session list within 0.25 s' "$TMP/never-ready.out"
+! grep -Fq 'unbound variable' "$TMP/never-ready.out"
+python3 -I - "$STARTUP_SELF_TEST_ELAPSED" <<'PY'
+import sys
+
+if float(sys.argv[1]) >= 5:
+    raise SystemExit("stalled session list exceeded the shared startup deadline")
+PY
+probe_pid="$(cat "$TMP/never-ready.probe-pid")"
+! kill -0 "$probe_pid" 2>/dev/null
+scratch_path="$(cat "$TMP/never-ready.scratch")"
+[ ! -e "$scratch_path" ]
+daemon_pid="$(cat "$TMP/never-ready.daemon-pid")"
+! kill -0 "$daemon_pid" 2>/dev/null
 
 echo "remote-parity-startup-test: PASS"
