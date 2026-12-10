@@ -18,7 +18,9 @@
 use crate::sandbox::{Backend, SandboxLimits, SandboxSpec};
 use crate::sandbox_backend::HostOs;
 use crate::util;
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Parent user slice that every capped worktree pane joins, so the *aggregate*
 /// CPU of all thegn panes is bounded by a single `CPUQuota` (set once at host
@@ -209,10 +211,63 @@ pub fn detect_cap_facts() -> CapFacts {
 /// wrapper passes these explicitly because some callers deliberately clear
 /// their child environment; the wrapped command removes them again before it
 /// enters the sandbox.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ScopeBusEnv {
     runtime_dir: Option<String>,
     bus_address: Option<String>,
+}
+
+const SCOPE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const SCOPE_PROBE_TTL: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Copy)]
+struct ScopeProbeResult {
+    usable: bool,
+    checked_at: Instant,
+}
+
+static SCOPE_PROBES: OnceLock<Mutex<HashMap<ScopeBusEnv, ScopeProbeResult>>> = OnceLock::new();
+
+fn scope_probe_cache() -> &'static Mutex<HashMap<ScopeBusEnv, ScopeProbeResult>> {
+    SCOPE_PROBES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_scope_probe(bus_env: &ScopeBusEnv, now: Instant) -> Option<bool> {
+    let mut cache = scope_probe_cache().lock().ok()?;
+    cache.retain(|_, result| {
+        now.saturating_duration_since(result.checked_at) < SCOPE_PROBE_TTL
+    });
+    cache.get(bus_env).map(|result| result.usable)
+}
+
+fn remember_scope_probe(bus_env: ScopeBusEnv, usable: bool, now: Instant) {
+    if let Ok(mut cache) = scope_probe_cache().lock() {
+        cache.retain(|_, result| {
+            now.saturating_duration_since(result.checked_at) < SCOPE_PROBE_TTL
+        });
+        cache.insert(
+            bus_env,
+            ScopeProbeResult {
+                usable,
+                checked_at: now,
+            },
+        );
+    }
+}
+
+fn forget_scope_probe(bus_env: &ScopeBusEnv) {
+    if let Ok(mut cache) = scope_probe_cache().lock() {
+        cache.remove(bus_env);
+    }
+}
+
+fn scope_usable_cached(bus_env: &ScopeBusEnv, probe: impl FnOnce() -> bool) -> bool {
+    if let Some(usable) = cached_scope_probe(bus_env, Instant::now()) {
+        return usable;
+    }
+    let usable = probe();
+    remember_scope_probe(bus_env.clone(), usable, Instant::now());
+    usable
 }
 
 fn scope_bus_env(
@@ -667,7 +722,7 @@ fn systemd_bytes(value: &str) -> Option<String> {
     Some(format!("{num}{unit}"))
 }
 
-/// [`systemd_bytes`] with a passthrough for a bare byte count, for the argv
+/// `systemd_bytes` with a passthrough for a bare byte count, for the argv
 /// builders: `MemoryMax=1073741824` is as valid as `MemoryMax=1G`.
 fn systemd_mem_arg(value: &str) -> Option<String> {
     let v = value.trim();
@@ -797,7 +852,7 @@ pub(crate) fn wrap_pane_argv(spec: &SandboxSpec, argv: Vec<String>) -> Vec<Strin
     wrap_argv_role(spec, argv, false)
 }
 
-/// Like [`wrap_pane_argv`], for a sandboxed background job (sealed gate, stage
+/// Like `wrap_pane_argv`, for a sandboxed background job (sealed gate, stage
 /// executor, queue agent): background caps only, and any pane-only `-p`
 /// properties the Systemd backend wrote inline are peeled back off.
 pub(crate) fn wrap_background_entry_argv(spec: &SandboxSpec, argv: Vec<String>) -> Vec<String> {
@@ -1076,15 +1131,15 @@ fn background_scope_usable() -> bool {
 }
 
 fn background_scope_usable_with_env(bus_env: &ScopeBusEnv) -> bool {
-    let mut command = std::process::Command::new("env");
+    let mut argv = vec!["env".to_string()];
     if let Some(runtime_dir) = &bus_env.runtime_dir {
-        command.arg(format!("XDG_RUNTIME_DIR={runtime_dir}"));
+        argv.push(format!("XDG_RUNTIME_DIR={runtime_dir}"));
     }
     if let Some(bus_address) = &bus_env.bus_address {
-        command.arg(format!("DBUS_SESSION_BUS_ADDRESS={bus_address}"));
+        argv.push(format!("DBUS_SESSION_BUS_ADDRESS={bus_address}"));
     }
-    command
-        .args([
+    argv.extend(
+        [
             "systemd-run",
             "--user",
             "--scope",
@@ -1095,11 +1150,29 @@ fn background_scope_usable_with_env(bus_env: &ScopeBusEnv) -> bool {
             "--unsetenv=DBUS_SESSION_BUS_ADDRESS",
             "--",
             "true",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    command.status().map(|s| s.success()).unwrap_or(false)
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
+    scope_usable_cached(bus_env, || {
+        crate::sandbox::status_with_timeout(&argv, SCOPE_PROBE_TIMEOUT).unwrap_or(false)
+    })
+}
+
+/// Forget the cached user-manager scope check after a pane scope could not be
+/// launched. The next host pane open will check the current manager again.
+pub fn invalidate_scope_probe() {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .and_then(|value| value.into_string().ok())
+        .filter(|value| !value.is_empty());
+    let bus_address = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+        .and_then(|value| value.into_string().ok())
+        .filter(|value| !value.is_empty());
+    let bus_env = ScopeBusEnv {
+        runtime_dir,
+        bus_address,
+    };
+    forget_scope_probe(&bus_env);
 }
 
 /// Wrap a thegn-spawned **background job** — the merge-queue gate, an agent
@@ -1493,7 +1566,7 @@ enum CapRole {
 
 /// Wrap a host-toolchain argv (bwrap / bare shell) so its whole process tree is
 /// CPU-capped. Pure over `mech` for testability. Attaches it to the shared
-/// [`CPU_SLICE`] (aggregate ceiling) and — for [`CapRole::Pane`] only, see that
+/// [`CPU_SLICE`] (aggregate ceiling) and — for `CapRole::Pane` only, see that
 /// type — adds the per-pane `CPUQuota` from `[sandbox.limits] cpu`. Returns
 /// `argv` unchanged when there is nothing to enforce, the backend isn't a local
 /// host-toolchain shell, or the argv already starts with `systemd-run` (the
@@ -1509,7 +1582,7 @@ fn cap_prefix(
     cap_prefix_named(backend, is_local, limits, argv, mech, role, None)
 }
 
-/// [`cap_prefix`] with an optional transient unit name. The name lands only on
+/// `cap_prefix` with an optional transient unit name. The name lands only on
 /// the [`CpuCap::ScopeHard`] prefix (`--unit=<name>`); `nice` has no unit.
 fn cap_prefix_named(
     backend: Backend,
@@ -2291,6 +2364,80 @@ mod tests {
         assert_eq!(scope_skipped_note(true, true, true, true), None);
         assert_eq!(scope_skipped_note(false, true, false, true), None);
         assert_eq!(scope_skipped_note(true, false, false, true), None);
+    }
+
+    #[test]
+    fn scope_probe_cache_is_keyed_by_manager_and_expires() {
+        let now = Instant::now();
+        let first = ScopeBusEnv {
+            runtime_dir: Some("/runtime/build-host-1".into()),
+            bus_address: Some("unix:path=/runtime/build-host-1/bus".into()),
+        };
+        let moved = ScopeBusEnv {
+            runtime_dir: Some("/runtime/build-host-1".into()),
+            bus_address: Some("unix:path=/runtime/build-host-1/alternate-bus".into()),
+        };
+        remember_scope_probe(first.clone(), true, now);
+        assert_eq!(cached_scope_probe(&first, now), Some(true));
+        assert_eq!(cached_scope_probe(&moved, now), None);
+        assert_eq!(cached_scope_probe(&first, now + SCOPE_PROBE_TTL), None);
+        forget_scope_probe(&first);
+    }
+
+    #[test]
+    fn scope_probe_is_reused_for_the_same_manager_and_repeated_after_a_bus_move() {
+        let first = ScopeBusEnv {
+            runtime_dir: Some("/runtime/example-host".into()),
+            bus_address: Some("unix:path=/runtime/example-host/bus".into()),
+        };
+        let moved = ScopeBusEnv {
+            runtime_dir: first.runtime_dir.clone(),
+            bus_address: Some("unix:path=/runtime/example-host/moved-bus".into()),
+        };
+        let first_calls = std::cell::Cell::new(0);
+        assert!(scope_usable_cached(&first, || {
+            first_calls.set(first_calls.get() + 1);
+            true
+        }));
+        assert!(scope_usable_cached(&first, || {
+            first_calls.set(first_calls.get() + 1);
+            false
+        }));
+        assert_eq!(first_calls.get(), 1);
+        let moved_calls = std::cell::Cell::new(0);
+        assert!(!scope_usable_cached(&moved, || {
+            moved_calls.set(moved_calls.get() + 1);
+            false
+        }));
+        assert_eq!(moved_calls.get(), 1);
+        forget_scope_probe(&first);
+        forget_scope_probe(&moved);
+    }
+
+    #[test]
+    fn stopped_manager_probe_is_cached_as_unusable_until_expiry() {
+        let now = Instant::now();
+        let stopped = ScopeBusEnv {
+            runtime_dir: Some("/runtime/stopped-manager".into()),
+            bus_address: Some("unix:path=/runtime/stopped-manager/bus".into()),
+        };
+        remember_scope_probe(stopped.clone(), false, now);
+        assert_eq!(cached_scope_probe(&stopped, now), Some(false));
+        assert_eq!(cached_scope_probe(&stopped, now + SCOPE_PROBE_TTL), None);
+        forget_scope_probe(&stopped);
+    }
+
+    #[test]
+    fn rejected_scope_launch_invalidates_the_manager_probe() {
+        let now = Instant::now();
+        let rejected = ScopeBusEnv {
+            runtime_dir: Some("/runtime/rejected-manager".into()),
+            bus_address: Some("unix:path=/runtime/rejected-manager/bus".into()),
+        };
+        remember_scope_probe(rejected.clone(), true, now);
+        assert_eq!(cached_scope_probe(&rejected, now), Some(true));
+        forget_scope_probe(&rejected);
+        assert_eq!(cached_scope_probe(&rejected, now), None);
     }
 
     #[test]

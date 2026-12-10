@@ -455,6 +455,9 @@ fn finish_exit(
     exit_code: Option<i32>,
     summary: &mut DrainSummary,
 ) {
+    if ctx.panes.scope_launches.remove(&id) && exit_code.is_some_and(|code| code != 0) {
+        thegn_core::sandbox_cpucap::invalidate_scope_probe();
+    }
     let discarded = if let Some(p) = ctx.panes.table.get_mut(&id) {
         let refusal_was_reported = p.clipboard.refusal_was_reported();
         let refused = p
