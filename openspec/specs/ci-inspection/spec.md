@@ -188,6 +188,19 @@ cache-first API reads, or count as current failure evidence.
   provider host and project
 - **THEN** cached run and log data from the previous account are not current
 
+### Requirement: CI run freshness requires a known matching branch
+
+A cached run row SHALL suppress a local refresh or count as current only when
+its recorded branch and the worktree's current branch are both known and
+equal. Unknown and detached branch identities SHALL trigger refresh and SHALL
+NOT count as current failure evidence.
+
+#### Scenario: Current branch is unavailable
+
+- **WHEN** the current branch cannot be resolved or is detached
+- **THEN** an age-fresh cached row does not suppress the provider refresh or
+  count as current failure evidence
+
 ### Requirement: Asynchronous CI detail fills match the selected run identity
 
 An asynchronous run-detail response SHALL fill a drill only when its worktree,

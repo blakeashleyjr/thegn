@@ -401,7 +401,7 @@ pub(crate) fn daemon_ci_cache_usable(
 }
 
 /// Whether a cached row can suppress the local refresh for the current
-/// branch. An unverifiable branch keeps the historical age-only behavior.
+/// branch. Unknown and detached branch identities never count as a match.
 pub(crate) fn cache_row_current(
     fetched_at: Option<i64>,
     cached_branch: Option<&str>,
@@ -409,12 +409,13 @@ pub(crate) fn cache_row_current(
     now: i64,
     ttl_secs: u64,
 ) -> bool {
+    let Some(branch) = current_branch.filter(|branch| !branch.is_empty() && *branch != "HEAD")
+    else {
+        return false;
+    };
     ci_cache_is_fresh(fetched_at, now, ttl_secs)
-        && match current_branch.filter(|branch| !branch.is_empty() && *branch != "HEAD") {
-            None => true,
-            Some(branch) => cached_branch
-                .is_some_and(|cached| thegn_core::ci::cache_branch_matches(cached, Some(branch))),
-        }
+        && cached_branch
+            .is_some_and(|cached| thegn_core::ci::cache_branch_matches(cached, Some(branch)))
 }
 
 pub(crate) fn context_row_current(cached_context: &str, current_context: Option<&str>) -> bool {
@@ -2289,16 +2290,22 @@ mod tests {
     }
 
     #[test]
-    fn unknown_or_detached_branch_keeps_age_only_freshness() {
+    fn unknown_or_detached_branch_never_suppresses_refresh() {
         for current_branch in [None, Some("HEAD"), Some("")] {
-            assert_eq!(
-                cache_row_current(Some(100), Some("b"), current_branch, 120, 30),
-                ci_cache_is_fresh(Some(100), 120, 30)
-            );
-            assert_eq!(
-                cache_row_current(Some(100), Some("b"), current_branch, 131, 30),
-                ci_cache_is_fresh(Some(100), 131, 30)
-            );
+            assert!(!cache_row_current(
+                Some(100),
+                Some("b"),
+                current_branch,
+                120,
+                30
+            ));
+            assert!(!cache_row_current(
+                Some(100),
+                Some("b"),
+                current_branch,
+                131,
+                30
+            ));
         }
     }
 

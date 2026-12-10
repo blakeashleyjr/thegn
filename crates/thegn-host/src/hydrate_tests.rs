@@ -3590,20 +3590,21 @@ fn across_skips_ci_cached_for_another_branch() {
     .unwrap();
     db.put_ci_cache("/wt/none", "old-topic", &cache).unwrap();
     let rows = db.worktrees().unwrap();
-    let observed = std::collections::HashMap::from([(
-        "/wt/none".to_string(),
+    for observation in [
         crate::worktree_snapshot::BranchObservation::Branch("topic".into()),
-    )]);
+        crate::worktree_snapshot::BranchObservation::Detached,
+    ] {
+        let observed = std::collections::HashMap::from([("/wt/none".to_string(), observation)]);
+        let across = across_from_rows(
+            &db,
+            &rows,
+            None,
+            &thegn_core::config::CiConfig::default(),
+            &observed,
+        );
 
-    let across = across_from_rows(
-        &db,
-        &rows,
-        None,
-        &thegn_core::config::CiConfig::default(),
-        &observed,
-    );
-
-    assert!(across.is_empty());
+        assert!(across.is_empty());
+    }
 }
 
 #[test]

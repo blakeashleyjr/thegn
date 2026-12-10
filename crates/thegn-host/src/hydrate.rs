@@ -3929,7 +3929,12 @@ fn build_panel_with_loc(
         cache_key.clone()
     };
     if let Some((json, cached_branch, fetched_at)) = cached_ci_entry {
-        foreign_ci_note = thegn_core::ci::foreign_cache_note(&cached_branch, &panel.branch);
+        let branch_is_known = !panel.branch.is_empty() && panel.branch != "HEAD";
+        foreign_ci_note = if branch_is_known {
+            thegn_core::ci::foreign_cache_note(&cached_branch, &panel.branch)
+        } else {
+            Some("current CI branch is unavailable; cached state is not current".into())
+        };
         if foreign_ci_note.is_none() {
             let current_ci_context = crate::ci_refresh::reader_cache_context(loc, &app_cfg.ci);
             match crate::ci_refresh::cached_runs_for_reader(&json, current_ci_context.as_deref()) {
@@ -6761,21 +6766,16 @@ fn across_from_rows(
             w.branch.clone()
         };
         let current_branch = observed.get(&w.worktree).and_then(|branch| branch.branch());
-        if let Some((json, cached_branch, _)) = current_branch
-            .and_then(|branch| {
+        if let Some(current_branch) =
+            current_branch.filter(|branch| !branch.is_empty() && *branch != "HEAD")
+            && let Some((json, cached_branch, _)) =
                 crate::ci_refresh::get_ci_cache_entry_for_branch(
                     db,
                     std::path::Path::new(&w.worktree),
-                    branch,
+                    current_branch,
                 )
-            })
-            .or_else(|| db.get_ci_cache_entry(&w.worktree).ok().flatten())
-            && !observed
-                .get(&w.worktree)
-                .and_then(|branch| branch.branch())
-                .is_some_and(|current| {
-                    thegn_core::ci::foreign_cache_note(&cached_branch, current).is_some()
-                })
+                .or_else(|| db.get_ci_cache_entry(&w.worktree).ok().flatten())
+            && thegn_core::ci::foreign_cache_note(&cached_branch, current_branch).is_none()
         {
             let loc = locations.loc(std::path::Path::new(&w.worktree));
             let current_context = crate::ci_refresh::reader_cache_context(&loc, ci);
