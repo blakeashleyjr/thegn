@@ -244,9 +244,13 @@ token) is also refused; the reason names the kind and never echoes the value.
 This is a bounded deny-list scan, not a redaction service or proof that a
 handoff is free of secrets. Workers must omit credentials and personal data;
 replace any necessary example with a clearly synthetic value or `[REDACTED]`.
-If the verifier recognizes a credential format, it refuses the handoff and the
-worker must remove the value before committing again. Never use `--force` to
-publish a handoff known to contain sensitive data.
+If the verifier recognizes a credential format, it refuses completion, but
+verification happens after the artifact is already committed. The verifier
+does not prevent `dispatch commit` from publishing the value. Remove or redact
+sensitive data before committing; if a credential was committed, treat it as
+exposed and follow the repository's credential-rotation and history-remediation
+process. Never use `--force` to mark a handoff containing known sensitive data
+as verified.
 Symlinked handoff files are not followed, and a handoff path reached through a
 symlinked or `..` parent directory is refused too.
 
@@ -279,7 +283,10 @@ files and fails the first attempt, the verb re-stages and retries exactly once;
 a second failure shows the hook output and exits non-zero. It never skips hooks.
 It refuses a row with no worktree, a missing worktree, or a worker that is still
 `spawning` or `running`. With nothing to commit it prints `nothing to commit` and
-exits 0. `--json` prints `{committed, sha, retried}`.
+exits 0. `--json` prints `{committed, sha, retried}`. This command publishes
+before the artifact verifier runs and does not scan or redact handoff contents.
+Review and redact sensitive content before invoking it; a refusal by the later
+completion gate cannot remove a credential from the new commit.
 
 A parent row must belong to the same issue as its child. Issue ids are compared
 case-insensitively and a missing provider prefix matches any provider, so
