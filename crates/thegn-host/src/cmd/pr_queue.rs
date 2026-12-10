@@ -97,7 +97,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
     {
         return Err(crate::public_refusal(
             "PR queue is disabled — set [pr_queue] enabled = true (or \
-             [workspace.<slug>.pr_queue] enabled = true for just this repo)"
+             [workspace.<slug>.pr_queue] enabled = true for just this repo)",
         ));
     }
     match action {

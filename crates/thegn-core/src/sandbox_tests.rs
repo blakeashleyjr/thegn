@@ -8710,19 +8710,32 @@ fn legacy_symlinked_hooks_fail_closed_to_a_read_only_common_dir() {
 
 #[test]
 fn background_entry_never_requests_a_tty() {
-    let mut oci: Vec<String> = ["docker", "exec", "-it", "--workdir", "/w", "box", "/bin/sh", "-lc", "true"]
-        .map(String::from)
-        .to_vec();
+    let mut oci: Vec<String> = [
+        "docker",
+        "exec",
+        "-it",
+        "--workdir",
+        "/w",
+        "box",
+        "/bin/sh",
+        "-lc",
+        "true",
+    ]
+    .map(String::from)
+    .to_vec();
     super::detach_background_tty(&mut oci);
     assert_eq!(oci[1..3], ["exec".to_string(), "-i".to_string()]);
-    let mut compose: Vec<String> = ["docker", "compose", "-p", "p", "exec", "-it", "--index", "1", "svc"]
-        .map(String::from)
-        .to_vec();
+    let mut compose: Vec<String> = [
+        "docker", "compose", "-p", "p", "exec", "-it", "--index", "1", "svc",
+    ]
+    .map(String::from)
+    .to_vec();
     super::detach_background_tty(&mut compose);
     assert_eq!(compose[4..6], ["exec".to_string(), "-T".to_string()]);
-    let mut bwrap: Vec<String> = ["bwrap", "--ro-bind", "/", "/", "sh"].map(String::from).to_vec();
+    let mut bwrap: Vec<String> = ["bwrap", "--ro-bind", "/", "/", "sh"]
+        .map(String::from)
+        .to_vec();
     let before = bwrap.clone();
     super::detach_background_tty(&mut bwrap);
     assert_eq!(bwrap, before, "non-OCI argv is untouched");
 }
-

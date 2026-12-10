@@ -294,10 +294,7 @@ pub struct EventProxy {
 const MAX_TERMINAL_TITLE_CHARS: usize = 128;
 
 fn safe_terminal_title(raw: &str) -> String {
-    let bounded: String = raw
-        .chars()
-        .take(MAX_TERMINAL_TITLE_CHARS * 4)
-        .collect();
+    let bounded: String = raw.chars().take(MAX_TERMINAL_TITLE_CHARS * 4).collect();
     crate::chrome_text::chrome_safe_text(&bounded)
         .chars()
         .take(MAX_TERMINAL_TITLE_CHARS)
@@ -1203,18 +1200,14 @@ mod tests {
         }
 
         e.scroll_up(1);
-        let pinned: Vec<String> = (0..3)
-            .map(|r| e.row_text(r).unwrap_or_default())
-            .collect();
+        let pinned: Vec<String> = (0..3).map(|r| e.row_text(r).unwrap_or_default()).collect();
         assert!(e.scrollback() > 0, "one row enters scrollback");
 
         for i in 9..=12 {
             e.advance(format!("line{i}\r\n").as_bytes());
         }
 
-        let after_output: Vec<String> = (0..3)
-            .map(|r| e.row_text(r).unwrap_or_default())
-            .collect();
+        let after_output: Vec<String> = (0..3).map(|r| e.row_text(r).unwrap_or_default()).collect();
         assert_eq!(after_output, pinned, "new output must not move the view");
     }
 
@@ -1531,5 +1524,4 @@ mod tests {
         assert!(!row.contains("javascript:"));
         assert!(!row.contains("file:///"));
     }
-
 }

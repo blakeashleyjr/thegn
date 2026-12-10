@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -167,7 +168,10 @@ class NetTraceTests(unittest.TestCase):
     def test_script_prioritizes_network_findings_and_accepts_daemon_timeout(self) -> None:
         script = (Path(__file__).resolve().parent / "first-run-net-trace.sh").read_text(encoding="utf-8")
         network_exit = script.index("if ((summary_status == 1)); then")
-        run_failure_check = script.index("if ((run_status != 0 && !(DAEMON && run_status == 124))); then")
+        # Whitespace-tolerant: shfmt versions differ on `!(` vs `! (` inside arithmetic.
+        match = re.search(r"if \(\(run_status != 0 && !\s*\(DAEMON && run_status == 124\)\)\); then", script)
+        self.assertIsNotNone(match, "the run-failure check must allow a daemon timeout (exit 124)")
+        run_failure_check = match.start()
         self.assertLess(
             network_exit,
             run_failure_check,

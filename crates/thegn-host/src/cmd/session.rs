@@ -1398,7 +1398,9 @@ pub(crate) fn open_preflight(
     }
     if let Some(track_issue) = track {
         if issue.is_some() {
-            return Err(crate::public_refusal("--track is only available without --issue"));
+            return Err(crate::public_refusal(
+                "--track is only available without --issue",
+            ));
         }
         let Some(worktree) = worktree else {
             return Err(crate::public_refusal("--track requires --worktree"));
@@ -1420,7 +1422,7 @@ pub(crate) fn open_preflight(
     } else if headless && prompt.trim().is_empty() {
         return Err(crate::public_refusal(
             "--headless with an empty prompt would launch an agent that blocks \
-             on stdin — give --prompt or drop --headless"
+             on stdin — give --prompt or drop --headless",
         ));
     }
     Ok(())
@@ -2595,9 +2597,8 @@ fn resolve_open_agent(cfg: &Config, agent: Option<String>, stage: Option<&str>) 
     match agent {
         Some(agent) => Ok(agent),
         None => {
-            let name = stage.ok_or_else(|| {
-                anyhow::Error::new(SessionRequestError::MissingAgentAndStage)
-            })?;
+            let name = stage
+                .ok_or_else(|| anyhow::Error::new(SessionRequestError::MissingAgentAndStage))?;
             Ok(stage_or_bail(cfg, name)?.agent.clone())
         }
     }
@@ -3118,9 +3119,8 @@ mod session_line_tests {
 mod open_stage_tests {
     use super::{
         IssueFacts, SessionAction, SessionRequestError, git_text, open_action_preflight,
-        open_preflight, policy_admission,
-        required_open_worktree, required_resolved_prompt, resolve_open_agent, session_info_object,
-        stage_or_bail, stage_task_vars,
+        open_preflight, policy_admission, required_open_worktree, required_resolved_prompt,
+        resolve_open_agent, session_info_object, stage_or_bail, stage_task_vars,
     };
     use clap::Parser as _;
     use thegn_core::agent_task::render_prompt;
@@ -3340,7 +3340,10 @@ mod open_stage_tests {
             .expect_err("unknown hostile stage must be refused");
         let message = unknown_stage.to_string();
         assert!(message.contains("no stages are configured"));
-        assert!(!message.contains('\x1b'), "hostile stage leaked an escape: {message:?}");
+        assert!(
+            !message.contains('\x1b'),
+            "hostile stage leaked an escape: {message:?}"
+        );
     }
 
     #[test]
@@ -3553,8 +3556,7 @@ mod open_stage_tests {
 mod resume_work_tests {
     use super::{
         IssueFacts, ResumePromptInput, SessionRequestError, claim_resume_dispatch,
-        render_resume_prompt, resume_claim_is_conflict, resume_conflict_payload,
-        resume_row_checks,
+        render_resume_prompt, resume_claim_is_conflict, resume_conflict_payload, resume_row_checks,
     };
     use thegn_core::config_pipeline::PipelineStage;
     use thegn_core::db::{Db, LeadLeaseConflict, LeadProof, ResumeDispatchConflict};
@@ -4629,16 +4631,15 @@ mod unwrap_ratchet_tests {
             if source.get(quote) == Some(&b'\\') {
                 quote += 1;
                 if source.get(quote) == Some(&b'u') && source.get(quote + 1) == Some(&b'{') {
-                    quote = source[quote + 2..]
-                        .iter()
-                        .position(|byte| *byte == b'}')?
-                        + quote
-                        + 3;
+                    quote = source[quote + 2..].iter().position(|byte| *byte == b'}')? + quote + 3;
                 } else {
                     quote += 1;
                 }
             } else {
-                let first = std::str::from_utf8(source.get(quote..)?).ok()?.chars().next()?;
+                let first = std::str::from_utf8(source.get(quote..)?)
+                    .ok()?
+                    .chars()
+                    .next()?;
                 quote += first.len_utf8();
             }
             return (source.get(quote) == Some(&b'\'')).then_some(quote + 1);

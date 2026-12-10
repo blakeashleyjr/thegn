@@ -1372,9 +1372,11 @@ mod tests {
         let (_tracker_result_tx, tracker_result_rx) = std::sync::mpsc::channel::<()>();
         let mut first_frame_fired = false;
         let mut deferred_runs = 0;
-        assert!(writer
-            .take_first_successful_frame(&mut first_frame_fired)
-            .is_none());
+        assert!(
+            writer
+                .take_first_successful_frame(&mut first_frame_fired)
+                .is_none()
+        );
         assert_eq!(deferred_runs, 0);
         assert!(matches!(
             tracker_result_rx.try_recv(),
@@ -1392,9 +1394,11 @@ mod tests {
             panic!("successful first-frame write did not release deferred startup");
         }
         deferred_runs += 1;
-        assert!(writer
-            .take_first_successful_frame(&mut first_frame_fired)
-            .is_none());
+        assert!(
+            writer
+                .take_first_successful_frame(&mut first_frame_fired)
+                .is_none()
+        );
         assert_eq!(deferred_runs, 1);
         assert!(matches!(
             tracker_result_rx.try_recv(),

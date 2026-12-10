@@ -226,10 +226,7 @@ mod tests {
             }
         }
 
-        let dir = std::env::temp_dir().join(format!(
-            "thegn-config-warning-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("thegn-config-warning-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
         let body = "workspaces_dir = \"/legacy\"\n";

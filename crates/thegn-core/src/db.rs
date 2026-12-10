@@ -1242,11 +1242,15 @@ impl Db {
     }
 
     fn worktree_repo_path_is_empty(&self, worktree: &str) -> Result<bool> {
-        Ok(self.conn().query_row(
-            "SELECT repo_path IS NULL OR repo_path = '' FROM worktrees WHERE worktree = ?1",
-            [worktree],
-            |row| row.get(0),
-        ).optional()?.unwrap_or(false))
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT repo_path IS NULL OR repo_path = '' FROM worktrees WHERE worktree = ?1",
+                [worktree],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
     }
 
     fn worktree_location_is_local(&self, worktree: &str) -> Result<bool> {
@@ -1258,9 +1262,9 @@ impl Db {
     }
 
     fn worktree_has_active_dispatch(&self, worktree: &str) -> Result<bool> {
-        let mut stmt = self.conn().prepare(
-            "SELECT status FROM agent_dispatches WHERE worktree_path = ?1",
-        )?;
+        let mut stmt = self
+            .conn()
+            .prepare("SELECT status FROM agent_dispatches WHERE worktree_path = ?1")?;
         let statuses = stmt.query_map([worktree], |row| row.get::<_, String>(0))?;
         for status in statuses {
             if crate::issue::AgentDispatchStatus::parse(&status?).is_active() {

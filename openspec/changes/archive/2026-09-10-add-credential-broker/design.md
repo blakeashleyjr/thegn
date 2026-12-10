@@ -8,20 +8,20 @@ decision.
 
 ## 1. Inventory — every secret class thegn touches today
 
-| Class                                                | Where it lives                         | Resolution today                                                                             | Gap                                                                                 |
+| Class | Where it lives | Resolution today | Gap |
 | ---------------------------------------------------- | -------------------------------------- | -------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- | ----------------- | ------------------------- |
-| Provider API tokens (fly/DO/hetzner/daytona/sprites) | `[env.<n>.provider] api_key_env`       | `thegn-host/src/secret.rs::resolve` — `keyring:`/`env:`/`file:`/bare⇒env-name                | the only fully-layered path; host-only                                              |
-| Issue-tracker tokens (Linear/Jira/Kaneo)             | `[[issues.accounts]] token`            | `expand_env_ref` — `env:`/`file:`/bare⇒**literal value**                                     | plaintext accepted silently; no `keyring:`                                          |
-| CI provider tokens (GitLab)                          | `[ci.<kind>] token`                    | `expand_env_ref`                                                                             | same                                                                                |
-| Forge auth                                           | `gh` CLI's own store (`GH_CONFIG_DIR`) | delegated to `gh`; profile firewall drops `GH_TOKEN`/`GITHUB_TOKEN` from the launching shell | pane passthrough re-adds `GH_TOKEN` by default                                      |
-| Kaneo device-flow token                              | state DB (`get_kaneo_token`)           | direct DB read                                                                               | a secret **value** in the cache DB — violates the hard rule this change writes down |
-| Managed SSH key                                      | `$XDG_STATE/thegn/ssh/sprite_ed25519`  | `sprite_ssh_keypair()`                                                                       | one key ⇒ every managed remote; no rotation                                         |
-| User SSH identities                                  | `~/.ssh`, agenix/sops tmpfs symlinks   | `ssh_creds.rs` flatten + `identity_mounts`                                                   | good; stays                                                                         |
-| GPG homes                                            | `GNUPGHOME` per profile/identity       | env pinning                                                                                  | `~/.gnupg:rw` in default sandbox mounts                                             |
-| Iroh node key                                        | keyring via `secret::store`            | `iroh_home.rs`                                                                               | fine; migrates to broker naming                                                     |
-| Snapshot store creds                                 | injected `&                            | r                                                                                            | secret::resolve(r)`                                                                 | closure injection | the pattern to generalize |
-| VPN auth keys                                        | `[sandbox.vpn]` refs                   | `expand_env_ref`                                                                             | same divergence                                                                     |
-| Control-plane pairing token                          | `[serve]`/pairing                      | control config                                                                               | consumed by `add-remote-enqueue-modes` injection                                    |
+| Provider API tokens (fly/DO/hetzner/daytona/sprites) | `[env.<n>.provider] api_key_env` | `thegn-host/src/secret.rs::resolve` — `keyring:`/`env:`/`file:`/bare⇒env-name | the only fully-layered path; host-only |
+| Issue-tracker tokens (Linear/Jira/Kaneo) | `[[issues.accounts]] token` | `expand_env_ref` — `env:`/`file:`/bare⇒**literal value** | plaintext accepted silently; no `keyring:` |
+| CI provider tokens (GitLab) | `[ci.<kind>] token` | `expand_env_ref` | same |
+| Forge auth | `gh` CLI's own store (`GH_CONFIG_DIR`) | delegated to `gh`; profile firewall drops `GH_TOKEN`/`GITHUB_TOKEN` from the launching shell | pane passthrough re-adds `GH_TOKEN` by default |
+| Kaneo device-flow token | state DB (`get_kaneo_token`) | direct DB read | a secret **value** in the cache DB — violates the hard rule this change writes down |
+| Managed SSH key | `$XDG_STATE/thegn/ssh/sprite_ed25519` | `sprite_ssh_keypair()` | one key ⇒ every managed remote; no rotation |
+| User SSH identities | `~/.ssh`, agenix/sops tmpfs symlinks | `ssh_creds.rs` flatten + `identity_mounts` | good; stays |
+| GPG homes | `GNUPGHOME` per profile/identity | env pinning | `~/.gnupg:rw` in default sandbox mounts |
+| Iroh node key | keyring via `secret::store` | `iroh_home.rs` | fine; migrates to broker naming |
+| Snapshot store creds | injected `&                            | r                                                                                            | secret::resolve(r)` | closure injection | the pattern to generalize |
+| VPN auth keys | `[sandbox.vpn]` refs | `expand_env_ref` | same divergence |
+| Control-plane pairing token | `[serve]`/pairing | control config | consumed by `add-remote-enqueue-modes` injection |
 
 Two conclusions fall out. First, the _mechanisms_ are fine — the layered
 store, the firewall, the stdin discipline are each correct where they apply.

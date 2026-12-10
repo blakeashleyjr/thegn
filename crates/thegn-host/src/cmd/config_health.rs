@@ -137,10 +137,9 @@ fn validate_toml_file(health: &mut ConfigHealth, layer: Layer, path: &Path) {
         }
         Layer::Repo => thegn_core::config_validate::UnknownKeys::Reject,
     };
-    let body = match crate::platform::config_file_capture::startup_reader().read_bounded(
-        path,
-        thegn_core::config_budget::MAX_SOURCE_BYTES,
-    ) {
+    let body = match crate::platform::config_file_capture::startup_reader()
+        .read_bounded(path, thegn_core::config_budget::MAX_SOURCE_BYTES)
+    {
         Ok(Some(bytes)) => match String::from_utf8(bytes) {
             Ok(body) => {
                 if layer == Layer::Main {
@@ -166,7 +165,12 @@ fn validate_toml_file(health: &mut ConfigHealth, layer: Layer, path: &Path) {
             if layer == Layer::Main {
                 health.main_present = true;
             }
-            add_problem(health, layer, path, format!("cannot read configuration: {error}"));
+            add_problem(
+                health,
+                layer,
+                path,
+                format!("cannot read configuration: {error}"),
+            );
             return;
         }
     };

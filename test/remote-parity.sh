@@ -195,7 +195,7 @@ FAKE_SSH
     ! grep -Fxq -- '<-A>' "$RP_SSH_ARGS_LOG" ||
     ! grep -Fxq -- '<BatchMode=yes>' "$RP_SSH_ARGS_LOG" ||
     ! grep -Fxq -- '<fake-target>' "$RP_SSH_ARGS_LOG" ||
-    ! grep -Fxq -- 'printf ssh-bridge-self-test' "$RP_SSH_ARGS_LOG"; then
+    ! grep -Fxq -- '<printf ssh-bridge-self-test>' "$RP_SSH_ARGS_LOG"; then
     echo "self-test: configured SSH bridge argv did not reach the stub" >&2
     rm -rf "$test_tmp"
     exit 1

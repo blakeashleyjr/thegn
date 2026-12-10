@@ -243,8 +243,8 @@ pub(crate) async fn track_opened(
 #[cfg(test)]
 mod tests {
     use super::{
-        IntegrationOutcome, insert_and_start, insert_and_start_with_status, track_integration,
-        track_row, qualify_track_account,
+        IntegrationOutcome, insert_and_start, insert_and_start_with_status, qualify_track_account,
+        track_integration, track_row,
     };
     use std::path::PathBuf;
     use tempfile::TempDir;
@@ -300,8 +300,8 @@ mod tests {
             .expect("same account identity");
         let b = qualify_track_account(Some("linear:THE-1".into()), Some("b".into()))
             .expect("account b identity");
-        let legacy = qualify_track_account(Some("linear:THE-1".into()), None)
-            .expect("legacy identity");
+        let legacy =
+            qualify_track_account(Some("linear:THE-1".into()), None).expect("legacy identity");
         assert_eq!(a, same_a);
         assert_ne!(a, b);
         assert_eq!(legacy, "linear:THE-1");

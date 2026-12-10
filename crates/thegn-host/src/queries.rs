@@ -598,8 +598,7 @@ mod tests {
         assert!(a.feed(b"5n", (4, 9), (24, 80), COLORS).is_empty());
         assert_eq!(a.feed(b"\x1b[5n", (4, 9), (24, 80), COLORS), b"\x1b[0n");
         assert!(
-            b.feed(b"5n", (0, 0), (24, 80), COLORS)
-                .is_empty(),
+            b.feed(b"5n", (0, 0), (24, 80), COLORS).is_empty(),
             "pane b cannot complete pane a's partial CSI"
         );
     }
@@ -637,7 +636,10 @@ mod tests {
     fn hostile_pane_output_corpus_is_filtered_and_bounded() {
         let mut clipboard = super::clipboard::Clipboard::default();
         clipboard.feed(b"\x1b]52;c;U0VDUkVU\x07", false);
-        assert!(!clipboard.has_pending(), "pane writes are denied by default");
+        assert!(
+            !clipboard.has_pending(),
+            "pane writes are denied by default"
+        );
 
         let colors = PaneColors {
             fg: (237, 240, 248),

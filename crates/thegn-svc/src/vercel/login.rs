@@ -608,7 +608,9 @@ mod tests {
         .expect_err("default mode must refuse login upload");
 
         assert!(
-            error.to_string().contains("model_credentials is not \"upload\""),
+            error
+                .to_string()
+                .contains("model_credentials is not \"upload\""),
             "{error}"
         );
         assert!(ops.calls().is_empty(), "{:?}", ops.calls());

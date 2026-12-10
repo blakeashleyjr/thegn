@@ -181,7 +181,7 @@ FLOOD_EXIT=0
 bounded 360 "$HERE/flood.sh" --bin "$BINARY" --json \
   >"$OUTDIR/flood.json" 2>"$OUTDIR/flood.log" || FLOOD_EXIT=$?
 printf '%s\n' "$FLOOD_EXIT" >"$OUTDIR/flood.exit"
-if ! python3 - "$OUTDIR/flood.json" <<'PY'; then
+if ! python3 - "$OUTDIR/flood.json" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -194,6 +194,7 @@ except (OSError, json.JSONDecodeError):
 if not isinstance(value, dict):
     raise SystemExit(1)
 PY
+then
   printf '{"scenario":"flood","quiet_ok":0,"echo_ok":0,"switch_samples_total":0,"input_samples_total":0,"rollups":0}\n' \
     >"$OUTDIR/flood.json"
 fi

@@ -423,7 +423,7 @@ run_uninstall() {
     echo "install.sh: sha256sum or shasum is required to verify the install manifest" >&2
     return 1
   fi
-  if ((!dry_run)); then
+  if ((! dry_run)); then
     acquire_install_lock
   fi
   if [[ -e $config_file || -L $config_file ]]; then
@@ -884,7 +884,7 @@ if ((batteries)); then
     published_font=1
     maybe_inject_failure font
   done
-  if ((!published_font)); then
+  if ((! published_font)); then
     echo "install.sh: verified font archive contains no regular top-level .ttf files" >&2
     exit 1
   fi

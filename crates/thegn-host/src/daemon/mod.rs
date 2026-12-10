@@ -1817,7 +1817,7 @@ async fn run(
         shared_layouts: Arc::new(std::sync::Mutex::new(HashMap::new())),
         layout_owners: Arc::new(std::sync::Mutex::new(HashMap::new())),
         actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
-            shutdown_serial: tokio::sync::Mutex::new(()),
+        shutdown_serial: tokio::sync::Mutex::new(()),
         accepting: std::sync::atomic::AtomicBool::new(true),
         tombs: Arc::new(tokio::sync::Mutex::new(
             thegn_core::graveyard::Graveyard::new(
@@ -2410,8 +2410,7 @@ mod tests {
 
         let bundle = tempfile::tempdir().unwrap();
         std::fs::write(bundle.path().join("index.html"), "browser bundle").unwrap();
-        let app = axum::Router::new()
-            .merge(tonic::service::Routes::default().into_axum_router());
+        let app = axum::Router::new().merge(tonic::service::Routes::default().into_axum_router());
         let app = super::with_browser_bundle(app, Some(bundle.path().to_path_buf()));
         let app = thegn_svc::control::http::normalize_assembled_router(app);
 
@@ -2455,17 +2454,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(grpc.status(), StatusCode::OK);
-        assert!(grpc
-            .headers()
-            .get("content-type")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.starts_with("application/grpc")));
+        assert!(
+            grpc.headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("application/grpc"))
+        );
     }
 
     #[test]
     fn daemon_runtime_uses_the_configured_async_worker_floor() {
         let runtime = super::daemon_runtime().expect("build daemon runtime");
-        assert_eq!(runtime.metrics().num_workers(), super::DAEMON_RUNTIME_WORKERS);
+        assert_eq!(
+            runtime.metrics().num_workers(),
+            super::DAEMON_RUNTIME_WORKERS
+        );
     }
 
     use super::*;

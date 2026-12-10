@@ -643,7 +643,8 @@ mod tests {
             );
         }
 
-        let mut vercel = EnvWizard::with_kind_in_probe(&Config::default(), "vercel", Channel::Stable);
+        let mut vercel =
+            EnvWizard::with_kind_in_probe(&Config::default(), "vercel", Channel::Stable);
         // Focus the egress selector so the frame includes its selected-value
         // chevrons, matching the assertion below.
         vercel.focus = Field::Egress;

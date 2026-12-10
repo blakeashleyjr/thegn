@@ -336,7 +336,10 @@ token = "env:GITLAB_TOKEN"
             .iter()
             .filter(|reference| reference.path.starts_with("issues.issue_accounts["))
             .collect();
-        assert_eq!(issue_refs.len(), crate::secret_test_corpus::CREDENTIALS.len());
+        assert_eq!(
+            issue_refs.len(),
+            crate::secret_test_corpus::CREDENTIALS.len()
+        );
         for (index, credential) in crate::secret_test_corpus::CREDENTIALS.iter().enumerate() {
             let path = format!("issues.issue_accounts[fake-{index}].token");
             let reference = issue_refs.iter().find(|reference| reference.path == path);

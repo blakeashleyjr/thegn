@@ -3231,10 +3231,8 @@ mod tests {
     #[test]
     fn failed_team_lookup_keeps_account_choice_unresolved() {
         let mut router = IssueRouter::from_config(&IssuesConfig::default());
-        for (account, number, title) in [
-            ("a", "THE-1", "issue"),
-            ("b", "THE-2", "search failure"),
-        ] {
+        for (account, number, title) in [("a", "THE-1", "issue"), ("b", "THE-2", "search failure")]
+        {
             let mut issue = ref_issue("linear:THE-1");
             issue.provider = "linear".into();
             issue.id = format!("linear:{number}");

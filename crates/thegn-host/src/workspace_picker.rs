@@ -411,7 +411,10 @@ fn resolve_offer_destination(query: &str, projects_dir: &str) -> Option<OfferDes
     let typed_path = std::path::PathBuf::from(&expanded);
     let bare_name = !expanded.starts_with('~')
         && typed_path.components().count() == 1
-        && matches!(typed_path.components().next(), Some(std::path::Component::Normal(_)));
+        && matches!(
+            typed_path.components().next(),
+            Some(std::path::Component::Normal(_))
+        );
     let path = if bare_name {
         let root = std::path::PathBuf::from(thegn_core::util::expand_tilde(projects_dir));
         if root.as_os_str().is_empty() {
@@ -830,11 +833,14 @@ impl WorkspacePicker {
         let tx = self.offer_lookup_tx.clone();
         tokio::task::spawn_blocking(move || {
             let destination = resolve_offer_destination(&query, &projects_dir);
-            if tx.send(OfferLookupEvent {
-                generation,
-                query,
-                destination,
-            }).is_ok() && let Err(error) = waker.wake()
+            if tx
+                .send(OfferLookupEvent {
+                    generation,
+                    query,
+                    destination,
+                })
+                .is_ok()
+                && let Err(error) = waker.wake()
             {
                 tracing::debug!(target: "thegn::workspace_picker", %error, "offer lookup wake failed");
             }
@@ -861,16 +867,17 @@ impl WorkspacePicker {
         } else if selected_offer {
             let query = self.query.as_str().trim();
             if let Some(index) = self.matches.iter().position(|&i| {
-                self.items.get(i).is_some_and(|entry| {
-                    entry.name == query || entry.path == query
-                })
+                self.items
+                    .get(i)
+                    .is_some_and(|entry| entry.name == query || entry.path == query)
             }) {
                 self.selected = index;
             }
         } else if let Some(path) = selected_path
-            && let Some(index) = self.matches.iter().position(|&i| {
-                self.items.get(i).is_some_and(|entry| entry.path == path)
-            })
+            && let Some(index) = self
+                .matches
+                .iter()
+                .position(|&i| self.items.get(i).is_some_and(|entry| entry.path == path))
         {
             self.selected = index;
         }
@@ -888,9 +895,9 @@ impl WorkspacePicker {
 
     fn has_exact_match(&self, query: &str) -> bool {
         self.matches.iter().any(|&index| {
-            self.items.get(index).is_some_and(|item| {
-                item.name == query || item.path == query
-            })
+            self.items
+                .get(index)
+                .is_some_and(|item| item.name == query || item.path == query)
         })
     }
 
@@ -1108,10 +1115,11 @@ impl WorkspacePicker {
                             .map(|p| PickerOutcome::OpenRepo(p.to_string()))
                             .unwrap_or(PickerOutcome::Pending)
                     } else {
-                        self.create_offer().map_or(PickerOutcome::Pending, |(_, input)| {
-                            self.manual = TextField::new(self.query.as_str().to_string());
-                            PickerOutcome::Manual(input)
-                        })
+                        self.create_offer()
+                            .map_or(PickerOutcome::Pending, |(_, input)| {
+                                self.manual = TextField::new(self.query.as_str().to_string());
+                                PickerOutcome::Manual(input)
+                            })
                     }
                 }
                 KeyCode::UpArrow => {
@@ -1423,7 +1431,11 @@ impl WorkspacePicker {
                     Line::segs(vec![
                         sp(1),
                         seg(
-                            if selected { Tok::Slot(S::Text) } else { Tok::Slot(S::Accent) },
+                            if selected {
+                                Tok::Slot(S::Text)
+                            } else {
+                                Tok::Slot(S::Accent)
+                            },
                             label.clone(),
                         )
                         .bold(),
@@ -1767,9 +1779,7 @@ mod tests {
                 rows: 20,
             },
         );
-        assert!(surface
-            .screen_chars_to_string()
-            .contains("↵ create"));
+        assert!(surface.screen_chars_to_string().contains("↵ create"));
         let PickerOutcome::Manual(input) = key(&mut p, KeyCode::Enter) else {
             panic!("offer Enter must use the manual submit path");
         };
@@ -1815,11 +1825,11 @@ mod tests {
             },
         );
         assert!(surface.screen_chars_to_string().contains("clone"));
-        let clone_plan = crate::workspace_create::plan_new_workspace_input(
-            &clone_input,
-            &cfg,
-        );
-        assert!(matches!(clone_plan, crate::workspace_create::SubmitPlan::Clone { .. }));
+        let clone_plan = crate::workspace_create::plan_new_workspace_input(&clone_input, &cfg);
+        assert!(matches!(
+            clone_plan,
+            crate::workspace_create::SubmitPlan::Clone { .. }
+        ));
         let existing = projects.join("present");
         std::fs::create_dir_all(&existing).unwrap();
         let mut path_picker = picker(&[]);
@@ -1844,10 +1854,7 @@ mod tests {
         };
         assert_eq!(input, existing.to_string_lossy().into_owned());
         assert_eq!(
-            crate::workspace_create::plan_new_workspace_input(
-                &input,
-                &cfg
-            ),
+            crate::workspace_create::plan_new_workspace_input(&input, &cfg),
             crate::workspace_create::SubmitPlan::Local(input.clone())
         );
     }
@@ -1943,7 +1950,10 @@ mod tests {
         cache_offer(&mut p);
         assert_eq!(p.selectable_count(), 2);
         key(&mut p, KeyCode::DownArrow);
-        assert!(matches!(key(&mut p, KeyCode::Enter), PickerOutcome::Manual(_)));
+        assert!(matches!(
+            key(&mut p, KeyCode::Enter),
+            PickerOutcome::Manual(_)
+        ));
         p.query = TextField::new("foo-tool");
         p.recompute();
         cache_offer(&mut p);
@@ -1970,11 +1980,17 @@ mod tests {
             .unwrap();
         assert!(p.drain_discovery());
         assert_eq!(p.selected, p.matches.len());
-        assert!(matches!(key(&mut p, KeyCode::Enter), PickerOutcome::Manual(_)));
+        assert!(matches!(
+            key(&mut p, KeyCode::Enter),
+            PickerOutcome::Manual(_)
+        ));
 
         p.apply_db_seed(vec!["/other/foo-bar".into()], HashSet::new());
         assert_eq!(p.selected, p.matches.len());
-        assert!(matches!(key(&mut p, KeyCode::Enter), PickerOutcome::Manual(_)));
+        assert!(matches!(
+            key(&mut p, KeyCode::Enter),
+            PickerOutcome::Manual(_)
+        ));
 
         p.apply_db_seed(vec!["/other/foo".into()], HashSet::new());
         assert_eq!(p.selectable_count(), p.matches.len());

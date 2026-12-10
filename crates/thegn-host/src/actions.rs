@@ -2859,7 +2859,9 @@ mod tests {
                 .unwrap()
                 .iter()
                 .filter(|notification| {
-                    notification.source_ref.starts_with("model-proxy-budget:global:")
+                    notification
+                        .source_ref
+                        .starts_with("model-proxy-budget:global:")
                 })
                 .count()
         };

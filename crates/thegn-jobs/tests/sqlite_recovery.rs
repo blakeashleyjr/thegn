@@ -1,6 +1,5 @@
 use std::sync::{
-    Arc,
-    Barrier,
+    Arc, Barrier,
     atomic::{AtomicU64, Ordering},
 };
 use std::{sync::mpsc, time::Duration};
@@ -163,9 +162,7 @@ fn old_schema_migration_is_serialized_and_preserves_claimable_rows() {
     assert!(opener_b.join().unwrap());
 
     let mut migrated = Queue::open_with_clock(&path, || 10).unwrap();
-    let attempt = migrated
-        .claim("legacy-run", "pool", "worker", 100)
-        .unwrap();
+    let attempt = migrated.claim("legacy-run", "pool", "worker", 100).unwrap();
     assert_eq!(attempt.epoch, 1);
     assert_eq!(migrated.history("legacy-run").unwrap().len(), 1);
 }
@@ -258,7 +255,9 @@ fn terminal_state_immutable() {
         queue.admit(run, "submit", "digest", 1_000).unwrap();
         let attempt = queue.claim(run, "pool", "worker", 100).unwrap();
         if terminal_state == "complete" {
-            queue.publish(&attempt, "fingerprint", "receipt", &[]).unwrap();
+            queue
+                .publish(&attempt, "fingerprint", "receipt", &[])
+                .unwrap();
         } else {
             queue.cancel(run).unwrap();
         }
@@ -269,7 +268,10 @@ fn terminal_state_immutable() {
             reopened.claim(run, "pool", "other-worker", 100),
             Err(QueueError::Conflict)
         ));
-        assert!(matches!(reopened.retry(&attempt, 0), Err(QueueError::Fenced)));
+        assert!(matches!(
+            reopened.retry(&attempt, 0),
+            Err(QueueError::Fenced)
+        ));
         assert!(matches!(reopened.cancel(run), Err(QueueError::Conflict)));
         assert_eq!(reopened.history(run).unwrap()[0].state, attempt_state);
     }

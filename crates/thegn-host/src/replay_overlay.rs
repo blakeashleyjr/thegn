@@ -869,8 +869,7 @@ mod tests {
         let action = crate::keymap::map_key(&KeyCode::Char('r'), Modifiers::ALT).unwrap();
         assert_eq!(action, crate::keymap::Action::EnterReplay);
 
-        let (pane_events, _pane_event_rx) =
-            tokio::sync::mpsc::channel::<crate::pane::PaneEvent>(1);
+        let (pane_events, _pane_event_rx) = tokio::sync::mpsc::channel::<crate::pane::PaneEvent>(1);
         let mut panes = crate::panes::Panes::new(pane_events);
         panes.insert_test_recorded_pane(7, &cfg.replay);
         panes.table.get_mut(&7).unwrap().feed(b"fresh install\r\n");
@@ -883,7 +882,9 @@ mod tests {
             DispatchResult::NothingRecorded => panic!("pane output was not recorded"),
             DispatchResult::Disabled => panic!("replay recording was not attached to pane"),
         }
-        let overlay = replay.as_ref().expect("dispatch installs the replay overlay");
+        let overlay = replay
+            .as_ref()
+            .expect("dispatch installs the replay overlay");
 
         assert_eq!(overlay.pane_id(), 7);
         assert_eq!(overlay.cursor_ms, live_tail);

@@ -446,13 +446,27 @@ fn memory_process_demand_tracks_pause_and_occlusion() {
     prefs.tab_mut(MonitorTab::Memory).window = Window::from_secs(3600);
     let ctx = ctx_at(&hist, Rect::full(120, 40));
     let mut ov = MonitorOverlay::open(MonitorTab::Memory, prefs, &model, &ctx);
-    assert!(crate::monitor::wants_process_metrics(false, false, Some(&ov), false));
+    assert!(crate::monitor::wants_process_metrics(
+        false,
+        false,
+        Some(&ov),
+        false
+    ));
     assert!(!wants_live_stats(false, false, Some(&ov), false));
     assert!(!wants_live_stats(false, false, Some(&ov), true));
     ch(&mut ov, ' ');
-    assert!(!crate::monitor::wants_process_metrics(false, false, Some(&ov), false));
-    assert!(crate::monitor::wants_process_metrics(true, false, None, false));
-    assert!(!crate::monitor::wants_process_metrics(false, false, None, false));
+    assert!(!crate::monitor::wants_process_metrics(
+        false,
+        false,
+        Some(&ov),
+        false
+    ));
+    assert!(crate::monitor::wants_process_metrics(
+        true, false, None, false
+    ));
+    assert!(!crate::monitor::wants_process_metrics(
+        false, false, None, false
+    ));
 }
 
 #[test]

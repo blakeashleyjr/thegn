@@ -7,6 +7,38 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.158] — 2026-12-10
+
+Panes start reliably again after a reboot, the Lead no longer needs `pasta` and runs on macOS, every dependency is on its newest release, and a large new test sweep.
+
+### Added
+
+- The Lead runs on macOS under Seatbelt (`sandbox-exec`), with no extra install. It can reach only thegn's egress proxy and control port, and it can use the login keychain for agent sign-in.
+- Help pages for stable remote offload and for Sprites environments.
+- Pipeline verdicts have a validated structured format (`thegn.verdict/v1`), bound to the reviewed commit.
+
+### Changed
+
+- The Lead's isolated network on Linux no longer needs `pasta` (passt). thegn runs its own egress proxy, which refuses loopback, private and link-local addresses, plus a small bridge inside the sandbox. `pasta` is no longer installed or suggested.
+- Selecting text with the mouse freezes the pane's view, so streaming output can't scroll the text out from under the selection.
+- Every dependency is on its newest release, including gix 0.91, schemars 1, sha2 0.11, toml 1, tonic 0.14, rusqlite 0.43 and tree-sitter 0.27. Builds use Rust 1.100. reqwest stays on 0.12 to keep TLS on ring.
+- The published API schemas (control v1, plugin API 0.6 and job spec v0) were regenerated for schemars 1. The contracts are unchanged, and they remain valid draft-07.
+- A broad new test sweep: golden-frame tests for the sidebar, panels, overlays, help pages, extreme terminal sizes and themes; hermetic Sprites, Vercel and SSH lifecycle and failure-injection tests; and new coverage for config resolution, placement, the merge queue, worktree lifecycle, the dispatch roster, the control API, plugin admission, and the proc, CAS, lease and jobs crates.
+
+### Fixed
+
+- On Linux, panes no longer stall on the loading screen after a reboot. The pane daemon now starts when its runtime directory doesn't exist yet.
+- The update notice now appears. It looked for the latest full release, but every thegn release so far is a prerelease.
+- `nix build`, `nix run` and `nix profile install` work again. alpha.157's source allowlist missed a file the build needs.
+- Closing a tab no longer moves another tab to the end of the strip.
+- A separate agent tab is no longer missing from the tab strip.
+- `issues.get` and `issues.list` return an issue's Linear blockers.
+- Terminal search matches the text as rendered, so overwritten output no longer produces false hits.
+- Every help page is reachable from the index, and links between help pages can be followed.
+- Plugin issue providers are routed correctly in the daemon, scoped to their repositories, with plugin account names kept intact.
+- Image previews only read files from the authorized worktree, never an enclosing repository.
+- The CLI reference matches the commands thegn actually has.
+
 ## [0.1.0-alpha.157] — 2026-12-07
 
 Idle thegn is much quieter, remote offload is stable, tabs can be dragged and abbreviate to fit, worktree cleanup commands, and a large sweep of security, reliability and polish fixes from about 250 agent lanes.

@@ -1032,13 +1032,13 @@ mod tests {
             live.tags.get("thegn-controller").map(String::as_str),
             Some("ctl-1")
         );
-        let fake_inventory = || thegn_svc::provider::InventoryReport::Complete(vec![
-            thegn_svc::provider::SandboxInfo {
+        let fake_inventory = || {
+            thegn_svc::provider::InventoryReport::Complete(vec![thegn_svc::provider::SandboxInfo {
                 id: live.name.clone(),
                 state: Some("running".into()),
                 ..Default::default()
-            },
-        ]);
+            }])
+        };
         let empty = registry::LedgerView {
             records: Vec::new(),
             unreadable: Vec::new(),

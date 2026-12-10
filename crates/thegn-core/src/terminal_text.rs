@@ -74,9 +74,7 @@ fn sanitize(text: &str) -> Cow<'_, str> {
     }
 
     let needs_change = |ch: char| replacement(ch).is_some();
-    let Some((first_index, first_char)) = text
-        .char_indices()
-        .find(|(_, ch)| needs_change(*ch))
+    let Some((first_index, first_char)) = text.char_indices().find(|(_, ch)| needs_change(*ch))
     else {
         return Cow::Borrowed(text);
     };

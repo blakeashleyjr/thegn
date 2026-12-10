@@ -340,7 +340,10 @@ mod tests {
             TIP,
         )
         .expect("valid verdict");
-        assert_eq!(effective_verdict(&parsed, &declared(), Some("high"), None), Ok("block"));
+        assert_eq!(
+            effective_verdict(&parsed, &declared(), Some("high"), None),
+            Ok("block")
+        );
         assert_eq!(
             effective_verdict(&parsed, &declared(), Some("critical"), None),
             Ok("approve")
@@ -364,7 +367,9 @@ mod tests {
         let malformed = format!(
             r#"{{"schema":"thegn.verdict/v1","verdict":"approve","reviewed_commit":"{TIP}","{credential}\u001b":"x"}}"#
         );
-        let error = validate(&malformed, &declared(), TIP).unwrap_err().to_string();
+        let error = validate(&malformed, &declared(), TIP)
+            .unwrap_err()
+            .to_string();
         assert!(!error.contains(credential));
         assert!(!error.contains('\u{1b}'));
 
@@ -378,17 +383,23 @@ mod tests {
 
     #[test]
     fn rejects_bad_json_identifiers_and_finding_text() {
-        assert!(matches!(validate("{", &declared(), TIP), Err(VerdictError::Malformed(_))));
+        assert!(matches!(
+            validate("{", &declared(), TIP),
+            Err(VerdictError::Malformed(_))
+        ));
         assert_eq!(
             validate(&artifact("bad verdict", "[]"), &declared(), TIP),
             Err(VerdictError::InvalidField("verdict"))
         );
         for field in ["title", "path", "detail"] {
-            let finding = match field {
-                "title" => r#"[{"severity":"low","category":"test","title":""}]"#.to_owned(),
-                "path" => r#"[{"severity":"low","category":"test","title":"ok","path":""}]"#.to_owned(),
-                _ => r#"[{"severity":"low","category":"test","title":"ok","detail":""}]"#.to_owned(),
-            };
+            let finding =
+                match field {
+                    "title" => r#"[{"severity":"low","category":"test","title":""}]"#.to_owned(),
+                    "path" => r#"[{"severity":"low","category":"test","title":"ok","path":""}]"#
+                        .to_owned(),
+                    _ => r#"[{"severity":"low","category":"test","title":"ok","detail":""}]"#
+                        .to_owned(),
+                };
             assert!(matches!(
                 validate(&artifact("approve", &finding), &declared(), TIP),
                 Err(VerdictError::InvalidField(_))
@@ -404,11 +415,16 @@ mod tests {
         );
         let parsed = validate(&artifact("approve", &path_finding), &declared(), TIP)
             .expect("path credential is redacted");
-        assert!(!parsed.findings[0].path.as_deref().unwrap().contains(credential));
-
-        let category_finding = format!(
-            r#"[{{"severity":"high","category":"{credential}","title":"issue"}}]"#
+        assert!(
+            !parsed.findings[0]
+                .path
+                .as_deref()
+                .unwrap()
+                .contains(credential)
         );
+
+        let category_finding =
+            format!(r#"[{{"severity":"high","category":"{credential}","title":"issue"}}]"#);
         let error = validate(&artifact("approve", &category_finding), &declared(), TIP)
             .unwrap_err()
             .to_string();
@@ -434,24 +450,42 @@ mod tests {
     #[test]
     fn severity_floor_requires_a_declared_block_verdict_and_preserves_block() {
         let parsed = validate(
-            &artifact("block", r#"[{"severity":"critical","category":"security","title":"issue"}]"#),
+            &artifact(
+                "block",
+                r#"[{"severity":"critical","category":"security","title":"issue"}]"#,
+            ),
             &declared(),
             TIP,
         )
         .expect("valid blocking verdict");
         assert_eq!(
-            effective_verdict(&parsed, &declared(), Some("critical"), Some("request_changes")),
+            effective_verdict(
+                &parsed,
+                &declared(),
+                Some("critical"),
+                Some("request_changes")
+            ),
             Ok("block")
         );
         assert_eq!(
             effective_verdict(&parsed, &declared(), Some("critical"), Some("missing")),
             Err(VerdictError::InvalidField("block_verdict"))
         );
-        assert_eq!(effective_verdict(&parsed, &declared(), None, None), Ok("block"));
+        assert_eq!(
+            effective_verdict(&parsed, &declared(), None, None),
+            Ok("block")
+        );
 
-        let custom_verdicts = vec!["pass".to_owned(), "fail".to_owned(), "needs_human".to_owned()];
+        let custom_verdicts = vec![
+            "pass".to_owned(),
+            "fail".to_owned(),
+            "needs_human".to_owned(),
+        ];
         let custom = validate(
-            &artifact("pass", r#"[{"severity":"high","category":"security","title":"issue"}]"#),
+            &artifact(
+                "pass",
+                r#"[{"severity":"high","category":"security","title":"issue"}]"#,
+            ),
             &custom_verdicts,
             TIP,
         )

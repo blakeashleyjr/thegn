@@ -34,11 +34,13 @@ pub fn ordered_rows(rows: &[MergeQueueRow]) -> Vec<&MergeQueueRow> {
 
 fn row_priority(status: &str) -> u8 {
     match MqStatus::parse(status) {
-        Some(MqStatus::Deferred
-        | MqStatus::GateFailed
-        | MqStatus::GateError
-        | MqStatus::AgentBlocked
-        | MqStatus::NeedsHuman) => 0,
+        Some(
+            MqStatus::Deferred
+            | MqStatus::GateFailed
+            | MqStatus::GateError
+            | MqStatus::AgentBlocked
+            | MqStatus::NeedsHuman,
+        ) => 0,
         Some(MqStatus::Folding | MqStatus::Verifying | MqStatus::AgentRunning) => 1,
         Some(MqStatus::Queued | MqStatus::Ready) => 2,
         Some(MqStatus::Landed) => 3,

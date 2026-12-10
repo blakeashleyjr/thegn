@@ -195,8 +195,14 @@ mod tests {
         assert_eq!(first_observation.len(), 1);
         assert_eq!(later_observation.len(), 1);
         assert_eq!(first_observation[0].scope, later_observation[0].scope);
-        assert_eq!(first_observation[0].window_start_ms, later_observation[0].window_start_ms);
-        assert_eq!(first_observation[0].dimension, later_observation[0].dimension);
+        assert_eq!(
+            first_observation[0].window_start_ms,
+            later_observation[0].window_start_ms
+        );
+        assert_eq!(
+            first_observation[0].dimension,
+            later_observation[0].dimension
+        );
     }
 
     #[test]

@@ -323,7 +323,7 @@ the write request and applied by the issue handler.
 #### Scenario: Account-qualified generic writes
 
 - **WHEN** `thegn api call issues.comment --params
-  '{"id":"linear:THE-1","account":"a","repo":"/repo-a","body":"x"}'`
+'{"id":"linear:THE-1","account":"a","repo":"/repo-a","body":"x"}'`
   is dispatched
 - **THEN** the request applies both account `a` and repo `/repo-a` to the
   write handler and posts comment `x`

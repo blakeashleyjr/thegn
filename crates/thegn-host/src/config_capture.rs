@@ -829,10 +829,7 @@ impl ConfigCaptureSeed {
                 CaptureInputError::UncapturedEnvironmentKey,
             ));
         }
-        crate::perf_timing::early_startup_phase(
-            "config_load_validation",
-            config_load_t0.elapsed(),
-        );
+        crate::perf_timing::early_startup_phase("config_load_validation", config_load_t0.elapsed());
         let (admitted, hosts_unavailable) = match capture_hosts(layers.config())? {
             HostLayer::Admitted(hosts) => (
                 layers

@@ -559,9 +559,9 @@ impl PaletteSession {
         self.scroll_offset = 0;
         self.search_gen += 1;
         self.async_results.files.clear();
-        self.async_results.partial_sources.retain(|source| {
-            *source != thegn_core::palette_search::Source::Files
-        });
+        self.async_results
+            .partial_sources
+            .retain(|source| *source != thegn_core::palette_search::Source::Files);
         self.file_search.0.cancel();
         self.file_deadline = None;
         // The spinner is only for the async workers. `All` resolves in-place
@@ -749,9 +749,9 @@ impl PaletteSession {
                 }
                 AsyncSearchResult::FileMatches { sg: g, matches } if g == sg => {
                     self.async_results.files = matches;
-                    self.async_results.partial_sources.retain(|source| {
-                        *source != thegn_core::palette_search::Source::Files
-                    });
+                    self.async_results
+                        .partial_sources
+                        .retain(|source| *source != thegn_core::palette_search::Source::Files);
                     self.file_search.0.cancel();
                     self.searching = false;
                     dirty = true;
@@ -2017,9 +2017,10 @@ pub fn kick_palette_search(
                 },
                 cancel.clone(),
             );
-            session.async_results.partial_sources.retain(|source| {
-                *source != thegn_core::palette_search::Source::Files
-            });
+            session
+                .async_results
+                .partial_sources
+                .retain(|source| *source != thegn_core::palette_search::Source::Files);
             match file_index {
                 Some(_idx) => {
                     // The path snapshot is ready; file_search rebuilds if its
@@ -2228,8 +2229,7 @@ mod tests {
     #[test]
     fn every_palette_mode_prefix_is_documented_ratchet() {
         let docs = include_str!("../../../docs/help/command-palette.md");
-        let (_, body) =
-            thegn_core::help::frontmatter::parse(docs).expect("valid help frontmatter");
+        let (_, body) = thegn_core::help::frontmatter::parse(docs).expect("valid help frontmatter");
         let blocks = thegn_core::help::markdown::parse(body);
         let rows = blocks
             .iter()
@@ -2654,13 +2654,7 @@ mod tests {
     async fn cold_file_index_budget_expires_before_index_readiness() {
         let (tx, mut rx) = unbounded_channel();
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(10);
-        spawn_file_deadline(
-            deadline,
-            7,
-            tx,
-            || {},
-            CancelToken::new(),
-        );
+        spawn_file_deadline(deadline, 7, tx, || {}, CancelToken::new());
         let result = tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
             .await
             .expect("cold index deadline should expire")
@@ -2699,7 +2693,11 @@ mod tests {
         );
 
         assert!(started.elapsed() < std::time::Duration::from_millis(100));
-        assert_eq!(session.visible_count(), 1, "the action row is ready immediately");
+        assert_eq!(
+            session.visible_count(),
+            1,
+            "the action row is ready immediately"
+        );
         let result = tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv())
             .await
             .expect("provider timeout should arrive")

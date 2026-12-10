@@ -736,17 +736,19 @@ mod tests {
 
     fn code_blocks_match(actual: &[Vec<String>], expected: &[Vec<String>]) -> bool {
         actual.len() == expected.len()
-            && actual.iter().zip(expected).all(|(actual_block, expected_block)| {
-                actual_block.len() == expected_block.len()
-                    && actual_block
-                        .iter()
-                        .zip(expected_block)
-                        .all(|(actual_row, expected_row)| {
-                            actual_row.strip_prefix(expected_row).is_some_and(|padding| {
-                                padding.chars().all(|ch| ch == ' ')
-                            })
-                        })
-            })
+            && actual
+                .iter()
+                .zip(expected)
+                .all(|(actual_block, expected_block)| {
+                    actual_block.len() == expected_block.len()
+                        && actual_block.iter().zip(expected_block).all(
+                            |(actual_row, expected_row)| {
+                                actual_row
+                                    .strip_prefix(expected_row)
+                                    .is_some_and(|padding| padding.chars().all(|ch| ch == ' '))
+                            },
+                        )
+                })
     }
 
     #[test]
@@ -867,7 +869,11 @@ mod tests {
     #[test]
     fn long_code_line_wraps_without_loss() {
         let page = render_page(&parse("```\n012345678901234567890123\n```\n"), 12, None);
-        let code: Vec<&Line> = page.lines.iter().filter(|line| is_code_line(line)).collect();
+        let code: Vec<&Line> = page
+            .lines
+            .iter()
+            .filter(|line| is_code_line(line))
+            .collect();
         let contents: String = code
             .iter()
             .map(|line| {
@@ -1177,7 +1183,10 @@ mod tests {
                         .iter()
                         .map(|(_, text)| text.as_str())
                         .collect::<Vec<_>>(),
-                    expected_headings.iter().map(String::as_str).collect::<Vec<_>>(),
+                    expected_headings
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
                     "headings changed on `{}` at width {width}",
                     registered.meta.id
                 );
@@ -1253,13 +1262,12 @@ mod tests {
             .collect();
         let list_marker = format!("{} ", crate::caps::active_glyphs().middot);
         assert!(
-            rows.windows(expected_rows.len())
-                .any(|window| {
-                    window
-                        .iter()
-                        .map(|row| row.strip_prefix(&list_marker).unwrap_or(row))
-                        .eq(expected_rows.iter().copied())
-                }),
+            rows.windows(expected_rows.len()).any(|window| {
+                window
+                    .iter()
+                    .map(|row| row.strip_prefix(&list_marker).unwrap_or(row))
+                    .eq(expected_rows.iter().copied())
+            }),
             "rendered body rows {expected_rows:?} missing or out of order in `{id}`"
         );
         for (line, heading) in &rendered.headings {
@@ -1285,11 +1293,7 @@ mod tests {
             .iter()
             .position(|line| {
                 is_code_line(line)
-                    && line_text(line)
-                        .strip_prefix(' ')
-                        .unwrap_or("")
-                        .trim_end()
-                        == code
+                    && line_text(line).strip_prefix(' ').unwrap_or("").trim_end() == code
             })
             .unwrap_or_else(|| panic!("code golden {code:?} missing from `{id}`"));
         assert!(code_line >= 2, "code sample has its preceding paragraph");
@@ -1354,9 +1358,7 @@ mod tests {
                 "Unverified",
                 "Remote worktrees",
             ],
-            &[
-                "Not confirmed against a live provider:",
-            ],
+            &["Not confirmed against a live provider:"],
         );
     }
 
@@ -1379,9 +1381,7 @@ mod tests {
                 "thegn is slow or the fans spin",
                 "Reporting a problem",
             ],
-            &[
-                " xattr -dr com.apple.quarantine ./thegn",
-            ],
+            &[" xattr -dr com.apple.quarantine ./thegn"],
         );
         assert_code_context_golden(
             "troubleshooting",

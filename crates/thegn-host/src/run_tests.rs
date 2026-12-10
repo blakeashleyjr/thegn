@@ -3410,8 +3410,14 @@ fn title_source_focus_change_refreshes_sidebar_without_osc_event() {
     let mut session = session;
     session.worktrees[0].active_tab = 1;
     let sources_after = window_title_sources(&session, &pool);
-    assert_ne!(sources_before, sources_after, "selected title source changed");
-    assert!(window_titles_need_refresh(false, sources_before != sources_after));
+    assert_ne!(
+        sources_before, sources_after,
+        "selected title source changed"
+    );
+    assert!(window_titles_need_refresh(
+        false,
+        sources_before != sources_after
+    ));
     let after = collect_window_titles(&session, &pool, &panes);
     assert_eq!(after.get("/r/a").map(String::as_str), Some("second-title"));
 }

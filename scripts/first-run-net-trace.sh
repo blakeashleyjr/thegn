@@ -162,7 +162,7 @@ env_vars=(
   "DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null/net-trace-no-dbus"
   "TERM=xterm-256color"
 )
-if ((!DAEMON)); then
+if ((! DAEMON)); then
   env_vars+=("THEGN_NO_DAEMON=1")
 fi
 if [[ -n $HOLD_MS ]]; then
@@ -218,7 +218,7 @@ if ((DAEMON)); then
     fi
     sleep 0.1
   done
-  if ((!stopped)); then
+  if ((! stopped)); then
     printf 'net-trace: could not confirm isolated pane daemon shutdown\n' >&2
     exit 2
   fi
@@ -227,7 +227,7 @@ fi
 if ((summary_status == 1)); then
   exit 1
 fi
-if ((run_status != 0 && !(DAEMON && run_status == 124))); then
+if ((run_status != 0 && ! (DAEMON && run_status == 124))); then
   printf 'net-trace: traced run failed to start or exit cleanly (status %s)\n' "$run_status" >&2
   exit 2
 fi

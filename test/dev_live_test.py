@@ -118,6 +118,8 @@ class DevLiveTests(unittest.TestCase):
         source_file = self.repo / "scripts" / "dev_live.py"
         source_file.parent.mkdir()
         source_file.write_text("placeholder")
+        # dev_live reads instance-layout.txt next to its own (patched) __file__, i.e. from this fixture repo.
+        (self.repo / "instance-layout.txt").write_text((ROOT / "instance-layout.txt").read_text())
         built = self.root / "built"
         built.write_bytes(b"fake executable")
         built.chmod(0o755)
@@ -226,6 +228,8 @@ class DevLiveTests(unittest.TestCase):
         source_file = self.repo / "scripts" / "dev_live.py"
         source_file.parent.mkdir()
         source_file.write_text("placeholder")
+        # dev_live reads instance-layout.txt next to its own (patched) __file__, i.e. from this fixture repo.
+        (self.repo / "instance-layout.txt").write_text((ROOT / "instance-layout.txt").read_text())
         built = self.root / "built"
         built.write_bytes(b"fake executable")
         built.chmod(0o755)

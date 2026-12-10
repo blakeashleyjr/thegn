@@ -1273,8 +1273,13 @@ mod tests {
     #[test]
     fn a_scope_bringup_failure_is_an_environment_error_with_its_diagnostic() {
         use crate::platform::bounded_validation::ValidationEnd;
-        let argv = ["env", "XDG_RUNTIME_DIR=/runtime/test", "systemd-run", "--scope"]
-            .map(str::to_owned);
+        let argv = [
+            "env",
+            "XDG_RUNTIME_DIR=/runtime/test",
+            "systemd-run",
+            "--scope",
+        ]
+        .map(str::to_owned);
         let reason = scope_setup_failure(
             &argv,
             &ValidationEnd::Exited(Some(1)),
@@ -1282,12 +1287,14 @@ mod tests {
         )
         .expect("scope bring-up failure must be refused");
         assert!(reason.contains("Failed to connect to bus"));
-        assert!(scope_setup_failure(
-            &["command".into()],
-            &ValidationEnd::Exited(Some(1)),
-            "Failed to connect to bus: No medium found",
-        )
-        .is_none());
+        assert!(
+            scope_setup_failure(
+                &["command".into()],
+                &ValidationEnd::Exited(Some(1)),
+                "Failed to connect to bus: No medium found",
+            )
+            .is_none()
+        );
     }
 
     #[test]

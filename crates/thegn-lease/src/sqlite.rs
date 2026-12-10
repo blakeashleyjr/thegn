@@ -225,8 +225,8 @@ impl CommandQueue {
         let Some((deadline, current_expiry)) = lease else {
             return Err(QueueError::Fenced);
         };
-        let expires = (now.saturating_add(ttl as u64).min(deadline as u64))
-            .max(current_expiry as u64);
+        let expires =
+            (now.saturating_add(ttl as u64).min(deadline as u64)).max(current_expiry as u64);
         tx.execute(
             "UPDATE command_attempt SET expires_ms=?3 WHERE run_id=?1 AND epoch=?2",
             params![attempt.run_id, epoch, sqlite_integer(expires)?],
@@ -424,9 +424,9 @@ mod tests {
     use super::*;
     use std::{
         sync::{
-            mpsc,
             Arc,
             atomic::{AtomicU64, Ordering},
+            mpsc,
         },
         thread,
     };
@@ -686,9 +686,11 @@ mod tests {
                 })
             };
             barrier.wait();
-            assert!(clock_rx
-                .recv_timeout(std::time::Duration::from_millis(50))
-                .is_err());
+            assert!(
+                clock_rx
+                    .recv_timeout(std::time::Duration::from_millis(50))
+                    .is_err()
+            );
             now.store(11, Ordering::SeqCst);
             blocker.execute_batch("COMMIT;").unwrap();
             assert!(matches!(worker.join().unwrap(), Err(QueueError::Fenced)));
@@ -725,9 +727,11 @@ mod tests {
             })
         };
         barrier.wait();
-        assert!(clock_rx
-            .recv_timeout(std::time::Duration::from_millis(50))
-            .is_err());
+        assert!(
+            clock_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err()
+        );
         now.store(11, Ordering::SeqCst);
         blocker.execute_batch("COMMIT;").unwrap();
         let claimed = worker.join().unwrap().remove(0);

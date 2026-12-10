@@ -46,11 +46,7 @@ pub(crate) fn capture_terminal_loss_state(session: &mut Session, panes: &Panes) 
 /// Record a pane's announced daemon session as soon as output proves the relay
 /// is live, so a client killed before graceful shutdown can still reattach.
 /// Returns whether the persisted association changed.
-pub(crate) fn capture_pane_session(
-    session: &mut Session,
-    panes: &Panes,
-    pane_id: u32,
-) -> bool {
+pub(crate) fn capture_pane_session(session: &mut Session, panes: &Panes, pane_id: u32) -> bool {
     let Some(provider_session) = panes
         .table
         .get(&pane_id)
@@ -184,8 +180,7 @@ mod tests {
             active: 0,
         };
         let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
-        let (ctrl_tx, _ctrl_rx) =
-            tokio_mpsc::channel::<thegn_svc::provider::ExecControl>(8);
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel::<thegn_svc::provider::ExecControl>(8);
         let mut panes = Panes::new(tx);
         panes.table.insert(
             1,

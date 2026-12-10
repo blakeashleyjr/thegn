@@ -10,16 +10,16 @@ retention or allocation limits.
 ## Scope
 
 - Bound replay search and overlay allocations, including scrollback columns,
-and expire idle replay history.
+  and expire idle replay history.
 - Bound container event and CI log table rows and age across active and inactive
-worktrees.
+  worktrees.
 - Enforce size and age retention while log writers remain active and bound
-aggregate private sandbox cache storage without deleting active mounts.
+  aggregate private sandbox cache storage without deleting active mounts.
 - Bound per-cell combining-character state on live pane feeds.
 - Publish fallback diagnostics atomically and read only bounded regular files
-without following links.
+  without following links.
 - Add focused regressions and a ten-pane retention soak with plateau and
-oldest-first eviction assertions.
+  oldest-first eviction assertions.
 
 ## Status
 

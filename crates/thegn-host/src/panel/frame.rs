@@ -613,12 +613,11 @@ fn content_with_budget(
     (content, plan)
 }
 
-fn content_with_body_rows(body_rows: usize, build: impl FnOnce() -> Vec<PanelRow>) -> Vec<PanelRow> {
-    if body_rows == 0 {
-        Vec::new()
-    } else {
-        build()
-    }
+fn content_with_body_rows(
+    body_rows: usize,
+    build: impl FnOnce() -> Vec<PanelRow>,
+) -> Vec<PanelRow> {
+    if body_rows == 0 { Vec::new() } else { build() }
 }
 
 /// Assemble the whole panel for a `cols` × `rows` rect. `focused` colors the
@@ -682,12 +681,10 @@ pub fn build_panel(
         .copied()
         .filter(|s| s.tab() == ui.tab)
         .collect();
-    let (content_raw, plan) = content_with_budget(
-        rows_for_body,
-        header.len(),
-        visible_secs.len(),
-        || sections::content(ui.open, &ctx),
-    );
+    let (content_raw, plan) =
+        content_with_budget(rows_for_body, header.len(), visible_secs.len(), || {
+            sections::content(ui.open, &ctx)
+        });
 
     let mut out: Vec<PanelRow> = Vec::new();
     out.push(tab_row);
@@ -1087,7 +1084,10 @@ mod tests {
             vec![PanelRow::blank()]
         });
 
-        assert!(!built, "a body hidden by the panel height must not be built");
+        assert!(
+            !built,
+            "a body hidden by the panel height must not be built"
+        );
         assert!(content.is_empty());
         assert_eq!(plan.content_rows, 0);
     }
@@ -1113,7 +1113,10 @@ mod tests {
             vec![PanelRow::blank()]
         });
 
-        assert!(!built, "a Full layout with no body rows must do no body work");
+        assert!(
+            !built,
+            "a Full layout with no body rows must do no body work"
+        );
         assert!(rows.is_empty());
     }
 

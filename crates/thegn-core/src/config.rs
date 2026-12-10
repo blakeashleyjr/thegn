@@ -7383,7 +7383,9 @@ impl Config {
     /// precedence over scope inferred from branch and issue-link history.
     pub fn repo_has_explicit_issue_scope(&self, repo_root: &std::path::Path) -> bool {
         self.repo_has_explicit_issue_selection(repo_root)
-            || !self.repo_explicit_issue_scope_accounts(repo_root).is_empty()
+            || !self
+                .repo_explicit_issue_scope_accounts(repo_root)
+                .is_empty()
     }
 
     /// Whether the repo overlay explicitly selects providers or accounts.
@@ -7419,8 +7421,16 @@ impl Config {
                     .as_ref()
                     .is_some_and(|pin| &account.project_key == pin),
                 crate::config_issues::IssueProviderKind::Kaneo => {
-                    scope.kaneo.project_id.as_ref().is_some_and(|pin| &account.project_id == pin)
-                        || scope.kaneo.workspace_id.as_ref().is_some_and(|pin| &account.workspace_id == pin)
+                    scope
+                        .kaneo
+                        .project_id
+                        .as_ref()
+                        .is_some_and(|pin| &account.project_id == pin)
+                        || scope
+                            .kaneo
+                            .workspace_id
+                            .as_ref()
+                            .is_some_and(|pin| &account.workspace_id == pin)
                 }
                 _ => false,
             })
@@ -8192,15 +8202,16 @@ mod usage_default_tests {
             usage: cfg,
             ..Config::default()
         };
-        assert!(stable
-            .clamp_to_channel(crate::channel::Channel::Stable)
-            .is_empty());
+        assert!(
+            stable
+                .clamp_to_channel(crate::channel::Channel::Stable)
+                .is_empty()
+        );
         assert!(!stable.usage.enabled);
 
-        let mut shipped: Config = toml::from_str(include_str!(
-            "../../../config/config.toml.example"
-        ))
-        .expect("shipped example config parses");
+        let mut shipped: Config =
+            toml::from_str(include_str!("../../../config/config.toml.example"))
+                .expect("shipped example config parses");
         let clamp_notes = shipped.clamp_to_channel(crate::channel::Channel::Stable);
         assert!(
             clamp_notes.iter().all(|feature| feature.id() != "usage"),

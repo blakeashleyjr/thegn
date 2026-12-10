@@ -637,7 +637,11 @@ fn claude_usage_at_with(
         let mut row = AccountUsage::unavailable("claude", &label, "live fetch off")
             .with_reason(thegn_core::usage::UsageReason::ConsentOff, "live fetch off")
             .with_home(&home.dir);
-        if let Some(label) = home.label.as_deref().filter(|label| !label.trim().is_empty()) {
+        if let Some(label) = home
+            .label
+            .as_deref()
+            .filter(|label| !label.trim().is_empty())
+        {
             row.account_label = label.to_string();
         }
         return row;
@@ -980,21 +984,15 @@ mod tests {
             ..hermetic(&["claude"])
         };
         let claude_reads = AtomicUsize::new(0);
-        let row = claude_usage_at_with(
-            &claude_cfg,
-            Some(&client),
-            &home,
-            &endpoint,
-            |_| {
-                claude_reads.fetch_add(1, Ordering::SeqCst);
-                Some(thegn_core::usage::ClaudeCreds {
-                    token: "usage-consent-sentinel".into(),
-                    plan: None,
-                    rate_limit_tier: None,
-                    expires_at: None,
-                })
-            },
-        );
+        let row = claude_usage_at_with(&claude_cfg, Some(&client), &home, &endpoint, |_| {
+            claude_reads.fetch_add(1, Ordering::SeqCst);
+            Some(thegn_core::usage::ClaudeCreds {
+                token: "usage-consent-sentinel".into(),
+                plan: None,
+                rate_limit_tier: None,
+                expires_at: None,
+            })
+        });
         assert_eq!(row.reason, thegn_core::usage::UsageReason::ConsentOff);
         assert_eq!(claude_reads.load(Ordering::SeqCst), 0);
 
@@ -1258,12 +1256,7 @@ mod tests {
 
         let client = shared_client();
         assert!(client.is_some());
-        let result = claude_usage_at(
-            &cfg,
-            client,
-            &home,
-            &format!("http://{source_addr}/usage"),
-        );
+        let result = claude_usage_at(&cfg, client, &home, &format!("http://{source_addr}/usage"));
         server.join().unwrap();
         assert_eq!(result.reason, thegn_core::usage::UsageReason::Http(302));
         assert!(matches!(
@@ -1345,12 +1338,7 @@ mod tests {
             .with_ansi(false)
             .with_writer(capture.clone())
             .finish();
-        let row = claude_usage_at(
-            &cfg,
-            Some(&client),
-            &home,
-            &format!("http://{addr}/usage"),
-        );
+        let row = claude_usage_at(&cfg, Some(&client), &home, &format!("http://{addr}/usage"));
         server.join().unwrap();
         tracing::subscriber::with_default(subscriber, || log_gathered_row(&row));
         let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();

@@ -232,9 +232,7 @@ async fn normalize_http_rejection(request: Request, next: Next) -> Response {
     let (code, fallback_message) = match response.status() {
         StatusCode::BAD_REQUEST
         | StatusCode::UNSUPPORTED_MEDIA_TYPE
-        | StatusCode::UNPROCESSABLE_ENTITY => {
-            (ControlErrorCode::BadRequest, "malformed request")
-        }
+        | StatusCode::UNPROCESSABLE_ENTITY => (ControlErrorCode::BadRequest, "malformed request"),
         StatusCode::NOT_FOUND => (ControlErrorCode::NotFound, "unknown route"),
         StatusCode::PAYLOAD_TOO_LARGE => (
             ControlErrorCode::ResourceExhausted,

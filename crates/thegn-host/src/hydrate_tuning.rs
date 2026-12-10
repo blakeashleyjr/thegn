@@ -505,22 +505,36 @@ mod tests {
     #[test]
     fn hidden_inactive_worktrees_skip_directory_checks() {
         let active = "/wt/active";
-        let since_active = std::collections::HashMap::from([(
-            "/wt/recent".to_owned(),
-            Duration::from_secs(60),
-        )]);
+        let since_active =
+            std::collections::HashMap::from([("/wt/recent".to_owned(), Duration::from_secs(60))]);
 
         assert!(!include_glyph_candidate(
-            "/wt/hidden", false, false, Some(active), &since_active
+            "/wt/hidden",
+            false,
+            false,
+            Some(active),
+            &since_active
         ));
         assert!(include_glyph_candidate(
-            "/wt/visible", true, false, Some(active), &since_active
+            "/wt/visible",
+            true,
+            false,
+            Some(active),
+            &since_active
         ));
         assert!(include_glyph_candidate(
-            "/wt/agent", false, true, Some(active), &since_active
+            "/wt/agent",
+            false,
+            true,
+            Some(active),
+            &since_active
         ));
         assert!(include_glyph_candidate(
-            "/wt/recent", false, false, Some(active), &since_active
+            "/wt/recent",
+            false,
+            false,
+            Some(active),
+            &since_active
         ));
     }
 

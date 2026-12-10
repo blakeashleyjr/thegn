@@ -63,11 +63,7 @@ fn set_observe_feed_visible(enabled: bool, visible: bool) {
     set_feed_visibility(&OBSERVE_FEED_ARMED, enabled, visible);
 }
 
-fn set_feed_visibility(
-    armed: &std::sync::atomic::AtomicBool,
-    enabled: bool,
-    visible: bool,
-) {
+fn set_feed_visibility(armed: &std::sync::atomic::AtomicBool, enabled: bool, visible: bool) {
     armed.store(enabled && visible, std::sync::atomic::Ordering::Release);
 }
 
@@ -897,12 +893,7 @@ pub fn start_slot_tile(
             slot.change_wake_enabled
                 .store(visible, std::sync::atomic::Ordering::Release);
             let generation = crate::chrome::palette_generation();
-            let hook = app_change_hook(
-                app_tx,
-                idx,
-                waker,
-                slot.change_wake_enabled.clone(),
-            );
+            let hook = app_change_hook(app_tx, idx, waker, slot.change_wake_enabled.clone());
             record_build_result_at_generation(
                 slot,
                 (b.build)(hook, cfg, tokio::runtime::Handle::current()),
@@ -1250,7 +1241,11 @@ mod tests {
 
         set_feed_visibility(&armed, true, false);
         feed_if_armed(&armed, &feed, 2_000, &snap, 2.0);
-        assert_eq!(feed.len(), 1, "hidden Observe does not admit ticker samples");
+        assert_eq!(
+            feed.len(),
+            1,
+            "hidden Observe does not admit ticker samples"
+        );
 
         set_feed_visibility(&armed, true, true);
         feed_if_armed(&armed, &feed, 3_000, &snap, 2.0);

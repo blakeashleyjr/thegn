@@ -373,8 +373,7 @@ pub(crate) fn spawn_scan(
             } else {
                 should_walk(cached_at, last_walk, now, quiet, changed)
             };
-            if !walk && let Some(&(total, target)) = cached_all.get(path_s.as_str())
-            {
+            if !walk && let Some(&(total, target)) = cached_all.get(path_s.as_str()) {
                 // Re-stamp so the scheduler treats the row as fresh; without
                 // this it stays due forever and the round never idles.
                 let _ = db.put_worktree_disk(path_s, total, target); // best-effort: cache write: the DB is a cache

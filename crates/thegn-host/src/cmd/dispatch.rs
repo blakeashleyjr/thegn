@@ -1270,9 +1270,9 @@ fn claim_chunk_put(
         Ok(id) => db
             .get_dispatch(id)?
             .ok_or_else(|| anyhow::anyhow!("dispatch {id} vanished after insert")),
-        Err(thegn_core::db::DispatchAdmissionDecision::Claim(d)) => {
-            Err(crate::public_refusal(format!("dispatch refused: {}", d.reason())))
-        }
+        Err(thegn_core::db::DispatchAdmissionDecision::Claim(d)) => Err(crate::public_refusal(
+            format!("dispatch refused: {}", d.reason()),
+        )),
         Err(thegn_core::db::DispatchAdmissionDecision::ScopeRefused(s)) => {
             Err(crate::public_refusal(scope_refusal_public_message(&s)))
         }
@@ -1393,13 +1393,11 @@ fn claim(
         }
         Err(thegn_core::db::DispatchAdmissionDecision::ScopeRefused(reason)) => {
             if json {
-                super::emit_json(
-                    &serde_json::json!({
-                        "granted": false,
-                        "reason": scope_refusal_public_message(&reason),
-                        "retryable": false,
-                    }),
-                )?;
+                super::emit_json(&serde_json::json!({
+                    "granted": false,
+                    "reason": scope_refusal_public_message(&reason),
+                    "retryable": false,
+                }))?;
             }
             Err(crate::public_refusal(scope_refusal_public_message(&reason)))
         }
@@ -1943,7 +1941,9 @@ fn set_status(
         } else if error
             .downcast_ref::<thegn_core::db::DispatchTransitionConflict>()
             .is_some()
-            || error.downcast_ref::<thegn_core::db::MissingDispatch>().is_some()
+            || error
+                .downcast_ref::<thegn_core::db::MissingDispatch>()
+                .is_some()
         {
             crate::public_refusal(error.to_string())
         } else {
@@ -3258,28 +3258,24 @@ fn read_status(
     }
     if json {
         if row_mode {
-            let digest = digests
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("selected dispatch row produced no status digest"))?;
+            let digest = digests.into_iter().next().ok_or_else(|| {
+                anyhow::anyhow!("selected dispatch row produced no status digest")
+            })?;
             let mut v = serde_json::to_value(&digest)?;
-            let row_id = row.ok_or_else(|| anyhow::anyhow!("row-mode status lost its selected row"))?;
-            let notes = newest_status_notes(
-                notes_map
-                    .get(&row_id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]),
-            )
-            .iter()
-            .map(|n| {
-                serde_json::json!({
-                    "id": n.id,
-                    "dispatch_id": n.dispatch_id,
-                    "created_at_ms": n.created_at_ms,
-                    "text": n.text,
-                })
-            })
-            .collect::<Vec<_>>();
+            let row_id =
+                row.ok_or_else(|| anyhow::anyhow!("row-mode status lost its selected row"))?;
+            let notes =
+                newest_status_notes(notes_map.get(&row_id).map(Vec::as_slice).unwrap_or(&[]))
+                    .iter()
+                    .map(|n| {
+                        serde_json::json!({
+                            "id": n.id,
+                            "dispatch_id": n.dispatch_id,
+                            "created_at_ms": n.created_at_ms,
+                            "text": n.text,
+                        })
+                    })
+                    .collect::<Vec<_>>();
             let notes_shown = notes.len();
             v["notes"] = serde_json::Value::Array(notes);
             attach_note_quota_status(&mut v, digest.note_count, notes_shown);
@@ -5297,10 +5293,12 @@ mod tests {
             LeadProof::Unbound,
         );
         // The public refusal names the policy, not the colliding paths (SMOKE-TRIAL: no internal detail).
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("overlap or prerequisite ownership could not be proven"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("overlap or prerequisite ownership could not be proven")
+        );
         assert_eq!(db.list_dispatches().unwrap().len(), 1);
     }
 

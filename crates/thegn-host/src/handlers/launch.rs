@@ -625,7 +625,12 @@ mod tests {
         assert_eq!(model.worktree, "app/wt");
         assert_eq!(
             model.tabs,
-            vec!["1".to_string(), "2".to_string(), "3".to_string(), "4".to_string()]
+            vec![
+                "1".to_string(),
+                "2".to_string(),
+                "3".to_string(),
+                "4".to_string()
+            ]
         );
         assert_eq!(model.active_tab, 3);
     }
