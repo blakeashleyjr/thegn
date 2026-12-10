@@ -31,6 +31,127 @@ fn panel_keys_ratchet_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test/help-section-keys-ratchet.txt")
 }
 
+fn help_pages_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/help")
+}
+
+fn authored_help_pages() -> Vec<(String, PathBuf, String)> {
+    let dir = help_pages_dir();
+    let mut pages = std::fs::read_dir(&dir)
+        .expect("read docs/help")
+        .filter_map(|entry| {
+            let path = entry.expect("read docs/help entry").path();
+            if path.extension().and_then(std::ffi::OsStr::to_str) != Some("md") {
+                return None;
+            }
+            let source = std::fs::read_to_string(&path).expect("read help page");
+            let (meta, _) =
+                thegn_core::help::frontmatter::parse(&source).expect("help page frontmatter");
+            Some((meta.id, path, source))
+        })
+        .collect::<Vec<_>>();
+    pages.sort_by(|left, right| left.0.cmp(&right.0));
+    pages
+}
+
+fn help_link_targets(source: &str) -> Vec<thegn_core::help::markdown::LinkTarget> {
+    let (_, body) = thegn_core::help::frontmatter::parse(source).expect("help page frontmatter");
+    thegn_core::help::markdown::links(&thegn_core::help::markdown::parse(body))
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+fn unfollowable_help_urls(source: &str) -> Vec<String> {
+    help_link_targets(source)
+        .into_iter()
+        .filter_map(|target| match target {
+            thegn_core::help::markdown::LinkTarget::Url(url)
+                if thegn_core::url_launch::normalize_url(&url).is_err() =>
+            {
+                Some(url)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn reachable_help_pages(pages: &[(String, PathBuf, String)]) -> BTreeSet<String> {
+    let ids: BTreeSet<&str> = pages.iter().map(|(id, _, _)| id.as_str()).collect();
+    let by_id: std::collections::BTreeMap<&str, &str> = pages
+        .iter()
+        .map(|(id, _, source)| (id.as_str(), source.as_str()))
+        .collect();
+    let mut reachable = BTreeSet::from(["index".to_string(), "help".to_string()]);
+    let mut pending = vec!["index".to_string(), "help".to_string()];
+    while let Some(id) = pending.pop() {
+        if let Some(source) = by_id.get(id.as_str()) {
+            for target in help_link_targets(source) {
+                if let thegn_core::help::markdown::LinkTarget::Page(target) = target
+                    && ids.contains(target.as_str())
+                    && reachable.insert(target.clone())
+                {
+                    pending.push(target);
+                }
+            }
+        }
+    }
+    reachable
+}
+
+#[test]
+fn help_pages_are_reachable_and_links_resolve() {
+    let pages = authored_help_pages();
+    let mut ids = BTreeSet::new();
+    for (id, _, _) in &pages {
+        assert!(ids.insert(id.as_str()), "duplicate help page id `{id}`");
+    }
+    assert!(ids.contains("index"), "help index page is missing");
+    assert!(ids.contains("help"), "help instructions page is missing");
+
+    let reachable = reachable_help_pages(&pages);
+    let reachable_ids: BTreeSet<&str> = reachable.iter().map(String::as_str).collect();
+    let orphans: Vec<&str> = ids.difference(&reachable_ids).copied().collect();
+    assert!(
+        orphans.is_empty(),
+        "help pages are unreachable from index.md or help.md: {orphans:?}"
+    );
+
+    for (_, path, source) in &pages {
+        let unfollowable = unfollowable_help_urls(source);
+        assert!(
+            unfollowable.is_empty(),
+            "help URL targets cannot be followed by the embedded help opener in {}: {unfollowable:?}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn fenced_wiki_examples_do_not_make_help_pages_reachable() {
+    let page = |id: &str, body: &str| {
+        (
+            id.to_string(),
+            PathBuf::new(),
+            format!("---\nid: {id}\ntitle: {id}\n---\n\n{body}"),
+        )
+    };
+    let pages = vec![
+        page("index", "```md\n[[orphan]]\n```"),
+        page("help", "Help."),
+        page("orphan", "An unreachable page."),
+    ];
+
+    let reachable = reachable_help_pages(&pages);
+    assert!(!reachable.contains("orphan"));
+}
+
+#[test]
+fn relative_markdown_targets_are_rejected_by_the_help_opener_gate() {
+    let source = "---\nid: example\ntitle: Example\n---\n\n[Bars](bars.md)";
+    assert_eq!(unfollowable_help_urls(source), vec!["bars.md".to_string()]);
+}
+
 fn known_unadvertised_panel_key(section: crate::panel::Section, chord: char) -> bool {
     matches!(
         (section, chord),

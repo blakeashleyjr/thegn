@@ -187,6 +187,19 @@ mod tests {
     }
 
     #[test]
+    fn budget_alert_fires_once_per_threshold() {
+        let cfg = config(&[("global", Some(10), None)]);
+        let first_observation = classify_breaches(&cfg, &[row("global", 10, 0.0)], 100);
+        let later_observation = classify_breaches(&cfg, &[row("global", 50, 0.0)], 200);
+
+        assert_eq!(first_observation.len(), 1);
+        assert_eq!(later_observation.len(), 1);
+        assert_eq!(first_observation[0].scope, later_observation[0].scope);
+        assert_eq!(first_observation[0].window_start_ms, later_observation[0].window_start_ms);
+        assert_eq!(first_observation[0].dimension, later_observation[0].dimension);
+    }
+
+    #[test]
     fn equality_is_a_breach_and_kill_switch_does_not_create_one() {
         assert_eq!(
             cap_breaches(10, 1.5, Some(10), Some(1.5)),

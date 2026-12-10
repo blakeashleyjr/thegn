@@ -21660,8 +21660,10 @@ async fn event_loop<T: Terminal>(
                     match w.handle_key(&k.key, k.modifiers) {
                         crate::terminal_wizard::Outcome::Pending => {}
                         crate::terminal_wizard::Outcome::Cancel => {
-                            terminal_wizard_ui = None;
-                            model.status = "new terminal cancelled".into();
+                            crate::terminal_wizard::apply_cancel(
+                                &mut terminal_wizard_ui,
+                                &mut model,
+                            );
                         }
                         crate::terminal_wizard::Outcome::Submit(mut choice) => {
                             terminal_wizard_ui = None;
@@ -23659,7 +23661,7 @@ async fn event_loop<T: Terminal>(
                     // Convert to the borrow shape the engine expects.
                     let srcs_ref: Vec<(u32, &str, &thegn_core::history::HistoryBuffer)> = srcs
                         .iter()
-                        .map(|(id, label, buf)| (*id, label.as_str(), *buf))
+                        .map(|(id, label, buf)| (*id, label.as_str(), buf))
                         .collect();
                     let agents =
                         crate::search_sources::agent_pane_ids(&srcs, &panes, &current_config);
@@ -23677,7 +23679,7 @@ async fn event_loop<T: Terminal>(
                             );
                             let srcs_ref: Vec<(u32, &str, &thegn_core::history::HistoryBuffer)> =
                                 srcs.iter()
-                                    .map(|(id, label, buf)| (*id, label.as_str(), *buf))
+                                    .map(|(id, label, buf)| (*id, label.as_str(), buf))
                                     .collect();
                             let agents = crate::search_sources::agent_pane_ids(
                                 &srcs,
@@ -31206,7 +31208,7 @@ async fn event_loop<T: Terminal>(
                             }
                             Action::SearchPane => {
                                 // Open an incremental search overlay scoped to
-                                // the focused pane's history. The prime scan runs
+                                // the focused pane's rendered history. The prime scan runs
                                 // on the search worker, not this loop.
                                 let max = keymap.config().search.max_results;
                                 let mut overlay = crate::search::SearchOverlay::new(
@@ -31226,7 +31228,7 @@ async fn event_loop<T: Terminal>(
                                     &thegn_core::history::HistoryBuffer,
                                 )> = srcs
                                     .iter()
-                                    .map(|(id, label, buf)| (*id, label.as_str(), *buf))
+                                    .map(|(id, label, buf)| (*id, label.as_str(), buf))
                                     .collect();
                                 let agents = crate::search_sources::agent_pane_ids(
                                     &srcs,
@@ -31259,7 +31261,7 @@ async fn event_loop<T: Terminal>(
                                     &thegn_core::history::HistoryBuffer,
                                 )> = srcs
                                     .iter()
-                                    .map(|(id, label, buf)| (*id, label.as_str(), *buf))
+                                    .map(|(id, label, buf)| (*id, label.as_str(), buf))
                                     .collect();
                                 let agents = crate::search_sources::agent_pane_ids(
                                     &srcs,

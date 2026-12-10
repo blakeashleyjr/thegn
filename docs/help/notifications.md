@@ -8,7 +8,8 @@ parent: configuration
 # Notifications
 
 The `[notifications]` section controls the in-app notification inbox, badges,
-and optional desktop notifications.
+and optional desktop notifications. See [[configuration]] for config layers
+and repository overlay rules.
 
 CI failures without a queued PR are grouped by worktree and run into one
 `ci_run_failed` inbox notification listing the failed jobs. A newer run

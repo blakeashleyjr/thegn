@@ -18,7 +18,7 @@ B21 assigns code-computed argv to a `Backend` variant and vendor-CLI argv to `Ba
 
 `EnforcementManifest` has no `Default`; built-in rows must declare every column, and config-defined rows must define them. Its fixed B22 columns are:
 
-- Enforcement and isolation: `class`, `fs` (including `AccessControlled`), `home` (`TmpfsSlot`, `NotVisible`, `DenyRules`, or `Unsupported`), `net`, `egress`, `protected_state`, `remap`, `projection`, `single_file_mounts`, `kill_tree`, `pty`, `resident`, and `lifecycle`.
+- Enforcement and isolation: `class: ClassRule`, `fs: FsIsolation` (including `AccessControlled`), `home: HomeSealing` (`TmpfsSlot`, `NotVisible`, `DenyRules`, or `Unsupported`), `net: NetSupport`, `egress: EgressSupport`, `protected_state: ProtectedState`, `remap`, `projection`, `single_file_mounts`, `kill_tree`, `pty`, `resident`, and `lifecycle: LifecycleCaps`.
 - Evidence and controls: `applies_thegn_confine`, `nested_userns`, `nested_sandbox_kernel`, `ceilings`, `hardening` (integrity and availability lists), `secrets`, `events`, `notes`, and `verification` (`Verified`, `Unverified(&str)`, `Declared`, or `Attested { at }`).
 - WS02 refactor columns: `scoping`, `slots`, `runs_on`, `placement`, `host_scope_wrap`, `private_tmp`, and `gc`, which replace current per-family predicates and support deriving the matrix and argv gates.
 

@@ -303,6 +303,8 @@ are operator-only (admin scope, never over MCP).
 `thegn lead status [--json]` prints the flag, budget usage, pending approvals
 and live automation lanes. It reads the database directly, so it still answers
 with the daemon down (pending approvals then show as unavailable).
+The `thegn lead` operator commands are available on the dev channel; stable
+installs refuse them with guidance to use a dev build.
 
 ## `[autopilot]` rule
 

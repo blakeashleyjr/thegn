@@ -7832,6 +7832,7 @@ dependencies = [
  "sysinfo",
  "tempfile",
  "thegn-proc",
+ "tracing",
 ]
 
 [[package]]

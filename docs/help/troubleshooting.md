@@ -7,6 +7,7 @@ order: 42
 # Troubleshooting
 
 Start with the symptom you see. For more diagnostics, see [[debugging]].
+For provider setup and remote readiness, see [[remote-offload]].
 
 ## thegn will not start, says “command not found,” or shows a loader error
 

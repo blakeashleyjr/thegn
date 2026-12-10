@@ -2833,14 +2833,16 @@ mod tests {
 
     #[test]
     fn proxy_budget_breach_is_notified_without_usage_account_gathering() {
-        use thegn_core::store::ModelProxyStore;
+        use thegn_core::store::{ModelProxyStore, NotificationStore};
 
         let temp = tempfile::tempdir().unwrap();
         let db = thegn_core::db::Db::open_at(&temp.path().join("proxy-budget.db")).unwrap();
         let now = thegn_core::util::now_ms();
-        db.add_model_proxy_spend("global", 10, 0.0, now, 0).unwrap();
+        db.add_model_proxy_spend("global", 4, 0.0, now, 60_000)
+            .unwrap();
         let budget = thegn_core::config::BudgetConfig {
             enabled: true,
+            window_secs: 60,
             scopes: std::collections::BTreeMap::from([(
                 "global".into(),
                 thegn_core::config::BudgetLimit {
@@ -2850,17 +2852,34 @@ mod tests {
             )]),
             ..Default::default()
         };
-        let breaches = thegn_core::budget_alert::classify_breaches(
-            &budget,
-            &db.model_proxy_budget_states().unwrap(),
-            now,
-        );
-        assert_eq!(breaches.len(), 1);
-        assert_eq!(breaches[0].scope, "global");
-
         // This worker accepts only proxy state and budget config; it has no
         // account config or gatherer to call.
+        let notification_count = || {
+            db.get_all_notifications(100)
+                .unwrap()
+                .iter()
+                .filter(|notification| {
+                    notification.source_ref.starts_with("model-proxy-budget:global:")
+                })
+                .count()
+        };
+
         notify_proxy_budget_breaches_in(&db, &budget);
+        assert_eq!(notification_count(), 0, "below-cap poll emits no alert");
+
+        db.add_model_proxy_spend("global", 1, 0.0, now + 1, 60_000)
+            .unwrap();
+        notify_proxy_budget_breaches_in(&db, &budget);
+        assert_eq!(notification_count(), 1, "at-cap poll persists one alert");
+
+        db.add_model_proxy_spend("global", 2, 0.0, now + 2, 60_000)
+            .unwrap();
+        notify_proxy_budget_breaches_in(&db, &budget);
+        assert_eq!(
+            notification_count(),
+            1,
+            "increased spend in the same window does not duplicate the alert"
+        );
     }
 
     #[test]
