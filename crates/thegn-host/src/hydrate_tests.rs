@@ -8,7 +8,18 @@ fn local_repo_presence_recognizes_nested_worktrees_and_plain_directories() {
     let root = tempfile::tempdir().unwrap();
     let nested = root.path().join("pane");
     std::fs::create_dir(&nested).unwrap();
-    assert!(!local_repo_presence(&nested));
+    // A `.git` above the temp root (e.g. a transient `/tmp/.git` that another tool's sandbox creates as a mount
+    // point) is outside this test's control, so the negative case only counts when none existed around the call.
+    let ancestor_repo = || {
+        root.path()
+            .ancestors()
+            .any(|dir| dir.join(".git").symlink_metadata().is_ok())
+    };
+    let before = ancestor_repo();
+    let present = local_repo_presence(&nested);
+    if !before && !ancestor_repo() {
+        assert!(!present);
+    }
 
     let repo = tempfile::tempdir().unwrap();
     std::fs::create_dir(repo.path().join(".git")).unwrap();
