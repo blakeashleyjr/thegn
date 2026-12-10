@@ -72,6 +72,52 @@ fn refuses_symlinked_staging_candidate() {
 }
 
 #[test]
+fn list_and_delete_refuse_symlinked_snapshot_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = store(tmp.path());
+    let k = key();
+    let outside = tmp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("sentinel"), b"keep").unwrap();
+    let prefix = tmp.path().join(k.prefix());
+    fs::create_dir_all(&prefix).unwrap();
+    std::os::unix::fs::symlink(&outside, prefix.join("linked-generation")).unwrap();
+
+    assert!(s.list(&k).is_err());
+    assert!(s.delete(&k, "linked-generation").is_err());
+    assert_eq!(fs::read(outside.join("sentinel")).unwrap(), b"keep");
+}
+
+#[test]
+fn publication_tightens_existing_directories_to_owner_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("store");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+    let s = store(&root);
+    let k = key();
+    let m = manifest();
+
+    s.put(&k, &m.id, "bundle", b"data").unwrap();
+    s.put_manifest(&k, &m).unwrap();
+
+    let mut directory = root.clone();
+    assert_eq!(thegn_core::fsperm::mode_bits(&directory).unwrap(), Some(0o700));
+    for component in Path::new(&k.prefix()).components() {
+        directory.push(component.as_os_str());
+        assert_eq!(
+            thegn_core::fsperm::mode_bits(&directory).unwrap(),
+            Some(0o700)
+        );
+    }
+    directory.push(&m.id);
+    assert_eq!(
+        thegn_core::fsperm::mode_bits(&directory).unwrap(),
+        Some(0o700)
+    );
+}
+
+#[test]
 fn accepts_legacy_private_directories_and_rejects_writable_ones() {
     let tmp = tempfile::tempdir().unwrap();
     let s = store(tmp.path());
