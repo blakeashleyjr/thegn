@@ -106,6 +106,12 @@ until their evidence exists. Every refused combination SHALL appear in the refus
 - **WHEN** a secure policy resolves to Seatbelt before its verification evidence exists
 - **THEN** admission is refused, and doctor reports the evidence as missing
 
+#### Scenario: Seatbelt evidence requires a passing host self-test
+
+- **WHEN** Seatbelt is considered for admission on macOS
+- **THEN** its evidence is credited only after bounded read, write, IP-connect, Unix-socket, invalid-profile, and nested-sandbox canaries pass for the current thegn version, macOS version, and sandbox-exec executable identity
+- **AND** any failed or timed-out canary marks Seatbelt unavailable and names the failing case
+
 #### Scenario: Native Windows isolation is refused
 
 - **WHEN** a secure policy resolves to a Windows Job Object
