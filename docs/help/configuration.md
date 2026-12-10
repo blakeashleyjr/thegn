@@ -690,8 +690,13 @@ Configured bundle dotfiles are prepared before a pane starts. If their staging,
 publication, or materialization-signature write fails, the configured launch is
 refused so no pane can use a HOME whose prepared state was not recorded.
 Managed bundle HOME paths use a versioned identity derived from the exact bundle
-name, owning zone, and bundle generation. Existing slug-only bundle homes are
-left untouched because their owner cannot be proven.
+name, owning zone, effective inherited bundle generation, and referenced
+identity policy, beneath a reserved
+namespace that cannot overlap legacy slug homes. If an existing legacy slug
+tree occupies the candidate identity, the launch is refused and the tree is
+preserved until its owner is resolved. Bundle names and inheritance references
+are validated before secret resolvers or HOME preparation; aliases, cycles,
+unknown parents, and cross-zone inheritance are rejected.
 
 Env overrides exist for the knobs a CI job or launcher would flip —
 `THEGN_BASE_BRANCH`, `THEGN_SANDBOX_BACKEND`, `THEGN_THEME_COLOR`,

@@ -7405,7 +7405,15 @@ pub fn launch_spec_full(
     bundle_read_gate(cfg, worktree, choice, &resolved.unreadable)?;
     // Credential/HOME dirs the child writes into must exist before launch.
     for dir in &resolved.ensure_dirs {
-        if let Err(error) = std::fs::create_dir_all(dir) {
+        let prepared = if bundle::is_managed_home_path(std::path::Path::new(dir)) {
+            bundle::prepare_managed_home(std::path::Path::new(dir))
+        } else {
+            std::fs::create_dir_all(dir)
+        };
+        if let Err(error) = prepared {
+            if bundle::is_managed_home_path(std::path::Path::new(dir)) {
+                anyhow::bail!("refusing launch: managed bundle HOME {dir} could not be prepared: {error}");
+            }
             dotfiles_launch_gate(
                 cfg,
                 worktree,
@@ -7421,8 +7429,7 @@ pub fn launch_spec_full(
             if let Err(error) = bundle::materialize_dotfiles(&spec, &home, &|pid| {
                 crate::platform::pid_alive(i64::from(pid))
             }) {
-                dotfiles_launch_gate(
-                    cfg,
+                managed_home_launch_gate(
                     worktree,
                     choice,
                     anyhow::Error::new(error)
@@ -7826,6 +7833,19 @@ pub(crate) fn dotfiles_launch_gate(
     dotfiles_launch_gate_with_notice(cfg, worktree, choice, failure, crate::launch_notice::post)
 }
 
+fn managed_home_launch_gate(
+    worktree: &str,
+    choice: &str,
+    failure: anyhow::Error,
+) -> anyhow::Result<()> {
+    let text = format!(
+        "refusing to launch `{choice}`: its managed bundle HOME could not be prepared: {failure:#}"
+    );
+    thegn_core::msg::warn(&text);
+    crate::launch_notice::post(worktree, &text);
+    Err(failure.context(text))
+}
+
 pub(crate) fn dotfiles_launch_gate_with_notice(
     _cfg: &Config,
     worktree: &str,
@@ -7875,6 +7895,12 @@ fn bundle_read_gate_with(
 ) -> anyhow::Result<()> {
     if unreadable.is_empty() {
         return Ok(());
+    }
+    if unreadable
+        .iter()
+        .any(|failure| failure.starts_with("bundle admission failed:"))
+    {
+        anyhow::bail!("refusing launch: {}", unreadable.join("; "));
     }
     launch_state_gate_with_notice(
         cfg,
