@@ -289,7 +289,20 @@ pub(crate) fn notify_session_change(
     wake: &tokio::sync::mpsc::Sender<()>,
 ) {
     generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    drop(wake.try_send(()));
+    notify_wake(wake);
+}
+
+/// Post one coalesced wake; a full mailbox already represents pending work.
+pub(crate) fn notify_wake(wake: &tokio::sync::mpsc::Sender<()>) {
+    match wake.try_send(()) {
+        Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {}
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {}
+    }
+}
+
+/// A generation remains pending until the watcher acknowledges delivery.
+pub(crate) fn pending_generation(latest: u64, acknowledged: u64) -> Option<u64> {
+    (latest != acknowledged).then_some(latest)
 }
 
 /// Generation fence for external bindings. Callers take bindings out under
@@ -312,12 +325,12 @@ impl<B> Default for BindState<B> {
 }
 
 impl<B> BindState<B> {
-    pub(crate) fn begin(&mut self) -> Option<(u64, Option<B>)> {
-        if self.closed {
+    pub(crate) fn begin(&mut self, generation: u64) -> Option<Option<B>> {
+        if self.closed || generation < self.generation {
             return None;
         }
-        self.generation = self.generation.wrapping_add(1);
-        Some((self.generation, self.bound.take()))
+        self.generation = generation;
+        Some(self.bound.take())
     }
 
     pub(crate) fn install(&mut self, generation: u64, bound: B) -> Result<(), B> {
@@ -441,10 +454,12 @@ mod tests {
     #[test]
     fn bind_state_begin_hands_back_the_old_binding_and_bumps_generation() {
         let mut state = BindState::default();
-        let (first_generation, old) = state.begin().unwrap();
+        let first_generation = 1;
+        let old = state.begin(first_generation).unwrap();
         assert!(old.is_none());
         state.install(first_generation, "first").unwrap();
-        let (second_generation, old) = state.begin().unwrap();
+        let second_generation = 2;
+        let old = state.begin(second_generation).unwrap();
         assert!(second_generation > first_generation);
         assert_eq!(old, Some("first"));
     }
@@ -452,20 +467,33 @@ mod tests {
     #[test]
     fn bind_state_install_refuses_a_stale_generation() {
         let mut state = BindState::default();
-        let (first, _) = state.begin().unwrap();
-        let (second, _) = state.begin().unwrap();
+        let first = 1;
+        let second = 2;
+        state.begin(first).unwrap();
+        state.begin(second).unwrap();
         assert_eq!(state.install(first, "stale"), Err("stale"));
         assert_eq!(state.install(second, "current"), Ok(()));
-        assert_eq!(state.begin(), Some((second + 1, Some("current"))));
+        assert_eq!(state.begin(second + 1), Some(Some("current")));
+    }
+
+    #[test]
+    fn canceled_refresh_poll_leaves_generation_pending_until_delivery() {
+        let latest = 7;
+        let acknowledged = 6;
+        assert_eq!(pending_generation(latest, acknowledged), Some(7));
+        // Dropping a changed() future does not advance the acknowledged value.
+        assert_eq!(pending_generation(latest, acknowledged), Some(7));
+        assert_eq!(pending_generation(latest, latest), None);
     }
 
     #[test]
     fn bind_state_close_refuses_later_begin_and_install() {
         let mut state = BindState::default();
-        let (generation, _) = state.begin().unwrap();
+        let generation = 1;
+        state.begin(generation).unwrap();
         state.install(generation, "bound").unwrap();
         assert_eq!(state.close(), Some("bound"));
-        assert!(state.begin().is_none());
+        assert!(state.begin(generation + 1).is_none());
         assert_eq!(state.install(generation, "late"), Err("late"));
     }
 

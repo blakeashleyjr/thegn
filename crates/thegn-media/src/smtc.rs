@@ -5,7 +5,7 @@
 //! A null current session is a healthy empty result; any other lookup failure
 //! is a typed backend error.
 //!
-//! Push mode (`caps.signals = true`): a [`SmtcWatch`] subscribes to the session
+//! Push mode: a [`SmtcWatch`] subscribes to the session
 //! manager's `CurrentSessionChanged` and the current session's
 //! `PlaybackInfoChanged`/`MediaPropertiesChanged`, and rebinds to the new session
 //! whenever the active app changes — so the badge updates event-driven (the
@@ -14,17 +14,17 @@
 //! worker after a callback posts a coalesced wakeup.
 //!
 //! WinRT calls run on the single `thegn-smtc` worker with a bounded queue and a
-//! per-op deadline (`MEDIA_OP_BUDGET`), and return plain owned data
-//! (`String`/`bool`/`MediaState`), so no COM object crosses an `.await`. A timed
-//! out call keeps the worker busy until the OS returns, so later calls are
-//! refused rather than stacking threads. The pure enum/tick decoding lives in
-//! `smtc_decode` (Linux-testable).
+//! per-op deadline (`MEDIA_OP_BUDGET`). Data queries return plain owned values;
+//! the watcher subscription retains manager and token references for its
+//! lifetime. A timed out call keeps the worker busy until the OS returns, so
+//! later calls are refused rather than stacking threads. The pure enum/tick
+//! decoding lives in `smtc_decode` (Linux-testable).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
-use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
+use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as Manager;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
@@ -37,10 +37,10 @@ use crate::MediaWatch;
 use crate::model::{LoopMode, MediaState};
 use crate::smtc_decode::{
     BindState, ControlFlags, SessionAction, accepted, base_caps, decode_metadata, lock_unpoisoned,
-    loop_from_repeat, loop_to_repeat, manager_unavailable, notify_session_change,
-    playback_state_from_status, register_pair, relative_seek_target, require_action, session_caps,
-    session_lookup_error,
-    snapshot_caps, ticks_from_duration, timeline,
+    loop_from_repeat, loop_to_repeat, manager_unavailable, notify_session_change, notify_wake,
+    pending_generation, playback_state_from_status, register_pair, relative_seek_target,
+    require_action, session_caps, session_lookup_error, snapshot_caps, ticks_from_duration,
+    timeline,
 };
 use crate::{MediaBackend, MediaCaps, MediaError, MediaSnapshot};
 
@@ -140,7 +140,7 @@ impl MediaBackend for Smtc {
                 require_session_action(&session, SessionAction::PlayPause)?;
                 let was_accepted = session
                     .TryTogglePlayPauseAsync()
-                    .and_then(|op| op.get())
+                    .and_then(|op| op.join())
                     .map_err(win_err)?;
                 accepted("play/pause", was_accepted)?;
                 Ok(())
@@ -155,7 +155,7 @@ impl MediaBackend for Smtc {
                 require_session_action(&session, SessionAction::Next)?;
                 let was_accepted = session
                     .TrySkipNextAsync()
-                    .and_then(|op| op.get())
+                    .and_then(|op| op.join())
                     .map_err(win_err)?;
                 accepted("next", was_accepted)?;
                 Ok(())
@@ -170,7 +170,7 @@ impl MediaBackend for Smtc {
                 require_session_action(&session, SessionAction::Previous)?;
                 let was_accepted = session
                     .TrySkipPreviousAsync()
-                    .and_then(|op| op.get())
+                    .and_then(|op| op.join())
                     .map_err(win_err)?;
                 accepted("previous", was_accepted)?;
                 Ok(())
@@ -185,7 +185,7 @@ impl MediaBackend for Smtc {
                 require_session_action(&session, SessionAction::Shuffle)?;
                 let was_accepted = session
                     .TryChangeShuffleActiveAsync(on)
-                    .and_then(|op| op.get())
+                    .and_then(|op| op.join())
                     .map_err(win_err)?;
                 accepted("shuffle", was_accepted)?;
                 Ok(())
@@ -200,7 +200,7 @@ impl MediaBackend for Smtc {
                 require_session_action(&session, SessionAction::Repeat)?;
                 let was_accepted = session
                     .TryChangeAutoRepeatModeAsync(MediaPlaybackAutoRepeatMode(loop_to_repeat(mode)))
-                    .and_then(|op| op.get())
+                    .and_then(|op| op.join())
                     .map_err(win_err)?;
                 accepted("repeat", was_accepted)?;
                 Ok(())
@@ -252,7 +252,7 @@ impl MediaBackend for Smtc {
                     })?;
                 let was_accepted = session
                     .TryChangePlaybackPositionAsync(target)
-                    .and_then(|op| op.get())
+                    .and_then(|op| op.join())
                     .map_err(win_err)?;
                 accepted("seek", was_accepted)?;
                 Ok(())
@@ -274,7 +274,7 @@ impl MediaBackend for Smtc {
                 require_session_action(&session, SessionAction::Seek)?;
                 let was_accepted = session
                     .TryChangePlaybackPositionAsync(pos)
-                    .and_then(|op| op.get())
+                    .and_then(|op| op.join())
                     .map_err(win_err)?;
                 accepted("set position", was_accepted)?;
                 Ok(())
@@ -310,8 +310,8 @@ impl MediaBackend for Smtc {
 /// changes. Tokens are removed on drop / rebind.
 struct SessionBind {
     session: Session,
-    info_token: EventRegistrationToken,
-    props_token: EventRegistrationToken,
+    info_token: i64,
+    props_token: i64,
 }
 
 /// Remove both event handlers. Attempt both removals even if the first fails.
@@ -338,8 +338,8 @@ fn detach(binding: SessionBind) -> Result<(), String> {
 
 /// Live SMTC subscription — kept alive by [`SmtcWatch`]; drop detaches handlers.
 struct Subscription {
-    manager: Manager,
-    session_changed_token: Option<EventRegistrationToken>,
+    manager: Arc<Manager>,
+    session_changed_token: Option<i64>,
     bind: Arc<Mutex<BindState<SessionBind>>>,
     failed: Arc<AtomicBool>,
     tx: tokio::sync::mpsc::Sender<()>,
@@ -368,8 +368,9 @@ fn rebind(
     manager: &Manager,
     bind: &Arc<Mutex<BindState<SessionBind>>>,
     tx: &tokio::sync::mpsc::Sender<()>,
+    notified_generation: u64,
 ) -> Result<(), MediaError> {
-    let Some((generation, old)) = lock_unpoisoned(bind).begin() else {
+    let Some(old) = lock_unpoisoned(bind).begin(notified_generation) else {
         return Ok(());
     };
     if let Some(old) = old
@@ -386,7 +387,7 @@ fn rebind(
         || {
             session
                 .PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-                    let _ = tx_info.try_send(()); // best-effort: Full means a wake is already pending; Closed means listener is gone
+                    notify_wake(&tx_info);
                     Ok(())
                 }))
                 .map_err(|error| error.to_string())
@@ -394,7 +395,7 @@ fn rebind(
         || {
             session
                 .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                    let _ = tx_props.try_send(()); // best-effort: Full means a wake is already pending; Closed means listener is gone
+                    notify_wake(&tx_props);
                     Ok(())
                 }))
                 .map_err(|error| error.to_string())
@@ -410,7 +411,7 @@ fn rebind(
         info_token,
         props_token,
     };
-    let installed = lock_unpoisoned(bind).install(generation, new);
+    let installed = lock_unpoisoned(bind).install(notified_generation, new);
     if let Err(stale) = installed
         && let Err(error) = detach(stale)
     {
@@ -419,12 +420,12 @@ fn rebind(
     Ok(())
 }
 
-/// Build the full subscription: bind the current session now, then subscribe to
-/// `CurrentSessionChanged` to request a worker rebind + tick on app swaps.
+/// Register the manager callback before reading the current session, closing
+/// the lookup/subscription race. `changed()` reconciles the generation after
+/// setup, including notifications delivered while this function was running.
 fn subscribe(tx: tokio::sync::mpsc::Sender<()>) -> Result<Subscription, MediaError> {
     let manager = manager().map_err(|error| manager_unavailable(&error.to_string()))?;
     let bind = Arc::new(Mutex::new(BindState::<SessionBind>::default()));
-    rebind(&manager, &bind, &tx)?;
     let failed = Arc::new(AtomicBool::new(false));
     let session_generation = Arc::new(AtomicU64::new(0));
 
@@ -447,8 +448,20 @@ fn subscribe(tx: tokio::sync::mpsc::Sender<()>) -> Result<Subscription, MediaErr
         }
     };
 
+    let generation = session_generation.load(Ordering::Acquire);
+    if let Err(error) = rebind(&manager, &bind, &tx, generation) {
+        if let Err(removal_error) = manager.RemoveCurrentSessionChanged(session_changed_token) {
+            tracing::warn!(target: "thegn::media", error = %removal_error, "smtc manager handler rollback failed");
+        }
+        return Err(error);
+    }
+    // Ensure the first poll reconciles any change racing the initial bind.
+    if session_generation.load(Ordering::Acquire) != generation {
+        notify_wake(&tx);
+    }
+
     Ok(Subscription {
-        manager,
+        manager: Arc::new(manager),
         session_changed_token: Some(session_changed_token),
         bind,
         failed,
@@ -471,26 +484,37 @@ impl MediaWatch for SmtcWatch {
         &mut self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
         Box::pin(async move {
-            if self.failed.load(Ordering::Acquire) || self.rx.recv().await.is_none() {
-                return false;
-            }
-            if self.failed.load(Ordering::Acquire) {
-                return false;
-            }
-
-            let generation = self._sub.session_generation.load(Ordering::Acquire);
-            if generation != self.seen_session_generation {
-                let manager = self._sub.manager.clone();
-                let bind = Arc::clone(&self._sub.bind);
-                let tx = self._sub.tx.clone();
-                if let Err(error) = run_blocking(move || rebind(&manager, &bind, &tx)).await {
-                    tracing::warn!(target: "thegn::media", %error, "smtc session rebind failed; ending watcher");
-                    self.failed.store(true, Ordering::Release);
+            loop {
+                if self.failed.load(Ordering::Acquire) {
                     return false;
                 }
-                self.seen_session_generation = generation;
+                let latest_generation = self._sub.session_generation.load(Ordering::Acquire);
+                if let Some(generation) =
+                    pending_generation(latest_generation, self.seen_session_generation)
+                {
+                    let manager = Arc::clone(&self._sub.manager);
+                    let bind = Arc::clone(&self._sub.bind);
+                    let tx = self._sub.tx.clone();
+                    if let Err(error) =
+                        run_blocking(move || rebind(&manager, &bind, &tx, generation)).await
+                    {
+                        tracing::warn!(target: "thegn::media", %error, "smtc session rebind failed; ending watcher");
+                        self.failed.store(true, Ordering::Release);
+                        return false;
+                    }
+                    // A newer callback may have arrived during registration. Do
+                    // not acknowledge it; loop immediately while the wake remains
+                    // level-triggered in the generation counter.
+                    if self._sub.session_generation.load(Ordering::Acquire) == generation {
+                        self.seen_session_generation = generation;
+                        return !self.failed.load(Ordering::Acquire);
+                    }
+                    continue;
+                }
+                if self.rx.recv().await.is_none() {
+                    return false;
+                }
             }
-            !self.failed.load(Ordering::Acquire)
         })
     }
 }
@@ -498,7 +522,7 @@ impl MediaWatch for SmtcWatch {
 // === blocking COM helpers ==================================================
 
 fn manager() -> windows::core::Result<GlobalSystemMediaTransportControlsSessionManager> {
-    Manager::RequestAsync()?.get()
+    Manager::RequestAsync()?.join()
 }
 
 fn current_session() -> Result<Session, MediaError> {
@@ -549,7 +573,7 @@ fn snapshot_with_caps_blocking() -> Result<Option<MediaSnapshot>, MediaError> {
 
     let props = session
         .TryGetMediaPropertiesAsync()
-        .and_then(|op| op.get())
+        .and_then(|op| op.join())
         .map_err(win_err)?;
     let title = props.Title().map(|h| h.to_string()).unwrap_or_default();
     let artist = props.Artist().map(|h| h.to_string()).unwrap_or_default();
