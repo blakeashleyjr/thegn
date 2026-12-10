@@ -11,8 +11,11 @@
 > Expect rough edges; see [`CHANGELOG.md`](CHANGELOG.md) and
 > [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md), and please file issues.
 
-<!-- DEMO: binary media is intentionally not committed; see the capture-ready
-     feature clip brief at docs/launch/feature-clips.md. -->
+![thegn workspace overview](docs/assets/demo/01-overview.png)
+
+More launch stills and the GitHub social preview are in
+[`docs/assets/demo/`](docs/assets/demo/). The set uses synthetic fixture data;
+no live paths or personal data are captured.
 
 A terminal-native git-worktree IDE that is **its own terminal multiplexer**.
 One session: each git repo is a **project**, and each git **worktree** gets

@@ -73,17 +73,13 @@ gh repo view blakeashleyjr/thegn --json repositoryTopics \
 
 ## Social preview
 
-The issue names no source asset, so no image file is added to the tree —
-the same rule the README already states for the demo GIF: no asset exists
-yet, do not add a link that would 404. The owner composes and uploads the
-card before the announcement:
+The checked-in card is `docs/assets/demo/social-preview.png`; the owner uploads
+that file before the announcement:
 
 1. Target a 1280×640 px (2:1) PNG or JPG; GitHub's upload dialog asks for
    a file under 1 MB.
-2. Candidate sources already in the tree are the 800×480 images under
-   `docs/assets/` (`thegn-prism.png` and the three theme screenshots);
-   review them, recompose one onto a 1280×640 canvas, or commission a
-   fresh card.
+2. The matching README/site stills are in `docs/assets/demo/`; use the
+   synthetic-data privacy note in that directory when selecting frames.
 3. Upload under Settings → General → Social preview (Edit → Upload an
    image).
 

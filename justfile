@@ -1009,7 +1009,7 @@ fmt-check:
 # `cargo test`. This recipe is the single source of truth shared by the CI
 # `test` job and the pre-push hook. Doctests are `test-doc` (CI-only) — see
 # the note there.
-test: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint demo-script-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance
+test: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance
     #!/usr/bin/env bash
     set -euo pipefail
     if ! cargo nextest run --workspace; then
@@ -1371,6 +1371,10 @@ demo-script-check:
     python3 -B test/demo/check_demo.py --selftest
     python3 -B test/demo/check_demo.py
     python3 -B test/demo/postprocess.py --selftest
+
+# Hermetic: validate the checked-in launch stills and social preview.
+demo-media-check:
+    python3 -B scripts/check-demo-media.py
 
 # Dogfood the local merge queue (the fold-actor): same isolated state root as
 # `start`, but with `[merge_queue]` switched on via --set overrides (no daily
