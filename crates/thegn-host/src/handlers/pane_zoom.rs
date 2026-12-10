@@ -16,7 +16,7 @@
 //! The level is **per tab** (`Tab::grow`), so leaving a zoomed worktree and
 //! coming back restores the zoom and the pane you left. The loop keeps only the
 //! older sidebar/panel zone-zoom in its `zoom: Option<Zone>` local;
-//! [`effective_zoom`] folds the two into the zone [`compute_chrome`] grows.
+//! `effective_zoom` folds the two into the zone `compute_chrome` grows.
 
 use crate::center::{CenterTree, Grow, PaneId};
 use crate::compositor::Rect;
@@ -28,7 +28,7 @@ use crate::layout;
 /// top/bottom bars per `want_masthead`/`want_statusbar`; a `Sidebar`/`Panel`
 /// zoom widens that one zone; otherwise the normal layout is computed. Level-2
 /// maximize needs no branch here — its chrome is the normal tiled grid; only the
-/// center tree changes (see [`grown_tree`]).
+/// center tree changes (see `grown_tree`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_chrome(
     cols: usize,
@@ -189,7 +189,7 @@ pub(crate) fn cycle_or_zoom(
     }
 }
 
-/// The zone [`compute_chrome`] should grow: `Center` while the active tab is
+/// The zone `compute_chrome` should grow: `Center` while the active tab is
 /// fullscreen **and** the center owns focus, otherwise the sidebar/panel zone
 /// zoom (if any). Non-destructive by design — a fullscreen tab whose focus has
 /// moved to chrome simply shows that chrome (still stacked, i.e. maximized)
@@ -242,7 +242,7 @@ pub(crate) fn grown_tree(grow: Grow, focused: PaneId, tab_tree: &CenterTree) -> 
     CenterTree::Stack { panes, active }
 }
 
-/// [`grown_tree`] for the session's active tab — the one tree the relayout,
+/// `grown_tree` for the session's active tab — the one tree the relayout,
 /// the renderer and mouse hit-testing all share, so what you click is what is
 /// drawn.
 pub(crate) fn displayed_tree(session: &crate::session::Session) -> CenterTree {
