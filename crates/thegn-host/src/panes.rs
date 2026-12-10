@@ -1337,6 +1337,7 @@ impl Panes {
             // process already attached the same session.
             attached_once: Default::default(),
             gap_streak: Default::default(),
+            session_pid: Default::default(),
             last_client: Default::default(),
         });
         let id = self.next_id;

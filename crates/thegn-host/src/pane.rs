@@ -1348,16 +1348,32 @@ async fn relay_exec_owned(
     let mut pending_control = None;
     let mut current_size = (cols, rows);
     loop {
-        // Publish the (re)connected session's local child pid, when the source
-        // knows it (the pane daemon) — persist-time cwd/cmd capture reads it.
-        // The daemon adapter announces the id at construction, so it's already
-        // in the watch here; provider sources just answer `None`. (Bound
-        // before the await: the watch's borrow guard is !Send.)
+        // Resolve the (re)connected session's local child pid in the
+        // background. The daemon open reply carries the PID for fresh sessions;
+        // warm reattaches may need a session-list lookup. Neither lookup may
+        // delay polling frames, and persist-time cwd/cmd capture reads pid_cell.
+        // (Bound before the spawn: the watch's borrow guard is !Send.)
         let sid_now = session.session_id.borrow().clone();
-        if let Some(sid) = sid_now
-            && let Some(pid) = source.session_pid(&sid).await
-        {
-            pid_cell.store(pid, std::sync::atomic::Ordering::Relaxed);
+        if let Some(sid) = sid_now {
+            if let Ok(mut cell) = session_cell.lock() {
+                if cell.as_deref() != Some(sid.as_str()) {
+                    pid_cell.store(0, std::sync::atomic::Ordering::Relaxed);
+                }
+                *cell = Some(sid.clone());
+            }
+            let source = Arc::clone(&source);
+            let pid_cell = Arc::clone(&pid_cell);
+            let session_cell = Arc::clone(&session_cell);
+            tokio::spawn(async move {
+                if let Some(pid) = source.session_pid(&sid).await
+                    && session_cell
+                        .lock()
+                        .ok()
+                        .is_some_and(|cell| cell.as_deref() == Some(sid.as_str()))
+                {
+                    pid_cell.store(pid, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
         }
         match relay_session_pending(
             id,
@@ -3154,6 +3170,147 @@ mod tests {
             Some("live-sid".into()),
             "attach sid must be visible synchronously at spawn (no relay window)"
         );
+    }
+
+    #[tokio::test]
+    async fn delayed_session_pid_lookup_does_not_hold_open_or_reattach_output() {
+        struct DelayedPidSource {
+            session: Mutex<Option<ExecSession>>,
+            lookup_started: tokio::sync::Notify,
+            release_lookup: tokio::sync::Notify,
+        }
+
+        impl crate::pane_source::ExecSource for DelayedPidSource {
+            fn open<'a>(
+                &'a self,
+                _: &'a thegn_svc::provider::ExecSpec,
+            ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+                Box::pin(async move {
+                    self.session
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .ok_or_else(|| anyhow::anyhow!("session already used"))
+                })
+            }
+
+            fn attach<'a>(
+                &'a self,
+                _: &'a str,
+                _: u16,
+                _: u16,
+            ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+                Box::pin(async move {
+                    self.session
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .ok_or_else(|| anyhow::anyhow!("session already used"))
+                })
+            }
+
+            fn session_pid<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> futures::future::BoxFuture<'a, Option<u32>> {
+                Box::pin(async move {
+                    self.lookup_started.notify_one();
+                    self.release_lookup.notified().await;
+                    Some(314)
+                })
+            }
+        }
+
+        for attach in [false, true] {
+            let sid = if attach { "reattached" } else { "fresh" };
+            let (frame_tx, frames) = tokio_mpsc::channel(4);
+            let (control, _control_rx) = tokio_mpsc::channel(4);
+            let (_sid_tx, session_id) = tokio::sync::watch::channel(Some(sid.to_string()));
+            let source = Arc::new(DelayedPidSource {
+                session: Mutex::new(Some(ExecSession {
+                    frames,
+                    control,
+                    session_id,
+                })),
+                lookup_started: tokio::sync::Notify::new(),
+                release_lookup: tokio::sync::Notify::new(),
+            });
+            frame_tx
+                .send(ExecFrame::Stdout(b"first frame".to_vec()))
+                .await
+                .unwrap();
+
+            let (events_tx, mut events_rx) = tokio_mpsc::channel(4);
+            let (_controls_tx, controls_rx) = tokio_mpsc::channel(4);
+            let session_cell = Arc::new(Mutex::new(None));
+            let pid_cell = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let open = if attach {
+                ExecOpen::Attach {
+                    session: sid.to_string(),
+                    cols: 80,
+                    rows: 24,
+                    fallback: thegn_svc::provider::ExecSpec {
+                        argv: vec!["/bin/sh".into()],
+                        tty: true,
+                        cols: 80,
+                        rows: 24,
+                        env: vec![],
+                        cwd: None,
+                    },
+                }
+            } else {
+                ExecOpen::Open(thegn_svc::provider::ExecSpec {
+                    argv: vec!["/bin/sh".into()],
+                    tty: true,
+                    cols: 80,
+                    rows: 24,
+                    env: vec![],
+                    cwd: None,
+                })
+            };
+
+            let relay = tokio::spawn(relay_exec_owned(
+                17,
+                source.clone(),
+                "test".into(),
+                "local".into(),
+                open,
+                events_tx,
+                None,
+                controls_rx,
+                session_cell,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                pid_cell.clone(),
+                None,
+            ));
+
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                source.lookup_started.notified(),
+            )
+            .await
+            .expect("pid lookup started");
+            let event = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                events_rx.recv(),
+            )
+            .await
+            .expect("output is not held by pid lookup");
+            assert!(
+                matches!(event, Some(PaneEvent::Output(17, bytes)) if bytes.as_slice() == b"first frame")
+            );
+            assert_eq!(pid_cell.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+            source.release_lookup.notify_one();
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while pid_cell.load(std::sync::atomic::Ordering::Relaxed) != 314 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("resolved pid is published for later cwd and command capture");
+            relay.abort();
+        }
     }
 
     #[test]

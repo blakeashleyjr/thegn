@@ -787,6 +787,9 @@ pub(crate) struct DaemonSource {
     pub attached_once: HistoryOnce,
     /// Shared with the pane's lazy source so gap streaks survive relay reconnects.
     pub gap_tracker: GapTracker,
+    /// PID from the open reply or a later roster lookup, shared across the
+    /// short-lived sources created by `LazyDaemonSource`.
+    pub session_pid: std::sync::Arc<std::sync::Mutex<Option<(String, u32)>>>,
 }
 
 /// Whether THIS PANE has already been fed a session's screen.
@@ -922,6 +925,11 @@ impl DaemonSource {
                 ..Default::default()
             })
             .await?;
+        if let Some(pid) = info.pid
+            && let Ok(mut cached) = self.session_pid.lock()
+        {
+            *cached = Some((info.id.clone(), pid));
+        }
         // A just-opened session has no history yet; claim the cell so a later
         // reconnect on this pane counts as a re-attach.
         let session = self
@@ -949,12 +957,20 @@ impl DaemonSource {
 }
 
 impl DaemonSource {
-    /// The session's PTY child pid from the daemon's listing. One extra local
-    /// HTTP round-trip per (re)connect — attach/open are rare, and the pid is
-    /// what makes `/proc`-based cwd/cmd capture work for daemon panes.
+    /// Return the cached PID, or get it from the daemon's session listing.
     async fn lookup_pid(&self, session: &str) -> Option<u32> {
+        if let Ok(cached) = self.session_pid.lock()
+            && let Some((cached_session, pid)) = cached.as_ref()
+            && cached_session == session
+        {
+            return Some(*pid);
+        }
         let sessions = self.client.sessions().await.ok()?;
-        sessions.iter().find(|s| s.id == session)?.pid
+        let pid = sessions.iter().find(|s| s.id == session)?.pid?;
+        if let Ok(mut cached) = self.session_pid.lock() {
+            *cached = Some((session.to_owned(), pid));
+        }
+        Some(pid)
     }
 }
 
@@ -1227,6 +1243,8 @@ pub(crate) struct LazyDaemonSource {
     /// absence check must not discover/start a different daemon with an empty
     /// roster and mistake that for proof that the original shell disappeared.
     pub last_client: std::sync::Mutex<Option<ControlClient>>,
+    /// Shared PID cache for the daemon source instances built during relays.
+    pub session_pid: std::sync::Arc<std::sync::Mutex<Option<(String, u32)>>>,
 }
 
 impl LazyDaemonSource {
@@ -1265,6 +1283,7 @@ impl LazyDaemonSource {
                 Duration::from_secs(self.cfg.stream_gap_window_secs),
                 std::sync::Arc::clone(&self.gap_streak),
             ),
+            session_pid: std::sync::Arc::clone(&self.session_pid),
         })
     }
 
@@ -1283,6 +1302,7 @@ impl LazyDaemonSource {
                 Duration::from_secs(self.cfg.stream_gap_window_secs),
                 std::sync::Arc::clone(&self.gap_streak),
             ),
+            session_pid: std::sync::Arc::clone(&self.session_pid),
         })
     }
 }
@@ -2407,6 +2427,7 @@ mod tests {
                 worktree: None,
                 attached_once: Default::default(),
                 gap_streak: Default::default(),
+                session_pid: Default::default(),
                 last_client: std::sync::Mutex::new(Some(ControlClient::new(
                     ControlAddr::HttpOrigin {
                         origin: format!("http://{address}"),
@@ -2425,6 +2446,7 @@ mod tests {
             worktree: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
+            session_pid: Default::default(),
             last_client: Default::default(),
         };
         assert!(source.session_absent("live").await.is_err());
@@ -2478,6 +2500,7 @@ mod tests {
             worktree: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
+            session_pid: Default::default(),
             last_client: Default::default(),
         };
 
