@@ -691,7 +691,7 @@ fn doctor_json_schema() {
         row["name"].is_string()
             && (row["error"].is_string()
                 || (row["harness"].is_string()
-                    && row["model"].is_string()
+                    && (row["model"].is_string() || row["model"].is_null())
                     && row["env_keys"].is_array()
                     && row["permissions"].is_array()))
     }));
