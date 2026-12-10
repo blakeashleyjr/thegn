@@ -2,50 +2,148 @@
 
 ## Requirements
 
-### Requirement: Worktree-isolated provenance
+### Requirement: Provenance is bound to immutable execution authority
 
-The system MUST key undo and redo reset marks by the host-side worktree cache
-identity. A `GitLoc::path()` value MUST NOT be used as the identity because
-remote worktrees may share an in-sandbox path.
+Undo and redo events MUST be keyed by a canonical immutable repository and
+worktree execution identity supplied by the mutation authority. A host cache
+path and `GitLoc::path()` MUST NOT serve as the event identity. The identity
+MUST distinguish provider and SSH authorities that share an in-environment
+path and commit object IDs.
 
-#### Scenario: Remote worktrees share a sandbox path
+#### Scenario: Providers share path and object IDs
 
-- GIVEN two remote worktrees both use `/workspace` inside their sandbox
-- WHEN the system stores an undo mark for one host worktree
-- THEN the other host worktree MUST NOT read that mark
+- GIVEN two provider worktrees with the same in-environment path and commit
+  OIDs but different execution identities
+- WHEN one worktree records a reset event
+- THEN the other worktree MUST NOT read or classify that event as its own
 
-### Requirement: Exact object ID matching
+#### Scenario: SSH hosts share path and object IDs
 
-The planner MUST classify a reset as an application-owned mark only when its
-full object ID equals a stored full object ID. Abbreviated legacy marks MUST
-NOT match a full reflog target.
+- GIVEN two SSH worktrees with the same in-environment path and commit OIDs
+  but different execution identities
+- WHEN one worktree records a reset event
+- THEN the other worktree MUST NOT read or classify that event as its own
 
-#### Scenario: Object IDs share a prefix
+### Requirement: Each reset has durable directional event identity
 
-- GIVEN two different full object IDs with a common prefix
-- WHEN one is stored as a mark and the other appears in a reset
-- THEN the reset MUST remain a user action
+Each Thegn reset MUST have an immutable operation ID, owner session, explicit
+undo or redo direction, full before and after OIDs, canonical execution
+identity, worktree generation, exact reflog selector/event identity, and
+per-identity sequence and timestamp. Thegn provenance MUST match only the
+unique exact event under the same execution identity and generation. Matching
+by target SHA, OID prefix, or mutable neighboring reflog rows MUST NOT classify
+an event as Thegn-owned. Direction MUST be persisted at mutation time or
+derived transactionally once from the before/after state, never inferred later
+from mutable rows.
 
-### Requirement: Fail closed when provenance is unavailable
+#### Scenario: Manual resets bracket a Thegn reset to the same SHA
 
-The system MUST refuse undo and redo planning when mark storage cannot be read,
-and MUST surface a visible status when it cannot record a mark after an
-operation.
+- GIVEN a manual reset to OID X, a Thegn reset, and another manual reset to
+  OID X
+- WHEN the reflog is planned
+- THEN both manual resets MUST remain distinct user actions and only the
+  exact Thegn event may be classified as Thegn-owned
 
-#### Scenario: Mark database read fails
+#### Scenario: Repeated undo and redo target the same OIDs
 
-- WHEN the undo planner cannot read the mark set
-- THEN it MUST return an unavailable-history error without planning from an
-  empty mark set
+- GIVEN repeated undo and redo cycles that revisit the same OIDs
+- WHEN the events are planned in sequence
+- THEN each event MUST retain its persisted direction and chronological order
 
-### Requirement: Migrate legacy worktree marks
+#### Scenario: OIDs share a prefix
 
-The schema migration MUST preserve marks whose old key is still a registered
-host worktree key and MUST discard ambiguous legacy keys that cannot be
-reassigned safely. Dropped rows MUST be reported in a log line.
+- GIVEN distinct full OIDs with a common prefix
+- WHEN one event contains a truncated OID or a reset target matches only that
+  prefix
+- THEN neither event may be classified as the other event's provenance
 
-#### Scenario: Legacy local mark remains registered
+#### Scenario: Reflog record is malformed or truncated
 
-- GIVEN a mark whose key equals a registered host worktree key
-- WHEN the migration runs
-- THEN the mark MUST remain under that key
+- GIVEN a malformed, truncated, ambiguous, or collision-prone reflog record
+- WHEN provenance is reconciled
+- THEN the record MUST remain unclassified and MUST NOT advance or consume a
+  Thegn event
+
+### Requirement: Plans and confirmations are generation-bound
+
+An undo or redo plan MUST retain its execution identity, generation, observed
+HEAD, exact reflog boundary, action, and target. Confirmation MUST carry that
+plan identity unchanged. Before reset, apply MUST revalidate the owner,
+generation, HEAD, and reflog boundary while holding the mutation transaction.
+A mismatch MUST invalidate the confirmation and require a new plan.
+
+#### Scenario: Repository changes after confirmation
+
+- GIVEN a confirmed action and target from generation G
+- WHEN the worktree generation, HEAD, or reflog boundary changes before apply
+- THEN apply MUST refuse the stale plan without resetting to its old target
+
+### Requirement: Undo mutations preserve recoverable provenance
+
+The logical reset operation MUST durably write an intent before Git reset and
+commit an exact terminal event outcome while the generation-fenced mutation
+owner remains held. If the intent cannot be committed, the reset MUST NOT run.
+If Git may have reset but the terminal event cannot be proven or committed,
+the operation MUST report provenance unavailable and MUST NOT claim a normally
+undoable action. Pending intents MUST be reconciled by exact event identity;
+ambiguous outcomes MUST remain unavailable rather than becoming a fabricated
+normal plan.
+
+#### Scenario: Failure before intent commit
+
+- WHEN durable intent storage fails before Git reset
+- THEN the reset MUST not execute and undo/redo provenance MUST remain intact
+
+#### Scenario: Crash or failure after reset and before event commit
+
+- WHEN Git may have reset but the event outcome was not committed
+- THEN recovery MUST yield either one exact reconciled event or typed
+  unavailable history, never an empty-history normal plan
+
+#### Scenario: Remote mutation lacks owned generation verification
+
+- WHEN an SSH or provider reset cannot hold and verify its authority and
+  generation across observation, reset, and recovery
+- THEN the mutation MUST fail closed before changing Git
+
+### Requirement: Unavailable provenance is typed and visible
+
+Database read, corruption, migration, unresolved-intent, and generation
+verification failures MUST produce a typed unavailable or stale history result.
+The planner and UI MUST NOT substitute an empty event set or offer a
+destructive reset from uncertain provenance. Failure to durably record a
+completed reset MUST be visible to the user.
+
+#### Scenario: Event ledger cannot be read
+
+- WHEN the ledger query fails or stored rows are corrupt
+- THEN planning MUST return unavailable history without constructing a plan
+  from an empty event set
+
+#### Scenario: Migration cannot safely classify legacy marks
+
+- WHEN legacy SHA marks lack immutable authority or exact event identity
+- THEN they MUST NOT classify reflog events and history MUST report that
+  provenance as unavailable until a fresh exact event is recorded
+
+### Requirement: Event storage follows live reflog chronology
+
+Event storage MUST remain bounded without deduplicating repeated operations or
+discarding live chronology. A Thegn event MAY be pruned only after the system
+proves its exact reflog event has expired or rotated out and no pending
+recovery depends on it. External/manual reset events MUST remain user actions,
+including when their target OID equals a Thegn target.
+
+#### Scenario: Reflog event expires
+
+- GIVEN an event whose exact reflog record has expired and no pending intent
+  references it
+- WHEN reconciliation runs
+- THEN the event MAY be pruned without changing classification of live events
+
+#### Scenario: Reflog event is still live
+
+- GIVEN a live exact event and a full bounded ledger
+- WHEN reconciliation runs
+- THEN it MUST retain that event and its chronology rather than prune by row
+  count or duplicate target SHA

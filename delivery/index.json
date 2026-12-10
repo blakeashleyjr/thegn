@@ -3274,7 +3274,7 @@
           "project": "Alpha Reliability & State Compatibility"
         }
       ],
-      "summary": "Isolate undo and redo provenance by host worktree identity; per-reset event records remain a separate schema follow-up."
+      "summary": "Bind undo and redo provenance to canonical execution identity and exact reflog events, with generation-fenced mutation, recoverable persistence, typed unavailable history, and bounded expiry reconciliation."
     },
     {
       "change": "update-available-notice",
