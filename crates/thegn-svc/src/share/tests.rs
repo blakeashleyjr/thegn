@@ -536,6 +536,10 @@ fn share_state_identity_is_bounded_canonical_and_manifest_owned() {
         a,
         share_state_dir_at(&base, &nested, "bore", 3000, 2).expect("generation identity")
     );
+    assert_ne!(
+        a,
+        share_state_dir_at(&base, &nested, "bore", 3001, 1).expect("local port identity")
+    );
     assert_eq!(
         a,
         share_state_dir_at(&base, &nested.join("."), "bore", 3000, 1).expect("canonical alias")
@@ -645,6 +649,24 @@ fn foreign_manifest_collision_blocks_reuse_and_cleanup() {
     assert_eq!(
         std::fs::read(manifest).expect("foreign manifest remains"),
         b"different canonical identity"
+    );
+}
+
+#[test]
+fn stale_share_state_without_manifest_is_not_reused() {
+    let temp = tempfile::tempdir().expect("temporary root");
+    let base = temp.path().join("state");
+    let worktree = temp.path().join("worktree");
+    std::fs::create_dir(&worktree).expect("worktree fixture");
+    let state =
+        share_state_dir_at(&base, &worktree, "bore", 3000, 1).expect("owned state directory");
+    std::fs::remove_file(state.join("owner.manifest")).expect("remove owner manifest");
+
+    assert!(share_state_dir_at(&base, &worktree, "bore", 3000, 1).is_err());
+    assert!(state.is_dir(), "stale state must not be adopted or deleted");
+    assert!(
+        !state.join("owner.manifest").exists(),
+        "reuse must not silently recreate ownership for stale state"
     );
 }
 
