@@ -21,7 +21,7 @@ See [[sandboxing]] and [[getting-started]].
   Homebrew installs `thegn` and the `tg` alias.
 - **Linux x86_64 release archive:** download the GNU or musl archive, verify it,
   and put `thegn` and `thegn-musl` together on your `PATH`. The commands are
-  under [Release archive](#release-archive) below. Use the musl archive on older
+  under **Release archive** below. Use the musl archive on older
   distributions.
 - **Nix:** `nix profile install github:blakeashleyjr/thegn`, or
   `nix run github:blakeashleyjr/thegn` to try it with nothing installed.
@@ -104,7 +104,7 @@ brew update
 brew upgrade thegn
 ```
 
-Then follow [Finish the upgrade](#finish-the-upgrade).
+Then follow **Finish the upgrade**.
 
 ### Release archive
 
