@@ -461,6 +461,7 @@ impl PtyPane {
         tx: tokio_mpsc::Sender<PaneEvent>,
         waker: Option<TerminalWaker>,
         rt: &tokio::runtime::Handle,
+        request_id: Option<crate::perf_timing::PaneRequestId>,
     ) -> Self {
         let (ctrl_tx, ctrl_rx) = tokio_mpsc::channel::<ExecControl>(256);
         let session_cell: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -493,6 +494,7 @@ impl PtyPane {
             session_cell.clone(),
             detach_on_drop.clone(),
             pid_cell.clone(),
+            request_id,
             Some(owner_gone),
         ));
         spawn_phase.finish();
@@ -1238,6 +1240,7 @@ async fn relay_exec_owned(
     session_cell: Arc<Mutex<Option<String>>>,
     detach_on_drop: Arc<std::sync::atomic::AtomicBool>,
     pid_cell: Arc<std::sync::atomic::AtomicU32>,
+    request_id: Option<crate::perf_timing::PaneRequestId>,
     mut owner_gone: Option<tokio::sync::oneshot::Receiver<()>>,
 ) {
     let wake = || {
@@ -1256,6 +1259,10 @@ async fn relay_exec_owned(
         ExecOpen::Open(spec) => Some(spec.clone()),
         ExecOpen::Attach { fallback, .. } => Some(fallback.clone()),
     };
+    let bridge_started = Instant::now();
+    if let Some(request_id) = request_id {
+        crate::perf_timing::pane_request_phase(request_id, "bridge_open_start", None);
+    }
     tracing::debug!(
         target: "thegn::sandbox",
         provider = %provider_name, sandbox = %sandbox_id, %cols, %rows,
@@ -1295,6 +1302,9 @@ async fn relay_exec_owned(
                 }
             }
             crate::pane_recovery::Recovery::Cancelled => {
+                if let Some(request_id) = request_id {
+                    crate::perf_timing::pane_request_phase(request_id, "bridge_cancelled", None);
+                }
                 crate::pane_recovery::close_owned(
                     source.as_ref(),
                     Some(session),
@@ -1310,6 +1320,13 @@ async fn relay_exec_owned(
             }
         },
     };
+    if let Some(request_id) = request_id {
+        crate::perf_timing::pane_request_phase(
+            request_id,
+            "bridge_open_complete",
+            Some(bridge_started.elapsed().as_micros() as u64),
+        );
+    }
     let mut session = match opened {
         Ok(s) => {
             source.report_health(true);
@@ -2512,6 +2529,7 @@ mod tests {
                 Arc::new(Mutex::new(None)),
                 Arc::new(std::sync::atomic::AtomicBool::new(detached)),
                 Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                None,
                 Some(owner_gone),
             ));
             // Capacity becomes free only after the relay takes our input. The
@@ -3144,6 +3162,7 @@ mod tests {
             tx,
             None,
             rt.handle(),
+            None,
         );
         assert_eq!(
             pane.provider_session().map(|ps| ps.session),

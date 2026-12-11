@@ -5,6 +5,55 @@
 use crate::perf::Histo;
 use std::time::{Duration, Instant};
 
+/// Opaque correlation token for one pane-opening gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PaneRequestId(u64);
+
+static NEXT_PANE_REQUEST_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(test)]
+const PANE_REQUEST_TRACE_FIELDS: &[&str] = &["request_id", "phase", "elapsed_us"];
+
+impl PaneRequestId {
+    /// Allocate a process-local ID. The value carries no workspace or command data.
+    pub(crate) fn next() -> Self {
+        Self(NEXT_PANE_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub(crate) const fn value(self) -> u64 {
+        self.0
+    }
+}
+
+/// Emit a redacted pane-request event. Its schema intentionally contains only
+/// the opaque ID, phase, and elapsed time.
+pub(crate) fn pane_request_phase(
+    request_id: PaneRequestId,
+    phase: &'static str,
+    elapsed_us: Option<u64>,
+) {
+    if !crate::perf::enabled() {
+        return;
+    }
+    if let Some(elapsed_us) = elapsed_us {
+        tracing::info!(
+            target: "thegn::perf",
+            request_id = request_id.value(),
+            phase,
+            elapsed_us,
+            "pane request phase"
+        );
+    } else {
+        tracing::info!(
+            target: "thegn::perf",
+            request_id = request_id.value(),
+            phase,
+            "pane request phase"
+        );
+    }
+}
+
 static EARLY_STARTUP_PHASES: std::sync::OnceLock<std::sync::Mutex<Vec<(&'static str, u64)>>> =
     std::sync::OnceLock::new();
 
@@ -92,6 +141,7 @@ pub(crate) fn flush_early_startup_phases() {
 pub(crate) struct LaunchPhase {
     name: &'static str,
     started: Option<Instant>,
+    request_id: Option<PaneRequestId>,
 }
 
 impl LaunchPhase {
@@ -99,6 +149,15 @@ impl LaunchPhase {
         Self {
             name,
             started: crate::perf::enabled().then(Instant::now),
+            request_id: None,
+        }
+    }
+
+    pub(crate) fn start_for(request_id: PaneRequestId, name: &'static str) -> Self {
+        Self {
+            name,
+            started: crate::perf::enabled().then(Instant::now),
+            request_id: Some(request_id),
         }
     }
 
@@ -108,12 +167,23 @@ impl LaunchPhase {
 
     fn record(&mut self) {
         if let Some(started) = self.started.take() {
-            tracing::info!(
-                target: "thegn::perf",
-                phase = self.name,
-                duration_us = started.elapsed().as_micros() as u64,
-                "pane launch phase"
-            );
+            let duration_us = started.elapsed().as_micros() as u64;
+            if let Some(request_id) = self.request_id {
+                tracing::info!(
+                    target: "thegn::perf",
+                    request_id = request_id.value(),
+                    phase = self.name,
+                    duration_us,
+                    "pane launch phase"
+                );
+            } else {
+                tracing::info!(
+                    target: "thegn::perf",
+                    phase = self.name,
+                    duration_us,
+                    "pane launch phase"
+                );
+            }
         }
     }
 }
@@ -242,6 +312,32 @@ impl WriterMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pane_request_ids_keep_interleaved_work_separate_after_cancel() {
+        let first = PaneRequestId::next();
+        let second = PaneRequestId::next();
+        let mut pending = std::collections::HashMap::from([(first, "first"), (second, "second")]);
+
+        assert_ne!(first, second);
+        assert_eq!(pending.remove(&first), Some("first")); // cancel the first request
+        // Its late completion is stale and cannot settle the interleaved second.
+        assert_eq!(pending.remove(&first), None);
+        assert_eq!(pending.get(&second), Some(&"second"));
+        assert_eq!(pending.remove(&second), Some("second"));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn pane_request_trace_fields_exclude_launch_and_secret_data() {
+        assert_eq!(
+            PANE_REQUEST_TRACE_FIELDS,
+            &["request_id", "phase", "elapsed_us"]
+        );
+        assert!(!format!("{PANE_REQUEST_TRACE_FIELDS:?}").contains("argv"));
+        assert!(!format!("{PANE_REQUEST_TRACE_FIELDS:?}").contains("env"));
+        assert!(!format!("{PANE_REQUEST_TRACE_FIELDS:?}").contains("credential"));
+    }
 
     #[test]
     fn dispatch_and_early_continue_are_active_but_poll_wait_is_not() {

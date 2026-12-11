@@ -886,6 +886,8 @@ pub(crate) fn tool_drawer_argv(command: &str) -> Vec<String> {
 pub(crate) struct Panes {
     pub(crate) table: std::collections::HashMap<u32, PtyPane>,
     next_id: u32,
+    /// Correlation token active while a worker result is being materialized.
+    pub(crate) active_request_id: Option<crate::perf_timing::PaneRequestId>,
     tx: tokio_mpsc::Sender<PaneEvent>,
     /// Pulsed by reader threads after each send so the main loop's blocking
     /// `poll_input(None)` wakes to drain PTY output. `None` in unit tests that
@@ -985,6 +987,7 @@ impl Panes {
         Self {
             table: std::collections::HashMap::new(),
             next_id: 1,
+            active_request_id: None,
             tx,
             waker: None,
             spawn_times: std::collections::HashMap::new(),
@@ -1181,12 +1184,27 @@ impl Panes {
         env: &[(String, String)],
         center: Rect,
     ) -> Result<u32> {
-        let _phase = crate::perf_timing::LaunchPhase::start("pane.host_spawn_and_session_schedule");
+        let _phase = self.active_request_id.map_or_else(
+            || crate::perf_timing::LaunchPhase::start("pane.host_spawn_and_session_schedule"),
+            |request_id| {
+                crate::perf_timing::LaunchPhase::start_for(
+                    request_id,
+                    "pane.host_spawn_and_session_schedule",
+                )
+            },
+        );
         let argv = strip_git_scrub_prefix(argv).unwrap_or(argv);
         let env = git_scrubbed_env(env);
         let _admission =
             crate::worktree_admission::admit_pane_open(root).map_err(|why| anyhow::anyhow!(why))?;
         if self.daemon_cfg.is_some() {
+            if let Some(request_id) = self.active_request_id {
+                crate::perf_timing::pane_request_phase(
+                    request_id,
+                    "pane_spawn_transport",
+                    None,
+                );
+            }
             match self.spawn_daemon_backed(argv, cwd, &env, center, None, None) {
                 Ok(id) => return Ok(id),
                 Err(e) => {
@@ -1356,6 +1374,7 @@ impl Panes {
             self.tx.clone(),
             self.waker.clone(),
             &rt,
+            self.active_request_id,
         );
         self.table.insert(id, pane);
         self.spawn_times.insert(id, std::time::Instant::now());
@@ -1402,6 +1421,7 @@ impl Panes {
             self.tx.clone(),
             self.waker.clone(),
             &rt,
+            self.active_request_id,
         );
         self.table.insert(id, pane);
         self.spawn_times.insert(id, std::time::Instant::now());
@@ -1634,8 +1654,17 @@ impl Panes {
         // longer in the tree: spawning for its departed id would orphan the
         // fresh pane (the identity binding below would find no leaf to attach it to).
         let leaves: std::collections::HashSet<u32> = tab.center.pane_ids().into_iter().collect();
-        let spawn_phase =
-            crate::perf_timing::LaunchPhase::start("pane.materialize_host_spawn_batch");
+        let spawn_phase = tab_key
+            .and(self.active_request_id)
+            .map_or_else(
+                || crate::perf_timing::LaunchPhase::start("pane.materialize_host_spawn_batch"),
+                |request_id| {
+                    crate::perf_timing::LaunchPhase::start_for(
+                        request_id,
+                        "pane.materialize_host_spawn_batch",
+                    )
+                },
+            );
         for (old, spec) in specs {
             if !leaves.contains(old) {
                 tracing::debug!(

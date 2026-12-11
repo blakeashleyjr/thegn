@@ -10742,6 +10742,7 @@ async fn event_loop<T: Terminal>(
                         crate::handlers::provision::remembered_agent_row(&cfg, &wt);
                     if tx
                         .send(SpecBatch {
+                            request_id: crate::perf_timing::PaneRequestId::next(),
                             group: name,
                             worktree: wt,
                             tab: ti,

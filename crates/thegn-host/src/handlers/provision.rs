@@ -17,6 +17,8 @@ use crate::menu::{self, MenuOverlay};
 /// probed beside the spec resolve. The drain plans those onto the tab's
 /// missing leaves; shells are the fallback for whatever doesn't fit.
 pub(crate) struct SpecBatch {
+    /// Opaque ID allocated when the pane-opening work was requested.
+    pub request_id: crate::perf_timing::PaneRequestId,
     /// Group name — the routing key.
     pub group: String,
     /// Worktree path (spawn cwd).
@@ -830,6 +832,7 @@ pub(crate) fn drain_specs(
 ) {
     while let Ok(batch) = rx.try_recv() {
         let SpecBatch {
+            request_id,
             group: name,
             worktree: wt,
             tab: ti,
@@ -841,6 +844,7 @@ pub(crate) fn drain_specs(
             remote: tab_remote,
             remembered_agent,
         } = batch;
+        crate::perf_timing::pane_request_phase(request_id, "spec_complete", None);
         if relaunch == RelaunchOutcome::Refused {
             tracing::debug!(
                 target: "thegn::agent",
@@ -852,6 +856,7 @@ pub(crate) fn drain_specs(
         ctx.loop_perf.tick(crate::perf::WakeSource::Spec);
         let tab_key = (name.clone(), ti);
         let Some(gi) = ctx.session.worktrees.iter().position(|g| g.name == name) else {
+            crate::perf_timing::pane_request_phase(request_id, "stale_completion", None);
             // No group with this name exists, so this completed request cannot
             // belong to a replacement tab. Release only its own origin's key.
             // A recreated group takes the stable-leaf guard below instead.
@@ -880,6 +885,7 @@ pub(crate) fn drain_specs(
                 target_leaves.iter().any(|id| leaves.contains(id))
             });
         if !target_matches {
+            crate::perf_timing::pane_request_phase(request_id, "stale_completion", None);
             // A close shifts inflight keys along with the surviving tab. Settle
             // this request at its current index only when its captured leaves
             // identify exactly one surviving tab; never clear the replacement
@@ -1175,7 +1181,9 @@ pub(crate) fn drain_specs(
                 let overflow = fit.saturating_sub(plan.assignments.len() + plan.surplus.len());
                 (plan.assignments, plan.surplus, overflow)
             };
-        if let Err(e) = ctx.panes.materialize_with_specs_keyed(
+        let previous_request_id = ctx.panes.active_request_id;
+        ctx.panes.active_request_id = Some(request_id);
+        let materialize_result = ctx.panes.materialize_with_specs_keyed(
             ctx.current_config,
             tab,
             Some(&tab_key),
@@ -1184,7 +1192,9 @@ pub(crate) fn drain_specs(
             ctx.center,
             &attach,
             remembered_agent.as_deref(),
-        ) {
+        );
+        ctx.panes.active_request_id = previous_request_id;
+        if let Err(e) = materialize_result {
             if !orphaned.is_empty() {
                 // The records were already consumed, but the batch aborted
                 // before any replacement pane came up: killing the daemon
@@ -1668,6 +1678,7 @@ mod tests {
         };
         spec_tx
             .send(SpecBatch {
+                request_id: crate::perf_timing::PaneRequestId::next(),
                 group: "app/home".into(),
                 worktree: String::new(),
                 tab: 0,
@@ -1768,6 +1779,7 @@ mod tests {
         let (spec_tx, mut spec_rx) = tokio::sync::mpsc::unbounded_channel::<SpecBatch>();
         spec_tx
             .send(SpecBatch {
+                request_id: crate::perf_timing::PaneRequestId::next(),
                 group: "app/home".into(),
                 worktree: String::new(),
                 tab: 0,
@@ -1907,6 +1919,7 @@ mod tests {
         };
         spec_tx
             .send(SpecBatch {
+                request_id: crate::perf_timing::PaneRequestId::next(),
                 group: "app/home".into(),
                 worktree: String::new(),
                 tab: 0,
@@ -2046,6 +2059,7 @@ mod tests {
         };
         spec_tx
             .send(SpecBatch {
+                request_id: crate::perf_timing::PaneRequestId::next(),
                 group: "app/home".into(),
                 worktree: String::new(),
                 tab: 0,
@@ -2160,6 +2174,7 @@ mod tests {
         let (spec_tx, mut spec_rx) = tokio::sync::mpsc::unbounded_channel();
         spec_tx
             .send(SpecBatch {
+                request_id: crate::perf_timing::PaneRequestId::next(),
                 group: "app/home".into(),
                 worktree: String::new(),
                 tab: 0,
@@ -2282,6 +2297,7 @@ mod tests {
         let (spec_tx, mut spec_rx) = tokio::sync::mpsc::unbounded_channel();
         spec_tx
             .send(SpecBatch {
+                request_id: crate::perf_timing::PaneRequestId::next(),
                 group: "app/home".into(),
                 worktree: String::new(),
                 tab: 0,
@@ -2406,6 +2422,7 @@ mod tests {
         let (spec_tx, mut spec_rx) = tokio::sync::mpsc::unbounded_channel();
         spec_tx
             .send(SpecBatch {
+                request_id: crate::perf_timing::PaneRequestId::next(),
                 group: "app/home".into(),
                 worktree: String::new(),
                 tab: 1,
@@ -2520,6 +2537,7 @@ mod tests {
         let (spec_tx, mut spec_rx) = tokio::sync::mpsc::unbounded_channel::<SpecBatch>();
         spec_tx
             .send(SpecBatch {
+                request_id: crate::perf_timing::PaneRequestId::next(),
                 group: key.0.clone(),
                 worktree: String::new(),
                 tab: key.1,
@@ -2620,6 +2638,7 @@ mod tests {
         // different, live tab (leaf 6).
         spec_tx
             .send(SpecBatch {
+                request_id: crate::perf_timing::PaneRequestId::next(),
                 group: "app/home".into(),
                 worktree: String::new(),
                 tab: 1,
@@ -2723,6 +2742,7 @@ mod tests {
         let (spec_tx, mut spec_rx) = tokio::sync::mpsc::unbounded_channel();
         spec_tx
             .send(SpecBatch {
+                request_id: crate::perf_timing::PaneRequestId::next(),
                 group: "app/home".into(),
                 worktree: String::new(),
                 tab: 1,
@@ -2809,6 +2829,7 @@ mod tests {
         let (spec_tx, mut spec_rx) = tokio::sync::mpsc::unbounded_channel();
         spec_tx
             .send(SpecBatch {
+                request_id: crate::perf_timing::PaneRequestId::next(),
                 group: "removed/group".into(),
                 worktree: String::new(),
                 tab: 0,

@@ -32,6 +32,8 @@ use thegn_core::config_presets::{preset_pane_cwd, resolve_env};
 
 /// A resolved launch, delivered from the off-loop resolver to the loop drain.
 pub(crate) struct LaunchApply {
+    /// Opaque ID allocated for the agent/preset launch gesture.
+    pub request_id: crate::perf_timing::PaneRequestId,
     /// Worktree group to launch into (routing key: the group's unique name).
     pub group: String,
     /// The worktree path the launch targets (the notification key).
@@ -78,18 +80,28 @@ pub(crate) fn spawn_resolve(
     worktree: String,
     req: LaunchRequest,
 ) {
+    let request_id = crate::perf_timing::PaneRequestId::next();
+    crate::perf_timing::pane_request_phase(request_id, "gesture_agent_launch", None);
     tokio::task::spawn_blocking(move || {
-        let apply = resolve(&cfg, group, &worktree, req);
+        crate::perf_timing::pane_request_phase(request_id, "spec_worker_start", None);
+        let apply = resolve(&cfg, group, &worktree, req, request_id);
         // best-effort: the loop may be gone (shutdown); either send failing is
         // fine, but if the send lands we must wake so the drain runs.
         if tx.send(apply).is_ok() {
+            crate::perf_timing::pane_request_phase(request_id, "spec_worker_complete", None);
             let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }
     });
 }
 
 /// The pure-ish off-loop body: compose the launch specs for `req`.
-fn resolve(cfg: &Config, group: String, worktree: &str, req: LaunchRequest) -> LaunchApply {
+fn resolve(
+    cfg: &Config,
+    group: String,
+    worktree: &str,
+    req: LaunchRequest,
+    request_id: crate::perf_timing::PaneRequestId,
+) -> LaunchApply {
     match req {
         LaunchRequest::Choice(choice) => {
             let mut specs = Vec::new();
@@ -102,6 +114,7 @@ fn resolve(cfg: &Config, group: String, worktree: &str, req: LaunchRequest) -> L
                 Err(e) => warnings.push(format!("{choice}: {e}")),
             }
             LaunchApply {
+                request_id,
                 group,
                 worktree: worktree.to_string(),
                 label: choice,
@@ -125,6 +138,7 @@ fn resolve(cfg: &Config, group: String, worktree: &str, req: LaunchRequest) -> L
                 }
             }
             LaunchApply {
+                request_id,
                 group,
                 worktree: worktree.to_string(),
                 label: preset.name.clone(),
@@ -226,6 +240,8 @@ pub(crate) fn apply_launch(
     panes: &mut Panes,
     center: Rect,
 ) -> Option<u32> {
+    let previous_request_id = panes.active_request_id;
+    panes.active_request_id = Some(apply.request_id);
     let (focus, replaced) = apply_launch_with(
         apply,
         session,
@@ -235,6 +251,7 @@ pub(crate) fn apply_launch(
     for old in replaced {
         panes.table.remove(&old);
     }
+    panes.active_request_id = previous_request_id;
     focus
 }
 
@@ -479,6 +496,7 @@ mod tests {
 
     fn launch_apply(split: bool, commands: &[&str]) -> LaunchApply {
         LaunchApply {
+            request_id: crate::perf_timing::PaneRequestId::next(),
             group: "app/wt".into(),
             worktree: "/wt/a".into(),
             label: "test".into(),

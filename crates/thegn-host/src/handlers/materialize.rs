@@ -82,6 +82,8 @@ pub(crate) fn maybe_materialize(
         return;
     }
     ctx.materialize_inflight.insert(key.clone());
+    let request_id = crate::perf_timing::PaneRequestId::next();
+    crate::perf_timing::pane_request_phase(request_id, "gesture_materialize", None);
     // A `quiet` materialize is a split/add into a tab that already has a live
     // pane: the sandbox is already up, so raising the fullscreen provisioning
     // splash would only flash over the existing pane(s). Skip every
@@ -136,6 +138,7 @@ pub(crate) fn maybe_materialize(
     let wt = path.to_string();
     let gname = name.to_string();
     task::spawn_blocking(move || {
+        crate::perf_timing::pane_request_phase(request_id, "spec_worker_start", None);
         let MaterializeTx {
             spec_tx,
             provision_tx: ptx,
@@ -395,6 +398,7 @@ pub(crate) fn maybe_materialize(
         let remembered_agent = crate::handlers::provision::remembered_agent_row(&cfg, &wt);
         if spec_tx
             .send(SpecBatch {
+                request_id,
                 group: gname,
                 worktree: wt.clone(),
                 tab: ti,
@@ -407,9 +411,11 @@ pub(crate) fn maybe_materialize(
                 remembered_agent,
             })
             .is_ok()
-            && wk.wake().is_err()
         {
-            tracing::debug!(target: "thegn::loading", "materialize spec wake failed");
+            crate::perf_timing::pane_request_phase(request_id, "spec_worker_complete", None);
+            if wk.wake().is_err() {
+                tracing::debug!(target: "thegn::loading", "materialize spec wake failed");
+            }
         }
         if let Some(handoff) = handoff {
             crate::provision_bg::finish_in_background(&cfg, &wt, handoff);

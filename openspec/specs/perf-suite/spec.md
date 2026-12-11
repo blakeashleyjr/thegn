@@ -257,3 +257,25 @@ retryable failed host is eligible for work.
 - **WHEN** a toast is evicted before its expiry
 - **THEN** the event loop SHALL have no deadline for that removed toast
 - **AND** the remaining live toast deadlines SHALL still be observed
+
+### Requirement: Pane request traces correlate spec work and spawn
+
+When profiling is enabled, each pane-opening request SHALL receive an opaque
+process-local ID that is carried through spec resolution and the host spawn
+path. Request trace events SHALL contain only the request ID, phase, and timing
+fields; command arguments, environment values, and credential identifiers
+MUST NOT be included. A stale worker completion SHALL retain its own request ID
+and MUST NOT be attributed to another request.
+
+#### Scenario: Two pane requests complete out of order
+
+- **WHEN** two pane-opening requests overlap and their spec workers complete
+  in the opposite order
+- **THEN** each completion and spawn phase carries its originating request ID
+- **AND** a canceled or stale completion cannot settle the other request
+
+#### Scenario: Pane request trace is enabled
+
+- **WHEN** pane request tracing is enabled
+- **THEN** trace fields contain only the opaque ID, phase, and timing
+- **AND** no argv, environment value, or credential identifier is emitted
