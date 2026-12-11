@@ -21,6 +21,19 @@ pub fn is_mouse_click(
         && elapsed <= MOUSE_CLICK_THRESHOLD
 }
 
+/// Whether a pane press has crossed from a click candidate into a drag.
+pub fn should_start_mouse_drag(
+    press: (usize, usize),
+    point: (usize, usize),
+    elapsed: std::time::Duration,
+    crossed_slop: bool,
+) -> bool {
+    crossed_slop
+        || press.0.abs_diff(point.0) > 1
+        || press.1.abs_diff(point.1) > 1
+        || (press != point && elapsed > MOUSE_CLICK_THRESHOLD)
+}
+
 /// Whether releasing a pane gesture should enter the copy side-effect path.
 pub fn should_copy_mouse_release(is_click: bool, has_selection: bool) -> bool {
     !is_click && has_selection
@@ -41,7 +54,7 @@ impl MouseFreeze {
         let rows = emu.size().0 as usize;
         let cols = emu.size().1 as usize;
         let (grid, display_offset) = emu.grid_snapshot_with_offset()?;
-        let cells = grid
+        let cells: Vec<GridCell> = grid
             .into_iter()
             .flatten()
             .take(rows.saturating_mul(cols))
@@ -281,6 +294,11 @@ mod tests {
     fn a_one_cell_jitter_within_the_click_window_is_a_click() {
         assert!(is_mouse_click(
             (4, 8),
+            (4, 8),
+            std::time::Duration::from_millis(0)
+        ));
+        assert!(is_mouse_click(
+            (4, 8),
             (5, 7),
             std::time::Duration::from_millis(250)
         ));
@@ -295,6 +313,29 @@ mod tests {
             MOUSE_CLICK_THRESHOLD + std::time::Duration::from_millis(1)
         ));
         assert!(!should_copy_mouse_release(true, true));
+        assert!(should_copy_mouse_release(false, true));
+    }
+
+    #[test]
+    fn drag_transition_latches_excursions_and_allows_a_slow_one_cell_drag() {
+        assert!(should_start_mouse_drag(
+            (4, 8),
+            (4, 9),
+            MOUSE_CLICK_THRESHOLD + std::time::Duration::from_millis(1),
+            false,
+        ));
+        assert!(should_start_mouse_drag(
+            (4, 8),
+            (4, 8),
+            std::time::Duration::from_millis(10),
+            true,
+        ));
+        assert!(!should_start_mouse_drag(
+            (4, 8),
+            (5, 9),
+            std::time::Duration::from_millis(250),
+            false,
+        ));
     }
 
     #[test]
@@ -336,6 +377,26 @@ mod tests {
         emu.advance(b"\r\x1b[2Krewritten row");
         assert_eq!(freeze.extract(&selection), "selected row");
         assert_ne!(extract(&emu, &selection), "selected row");
+    }
+
+    #[test]
+    fn a_mouse_freeze_keeps_the_pressed_scrollback_frame_after_history_changes() {
+        let mut emu = AlacrittyEmulator::new(3, 20, 100);
+        for i in 1..=8 {
+            emu.advance(format!("line{i}\r\n").as_bytes());
+        }
+        emu.scroll_up(1);
+        let expected = emu.row_text(0).unwrap_or_default().trim_end().to_string();
+        let freeze = MouseFreeze::capture(&emu).expect("alacritty exposes a grid snapshot");
+        let row = -(freeze.display_offset as i32);
+        let selection = Selection {
+            anchor: (row, 0),
+            cursor: (row, 19),
+        };
+        assert_eq!(freeze.extract(&selection), expected);
+
+        emu.advance(b"\r\nnew output\r\nmore output\x1b[3J\x1b[Hrewritten");
+        assert_eq!(freeze.extract(&selection), expected);
     }
 
     #[test]

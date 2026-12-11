@@ -663,6 +663,32 @@ mod tests {
     }
 
     #[test]
+    fn mouse_freeze_paints_the_captured_frame_until_live_recompose() {
+        let mut emu = AlacrittyEmulator::new(2, 20, 10);
+        emu.advance(b"pressed frame");
+        let freeze =
+            crate::copymode::MouseFreeze::capture(&emu).expect("alacritty exposes a grid snapshot");
+        emu.advance(b"\x1b[2J\x1b[3J\x1b[Hlive frame");
+
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 20,
+            rows: 2,
+        };
+        let mut surface = Surface::new(20, 2);
+        compose_pane(&mut surface, &emu, rect);
+        compose_mouse_freeze(&mut surface, &freeze, rect);
+        let frozen = surface.screen_chars_to_string();
+        assert!(frozen.contains("pressed frame"), "got: {frozen:?}");
+        assert!(!frozen.contains("live frame"), "got: {frozen:?}");
+
+        compose_pane(&mut surface, &emu, rect);
+        let live = surface.screen_chars_to_string();
+        assert!(live.contains("live frame"), "got: {live:?}");
+    }
+
+    #[test]
     fn one_cell_update_composes_only_damaged_rows_on_a_large_pane() {
         let mut emu = AlacrittyEmulator::new(60, 200, 0);
         let mut surface = Surface::new(202, 62);

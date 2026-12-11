@@ -322,12 +322,9 @@ top or bottom edge SHALL end the freeze and continue with live autoscroll.
 After release, the pane SHALL show live content again, and CopyPane SHALL
 retain the copied drag text as the last selection.
 
-After a non-empty selection is released, the pane SHALL remain paused until the
-user reaches the live tail, types in the pane, or the short pause timeout
-expires. While paused, the pane SHALL show `paused · N new lines` and a control
-that jumps directly to the live tail. `Alt-Shift-s` SHALL toggle following for
-reading or keyboard selection. `PageDown` and `Shift-PageDown` scroll toward
-the live tail.
+On release, the pane SHALL immediately return to live rendering. The released
+selection remains available to CopyPane until the user clears or replaces it.
+`PageDown` and `Shift-PageDown` scroll toward the live tail.
 
 For an alternate-screen pane, a host-side drag SHALL use the same visible-grid
 snapshot through release while PTY output continues to be recorded.

@@ -403,10 +403,11 @@ fn resolve_registered(rows: &[WorkspaceRow], arg: &str) -> Result<String> {
         }
     }
     if given.is_absolute() && given.is_dir() {
-        let resolved_given = match std::fs::canonicalize(&given) {
-            Ok(path) => Some(path),
-            Err(_) => None, // A path can disappear between the directory check and canonicalization.
-        };
+        let mut resolved_given = None;
+        if let Ok(path) = std::fs::canonicalize(&given) {
+            // A path can disappear between the directory check and canonicalization.
+            resolved_given = Some(path);
+        }
         let containing = rows
             .iter()
             .filter(|row| {
