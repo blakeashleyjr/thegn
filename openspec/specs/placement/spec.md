@@ -77,12 +77,24 @@ of the ordered template list; a create failure SHALL cool that lane down and
 subsequent requests SHALL try the next lane, with the cooled lane
 automatically eligible again when its cooldown expires. Budget/count ceilings
 (`max_hosts`, per-template `max`) MUST be enforced at decision time.
+The controller-wide `max_hosts` ceiling MUST also be enforced by a durable
+admission that counts registered Managed hosts and unresolved fixed-cost meter
+rows in one serialized operation before any provider create request. Metering
+MUST begin with that admission and remain live across restart or ambiguous
+create/destroy outcomes until remote deletion is confirmed.
 
 #### Scenario: Lane failure fails over and fails back
 
 - **WHEN** the first template lane's create call fails
 - **THEN** the lane is cooled down, the next request provisions from the
   second lane, and after the cooldown expires the first lane is tried again
+
+#### Scenario: Admission survives interruption
+
+- **WHEN** a process is cancelled or restarted after managed-host admission
+  and before its create outcome is known
+- **THEN** the fixed-cost meter remains counted against `max_hosts` until
+  confirmed cleanup stops it
 
 ### Requirement: Only Managed hosts are ever destroyed
 

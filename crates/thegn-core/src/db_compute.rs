@@ -270,6 +270,43 @@ impl ComputeLedgerStore for Db {
         Ok(())
     }
 
+    fn admit_managed_host_meter(&self, m: &ComputeMeterRow, max_hosts: u32) -> Result<bool> {
+        self.transaction_immediate(|db| {
+            let occupied: i64 = db.conn().query_row(
+                "SELECT
+                   (SELECT COUNT(*) FROM host_capacity WHERE ownership='managed') +
+                   (SELECT COUNT(*) FROM compute_meters AS meter
+                     WHERE meter.category='fixed' AND meter.stopped_at_ms IS NULL
+                       AND NOT EXISTS (
+                         SELECT 1 FROM host_capacity AS capacity
+                          WHERE capacity.host_id=('host:' || meter.resource)
+                            AND capacity.ownership='managed'
+                       ))",
+                [],
+                |row| row.get(0),
+            )?;
+            if occupied >= i64::from(max_hosts) {
+                return Ok(false);
+            }
+            let inserted = db.conn().execute(
+                "INSERT OR IGNORE INTO compute_meters
+                   (resource, provider, category, rate_hourly, scope, zone,
+                    started_at_ms, last_accrued_ms, stopped_at_ms)
+                 VALUES (?1, ?2, 'fixed', ?3, ?4, ?5, ?6, ?7, NULL)",
+                params![
+                    m.resource,
+                    m.provider,
+                    m.rate_hourly,
+                    m.scope,
+                    m.zone,
+                    m.started_at_ms,
+                    m.last_accrued_ms,
+                ],
+            )?;
+            Ok(inserted == 1)
+        })
+    }
+
     fn live_compute_meters(&self) -> Result<Vec<ComputeMeterRow>> {
         let mut stmt = self.conn().prepare(&format!(
             "SELECT {METER_COLS} FROM compute_meters WHERE stopped_at_ms IS NULL"
@@ -345,6 +382,61 @@ mod tests {
             last_accrued_ms: 0,
             stopped_at_ms: None,
         }
+    }
+
+    #[test]
+    fn managed_host_admission_persists_until_confirmed_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("compute-admission.db");
+        let db = Db::open_at(&path).unwrap();
+        let first = meter("tg-auto-cx32-a", 1.0, "");
+        let second = meter("tg-auto-cx32-b", 1.0, "");
+        assert!(db.admit_managed_host_meter(&first, 1).unwrap());
+        assert!(
+            !db.admit_managed_host_meter(&second, 1).unwrap(),
+            "a second distinct ID created in the same admission window must count"
+        );
+        assert!(
+            db.admit_managed_host_meter(&second, 2).unwrap(),
+            "raising the ceiling admits another host without losing the first reservation"
+        );
+        drop(db);
+        let db = Db::open_at(&path).unwrap();
+        assert!(
+            !db.admit_managed_host_meter(&meter("tg-auto-cx32-c", 1.0, ""), 2)
+                .unwrap(),
+            "a process restart does not release outstanding admissions"
+        );
+        assert!(db
+            .live_compute_meters()
+            .unwrap()
+            .iter()
+            .any(|m| m.resource == first.resource));
+        assert_eq!(db.stop_compute_meter(&first.resource, 0).unwrap(), 0.0);
+        assert!(db
+            .admit_managed_host_meter(&meter("tg-auto-cx32-c", 1.0, ""), 2)
+            .unwrap());
+        assert!(
+            !db.admit_managed_host_meter(&meter("tg-auto-cx32-d", 1.0, ""), 1)
+                .unwrap(),
+            "lowering the ceiling below occupancy refuses additional create"
+        );
+    }
+
+    #[test]
+    fn managed_host_admission_counts_registered_capacity() {
+        let db = db();
+        db.conn()
+            .execute(
+                "INSERT INTO host_capacity (host_id, ownership) VALUES ('host:registered', 'managed')",
+                [],
+            )
+            .unwrap();
+        assert!(
+            !db.admit_managed_host_meter(&meter("tg-auto-cx32-next", 1.0, ""), 1)
+                .unwrap(),
+            "registered managed hosts consume the same ceiling as pending admissions"
+        );
     }
 
     #[test]

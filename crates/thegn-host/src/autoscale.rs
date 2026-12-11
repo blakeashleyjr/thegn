@@ -79,11 +79,52 @@ pub(crate) fn provision_managed(
     let provider = crate::provider_factory::vps_provider_for(&pc, &name)
         .ok_or_else(|| anyhow!("no API token / managed key for {}", template.provider))?;
 
+    // Fixed-cost accounting is the durable controller-wide admission record.
+    // It is written before the provider request so concurrent creates and
+    // restarts continue to count an outcome that has not been reconciled.
+    let rate = cfg
+        .placement
+        .price
+        .get(&format!(
+            "{}:{}",
+            template.provider.trim(),
+            template.size.trim()
+        ))
+        .or_else(|| cfg.placement.price.get(template.provider.trim()))
+        .copied()
+        .unwrap_or_else(|| {
+            thegn_core::msg::warn(&format!(
+                "placement: no [placement.price] for {} — metering at $0",
+                template.lane_key()
+            ));
+            0.0
+        });
+    let admitted_at_ms = unix_now() * 1000;
+    let meter = ComputeMeterRow {
+        resource: name.clone(),
+        provider: template.provider.trim().to_string(),
+        category: "fixed".into(),
+        rate_hourly: rate,
+        scope: format!("provider:{}", template.provider.trim()),
+        zone: String::new(),
+        started_at_ms: admitted_at_ms,
+        last_accrued_ms: admitted_at_ms,
+        stopped_at_ms: None,
+    };
+    if !db.admit_managed_host_meter(&meter, cfg.placement.autoscale.effective_max_hosts())? {
+        return Err(anyhow!(
+            "placement: managed host ceiling reached (max_hosts = {}); refusing autoscale create",
+            cfg.placement.autoscale.effective_max_hosts()
+        ));
+    }
+
     let created = crate::agent::block_on_provider(|| async {
         use thegn_svc::provider::RemoteProvider;
         provider.create().await
     });
     if let Err(e) = created {
+        // A provider error can mean the response was lost after allocation.
+        // Keep the durable admission; only confirmed destroy stops its meter.
         cool_lane(db, template, &format!("create failed: {e}"), cfg);
         return Err(e).context(format!("autoscale create ({})", template.lane_key()));
     }
@@ -125,39 +166,6 @@ pub(crate) fn provision_managed(
     };
     // A successful create clears the lane's marker (explicit fail-back).
     let _ = db.health_clear(&template.lane_key()); // best-effort: cache write: the successful create already reported; the marker clear is bookkeeping
-    // Fixed-cost meter: an engine host bills from create to destroy. Rate
-    // from [placement.price."provider:size"] (fallback "provider"); unpriced
-    // meters at 0 with a one-time warn (placement list shows "unpriced").
-    let rate = cfg
-        .placement
-        .price
-        .get(&format!(
-            "{}:{}",
-            template.provider.trim(),
-            template.size.trim()
-        ))
-        .or_else(|| cfg.placement.price.get(template.provider.trim()))
-        .copied()
-        .unwrap_or_else(|| {
-            thegn_core::msg::warn(&format!(
-                "placement: no [placement.price] for {} — metering at $0",
-                template.lane_key()
-            ));
-            0.0
-        });
-    let now_ms = unix_now() * 1000;
-    // best-effort: the ledger is bookkeeping, never a create gate here
-    let _ = db.start_compute_meter(&ComputeMeterRow {
-        resource: name.clone(),
-        provider: template.provider.trim().to_string(),
-        category: "fixed".into(),
-        rate_hourly: rate,
-        scope: format!("provider:{}", template.provider.trim()),
-        zone: String::new(),
-        started_at_ms: now_ms,
-        last_accrued_ms: now_ms,
-        stopped_at_ms: None,
-    });
     thegn_core::msg::info(&format!(
         "placement: provisioned {name} ({}) at {ip}",
         template.lane_key()
@@ -470,7 +478,7 @@ fn classify_auto_orphan(
 /// Destroy `tg-auto-*` instances that exist at the vendor but have no
 /// capacity row and are older than the orphan threshold (a crash between
 /// create and register). Only an exact `tg-ctl` match authorizes destruction.
-fn reap_unregistered(cfg: &Config, _db: &Db, rows: &[HostCapacityRow]) {
+fn reap_unregistered(cfg: &Config, db: &Db, rows: &[HostCapacityRow]) {
     let ours_ctl = match thegn_svc::vps::controller::controller_id() {
         Ok(id) => id,
         Err(error) => {
@@ -508,9 +516,12 @@ fn reap_unregistered(cfg: &Config, _db: &Db, rows: &[HostCapacityRow]) {
                         use thegn_svc::provider::RemoteProvider;
                         provider.destroy(&name).await
                     }) {
-                        Ok(()) => thegn_core::msg::warn(&format!(
-                            "placement: reaped unregistered engine host {name} (crashed create?)"
-                        )),
+                        Ok(()) => {
+                            let _ = db.stop_compute_meter(&name, unix_now() * 1000);
+                            thegn_core::msg::warn(&format!(
+                                "placement: reaped unregistered engine host {name} (crashed create?)"
+                            ));
+                        }
                         Err(error) => thegn_core::msg::warn(&format!(
                             "placement: destroy of unregistered engine host {name} failed: {error:#}; will retry next scan"
                         )),
