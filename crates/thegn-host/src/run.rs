@@ -18735,7 +18735,7 @@ async fn event_loop<T: Terminal>(
         match polled {
             Ok(Some(InputEvent::Mouse(m))) => {
                 plugins_state.user_input();
-                crate::apps::note_mouse_event(&mut last_mouse_at, &m, std::time::Instant::now());
+                note_host_mouse_report(&mut last_mouse_at, &m, std::time::Instant::now());
                 crate::perf_timing::observe_input(&mut input_at, std::time::Instant::now());
                 loop_perf.input_event();
                 use termwiz::input::MouseButtons;
@@ -21573,9 +21573,7 @@ async fn event_loop<T: Terminal>(
                 search_walk = None;
                 // Any Alt bracket/brace chord can be the torn head of a split
                 // SGR report. Guard it before both the tab intercept and keymap.
-                if crate::apps::is_mouse_residue_chord(k.modifiers, &k.key)
-                    && crate::apps::mouse_chord_is_residue(last_mouse_at, std::time::Instant::now())
-                {
+                if mouse_residue_chord_is_ignored(&k, last_mouse_at, std::time::Instant::now()) {
                     continue;
                 }
                 // Top-level app tabs. Switch chords (Alt+1 = work, Alt+2.. =
@@ -32239,6 +32237,23 @@ fn dispatch_split_rotation(
         return None;
     }
     Some(center.rotate(focused, clockwise))
+}
+
+fn note_host_mouse_report(
+    last_mouse_at: &mut Option<std::time::Instant>,
+    event: &termwiz::input::MouseEvent,
+    now: std::time::Instant,
+) {
+    crate::apps::note_mouse_event(last_mouse_at, event, now);
+}
+
+fn mouse_residue_chord_is_ignored(
+    key: &termwiz::input::KeyEvent,
+    last_mouse_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    crate::apps::is_mouse_residue_chord(key.modifiers, &key.key)
+        && crate::apps::mouse_chord_is_residue(last_mouse_at, now)
 }
 
 /// Conservative read-only action surface while this build cannot interpret the

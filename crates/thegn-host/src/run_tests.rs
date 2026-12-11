@@ -4973,7 +4973,8 @@ fn split_rotation_dispatch_ignores_alt_open_bracket_after_non_wheel_mouse_then_r
     use crate::center::{Branch, CenterTree, Dir};
     use crate::compositor::Rect;
     use crate::keymap::Action;
-    use termwiz::input::{Modifiers, MouseButtons, MouseEvent};
+    use crate::sequence::MatchResult::Matched;
+    use termwiz::input::{InputEvent, Modifiers, MouseButtons, MouseEvent};
 
     let t0 = std::time::Instant::now();
     let soon = t0 + std::time::Duration::from_millis(100);
@@ -4985,7 +4986,20 @@ fn split_rotation_dispatch_ignores_alt_open_bracket_after_non_wheel_mouse_then_r
         mouse_buttons: MouseButtons::LEFT,
         modifiers: Modifiers::NONE,
     };
-    crate::apps::note_mouse_event(&mut last_mouse, &drag_motion, t0);
+    super::note_host_mouse_report(&mut last_mouse, &drag_motion, t0);
+    assert_eq!(last_mouse, Some(t0));
+
+    let key_from_bytes = |bytes: &[u8]| {
+        let mut parser = termwiz::input::InputParser::new();
+        parser
+            .parse_as_vec(bytes, false)
+            .into_iter()
+            .find_map(|event| match event {
+                InputEvent::Key(key) => Some(normalize_key(key)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no key event decoded from {bytes:?}"))
+    };
 
     let mut center = CenterTree::Split {
         dir: Dir::Row,
@@ -5010,26 +5024,48 @@ fn split_rotation_dispatch_ignores_alt_open_bracket_after_non_wheel_mouse_then_r
     assert_eq!(initial_layout[0].1.cols, 40);
     assert_eq!(initial_layout[0].1.rows, 24);
 
-    assert_eq!(
-        super::dispatch_split_rotation(
-            &mut center,
-            1,
-            &Action::RotateSplitCcw,
-            last_mouse,
-            soon,
+    // CSI-u reports exercise the terminal parser, normalized key and default
+    // keymap before the host's mouse residue guard.
+    for (bytes, expected_action, at) in [
+        (b"\x1b[91;3u".as_slice(), Action::RotateSplitCcw, soon),
+        (
+            b"\x1b[93;3u".as_slice(),
+            Action::RotateSplitCw,
+            t0 + std::time::Duration::from_millis(150),
         ),
-        None,
-    );
-    assert_eq!(center.layout(bounds), initial_layout);
+    ] {
+        let key = key_from_bytes(bytes);
+        let input = crate::sequence::Key::modified(key.key, key.modifiers);
+        let Matched(action) = crate::keymap::default_keymap()
+            .dispatch(crate::keymap::Mode::Normal, input)
+        else {
+            panic!("terminal input did not dispatch an Alt bracket split action");
+        };
+        assert_eq!(action, expected_action);
+        if !super::mouse_residue_chord_is_ignored(&key, last_mouse, at) {
+            assert_eq!(
+                super::dispatch_split_rotation(&mut center, 1, &action, last_mouse, at),
+                Some(true),
+                "an unguarded Alt bracket action should rotate the focused split"
+            );
+        }
+        assert_eq!(center.layout(bounds), initial_layout);
+    }
 
+    let alt_open_bracket = key_from_bytes(b"\x1b[91;3u");
+    let input = crate::sequence::Key::modified(alt_open_bracket.key, alt_open_bracket.modifiers);
+    let Matched(action) =
+        crate::keymap::default_keymap().dispatch(crate::keymap::Mode::Normal, input)
+    else {
+        panic!("Alt+[ should dispatch through the default keymap");
+    };
+    assert!(!super::mouse_residue_chord_is_ignored(
+        &alt_open_bracket,
+        last_mouse,
+        later,
+    ));
     assert_eq!(
-        super::dispatch_split_rotation(
-            &mut center,
-            1,
-            &Action::RotateSplitCcw,
-            last_mouse,
-            later,
-        ),
+        super::dispatch_split_rotation(&mut center, 1, &action, last_mouse, later),
         Some(true),
     );
     let rotated_layout = center.layout(bounds);
