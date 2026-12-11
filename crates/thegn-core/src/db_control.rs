@@ -460,7 +460,7 @@ impl ControlStore for Db {
     }
 
     fn put_route_credential_rotation(&self, row: &RouteCredentialRotation) -> Result<()> {
-        self.conn().execute(
+        let changed = self.conn().execute(
             "INSERT INTO route_credential_rotations \
              (operation_id, owner, worktree, generation, predecessor_pairing_id, \
               successor_pairing_id, state, updated_at) \
@@ -470,7 +470,11 @@ impl ControlStore for Db {
               successor_pairing_id = excluded.successor_pairing_id, \
               state = excluded.state, updated_at = excluded.updated_at \
              WHERE owner = excluded.owner AND worktree = excluded.worktree \
-               AND generation = excluded.generation",
+               AND generation = excluded.generation \
+               AND (state = excluded.state \
+                 OR (state = 'pending' AND excluded.state = 'verified') \
+                 OR (state IN ('verified', 'active') AND excluded.state = 'retiring') \
+                 OR (state IN ('verified', 'retiring') AND excluded.state = 'active'))",
             params![
                 row.operation_id,
                 row.owner,
@@ -482,6 +486,10 @@ impl ControlStore for Db {
                 row.updated_at,
             ],
         )?;
+        anyhow::ensure!(
+            changed == 1,
+            "route credential rotation identity or phase changed before update"
+        );
         Ok(())
     }
 
@@ -584,6 +592,10 @@ mod tests {
         verified.state = RouteCredentialState::Verified;
         verified.updated_at = 11;
         db.put_route_credential_rotation(&verified).unwrap();
+        assert!(
+            db.put_route_credential_rotation(&pending).is_err(),
+            "a stale retry must not move a verified operation back to pending"
+        );
 
         assert_eq!(db.route_credential_rotations().unwrap(), vec![verified]);
         let stored = db.route_credential_rotations().unwrap();

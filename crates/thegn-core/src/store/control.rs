@@ -97,10 +97,13 @@ impl RouteCredentialState {
             "verified" => Ok(Self::Verified),
             "active" => Ok(Self::Active),
             "retiring" => Ok(Self::Retiring),
-            _ => Err(rusqlite::Error::InvalidColumnType(
-                0,
-                "state".into(),
+            _ => Err(rusqlite::Error::FromSqlConversionFailure(
+                6,
                 rusqlite::types::Type::Text,
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("unknown route credential state: {value}"),
+                )),
             )),
         }
     }
