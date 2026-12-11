@@ -127,6 +127,19 @@ pub(crate) fn resolve_target(loc: &GitLoc, base: &str) -> Result<String> {
     }
 }
 
+/// Resolve an exact selected ref to a commit without changing repository state.
+pub(crate) fn resolve_comparison_ref(loc: &GitLoc, refname: &str) -> Result<String, String> {
+    let expression = format!("{refname}^{{commit}}");
+    loc.git_text(&["rev-parse", "--verify", "--quiet", &expression])
+        .map_err(|error| {
+            if git_exit_is_one(&error) {
+                format!("unknown comparison ref '{refname}'")
+            } else {
+                format!("could not resolve comparison ref '{refname}': {error}")
+            }
+        })
+}
+
 fn git_exit_is_one(error: &GitTextError) -> bool {
     matches!(
         error,
@@ -177,7 +190,9 @@ pub(crate) fn default_branch_checked(loc: &GitLoc) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_branch_checked, git_exit_is_one, resolve_target};
+    use super::{
+        default_branch_checked, git_exit_is_one, resolve_comparison_ref, resolve_target,
+    };
     use std::path::Path;
     use thegn_core::git_run::{GitOutcome, GitTextError};
     use thegn_core::remote::GitLoc;
@@ -322,6 +337,47 @@ mod tests {
         let result = resolve_target(&GitLoc::Local(repo.path().to_path_buf()), "nope");
         assert!(matches!(result, Err(error)
             if error.to_string() == "unknown base ref 'nope'"));
+    }
+
+    #[test]
+    fn selected_branch_comparison_includes_staged_and_unstaged_without_writing_index() {
+        let repo = tempfile::tempdir().expect("local repo");
+        committed_repo(repo.path());
+        let original = resolve_comparison_ref(
+            &GitLoc::Local(repo.path().to_path_buf()),
+            "main",
+        )
+        .expect("local selected branch resolves");
+        git(
+            repo.path(),
+            &["update-ref", "refs/remotes/origin/selected", &original],
+        );
+        std::fs::write(repo.path().join("local-only"), "local branch\n")
+            .expect("write local branch change");
+        git(repo.path(), &["add", "local-only"]);
+        git(repo.path(), &["commit", "-q", "-m", "local branch commit"]);
+        git(repo.path(), &["checkout", "-q", "-b", "working"]);
+
+        std::fs::write(repo.path().join("staged"), "staged bytes\n").expect("write staged file");
+        git(repo.path(), &["add", "staged"]);
+        std::fs::write(repo.path().join("unstaged"), "unstaged bytes\n")
+            .expect("write unstaged file");
+        let location = GitLoc::Local(repo.path().to_path_buf());
+        let before_tree = location.git_text(&["write-tree"]).expect("index tree before");
+
+        let local_target = resolve_comparison_ref(&location, "main").expect("local ref resolves");
+        let remote_target = resolve_comparison_ref(&location, "origin/selected")
+            .expect("remote-tracking ref resolves");
+        assert_ne!(local_target, remote_target, "selected ref identity is preserved");
+        let raw = location
+            .git_text(&["diff", "--no-color", &remote_target])
+            .expect("working-tree comparison succeeds");
+        assert!(raw.contains("staged bytes"), "diff: {raw}");
+        assert!(raw.contains("unstaged bytes"), "diff: {raw}");
+        assert!(raw.contains("local branch"), "diff used the selected remote ref: {raw}");
+
+        let after_tree = location.git_text(&["write-tree"]).expect("index tree after");
+        assert_eq!(after_tree, before_tree, "comparison leaves the index untouched");
     }
 
     #[test]

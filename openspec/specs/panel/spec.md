@@ -263,6 +263,19 @@ lines. Missing, stale, loading, and unsupported snapshots SHALL be labeled.
 - **WHEN** local uncommitted lines differ from the PR head
 - **THEN** Worktree mode remains feedback-free and PR comments appear only in the separately labeled PR-review source
 
+### Requirement: Compare the working tree with the selected branch
+
+The Branches section SHALL let the user open the full-screen read-only diff
+viewer against the selected branch ref. The comparison SHALL include tracked
+staged and unstaged changes and SHALL leave the index unchanged.
+
+#### Scenario: Compare against a selected ref with staged and unstaged changes
+
+- **WHEN** the user selects a branch and opens its working-tree comparison
+- **THEN** the diff is based on that branch ref and includes both staged and
+  unstaged tracked changes
+- **AND** the index remains unchanged
+
 ### Requirement: Review feedback can be handed to the active worktree's agent
 
 From a selected review-thread row in the PR view, `p` SHALL format that thread

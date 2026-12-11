@@ -2158,6 +2158,7 @@ pub(crate) fn spawn_diff_view_fetch(
     tx: &UnboundedSender<DiffViewData>,
     waker: &TerminalWaker,
     structural: Option<(String, crate::structural_diff::CaptureOpts)>,
+    compare_ref: Option<String>,
 ) {
     let tx = tx.clone();
     let waker = waker.clone();
@@ -2176,17 +2177,16 @@ pub(crate) fn spawn_diff_view_fetch(
                 let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
             }
         };
-        let base = match crate::cmd::diff::default_branch_checked(&loc) {
-            Ok(base) => base,
-            Err(error) => {
-                send_unavailable(error);
-                return;
-            }
+        let target = match compare_ref {
+            Some(refname) => crate::cmd::diff::resolve_comparison_ref(&loc, &refname),
+            None => crate::cmd::diff::default_branch_checked(&loc).and_then(|base| {
+                crate::cmd::diff::resolve_target(&loc, &base).map_err(|error| error.to_string())
+            }),
         };
-        let target = match crate::cmd::diff::resolve_target(&loc, &base) {
+        let target = match target {
             Ok(target) => target,
             Err(error) => {
-                send_unavailable(error.to_string());
+                send_unavailable(error);
                 return;
             }
         };
@@ -2249,7 +2249,7 @@ pub(crate) fn open_diff_view(
         (difft, opts)
     });
     let want_structural = structural.is_some();
-    spawn_diff_view_fetch(session.clone(), *gen_ctr, tx, waker, structural);
+    spawn_diff_view_fetch(session.clone(), *gen_ctr, tx, waker, structural, None);
     let mut view = DiffView::with_structural(title, *gen_ctr, want_structural);
     let review = model
         .panel
@@ -2258,6 +2258,40 @@ pub(crate) fn open_diff_view(
         .filter(|snapshot| review_snapshot_matches_panel(&model.panel, snapshot));
     view.set_review(review, model.panel.review_snapshot_status.clone());
     view
+}
+
+/// Open the read-only diff viewer against an exact ref selected in Branches.
+pub(crate) fn open_diff_view_against_ref(
+    cfg: &thegn_core::config::Config,
+    branch: String,
+    session: &Session,
+    gen_ctr: &mut u64,
+    tx: &UnboundedSender<DiffViewData>,
+    waker: &TerminalWaker,
+) -> DiffView {
+    *gen_ctr += 1;
+    let title = format!("working tree · {branch}");
+    let mode = session.repo_root().map_or(cfg.git.structural_diff, |root| {
+        cfg.repo_git(root).structural_diff
+    });
+    let structural = crate::structural_diff::choose(cfg, mode).map(|difft| {
+        let light_bg = thegn_core::theme::relative_luminance(&cfg.palette().bg0) > 0.5;
+        let opts = crate::structural_diff::CaptureOpts {
+            light_bg,
+            ..crate::structural_diff::CaptureOpts::default()
+        };
+        (difft, opts)
+    });
+    let want_structural = structural.is_some();
+    spawn_diff_view_fetch(
+        session.clone(),
+        *gen_ctr,
+        tx,
+        waker,
+        structural,
+        Some(branch),
+    );
+    DiffView::with_structural(title, *gen_ctr, want_structural)
 }
 
 /// Check that a cached deep review belongs to the panel's current PR identity.

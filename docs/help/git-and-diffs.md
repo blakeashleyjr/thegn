@@ -105,6 +105,8 @@ commits appear at Half and Full width. `p` pulls HEAD when its row is selected,
 or fast-forwards the selected branch without checking it out; `P` pushes HEAD
 or the selected branch without changing its upstream. `n` opens the new-branch
 name input. The menu's pull and push actions still operate on HEAD only.
+`W` opens the read-only diff viewer for the selected branch ref, including
+staged and unstaged tracked changes, without changing the index.
 If reading a branch log fails, its block says `log unavailable` and shows the
 first error line. In the fused two-column view at Full and wide Half widths,
 clicking a row in either column moves the cursor to that row, and the wheel
