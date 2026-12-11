@@ -89,7 +89,9 @@ pub(crate) fn request_fingerprint(
     caller: Option<&thegn_svc::control::LeadCaller>,
 ) -> Result<[u8; 32], serde_json::Error> {
     let authority = caller.map(|caller| (caller.pairing_id.as_str(), caller.label.as_str()));
-    Ok(Sha256::digest(serde_json::to_vec(&(spec, authority))?).into())
+    let mut semantic_spec = spec.clone();
+    semantic_spec.pane_request_id = None;
+    Ok(Sha256::digest(serde_json::to_vec(&(semantic_spec, authority))?).into())
 }
 
 #[derive(Default)]

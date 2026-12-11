@@ -1121,6 +1121,7 @@ fn automatic_prewarm_drains_host_result_without_spawning_or_evaluating() {
         spec_tx
             .send(crate::handlers::provision::SpecBatch {
                 request_id: crate::perf_timing::PaneRequestId::next(),
+                request_ids: Vec::new(),
                 group: "app/wt".into(),
                 worktree: wt,
                 tab: 0,

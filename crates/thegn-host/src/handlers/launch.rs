@@ -87,8 +87,8 @@ pub(crate) fn spawn_resolve(
         let apply = resolve(&cfg, group, &worktree, req, request_id);
         // best-effort: the loop may be gone (shutdown); either send failing is
         // fine, but if the send lands we must wake so the drain runs.
+        crate::perf_timing::pane_request_phase(request_id, "spec_worker_complete", None);
         if tx.send(apply).is_ok() {
-            crate::perf_timing::pane_request_phase(request_id, "spec_worker_complete", None);
             let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }
     });

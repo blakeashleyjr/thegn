@@ -1396,6 +1396,7 @@ mod tests {
             adopt: false,
             already_capped: false,
             automation_origin: None,
+            pane_request_id: None,
         };
         let launch = AgentLaunch {
             agent: "claude".into(),

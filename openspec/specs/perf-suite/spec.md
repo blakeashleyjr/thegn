@@ -260,12 +260,14 @@ retryable failed host is eligible for work.
 
 ### Requirement: Pane request traces correlate spec work and spawn
 
-When profiling is enabled, each pane-opening request SHALL receive an opaque
-process-local ID that is carried through spec resolution and the host spawn
-path. Request trace events SHALL contain only the request ID, phase, and timing
-fields; command arguments, environment values, and credential identifiers
-MUST NOT be included. A stale worker completion SHALL retain its own request ID
-and MUST NOT be attributed to another request.
+When profiling is enabled, each pane-opening request SHALL receive an opaque ID
+that remains distinguishable across TUI processes and restarts. The ID SHALL be
+carried through spec resolution, the pane bridge, the daemon open request, and
+the host spawn path. Request trace events SHALL contain only the request ID,
+phase, and timing fields; command arguments, environment values, and credential
+identifiers MUST NOT be included. A stale worker completion SHALL retain its
+own request ID and MUST NOT be attributed to another request. The optional
+control DTO field is telemetry-only and MUST NOT affect launch idempotency.
 
 #### Scenario: Two pane requests complete out of order
 
@@ -273,6 +275,7 @@ and MUST NOT be attributed to another request.
   in the opposite order
 - **THEN** each completion and spawn phase carries its originating request ID
 - **AND** a canceled or stale completion cannot settle the other request
+- **AND** each daemon spawn and bridge phase carries the same originating ID
 
 #### Scenario: Pane request trace is enabled
 

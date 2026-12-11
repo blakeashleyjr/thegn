@@ -1349,6 +1349,7 @@ pub(crate) async fn open_plain(
         // is the opt-in the pipeline skill always passes.
         adopt,
         already_capped: false,
+        pane_request_id: None,
     };
     // A duplicate issue is knowable before the session exists (THE-2681):
     // refuse it here rather than opening a worker only to kill it when the
@@ -2025,6 +2026,7 @@ pub(crate) async fn open_stage_dispatch(
             }),
             adopt: d.adopt,
             already_capped: false,
+            pane_request_id: None,
         };
         let info = crate::daemon::stage_launch::open_with_reconcile(|| client.open(&spec)).await?;
         confirm_opened(client, &info.id).await?;
@@ -2512,6 +2514,7 @@ async fn resume_work(
             }),
             adopt,
             already_capped: false,
+            pane_request_id: None,
         };
         let info = crate::daemon::stage_launch::open_with_reconcile(|| client.open(&spec)).await?;
         confirm_opened(client, &info.id).await?;

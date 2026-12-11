@@ -888,6 +888,14 @@ pub(crate) struct Panes {
     next_id: u32,
     /// Correlation token active while a worker result is being materialized.
     pub(crate) active_request_id: Option<crate::perf_timing::PaneRequestId>,
+    /// Current materialize owner for each group/tab key; stale workers cannot
+    /// release a newer retry's in-flight reservation.
+    pub(crate) materialize_owners: std::collections::HashMap<
+        (String, usize),
+        Option<crate::perf_timing::PaneRequestId>,
+    >,
+    /// Request IDs allocated when user gestures reserve their pane leaves.
+    pub(crate) leaf_request_ids: std::collections::HashMap<u32, crate::perf_timing::PaneRequestId>,
     tx: tokio_mpsc::Sender<PaneEvent>,
     /// Pulsed by reader threads after each send so the main loop's blocking
     /// `poll_input(None)` wakes to drain PTY output. `None` in unit tests that
@@ -988,6 +996,8 @@ impl Panes {
             table: std::collections::HashMap::new(),
             next_id: 1,
             active_request_id: None,
+            materialize_owners: std::collections::HashMap::new(),
+            leaf_request_ids: std::collections::HashMap::new(),
             tx,
             waker: None,
             spawn_times: std::collections::HashMap::new(),
@@ -1042,6 +1052,9 @@ impl Panes {
         Self {
             table: std::collections::HashMap::new(),
             next_id: 1,
+            active_request_id: None,
+            materialize_owners: std::collections::HashMap::new(),
+            leaf_request_ids: std::collections::HashMap::new(),
             tx,
             waker: Some(waker),
             spawn_times: std::collections::HashMap::new(),
@@ -1350,6 +1363,7 @@ impl Panes {
             cfg: dcfg,
             control_addr: self.control_addr.clone(),
             worktree: cwd_s.clone(),
+            pane_request_id: self.active_request_id.map(crate::perf_timing::PaneRequestId::value),
             // Fresh cell per pane: this pane's emulator is empty, so its first
             // attach takes the scrollback tail even if another pane in this
             // process already attached the same session.
@@ -1665,7 +1679,13 @@ impl Panes {
                     )
                 },
             );
+        let batch_request_id = self.active_request_id;
         for (old, spec) in specs {
+            self.active_request_id = self
+                .leaf_request_ids
+                .get(old)
+                .copied()
+                .or(batch_request_id);
             if !leaves.contains(old) {
                 tracing::debug!(
                     target: "thegn::startup",
@@ -1947,6 +1967,12 @@ impl Panes {
                     }
                     return Err(e);
                 }
+            }
+        }
+        self.active_request_id = batch_request_id;
+        for (old, _) in specs {
+            if !leaves.contains(old) || self.table.contains_key(old) {
+                self.leaf_request_ids.remove(old);
             }
         }
         spawn_phase.finish();

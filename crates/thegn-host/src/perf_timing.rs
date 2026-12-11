@@ -11,18 +11,31 @@ pub(crate) struct PaneRequestId(u64);
 
 static NEXT_PANE_REQUEST_ID: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
+static PANE_REQUEST_NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 
-#[cfg(test)]
-const PANE_REQUEST_TRACE_FIELDS: &[&str] = &["request_id", "phase", "elapsed_us"];
+fn pane_request_nonce() -> u64 {
+    *PANE_REQUEST_NONCE.get_or_init(|| {
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos() as u64)
+            .unwrap_or(0);
+        time ^ (u64::from(std::process::id()) << 32)
+    })
+}
 
 impl PaneRequestId {
-    /// Allocate a process-local ID. The value carries no workspace or command data.
+    /// Allocate an opaque ID with a per-process nonce and sequence number.
     pub(crate) fn next() -> Self {
-        Self(NEXT_PANE_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        let sequence = NEXT_PANE_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(pane_request_nonce().wrapping_add(sequence))
     }
 
     pub(crate) const fn value(self) -> u64 {
         self.0
+    }
+
+    pub(crate) const fn from_value(value: u64) -> Self {
+        Self(value)
     }
 }
 
@@ -314,29 +327,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pane_request_ids_keep_interleaved_work_separate_after_cancel() {
+    fn pane_request_trace_captures_interleaved_phases_and_redacts_launch_data() {
+        use std::io::{self, Write};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Self;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let previous_enabled = crate::perf::enabled();
+        crate::perf::set_enabled(true);
+        let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
         let first = PaneRequestId::next();
         let second = PaneRequestId::next();
-        let mut pending = std::collections::HashMap::from([(first, "first"), (second, "second")]);
+        tracing::subscriber::with_default(subscriber, || {
+            pane_request_phase(first, "spec_worker_complete", Some(17));
+            LaunchPhase::start_for(second, "pane.host_spawn_and_session_schedule").finish();
+            pane_request_phase(second, "bridge_open_start", None);
+        });
+        crate::perf::set_enabled(previous_enabled);
 
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
         assert_ne!(first, second);
-        assert_eq!(pending.remove(&first), Some("first")); // cancel the first request
-        // Its late completion is stale and cannot settle the interleaved second.
-        assert_eq!(pending.remove(&first), None);
-        assert_eq!(pending.get(&second), Some(&"second"));
-        assert_eq!(pending.remove(&second), Some("second"));
-        assert!(pending.is_empty());
-    }
-
-    #[test]
-    fn pane_request_trace_fields_exclude_launch_and_secret_data() {
-        assert_eq!(
-            PANE_REQUEST_TRACE_FIELDS,
-            &["request_id", "phase", "elapsed_us"]
-        );
-        assert!(!format!("{PANE_REQUEST_TRACE_FIELDS:?}").contains("argv"));
-        assert!(!format!("{PANE_REQUEST_TRACE_FIELDS:?}").contains("env"));
-        assert!(!format!("{PANE_REQUEST_TRACE_FIELDS:?}").contains("credential"));
+        assert!(log.contains(&format!("request_id={}", first.value())), "{log}");
+        assert!(log.contains(&format!("request_id={}", second.value())), "{log}");
+        assert!(log.contains("spec_worker_complete"), "{log}");
+        assert!(log.contains("pane.host_spawn_and_session_schedule"), "{log}");
+        assert!(log.contains("bridge_open_start"), "{log}");
+        assert!(log.contains("elapsed_us=17"), "{log}");
+        assert!(log.contains("duration_us="), "{log}");
+        assert!(log.contains("pane request phase"), "{log}");
+        assert!(log.contains("pane launch phase"), "{log}");
+        for forbidden in [
+            "argv=",
+            "env=",
+            "credential_id=",
+            "--request-secret-argv",
+            "SECRET_ENV_VALUE",
+            "credential-sentinel",
+        ] {
+            assert!(!log.contains(forbidden), "trace leaked {forbidden}: {log}");
+        }
     }
 
     #[test]

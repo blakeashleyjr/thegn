@@ -15,6 +15,7 @@
 use anyhow::{Context, Result};
 use portable_pty::{MasterPty, PtySize};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use termwiz::terminal::TerminalWaker;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -1217,6 +1218,7 @@ async fn relay_exec(
         detach_on_drop,
         pid_cell,
         None,
+        None,
     )
     .await;
 }
@@ -1259,7 +1261,9 @@ async fn relay_exec_owned(
         ExecOpen::Open(spec) => Some(spec.clone()),
         ExecOpen::Attach { fallback, .. } => Some(fallback.clone()),
     };
-    let bridge_started = Instant::now();
+    let bridge_started = request_id
+        .filter(|_| crate::perf::enabled())
+        .map(|_| Instant::now());
     if let Some(request_id) = request_id {
         crate::perf_timing::pane_request_phase(request_id, "bridge_open_start", None);
     }
@@ -1324,7 +1328,7 @@ async fn relay_exec_owned(
         crate::perf_timing::pane_request_phase(
             request_id,
             "bridge_open_complete",
-            Some(bridge_started.elapsed().as_micros() as u64),
+            bridge_started.map(|started| started.elapsed().as_micros() as u64),
         );
     }
     let mut session = match opened {

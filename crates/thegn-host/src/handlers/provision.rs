@@ -19,6 +19,8 @@ use crate::menu::{self, MenuOverlay};
 pub(crate) struct SpecBatch {
     /// Opaque ID allocated when the pane-opening work was requested.
     pub request_id: crate::perf_timing::PaneRequestId,
+    /// IDs for all reserved leaves coalesced into this resolver batch.
+    pub request_ids: Vec<crate::perf_timing::PaneRequestId>,
     /// Group name — the routing key.
     pub group: String,
     /// Worktree path (spawn cwd).
@@ -833,6 +835,7 @@ pub(crate) fn drain_specs(
     while let Ok(batch) = rx.try_recv() {
         let SpecBatch {
             request_id,
+            request_ids,
             group: name,
             worktree: wt,
             tab: ti,
@@ -844,7 +847,13 @@ pub(crate) fn drain_specs(
             remote: tab_remote,
             remembered_agent,
         } = batch;
-        crate::perf_timing::pane_request_phase(request_id, "spec_complete", None);
+        if request_ids.is_empty() {
+            crate::perf_timing::pane_request_phase(request_id, "spec_complete", None);
+        } else {
+            for request_id in &request_ids {
+                crate::perf_timing::pane_request_phase(*request_id, "spec_complete", None);
+            }
+        }
         if relaunch == RelaunchOutcome::Refused {
             tracing::debug!(
                 target: "thegn::agent",
@@ -855,6 +864,28 @@ pub(crate) fn drain_specs(
         }
         ctx.loop_perf.tick(crate::perf::WakeSource::Spec);
         let tab_key = (name.clone(), ti);
+        if origin == SpecOrigin::Materialize
+            && ctx
+                .panes
+                .materialize_owners
+                .get(&tab_key)
+                .is_some_and(|owner| *owner != Some(request_id))
+        {
+            crate::perf_timing::pane_request_phase(request_id, "stale_completion", None);
+            tracing::debug!(
+                target: "thegn::startup",
+                request_id = request_id.value(),
+                group = %name,
+                tab = ti,
+                "dropping spec completion after a newer materialize retry claimed the tab"
+            );
+            continue;
+        }
+        if origin == SpecOrigin::Materialize
+            && ctx.panes.materialize_owners.get(&tab_key) == Some(&Some(request_id))
+        {
+            ctx.panes.materialize_owners.remove(&tab_key);
+        }
         let Some(gi) = ctx.session.worktrees.iter().position(|g| g.name == name) else {
             crate::perf_timing::pane_request_phase(request_id, "stale_completion", None);
             // No group with this name exists, so this completed request cannot
@@ -1679,6 +1710,7 @@ mod tests {
         spec_tx
             .send(SpecBatch {
                 request_id: crate::perf_timing::PaneRequestId::next(),
+                request_ids: Vec::new(),
                 group: "app/home".into(),
                 worktree: String::new(),
                 tab: 0,
@@ -1780,6 +1812,7 @@ mod tests {
         spec_tx
             .send(SpecBatch {
                 request_id: crate::perf_timing::PaneRequestId::next(),
+                request_ids: Vec::new(),
                 group: "app/home".into(),
                 worktree: String::new(),
                 tab: 0,
@@ -1920,6 +1953,7 @@ mod tests {
         spec_tx
             .send(SpecBatch {
                 request_id: crate::perf_timing::PaneRequestId::next(),
+                request_ids: Vec::new(),
                 group: "app/home".into(),
                 worktree: String::new(),
                 tab: 0,
@@ -2060,6 +2094,7 @@ mod tests {
         spec_tx
             .send(SpecBatch {
                 request_id: crate::perf_timing::PaneRequestId::next(),
+                request_ids: Vec::new(),
                 group: "app/home".into(),
                 worktree: String::new(),
                 tab: 0,
@@ -2175,6 +2210,7 @@ mod tests {
         spec_tx
             .send(SpecBatch {
                 request_id: crate::perf_timing::PaneRequestId::next(),
+                request_ids: Vec::new(),
                 group: "app/home".into(),
                 worktree: String::new(),
                 tab: 0,
@@ -2298,6 +2334,7 @@ mod tests {
         spec_tx
             .send(SpecBatch {
                 request_id: crate::perf_timing::PaneRequestId::next(),
+                request_ids: Vec::new(),
                 group: "app/home".into(),
                 worktree: String::new(),
                 tab: 0,
@@ -2423,6 +2460,7 @@ mod tests {
         spec_tx
             .send(SpecBatch {
                 request_id: crate::perf_timing::PaneRequestId::next(),
+                request_ids: Vec::new(),
                 group: "app/home".into(),
                 worktree: String::new(),
                 tab: 1,
@@ -2538,6 +2576,7 @@ mod tests {
         spec_tx
             .send(SpecBatch {
                 request_id: crate::perf_timing::PaneRequestId::next(),
+                request_ids: Vec::new(),
                 group: key.0.clone(),
                 worktree: String::new(),
                 tab: key.1,
@@ -2587,7 +2626,7 @@ mod tests {
     }
 
     #[test]
-    fn drain_specs_drops_a_batch_whose_target_tab_no_longer_holds_its_leaves() {
+    fn drain_specs_preserves_retry_ownership_when_canceled_result_arrives() {
         let mut session = Session {
             id: "s1".into(),
             worktrees: vec![WorktreeGroup::new("app/home", GroupKind::Home, "")],
@@ -2606,6 +2645,12 @@ mod tests {
         let mut panes = crate::panes::Panes::new(tx);
         panes.insert_test_pane(5);
         panes.insert_test_pane(6);
+        let canceled_id = crate::perf_timing::PaneRequestId::next();
+        let retry_id = crate::perf_timing::PaneRequestId::next();
+        let retry_key = ("app/home".to_string(), 1);
+        panes
+            .materialize_owners
+            .insert(retry_key.clone(), Some(retry_id));
 
         let cfg = thegn_core::config::Config::default();
         let mut model = crate::chrome::FrameModel::default();
@@ -2614,6 +2659,7 @@ mod tests {
         let loading_retired = std::collections::HashSet::new();
         let mut loading_remote = std::collections::HashMap::new();
         let mut materialize_inflight = std::collections::HashSet::new();
+        materialize_inflight.insert(retry_key.clone());
         let mut prewarm_inflight = std::collections::HashSet::new();
         let mut materialize_failed = std::collections::HashSet::new();
         let mut prewarm_failed = std::collections::HashSet::new();
@@ -2634,17 +2680,18 @@ mod tests {
             degraded: false,
             remote: false,
         };
-        // Leaf 99 belonged to the tab that was closed; index 1 now names a
-        // different, live tab (leaf 6).
+        // The canceled request and its retry target the same live leaf. The
+        // old completion must not clear the retry's in-flight reservation.
         spec_tx
             .send(SpecBatch {
-                request_id: crate::perf_timing::PaneRequestId::next(),
+                request_id: canceled_id,
+                request_ids: Vec::new(),
                 group: "app/home".into(),
                 worktree: String::new(),
                 tab: 1,
-                target_leaves: vec![99],
-                origin: SpecOrigin::Prewarm,
-                specs: Ok(vec![(99u32, spec)]),
+                target_leaves: vec![6],
+                origin: SpecOrigin::Materialize,
+                specs: Ok(vec![(6u32, spec)]),
                 relaunch: RelaunchOutcome::NotAttempted,
                 attach: Vec::new(),
                 remote: false,
@@ -2678,8 +2725,8 @@ mod tests {
         );
 
         assert!(
-            loading_state.get(&("app/home".to_string(), 1)).is_none(),
-            "a stale batch must not dress a live tab in a shell-wait splash"
+            loading_state.get(&retry_key).is_none(),
+            "a canceled result must not apply the retry's specs"
         );
         assert!(
             loading_remote.is_empty(),
@@ -2691,6 +2738,15 @@ mod tests {
         assert!(
             panes.table.contains_key(&5) && panes.table.contains_key(&6),
             "no live pane is disturbed"
+        );
+        assert!(
+            materialize_inflight.contains(&retry_key),
+            "the canceled completion must not clear the retry reservation"
+        );
+        assert_eq!(
+            panes.materialize_owners.get(&retry_key),
+            Some(&Some(retry_id)),
+            "the retry remains the current owner"
         );
     }
 
@@ -2743,6 +2799,7 @@ mod tests {
         spec_tx
             .send(SpecBatch {
                 request_id: crate::perf_timing::PaneRequestId::next(),
+                request_ids: Vec::new(),
                 group: "app/home".into(),
                 worktree: String::new(),
                 tab: 1,
@@ -2830,6 +2887,7 @@ mod tests {
         spec_tx
             .send(SpecBatch {
                 request_id: crate::perf_timing::PaneRequestId::next(),
+                request_ids: Vec::new(),
                 group: "removed/group".into(),
                 worktree: String::new(),
                 tab: 0,
