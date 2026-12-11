@@ -209,3 +209,23 @@ patch.
 
 - **WHEN** a caller selects only one line of a submodule pointer change
 - **THEN** selection validation rejects it before invoking Git
+
+### Requirement: Staging diffs support search
+
+The staging view SHALL support case-insensitive search within the focused
+staged or unstaged document. Search SHALL highlight matching cursorable lines;
+`n` and `N` SHALL move forward and backward through matches with wraparound.
+Search input and Escape SHALL not stage, discard, or leave the staging view;
+when search is active, Escape SHALL close search before the next Escape leaves
+staging.
+
+#### Scenario: Search the focused staging pane
+
+- **WHEN** a user searches a staged or unstaged diff and navigates matches
+- **THEN** matching lines are highlighted and the cursor moves between them
+  without applying a staging or discard operation
+
+#### Scenario: Escape closes search before staging
+
+- **WHEN** search is active in the staging view
+- **THEN** Escape closes search while keeping staging open

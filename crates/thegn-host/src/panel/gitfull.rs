@@ -626,10 +626,24 @@ fn staging_region(
                 crate::panel::gitui::StagePane::Unstaged => "UNSTAGED",
                 crate::panel::gitui::StagePane::Staged => "STAGED",
             };
+            let search_status = st.search.as_ref().map(|search| {
+                if search.editing {
+                    format!(" · /{}_", search.query)
+                } else {
+                    let matches = super::gitui::stage_search_matches(&state.doc, &search.query);
+                    if matches.is_empty() {
+                        format!(" · /{} no match", search.query)
+                    } else {
+                        let pos = matches.iter().position(|&i| i >= st.cursor).unwrap_or(0);
+                        format!(" · /{} {}/{}", search.query, pos + 1, matches.len())
+                    }
+                }
+            });
             let mut out = vec![PanelRow::plain(Line::segs(vec![
                 seg(ac(), st.path.clone()).bold(),
                 seg(g2(), format!(" — {pane}")),
                 seg(g3(), " · tab to switch pane"),
+                seg(g3(), search_status.unwrap_or_default()),
             ]))];
             let opts = staging::RenderOpts {
                 cursor: st.cursor,
@@ -638,7 +652,17 @@ fn staging_region(
                 focused,
                 cols: w,
             };
-            let (rows, cur) = staging::rows(&state.doc, &opts);
+            let (mut rows, cur) = staging::rows(&state.doc, &opts);
+            if let Some(search) = st.search.as_ref().filter(|search| !search.query.is_empty()) {
+                for index in super::gitui::stage_search_matches(&state.doc, &search.query) {
+                    if let Some(row) = rows.get_mut(index) {
+                        row.line = crate::diff_view::emphasise_line(
+                            row.line.clone(),
+                            &search.query,
+                        );
+                    }
+                }
+            }
             let win = window(rows.len(), avail.saturating_sub(out.len()), cur);
             out.extend(
                 rows[win.clone()]

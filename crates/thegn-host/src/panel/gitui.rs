@@ -95,6 +95,14 @@ pub struct StagingUi {
     /// The current diff was synthesized from an untracked worktree file.
     /// Its first stage must establish intent-to-add inside the mutation.
     pub untracked: bool,
+    /// A `/` search scoped to the active staged or unstaged diff.
+    pub search: Option<StageSearch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageSearch {
+    pub query: String,
+    pub editing: bool,
 }
 
 impl StagingUi {
@@ -106,6 +114,7 @@ impl StagingUi {
             anchor: None,
             scroll: 0,
             untracked: false,
+            search: None,
         }
     }
 
@@ -478,6 +487,33 @@ pub struct GitUi {
         String,
         std::result::Result<Vec<crate::panel::CommitRow>, String>,
     )>,
+}
+
+impl GitUi {
+    /// Move the staging cursor to a matching line in the active pane's document.
+    pub fn step_stage_search(&mut self, forward: bool, include_current: bool) {
+        let Some((query, cursor, pane, path)) = self
+            .staging
+            .as_ref()
+            .and_then(|st| {
+                st.search.as_ref().map(|search| {
+                    (search.query.clone(), st.cursor, st.pane, st.path.clone())
+                })
+            })
+        else {
+            return;
+        };
+        let target = self
+            .stage_doc
+            .as_ref()
+            .filter(|state| state.pane == pane && state.path == path)
+            .and_then(|state| {
+                stage_search_target(&state.doc, &query, cursor, forward, include_current)
+            });
+        if let (Some(target), Some(staging)) = (target, self.staging.as_mut()) {
+            staging.cursor = target;
+        }
+    }
 }
 
 /// Select the operation for the branch-panel pull shortcut. A missing row is
@@ -1102,6 +1138,10 @@ pub enum GitMsg {
     Undo,
     Redo,
     FilterStart,
+    SearchStart,
+    SearchNext,
+    SearchPrev,
+    SearchCancel,
     Cheatsheet,
     /// Open the blame view for the selected file (Files / CommitFiles).
     BlameFile,
@@ -1221,6 +1261,9 @@ pub fn context_keys(view: GitView) -> Vec<CtxKey> {
             k("space", "stage line", GitMsg::StageLines),
             k("a", "hunk", GitMsg::SelectHunk),
             k("v", "range", GitMsg::ToggleRangeMode),
+            k("/", "search", GitMsg::SearchStart),
+            k("n", "next match", GitMsg::SearchNext),
+            k("N", "prev match", GitMsg::SearchPrev),
             k("d", "discard", GitMsg::DiscardLines),
             k("R", "revert hunk", GitMsg::RevertHunk),
             k("tab", "staged/unstaged", GitMsg::TogglePane),
@@ -1657,8 +1700,56 @@ fn is_navigation(msg: &GitMsg) -> bool {
             | GitMsg::PrevHunk
             | GitMsg::TogglePane
             | GitMsg::FilterStart
+            | GitMsg::SearchStart
+            | GitMsg::SearchNext
+            | GitMsg::SearchPrev
+            | GitMsg::SearchCancel
             | GitMsg::Cheatsheet
     )
+}
+
+/// Cursorable staging-diff rows whose text contains `query`, case-insensitively.
+pub fn stage_search_matches(doc: &StageDoc, query: &str) -> Vec<usize> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let query = query.to_lowercase();
+    doc.lines
+        .iter()
+        .enumerate()
+        .filter(|(index, line)| {
+            staging::cursorable(doc, *index) && line.text.to_lowercase().contains(&query)
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Pick the next or previous search hit, wrapping and preserving the cursor on no hits.
+pub fn stage_search_target(
+    doc: &StageDoc,
+    query: &str,
+    cursor: usize,
+    forward: bool,
+    include_current: bool,
+) -> Option<usize> {
+    let matches = stage_search_matches(doc, query);
+    if matches.is_empty() {
+        return None;
+    }
+    Some(if forward {
+        matches
+            .iter()
+            .copied()
+            .find(|&index| if include_current { index >= cursor } else { index > cursor })
+            .unwrap_or(matches[0])
+    } else {
+        matches
+            .iter()
+            .rev()
+            .copied()
+            .find(|&index| index < cursor)
+            .unwrap_or(matches[matches.len() - 1])
+    })
 }
 
 /// Messages that need the Full layout (modal flows + marks).
@@ -1718,6 +1809,11 @@ pub fn git_key(key: &KeyCode, mods: Modifiers, ui: &crate::panel::PanelUi) -> Op
     // peelable layer (filter / anchor / drill), which the loop resolves via
     // Back.
     if matches!(key, KeyCode::Escape) {
+        if view == GitView::Staging
+            && ui.git.staging.as_ref().is_some_and(|staging| staging.search.is_some())
+        {
+            return Some(GitMsg::SearchCancel);
+        }
         let peelable = ui.git.filter.is_some()
             || ui.git.sel_anchor.is_some()
             || ui
@@ -1751,6 +1847,16 @@ pub fn git_key(key: &KeyCode, mods: Modifiers, ui: &crate::panel::PanelUi) -> Op
     let table = context_keys(view);
     let hit = table.iter().find(|ck| chord_matches(ck.chord, key, mods))?;
     let msg = hit.msg.clone();
+    if matches!(&msg, GitMsg::SearchNext | GitMsg::SearchPrev)
+        && !ui
+            .git
+            .staging
+            .as_ref()
+            .and_then(|staging| staging.search.as_ref())
+            .is_some_and(|search| !search.editing)
+    {
+        return None;
+    }
     if ui.git.pending.is_some() && !is_navigation(&msg) {
         return None;
     }
@@ -2097,6 +2203,104 @@ mod tests {
             ),
             None
         );
+    }
+
+    fn repeated_search_doc(path: &str) -> StageDoc {
+        staging::build(
+            path,
+            concat!(
+                "diff --git a/file b/file\n",
+                "index 1111111..2222222 100644\n",
+                "--- a/file\n",
+                "+++ b/file\n",
+                "@@ -1,3 +1,3 @@\n",
+                " repeat\n",
+                "+repeat one\n",
+                " repeat two\n",
+            ),
+        )
+    }
+
+    #[test]
+    fn staging_search_dispatches_on_both_panes_and_escape_is_first() {
+        for pane in [StagePane::Unstaged, StagePane::Staged] {
+            let mut ui = ui_at(GitView::Staging, PanelWidth::Full);
+            let mut staging = StagingUi::new("file");
+            staging.pane = pane;
+            ui.git.staging = Some(staging);
+            assert_eq!(
+                git_key(&KeyCode::Char('/'), Modifiers::NONE, &ui),
+                Some(GitMsg::SearchStart)
+            );
+            assert_eq!(git_key(&KeyCode::Char('n'), Modifiers::NONE, &ui), None);
+            ui.git.staging.as_mut().unwrap().search = Some(StageSearch {
+                query: "repeat".into(),
+                editing: false,
+            });
+            assert_eq!(
+                git_key(&KeyCode::Char('n'), Modifiers::NONE, &ui),
+                Some(GitMsg::SearchNext)
+            );
+            assert_eq!(
+                git_key(&KeyCode::Char('N'), Modifiers::SHIFT, &ui),
+                Some(GitMsg::SearchPrev)
+            );
+            assert_eq!(
+                git_key(&KeyCode::Escape, Modifiers::NONE, &ui),
+                Some(GitMsg::SearchCancel)
+            );
+            ui.git.staging.as_mut().unwrap().search = None;
+            assert_eq!(
+                git_key(&KeyCode::Escape, Modifiers::NONE, &ui),
+                Some(GitMsg::Back)
+            );
+        }
+    }
+
+    #[test]
+    fn staging_search_wraps_repeated_matches_and_leaves_cursor_on_no_match() {
+        let doc = repeated_search_doc("file");
+        let matches = stage_search_matches(&doc, "RePeAt");
+        assert_eq!(matches.len(), 3);
+        for pane in [StagePane::Unstaged, StagePane::Staged] {
+            let mut git = GitUi {
+                focus: GitView::Staging,
+                staging: Some(StagingUi {
+                    path: "file".into(),
+                    pane,
+                    cursor: matches[0],
+                    search: Some(StageSearch {
+                        query: "repeat".into(),
+                        editing: false,
+                    }),
+                    ..StagingUi::new("file")
+                }),
+                stage_doc: Some(StageDocState {
+                    path: "file".into(),
+                    pane,
+                    doc: doc.clone(),
+                    diff: String::new(),
+                }),
+                ..GitUi::default()
+            };
+            git.step_stage_search(true, false);
+            assert_eq!(git.staging.as_ref().map(|st| st.cursor), Some(matches[1]));
+            git.step_stage_search(true, false);
+            assert_eq!(git.staging.as_ref().map(|st| st.cursor), Some(matches[2]));
+            git.step_stage_search(true, false);
+            assert_eq!(git.staging.as_ref().map(|st| st.cursor), Some(matches[0]));
+            git.step_stage_search(false, false);
+            assert_eq!(git.staging.as_ref().map(|st| st.cursor), Some(matches[2]));
+
+            if let Some(staging) = git.staging.as_mut() {
+                if let Some(search) = staging.search.as_mut() {
+                    search.query = "missing".into();
+                }
+                staging.cursor = matches[1];
+            }
+            git.step_stage_search(true, false);
+            assert_eq!(git.staging.as_ref().map(|st| st.cursor), Some(matches[1]));
+        }
     }
 
     #[test]

@@ -5619,6 +5619,21 @@ fn handle_git_msg(
                 model.status = "filter is not available in this view".into();
             }
         }
+        GitMsg::SearchStart => {
+            if let Some(staging) = panel_ui.git.staging.as_mut() {
+                staging.search = Some(gitui::StageSearch {
+                    query: String::new(),
+                    editing: true,
+                });
+            }
+        }
+        GitMsg::SearchNext => panel_ui.git.step_stage_search(true, false),
+        GitMsg::SearchPrev => panel_ui.git.step_stage_search(false, false),
+        GitMsg::SearchCancel => {
+            if let Some(staging) = panel_ui.git.staging.as_mut() {
+                staging.search = None;
+            }
+        }
     }
     GitAfter::None
 }
@@ -23399,6 +23414,59 @@ async fn event_loop<T: Terminal>(
                     if forced_palette_action.is_none() {
                         continue;
                     }
+                }
+                // Staging search owns input while its query is being edited.
+                if focus.panel()
+                    && panel_ui.git.focus == GitView::Staging
+                    && panel_ui
+                        .git
+                        .staging
+                        .as_ref()
+                        .and_then(|staging| staging.search.as_ref())
+                        .is_some_and(|search| search.editing)
+                {
+                    match k.key {
+                        KeyCode::Enter => {
+                            if let Some(staging) = panel_ui.git.staging.as_mut()
+                                && let Some(search) = staging.search.as_mut()
+                            {
+                                search.editing = false;
+                            }
+                            panel_ui.git.step_stage_search(true, true);
+                        }
+                        key if crate::input::is_escape_key(&key) => {
+                            if let Some(staging) = panel_ui.git.staging.as_mut() {
+                                staging.search = None;
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            if let Some(search) = panel_ui
+                                .git
+                                .staging
+                                .as_mut()
+                                .and_then(|staging| staging.search.as_mut())
+                            {
+                                search.query.pop();
+                            }
+                        }
+                        KeyCode::Char(c)
+                            if !k.modifiers.intersects(Modifiers::CTRL | Modifiers::ALT)
+                                && !c.is_control() =>
+                        {
+                            if let Some(search) = panel_ui
+                                .git
+                                .staging
+                                .as_mut()
+                                .and_then(|staging| staging.search.as_mut())
+                                && search.query.chars().count() < 128
+                            {
+                                search.query.push(c);
+                            }
+                        }
+                        _ => {}
+                    }
+                    dirty = true;
+                    continue;
                 }
                 // The git filter line eats printable keys while editing.
                 if focus.panel() && panel_ui.git.filter.as_ref().is_some_and(|f| f.editing) {

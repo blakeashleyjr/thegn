@@ -860,7 +860,7 @@ impl DiffView {
 
 /// Bold the case-insensitive occurrences of `query` inside a line's segs
 /// (left cluster of a split row). Lines it cannot split safely pass through.
-fn emphasise_line(line: Line, query: &str) -> Line {
+pub(crate) fn emphasise_line(line: Line, query: &str) -> Line {
     match line {
         Line::Segs(segs) => Line::Segs(emphasise_segs(segs, query)),
         Line::Split { l, r } => Line::Split {
