@@ -1133,9 +1133,75 @@ pub fn is_mouse_residue_chord(
         && matches!(key, KeyCode::Char('[' | ']' | '{' | '}'))
 }
 
+/// Resolve the run loop's app-tab key intercept, including the mouse residue
+/// guard for cycle chords.
+pub(crate) fn app_tab_target_for_key(
+    host: &AppHost,
+    mods: termwiz::input::Modifiers,
+    key: &termwiz::input::KeyCode,
+    last_mouse: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Option<ActiveApp> {
+    let chord = tab_chord(mods, key, host.tab_count())?;
+    if cycle_chord_is_mouse_residue(&chord, last_mouse, now) {
+        return None;
+    }
+    match chord {
+        TabChord::Select(index) => host.tab_target(index),
+        TabChord::Cycle(delta) => Some(host.cycle(host.active, delta)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_tab_intercept_ignores_drag_residue_but_keeps_deliberate_switches() {
+        use termwiz::input::{KeyCode, Modifiers, MouseButtons, MouseEvent};
+
+        let mut host = AppHost::new(vec![
+            AppSlot::new("first", "First"),
+            AppSlot::new("second", "Second"),
+        ]);
+        let drag = MouseEvent {
+            x: 12,
+            y: 7,
+            mouse_buttons: MouseButtons::LEFT,
+            modifiers: Modifiers::NONE,
+        };
+        let mouse_at = std::time::Instant::now();
+        let mut last_mouse_at = None;
+        note_mouse_event(&mut last_mouse_at, &drag, mouse_at);
+        let immediate = mouse_at + std::time::Duration::from_millis(100);
+
+        for (modifiers, key) in [
+            (Modifiers::ALT, KeyCode::Char('}')),
+            (Modifiers::ALT | Modifiers::SHIFT, KeyCode::Char(']')),
+        ] {
+            let target = app_tab_target_for_key(&host, modifiers, &key, last_mouse_at, immediate);
+            assert_eq!(target, None, "drag residue must not select a tab");
+            assert_eq!(host.active_id(), Some("work"));
+
+            let deliberate = mouse_at + std::time::Duration::from_millis(201);
+            let target = app_tab_target_for_key(&host, modifiers, &key, last_mouse_at, deliberate);
+            assert_eq!(target, Some(ActiveApp::Tile(0)));
+            host.set_active(target.expect("deliberate cycle selects a tab"));
+            assert_eq!(host.active_id(), Some("first"));
+            host.set_active(ActiveApp::Work);
+        }
+
+        let target = app_tab_target_for_key(
+            &host,
+            Modifiers::ALT,
+            &KeyCode::Char('3'),
+            last_mouse_at,
+            immediate,
+        );
+        assert_eq!(target, Some(ActiveApp::Tile(1)));
+        host.set_active(target.expect("Alt+3 selects the second app tab"));
+        assert_eq!(host.active_id(), Some("second"));
+    }
     use termwiz::input::{KeyCode, Modifiers};
 
     #[test]
