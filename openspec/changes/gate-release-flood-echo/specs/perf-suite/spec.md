@@ -14,6 +14,10 @@ PTY and SHALL account for failed frame sink writes.
 - **AND** a separate pane SHALL produce a byte-exact marker history and render every marker
 - **AND** all 100 sampled keys SHALL produce individually matched responses with p99 at most 50 ms
 - **AND** zero output frames SHALL fail their sink write
+- **AND** reply matching SHALL use rendered terminal cells across differential
+  updates and control sequences
+- **AND** writer failure metrics SHALL include a successful snapshot collected
+  after the sample window
 - **AND** a missing observation or exceeded budget SHALL fail the gate
 
 #### Scenario: Typed text cannot stand in for rendered output

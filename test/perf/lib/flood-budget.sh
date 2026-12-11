@@ -17,9 +17,20 @@ perf_flood_budget_ok() { # p99_us, samples, latency_budget_us, dropped_frames, d
 
 perf_quiet_marker_command() {
   local index="$1"
-  # The command line itself never contains the rendered marker. keys() unescapes
-  # the doubled backslash when writing the command to the PTY.
-  printf '%s' "echo \"TG-QUIET-$index\">>\"\$HOME/quiet.log\"; printf 'TG-RENDER-%s-END\\\\n' '$index'\r"
+  printf 'echo "TG-QUIET-%s">>"$HOME/quiet.log"; printf "%%s" "TG-RENDER-"%s"-END"\r' \
+    "$index" "$index"
+}
+
+perf_flood_file_command() {
+  printf 'while :; do cat %q; done' "$1"
+}
+
+perf_flood_progress_command() {
+  printf 'while cat %q; do printf . >>%q; done' "$1" "$2"
+}
+
+perf_flood_probe_command() {
+  printf 'python3 -I %q pane' "$1"
 }
 
 declare -A PANE_SHELLS=()
@@ -38,6 +49,24 @@ perf_flood_rollup_values() { # log path, field name
         break
       }
     }
+  }' "$1"
+}
+
+perf_flood_writer_rollup_values() { # log path, field name, first line to include
+  awk -v field="$2" -v after="$3" '/perf rollup/ && NR > after {
+    deferred = ""
+    value = ""
+    for (i = 1; i <= NF; i++) {
+      if ($i ~ /^writer_metrics_deferred=(true|false)$/) {
+        deferred = $i
+        sub(/^writer_metrics_deferred=/, "", deferred)
+      }
+      if ($i ~ ("^" field "=[0-9]+$")) {
+        value = $i
+        sub(/^[^=]*=/, "", value)
+      }
+    }
+    if (deferred == "false" && value != "") print value
   }' "$1"
 }
 

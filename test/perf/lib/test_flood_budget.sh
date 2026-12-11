@@ -46,9 +46,46 @@ unrelated writer_failed_frames=0
 perf rollup writer_failed_frames=1 writer_input_p99_us=90000 input_p99_us=30000
 perf rollup writer_failed_frames=0
 perf rollup writer_failed_frames=not-a-count
+perf rollup writer_metrics_deferred=true writer_failed_frames=0 writer_frames=5
+perf rollup writer_metrics_deferred=false writer_failed_frames=1 writer_frames=105
 LOG
-[ "$(perf_flood_rollup_values "$log" writer_failed_frames)" = "$(printf '1\n0')" ]
+[ "$(perf_flood_rollup_values "$log" writer_failed_frames)" = "$(printf '1\n0\n0\n1')" ]
 [ "$(perf_flood_rollup_values "$log" input_p99_us)" = 30000 ]
+[ "$(perf_flood_writer_rollup_values "$log" writer_failed_frames 0)" = 1 ]
+drain_offset="$(wc -l <"$log")"
+printf '%s\n' 'perf rollup writer_metrics_deferred=true writer_failed_frames=0 writer_frames=0' >>"$log"
+[ -z "$(perf_flood_writer_rollup_values "$log" writer_failed_frames "$drain_offset")" ]
+
+meta_root="$PWD/flood fixture ' \$(printf nope)"
+mkdir -p "$meta_root"
+meta_file="$meta_root/flood file"
+meta_progress="$meta_root/progress file"
+printf payload >"$meta_file"
+cat() {
+  [ "$1" = "$meta_file" ]
+  return 1
+}
+eval "$(perf_flood_progress_command "$meta_file" "$meta_progress")"
+eval "$(perf_flood_file_command "$meta_file")"
+probe_seen="$meta_root/probe-args"
+meta_probe="$meta_root/probe \$' file"
+python3() {
+  printf '%s\n' "$@" >"$probe_seen"
+}
+eval "$(perf_flood_probe_command "$meta_probe")"
+[ "$(sed -n '1p' "$probe_seen")" = -I ]
+[ "$(sed -n '2p' "$probe_seen")" = "$meta_probe" ]
+[ "$(sed -n '3p' "$probe_seen")" = pane ]
+rm -rf "$meta_root"
+
+grep -Fq 'THEGN_SKIP_ONBOARDING=1' "$HERE/../flood.sh"
+marker_command="$(perf_quiet_marker_command 0)"
+case "$marker_command" in
+  *TG-RENDER-0-END*)
+    echo 'FAIL: typed marker command contains the rendered reply token' >&2
+    exit 1
+    ;;
+esac
 
 echo "PASS: flood latency and dropped-frame budgets"
 

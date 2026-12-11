@@ -4,9 +4,10 @@
 
 thegn ships a performance toolkit — a runtime self-profiler, a steady-state
 idle harness, micro-benchmarks, a live telemetry overlay, and an in-process
-flame-graph profiler — that is entirely free when disabled. The machine-dependent
-benchmarks are excluded from CI; the render-decision invariants are instead locked
-as pure unit tests that CI does run.
+flame-graph profiler — that is entirely free when disabled. Most machine-dependent
+benchmarks are excluded from CI; the release flood gate is an explicit exception
+on x86_64 Linux and Apple silicon macOS. The render-decision invariants are also
+locked as pure unit tests that CI runs.
 
 ## Requirements
 
