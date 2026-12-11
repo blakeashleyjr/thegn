@@ -104,6 +104,48 @@ ownership evidence before a shared server can be stopped. The separate Codex
 capabilities already present in the harness (session discovery and generic
 resume) do not imply park/wake support.
 
+**Pinned Codex qualification record (2026-12-11).** This is an environment
+record, not a passing mode qualification. The installed binary reports
+`codex-cli 0.174.0`; the host reports Linux `7.3.8` x86_64. The working
+directory was the issue worktree root (`.`).
+The agent command had no TTY (`test -t 0` was false), no pane/session identifier
+was exposed, and `TERM=xterm-ghostty` was inherited. No Codex permission profile
+was pinned or launched; the surrounding lane environment reports unrestricted
+filesystem access and approval policy `never`, which is not evidence of a
+Codex CLI profile. No test thread or turn IDs were created or observed.
+
+- **Codex TUI — unsupported, unrun.** The installed CLI version and host are
+  recorded above. There was no terminal pane, controlled same-cwd pair of
+  threads, permission profile, or exact thread/turn ID. This prevents checking
+  launch binding, idle state, PID reuse, ambiguous transcript matching,
+  input during drain, approvals, independent work, disk restart, a unique next
+  turn, and continued usability of the other thread.
+- **Codex exec — unsupported, unrun separately from TUI.** The installed CLI
+  version and host are recorded above, but no controlled headless invocation,
+  permission profile, exact thread/turn ID, or result receipt was available.
+  This prevents checking exact-thread continuation, interrupted or failed
+  turns, lost result acknowledgement, and no automatic resubmission after
+  restart.
+- **Codex app-server — unsupported, unrun.** No disposable app-server or
+  controlled threads were running, so no terminal status or outstanding
+  requests were captured. No transport reconnect/initialize, exact-thread
+  resume, or last-turn read was attempted because there was no observed thread
+  ID. Input admission, shared-server ownership, same-cwd thread usability,
+  restart recovery, and no-resubmit behavior remain unverified. The pinned
+  protocol record must capture `threadId`, `turnId`, and terminal `status` from
+  `TurnCompletedNotification`, track outstanding request IDs through
+  `ServerRequestResolvedNotification`, then resume and read by `threadId`
+  before admitting input. See the [v0.174.0 resume schema](https://raw.githubusercontent.com/openai/codex/rust-v0.174.0/codex-rs/app-server-protocol/schema/json/v2/ThreadResumeParams.json),
+  [thread-read schema](https://raw.githubusercontent.com/openai/codex/rust-v0.174.0/codex-rs/app-server-protocol/schema/json/v2/ThreadReadParams.json),
+  [turn-completed schema](https://raw.githubusercontent.com/openai/codex/rust-v0.174.0/codex-rs/app-server-protocol/schema/json/v2/TurnCompletedNotification.json),
+  and [request-resolved schema](https://raw.githubusercontent.com/openai/codex/rust-v0.174.0/codex-rs/app-server-protocol/schema/json/v2/ServerRequestResolvedNotification.json).
+
+No mode passed the qualification. In particular, no disk-restart next turn,
+same-cwd second-thread check, shared-server usability check, or local-client
+memory/shared-daemon allocation measurement was available. The source inventory
+below explains implementation gaps; it is not a substitute for these runtime
+results.
+
 Anthropic documents hook continuation and configurable session persistence. OpenAI documents persistent threads, resume and terminal turn notifications. These interfaces establish the native restart baseline. Whole-VM restoration and interactive terminal fidelity require their own tests on pinned versions. [Claude Code hooks](https://code.claude.com/docs/en/hooks) · [Claude CLI reference](https://code.claude.com/docs/en/cli-reference) · [OpenAI Codex app-server](https://learn.chatgpt.com/docs/app-server)
 
 **Park.** Offer a visible sleep state and a session pin. Veto automatic sleep for a focused tab, unsent draft, approval dialog, active model stream, background shell, running tool or subagent, session timer, or uncertain ownership. Close admission before the final check and journal input arriving during the transition. Flush and verify the native session, including consistent sidecar/database state as needed. The encrypted checkpoint records exact native ID, adapter/build, principal, cwd, workspace revision, latest terminal turn and related Job receipts. Retain the current owner or its recoverable state if verification fails. Reopening a laptop tab always respects its current editable worktree. Fetch credentials through the supported local or brokered path on wake. If restored history or login cannot be verified, keep the checkpoint and show what needs attention.
