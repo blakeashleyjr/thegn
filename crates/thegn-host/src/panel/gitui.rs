@@ -1149,7 +1149,7 @@ pub fn context_keys(view: GitView) -> Vec<CtxKey> {
             // After `Z` so the help bar's visible prefix is unchanged.
             k("S", "stash staged", GitMsg::StashStaged),
             k("U", "stash unstaged", GitMsg::StashUnstaged),
-            k("K", "stash keep-index", GitMsg::StashKeepIndex),
+            k("I", "stash keep-index", GitMsg::StashKeepIndex),
             k("?", "keys", GitMsg::Cheatsheet),
         ],
         GitView::Branches => vec![
@@ -1980,6 +1980,29 @@ mod tests {
                 Some(GitMsg::Drill | GitMsg::WidthBlocked(_, _))
             ));
         }
+    }
+
+    #[test]
+    fn keep_index_chord_dispatches_and_shift_k_reaches_the_accordion() {
+        let mut ui = ui_at(GitView::Files, PanelWidth::Half);
+        ui.open = Section::Changes;
+        let model = crate::chrome::FrameModel::default();
+
+        assert_eq!(
+            git_key_chg(&KeyCode::Char('I'), Modifiers::SHIFT, &ui, &model),
+            Some(GitMsg::StashKeepIndex)
+        );
+
+        let shift = Modifiers::SHIFT;
+        assert_eq!(
+            git_key_chg(&KeyCode::Char('K'), shift, &ui, &model),
+            None,
+            "Shift+K must not be claimed by git dispatch"
+        );
+        assert_eq!(
+            crate::panel::accordion_key(&KeyCode::Char('K'), shift, &ui),
+            Some(crate::panel::PanelMsg::PrevSection)
+        );
     }
 
     #[test]
@@ -3594,13 +3617,16 @@ mod tests {
     fn files_keys_offer_partial_stashes_after_redo() {
         let keys = context_keys(GitView::Files);
         let pos = |chord: &str| keys.iter().position(|c| c.chord == chord);
-        let (z, s, u, keep_index, q) =
-            (pos("Z"), pos("S"), pos("U"), pos("K"), pos("?"));
+        let (z, s, u, keep_index, q) = (pos("Z"), pos("S"), pos("U"), pos("I"), pos("?"));
         assert!(z.is_some() && s.is_some() && u.is_some() && keep_index.is_some() && q.is_some());
         assert_eq!(s, z.map(|z| z + 1), "S sits right after Z");
         assert_eq!(u, s.map(|s| s + 1), "U follows S");
-        assert_eq!(keep_index, u.map(|u| u + 1), "K follows U");
-        assert_eq!(q, keep_index.map(|keep_index| keep_index + 1), "? stays last");
+        assert_eq!(keep_index, u.map(|u| u + 1), "I follows U");
+        assert_eq!(
+            q,
+            keep_index.map(|keep_index| keep_index + 1),
+            "? stays last"
+        );
         let s = &keys[s.unwrap_or_default()];
         assert_eq!((s.label, &s.msg), ("stash staged", &GitMsg::StashStaged));
         let u = &keys[u.unwrap_or_default()];

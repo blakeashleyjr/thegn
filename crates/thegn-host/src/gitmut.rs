@@ -1604,10 +1604,7 @@ mod tests {
         };
         match execute(op, &loc, false) {
             GitOpResult::Ok(_) => {
-                assert_eq!(
-                    git_out(&dir, &["diff", "--cached", "--name-only"]),
-                    "a.txt"
-                );
+                assert_eq!(git_out(&dir, &["diff", "--cached", "--name-only"]), "a.txt");
                 assert_eq!(
                     std::fs::read_to_string(dir.join("a.txt")).unwrap(),
                     "staged\n"

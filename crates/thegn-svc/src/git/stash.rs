@@ -373,33 +373,15 @@ mod tests {
         git_in(&repo.dir, &["add", "staged.txt"]);
         std::fs::write(repo.dir.join("unstaged.txt"), "unstaged change\n").unwrap();
         let loc = repo.loc();
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let worktree = repo.dir.clone();
-        let holder = std::thread::spawn(move || {
-            let txn = thegn_core::util::begin_git_mutation(
-                &worktree,
-                std::time::Duration::from_secs(5),
-            )
-            .unwrap();
-            ready_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-            drop(txn);
-        });
-        ready_rx.recv().unwrap();
+        let lock_path = thegn_core::util::git_common_dir(&repo.dir).join("thegn-git.lock");
+        std::fs::create_dir(lock_path).unwrap();
 
         let error = CliGit.stash_keep_index(&loc, "keep index").unwrap_err();
         assert!(error.to_string().contains("mutation lock"), "{error}");
         assert!(CliGit.stash_list(&loc).unwrap().is_empty());
-        assert_eq!(
-            repo.out(&["diff", "--cached", "--name-only"]),
-            "staged.txt"
-        );
+        assert_eq!(repo.out(&["diff", "--cached", "--name-only"]), "staged.txt");
         assert_eq!(read(&repo, "staged.txt"), "staged change\n");
         assert_eq!(read(&repo, "unstaged.txt"), "unstaged change\n");
-
-        release_tx.send(()).unwrap();
-        holder.join().unwrap();
     }
 
     #[test]

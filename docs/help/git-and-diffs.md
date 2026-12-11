@@ -43,9 +43,9 @@ and merge states are allowed.
 Four stash keys sit in changes. `s` stashes everything, untracked files
 included. `S` stashes only the staged changes, which needs git 2.35 or newer;
 an older git refuses with a clear error. `U` stashes only the unstaged and
-untracked changes and leaves the index as it was. `K` stashes staged and
-unstaged changes while leaving the staged changes applied in the index and
-worktree. `S` with nothing staged reports `nothing staged to stash`, and `U`
+untracked changes and leaves the index as it was. `I` stashes staged and
+unstaged tracked changes while leaving the staged changes applied in the index
+and worktree. `S` with nothing staged reports `nothing staged to stash`, and `U`
 with nothing unstaged reports `no unstaged changes to stash`; neither opens
 the message box.
 
