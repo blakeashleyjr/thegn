@@ -411,6 +411,17 @@ class ReleaseRendererTests(unittest.TestCase):
                 self.assertNotRegex(text, r"[0-9a-f]{64}")
                 self.assertNotIn("secret", text.lower())
 
+    def test_release_batteries_entry_binds_metadata_and_preserves_development_flake(self) -> None:
+        release_entry = (ROOT / "nix/batteries-release.nix").read_text(encoding="utf-8")
+        batteries = (ROOT / "nix/batteries.nix").read_text(encoding="utf-8")
+        flake = (ROOT / "flake.nix").read_text(encoding="utf-8")
+        self.assertIn('sha256sum ${verifiedBinary}', release_entry)
+        self.assertIn('test "$actual_digest" = "${metadata.binary_sha256}"', release_entry)
+        self.assertIn('release-metadata.json', release_entry)
+        self.assertIn("THEGN_BATTERIES_RELEASE_METADATA", batteries)
+        self.assertIn("batteries = import ./nix/batteries.nix", flake)
+        self.assertIn("inherit pkgs thegn;", flake)
+
 
 class ReleaseManifestTests(unittest.TestCase):
     make_asset = ReleaseRendererTests.make_asset
@@ -798,6 +809,28 @@ class StagedPayloadTests(unittest.TestCase):
 
     target = "x86_64-unknown-linux-gnu"
 
+    def verified_attestation(self, archive: Path) -> Path:
+        archive_digest = release._sha256(archive)
+        verification = self.temp / "attestation.json"
+        verification.write_text(
+            json.dumps([{
+                "verificationResult": {
+                    "signature": {
+                        "certificate": {
+                            "sourceRepositoryURI": "https://github.com/blakeashleyjr/thegn",
+                            "buildSignerURI": "https://github.com/blakeashleyjr/thegn/.github/workflows/release.yml@refs/tags/" + self.tag,
+                            "sourceRepositoryDigest": "a" * 40,
+                            "runnerEnvironment": "github-hosted",
+                            "runInvocationURI": "https://github.com/blakeashleyjr/thegn/actions/runs/12345/attempts/1",
+                        }
+                    },
+                    "statement": {"subject": [{"digest": {"sha256": archive_digest}}]},
+                }
+            }]),
+            encoding="utf-8",
+        )
+        return verification
+
     def archive_and_trusted(self) -> tuple[Path, str, dict[str, str]]:
         archive, _ = self.make_asset(self.target)
         archive_name, _ = release._asset_names(self.manifest, self.tag, self.target)
@@ -937,6 +970,71 @@ class StagedPayloadTests(unittest.TestCase):
                 parent / "stage",
                 {},
             )
+
+    def test_stage_verified_binary_emits_attested_release_metadata(self) -> None:
+        archive, _, _ = self.archive_and_trusted()
+        verification = self.verified_attestation(archive)
+        parent = self.temp / "verified"
+        parent.mkdir()
+        output = parent / "stage"
+        metadata_path = parent / "release-metadata.json"
+        metadata = release.stage_verified_binary(
+            self.manifest,
+            self.tag,
+            self.assets,
+            self.target,
+            output,
+            metadata_path,
+            verification,
+            repository="blakeashleyjr/thegn",
+            server_url="https://github.com",
+            source_digest="a" * 40,
+            run_id="12345",
+        )
+        self.assertEqual(release._sha256(output / "thegn"), metadata["binary_sha256"])
+        self.assertEqual(metadata, json.loads(metadata_path.read_text(encoding="utf-8")))
+
+    def test_stage_verified_binary_refuses_missing_attestation_before_staging(self) -> None:
+        self.archive_and_trusted()
+        parent = self.temp / "verified"
+        parent.mkdir()
+        with self.assertRaisesRegex(release.ReleaseError, "cannot inspect attestation"):
+            release.stage_verified_binary(
+                self.manifest,
+                self.tag,
+                self.assets,
+                self.target,
+                parent / "stage",
+                parent / "release-metadata.json",
+                parent / "missing-attestation.json",
+                repository="blakeashleyjr/thegn",
+                server_url="https://github.com",
+                source_digest="a" * 40,
+                run_id="12345",
+            )
+        self.assertEqual([], list(parent.iterdir()))
+
+    def test_stage_verified_binary_refuses_tampered_archive(self) -> None:
+        archive, _, _ = self.archive_and_trusted()
+        verification = self.verified_attestation(archive)
+        archive.write_bytes(archive.read_bytes() + b"tampered")
+        parent = self.temp / "verified"
+        parent.mkdir()
+        with self.assertRaisesRegex(release.ReleaseError, "attestation subject digest"):
+            release.stage_verified_binary(
+                self.manifest,
+                self.tag,
+                self.assets,
+                self.target,
+                parent / "stage",
+                parent / "release-metadata.json",
+                verification,
+                repository="blakeashleyjr/thegn",
+                server_url="https://github.com",
+                source_digest="a" * 40,
+                run_id="12345",
+            )
+        self.assertEqual([], list(parent.iterdir()))
 
     def make_payload(self) -> Path:
         payload = self.temp / "payload"
