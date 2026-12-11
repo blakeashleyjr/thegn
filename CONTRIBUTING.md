@@ -332,18 +332,20 @@ Mac when touching anything platform-sensitive; it covers what neither
 
 Native Windows is a build target **under development**, not a supported
 platform, and no Windows binaries ship in public releases. Current repository
-state, from the first opt-in native run on 2026-11-23
-([run 45091904082](https://github.com/blakeashleyjr/thegn/actions/runs/45091904082)):
+state, across two opt-in native runs:
 
 - The MSVC workspace check (`cargo check --workspace --locked`) **passes** on
-  windows-latest. The Linux-side `x86_64-pc-windows-gnu` cross-check still
-  covers cfg/compile regressions ahead of that run.
-- The first recorded run passed the MSVC workspace check, then the
-  `cargo test -p thegn-svc --lib --locked ipc` step failed. The task ledger
-  records the Job-Object tests, release build, artifact upload, and downloaded
-  artifact smoke as skipped; no complete producer-and-consumer run is recorded.
-  See `openspec/changes/add-windows-ci-distribution/tasks.md` for the current
-  gate status.
+  windows-latest. The first run on 2026-11-23
+  ([run 45091904082](https://github.com/blakeashleyjr/thegn/actions/runs/45091904082))
+  failed to compile the `thegn-svc` test target before any IPC assertion ran.
+  The Unix-only test callers were gated in `7bfff6e660`.
+- A later attempt, recorded in `677e917975`, passed the named-pipe and
+  Job-Object tests, then timed out during release
+  linking with the former 40-minute producer budget. The Windows producer now
+  has a 90-minute budget. No complete producer-and-consumer run is recorded;
+  the current attempt must pass the release build, artifact upload, and
+  downloaded-artifact smoke. See
+  `openspec/changes/add-windows-ci-distribution/tasks.md` for the gate status.
 - The workflow retains a candidate `thegn-x86_64-pc-windows-msvc` artifact
   only when its producer job reaches upload. That CI artifact is not a public
   release asset or install channel. No successful downloaded-artifact smoke

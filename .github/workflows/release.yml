@@ -22,8 +22,13 @@
 # target is no longer unproven — though nothing is enforced until someone
 # dispatches it. x86_64-apple-darwin stays out: the pinned nixpkgs dropped it
 # and no Intel Mac is available to prove it. windows-msvc stays out: its
-# opt-in run passed the workspace check but failed in the service IPC test step,
-# before the release build and downloaded-artifact smoke; see
+# First opt-in run 45091904082 failed to compile the service test target before
+# IPC assertions; the Unix-only test callers were gated in 7bfff6e660. A later
+# attempt recorded in 677e917975 passed named-pipe and Job-Object tests
+# but timed out during release linking with the old 40-minute budget. The
+# current producer budget is 90 minutes; the producer-and-consumer gate and
+# interactive Windows validation
+# must both pass before this target enters the release matrix. See
 # openspec/changes/add-windows-ci-distribution.
 #
 # GATEKEEPER. These archives are UNSIGNED. A macOS binary downloaded through a

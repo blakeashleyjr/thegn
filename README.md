@@ -240,7 +240,9 @@ Native Windows builds are under development and are not a supported install
 path. There is no Windows binary in public releases. Contributors and early
 testers can build from source with rustup's `x86_64-pc-windows-msvc` toolchain
 and Visual Studio Build Tools ("Desktop development with C++"), then run
-`cargo install --path crates/thegn-host` inside Windows Terminal. The
+`cargo install --locked --path crates/thegn-host` inside Windows Terminal.
+Windows child processes are scoped by kill-on-close Job Objects, so closing
+the app cleans up its process tree. The
 `windows` CI job is opt-in and retains a candidate artifact named
 `thegn-x86_64-pc-windows-msvc`; it is not a download or install channel, and
 the job is not routine until a complete build, kernel-test, and downloaded
@@ -363,7 +365,7 @@ supported until its clean-host rehearsal is recorded.
 | Linux, standalone installer | host terminal; host Alacritty reused or pinned user-local Alacritty 0.17.0 with `--batteries` | host, or verified FiraCode Nerd Font v3.5.0 user-local with `--batteries` | generated Thegn config; writable user-local Alacritty config with `--batteries` | installed source build                | partial; no clean-host rehearsal; use the ordinary current-terminal path or the Nix batteries path |
 | macOS, Nix batteries        | bundled Alacritty                                                                             | bundled FiraCode Nerd Font                                                | generated user-local copy                                                       | flake-built Thegn                     | composition exists; the macOS clean-host checklist is still open                                   |
 | macOS app launcher          | selected host terminal                                                                        | host                                                                      | generated Thegn config and local `.app` launcher                                | installed source build or PATH binary | partial; use Nix or the source install while signing and full bundle rehearsal remain open         |
-| Windows native              | host Windows Terminal                                                                         | host                                                                      | host                                                                            | source build only                     | under development, unsupported; no release binary; use WSL2 for a supported path                   |
+| Windows native              | host Windows Terminal                                                                         | host                                                                      | host                                                                            | source build only                     | under development, unsupported; no release binary; use WSL2 (Linux binary; maintainer validation pending) |
 
 ### nix-darwin (macOS)
 
@@ -522,8 +524,9 @@ supported install path:
   rustup + Homebrew deps) and offers to install what's missing, then builds.
   Nothing is installed without asking.
 - **Windows (native, no WSL):** use the experimental source path above and
-  contributor build notes in CONTRIBUTING "Windows (native) notes". For a
-  supported Windows-host path, use the Linux build inside WSL2.
+  contributor build notes in CONTRIBUTING "Windows (native) notes". For the
+  suggested Windows-host path, use the supported Linux binary inside WSL2;
+  maintainers have not yet verified WSL2.
 
 Reports from either platform are welcome.
 
