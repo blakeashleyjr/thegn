@@ -2297,9 +2297,11 @@ mod tests {
         // configured paths.
         // 115 → 116: `[panel] plain_terminal` (PlainTerminalPanel) — the local
         // terminal panel default; explicit visibility is persisted per cwd.
+        // 116 → 117 (THE-801-S1): `[env.<name>.provider]` native pane credential
+        // categories — trusted, per-provider-account grants for the native pane.
         assert_eq!(
             defs.len(),
-            116,
+            117,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );

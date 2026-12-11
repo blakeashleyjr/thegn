@@ -11,11 +11,34 @@ reported by doctor and isolation-floor reporting as
 `provider-managed (unverified)`, never as a passed isolation floor. Adding that
 status to the visible pane label is tracked separately in this change's tasks.
 
+Native pane credential categories SHALL be denied by default. A trusted
+`[env.<name>.provider]` config MAY grant `passthrough`, `nix-config`, and
+`uploaded-account` separately, scoped to the exact provider id, its
+`api_key_env` account reference, and the native pane purpose. An untrusted repo
+overlay SHALL NOT add or widen those grants. Removing a grant SHALL revoke the
+corresponding category on the next pane resolution.
+
 #### Scenario: Native pane requests offline networking
 
 - **WHEN** a provider-native pane resolves `network = "none"`
 - **THEN** the pane refuses before opening provider exec or forwarding
   credentials
+
+#### Scenario: Native pane has no credential grant
+
+- **WHEN** native pane resolution has no matching trusted provider-account grant
+- **THEN** it sends no passthrough credentials, token-derived `NIX_CONFIG`, or
+  uploaded-account export
+
+#### Scenario: Native pane grant names another provider account
+
+- **WHEN** a trusted grant names a different `api_key_env` account reference
+- **THEN** it sends none of the grant's credential categories
+
+#### Scenario: Native pane grant is revoked
+
+- **WHEN** the matching grant is removed from trusted provider config
+- **THEN** the next resolution sends none of the previously granted categories
 
 #### Scenario: Native pane requests hostname filtering
 

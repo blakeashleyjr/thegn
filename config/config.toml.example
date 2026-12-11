@@ -4052,6 +4052,14 @@ open_on_detect = false # auto-open the browser (via `browser` above) when a new 
 # #                          #   host dir (a dedicated account) instead of the
 # #                          #   live host login. Your own config only; a repo
 # #                          #   overlay cannot set it. Unset = the host login.
+# # Native pane credentials are denied unless explicitly granted in trusted
+# # provider config. The account is the api_key_env reference, never its value.
+# [[env.sprites.provider.native_pane_credential_grants]]
+# provider = "sprites"
+# account = "SPRITES_TOKEN"
+# categories = ["passthrough", "nix-config", "uploaded-account"]
+# # Categories may be granted independently. Repo overlays cannot grant these;
+# # removing the entry revokes them.
 # # A provider table needs placement = "provider" on its env, or it runs locally.
 # # workdir = "/workspace"   # data = "sync" pushes/pulls the worktree here
 # # auto_provision = false   # create the sprite on first open if missing (8-E

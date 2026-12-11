@@ -29,6 +29,33 @@ config_enum! {
 }
 
 config_enum! {
+    /// Credential category that a trusted provider config may grant to a
+    /// native provider pane. Grants are scoped to a provider id and
+    /// `api_key_env` account reference, and apply only to the native pane.
+    pub enum NativePaneCredentialCategory: "native pane credential category" {
+        None = "none",
+        Passthrough = "passthrough",
+        NixConfig = "nix-config",
+        UploadedAccount = "uploaded-account",
+    } default = None;
+}
+
+/// One trusted grant for a native pane. `account` is the configured provider
+/// API-token environment variable name, never its value. The explicit provider
+/// and account pair prevents a grant from following a changed provider config;
+/// the field name supplies the native-pane purpose scope.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct NativePaneCredentialGrant {
+    /// Exact provider id receiving the grant (for example, `sprites`).
+    pub provider: String,
+    /// Exact `api_key_env` name of the provider account receiving the grant.
+    pub account: String,
+    /// Named credential categories allowed for this provider account.
+    pub categories: Vec<NativePaneCredentialCategory>,
+}
+
+config_enum! {
     /// Vercel only; default `deny`. What network egress a sandbox gets:
     /// `deny` blocks everything, `registries` adds a built-in allow-list of
     /// package registries and git hosts, `allow-all` leaves egress open.
@@ -245,6 +272,12 @@ pub struct EnvProviderConfig {
     pub api_base: String,
     /// Env var holding the provider API token.
     pub api_key_env: String,
+    /// Explicit, trusted grants for credential categories sent to this
+    /// provider's native interactive pane. Each grant names the provider and
+    /// its account by the `api_key_env` variable reference. Empty (the
+    /// default) withholds credentials. Repo overlays cannot set this field.
+    #[serde(default)]
+    pub native_pane_credential_grants: Vec<NativePaneCredentialGrant>,
     /// How the interactive pane attaches: native API exec (PTY-over-WebSocket,
     /// no vendor CLI) vs the `interactive_command` CLI bridge. `auto` (default)
     /// prefers native when the provider supports it.
@@ -406,6 +439,7 @@ impl EnvProviderConfig {
             && self.down_command.is_empty()
             && self.api_base.is_empty()
             && self.api_key_env.is_empty()
+            && self.native_pane_credential_grants.is_empty()
             && self.exec == ProviderExecMode::Auto
             && self.connect == ProviderConnect::Exec
             && self.transport == RemoteTransport::Mosh

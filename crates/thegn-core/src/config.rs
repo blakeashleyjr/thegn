@@ -4126,8 +4126,9 @@ impl Config {
 
 pub use crate::config_env_tables::{
     EnvBuilderConfig, EnvK8sConfig, EnvProviderConfig, EnvProviderKind, EnvSshConfig,
-    MetricsConfig, MetricsTarget, MetricsTargetKind, ModelCredentials, NixInstaller,
-    ProviderConnect, ProviderExecMode, SandboxEgress, provider_scale_to_zero,
+    MetricsConfig, MetricsTarget, MetricsTargetKind, ModelCredentials,
+    NativePaneCredentialCategory, NativePaneCredentialGrant, NixInstaller, ProviderConnect,
+    ProviderExecMode, SandboxEgress, provider_scale_to_zero,
     provider_self_suspends, ssh_reached_provider_kind, vps_provider_kind,
 };
 
