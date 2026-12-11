@@ -2149,16 +2149,21 @@ pub(crate) fn apply_pr_view_delivery(view: Option<&mut PrView>, data: PrViewData
 }
 
 /// Fetch the worktree's branch-point diff (the `thegn diff` range, incl.
-/// uncommitted work) off the loop and deliver it over `tx`. Single-flight via
-/// `generation`; a failed read delivers an unavailable notice rather than
-/// guessing at a diff range.
+/// uncommitted work), or compare it with an explicitly selected branch tip,
+/// off the loop and deliver it over `tx`. Single-flight via `generation`; a
+/// failed read delivers an unavailable notice rather than guessing at a range.
 pub(crate) fn spawn_diff_view_fetch(
     session: Session,
     generation: u64,
     tx: &UnboundedSender<DiffViewData>,
     waker: &TerminalWaker,
     structural: Option<(String, crate::structural_diff::CaptureOpts)>,
-    compare_ref: Option<String>,
+    compare_tip: Option<String>,
+    structural_request: Option<(
+        thegn_core::config::Config,
+        thegn_core::config::StructuralDiff,
+        crate::structural_diff::CaptureOpts,
+    )>,
 ) {
     let tx = tx.clone();
     let waker = waker.clone();
@@ -2177,8 +2182,8 @@ pub(crate) fn spawn_diff_view_fetch(
                 let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
             }
         };
-        let target = match compare_ref {
-            Some(refname) => crate::cmd::diff::resolve_comparison_ref(&loc, &refname),
+        let target = match compare_tip {
+            Some(tip) => Ok(tip),
             None => crate::cmd::diff::default_branch_checked(&loc).and_then(|base| {
                 crate::cmd::diff::resolve_target(&loc, &base).map_err(|error| error.to_string())
             }),
@@ -2190,7 +2195,12 @@ pub(crate) fn spawn_diff_view_fetch(
                 return;
             }
         };
-        let raw = match loc.git_text(&["diff", "--no-color", &target]) {
+        let structural = structural.or_else(|| {
+            structural_request.and_then(|(cfg, mode, opts)| {
+                crate::structural_diff::choose(&cfg, mode).map(|difft| (difft, opts))
+            })
+        });
+        let raw = match crate::cmd::diff::fetch_worktree_comparison(&loc, &target) {
             Ok(raw) => raw,
             Err(error) => {
                 send_unavailable(format!("git diff failed: {error}"));
@@ -2249,7 +2259,7 @@ pub(crate) fn open_diff_view(
         (difft, opts)
     });
     let want_structural = structural.is_some();
-    spawn_diff_view_fetch(session.clone(), *gen_ctr, tx, waker, structural, None);
+    spawn_diff_view_fetch(session.clone(), *gen_ctr, tx, waker, structural, None, None);
     let mut view = DiffView::with_structural(title, *gen_ctr, want_structural);
     let review = model
         .panel
@@ -2264,6 +2274,7 @@ pub(crate) fn open_diff_view(
 pub(crate) fn open_diff_view_against_ref(
     cfg: &thegn_core::config::Config,
     branch: String,
+    tip: String,
     session: &Session,
     gen_ctr: &mut u64,
     tx: &UnboundedSender<DiffViewData>,
@@ -2274,24 +2285,21 @@ pub(crate) fn open_diff_view_against_ref(
     let mode = session.repo_root().map_or(cfg.git.structural_diff, |root| {
         cfg.repo_git(root).structural_diff
     });
-    let structural = crate::structural_diff::choose(cfg, mode).map(|difft| {
-        let light_bg = thegn_core::theme::relative_luminance(&cfg.palette().bg0) > 0.5;
-        let opts = crate::structural_diff::CaptureOpts {
-            light_bg,
-            ..crate::structural_diff::CaptureOpts::default()
-        };
-        (difft, opts)
-    });
-    let want_structural = structural.is_some();
+    let light_bg = thegn_core::theme::relative_luminance(&cfg.palette().bg0) > 0.5;
+    let opts = crate::structural_diff::CaptureOpts {
+        light_bg,
+        ..crate::structural_diff::CaptureOpts::default()
+    };
     spawn_diff_view_fetch(
         session.clone(),
         *gen_ctr,
         tx,
         waker,
-        structural,
-        Some(branch),
+        None,
+        Some(tip),
+        Some((cfg.clone(), mode, opts)),
     );
-    DiffView::with_structural(title, *gen_ctr, want_structural)
+    DiffView::with_structural(title, *gen_ctr, mode != thegn_core::config::StructuralDiff::Off)
 }
 
 /// Check that a cached deep review belongs to the panel's current PR identity.
