@@ -334,9 +334,21 @@ pub const MACHINE0_PENDING_DIR: &str = "machine0-pending.d";
 
 /// Create (owner-only, no-follow) and open the machine0 pending-create directory.
 pub fn ensure_machine0_pending_dir_at(d: &Path) -> Result<thegn_core::fsperm::PrivateDir> {
-    let _root = open_root(d, true)?;
-    thegn_core::fsperm::ensure_private_dir_beneath(d, Path::new(MACHINE0_PENDING_DIR))
-        .context("vps registry: machine0 pending directory is not an owned private directory")
+    let root = open_root(d, true)?.ok_or_else(|| {
+        anyhow::anyhow!("vps registry: registry root was not opened after creation")
+    })?;
+    let pending =
+        thegn_core::fsperm::ensure_private_dir_beneath(d, Path::new(MACHINE0_PENDING_DIR))
+            .context(
+                "vps registry: machine0 pending directory is not an owned private directory",
+            )?;
+    // Persist the newly created child directory entry before its records can
+    // authorize a provider request. Sync both levels for a freshly-created root.
+    root.sync().context("vps registry: sync registry root")?;
+    pending
+        .sync()
+        .context("vps registry: sync machine0 pending directory")?;
+    Ok(pending)
 }
 
 /// Open the machine0 pending-create directory if it exists.

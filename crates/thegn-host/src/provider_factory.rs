@@ -258,11 +258,13 @@ pub(crate) fn provider_for_inventory(
             ))
         }
         K::Machine0 => {
+            let account_identity = provider_identity_account(pc, "machine0")?;
             let (_, api_key) = machine0_token(pc)?;
             Ok(Provider::Machine0(
                 thegn_svc::machine0::Machine0Provider::new(thegn_svc::machine0::Machine0Spec {
                     endpoint: pc.api_base.clone(),
                     api_key,
+                    account_identity,
                     name: String::new(),
                     image: pc.template.clone(),
                     size: pc.size.clone(),
@@ -549,6 +551,15 @@ fn machine0_provider_for_with_key(
     name: &str,
     managed_key: Option<(std::path::PathBuf, String)>,
 ) -> Option<thegn_svc::machine0::Machine0Provider> {
+    let account_identity = match provider_identity_account(pc, "machine0") {
+        Ok(account_identity) => account_identity,
+        Err(error) => {
+            thegn_core::msg::warn(&format!(
+                "machine0: account identity unavailable ({error:#}); cannot drive machine0"
+            ));
+            return None;
+        }
+    };
     let api_key = match machine0_token(pc) {
         Ok((_, api_key)) => api_key,
         Err(why) => {
@@ -572,6 +583,7 @@ fn machine0_provider_for_with_key(
         thegn_svc::machine0::Machine0Spec {
             endpoint: pc.api_base.clone(),
             api_key,
+            account_identity,
             name: name.to_string(),
             image: pc.template.clone(),
             size: pc.size.clone(),
