@@ -7,7 +7,9 @@
 //!   * identity / login / auth marker — `account::PROVIDERS`;
 //!   * the headless launch form — `agent_task::headless_command`'s `match`;
 //!   * bare-provider resolution — `daemon/agent_open::bare_provider`;
-//!   * usage parsing — `usage::parse_claude_usage` / `parse_codex_rollup` / …;
+//!   * legacy usage fixture parsers — `usage::parse_claude_usage` /
+//!     `parse_codex_rollup` / … (the tracker now gathers documented local
+//!     status-line and app-server sources at the service edge);
 //!   * the session-store layout — the `thegn-svc` usage walkers;
 //!   * the sandbox login-carry allowlist.
 //!

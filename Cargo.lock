@@ -7647,6 +7647,7 @@ name = "thegn-core"
 version = "0.1.0-alpha.159"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "chrono-tz",
  "clap",

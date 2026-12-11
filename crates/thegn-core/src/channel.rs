@@ -126,12 +126,14 @@ pub enum Feature {
     PrivateCopy,
     /// In-pane escalation requests. Added by WS00-P1-01; gating owned by WS11.
     Escalation,
+    /// Agent-only cloud workers; experimental until the first provider graduates.
+    CloudWorkers,
 }
 
 impl Feature {
     /// Every gated feature, for exhaustive iteration (e.g. the `doctor` table
     /// and the config clamp). Order is stable and display-friendly.
-    pub const ALL: [Feature; 16] = [
+    pub const ALL: [Feature; 17] = [
         Feature::Remote,
         Feature::Providers,
         Feature::Observe,
@@ -148,6 +150,7 @@ impl Feature {
         Feature::AgentPresets,
         Feature::PrivateCopy,
         Feature::Escalation,
+        Feature::CloudWorkers,
     ];
 
     /// The sandbox + remote programme features added together by WS00-P1-01.
@@ -185,6 +188,7 @@ impl Feature {
             Feature::AgentPresets => "agent_presets",
             Feature::PrivateCopy => "private_copy",
             Feature::Escalation => "escalation",
+            Feature::CloudWorkers => "cloud_workers",
         }
     }
 
@@ -195,8 +199,9 @@ impl Feature {
             // Remote offload graduated (THE-2633): Sprites/Vercel envs and
             // placement ship on stable.
             Feature::Remote | Feature::Providers | Feature::Placement => Stability::Stable,
+            // Observe stays dev-only until its dashboards are redesigned.
             // The confirmed experimental set for the pre-alpha.
-            Feature::Lead => Stability::Experimental,
+            Feature::Observe | Feature::Lead => Stability::Experimental,
             // The sandbox + remote programme (WS00-P1-01): experimental until each
             // owner item graduates its feature.
             Feature::SandboxBackends
@@ -208,9 +213,10 @@ impl Feature {
             | Feature::AgentPresets
             | Feature::PrivateCopy
             | Feature::Escalation => Stability::Experimental,
+            Feature::CloudWorkers => Stability::Experimental,
             // Voice graduated (2026-11-25): shippable on stable, still opt-in
             // via `[voice] enabled = true` and a model pull.
-            Feature::Observe | Feature::PluginApps | Feature::Voice => Stability::Stable,
+            Feature::PluginApps | Feature::Voice => Stability::Stable,
         }
     }
 
@@ -268,11 +274,18 @@ mod tests {
     }
 
     #[test]
+    fn observe_is_dev_only_until_redesigned() {
+        assert_eq!(Feature::Observe.stability(), Stability::Experimental);
+        assert!(!Feature::Observe.allowed_in(Channel::Stable));
+        assert!(Feature::Observe.allowed_in(Channel::Dev));
+    }
+
+    #[test]
     fn all_is_exhaustive_and_ids_unique() {
         // ALL must cover every variant so the clamp/doctor never miss one.
         // (Compile-time exhaustiveness is enforced by `stability`'s match; this
         // guards ALL against drift.)
-        assert_eq!(Feature::ALL.len(), 16);
+        assert_eq!(Feature::ALL.len(), 17);
         assert_eq!(Feature::Lead.id(), "lead");
         assert_eq!(Feature::Lead.stability(), Stability::Experimental);
         let mut ids: Vec<&str> = Feature::ALL.iter().map(|f| f.id()).collect();
@@ -347,6 +360,9 @@ mod tests {
                 "lead",
             ]
         );
-        assert_eq!(&Feature::ALL[7..], &Feature::PROGRAMME[..]);
+        assert_eq!(&Feature::ALL[7..16], &Feature::PROGRAMME[..]);
+        assert_eq!(Feature::ALL[16], Feature::CloudWorkers);
+        assert_eq!(Feature::CloudWorkers.stability(), Stability::Experimental);
+        assert!(!Feature::CloudWorkers.allowed_in(Channel::Stable));
     }
 }

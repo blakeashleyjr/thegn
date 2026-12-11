@@ -134,5 +134,3 @@ job run` on them), SSH/mosh remote workspaces, host placement and the
   (14.2+); the Linux glibc 2.28 tarball and musl build omit them and report
   "not built into this binary". The model (about 141 MiB) downloads on first
   setup; see [[voice]].
-- **Observe and plugin app tabs are stable.** Use the stable channel for these
-  features; see [[release-channels]].

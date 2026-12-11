@@ -88,11 +88,54 @@ pub fn build_registry(cfg: &thegn_core::config::Config) -> (HelpRegistry, Vec<Va
         .map(|s| super::gen_pages::expand_keys_directives(s))
         .collect();
     sources.push(super::gen_pages::keybindings_page(cfg));
-    sources.push(thegn_core::help::config_ref::page(EXAMPLE_CONFIG));
+    let config_example = if crate::channel_state::current() == thegn_core::channel::Channel::Stable {
+        stable_config_example()
+    } else {
+        EXAMPLE_CONFIG.to_string()
+    };
+    sources.push(thegn_core::help::config_ref::page(&config_example));
     let refs: Vec<&str> = sources.iter().map(String::as_str).collect();
     let vocab = super::context::vocabulary();
     let vocab_refs: Vec<&str> = vocab.iter().map(String::as_str).collect();
     HelpRegistry::build(&refs, &vocab_refs)
+}
+
+/// Remove Observe-only instructions from the stable generated config reference.
+/// The shipped example remains complete so dev users retain the full reference.
+fn stable_config_example() -> String {
+    let mut out = String::new();
+    let mut skipping_observe_section = false;
+    for line in EXAMPLE_CONFIG.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            let is_observe_table = trimmed == "[observe]" || trimmed.starts_with("[observe.");
+            if skipping_observe_section && !is_observe_table {
+                skipping_observe_section = false;
+            }
+        }
+        // The config-reference generator treats the comments directly above a
+        // table header as that section's prose. Drop the Observe preamble as
+        // well as its table bodies, including nested tables.
+        if trimmed.starts_with("# Dev-channel only: the embedded \"Observe\"") {
+            skipping_observe_section = true;
+        }
+        if skipping_observe_section {
+            continue;
+        }
+        if trimmed.starts_with("default_tab = \"work\"") {
+            out.push_str(
+                "default_tab = \"work\" # initial tab (THEGN_APPS_DEFAULT_TAB): \"work\" or \"plugin:<plugin>:<contribution>\"\n",
+            );
+            continue;
+        }
+        if trimmed == "tab_order = [\"work\", \"observe\"]" {
+            out.push_str("tab_order = [\"work\"]\n");
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 
 /// `build_registry` with errors logged (debug builds of pages are caught in
@@ -322,6 +365,17 @@ mod tests {
                 "config reference lost the [{table}] section"
             );
         }
+    }
+
+    #[test]
+    fn stable_config_reference_hides_observe_but_dev_reference_keeps_it() {
+        let stable = stable_config_example();
+        let stable_page = thegn_core::help::config_ref::page(&stable);
+        assert!(!stable_page.to_lowercase().contains("observe"));
+
+        let dev_page = thegn_core::help::config_ref::page(EXAMPLE_CONFIG);
+        assert!(dev_page.contains("[observe]"));
+        assert!(dev_page.contains("Alt+2"));
     }
 
     #[test]

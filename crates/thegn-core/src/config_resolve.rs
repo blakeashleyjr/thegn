@@ -1184,7 +1184,8 @@ impl Config {
                     self.env.retain(|_, env| {
                         let names_provider = env.placement
                             == crate::config::PlacementMode::Provider
-                            || !env.provider.provider.trim().is_empty();
+                            || (env.placement != crate::config::PlacementMode::AgentOnly
+                                && !env.provider.provider.trim().is_empty());
                         !names_provider
                             || crate::config::EnvProviderKind::of(&env.provider.provider)
                                 .stable_channel()
@@ -1249,6 +1250,13 @@ impl Config {
                 Feature::PrivateCopy => false,
                 // filled by WS11-P5-06
                 Feature::Escalation => false,
+                // Worker routing defaults do not start provider work on their own.
+                Feature::CloudWorkers => {
+                    let env_count = self.env.len();
+                    self.env
+                        .retain(|_, env| env.placement != crate::config::PlacementMode::AgentOnly);
+                    self.env.len() != env_count
+                }
             };
             if changed {
                 clamped.push(feat);
@@ -1338,7 +1346,9 @@ fn managed_placement_defaults_none(
     !env_set_backend
         && matches!(
             placement,
-            crate::placement::Placement::Provider(_) | crate::placement::Placement::K8s(_)
+            crate::placement::Placement::Provider(_)
+                | crate::placement::Placement::K8s(_)
+                | crate::placement::Placement::AgentOnly { .. }
         )
 }
 
@@ -2019,7 +2029,7 @@ pub fn resolve_environment(
             let env_set_backend = envc.sandbox.backend.is_some();
             envc.sandbox.clone().apply(&mut sb);
             let mut placement =
-                crate::envbuild::build_env_placement(envc, &sb, loc, worktree, repo_root);
+                crate::envbuild::build_env_placement(&name, envc, &sb, loc, worktree, repo_root);
             if managed_placement_defaults_none(&placement, env_set_backend) {
                 sb.backend = crate::config::SandboxBackend::None;
             }
@@ -3940,13 +3950,12 @@ mod tests {
     fn existing_channel_config_fixture_parses_and_keeps_its_channel_boundaries() {
         use crate::channel::{Channel, Feature};
 
-        // This fixture predates the nine programme gates. Keep it source-backed
-        // so parser and clamp compatibility are exercised against a real TOML
-        // shape already in use, not a newly invented config schema.
+        // Keep this source-backed so parser and clamp behavior are exercised
+        // against a real TOML shape already in use, not a newly invented schema.
         let source = include_str!("../tests/fixtures/release-channel-compat.toml");
         let mut stable: Config = toml::from_str(source).expect("legacy channel config parses");
         let clamped = stable.clamp_to_channel(Channel::Stable);
-        assert!(clamped.is_empty(), "{clamped:?}");
+        assert_eq!(clamped, [Feature::Observe]);
         assert!(Feature::Placement.allowed_in(Channel::Stable));
         assert!(stable.voice.enabled, "Voice is stable and keeps its opt-in");
         assert!(
@@ -3954,7 +3963,7 @@ mod tests {
                 .iter()
                 .all(|feature| !clamped.contains(feature))
         );
-        assert!(stable.observe.enabled, "Observe remains stable");
+        assert!(!stable.observe.enabled, "Observe is clamped off on stable");
         assert_eq!(stable.apps.default_tab, "plugin:legacy");
         assert!(stable.placement.enabled, "Placement is stable");
 

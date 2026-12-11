@@ -3672,6 +3672,7 @@ fn clamp_to_channel_neutralises_experimental_in_stable() {
     cfg.sandbox.remote.host = "box.example".into();
     cfg.host.insert("gpu".into(), Default::default());
     cfg.voice.enabled = true;
+    cfg.observe.enabled = true;
     cfg.lead = Some(crate::config_lead::LeadConfig::default());
 
     let clamped = cfg.clamp_to_channel(Channel::Stable);
@@ -3688,11 +3689,12 @@ fn clamp_to_channel_neutralises_experimental_in_stable() {
     // Voice graduated to stable, so its opt-in survives the clamp.
     assert!(cfg.voice.enabled);
     assert!(!clamped.contains(&Feature::Voice));
+    assert!(!cfg.observe.enabled);
+    assert!(clamped.contains(&Feature::Observe));
     assert!(cfg.lead.is_none());
     assert!(clamped.contains(&Feature::Lead));
-    // Only the still-experimental Lead reports as clamped.
-    assert_eq!(clamped, [Feature::Lead]);
-    assert!(!clamped.contains(&Feature::Observe));
+    // The still-experimental Observe and Lead report as clamped.
+    assert_eq!(clamped, [Feature::Observe, Feature::Lead]);
     assert!(!clamped.contains(&Feature::PluginApps));
 
     let mut graduated = Config::default();
@@ -3702,13 +3704,18 @@ fn clamp_to_channel_neutralises_experimental_in_stable() {
         .apps
         .tab_order
         .push("plugin:todoist:workspace".into());
-    assert!(graduated.clamp_to_channel(Channel::Stable).is_empty());
-    assert!(graduated.observe.enabled);
+    assert_eq!(graduated.clamp_to_channel(Channel::Stable), [Feature::Observe]);
+    assert!(!graduated.observe.enabled);
     assert_eq!(graduated.apps.default_tab, "plugin:todoist:workspace");
     assert_eq!(
         graduated.apps.tab_order,
         ["work", "plugin:todoist:workspace"]
     );
+
+    let mut dev = Config::default();
+    dev.observe.enabled = true;
+    assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
+    assert!(dev.observe.enabled);
 }
 
 #[test]
@@ -3886,6 +3893,58 @@ fn clamp_to_channel_drops_k8s_and_provider_envs_in_stable() {
     assert_eq!(dev.env.len(), 5);
 }
 
+#[test]
+fn cloud_workers_clamp_agent_only_envs_on_stable_and_keep_them_in_dev() {
+    use crate::channel::{Channel, Feature};
+    use crate::config::{EnvConfig, PlacementMode};
+
+    let mut stable = Config {
+        env: BTreeMap::from([(
+            "cloud-dev".into(),
+            EnvConfig {
+                placement: PlacementMode::AgentOnly,
+                provider: EnvProviderConfig {
+                    provider: "claude-cloud".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+    let clamped = stable.clamp_to_channel(Channel::Stable);
+    assert!(clamped.contains(&Feature::CloudWorkers), "{clamped:?}");
+    assert!(!stable.env.contains_key("cloud-dev"));
+
+    let mut dev = Config {
+        env: BTreeMap::from([(
+            "cloud-dev".into(),
+            EnvConfig {
+                placement: PlacementMode::AgentOnly,
+                provider: EnvProviderConfig {
+                    provider: "claude-cloud".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+    assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
+    assert!(dev.env.contains_key("cloud-dev"));
+}
+
+#[test]
+fn agent_only_env_requires_provider_identity() {
+    let diagnostics =
+        crate::config_validate::validate_diagnostics("[env.cloud]\nplacement = \"agent-only\"\n");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| { diagnostic.message.contains("env.cloud.provider.provider") })
+    );
+}
+
 fn k8s_only_config() -> Config {
     use crate::config::{EnvConfig, PlacementMode};
     Config {
@@ -3944,6 +4003,7 @@ fn placement_channel_clamp() {
             .expect("provider env survives stable clamp");
         assert_eq!(env.provider.provider, expected_provider);
         let placement = crate::envbuild::build_env_placement(
+            name,
             env,
             &stable.sandbox,
             &loc,
@@ -3970,6 +4030,7 @@ fn placement_channel_clamp() {
         let env = dev.env.get(name).expect("provider env survives dev clamp");
         assert_eq!(env.provider.provider, expected_provider);
         let placement = crate::envbuild::build_env_placement(
+            name,
             env,
             &dev.sandbox,
             &loc,

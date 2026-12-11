@@ -4,7 +4,7 @@
 
 ### Requirement: Single versioned SQLite store
 
-The state database SHALL maintain itself. A UI process (never the daemon) SHALL run a maintenance pass at most every 10 minutes, the first at least 120 seconds after the first frame, off the event loop. At most one process SHALL maintain at a time, enforced by `locks/db-maintain.lock`. A pass SHALL run bounded retention, then the state-file sweep, then one step: convert a legacy database of at most 256 MiB live with a full `VACUUM` (after checking free space, at most 3 attempts per process); toast once for a larger legacy database; or free pages incrementally (2,048 per step, at most 16 steps, stopping when a step exceeds 250 ms) when at least `max(8 MiB, 10% of the file)` is free. A pass that freed pages SHALL truncate the write-ahead log.
+The state database SHALL maintain itself. A UI process (never the daemon) SHALL run a maintenance pass at most every 10 minutes, the first at least 120 seconds after the first frame, off the event loop. At most one process SHALL maintain at a time, enforced by `locks/db-maintain.lock`. A pass SHALL sweep state files, apply bounded database row retention, then take one step: convert a legacy database of at most 256 MiB live with a full `VACUUM` (after checking free space, at most 3 attempts per process); toast once for a larger legacy database; or free pages incrementally (2,048 per step, at most 16 steps, stopping when a step exceeds 250 ms) when at least `max(8 MiB, 10% of the file)` is free. A pass that freed pages SHALL truncate the write-ahead log.
 
 #### Scenario: Legacy database converts
 
@@ -25,9 +25,9 @@ The state database SHALL maintain itself. A UI process (never the daemon) SHALL 
 
 ### Requirement: State-file retention
 
-Each maintenance pass SHALL bound the files kept in state directories, including `pty-shutdown/` (at most 500 entries after two passes), and every retention rule SHALL be bounded per pass and run only inside the maintenance pass.
+Each maintenance pass SHALL bound the files kept in state directories, including `pty-shutdown/`, and every retention rule SHALL be bounded per pass and run only inside the maintenance pass. The PTY note count target SHALL be 500 for a complete directory listing; a shared budget SHALL limit all state-file deletions to 256 per pass. A truncated listing SHALL still apply the age rule to its scanned subset but SHALL NOT apply the count target. The sweep SHALL consider at most 4,096 directory entries per store and MAY inspect one additional entry to detect truncation.
 
 #### Scenario: Excess shutdown captures
 
-- **WHEN** `pty-shutdown/` holds more than 500 entries
-- **THEN** within two passes the oldest are removed down to 500
+- **WHEN** `pty-shutdown/` holds 1,024 fresh notes and each pass has a complete listing
+- **THEN** the shared deletion budget leaves 768 after one pass and 512 after two, with later passes working toward the 500-note target

@@ -1045,6 +1045,13 @@
       ]
     },
     {
+      "issue": "THE-2575",
+      "project": "Thegn hosted execution — pools and recovery",
+      "changes": [
+        "add-job-contract-v0"
+      ]
+    },
+    {
       "issue": "THE-2583",
       "project": "Sandbox & Remote 05: macOS",
       "changes": [
@@ -1357,6 +1364,13 @@
       ]
     },
     {
+      "issue": "THE-2942",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "mcp-state-output-scope"
+      ]
+    },
+    {
       "issue": "THE-2963",
       "project": "Agent & Workflow Platform",
       "changes": [
@@ -1515,6 +1529,13 @@
       "project": "Workspace Product & Observability",
       "changes": [
         "the-3072-tab-strip-overflow"
+      ]
+    },
+    {
+      "issue": "THE-2874",
+      "project": "Thegn hosted execution — pools and recovery",
+      "changes": [
+        "add-cloud-workers"
       ]
     }
   ]

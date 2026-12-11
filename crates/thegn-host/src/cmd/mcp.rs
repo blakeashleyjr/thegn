@@ -343,11 +343,14 @@ fn serve(
         cfg.mcp.terminal_search,
     );
     let allowed = without_local_orchestration(allowed_caps, token_addressed);
+    let worktree_scope = Some(super::resolve_worktree(None).to_string_lossy().into_owned());
+    let fetch_worktree = worktree_scope.clone().unwrap_or_default();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let fetch = |cap: &str, args: &serde_json::Value| -> Result<serde_json::Value, String> {
-        rt.block_on(fetch_state(cfg, cap, args))
+    let fetch = |cap: &str, args: &serde_json::Value| {
+        rt.block_on(fetch_state(cfg, cap, args, &fetch_worktree))
+            .map_err(state_fetch_jsonrpc_error)
     };
 
     let router = DocsRouter::new(
@@ -359,7 +362,9 @@ fn serve(
         explain,
     )
     .with_state(
-        StateRouter::new(allowed, fetch).with_caller(thegn_core::mcp::caller::caller_from_env()),
+        StateRouter::new_with_error_codes(allowed, fetch)
+            .with_caller(thegn_core::mcp::caller::caller_from_env())
+            .with_worktree_scope(worktree_scope),
     );
 
     let stdin = io::stdin();
@@ -796,6 +801,7 @@ async fn fetch_state(
     cfg: &Config,
     cap: &str,
     args: &serde_json::Value,
+    serving_worktree: &str,
 ) -> Result<serde_json::Value, String> {
     use serde_json::json;
     // Semantic read tools answer from the state DB + git listing directly — no
@@ -888,20 +894,19 @@ async fn fetch_state(
         "sessions.list" => {
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let sessions = c.sessions().await.map_err(|e| e.to_string())?;
-            Ok(json!({ "sessions": sessions }))
+            Ok(json!({ "sessions": sessions_for_worktree(sessions, serving_worktree) }))
         }
         "sessions.search" => {
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let query = str_arg(args, "query").ok_or("missing `query`")?;
-            let scope = str_arg(args, "scope").unwrap_or("workspace");
-            let worktree = (scope == "worktree")
-                .then(|| super::resolve_worktree(None).to_string_lossy().into_owned());
+            let scope = "worktree";
+            let worktree = (scope == "worktree").then_some(serving_worktree);
             let regex = args
                 .get("regex")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
             let reply = c
-                .search_sessions(query, scope, worktree.as_deref(), regex)
+                .search_sessions(query, scope, worktree, regex)
                 .await
                 .map_err(|error| error.to_string())?;
             serde_json::to_value(reply).map_err(|error| error.to_string())
@@ -923,7 +928,7 @@ async fn fetch_state(
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let worktree = str_arg(args, "worktree")
                 .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| super::resolve_worktree(None));
+                .unwrap_or_else(|| std::path::PathBuf::from(serving_worktree));
             let mut params = serde_json::Map::new();
             params.insert(
                 "worktree".into(),
@@ -942,11 +947,7 @@ async fn fetch_state(
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let mut params = args.as_object().cloned().unwrap_or_default();
             if cap == "merge.add" && !params.contains_key("worktree") {
-                let worktree = super::resolve_worktree(None);
-                params.insert(
-                    "worktree".into(),
-                    json!(worktree.to_string_lossy().to_string()),
-                );
+                params.insert("worktree".into(), json!(serving_worktree));
             }
             let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)?;
             c.call_raw(method, &path, body)
@@ -1017,10 +1018,13 @@ async fn fetch_state(
         // THE-2197: the Lead's kill switch (no args; resume is never MCP).
         | "automations.pause" => {
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
-            let params = args
+            let mut params = args
                 .as_object()
                 .cloned()
                 .ok_or("state tool arguments must be an object")?;
+            if cap == "notifications.list" && !params.contains_key("worktree") {
+                params.insert("worktree".into(), json!(serving_worktree));
+            }
             let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)?;
             c.call_raw(method, &path, body)
                 .await
@@ -1038,15 +1042,22 @@ async fn fetch_state(
                 .map(|rows| rows.into_iter().map(|r| r.worktree).collect())
                 .unwrap_or_default();
             let filter = thegn_svc::sessions::SessionFilter {
-                worktree: str_arg(args, "worktree"),
+                worktree: Some(serving_worktree),
                 harness: str_arg(args, "harness"),
             };
             let recs = thegn_svc::sessions::discover(cfg, &filter, &known);
             Ok(json!({ "sessions": recs }))
         }
         "sessions.wait" => {
-            let c = client.map_err(|_| NO_DAEMON.to_string())?;
+            let c = client.map_err(|_| format!("\0jsonrpc:-32003:{NO_DAEMON}"))?;
             let session = str_arg(args, "session").ok_or("missing `session`")?;
+            let sessions = c.sessions().await.map_err(state_control_error_message)?;
+            if !sessions_for_worktree(sessions, serving_worktree)
+                .iter()
+                .any(|info| info.id == session)
+            {
+                return Err("\0jsonrpc:-32004:session is not in the serving worktree".into());
+            }
             let condition_str = str_arg(args, "condition").ok_or("missing `condition`")?;
             let timeout_ms = args.get("timeout_ms").and_then(serde_json::Value::as_i64);
             if let Some(w) = super::session::keys::parse_screen_wait(condition_str)
@@ -1277,7 +1288,7 @@ async fn fetch_state(
                 .map_err(|e| e.to_string())
         }
         "sessions.snapshot" => {
-            let c = client.map_err(|_| NO_DAEMON.to_string())?;
+            let c = client.map_err(|_| format!("\0jsonrpc:-32003:{NO_DAEMON}"))?;
             let session = str_arg(args, "session").ok_or("missing `session`")?;
             if session.is_empty()
                 || session == "."
@@ -1286,15 +1297,27 @@ async fn fetch_state(
             {
                 return Err("invalid `session` id".into());
             }
-            let (seq, rows, cols, ansi) = c.snapshot(session).await.map_err(|e| e.to_string())?;
+            let sessions = c.sessions().await.map_err(state_control_error_message)?;
+            if !sessions_for_worktree(sessions, serving_worktree)
+                .iter()
+                .any(|info| info.id == session)
+            {
+                return Err("\0jsonrpc:-32004:session is not in the serving worktree".into());
+            }
+            let (seq, rows, cols, ansi) = c
+                .snapshot(session)
+                .await
+                .map_err(state_control_error_message)?;
             let modes = super::session::keys::screen_modes(rows, cols, &ansi);
+            let text = super::session::snapshot_text(rows, cols, &ansi);
+            let (text, ansi) = redact_snapshot_credentials(text, ansi);
             Ok(json!({
                 "session": session,
                 "seq": seq,
                 "rows": rows,
                 "cols": cols,
                 "ansi_b64": base64::engine::general_purpose::STANDARD.encode(&ansi),
-                "text": super::session::snapshot_text(rows, cols, &ansi),
+                "text": text,
                 "cursor": { "row": modes.cursor_row, "col": modes.cursor_col },
                 "alt_screen": modes.alt_screen,
                 "app_cursor": modes.app_cursor,
@@ -1341,6 +1364,133 @@ async fn fetch_state(
         }
         other => Err(format!("unknown state capability `{other}`")),
     }
+}
+
+fn sessions_for_worktree(
+    sessions: Vec<thegn_svc::control::SessionInfo>,
+    worktree: &str,
+) -> Vec<thegn_svc::control::SessionInfo> {
+    sessions
+        .into_iter()
+        .filter(|session| session.worktree.as_deref() == Some(worktree))
+        .collect()
+}
+
+fn state_fetch_jsonrpc_error(message: String) -> (i32, String) {
+    if let Some(encoded) = message.strip_prefix("\0jsonrpc:")
+        && let Some((code, message)) = encoded.split_once(':')
+        && let Ok(code) = code.parse::<i32>()
+    {
+        return (code, message.to_string());
+    }
+    (-32000, message)
+}
+
+fn state_control_error_message(error: anyhow::Error) -> String {
+    let request_code = error
+        .downcast_ref::<thegn_svc::control::client::ControlRequestError>()
+        .and_then(|request| match request.code() {
+            Some(thegn_svc::control::ControlErrorCode::NotFound) => Some(-32004),
+            Some(thegn_svc::control::ControlErrorCode::Unavailable) => Some(-32003),
+            _ => None,
+        });
+    let is_transport_unavailable = error
+        .downcast_ref::<thegn_svc::control::client::ControlBoundError>()
+        .is_some_and(|bound| {
+            matches!(
+                bound,
+                thegn_svc::control::client::ControlBoundError::ConnectTimeout
+                    | thegn_svc::control::client::ControlBoundError::RequestTimeout
+            )
+        })
+        || error
+            .downcast_ref::<thegn_svc::control::client::ControlTransportError>()
+            .is_some();
+    let code = request_code
+        .or_else(|| is_transport_unavailable.then_some(-32003))
+        .unwrap_or(-32000);
+    format!("\0jsonrpc:{code}:{error}")
+}
+
+fn redact_snapshot_credentials(text: String, ansi: Vec<u8>) -> (String, Vec<u8>) {
+    let scrub = |input: &str| {
+        input
+            .split_inclusive(|ch: char| ch.is_whitespace())
+            .map(|part| {
+                let Some((key, _)) = part.split_once('=') else {
+                    return part.to_string();
+                };
+                let key = key.trim_matches(|ch: char| {
+                    !ch.is_ascii_alphanumeric() && ch != '_'
+                });
+                if !thegn_core::redact::is_sensitive(key) {
+                    return part.to_string();
+                }
+                let prefix_len = part.find('=').unwrap_or(0) + 1;
+                let suffix_len = part.len() - part.trim_end().len();
+                let suffix = &part[part.len() - suffix_len..];
+                format!(
+                    "{}{}{}",
+                    &part[..prefix_len],
+                    thegn_core::redact::PLACEHOLDER,
+                    suffix
+                )
+            })
+            .collect::<String>()
+    };
+    let text = scrub(&text);
+    let mut redacted_ansi = Vec::with_capacity(ansi.len());
+    let mut start = 0;
+    while start < ansi.len() {
+        let mut end = start;
+        while end < ansi.len() && !ansi[end].is_ascii_whitespace() {
+            end += 1;
+        }
+        let chunk = &ansi[start..end];
+        if let Some(equal) = chunk.iter().position(|byte| *byte == b'=') {
+            let mut key = Vec::new();
+            let mut index = 0;
+            while index < equal {
+                if ansi[start + index] == 0x1b
+                    && ansi.get(start + index + 1) == Some(&b'[')
+                {
+                    index += 2;
+                    while index < equal && !(b'@'..=b'~').contains(&ansi[start + index]) {
+                        index += 1;
+                    }
+                    if index < equal {
+                        index += 1;
+                    }
+                } else {
+                    key.push(ansi[start + index]);
+                    index += 1;
+                }
+            }
+            let key = key
+                .iter()
+                .copied()
+                .skip_while(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
+                .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                .collect::<Vec<_>>();
+            let sensitive = std::str::from_utf8(&key)
+                .ok()
+                .is_some_and(thegn_core::redact::is_sensitive);
+            if sensitive {
+                redacted_ansi.extend_from_slice(&chunk[..=equal]);
+                redacted_ansi.extend_from_slice(thegn_core::redact::PLACEHOLDER.as_bytes());
+            } else {
+                redacted_ansi.extend_from_slice(chunk);
+            }
+        } else {
+            redacted_ansi.extend_from_slice(chunk);
+        }
+        if end < ansi.len() {
+            redacted_ansi.push(ansi[end]);
+        }
+        start = end.saturating_add(1);
+    }
+    let ansi = redacted_ansi;
+    (text, ansi)
 }
 
 /// A tool call's string argument by name (the JSON-RPC `arguments` object,
@@ -1616,7 +1766,10 @@ mod tests {
     use super::host_install_choice;
     use super::input_payload;
     use super::issue_write_call;
+    use super::redact_snapshot_credentials;
     use super::routed_params;
+    use super::sessions_for_worktree;
+    use super::state_fetch_jsonrpc_error;
     use super::with_terminal_search_opt_in;
     use thegn_core::config::Config;
     use thegn_core::control::ScopeSet;
@@ -1658,6 +1811,77 @@ mod tests {
         // b163.
         "producers.status",
     ];
+
+    #[test]
+    fn mcp_state_tool_scoped_to_worktree() {
+        let current = thegn_svc::control::SessionInfo {
+            worktree: Some("/repo/current".to_string()),
+            ..Default::default()
+        };
+        let other = thegn_svc::control::SessionInfo {
+            worktree: Some("/repo/other".to_string()),
+            ..Default::default()
+        };
+        let unbound = thegn_svc::control::SessionInfo::default();
+        let sessions = vec![current, other, unbound];
+        let router = thegn_core::mcp::state::StateRouter::new(vec!["sessions.list"], move |_, _| {
+            Ok(serde_json::json!({ "sessions": sessions_for_worktree(sessions.clone(), "/repo/current") }))
+        })
+        .with_worktree_scope(Some("/repo/current".to_string()));
+        let reply = router.call("sessions_list", &serde_json::json!({})).unwrap().unwrap();
+        let payload: serde_json::Value = serde_json::from_str(
+            reply["content"][0]["text"].as_str().unwrap(),
+        ).unwrap();
+        let rows = payload["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["worktree"], "/repo/current");
+        let rejected = router
+            .call("sessions_list", &serde_json::json!({"worktree":"/repo/other"}))
+            .expect("known tool")
+            .unwrap_err();
+        assert_eq!(rejected.0, -32602);
+    }
+
+    #[test]
+    fn mcp_snapshot_redacts_credentials_in_text_and_ansi() {
+        let original = "API_TOKEN=mcp-snapshot-secret".to_string();
+        let (text, ansi) = redact_snapshot_credentials(
+            original.clone(),
+            original.as_bytes().to_vec(),
+        );
+        let router = thegn_core::mcp::state::StateRouter::new(vec!["sessions.snapshot"], move |_, _| {
+            Ok(serde_json::json!({
+                "text": text,
+                "ansi_b64": base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    ansi.clone(),
+                ),
+            }))
+        });
+        let reply = router
+            .call("sessions_snapshot", &serde_json::json!({"session":"s1"}))
+            .unwrap()
+            .unwrap();
+        let encoded = reply["content"][0]["text"].as_str().unwrap();
+        assert!(!encoded.contains("mcp-snapshot-secret"));
+        let payload: serde_json::Value = serde_json::from_str(encoded).unwrap();
+        assert!(!payload["text"].as_str().unwrap().contains("mcp-snapshot-secret"));
+        let ansi = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            payload["ansi_b64"].as_str().unwrap(),
+        ).unwrap();
+        assert!(!String::from_utf8(ansi).unwrap().contains("mcp-snapshot-secret"));
+    }
+
+    #[test]
+    fn mcp_snapshot_fetch_errors_keep_missing_and_unavailable_codes() {
+        for (code, message) in [(-32004, "session missing"), (-32003, "daemon unavailable")] {
+            assert_eq!(
+                state_fetch_jsonrpc_error(format!("\0jsonrpc:{code}:{message}")),
+                (code, message.to_string())
+            );
+        }
+    }
 
     /// The Lead's write-scoped MCP tools (THE-2172).
     const LEAD_WRITE_CAPS: &[&str] = &[
@@ -2366,7 +2590,7 @@ api_key = "mcp-token-sentinel-9e0"
                 "agent name",
             ),
         ] {
-            let error = fetch_state(&cfg, cap, &args)
+            let error = fetch_state(&cfg, cap, &args, "/repo/current")
                 .await
                 .expect_err("unsafe name should be rejected before the daemon call");
             assert!(error.contains(expected), "{cap}: {error}");

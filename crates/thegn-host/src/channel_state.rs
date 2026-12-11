@@ -44,6 +44,7 @@ const fn feature_bit(feature: Feature) -> u32 {
         Feature::AgentPresets => 1 << 13,
         Feature::PrivateCopy => 1 << 14,
         Feature::Escalation => 1 << 15,
+        Feature::CloudWorkers => 1 << 16,
     }
 }
 

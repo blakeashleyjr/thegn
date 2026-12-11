@@ -164,7 +164,8 @@ pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<Env
         thegn_core::placement::Placement::Provider(p) => p.id.trim().to_string(),
         thegn_core::placement::Placement::Local
         | thegn_core::placement::Placement::Ssh(_)
-        | thegn_core::placement::Placement::K8s(_) => String::new(),
+        | thegn_core::placement::Placement::K8s(_)
+        | thegn_core::placement::Placement::AgentOnly { .. } => String::new(),
     };
     if id.is_empty() {
         bail!(

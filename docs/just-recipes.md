@@ -289,6 +289,7 @@ Plan-only unless explicitly armed.
 | `pipeline-tools-check` | `state_dir` | Show what a worker's login shell resolves for lint tools.    | light     | OK     |
 | `demo-script`          | `*args`     | Opt-in scripted demo (muse and a release binary).            | Mac       | OK     |
 | `demo-script-check`    |             | Hermetic validation of the demo steps.                       | light     | OK     |
+| `demo-media-check`     |             | Validate checked-in launch media dimensions and privacy.     | light     | OK     |
 | `fonts`                |             | List installed Nerd Font families.                           | light     | OK     |
 | `font`                 | `name`      | Switch the bundled alacritty profile's font.                 | light     | OK     |
 | `default`              |             | `just --list`.                                               | light     | OK     |

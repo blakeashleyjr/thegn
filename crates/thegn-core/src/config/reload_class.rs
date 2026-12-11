@@ -172,6 +172,9 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     // new specs (the plugin host restart in run.rs's reload handler).
     ("plugins", Live, H::Plugins),
     ("forges", NextUse, H::None),
+    // Worker admission policy is read for each dispatch.
+    ("workers", NextUse, H::None),
+    ("workers.*", NextUse, H::None),
     // --- [ui] ---
     // Unlisted `[ui]` keys default to Restart (unsure they are re-read).
     ("ui.*", Restart, H::None),

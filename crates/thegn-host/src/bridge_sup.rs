@@ -492,7 +492,7 @@ pub fn bridge_command(placement: &Placement, bridge: Option<&ResidentBridge>) ->
             let bridge = bridge?;
             provider_bridge_argv(&p.control_prefix, bridge).map(|argv| argv_command(&argv))
         }
-        Placement::Local | Placement::K8s(_) => None,
+        Placement::Local | Placement::K8s(_) | Placement::AgentOnly { .. } => None,
     }
 }
 

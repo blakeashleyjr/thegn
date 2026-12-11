@@ -12,7 +12,9 @@
 # Kubernetes and provider environments plus the configured host pool. When
 # Iroh is compiled in, direct-Iroh commands share the stable `Remote` channel
 # gate. Individual surfaces may still restrict access; for example,
-# `thegn fleet` filters stable inventory to Sprites and Vercel. The Lead agent
+# `thegn fleet` filters stable inventory to Sprites and Vercel. Plugin app tabs
+# and issue trackers are available in stable. Voice mode remains experimental
+# and disabled in stable even if `[voice]` is configured. The Lead agent
 # remains experimental except when in-app setup writes `[lead] preview = true`;
 # config resolution preserves that preview setting. The new sandbox backends
 # and related confinement, egress, plugin, preset, and escalation features are
@@ -104,6 +106,18 @@ migration_authority = "controller" # controller | any | disabled
 # the controller-only rule and process-lifetime schema lease still apply.
 migration_executable = ""
 # migration_executable = "/home/me/.local/bin/thegn"
+
+# Agent-only workers use `thegn worker spawn`; these limits do not enable any
+# provider by themselves. Metered routing remains disabled unless opted in.
+[workers]
+# route = "auto" # auto | included | metered
+# allow_metered = false
+# min_headroom_pct = 10
+# max_active = 4
+# metered_daily_usd = 0.0
+# default_model = ""
+# default_effort = "medium" # low | medium | high | max
+# default_budget_usd = 0.0
 
 [ui]
 # TUI language: a BCP-47 code (e.g. "en-US", "ja-JP") or "auto". Selection
@@ -849,18 +863,19 @@ host = ""                  # self-hosted base URL; "" = gitlab.com
 token = "env:GITLAB_TOKEN"
 
 # Top-level app tab strip. "work" (your worktree IDE) is always present;
-# "observe" is available when [observe] enabled = true (below). Order accepts
-# both ids; omitted built-in tabs are appended. Duplicate ids are ignored.
+# Plugin app tabs are available in stable. Omitted built-in tabs are appended.
+# Duplicate ids are ignored.
 # Unknown ids and a disabled default are rejected by `thegn config validate`.
 [apps]
-default_tab = "work" # initial tab (THEGN_APPS_DEFAULT_TAB): "work", enabled "observe", or "plugin:<plugin>:<contribution>"
+default_tab = "work" # initial tab (THEGN_APPS_DEFAULT_TAB): "work", enabled "observe" on dev, or "plugin:<plugin>:<contribution>"
 tab_order = ["work", "observe"]
 
-# The embedded "Observe" observability app tab: a Grafana-style in-terminal
-# dashboard. Off by default (additive). When enabled it shows a built-in
+# Dev-channel only: the embedded "Observe" observability app tab, a Grafana-style
+# in-terminal dashboard.
+# Off by default (additive). When enabled it shows a built-in
 # host-metrics dashboard (CPU/mem/load, sampled locally — no external services);
 # point it at Prometheus/Loki and/or a custom dashboard TOML for more.
-# Switch to the tab with Alt+2 (or Alt+] to cycle); inside: [r]efresh,
+# Switch to the tab with Alt+2 (or Alt+Shift+] to cycle); inside: [r]efresh,
 # [ / ] to narrow/widen the window, [esc] back to work.
 [observe]
 enabled = false               # show the Observe tab in the app strip
@@ -2073,7 +2088,8 @@ command = "git diff"
 #                              #   because an absolute total is permanently red on a machine
 #                              #   with many worktrees — and a permanently-red threshold says
 #                              #   nothing.
-# scan_interval_secs = 45      # per-worktree size TTL; also drives the pump cadence. The active
+# scan_interval_secs = 45      # per-worktree size TTL; affects which rows are due, while the
+#                              #   pump has a fixed ten-minute quiet backstop. The active
 #                              #   worktree's `du` runs at most once per 120 s. Runs off the event
 #                              #   loop, cached in the DB; the lane idles between sweeps.
 # max_scan_per_round = 4       # worktrees `du`d per pump (walks, not rows examined: the examine
@@ -5274,14 +5290,12 @@ vocabulary = []
 # Opt in to gathering usage. Off by default, including on the stable channel;
 # while off, no usage polls, transcript scans, or credential reads occur.
 enabled = false
-# Allow the outward-facing live fetches. Only Codex persists its rate-limit
-# snapshot to disk (read offline from ~/.codex/sessions/); Claude and Antigravity
-# don't, so their windows require a lightweight authenticated request using the
-# on-disk OAuth token (Anthropic /api/oauth/usage; Antigravity quota summary),
-# run off the event loop. Set false and those two read "unavailable" and no
-# network call is ever made — which for a Claude-only setup means the feature has
-# nothing to show. Opt-in: thegn does not use an existing login until you enable
-# this. Default: false.
+# Allow live fetches for Claude and Antigravity. Claude's /api/oauth/usage is
+# undocumented, and Anthropic documents subscription OAuth for native apps;
+# enabling this sends the saved token to an unsupported third-party endpoint.
+# The Usage overlay names this limitation before asking for consent. No
+# credential is read and no network call is made until consent is enabled.
+# Codex's local session snapshot is read offline. Default: false.
 allow_network = false
 # Account labels or credential-home paths to hide from the overlay and badge.
 # Press `t` in the Usage overlay to reveal these accounts for this session.

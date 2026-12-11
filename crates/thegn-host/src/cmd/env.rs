@@ -763,6 +763,9 @@ fn api_provider(cfg: &Config, worktree: Option<String>) -> Result<thegn_svc::pro
     use thegn_svc::provider::{DaytonaProvider, Provider, SpritesProvider};
     let diagnostic_worktree = worktree.clone();
     let env = resolve_for(cfg, worktree)?;
+    if let Some(reason) = env.placement.transport_refusal() {
+        anyhow::bail!("{reason}");
+    }
     let envc = cfg
         .env
         .get(&env.name)
@@ -1964,6 +1967,9 @@ fn sshfs(env: &thegn_core::env::Environment, mount: bool) -> Result<()> {
 /// Forward a port from the resolved environment to localhost (foreground).
 fn forward(cfg: &Config, worktree: Option<String>, spec: &str) -> Result<()> {
     let env = resolve_for(cfg, worktree)?;
+    if let Some(reason) = env.placement.transport_refusal() {
+        anyhow::bail!("{reason}");
+    }
     let Some(argv) = env.placement.port_forward_argv(spec) else {
         anyhow::bail!(
             "env {} ({}) does not support port forwarding",
@@ -2005,6 +2011,15 @@ fn pull(cfg: &Config, worktree: Option<String>) -> Result<()> {
                 crate::vercel_pull_marker::clear_for_worktree(cfg, &wt);
             }
             Ok(())
+        }
+        thegn_core::placement::Placement::AgentOnly { .. } => {
+            anyhow::bail!(
+                "{}",
+                env.placement
+                    .transport_refusal()
+                    .map(|reason| reason.to_string())
+                    .unwrap_or_default()
+            );
         }
         thegn_core::placement::Placement::Ssh(ssh) => {
             let loc = thegn_core::remote::GitLoc::for_worktree_op(Path::new(&wt), "env pull")
@@ -2136,6 +2151,9 @@ fn list(cfg: &Config, json: bool) -> Result<()> {
             }
             thegn_core::config::PlacementMode::Provider => {
                 format!(" ({}:{})", e.provider.provider, e.provider.id)
+            }
+            thegn_core::config::PlacementMode::AgentOnly => {
+                format!(" (worker provider {})", e.provider.provider)
             }
         };
         let mark = if name == default { " *" } else { "" };
@@ -2291,7 +2309,7 @@ fn env_isolation(
 ) -> Option<thegn_core::capabilities::IsolationClass> {
     use thegn_core::placement::Placement;
     match env.placement {
-        Placement::Provider(_) | Placement::K8s(_) => Some(
+        Placement::Provider(_) | Placement::K8s(_) | Placement::AgentOnly { .. } => Some(
             thegn_core::capabilities::Capabilities::from_parts(
                 thegn_core::sandbox::Backend::None,
                 &env.placement,

@@ -395,6 +395,20 @@ mod tests {
     }
 
     #[test]
+    fn mcp_unknown_tool_error() {
+        let reg = registry();
+        let r = router(&reg, json!({})).with_state(StateRouter::new(vec![], |_, _| {
+            Ok(json!(null))
+        }));
+        let response = call(&r, "not_a_tool", json!({}));
+        assert_eq!(response["error"]["code"], -32601);
+        assert!(response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not_a_tool"));
+    }
+
+    #[test]
     fn tools_list_advertises_the_read_only_set() {
         let reg = registry();
         let r = router(&reg, json!({}));

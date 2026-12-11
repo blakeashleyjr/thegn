@@ -20,20 +20,48 @@ usage gathering.
 - **THEN** usage gathering is disabled and makes no provider request or
   credential-file read
 
-### Requirement: Live consent gates credential reads and requests
+### Requirement: Provider sources use documented local interfaces
 
-Claude and Antigravity credential files SHALL be read only when
-`[usage] allow_network = true`. With live consent disabled, those providers
-SHALL report consent-off without reading credentials or making a request.
-Credential values SHALL NOT be written to logs or included in debug bundles.
+Claude usage SHALL read the documented Claude Code status-line JSON snapshot
+and map its optional `rate_limits.five_hour` and `rate_limits.seven_day` windows.
+Absent, unsupported, malformed, and expired windows SHALL be unknown. When no
+usable window exists, the saved OAuth token SHALL only be read and sent to the
+undocumented legacy endpoint after the user explicitly accepts the overlay
+warning and enables `[usage] allow_network`. The warning SHALL identify the
+destination, polling cadence, and Anthropic's native-app restriction.
 
-#### Scenario: Live consent is off
+Codex quota SHALL come from the documented `account/rateLimits/read` RPC of the
+user's local `codex app-server`, selected through that account's `CODEX_HOME`,
+and SHALL require `[usage] allow_network = true`. Gathering SHALL NOT read Codex
+credential files or contact OpenAI directly.
+The app-server authentication path SHALL be limited to local use and SHALL NOT
+be used for commercial or hosted services. Missing, signed-out, unsupported, or
+unavailable sources SHALL report unknown headroom.
 
-- **WHEN** usage is enabled but live consent is off
-- **THEN** Claude and Antigravity report consent-off without reading tokens or
-  contacting providers
+Antigravity credential files SHALL be read only when
+`[usage] allow_network = true`. With consent disabled, no provider credential SHALL be read for a
+network request. Credential values SHALL NOT be written to logs or included in
+debug bundles.
+
+#### Scenario: Claude status-line data is absent or expired
+
+- **WHEN** the documented Claude snapshot has no usable rate-limit window
+- **AND** live consent is off
+- **THEN** Claude reports unknown without reading its credential file
+
+#### Scenario: Codex local app-server is signed out or unavailable
+
+- **WHEN** the Codex app-server cannot return a usable rate-limit snapshot
+- **THEN** Codex reports unknown without reading credentials or contacting
+  OpenAI directly
 
 #### Scenario: A debug bundle is created
 
 - **WHEN** a usage credential file contains a sentinel token
 - **THEN** the sentinel does not appear in logs or the debug bundle
+
+#### Scenario: Claude OAuth fallback is explicitly accepted
+
+- **WHEN** a user accepts the overlay warning for the unsupported Claude path
+- **THEN** the confirmation explains the endpoint, polling cadence, and token use
+- **AND** the token is read and sent only after explicit confirmation

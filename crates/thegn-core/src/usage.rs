@@ -10,18 +10,17 @@
 //! parsing/formatting pure makes it unit-testable against fixtures (the 95%
 //! `thegn-core` coverage gate) and keeps clock/IO at the edges.
 //!
-//! Data sources differ per provider (only Codex persists its snapshot to disk):
-//!   * **Codex** — the newest `~/.codex/sessions/…/rollout-*.jsonl` carries
-//!     `event_msg`/`token_count` lines whose `rate_limits` is the same snapshot
-//!     `/status` shows ([`parse_codex_rollup`]). Field drift is real: reset is
-//!     either `resets_at` (absolute) or the older `resets_in_seconds`, and the
-//!     field is sometimes literally `null` — all handled here.
-//!   * **Claude** — no on-disk window state; the svc seam reads the OAuth token
-//!     from `~/.claude/.credentials.json` ([`parse_claude_credentials`]) and
-//!     GETs `/api/oauth/usage`, whose body this parses ([`parse_claude_usage`]).
-//!   * **Antigravity** — no on-disk window state either; the svc seam live-fetches
-//!     a quota summary this parses leniently ([`parse_antigravity_quota`]). The
-//!     exact schema is unverified/version-sensitive, so it degrades to `None`.
+//! Data sources differ per provider:
+//!   * **Codex** — the svc seam asks the local `codex app-server` for its
+//!     documented `account/rateLimits/read` snapshot. The rollout parser stays
+//!     here for its fixture and legacy format coverage, but is no longer the
+//!     tracker's quota source.
+//!   * **Claude** — the svc seam parses Claude Code's documented status-line
+//!     JSON (`rate_limits` windows), with an explicitly consented unsupported
+//!     OAuth fallback when no usable status-line window exists.
+//!   * **Antigravity** — the svc seam live-fetches a quota summary this parses
+//!     leniently ([`parse_antigravity_quota`]). The exact schema is
+//!     unverified/version-sensitive, so it degrades to `None`.
 
 use crate::resource_alert;
 use serde::{Deserialize, Serialize};

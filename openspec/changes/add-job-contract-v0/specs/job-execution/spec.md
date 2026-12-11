@@ -27,10 +27,16 @@ The CAS library SHALL encode REAPI Directory objects with entries sorted within 
 
 The CAS library SHALL publish each object only after its full content is written,
 deduplicate concurrent writes of identical bytes, and verify both digest and
-size when reading. Callers SHALL exclude object publication and reference
-changes from taking the live-digest snapshot through completion of garbage
-collection. Garbage collection SHALL preserve every referenced digest in that
-snapshot.
+size when reading. Initialization SHALL sync every created directory boundary,
+including on retry, before returning successfully. A public pin operation SHALL
+walk the root directory and every reachable directory and file, verify digest
+and byte size, reject duplicate or incomplete caller metadata, and durably
+publish the canonical verified closure. A retry of an existing pin SHALL verify
+its manifest and sync the pin directory before returning success. Pinning and
+collection SHALL share a store lock from closure verification and live-pin
+snapshot through publication or sweep. Garbage collection SHALL preserve all
+objects reachable from every durable pin as well as caller-referenced digests.
+Platforms without directory-sync support SHALL reject durable store operations.
 
 #### Scenario: Concurrent upload of identical content
 
@@ -46,6 +52,24 @@ snapshot.
 
 - **WHEN** garbage collection receives a set of referenced digests
 - **THEN** referenced objects remain readable and unreferenced objects are removed
+
+#### Scenario: Pin verifies a complete closure
+
+- **WHEN** a caller supplies duplicate, missing, extra, or incorrectly sized
+  digest metadata for a reachable tree
+- **THEN** pinning rejects the metadata and publishes no pin
+
+#### Scenario: Pin retry after sync failure
+
+- **WHEN** a pin entry is published but syncing the pin directory fails
+- **THEN** the call returns an error, and retry returns success only after
+  verifying the entry and syncing the pin directory
+
+#### Scenario: Collection races with pin publication
+
+- **WHEN** collection overlaps a pin operation
+- **THEN** the operations serialize, and any acknowledged pin's root and all
+  reachable objects remain readable after collection
 
 ### Requirement: Fenced publication
 

@@ -714,10 +714,24 @@ impl IsolationFloor {
 
     /// A concrete way to satisfy this floor, for a miss message.
     pub fn remedy(self) -> &'static str {
+        self.remedy_for(cfg!(target_os = "macos"))
+    }
+
+    /// A concrete way to satisfy this floor on the requested platform.
+    /// `macos` is explicit so platform-specific advice can be tested on any host.
+    pub fn remedy_for(self, macos: bool) -> &'static str {
         match self {
             IsolationFloor::Off => "",
             IsolationFloor::SharedKernel => {
-                "start a container runtime (podman/docker/bwrap) — see `thegn doctor`"
+                if macos {
+                    concat!(
+                        "start Apple `container` (`brew install container && container system start`), ",
+                        "podman (`brew install podman && podman machine init && podman machine start`), ",
+                        "or Docker Desktop — see `thegn doctor`"
+                    )
+                } else {
+                    "start a container runtime (podman/docker/bwrap) — see `thegn doctor`"
+                }
             }
             IsolationFloor::UserspaceKernel => {
                 "set [sandbox] oci_runtime = \"runsc\" (gVisor) on podman or docker"
@@ -747,12 +761,14 @@ config_enum! {
 config_enum! {
     /// Where a named environment's processes run (its [`crate::placement`]).
     /// `local` runs on the host; `ssh`/`mosh` over ssh; `k8s` inside a pod via
-    /// `kubectl exec`; `provider` through a managed-sandbox provider (Daytona, …).
+    /// `kubectl exec`; `provider` through a managed sandbox; `agent-only` runs
+    /// cloud workers without exposing a shell transport.
     pub enum PlacementMode: "placement" {
         Local = "local" | "host",
         Ssh = "ssh" | "mosh" | "remote",
         K8s = "k8s" | "kubernetes" | "kube",
         Provider = "provider",
+        AgentOnly = "agent-only",
     } default = Local;
 }
 config_enum! {
@@ -1821,14 +1837,17 @@ pub struct UsageConfig {
     /// `false` ⇒ no badge, no panel section, no gathering, and the
     /// `open-usage` overlay reports the feature off.
     pub enabled: bool,
-    /// Allow the outward-facing live fetches (Claude `/api/oauth/usage`,
-    /// Antigravity quota summary) using the on-disk OAuth token.
+    /// Allow live usage fetches for Antigravity and the explicitly unsupported
+    /// Claude OAuth fallback when no usable status-line snapshot exists. Claude's
+    /// `/api/oauth/usage` endpoint is undocumented, and Anthropic documents
+    /// subscription OAuth for native apps; enabling this path is explicit consent
+    /// to use an unsupported third-party integration.
     ///
-    /// **Off by default**: thegn does not use an existing Claude (or
-    /// Antigravity) login until the user opts in. Claude publishes no window
-    /// state to disk, so with this off its rows read "unavailable"; Codex
-    /// rollup files are still read offline. The shell itself stays offline
-    /// either way.
+    /// **Off by default**: thegn does not read Claude or Antigravity OAuth
+    /// tokens until the user opts in. Claude's documented status-line snapshot
+    /// is read locally; without a usable snapshot Claude is unknown unless the
+    /// user explicitly accepts the legacy token path. Codex quota comes from
+    /// the local app-server and never contacts OpenAI directly.
     pub allow_network: bool,
     /// Account labels or credential-home paths omitted from the Usage overlay
     /// and statusbar badge. The overlay's `t` key can reveal them temporarily.
@@ -5574,6 +5593,8 @@ pub struct Config {
     /// `[database]` — shared-schema migration authority and executable pin.
     pub database: DatabaseConfig,
     pub sandbox: SandboxConfig,
+    /// `[workers]` — routing and budget policy for agent-only providers.
+    pub workers: crate::config_workers::WorkersConfig,
     /// `[hooks]` lifecycle commands. Workspace and trusted repo layers add to
     /// these lists; repo entries are trust-gated before execution.
     pub hooks: HooksConfig,
@@ -5831,6 +5852,7 @@ impl Default for Config {
             update: UpdateConfig::default(),
             database: DatabaseConfig::default(),
             sandbox: SandboxConfig::default(),
+            workers: crate::config_workers::WorkersConfig::default(),
             hooks: HooksConfig::default(),
             toolchain: crate::toolchain::ToolchainConfig::default(),
             limits: LimitsConfig::default(),

@@ -11,8 +11,13 @@
 > Expect rough edges; see [`CHANGELOG.md`](CHANGELOG.md) and
 > [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md), and please file issues.
 
-<!-- DEMO: binary media is intentionally not committed; see the capture-ready
-     feature clip brief at docs/launch/feature-clips.md. -->
+![thegn workspace overview](docs/assets/demo/01-overview.png)
+
+Open a repository with `thegn open <repo>`.
+
+More launch stills and the GitHub social preview are in
+[`docs/assets/demo/`](docs/assets/demo/). The set uses synthetic fixture data;
+no live paths or personal data are captured.
 
 A terminal-native git-worktree IDE that is **its own terminal multiplexer**.
 One session: each git repo is a **project**, and each git **worktree** gets
@@ -668,10 +673,10 @@ features that are not yet implemented (`thegn doctor` lists them). Remote
 offload (Sprites and Vercel environments, SSH/mosh remotes, host placement) is
 stable and works by default.
 
-Observe dashboards (off until you set `[observe] enabled = true`), plugin
-app tabs, and voice dictation (off until you run `thegn voice setup` or set
-`[voice] enabled = true`; native engine in the Nix package and the macOS Apple
-silicon release, not in the Linux/musl tarballs) are part of the stable channel.
+Plugin app tabs are stable. Voice dictation is also stable, but it is off until
+you run `thegn voice setup` or set `[voice] enabled = true`. Native dictation is
+available in the Nix package and macOS Apple silicon release, but not in the
+Linux/musl tarballs.
 
 Enable them with `THEGN_CHANNEL=dev`, or install the dev build
 (`nix run github:blakeashleyjr/thegn#dev` / `nix profile install

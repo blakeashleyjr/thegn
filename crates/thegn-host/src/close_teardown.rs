@@ -32,7 +32,10 @@ pub(crate) enum Route {
 pub(crate) fn route(placement: &Placement) -> Route {
     match placement {
         Placement::Ssh(_) => Route::Placed,
-        Placement::Local | Placement::Provider(_) | Placement::K8s(_) => Route::LocalByPath,
+        Placement::Local
+        | Placement::Provider(_)
+        | Placement::K8s(_)
+        | Placement::AgentOnly { .. } => Route::LocalByPath,
     }
 }
 

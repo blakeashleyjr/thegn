@@ -201,6 +201,7 @@ fn valid_provider_syntax(name: &str) -> bool {
 /// placement mode + the matching sub-table. For `ssh`, an empty `[env.*.ssh]
 /// host` falls back to the worktree's own remote target, then `[sandbox.remote]`.
 pub(crate) fn build_env_placement(
+    environment: &str,
     envc: &EnvConfig,
     sb: &SandboxConfig,
     loc: &GitLoc,
@@ -218,6 +219,10 @@ pub(crate) fn build_env_placement(
         .filter(|s| !s.is_empty());
     match envc.placement {
         PlacementMode::Local => Placement::Local,
+        PlacementMode::AgentOnly => Placement::AgentOnly {
+            provider: envc.provider.provider.trim().to_string(),
+            environment: environment.to_string(),
+        },
         PlacementMode::Ssh => {
             let kind = match envc.ssh.transport {
                 RemoteTransport::Ssh => TransportKind::Ssh,
@@ -333,7 +338,7 @@ mod tests {
         let sb = crate::config::SandboxConfig::default();
         let wt = Path::new("/home/u/code/repo/worktrees/repo/dev");
         let loc = GitLoc::Local(wt.to_path_buf());
-        let p = build_env_placement(&envc, &sb, &loc, wt, Path::new("/home/u/code/repo"));
+        let p = build_env_placement("dev", &envc, &sb, &loc, wt, Path::new("/home/u/code/repo"));
         let Placement::Provider(pp) = p else {
             panic!("provider placement expected");
         };
@@ -348,9 +353,14 @@ mod tests {
         let mut with_cli = envc.clone();
         with_cli.provider.exec_command =
             vec!["mycli".into(), "ssh".into(), "{id}".into(), "--".into()];
-        let Placement::Provider(pp2) =
-            build_env_placement(&with_cli, &sb, &loc, wt, Path::new("/home/u/code/repo"))
-        else {
+        let Placement::Provider(pp2) = build_env_placement(
+            "dev",
+            &with_cli,
+            &sb,
+            &loc,
+            wt,
+            Path::new("/home/u/code/repo"),
+        ) else {
             panic!("provider placement expected");
         };
         assert_eq!(pp2.control_prefix[0], "mycli");
@@ -360,9 +370,14 @@ mod tests {
         // in the sprite (native panes take `native_exec_for` first).
         let mut sprites = envc.clone();
         sprites.provider.provider = "sprites".into();
-        let Placement::Provider(pp3) =
-            build_env_placement(&sprites, &sb, &loc, wt, Path::new("/home/u/code/repo"))
-        else {
+        let Placement::Provider(pp3) = build_env_placement(
+            "dev",
+            &sprites,
+            &sb,
+            &loc,
+            wt,
+            Path::new("/home/u/code/repo"),
+        ) else {
             panic!("provider placement expected");
         };
         assert_eq!(pp3.control_prefix.len(), 4, "{:?}", pp3.control_prefix);
@@ -376,7 +391,7 @@ mod tests {
         let sb = crate::config::SandboxConfig::default();
         let wt = Path::new("/home/u/code/repo/worktrees/repo/dev");
         let loc = GitLoc::Local(wt.to_path_buf());
-        match build_env_placement(envc, &sb, &loc, wt, Path::new("/home/u/code/repo")) {
+        match build_env_placement("dev", envc, &sb, &loc, wt, Path::new("/home/u/code/repo")) {
             Placement::Provider(pp) => pp,
             other => panic!("provider placement expected, got {other:?}"),
         }
@@ -467,6 +482,39 @@ mod tests {
     }
 
     #[test]
+    fn agent_only_mode_resolves_named_environment_and_refusal() {
+        use crate::config::{EnvConfig, EnvProviderConfig, PlacementMode};
+        let env = EnvConfig {
+            placement: PlacementMode::AgentOnly,
+            provider: EnvProviderConfig {
+                provider: "claude-cloud".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let sb = crate::config::SandboxConfig::default();
+        let wt = Path::new("/home/u/code/repo/worktrees/repo/dev");
+        let loc = GitLoc::Local(wt.to_path_buf());
+        let placement = build_env_placement(
+            "cloud-dev",
+            &env,
+            &sb,
+            &loc,
+            wt,
+            Path::new("/home/u/code/repo"),
+        );
+        assert_eq!(
+            placement
+                .transport_refusal()
+                .map(|reason| reason.to_string()),
+            Some(
+                "cloud-dev runs cloud workers only; use `thegn worker spawn --env cloud-dev`"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
     fn daytona_without_exec_command_has_no_transport() {
         let pp = provider_placement(&provider_env("daytona"));
         assert!(pp.control_prefix.is_empty());
@@ -474,7 +522,7 @@ mod tests {
         let reason = Placement::Provider(pp)
             .transport_refusal()
             .expect("daytona with no exec_command must be refused");
-        assert!(reason.contains("daytona:"), "{reason}");
+        assert!(reason.to_string().contains("daytona:"), "{reason}");
     }
 
     #[test]

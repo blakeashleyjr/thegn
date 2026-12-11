@@ -548,6 +548,28 @@ pub struct ProviderPlacement {
     pub down_command: Vec<String>,
 }
 
+/// A typed reason a placement cannot provide the requested transport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportRefusal {
+    AgentOnly { environment: String },
+    MissingProviderTransport { provider: String, id: String },
+}
+
+impl std::fmt::Display for TransportRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AgentOnly { environment } => write!(
+                f,
+                "{environment} runs cloud workers only; use `thegn worker spawn --env {environment}`"
+            ),
+            Self::MissingProviderTransport { provider, id } => write!(
+                f,
+                "provider env `{provider}:{id}` has no remote exec transport (no exec_command and no built-in bridge)"
+            ),
+        }
+    }
+}
+
 impl ProviderPlacement {
     /// Whether this placement can actually reach its sandbox: BOTH the
     /// interactive and control prefixes are non-empty. An empty prefix would
@@ -572,6 +594,10 @@ pub enum Placement {
     Ssh(SshPlacement),
     K8s(K8sPlacement),
     Provider(ProviderPlacement),
+    AgentOnly {
+        provider: String,
+        environment: String,
+    },
 }
 
 impl Placement {
@@ -585,7 +611,7 @@ impl Placement {
     /// means the placement degraded to the host (provider unavailable +
     /// failover). Unlike ssh/k8s, a provider never keeps content local.
     pub fn is_provider(&self) -> bool {
-        matches!(self, Placement::Provider(_))
+        matches!(self, Placement::Provider(_) | Placement::AgentOnly { .. })
     }
 
     /// Whether a non-interactive control call forwards its stdin to the
@@ -594,17 +620,19 @@ impl Placement {
         matches!(self, Placement::Ssh(_) | Placement::K8s(_))
     }
 
-    /// Why this placement must not launch anything, if it can't reach its
-    /// target: a provider placement with no remote exec transport (empty
-    /// interactive or control prefix — `daytona`/`custom` with no
-    /// `exec_command`). Wrapping argv for it would run `/bin/sh` on the HOST,
-    /// so callers fail closed on `Some`. `None` for every other placement.
-    pub fn transport_refusal(&self) -> Option<String> {
+    /// Why this placement cannot provide shell transport. Callers must refuse
+    /// before provisioning, process spawning, or network I/O.
+    pub fn transport_refusal(&self) -> Option<TransportRefusal> {
         match self {
-            Placement::Provider(p) if !p.has_transport() => Some(format!(
-                "provider env `{}:{}` has no remote exec transport (no exec_command and no built-in bridge)",
-                p.provider, p.id
-            )),
+            Placement::Provider(p) if !p.has_transport() => {
+                Some(TransportRefusal::MissingProviderTransport {
+                    provider: p.provider.clone(),
+                    id: p.id.clone(),
+                })
+            }
+            Placement::AgentOnly { environment, .. } => Some(TransportRefusal::AgentOnly {
+                environment: environment.clone(),
+            }),
             _ => None,
         }
     }
@@ -621,6 +649,7 @@ impl Placement {
             },
             Placement::K8s(_) => "k8s".into(),
             Placement::Provider(p) => p.provider.clone(),
+            Placement::AgentOnly { provider, .. } => provider.clone(),
         }
     }
 
@@ -637,6 +666,7 @@ impl Placement {
                 None => format!("k8s:{}", k.pod),
             },
             Placement::Provider(p) => format!("{}:{}", p.provider, p.id),
+            Placement::AgentOnly { environment, .. } => environment.clone(),
         }
     }
 
@@ -647,6 +677,7 @@ impl Placement {
             Placement::Ssh(s) => s.interactive_wrap(backend_argv),
             Placement::K8s(k) => k.exec_wrap(backend_argv, true),
             Placement::Provider(p) => ProviderPlacement::wrap(&p.interactive_prefix, backend_argv),
+            Placement::AgentOnly { .. } => Vec::new(),
         }
     }
 
@@ -658,6 +689,7 @@ impl Placement {
             Placement::Ssh(s) => s.control_wrap(argv),
             Placement::K8s(k) => k.exec_wrap(argv, false),
             Placement::Provider(p) => ProviderPlacement::wrap(&p.control_prefix, argv),
+            Placement::AgentOnly { .. } => Vec::new(),
         }
     }
 
@@ -694,6 +726,9 @@ impl Placement {
     /// Subprocess seam (cov_ignore); the decision logic lives in the pure,
     /// unit-tested `classify_probe`.
     pub fn probe_runtime(&self, bin: &str) -> RuntimeProbe {
+        if matches!(self, Placement::AgentOnly { .. }) {
+            return RuntimeProbe::Unreachable;
+        }
         match self {
             Placement::Local => {
                 if util::have(bin) {
@@ -742,6 +777,10 @@ impl Placement {
     /// errors are returned so the caller can surface them without blocking.
     pub fn ensure(&self) -> Result<(), String> {
         match self {
+            Placement::AgentOnly { .. } => Err(self.transport_refusal().map_or_else(
+                || "agent-only placement has no process transport".to_string(),
+                |refusal| refusal.to_string(),
+            )),
             Placement::K8s(k) => {
                 if let Some(argv) = k.ensure_argv() {
                     // `run` errors if the pod already exists — tolerate that, the
@@ -759,6 +798,10 @@ impl Placement {
     /// provider: run its `down_command`).
     pub fn teardown(&self) -> Result<(), String> {
         match self {
+            Placement::AgentOnly { .. } => Err(self.transport_refusal().map_or_else(
+                || "agent-only placement has no process transport".to_string(),
+                |refusal| refusal.to_string(),
+            )),
             Placement::K8s(k) => run_argv(&k.teardown_argv()),
             Placement::Provider(p) if !p.down_command.is_empty() => run_argv(&p.down_command),
             _ => Ok(()),
@@ -822,6 +865,7 @@ mod tests {
                 ..Default::default()
             };
             let p = crate::envbuild::build_env_placement(
+                "test",
                 &envc,
                 &sb,
                 &loc,
@@ -831,7 +875,7 @@ mod tests {
             assert!(p.is_provider(), "{kind}: provider placement expected");
             if let Some(reason) = p.transport_refusal() {
                 assert!(
-                    reason.contains("no remote exec transport"),
+                    reason.to_string().contains("no remote exec transport"),
                     "{kind}: {reason}"
                 );
                 continue;
@@ -869,7 +913,7 @@ mod tests {
         let r = provider(&[], &["x", "--"])
             .transport_refusal()
             .expect("empty interactive");
-        assert!(r.contains("`daytona:dev`"), "{r}");
+        assert!(r.to_string().contains("`daytona:dev`"), "{r}");
         assert!(provider(&["x", "--"], &[]).transport_refusal().is_some());
         assert!(provider(&[], &[]).transport_refusal().is_some());
         assert!(Placement::Local.transport_refusal().is_none());
@@ -883,6 +927,25 @@ mod tests {
             .transport_refusal()
             .is_none()
         );
+    }
+
+    #[test]
+    fn agent_only_transport_refusal_is_exact_and_starts_no_process() {
+        let placement = Placement::AgentOnly {
+            provider: "claude-cloud".into(),
+            environment: "cloud-dev".into(),
+        };
+        let refusal = placement.transport_refusal().expect("agent-only refusal");
+        assert_eq!(
+            refusal.to_string(),
+            "cloud-dev runs cloud workers only; use `thegn worker spawn --env cloud-dev`"
+        );
+        assert!(placement.interactive_argv(&["sh".into()]).is_empty());
+        assert!(placement.control_argv(&["true".into()]).is_empty());
+        assert_eq!(placement.probe_runtime("sh"), RuntimeProbe::Unreachable);
+        assert!(placement.ensure().is_err());
+        assert!(placement.teardown().is_err());
+        assert!(placement.port_forward_argv("8080").is_none());
     }
 
     #[test]

@@ -18,7 +18,7 @@
     "Sandbox & Remote 05: macOS",
     "Sandbox & Remote 06: Windows",
     "Host Lifecycle & Reliability",
-    "Thegn hosted execution — pools and recovery"
+    "Thegn hosted execution \u2014 pools and recovery"
   ],
   "entries": [
     {
@@ -168,6 +168,18 @@
       "summary": "Redacted CI-log caching, failure windows, guarded autofix, PR-queue log excerpts, retention docs and cache-first CLI smoke are delivered; archived in batch 72 with the pre-PR gate superseded."
     },
     {
+      "change": "add-cloud-workers",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2874",
+          "project": "Thegn hosted execution — pools and recovery"
+        }
+      ],
+      "summary": "Substrate-free agent-only worker model, routing limits, and transport refusal contract."
+    },
+    {
       "change": "add-command-authority",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -280,9 +292,13 @@
         {
           "issue": "THE-2945",
           "project": "Agent & Workflow Platform"
+        },
+        {
+          "issue": "THE-2575",
+          "project": "Thegn hosted execution — pools and recovery"
         }
       ],
-      "summary": "Shared input, result, directory, lease and handshake fixtures land first. Durable queue and executor conformance remain open."
+      "summary": "Shared job contracts and durable, verified CAS pins are specified; durable queue and executor conformance remain open."
     },
     {
       "change": "add-launch-admission",
@@ -660,7 +676,7 @@
       "owners": [
         {
           "issue": "THE-2332",
-          "project": "Thegn hosted execution — pools and recovery"
+          "project": "Thegn hosted execution \u2014 pools and recovery"
         }
       ],
       "summary": "SQLite persists attempt history and acknowledged artifact references; managed pool failover and independent data recovery remain open."
@@ -760,7 +776,7 @@
           "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "First-party worker dictation adds embedded Whisper, rolling previews, pinned models and HTTP. THE-1510 parents THE-1511–THE-1515; THE-148 owns reconciliation. Locked Linux native build, HTTP and synthetic worker evidence is in docs/voice-verification.md; real-platform latency, routing, permissions and release gates remain open."
+      "summary": "First-party worker dictation adds embedded Whisper, rolling previews, pinned models and HTTP. THE-1510 parents THE-1511\u2013THE-1515; THE-148 owns reconciliation. Locked Linux native build, HTTP and synthetic worker evidence is in docs/voice-verification.md; real-platform latency, routing, permissions and release gates remain open."
     },
     {
       "change": "add-vps-providers",
@@ -2028,6 +2044,19 @@
       ],
       "summary": "Truthful backend caveats shipped; task 5.1 superseded by reserved smol, wsl and appcontainer (fix-truth-in-reporting); replacements owned by WS07-P2-04 and WS06.",
       "archive_path": "openspec/changes/archive/2026-11-23-mark-unverified-backends/"
+    },
+    {
+      "change": "mcp-state-output-scope",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2942",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Scope MCP state reads to the serving worktree, preserve output shape and redaction, and retain typed fetch errors.",
+      "delivered_at": "2026-12-07"
     },
     {
       "change": "meter-ai-spend-in-fleet-burn",
