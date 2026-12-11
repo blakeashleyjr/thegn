@@ -167,7 +167,9 @@ still rejects `SidebarTab` and `Theme`, and key zones have no runtime
 vocabulary. The proposed follow-up changes are `add-plugin-sidebar-tab`,
 `add-plugin-theme-contributions`, and `add-plugin-key-zones`. Plugin themes are
 complete data-only palettes; plugin keys are declared actions limited to the
-plugin's focused surface. The whole UI is not plugin-editable.
+plugin's focused sidebar rows. These future review rows and local chords are
+distinct from the already-wired resident top-level `AppTab` and `WorktreeField`
+row-field seams. The whole UI is not plugin-editable.
 
 The machine-readable source for this classification is embedded in
 `docs/api/plugin-api-0.6.json` as `x-thegn-extension-support`; its companion

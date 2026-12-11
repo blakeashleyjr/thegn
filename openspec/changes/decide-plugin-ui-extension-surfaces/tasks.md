@@ -12,10 +12,13 @@
       actions and host-owned conflict/dispatch/help behavior.
 - [x] Publish the decisions in the plugin support matrix and ensure reserved/
       absent surfaces remain rejected by negotiation.
-- [x] Define three independently estimable follow-up implementation changes:
-      `add-plugin-sidebar-tab`, `add-plugin-theme-contributions`, and
-      `add-plugin-key-zones`; this decision change implements none of them.
+- [ ] Create and link three independently estimable Linear implementation issues
+      and their OpenSpec deltas: `add-plugin-sidebar-tab`,
+      `add-plugin-theme-contributions`, and `add-plugin-key-zones`; this decision
+      change implements none of them. Delivery ownership is recorded in each
+      issue and its delivery index entry.
 - [x] Verify no task/spec duplicates THE-108 PanelSection runtime or THE-106
       general contract-alignment scope.
-- [ ] Run strict OpenSpec and documentation/schema consistency gates. Build
-      and test commands are prohibited by this lane's environment instructions.
+- [ ] Run strict OpenSpec and documentation/schema consistency gates and record
+      their results before closing THE-107. Build and test commands are
+      prohibited by this lane's environment instructions.

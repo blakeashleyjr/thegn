@@ -97,12 +97,12 @@ list` and the generated keybindings help page show them.
 
 - [x] 6.1 Decide and publish bounded support states for `SidebarTab`, `Theme`,
       and plugin key-zone contributions; do not infer support from enum values.
-- [x] 6.2 Adopted surfaces have separate implementation deltas named
-      `add-plugin-sidebar-tab`, `add-plugin-theme-contributions`, and
-      `add-plugin-key-zones`, each with negotiation, permissions, budgets,
-      placement, input ownership, help, and compatibility acceptance criteria.
-      Their detailed contracts are owned by THE-107's design record; this phase
-      does not duplicate THE-108's `PanelSection` work.
+- [ ] 6.2 (THE-107 follow-up) Create and link separate Linear issues and OpenSpec
+      deltas named `add-plugin-sidebar-tab`, `add-plugin-theme-contributions`,
+      and `add-plugin-key-zones`, each with negotiation, permissions, budgets,
+      placement, input ownership, help, compatibility acceptance criteria, and
+      delivery ownership. Their contract decision is owned by THE-107; these
+      changes do not duplicate THE-108's `PanelSection` work.
 
 ## 7. Validation
 

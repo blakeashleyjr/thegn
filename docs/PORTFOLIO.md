@@ -74,17 +74,21 @@ accepted behavior in [`openspec/specs/control-plane/spec.md`](../openspec/specs/
 
 The UI is configurable, but it is not fully pluggable or arbitrarily editable
 through plugins. Runtime plugins can currently contribute statusbar segments,
-notification sources, palette actions, and issue providers. The general host
-does not yet accept panel sections, sidebar tabs, themes, layout/chrome,
-key zones, drawers, overlays, or top-level apps. `PanelSection` is reserved
-v0.3 wire vocabulary rather than a wired runtime surface. The calendar
-`DataSource` adapter is a specialized provider seam, not a general UI host.
+notification sources, palette actions, issue providers, resident top-level
+`AppTab`s, and resident `WorktreeField` row fields. These bounded app-tab and
+row-field seams do not provide review rows inside native sidebar navigation or
+plugin-local key zones. The general host does not yet accept panel sections,
+sidebar tabs, themes, layout/chrome, key zones, drawers, or overlays.
+`PanelSection` is reserved v0.3 wire vocabulary rather than a wired runtime
+surface. The calendar `DataSource` adapter is a specialized provider seam, not
+a general UI host.
 
 The v0.3 contract now derives its advertised extensions, host calls, scope
 lattice, loader grants, and generated schema from canonical matrices. THE-102,
 THE-107, and THE-108 own explicit product/runtime growth rather than allowing
 config-driven features such as themes or drawers to be mistaken for arbitrary
-plugin UI support. See
+plugin UI support. THE-107 keeps its sidebar rows and focused local chords
+future-only, alongside its data-only runtime theme proposal. See
 [`docs/help/plugins.md`](help/plugins.md).
 
 ### Configuration
