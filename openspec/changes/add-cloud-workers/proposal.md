@@ -1,0 +1,41 @@
+# Add cloud workers
+
+Linear: THE-2874 (THE-2873)
+
+## Why
+
+Agent-only cloud providers run work remotely but do not expose a shell, PTY,
+SSH connection, or port-forward target. Treating them as ordinary provider
+sandboxes would route shell commands to an invalid transport or accidentally
+run them on the host.
+
+## What changes
+
+- Add a substrate-free worker contract to `thegn-core`: capabilities, billing
+  class, lifecycle states and legal transitions, events, worker specs, result
+  artifacts, and typed stable errors.
+- Add `Placement::AgentOnly { provider }` with a shared refusal message for
+  every shell, PTY, SSH, and port operation.
+- Add worker routing and spend/headroom limits under `[workers]`; metered
+  routing is disabled by default.
+- Gate cloud workers behind `Feature::CloudWorkers`, experimental until a
+  provider graduates. Stable builds hide agent-only kinds using the standard
+  channel message.
+- Specify provider routing, worker lifecycle, diagnostics, and capability
+  behavior. Provider integrations and provider kind additions remain separate
+  issues.
+
+## Impact
+
+The AI-free workspace shell remains usable without a provider or model. Core
+owns only pure policy and data types; provider I/O stays outside the event loop
+and outside `thegn-core`. No render path, wake path, or SQLite schema changes.
+
+## OpenSpec
+
+- `sandbox`: agent-only placements refuse shell-dependent operations with one
+  typed message.
+- `capability-catalog`: worker spawn/status/cancel/results are explicit,
+  capability-gated operations.
+- `diagnostics`: worker state transitions and stable error codes are
+  inspectable without exposing provider credentials.

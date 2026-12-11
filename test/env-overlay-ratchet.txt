@@ -613,6 +613,16 @@ voice.model
 voice.model_path
 voice.timeout_seconds
 voice.vocabulary
+# workers.* — routing, spend limits, and model defaults are reviewed operator
+# policy; they must not vary through ambient launcher environment.
+workers.allow_metered
+workers.default_budget_usd
+workers.default_effort
+workers.default_model
+workers.max_active
+workers.min_headroom_pct
+workers.metered_daily_usd
+workers.route
 watch.pr_interval_secs
 weather.api_key
 weather.forecast_days

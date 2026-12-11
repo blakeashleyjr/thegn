@@ -642,6 +642,7 @@ impl Config {
                 })
             }
             PlacementMode::Local | PlacementMode::K8s => None,
+            PlacementMode::AgentOnly => None,
         }
     }
 }

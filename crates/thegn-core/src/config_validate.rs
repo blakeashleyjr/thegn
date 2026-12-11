@@ -183,6 +183,7 @@ const SECURITY_RELEVANT_ROOTS: &[&str] = &[
     "tools",
     "usage",
     "voice",
+    "workers",
     "watch",
     "weather",
     "workspace",
@@ -876,7 +877,16 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     }
     batch!(crate::custom_cmd::validate_commands(&cfg.git_commands));
     batch!(cfg.autopilot.validate("autopilot"));
+    batch!(cfg.workers.validate());
     for (name, env) in &cfg.env {
+        if env.placement == crate::config::PlacementMode::AgentOnly
+            && env.provider.provider.trim().is_empty()
+        {
+            errs.push(format!(
+                "env.{name}.provider.provider must name the agent-only provider"
+            ));
+            stop!();
+        }
         if let Some(builder) = &env.builder {
             if env.placement != crate::config::PlacementMode::Ssh {
                 errs.push(format!(
@@ -2279,15 +2289,17 @@ mod tests {
         // — Vercel sandbox network egress (deny by default).
         // 111 → 112 (THE-2791): `[env.<name>] agent_failover` (AgentFailover)
         // — opt-in local-sandbox retry for headless agent launches.
+        // 112 → 114 (THE-2874): `[workers] route` and `default_effort`.
         // (THE-2291 added `azure-openai` as a `ModelProviderKind` variant, not
-        // a new enum, so the definition count stays 112.)
-        // 112 → 113 (THE-2970): `[merge.strategies]` strategy (MergeStrategyKind)
-        // — pure append-only conflict resolution for configured paths.
-        // 113 → 114: `[panel] plain_terminal` (PlainTerminalPanel) — the local
+        // a new enum, so it did not change the definition count.)
+        // 114 → 115 (THE-2970): `[merge.strategies]` strategy
+        // (MergeStrategyKind) — pure append-only conflict resolution for
+        // configured paths.
+        // 115 → 116: `[panel] plain_terminal` (PlainTerminalPanel) — the local
         // terminal panel default; explicit visibility is persisted per cwd.
         assert_eq!(
             defs.len(),
-            114,
+            116,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );

@@ -1523,6 +1523,13 @@
       "changes": [
         "the-3072-tab-strip-overflow"
       ]
+    },
+    {
+      "issue": "THE-2874",
+      "project": "Thegn hosted execution — pools and recovery",
+      "changes": [
+        "add-cloud-workers"
+      ]
     }
   ]
 }

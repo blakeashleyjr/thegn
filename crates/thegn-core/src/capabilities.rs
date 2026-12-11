@@ -178,7 +178,9 @@ fn proxy_path_credited(_backend: Backend, _path: EgressPath) -> bool {
 fn provider_kind(placement: &Placement) -> Option<EnvProviderKind> {
     match placement {
         Placement::Provider(p) => Some(EnvProviderKind::of(&p.provider)),
-        Placement::Local | Placement::Ssh(_) | Placement::K8s(_) => None,
+        Placement::Local | Placement::Ssh(_) | Placement::K8s(_) | Placement::AgentOnly { .. } => {
+            None
+        }
     }
 }
 
@@ -354,7 +356,9 @@ fn isolation_for(
     // the workload in its own infra, and a k8s pod is a container on a node we
     // don't control — both honestly a kernel we cannot harden ourselves.
     match placement {
-        Placement::Provider(_) => return IsolationClass::ProviderManaged,
+        Placement::Provider(_) | Placement::AgentOnly { .. } => {
+            return IsolationClass::ProviderManaged;
+        }
         // A pod shares its node's kernel (unless the cluster opts into a VM
         // RuntimeClass like Kata, which we can't detect — so under-promise).
         Placement::K8s(_) => return IsolationClass::SharedKernel,
@@ -429,6 +433,7 @@ fn projection_for(placement: &Placement) -> ProjectionMode {
         Placement::Ssh(_) => ProjectionMode::Sshfs,
         Placement::K8s(_) => ProjectionMode::InEnv,
         Placement::Provider(_) => ProjectionMode::Sync,
+        Placement::AgentOnly { .. } => ProjectionMode::InEnv,
     }
 }
 

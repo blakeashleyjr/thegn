@@ -719,7 +719,7 @@ silently not applied: `[sandbox]` (and everything nested under it),
 `[[agents]]`, `[[tools]]`, `[actions]`, `[git_commands]`, `[accounts]`,
 `[identities]`, `[hooks]`, `[lifecycle]`, `[env.*]`, `[host.*]`,
 `[host_discovery]`, `[placement]`, `[plugins]`, `[automations]`,
-`[pipeline]`, `[autopilot]`, `[daemon]`, `[serve]`, `[share]`, `[forward]`,
+`[pipeline]`, `[autopilot]`, `[workers]`, `[daemon]`, `[serve]`, `[share]`, `[forward]`,
 `[forges]`, `[git]`, `[editor]`, `[lsp]`, `[metrics]`, `[notifications]`,
 `[clipboard]`, `[apps]`, `[skills]`, `[tasks]`, `[toolchain]`, `[limits]`,
 `[presets]`, `[profiles]`, `[worktree_templates]`, `[watch]`, `[ci]`,
@@ -890,13 +890,23 @@ The `[usage]` scalar keys are exposed as `usageEnabled`, `usageStatusbar`,
 discovery exposes `hostDiscoveryTailnetEnabled` and
 `hostDiscoveryTailnetOnlineOnly`; `host_discovery.kind`,
 `host_discovery.tailnet.tag_filter` and `host_discovery.tailnet.tailscale_bin`
-are omitted.
+are omitted. The `[workers]` keys are also intentionally omitted from dedicated
+Home Manager options; configure them in the generated TOML file.
 
 `keys list` covers the keymap registry **and** the zone-local tables — the
 sidebar's row keys and each panel section's row-mode keys. Those are handled
 by the focused zone rather than the registry, so they are not rebindable, but
 they are listed so nothing is hidden. See [[keybindings]] for the rebindable
 set.
+
+`[workers]` configures agent-only cloud-worker routing. `route` is `auto`,
+`included`, or `metered`; metered providers also require `allow_metered = true`
+and are bounded by `metered_daily_usd`; zero daily spend disables metered
+dispatch. `min_headroom_pct` must be 0–100. `max_active = 0` disables all
+dispatch, while `default_model`, `default_effort`, and `default_budget_usd`
+provide request defaults (`default_budget_usd = 0` means no global budget
+override). Worker settings do not add
+provider support or enable a provider by themselves.
 
 The complete key-by-key documentation is the generated
 [[config-reference]] — schema/example coverage and generated-key coverage keep

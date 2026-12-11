@@ -102,6 +102,18 @@ migration_authority = "controller" # controller | any | disabled
 migration_executable = ""
 # migration_executable = "/home/me/.local/bin/thegn"
 
+# Agent-only workers use `thegn worker spawn`; these limits do not enable any
+# provider by themselves. Metered routing remains disabled unless opted in.
+[workers]
+# route = "auto" # auto | included | metered
+# allow_metered = false
+# min_headroom_pct = 10
+# max_active = 4
+# metered_daily_usd = 0.0
+# default_model = ""
+# default_effort = "medium" # low | medium | high | max
+# default_budget_usd = 0.0
+
 [ui]
 # TUI language: a BCP-47 code (e.g. "en-US", "ja-JP") or "auto". Selection
 # happens once at startup (restart to apply changes). Precedence is an explicit
