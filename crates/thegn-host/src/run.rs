@@ -5355,7 +5355,9 @@ fn handle_git_msg(
         GitMsg::CheckoutSel => match panel_ui.git.focus {
             GitView::Branches => {
                 if let Some(b) = sel_branch(panel_ui, model) {
-                    if b.is_head {
+                    if b.kind != thegn_svc::git::BranchRefKind::Local {
+                        model.status = "only local branches can be checked out here".into();
+                    } else if b.is_head {
                         model.status = "already checked out".into();
                     } else {
                         enqueue(panel_ui, model, GitOp::Checkout { refname: b.name });
@@ -5415,7 +5417,9 @@ fn handle_git_msg(
                 )));
             }
             gitui::MenuKind::BranchActions => {
-                if let Some(b) = sel_branch(panel_ui, model) {
+                if let Some(b) = sel_branch(panel_ui, model)
+                    && b.kind == thegn_svc::git::BranchRefKind::Local
+                {
                     *ov.menu = Some(menu::branch_actions_menu_held(
                         &b.name,
                         b.is_head,
@@ -5481,19 +5485,23 @@ fn handle_git_msg(
         }
         GitMsg::FastForward => {
             if let Some(b) = sel_branch(panel_ui, model) {
-                enqueue(
-                    panel_ui,
-                    model,
-                    GitOp::FastForward {
-                        branch: b.name,
-                        current: b.is_head,
-                    },
-                );
+                if b.kind == thegn_svc::git::BranchRefKind::Local {
+                    enqueue(
+                        panel_ui,
+                        model,
+                        GitOp::FastForward {
+                            branch: b.name,
+                            current: b.is_head,
+                        },
+                    );
+                }
             }
         }
         GitMsg::RebaseOntoSel => {
             if let Some(b) = sel_branch(panel_ui, model) {
-                if b.is_head {
+                if b.kind != thegn_svc::git::BranchRefKind::Local {
+                    model.status = "only local branches can be a rebase target here".into();
+                } else if b.is_head {
                     model.status = "cannot rebase a branch onto itself".into();
                 } else if let Some(marked_base) = panel_ui.git.mark_base.clone() {
                     confirm_git_op(
@@ -5517,7 +5525,9 @@ fn handle_git_msg(
         }
         GitMsg::DeleteSel => {
             if let Some(b) = sel_branch(panel_ui, model) {
-                if b.is_head {
+                if b.kind != thegn_svc::git::BranchRefKind::Local {
+                    model.status = "only local branches can be deleted here".into();
+                } else if b.is_head {
                     model.status = "cannot delete the checked-out branch".into();
                 } else if !b.held_by.is_empty() {
                     model.status = format!(

@@ -22,6 +22,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use thegn_core::gitrefs::BranchInfo;
+use thegn_svc::git::BranchRef;
 
 /// Backstop staleness bound. The ref-watcher does the prompt invalidation, so
 /// this only bounds how long a change that somehow slipped the watcher can
@@ -42,6 +43,30 @@ fn make_room<T>(cache: &mut HashMap<PathBuf, (T, Instant)>, path: &Path) {
 fn cache() -> &'static Mutex<HashMap<PathBuf, (Vec<BranchInfo>, Instant)>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Vec<BranchInfo>, Instant)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[allow(clippy::type_complexity)]
+fn refs_cache() -> &'static Mutex<HashMap<PathBuf, (Vec<BranchRef>, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Vec<BranchRef>, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The cached typed ref list for `repo_root` plus its age, if present.
+pub(crate) fn get_refs(repo_root: &Path) -> Option<(Vec<BranchRef>, Duration)> {
+    refs_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(repo_root)
+        .map(|(refs, at)| (refs.clone(), at.elapsed()))
+}
+
+/// Store a freshly-fetched typed ref list for `repo_root`.
+pub(crate) fn put_refs(repo_root: &Path, refs: Vec<BranchRef>) {
+    let mut cache = refs_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    make_room(&mut cache, repo_root);
+    cache.insert(repo_root.to_path_buf(), (refs, Instant::now()));
 }
 
 /// `(branch, worktree path)` for every worktree of a repo holding a branch
@@ -91,6 +116,10 @@ pub(crate) fn put(repo_root: &Path, branches: Vec<BranchInfo>) {
 /// (tiny, in-memory) map instead. Cheap — no I/O.
 pub(crate) fn invalidate_all() {
     cache().lock().unwrap().clear();
+    refs_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
     holders_cache().lock().unwrap().clear();
     // The memoised in-process HEAD reads share the same ref-move signal.
     crate::worktree_snapshot::invalidate_head_reads();

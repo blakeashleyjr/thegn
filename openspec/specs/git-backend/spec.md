@@ -64,6 +64,27 @@ Mutating git operations SHALL be performed via the git CLI to match git's exact 
 - **WHEN** a write operation (e.g. commit, branch creation) is invoked
 - **THEN** it is executed through the git CLI
 
+### Requirement: Branches panel lists typed refs
+
+The Branches panel SHALL list local branches, remote-tracking refs, and tags.
+Every row SHALL retain its canonical full refname through filtering and
+selection, and SHALL display a type label so refs with overlapping short names
+remain distinguishable. Local branch write actions SHALL be unavailable for
+remote-tracking and tag rows.
+
+#### Scenario: Refs share a short name
+
+- **WHEN** a local branch, remote-tracking ref, and tag have the same short
+  name
+- **THEN** the panel renders three rows with distinct type labels and full ref
+  identities
+
+#### Scenario: A non-local ref is selected
+
+- **WHEN** a remote-tracking ref or tag is selected
+- **THEN** local branch write actions such as checkout, delete, push, and
+  fast-forward are not dispatched
+
 ### Requirement: Tracked-file hydration parses NUL-framed paths strictly
 
 Tracked-file hydration SHALL request `git ls-files -z --deduplicate` and accept

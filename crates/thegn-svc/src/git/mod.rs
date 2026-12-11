@@ -165,6 +165,37 @@ pub struct Branch {
     pub is_head: bool,
 }
 
+/// The namespace a row in the Branches panel came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchRefKind {
+    Local,
+    RemoteTracking,
+    Tag,
+}
+
+impl BranchRefKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::RemoteTracking => "remote",
+            Self::Tag => "tag",
+        }
+    }
+}
+
+/// A Git ref shown in the Branches panel. `full_ref` is the canonical refname
+/// (for example `refs/heads/main` or `refs/tags/main`), so equal short names
+/// in different namespaces remain distinct through selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchRef {
+    pub kind: BranchRefKind,
+    pub full_ref: String,
+    pub name: String,
+    pub sha: String,
+    pub date: i64,
+    pub subject: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct WorktreeInfo {
     pub path: String,
@@ -641,6 +672,24 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
         thegn_core::gitrefs::parse_branches(&out)
     }
 
+    /// All local branches, remote-tracking refs, and tags for the Branches
+    /// panel. Ref names stay fully qualified so overlapping short names are
+    /// unambiguous to readers and action dispatch.
+    fn branch_refs(&self, loc: &GitLoc) -> Result<Vec<BranchRef>> {
+        let out = run(
+            loc,
+            &[
+                "for-each-ref",
+                "refs/heads",
+                "refs/remotes",
+                "refs/tags",
+                "--sort=-committerdate",
+                "--format=%(refname)\u{1f}%(objectname)\u{1f}%(committerdate:unix)\u{1f}%(contents:subject)",
+            ],
+        )?;
+        parse_branch_refs(&out)
+    }
+
     /// The stash as structured entries (empty on a stash-less repo). Routes
     /// through `run_status` so it rides the persistent bridge (no per-op spawn)
     /// and is bounded by the read timeout — a wedged git can't pin the hydration
@@ -792,6 +841,55 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     fn unstage(&self, loc: &GitLoc, path: &str) -> Result<()> {
         run_w(loc, &[], &["reset", "-q", "HEAD", "--", path]).map(|_| ())
     }
+}
+
+fn parse_branch_refs(out: &str) -> Result<Vec<BranchRef>> {
+    anyhow::ensure!(
+        out.is_empty() || out.ends_with('\n'),
+        "malformed ref list: missing final newline"
+    );
+    out.split_terminator('\n')
+        .enumerate()
+        .map(|(index, line)| {
+            let malformed = || anyhow::anyhow!("malformed ref row {}", index + 1);
+            let mut fields = line.splitn(4, '\u{1f}');
+            let full_ref = fields.next().ok_or_else(malformed)?.to_string();
+            let (kind, prefix) = if full_ref.starts_with("refs/heads/") {
+                (BranchRefKind::Local, "refs/heads/")
+            } else if full_ref.starts_with("refs/remotes/") {
+                (BranchRefKind::RemoteTracking, "refs/remotes/")
+            } else if full_ref.starts_with("refs/tags/") {
+                (BranchRefKind::Tag, "refs/tags/")
+            } else {
+                anyhow::bail!("unsupported ref namespace on row {}", index + 1);
+            };
+            let name = full_ref
+                .strip_prefix(prefix)
+                .filter(|name| !name.is_empty())
+                .ok_or_else(malformed)?
+                .to_string();
+            let sha = fields.next().ok_or_else(malformed)?.to_string();
+            anyhow::ensure!(
+                matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                "malformed ref object id on row {}",
+                index + 1
+            );
+            let date = fields
+                .next()
+                .ok_or_else(malformed)?
+                .parse::<i64>()
+                .unwrap_or(0);
+            let subject = fields.next().ok_or_else(malformed)?.to_string();
+            Ok(BranchRef {
+                kind,
+                full_ref,
+                name,
+                sha,
+                date,
+                subject,
+            })
+        })
+        .collect()
 }
 
 /// The permanent fallback: every op via the `git` CLI (through `GitLoc`, so it
@@ -4984,6 +5082,35 @@ mod tests {
             full.iter().find(|b| b.name == "main").unwrap().subject,
             "second"
         );
+    }
+
+    #[test]
+    fn branch_refs_keep_overlapping_branch_tag_and_remote_identities() {
+        let repo = testutil::TestRepo::new("branch-refs");
+        repo.commit_file("a.txt", "1", "first");
+        testutil::git_in(&repo.dir, &["branch", "release"]);
+        testutil::git_in(&repo.dir, &["tag", "release"]);
+        testutil::git_in(
+            &repo.dir,
+            &["update-ref", "refs/remotes/origin/release", "HEAD"],
+        );
+
+        let refs = CliGit.branch_refs(&repo.loc()).unwrap();
+        assert!(refs.iter().any(|reference| {
+            reference.kind == BranchRefKind::Local
+                && reference.full_ref == "refs/heads/release"
+                && reference.name == "release"
+        }));
+        assert!(refs.iter().any(|reference| {
+            reference.kind == BranchRefKind::RemoteTracking
+                && reference.full_ref == "refs/remotes/origin/release"
+                && reference.name == "origin/release"
+        }));
+        assert!(refs.iter().any(|reference| {
+            reference.kind == BranchRefKind::Tag
+                && reference.full_ref == "refs/tags/release"
+                && reference.name == "release"
+        }));
     }
 
     #[test]

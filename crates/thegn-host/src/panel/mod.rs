@@ -692,6 +692,9 @@ pub struct PrBadge {
 /// One row of the branches section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchRow {
+    pub kind: thegn_svc::git::BranchRefKind,
+    /// Canonical Git refname; unlike `name`, this is unique across namespaces.
+    pub full_ref: String,
     pub name: String,
     pub is_head: bool,
     /// Other Git worktrees currently holding this branch (host paths).
@@ -861,9 +864,9 @@ pub struct PanelData {
     /// Per-directory change totals, computed once alongside `changes` during
     /// hydration so the Files renderer does no dirs-by-changes scans.
     pub dir_changes: std::collections::HashMap<String, DirChange>,
-    /// Local branches with upstream/divergence + PR badges (branches section).
+    /// Typed local, remote-tracking, and tag refs (Branches section).
     pub branches: Vec<BranchRow>,
-    /// Load state for the demand-fetched local branch list.
+    /// Load state for the demand-fetched ref list.
     pub branches_load: crate::panel::gitui::DocLoad,
     /// Structured recent commits (commits section + graph feed). Loaded from
     /// cache synchronously; refreshed by a background `git log` worker.

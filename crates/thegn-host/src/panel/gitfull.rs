@@ -96,7 +96,7 @@ fn list_indices(ui: &PanelUi, data: &PanelData, view: GitView) -> Vec<usize> {
             data.changes[i].path.clone()
         }),
         GitView::Branches => filtered_indices(ui, view, data.branches.len(), |i| {
-            data.branches[i].name.clone()
+            format!("{} {}", data.branches[i].kind.label(), data.branches[i].name)
         }),
         GitView::Commits => filtered_indices(ui, view, data.commits.len(), |i| {
             format!("{} {}", data.commits[i].short, data.commits[i].subject)
@@ -310,6 +310,8 @@ fn item_segs(data: &PanelData, view: GitView, src: usize) -> (Vec<Seg>, usize) {
             let prefix = vec![sp(1), if b.is_head { seg(ac(), "*") } else { sp(1) }, sp(1)];
             let indent = seg::seg_width(&prefix);
             let mut v = prefix;
+            v.push(seg(hue(Hue::Teal), b.kind.label()));
+            v.push(sp(1));
             v.push(seg(if b.is_head { t() } else { d() }, b.name.clone()));
             if b.ahead > 0 {
                 v.push(seg(hue(Hue::Green), format!(" ⇡{}", b.ahead)));
@@ -951,7 +953,7 @@ pub(crate) fn selected_branch(ui: &PanelUi, data: &PanelData) -> Option<(String,
         .get(GitView::Branches)
         .min(ix.len().saturating_sub(1));
     ix.get(cur)
-        .map(|&s| (data.branches[s].name.clone(), data.branches[s].sha.clone()))
+        .map(|&s| (data.branches[s].full_ref.clone(), data.branches[s].sha.clone()))
 }
 
 /// The branches main region: a cheap linear commit list titled with the
@@ -965,9 +967,16 @@ fn branches_region(data: &PanelData, ui: &PanelUi, avail: usize) -> Vec<PanelRow
         .min(ix.len().saturating_sub(1));
     let selected = ix
         .get(cur)
-        .map(|&s| (data.branches[s].name.clone(), data.branches[s].sha.clone()));
+        .map(|&s| {
+            (
+                data.branches[s].full_ref.clone(),
+                data.branches[s].name.clone(),
+                data.branches[s].sha.clone(),
+            )
+        });
     let head = data.branch.clone();
-    let (name, tip) = selected.unwrap_or_else(|| (head.clone(), String::new()));
+    let (refname, name, tip) =
+        selected.unwrap_or_else(|| (head.clone(), head.clone(), String::new()));
     // The selected branch's own log when the demand-driven fetch has landed;
     // HEAD's list (titled honestly) while it's still out or absent —
     // captioning main's commits as "feature-x — recent commits" was a lie.
@@ -975,7 +984,7 @@ fn branches_region(data: &PanelData, ui: &PanelUi, avail: usize) -> Vec<PanelRow
         .git
         .branch_log
         .as_ref()
-        .filter(|(n, t, _)| *n == name && *t == tip);
+        .filter(|(n, t, _)| *n == refname && *t == tip);
     let mut title_segs = vec![seg(ac(), name.clone()).bold()];
     match fetched.map(|(_, _, result)| result) {
         Some(Ok(_)) => title_segs.push(seg(g2(), " — recent commits".to_string())),
@@ -1686,6 +1695,8 @@ mod tests {
         m.panel.changes = vec![change("src/a.rs"), change("src/b.rs")];
         m.panel.branches = vec![
             BranchRow {
+                kind: thegn_svc::git::BranchRefKind::Local,
+                full_ref: "refs/heads/feat/full".into(),
                 name: "feat/full".into(),
                 is_head: true,
                 held_by: vec![],
@@ -1704,6 +1715,8 @@ mod tests {
                 }),
             },
             BranchRow {
+                kind: thegn_svc::git::BranchRefKind::Local,
+                full_ref: "refs/heads/main".into(),
                 name: "main".into(),
                 is_head: false,
                 held_by: vec![],
@@ -2671,12 +2684,12 @@ mod tests {
     }
 
     #[test]
-    fn selected_branch_returns_name_and_tip() {
+    fn selected_branch_returns_full_ref_and_tip() {
         let m = model();
         let selected = selected_branch(&ui(GitView::Branches), &m.panel);
         assert_eq!(
             selected,
-            Some(("feat/full".into(), "sha00aaaaaaaaaa".into()))
+            Some(("refs/heads/feat/full".into(), "sha00aaaaaaaaaa".into()))
         );
     }
 
@@ -2685,7 +2698,7 @@ mod tests {
         let m = model();
         let mut u = ui(GitView::Branches);
         u.git.branch_log = Some((
-            "feat/full".into(),
+            "refs/heads/feat/full".into(),
             "sha-old".into(),
             Ok(vec![CommitRow {
                 subject: "stale log row".into(),
@@ -2713,7 +2726,7 @@ mod tests {
         let m = model();
         let mut u = ui(GitView::Branches);
         u.git.branch_log = Some((
-            "feat/full".into(),
+            "refs/heads/feat/full".into(),
             "sha00aaaaaaaaaa".into(),
             Err("git log failed\nUse '--' to separate paths\u{202e}[31m".into()),
         ));
