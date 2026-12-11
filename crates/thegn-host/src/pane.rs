@@ -79,6 +79,9 @@ pub enum ExecOpen {
 /// only after absence is proven.
 pub enum ExecFallback {
     Prepared(thegn_svc::provider::ExecSpec),
+    // Existing production attach callers still pass prepared specs while they
+    // migrate to deferred resolution.
+    #[allow(dead_code)]
     Deferred(
         Box<
             dyn FnOnce() -> futures::future::BoxFuture<'static, Result<thegn_svc::provider::ExecSpec>>
@@ -1311,6 +1314,7 @@ async fn relay_exec_owned(
                     target: "thegn::sandbox", pane = id, sandbox = %sandbox_id, session = %session,
                     "persisted session is authoritatively absent; opening a FRESH session (the previous shell's state is gone)"
                 );
+                // Prepare a replacement only after this exact session is known absent.
                 let spec = if let Some(spec) = reopen_spec.as_ref() {
                     Ok(spec.clone())
                 } else if let Some(resolve) = deferred_fallback.take() {
@@ -1500,7 +1504,7 @@ async fn relay_exec_owned(
                             crate::pane_recovery::Recovery::Cancelled => {
                                 crate::pane_recovery::close_owned(
                                     source.as_ref(),
-                                    Some(sid.clone()),
+                                    sid,
                                     detach_on_drop.load(std::sync::atomic::Ordering::Relaxed),
                                 )
                                 .await;
@@ -2996,6 +3000,213 @@ mod tests {
             .unwrap();
         assert_eq!(resolver_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn owner_close_immediately_before_fallback_resolution_completes_discards_result() {
+        let (_frames_tx, frames) = tokio_mpsc::channel(1);
+        let (control, _downstream) = tokio_mpsc::channel(1);
+        let (_sid_tx, session_id) = tokio::sync::watch::channel(Some("replacement".into()));
+        let opens = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let source = Arc::new(TestSource {
+            session: Mutex::new(Some(ExecSession {
+                frames,
+                control,
+                session_id,
+            })),
+            kills: Arc::new(Mutex::new(Vec::new())),
+            opens: opens.clone(),
+        });
+        let resolver_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let resolver_count = resolver_calls.clone();
+        let (events, _event_rx) = tokio_mpsc::channel(8);
+        let (controls, control_rx) = tokio_mpsc::channel(1);
+        relay_exec(
+            7,
+            source,
+            "daemon".into(),
+            "local".into(),
+            ExecOpen::Attach {
+                session: "dead-sid".into(),
+                cols: 80,
+                rows: 24,
+                fallback: ExecFallback::Deferred(Box::new(move || {
+                    resolver_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async move {
+                        drop(controls);
+                        Ok(thegn_svc::provider::ExecSpec {
+                            argv: vec!["/bin/sh".into()],
+                            tty: true,
+                            cols: 80,
+                            rows: 24,
+                            env: vec![],
+                            cwd: None,
+                        })
+                    })
+                })),
+            },
+            events,
+            None,
+            control_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        )
+        .await;
+
+        assert_eq!(resolver_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    struct DeferredReconnectSource {
+        attached: Mutex<Option<ExecSession>>,
+        replacement: Mutex<Option<ExecSession>>,
+        opened_specs: Mutex<Vec<thegn_svc::provider::ExecSpec>>,
+    }
+
+    impl crate::pane_source::ExecSource for DeferredReconnectSource {
+        fn open<'a>(
+            &'a self,
+            spec: &'a thegn_svc::provider::ExecSpec,
+        ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            Box::pin(async move {
+                self.opened_specs.lock().unwrap().push(spec.clone());
+                self.replacement
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("replacement exhausted"))
+            })
+        }
+
+        fn attach<'a>(
+            &'a self,
+            session: &'a str,
+            _: u16,
+            _: u16,
+        ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            Box::pin(async move {
+                assert_eq!(session, "deferred-reconnect-sid");
+                self.attached
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("session gone (reaped)"))
+            })
+        }
+
+        fn session_absent<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> futures::future::BoxFuture<'a, Result<bool>> {
+            Box::pin(async { Ok(true) })
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_reconnect_replays_then_opens_once_with_resolved_configuration() {
+        let (replay_tx, replay_frames) = tokio_mpsc::channel(8);
+        replay_tx
+            .send(ExecFrame::Stdout(b"replayed".to_vec()))
+            .await
+            .unwrap();
+        let (replay_control, mut replay_control_rx) = tokio_mpsc::channel(8);
+        let (_replay_sid_tx, replay_sid) =
+            tokio::sync::watch::channel(Some("deferred-reconnect-sid".into()));
+        let (replacement_frames_tx, replacement_frames) = tokio_mpsc::channel(8);
+        let (replacement_control, _replacement_control_rx) = tokio_mpsc::channel(8);
+        let (_replacement_sid_tx, replacement_sid) =
+            tokio::sync::watch::channel(Some("replacement-sid".into()));
+        let source = Arc::new(DeferredReconnectSource {
+            attached: Mutex::new(Some(ExecSession {
+                frames: replay_frames,
+                control: replay_control,
+                session_id: replay_sid,
+            })),
+            replacement: Mutex::new(Some(ExecSession {
+                frames: replacement_frames,
+                control: replacement_control,
+                session_id: replacement_sid,
+            })),
+            opened_specs: Mutex::new(Vec::new()),
+        });
+        let resolver_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let resolver_count = resolver_calls.clone();
+        let (events, mut event_rx) = tokio_mpsc::channel(16);
+        let (controls, control_rx) = tokio_mpsc::channel(8);
+        let resolved = thegn_svc::provider::ExecSpec {
+            argv: vec!["/bin/custom-shell".into(), "--login".into()],
+            tty: true,
+            cols: 80,
+            rows: 24,
+            env: vec![("TASK_MODE".into(), "review".into())],
+            cwd: Some("/workspace/project".into()),
+        };
+        let resolver_spec = resolved.clone();
+        let relay = tokio::spawn(relay_exec_owned(
+            8,
+            source.clone(),
+            "daemon".into(),
+            "local".into(),
+            ExecOpen::Attach {
+                session: "deferred-reconnect-sid".into(),
+                cols: 80,
+                rows: 24,
+                fallback: ExecFallback::Deferred(Box::new(move || {
+                    resolver_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async move { Ok(resolver_spec) })
+                })),
+            },
+            events,
+            None,
+            control_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            None,
+        ));
+
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), event_rx.recv())
+                .await
+                .unwrap(),
+            Some(PaneEvent::Output(8, bytes)) if bytes == b"replayed"
+        ));
+        controls
+            .send(ExecControl::Resize { cols: 101, rows: 37 })
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                replay_control_rx.recv(),
+            )
+            .await
+            .unwrap(),
+            Some(ExecControl::Resize { cols: 101, rows: 37 })
+        );
+        drop(replay_tx);
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), event_rx.recv())
+                .await
+                .unwrap(),
+            Some(PaneEvent::SessionFallback(8))
+        ));
+        let opened = source.opened_specs.lock().unwrap();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].argv, resolved.argv);
+        assert_eq!(opened[0].tty, resolved.tty);
+        assert_eq!(opened[0].env, resolved.env);
+        assert_eq!(opened[0].cwd, resolved.cwd);
+        assert_eq!((opened[0].cols, opened[0].rows), (101, 37));
+        drop(opened);
+        assert_eq!(resolver_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        drop(controls);
+        tokio::time::timeout(std::time::Duration::from_secs(1), relay)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(replacement_frames_tx);
     }
 
     /// The reconnect ladder's silent reopen is a DEGRADE, not a resume: the

@@ -47,7 +47,11 @@ pub(crate) async fn cancellable<T>(
             return None;
         }
         tokio::select! {
-            result = &mut future => return Some(result),
+            result = &mut future => {
+                // The owner may close while the ready future is being polled.
+                // Cancellation wins before callers can start a replacement.
+                return if controls.is_closed() { None } else { Some(result) };
+            },
             _ = tokio::time::sleep(Duration::from_millis(25)) => {}
         }
     }
