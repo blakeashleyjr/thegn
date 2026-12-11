@@ -18,6 +18,17 @@ path but not its parser. A repo-root `.thegn.toml`, `.thegn.yaml`,
 and JSON; if multiple readable candidates exist, thegn warns which path won
 and which paths were ignored.
 
+Stable includes placement, SSH/mosh remote worktrees, Sprites, Vercel Sandbox,
+Observe, plugin app tabs, issue trackers, and opt-in voice. Admission preserves
+Kubernetes and provider environments plus the configured host pool. When Iroh
+is compiled in, direct-Iroh commands share the stable `Remote` channel gate.
+Individual surfaces may still restrict access; for example, `thegn fleet`
+filters stable inventory to Sprites and Vercel. The Lead agent remains
+experimental except when in-app setup writes `[lead] preview = true`, which
+config resolution preserves. The new sandbox backends and related confinement,
+egress, plugin, preset, and escalation features are experimental.
+`thegn doctor` reports feature channel status.
+
 The repo `[issues]` overlay is restrict-only. A repo may narrow an unpinned
 global scope, including choosing the default destination for user-initiated
 creates, but never widen it: `providers` is intersected with the globally
@@ -381,8 +392,7 @@ for that event:
 [hooks]
 pre_create = ["./.thegn/pre-create.sh"]
 post_create = [
-  { command = "pnpm install --frozen-lockfile", wait = false,
-    timeout_secs = 120, on_failure = "warn" },
+  { command = "pnpm install --frozen-lockfile", wait = false, timeout_secs = 120, on_failure = "warn" },
 ]
 pre_destroy = ["docker compose down"]
 post_destroy = []
@@ -714,20 +724,20 @@ not having one.
 
 Unknown keys depend on where they are. In a **security-relevant** table they
 refuse the launch, because "ignored" there can mean a policy you wrote is
-silently not applied: `[sandbox]` (and everything nested under it),
-`[database]`, `[remote]`, `[network]`, `[merge]`, `[merge_queue]`, `[pr_queue]`,
-`[[agents]]`, `[[tools]]`, `[actions]`, `[git_commands]`, `[accounts]`,
-`[identities]`, `[hooks]`, `[lifecycle]`, `[env.*]`, `[host.*]`,
-`[host_discovery]`, `[placement]`, `[plugins]`, `[automations]`,
-`[pipeline]`, `[autopilot]`, `[workers]`, `[daemon]`, `[serve]`, `[share]`, `[forward]`,
-`[forges]`, `[git]`, `[editor]`, `[lsp]`, `[metrics]`, `[notifications]`,
-`[clipboard]`, `[apps]`, `[skills]`, `[tasks]`, `[toolchain]`, `[limits]`,
-`[presets]`, `[profiles]`, `[worktree_templates]`, `[watch]`, `[ci]`,
-`[pr]`, `[issues]`, `[jobs]`, `[model_proxy]`, `[mcp]`, `[mcp_proxy]`,
-`[mcp_servers.*]`, `[managed_tools.*]`, `[calendar]`, `[voice]`, `[lead]`, `[pins]`,
-`[secrets]`, `[credentials]`, `[bundle]`, `[zone.*]`,
-`[weather]`, `[usage]`, `[disk]`, `[drawer]`, `[media]`, `[stats]`, and the
-per-project overlay
+silently not applied: `[accounts]`, `[actions]`, `[[agents]]`, `[apps]`,
+`[automations]`, `[autopilot]`, `[bundle]`, `[calendar]`, `[ci]`,
+`[clipboard]`, `[credentials]`, `[daemon]`, `[database]`, `[disk]`, `[drawer]`,
+`[editor]`, `[env.*]`, `[forges]`, `[forward]`, `[git]`, `[git_commands]`,
+`[hooks]`, `[host.*]`, `[host_discovery]`, `[identities]`, `[inbox]`, `[issues]`,
+`[jobs]`, `[lead]`, `[lifecycle]`, `[limits]`, `[lsp]`, `[managed_tools.*]`,
+`[media]`, `[merge]`, `[merge_queue]`, `[metrics]`, `[mcp]`, `[mcp_proxy]`,
+`[mcp_servers.*]`, `[model_proxy]`, `[network]`, `[notifications]`,
+`[observe]`, `[pins]`, `[pipeline]`, `[placement]`, `[plugins]`, `[pr]`,
+`[pr_queue]`, `[presets]`, `[profiles]`, `[project.<slug>]`, `[remote]`,
+`[sandbox]` (including nested tables), `[secrets]`, `[serve]`, `[share]`, `[skills]`,
+`[stats]`, `[tasks]`, `[[tools]]`, `[toolchain]`, `[usage]`, `[voice]`, `[watch]`,
+`[weather]`, `[workers]`, `[workspace.<slug>]` (the legacy spelling),
+`[worktree_templates]`, and `[zone.*]`. The per-project overlay
 `[project.<slug>]` (also written `[workspace.<slug>]`, which is normalized to
 `[project.<slug>]`) — that subtree holds accounts, hooks, sandbox mounts, the
 queues, ci, autopilot, the MCP scope ceiling, env bundles, git and editor.

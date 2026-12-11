@@ -158,6 +158,96 @@ fn the_rail_the_body_and_the_legend_are_all_drawn() {
 }
 
 #[test]
+fn stage_rail_golden_frames_separate_long_labels_at_narrow_and_wide_widths() {
+    crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Full, || {
+        let mut cfg = config();
+        cfg.pipeline.stages = vec![
+            stage("architectural-design", Some("implementation-coding")),
+            stage("implementation-coding", Some("independent-review")),
+            stage("independent-review", None),
+        ];
+        let r = roster(vec![]);
+        let h = hist();
+        let gl = crate::caps::active_glyphs();
+
+        // At 80 columns each stage gets 24 cells, including a separator cell
+        // for the first two. Assert both rail rows so the frame-wide ellipsis
+        // cannot accidentally stand in for a missing or truncated heading.
+        let narrow_screen = Rect::full(80, 24);
+        let narrow = PipelineBoard::open(&r, &cfg, &ctx_at(&h, narrow_screen));
+        let narrow_frame = render_text(&narrow, 80, 24);
+        let narrow_rows: Vec<&str> = narrow_frame.lines().collect();
+        let narrow_header_ix = narrow_rows
+            .iter()
+            .position(|line| line.contains("architectural-desi"))
+            .expect("narrow header row is rendered");
+        let narrow_header = narrow_rows[narrow_header_ix];
+        let narrow_flow = narrow_rows[narrow_header_ix + 1];
+        let narrow_header_golden = format!(
+            "architectural-desi{} 0/2{}implementation-cod{} 0/2{}independent-review 0/2",
+            gl.ellipsis,
+            gl.box_v,
+            gl.ellipsis,
+            gl.box_v,
+        );
+        let narrow_flow_golden = format!(
+            "archit{}  → implementat{}{}implem{}  → independent{}{}independent-review-ag{}",
+            gl.ellipsis,
+            gl.ellipsis,
+            gl.box_v,
+            gl.ellipsis,
+            gl.ellipsis,
+            gl.box_v,
+            gl.ellipsis,
+        );
+        assert!(
+            narrow_header.contains(&narrow_header_golden),
+            "unexpected narrow heading rail: {narrow_header:?}"
+        );
+        assert!(
+            narrow_flow.contains(&narrow_flow_golden),
+            "unexpected narrow flow rail: {narrow_flow:?}"
+        );
+
+        // At 160 columns the interior is 144 cells: each stage gets 48, and
+        // the first two header loads leave 23 and 22 padding cells before the
+        // separator. The flow golden also pins both arrow destinations.
+        let wide_screen = Rect::full(160, 40);
+        let wide = PipelineBoard::open(&r, &cfg, &ctx_at(&h, wide_screen));
+        let wide_frame = render_text(&wide, 160, 40);
+        let wide_rows: Vec<&str> = wide_frame.lines().collect();
+        let wide_header_ix = wide_rows
+            .iter()
+            .position(|line| line.contains("architectural-design"))
+            .expect("wide header row is rendered");
+        let wide_header = wide_rows[wide_header_ix];
+        let wide_flow = wide_rows[wide_header_ix + 1];
+        let wide_header_golden = format!(
+            "architectural-design 0/2{}{}implementation-coding 0/2{}{}independent-review 0/2",
+            " ".repeat(23),
+            gl.box_v,
+            " ".repeat(22),
+            gl.box_v,
+        );
+        let wide_flow_golden = format!(
+            "architectural-design-{}  → implementation-coding{}implementation-coding-ag{}  → independent-review{}independent-review-agent  model error",
+            gl.ellipsis,
+            gl.box_v,
+            gl.ellipsis,
+            gl.box_v,
+        );
+        assert!(
+            wide_header.contains(&wide_header_golden),
+            "unexpected wide heading rail: {wide_header:?}"
+        );
+        assert!(
+            wide_flow.contains(&wide_flow_golden),
+            "unexpected wide flow rail: {wide_flow:?}"
+        );
+    });
+}
+
+#[test]
 fn a_configured_but_empty_stage_is_still_a_visible_column() {
     let (b, _h) = open_on(Rect::full(140, 40), &roster(vec![]));
     assert_eq!(b.board.columns.len(), 3);

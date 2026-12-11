@@ -15,7 +15,7 @@
 //! key under it. Root-level (pre-section) keys may be documented anywhere.
 
 mod common;
-use common::{Required, section_matches, walk};
+use common::{Required, resolve, section_matches, walk};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -169,6 +169,136 @@ fn scan_example(text: &str) -> Documented {
     doc
 }
 
+/// Check every table/key in a TOML value against the Config schema. Dynamic
+/// map keys use `additionalProperties`; arrays of config structs use `items`.
+fn unknown_config_paths(
+    defs: &serde_json::Map<String, Value>,
+    schema: &Value,
+    value: &toml::Value,
+    path: &mut Vec<String>,
+    unknown: &mut Vec<String>,
+) {
+    let schemas = schema_alternatives(defs, schema);
+    match value {
+        toml::Value::Table(table) => {
+            for (key, child) in table {
+                path.push(key.clone());
+                let child_schemas: Vec<&Value> = schemas
+                    .iter()
+                    .filter_map(|schema| {
+                        schema
+                            .get("properties")
+                            .and_then(Value::as_object)
+                            .and_then(|properties| properties.get(key))
+                            .or_else(|| schema.get("additionalProperties"))
+                    })
+                    .collect();
+                if !child_schemas.is_empty() {
+                    unknown_config_paths_many(defs, &child_schemas, child, path, unknown);
+                } else {
+                    unknown.push(path.join("."));
+                }
+                path.pop();
+            }
+        }
+        toml::Value::Array(array) => {
+            let items: Vec<&Value> = schemas
+                .iter()
+                .filter_map(|schema| schema.get("items"))
+                .collect();
+            if !items.is_empty() {
+                for child in array {
+                    unknown_config_paths_many(defs, &items, child, path, unknown);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Return every schema branch that may describe this value. This matters for
+/// untagged config enums such as `HookEntry`, whose string shorthand and object
+/// form are represented by `anyOf` in schemars' output.
+fn schema_alternatives<'a>(
+    defs: &'a serde_json::Map<String, Value>,
+    schema: &'a Value,
+) -> Vec<&'a Value> {
+    let schema = resolve(defs, schema);
+    let branches = schema
+        .get("anyOf")
+        .or_else(|| schema.get("oneOf"))
+        .or_else(|| schema.get("allOf"))
+        .and_then(Value::as_array);
+    if let Some(branches) = branches {
+        branches
+            .iter()
+            .flat_map(|branch| schema_alternatives(defs, branch))
+            .collect()
+    } else {
+        vec![schema]
+    }
+}
+
+fn unknown_config_paths_many(
+    defs: &serde_json::Map<String, Value>,
+    schemas: &[&Value],
+    value: &toml::Value,
+    path: &mut Vec<String>,
+    unknown: &mut Vec<String>,
+) {
+    // Try every candidate schema and keep the one that recognizes the most
+    // input. A TOML object from an untagged enum should be checked against its
+    // object branch, not rejected because the string branch has no properties.
+    let mut best = Vec::new();
+    for schema in schemas {
+        let mut candidate = Vec::new();
+        unknown_config_paths(defs, schema, value, path, &mut candidate);
+        if candidate.len() < best.len() || best.is_empty() {
+            best = candidate;
+        }
+        if best.is_empty() {
+            break;
+        }
+    }
+    unknown.extend(best);
+}
+
+fn configuration_schema() -> (Value, serde_json::Map<String, Value>) {
+    let schema = schemars::schema_for!(thegn_core::config::Config);
+    let root = serde_json::to_value(&schema).expect("schema serializes");
+    let defs = root
+        .get("$defs")
+        .or_else(|| root.get("definitions"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    (root, defs)
+}
+
+fn parse_toml_document(text: &str) -> Result<toml::Value, toml::de::Error> {
+    text.parse::<toml::Table>().map(toml::Value::Table)
+}
+
+fn parse_toml_fences(text: &str) -> Vec<String> {
+    let mut fences = Vec::new();
+    let mut fence = Vec::new();
+    let mut in_toml = false;
+    for line in text.lines() {
+        if !in_toml {
+            if line.trim_start().starts_with("```toml") {
+                in_toml = true;
+                fence.clear();
+            }
+        } else if line.trim_start().starts_with("```") {
+            fences.push(fence.join("\n"));
+            in_toml = false;
+        } else {
+            fence.push(line);
+        }
+    }
+    fences
+}
+
 #[test]
 fn example_config_documents_every_section_and_key() {
     let schema = schemars::schema_for!(thegn_core::config::Config);
@@ -176,6 +306,7 @@ fn example_config_documents_every_section_and_key() {
     let empty = serde_json::Map::new();
     let defs = root
         .get("$defs")
+        .or_else(|| root.get("definitions"))
         .and_then(Value::as_object)
         .unwrap_or(&empty);
 
@@ -239,6 +370,75 @@ fn example_config_documents_every_section_and_key() {
         missing_sections.join("\n  "),
         missing_keys.join("\n  "),
     );
+}
+
+#[test]
+fn configuration_help_toml_keys_exist_in_config_schema() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/help/configuration.md");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+    let (root, defs) = configuration_schema();
+    let mut missing = Vec::new();
+    for fence in parse_toml_fences(&text) {
+        let value = parse_toml_document(&fence)
+            .unwrap_or_else(|e| panic!("configuration help has invalid TOML: {e}\n{fence}"));
+        unknown_config_paths(&defs, &root, &value, &mut Vec::new(), &mut missing);
+    }
+    assert!(
+        missing.is_empty(),
+        "configuration help contains keys absent from Config schema:\n  {}",
+        missing.join("\n  ")
+    );
+}
+
+#[test]
+fn configuration_help_schema_check_accepts_agent_env_maps() {
+    let (root, defs) = configuration_schema();
+    let value = parse_toml_document(r#"
+        [[agents]]
+        name = "reviewer"
+        env = { CLAUDE_CONFIG_DIR = "~/.thegn/accounts/review" }
+
+        [[agents.backends]]
+        name = "pi-local"
+        env = { PI_CODING_AGENT_DIR = "~/.pi" }
+    "#)
+    .expect("agent TOML parses");
+    let mut unknown = Vec::new();
+    unknown_config_paths(&defs, &root, &value, &mut Vec::new(), &mut unknown);
+    assert!(unknown.is_empty(), "unexpected schema paths: {unknown:?}");
+}
+
+#[test]
+fn configuration_help_schema_check_rejects_unknown_tables_and_nested_fields() {
+    let (root, defs) = configuration_schema();
+    let unknown_table = parse_toml_document("[sandbox.typo_table]\n")
+        .expect("test TOML parses");
+    let mut unknown = Vec::new();
+    unknown_config_paths(&defs, &root, &unknown_table, &mut Vec::new(), &mut unknown);
+    assert_eq!(unknown, vec!["sandbox.typo_table".to_string()]);
+
+    let unknown_field = parse_toml_document("[hooks]\nunknown_hook = []\n")
+        .expect("test TOML parses");
+    unknown.clear();
+    unknown_config_paths(&defs, &root, &unknown_field, &mut Vec::new(), &mut unknown);
+    assert_eq!(unknown, vec!["hooks.unknown_hook".to_string()]);
+}
+
+#[test]
+fn configuration_help_hook_array_table_snippet_parses_and_matches_schema() {
+    let (root, defs) = configuration_schema();
+    let value = parse_toml_document(r#"
+        [hooks]
+        post_create = [
+          { command = "pnpm install --frozen-lockfile", wait = false, timeout_secs = 120, on_failure = "warn" },
+        ]
+    "#)
+    .expect("hook TOML parses");
+    let mut unknown = Vec::new();
+    unknown_config_paths(&defs, &root, &value, &mut Vec::new(), &mut unknown);
+    assert!(unknown.is_empty(), "unexpected schema paths: {unknown:?}");
 }
 
 /// The example must also stay *parseable* as the real `Config` once the

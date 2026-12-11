@@ -148,10 +148,13 @@ pub(crate) fn rail(board: &Board, active_col: usize, width: usize) -> [Line; 2] 
     let cw = board.col_w;
     let mut names: Vec<Seg> = Vec::new();
     let mut flows: Vec<Seg> = Vec::new();
+    let separator_w = crate::seg::cells(gl.box_v);
     for (i, col) in board.columns.iter().enumerate() {
         let head = &col.head;
         let load = load_label(head);
-        let name_w = cw.saturating_sub(crate::seg::cells(&load) + 2);
+        let has_next = i + 1 < board.columns.len();
+        let content_w = cw.saturating_sub(if has_next { separator_w } else { 0 });
+        let name_w = content_w.saturating_sub(crate::seg::cells(&load) + 1);
         let name_tone = if i == active_col {
             Tok::Slot(S::Accent)
         } else if is_unstaged(head) || !head.configured {
@@ -162,7 +165,13 @@ pub(crate) fn rail(board: &Board, active_col: usize, width: usize) -> [Line; 2] 
         names.push(seg(name_tone, trunc(&head.name, name_w)).bold());
         names.push(sp(1));
         names.push(seg(Tok::Slot(S::Faint), load));
-        names = pad(names, cw * (i + 1));
+        names = pad(
+            names,
+            cw * (i + 1) - if has_next { separator_w } else { 0 },
+        );
+        if has_next {
+            names.push(seg(Tok::Slot(S::Faint), gl.box_v));
+        }
 
         // `agent → next`: the next-stage arrow is what a supervisor reads the
         // rail for. The arrow sits at the column's right edge, pointing into
@@ -175,7 +184,7 @@ pub(crate) fn rail(board: &Board, active_col: usize, width: usize) -> [Line; 2] 
             None => Vec::new(),
         };
         let arrow_w = crate::seg::seg_width(&arrow);
-        let agent_w = cw.saturating_sub(arrow_w + 2);
+        let agent_w = content_w.saturating_sub(arrow_w + 2);
         let agent_model = if head.agent.is_empty() {
             model_label(&head.model)
         } else {
@@ -183,11 +192,17 @@ pub(crate) fn rail(board: &Board, active_col: usize, width: usize) -> [Line; 2] 
         };
         flows.push(seg(Tok::Slot(S::Ghost), trunc(&agent_model, agent_w)));
         let used = crate::seg::seg_width(&flows).saturating_sub(cw * i);
-        if arrow_w > 0 && used + arrow_w < cw {
-            flows.push(sp(cw - used - arrow_w));
+        if arrow_w > 0 && used + arrow_w < content_w {
+            flows.push(sp(content_w - used - arrow_w));
             flows.extend(arrow);
         }
-        flows = pad(flows, cw * (i + 1));
+        flows = pad(
+            flows,
+            cw * (i + 1) - if has_next { separator_w } else { 0 },
+        );
+        if has_next {
+            flows.push(seg(Tok::Slot(S::Faint), gl.box_v));
+        }
     }
     [Line::segs(pad(names, width)), Line::segs(pad(flows, width))]
 }

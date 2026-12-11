@@ -697,9 +697,8 @@ pub enum Command {
         #[command(subcommand)]
         action: cmd::host::Action,
     },
-    /// BugStalker debugger: install/pin `bs`, or start a session (`debug run
-    /// <program>` / `debug attach <pid>`) — run inside a pane to debug within
-    /// its sandbox/placement.
+    /// BugStalker debugger: list adapters, install/pin `bs`, inspect its path,
+    /// or start a session (`debug run <program>` / `debug attach <pid>`).
     Debug {
         #[command(subcommand)]
         action: cmd::debug::Action,
