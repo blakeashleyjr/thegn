@@ -795,11 +795,15 @@ EOF
 
   # batteries: existing alacritty.toml is kept
   printf 'user-owned alacritty config\n' >"$tmp/config/thegn/alacritty.toml"
+  batteries_alacritty_config_before="$(<"$tmp/config/thegn/alacritty.toml")"
   THEGN_INSTALL_BATTERIES_FONT_SRC="$tmp/FiraCode.tar.xz" PATH="$fakebin:$PATH" HOME="$tmp/home" \
     XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" "$install_repo/install.sh" --batteries "$tmp/bin" \
     >"$tmp/batteries-kept.out"
-  [[ $(<"$tmp/config/thegn/alacritty.toml") == "user-owned alacritty config" ]] || {
+  [[ $(<"$tmp/config/thegn/alacritty.toml") == "$batteries_alacritty_config_before" &&
+    $(<"$tmp/bin/tg") == *"--config-file $tmp/config/thegn/alacritty.toml"* &&
+    $(<"$tmp/data/thegn/batteries/marker") == *"alacritty_config=$tmp/config/thegn/alacritty.toml"* ]] || {
     echo "batteries install replaced an existing user Alacritty config" >&2
+    cat "$tmp/batteries-kept.out" >&2
     exit 1
   }
 

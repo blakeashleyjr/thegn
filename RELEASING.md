@@ -311,6 +311,13 @@ See [CHANGELOG.md](CHANGELOG.md).
 - [ ] `sha256sum -c SHA256SUMS` passes in a clean download directory.
 - [ ] `gh attestation verify` passes for one archive and for the manifest.
 - [ ] Clean-host rehearsals are recorded for the GNU tarball, musl tarball, and Nix flake, covering install, first launch, upgrade over the previous alpha, and uninstall.
+- [ ] Linux batteries rehearsal is recorded from a clean x86_64 Linux VM for
+      `nix run github:blakeashleyjr/thegn/<tag>#batteries` and
+      `./install.sh --batteries`, including a previous-tag upgrade, launch,
+      uninstall, the selected terminal/font/config inputs, and byte-for-byte
+      preservation of a pre-existing Alacritty config. Use
+      `test/clean-batteries-vm.sh <tag> <previous-tag>` from a checkout exactly
+      at `<tag>`; attach its complete output to the release record.
 - [ ] `bash scripts/first-run-net-trace.sh` (or `just net-trace`) ran on the release binary and its summary is attached.
 - [ ] Release notes are written from the template above.
 - [ ] The `release-admission` environment and the `v*` tag ruleset are confirmed.
@@ -319,6 +326,61 @@ See [CHANGELOG.md](CHANGELOG.md).
 A published tag is never moved or deleted: a mistake gets a new tag.
 
 ## Install paths this enables
+
+### Linux batteries clean-VM evidence
+
+The batteries VM rehearsal is a release gate and has not been performed by this
+change. Do not record either Linux batteries path as clean-host verified until
+the smoke script passes on the release pair being published. Run from the
+release tag checkout in a disposable x86_64 Linux VM with a graphical session:
+
+```sh
+git checkout --detach v<version>
+VM_IMAGE=<exact-vm-image-id> test/clean-batteries-vm.sh v<version> v<previous-version>
+```
+
+The script downloads the current release record and manifest, checks the
+manifest attestation and verifies that the generation's tag/commit match the
+checkout. It downloads the GNU release archive for both tags, checks each
+SHA-256 sidecar and GitHub provenance attestation, builds and inspects the Nix
+`batteries` launcher, then runs both tag versions with `nix run` and replaces
+an isolated Nix profile from the previous tag with the current one. It installs
+the previous standalone binary and upgrades it to the current binary through
+`install.sh --batteries`. It launches the wrappers under Xvfb, verifies Fira
+Code Nerd Font selection on the standalone path, and checks that pre-existing
+terminal configuration survives launch and uninstall. Its output records the
+VM image identifier, distro, current release commit, and `flake.lock` digest.
+The release record must preserve the complete output and observed terminal,
+font, and config paths; this checkout has no completed VM run to report.
+
+The commands exercised by the script are:
+
+```sh
+nix profile install --profile <profile> github:blakeashleyjr/thegn/v<previous-version>#batteries
+xvfb-run -a nix run github:blakeashleyjr/thegn/v<previous-version>#batteries -- --version
+xvfb-run -a <profile>/bin/thegn-batteries --version
+nix profile remove --profile <profile> 0
+nix profile install --profile <profile> github:blakeashleyjr/thegn/v<version>#batteries
+xvfb-run -a nix run github:blakeashleyjr/thegn/v<version>#batteries -- --version
+xvfb-run -a <profile>/bin/thegn-batteries --version
+nix profile remove --profile <profile> 0
+nix build github:blakeashleyjr/thegn/v<version>#batteries --no-link --print-out-paths
+(cd <staged-release-checkout> && ./install.sh --batteries "$HOME/.local/bin")
+xvfb-run -a "$HOME/.local/bin/tg" --standalone --version
+(cd <staged-release-checkout> && ./install.sh --uninstall "$HOME/.local/bin")
+```
+
+For the upgrade leg, `<staged-release-checkout>/target/release/thegn` and
+`thegn-musl` first contain the attested `<previous-version>` archive; the
+script replaces those files with the attested `<version>` archive and repeats
+the same batteries install command. The Nix path bundles `thegn`, Alacritty,
+Fira Code Nerd Font, and generated Fontconfig state, and creates a writable
+user-local Alacritty config only when absent. The non-Nix path reuses host
+Alacritty or installs pinned Alacritty user-locally, installs Fira Code Nerd
+Font under user data, and creates its user-local Alacritty config only when
+absent; host build dependencies remain delegated. The smoke output, rather
+than this component declaration, is the evidence of what a specific release
+actually launched.
 
 On the supported x86_64 Linux platform, the advertised install paths are Nix,
 source installation, and the x86_64 Linux release archives. Nix and source
