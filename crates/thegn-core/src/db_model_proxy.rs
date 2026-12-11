@@ -282,6 +282,47 @@ mod tests {
     }
 
     #[test]
+    fn request_schema_contains_only_metadata_columns() {
+        let db = Db::open_memory().unwrap();
+        let mut stmt = db
+            .conn()
+            .prepare("PRAGMA table_info(model_proxy_requests)")
+            .unwrap();
+        let columns = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let column_names = columns.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(
+            column_names,
+            vec![
+                "id",
+                "ts_ms",
+                "protocol",
+                "route",
+                "agent",
+                "worktree",
+                "workspace",
+                "client_model",
+                "backend",
+                "backend_model",
+                "input_tokens",
+                "output_tokens",
+                "cache_read_tokens",
+                "cache_creation_tokens",
+                "cost_usd",
+                "cost_source",
+                "outcome",
+                "error_code",
+                "duration_ms",
+                "ttfb_ms",
+            ],
+            "accounting schema must remain metadata-only"
+        );
+    }
+
+    #[test]
     fn budget_accumulates_and_rolls_over() {
         let db = Db::open_memory().unwrap();
         // No window (window_len 0) → pure accumulation.
