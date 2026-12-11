@@ -6172,10 +6172,13 @@ fn drain_drag_events(
     mut next: impl FnMut() -> Option<InputEvent>,
 ) -> (termwiz::input::MouseEvent, Option<InputEvent>, bool) {
     use termwiz::input::MouseButtons;
+    let first_position = (
+        (first.y as usize).saturating_sub(1),
+        (first.x as usize).saturating_sub(1),
+    );
     let mut last = first;
     let mut crossed_slop = press.is_some_and(|(y, x)| {
-        (first.y as usize).saturating_sub(1).abs_diff(y) > 1
-            || (first.x as usize).saturating_sub(1).abs_diff(x) > 1
+        first_position.0.abs_diff(y) > 1 || first_position.1.abs_diff(x) > 1
     });
     loop {
         match next() {
@@ -18887,6 +18890,12 @@ async fn event_loop<T: Terminal>(
                 }
                 let host_drag_active = mouse_selecting;
                 let host_drag_selection = mouse_sel;
+                let pointer_capture = sidebar_mouse_ui.drag_active()
+                    || pane_border_grab.is_some()
+                    || pane_lift.is_some()
+                    || tab_lift.is_some()
+                    || file_drag.is_some()
+                    || host_drag_active;
                 let mut pre = crate::handlers::overlay::pre_dispatch(
                     current_config.ui.dismiss_overlay_on_click_outside,
                     &mut bar_detail,
@@ -18914,12 +18923,7 @@ async fn event_loop<T: Terminal>(
                     // Pointer capture: while a sidebar drag OR a center-pane
                     // border/rearrange gesture is active, a content hit must not
                     // forward to the pane app (the gesture owns the pointer).
-                    sidebar_mouse_ui.drag_active()
-                        || pane_border_grab.is_some()
-                        || pane_lift.is_some()
-                        || tab_lift.is_some()
-                        || file_drag.is_some()
-                        || mouse_selecting,
+                    pointer_capture,
                 );
                 if host_drag_active && matches!(&pre, &crate::handlers::overlay::MousePre::Consumed)
                 {
