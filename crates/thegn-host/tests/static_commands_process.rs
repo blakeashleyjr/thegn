@@ -377,6 +377,352 @@ fn configured_get_still_loads_file_and_runs_legacy_profile_startup() {
     fixture.close();
 }
 
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test initializes an isolated Git fixture"
+)]
+fn wt_list_json_schema() {
+    let mut fixture = Fixture::new();
+    let repo = fixture.path("repo");
+    fs::create_dir(&repo).unwrap();
+    let init = thegn_core::util::git_cmd(&repo)
+        .args(["init", "--quiet"])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "git init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    fs::write(repo.join("README"), "fixture\n").unwrap();
+    let commit = thegn_core::util::git_cmd(&repo)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "add",
+            "README",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        commit.status.success(),
+        "git add failed: {}",
+        String::from_utf8_lossy(&commit.stderr)
+    );
+    let commit = thegn_core::util::git_cmd(&repo)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "fixture",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        commit.status.success(),
+        "git commit failed: {}",
+        String::from_utf8_lossy(&commit.stderr)
+    );
+    let config = fixture.path("wt.toml");
+    fs::write(&config, "[update]\ncheck = false\n").unwrap();
+
+    let git_path = thegn_core::util::which_path("git").expect("git on test PATH");
+    let git_dir = Path::new(&git_path).parent().unwrap();
+    let mut create = fixture.command(
+        &fixture.binary(),
+        &["wt", "new", "schema-probe", "--repo"],
+        Some(&config),
+        false,
+    );
+    create.arg(&repo).env("PATH", git_dir);
+    let created = fixture.run_command(create);
+    success(&created);
+    let checkout = Path::new(created.stdout.trim());
+    assert!(
+        checkout.join(".git").exists(),
+        "wt new must create a live checkout"
+    );
+
+    let mut list = fixture.command(
+        &fixture.binary(),
+        &["wt", "list", "--json"],
+        Some(&config),
+        false,
+    );
+    list.env("PATH", git_dir);
+    let output = fixture.run_command(list);
+    success(&output);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&output.stdout).unwrap();
+    let row = rows
+        .iter()
+        .find(|row| row["path"] == checkout.to_string_lossy().as_ref())
+        .expect("new checkout must appear in wt list --json")
+        .as_object()
+        .unwrap();
+    assert_eq!(
+        row.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "workspace",
+            "repo",
+            "path",
+            "branch",
+            "agent",
+            "dirty",
+            "ahead",
+            "behind",
+            "created_at",
+            "exists",
+            "folder_gone",
+        ]
+    );
+    for key in ["workspace", "repo", "path", "branch", "agent"] {
+        assert!(row[key].is_string(), "{key} must be a string");
+    }
+    for key in ["dirty", "ahead", "behind", "created_at"] {
+        assert!(row[key].is_i64(), "{key} must be an integer");
+    }
+    assert!(row["created_at"].as_i64().unwrap() > 0);
+    assert!(row["exists"].is_boolean());
+    assert!(row["folder_gone"].is_boolean());
+    fixture.close();
+}
+
+#[test]
+fn env_list_json_schema() {
+    let mut fixture = Fixture::new();
+    let config = fixture.path("envs.toml");
+    fs::write(&config, "[env.dev]\nplacement = \"local\"\n").unwrap();
+
+    let output = fixture.run(&["env", "list", "--json"], Some(&config), false);
+    success(&output);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&output.stdout).unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = rows[0].as_object().unwrap();
+    let mut keys: Vec<_> = row.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["backend", "data", "default", "name", "placement"]);
+    assert!(row["name"].is_string());
+    assert!(row["placement"].is_string());
+    assert!(row["data"].is_string());
+    assert!(row["backend"].is_null() || row["backend"].is_string());
+    assert!(row["default"].is_boolean());
+    fixture.close();
+}
+
+#[test]
+fn doctor_json_schema() {
+    let mut fixture = Fixture::new();
+    let config = fixture.path("doctor.toml");
+    fs::write(&config, "[update]\ncheck = false\n").unwrap();
+    let output = fixture.run(&["doctor", "--json"], Some(&config), false);
+    success(&output);
+    let report: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+    let report = report.as_object().unwrap();
+
+    let mut keys: Vec<_> = report.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "agents",
+            "batteries",
+            "calendar_diagnostics",
+            "channel",
+            "compiler_cache",
+            "completions",
+            "config",
+            "config_health",
+            "control_surface_coverage",
+            "core_deps",
+            "detected",
+            "devcontainer",
+            "env",
+            "harnesses",
+            "headless_agent_handoff",
+            "host_execution",
+            "identification",
+            "instance",
+            "keyboard",
+            "lead_readiness",
+            "lifecycle_hooks",
+            "local_control",
+            "lsp",
+            "managed_tools",
+            "mcp_serve",
+            "mcp_servers",
+            "merge_gate_quarantines",
+            "merge_guard",
+            "mobile_access",
+            "model_proxy",
+            "monitor_collectors",
+            "network",
+            "network_path",
+            "path_setting_warnings",
+            "plugins",
+            "preview_renderers",
+            "probe",
+            "provider_cache",
+            "providers",
+            "reaper_holds",
+            "remote_control",
+            "remote_live",
+            "remote_sandbox",
+            "replay",
+            "resident_bridge",
+            "resolved",
+            "resolved_with_probe",
+            "runtime_exposure",
+            "sandbox",
+            "share_teardowns",
+            "skills",
+            "sound",
+            "source_control",
+            "ssh_persistence",
+            "stage_worker",
+            "system_metrics",
+            "toolchain",
+            "update",
+            "update_check",
+            "usage_gauge",
+            "vercel",
+            "voice",
+            "warm_pool",
+            "worktree_identity",
+            "worktree_sandbox_pins",
+        ]
+    );
+
+    for key in [
+        "agents",
+        "completions",
+        "harnesses",
+        "managed_tools",
+        "mcp_servers",
+        "merge_gate_quarantines",
+        "path_setting_warnings",
+        "plugins",
+        "providers",
+        "reaper_holds",
+        "remote_live",
+        "worktree_sandbox_pins",
+    ] {
+        assert!(report[key].is_array(), "{key} must be an array");
+    }
+    assert!(report["host_execution"].is_array());
+    for key in [
+        "batteries",
+        "calendar_diagnostics",
+        "channel",
+        "compiler_cache",
+        "config",
+        "config_health",
+        "control_surface_coverage",
+        "core_deps",
+        "detected",
+        "devcontainer",
+        "env",
+        "headless_agent_handoff",
+        "identification",
+        "instance",
+        "keyboard",
+        "lead_readiness",
+        "lifecycle_hooks",
+        "local_control",
+        "lsp",
+        "mcp_serve",
+        "merge_guard",
+        "mobile_access",
+        "model_proxy",
+        "monitor_collectors",
+        "network",
+        "network_path",
+        "preview_renderers",
+        "provider_cache",
+        "remote_control",
+        "remote_sandbox",
+        "replay",
+        "resolved",
+        "resolved_with_probe",
+        "resident_bridge",
+        "runtime_exposure",
+        "sandbox",
+        "share_teardowns",
+        "skills",
+        "sound",
+        "source_control",
+        "stage_worker",
+        "system_metrics",
+        "toolchain",
+        "update_check",
+        "usage_gauge",
+        "vercel",
+        "voice",
+        "warm_pool",
+        "worktree_identity",
+    ] {
+        assert!(report[key].is_object(), "{key} must be an object");
+    }
+    // One row per SSH host, SSH env and remote sandbox placement.
+    assert!(report["ssh_persistence"].is_array(), "ssh_persistence must be an array");
+    assert!(report["update"].is_null() || report["update"].is_object());
+    assert!(report["probe"].is_null() || report["probe"].is_object());
+    assert!(report["replay"]["enabled"].is_boolean());
+    assert!(report["replay"]["max_bytes_per_pane"].is_number());
+    assert!(report["replay"]["max_duration_secs"].is_number());
+    assert!(report["replay"]["persist"].is_boolean());
+    for caps in [
+        &report["detected"],
+        &report["resolved"],
+        &report["resolved_with_probe"],
+    ] {
+        for key in ["color", "glyphs"] {
+            assert!(caps[key].is_string(), "{key} must be a string");
+        }
+        assert!(caps["undercurl"].is_boolean(), "undercurl must be a boolean");
+    }
+    assert!(report["agents"].as_array().unwrap().iter().all(|row| {
+        row["name"].is_string()
+            && (row["error"].is_string()
+                || (row["harness"].is_string()
+                    && (row["model"].is_string() || row["model"].is_null())
+                    && row["env_keys"].is_array()
+                    && row["permissions"].is_array()))
+    }));
+    fixture.close();
+}
+
+#[test]
+fn json_has_no_ansi_or_color() {
+    let mut fixture = Fixture::new();
+    let env_config = fixture.path("envs.toml");
+    fs::write(
+        &env_config,
+        "[update]\ncheck = false\n\n[env.dev]\nplacement = \"local\"\n",
+    )
+    .unwrap();
+
+    for (args, config) in [
+        (&["wt", "list", "--json"][..], None),
+        (&["env", "list", "--json"][..], Some(env_config.as_path())),
+        (&["doctor", "--json"][..], Some(env_config.as_path())),
+    ] {
+        let output = fixture.run(args, config, false);
+        success(&output);
+        assert!(
+            !output.stdout.contains('\u{1b}') && !output.stderr.contains('\u{1b}'),
+            "JSON command {args:?} emitted an ANSI escape"
+        );
+    }
+    fixture.close();
+}
+
 #[cfg(unix)]
 #[path = "static_cli_support/unix.rs"]
 mod unix;
