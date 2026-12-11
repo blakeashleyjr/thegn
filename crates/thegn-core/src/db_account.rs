@@ -37,8 +37,8 @@ impl AccountStore for Db {
                     r.get::<_, i64>(2)? != 0,
                 ))
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .map(|row| row.map_err(anyhow::Error::from))
+            .collect::<Result<Vec<_>>>()?;
         Ok(rows)
     }
 

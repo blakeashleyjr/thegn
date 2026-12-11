@@ -525,6 +525,7 @@ fn compose_inner(
             &mut overrides,
             &mut mounts,
             &mut ensure_dirs,
+            &mut unreadable,
         );
     }
 
@@ -550,6 +551,7 @@ fn compose_inner(
             &mut overrides,
             &mut mounts,
             &mut ensure_dirs,
+            &mut unreadable,
         );
     }
 
@@ -568,6 +570,7 @@ fn compose_inner(
             &mut overrides,
             &mut mounts,
             &mut ensure_dirs,
+            &mut unreadable,
         );
     }
 
@@ -651,11 +654,12 @@ fn fold_bundle(
     overrides: &mut BTreeMap<String, String>,
     mounts: &mut Vec<Mount>,
     ensure_dirs: &mut Vec<String>,
+    unreadable: &mut Vec<String>,
 ) {
     // A bundle-referenced identity folds first, so the bundle's own explicit
     // `env`/`config_dirs`/`accounts` below override the named identity per key.
     if !b.identity.is_empty() {
-        fold_identity(cfg, db, &b.identity, overrides, mounts, ensure_dirs);
+        fold_identity(cfg, db, &b.identity, overrides, mounts, ensure_dirs, unreadable);
     }
     for (k, v) in &b.env {
         if let Some(val) = resolve_value(v, cfg, allow_secrets) {
@@ -663,16 +667,19 @@ fn fold_bundle(
         }
     }
     for (provider, acct) in &b.accounts {
-        if let Some(p) = account::provider(provider)
-            && let Some(dir) = account::account_dir(cfg, db, provider, acct)
-        {
-            fold_cred_dir(
-                p.home_env,
-                &dir.to_string_lossy(),
-                overrides,
-                mounts,
-                ensure_dirs,
-            );
+        if let Some(p) = account::provider(provider) {
+            match account::account_dir(cfg, db, provider, acct) {
+                Some(dir) => fold_cred_dir(
+                    p.home_env,
+                    &dir.to_string_lossy(),
+                    overrides,
+                    mounts,
+                    ensure_dirs,
+                ),
+                None => unreadable.push(format!(
+                    "resolve the selected {provider} account {acct:?} for bundle {name:?}"
+                )),
+            }
         }
     }
     for (k, v) in &b.config_dirs {
@@ -715,6 +722,7 @@ fn fold_identity(
     overrides: &mut BTreeMap<String, String>,
     mounts: &mut Vec<Mount>,
     ensure_dirs: &mut Vec<String>,
+    unreadable: &mut Vec<String>,
 ) {
     let Some(id) = crate::identity::resolve(cfg, name) else {
         crate::msg::warn(&format!("identity: unknown identity {name:?} (ignored)"));
@@ -743,16 +751,19 @@ fn fold_identity(
     // through `account.rs` to the provider home env var + path-preserving mount,
     // identically to a bundle's `accounts`.
     for (provider, acct) in &id.accounts {
-        if let Some(p) = account::provider(provider)
-            && let Some(dir) = account::account_dir(cfg, db, provider, acct)
-        {
-            fold_cred_dir(
-                p.home_env,
-                &dir.to_string_lossy(),
-                overrides,
-                mounts,
-                ensure_dirs,
-            );
+        if let Some(p) = account::provider(provider) {
+            match account::account_dir(cfg, db, provider, acct) {
+                Some(dir) => fold_cred_dir(
+                    p.home_env,
+                    &dir.to_string_lossy(),
+                    overrides,
+                    mounts,
+                    ensure_dirs,
+                ),
+                None => unreadable.push(format!(
+                    "resolve the selected {provider} account {acct:?} for identity {name:?}"
+                )),
+            }
         }
     }
 }
@@ -1448,6 +1459,44 @@ mod tests {
             line.contains("claude account selection")
                 && line.contains("uniquely owned credential home")
         }));
+    }
+
+    #[test]
+    fn compose_surfaces_an_ambiguous_legacy_bundle_account() {
+        let _state = crate::testenv::IsolatedState::new();
+        let legacy = account::managed_root().join("claude/work");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join(".credentials.json"), b"legacy").unwrap();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.extend([
+            account::Account {
+                name: "Work".into(),
+                provider: "claude".into(),
+                dir: None,
+            },
+            account::Account {
+                name: "work".into(),
+                provider: "claude".into(),
+                dir: None,
+            },
+        ]);
+        let mut bundle = Bundle::default();
+        bundle.accounts.insert("claude".into(), "Work".into());
+        cfg.bundle.insert("selected".into(), bundle);
+        set_active(&db, Bind::Global, "/wt", None, "selected").unwrap();
+
+        let resolved = compose(&cfg, &db, "/wt", None, None);
+
+        assert!(!resolved
+            .overrides
+            .iter()
+            .any(|(key, _)| key == "CLAUDE_CONFIG_DIR"));
+        assert!(resolved
+            .unreadable
+            .iter()
+            .any(|line| line.contains("selected claude account") && line.contains("bundle")));
+        assert!(legacy.join(".credentials.json").exists());
     }
 
     #[test]

@@ -44,20 +44,40 @@ Before moving a legacy slug-based credential home, the account resolver SHALL
 discover every configured and database-managed owner for that provider. It
 SHALL move an unambiguous home to its canonical path only after verifying the
 source directory through a no-follow owner-only handle and writing its owner
-manifest. Ambiguous legacy roots SHALL remain untouched and unavailable until
-the user resolves ownership.
+manifest. The manifest SHALL bind the persisted canonical account identity and
+generation as well as its provider and exact display name. Ambiguous legacy
+roots SHALL remain quarantined and unavailable until the user explicitly
+resolves ownership, even if another candidate is later removed. A move whose
+database update fails SHALL refuse login and be retryable by verifying the
+published manifest before persisting the canonical location. Login SHALL
+recheck that the selected generation and verified directory boundary are still
+current immediately before use.
 
 #### Scenario: One known account adopts its legacy slug home
 
 - **WHEN** exactly one managed account maps to an existing legacy slug path
 - **THEN** its contents move to its canonical home and the moved home contains
-  a verified owner manifest
+  a verified owner manifest bound to its persisted identity and generation
+
+#### Scenario: A database write failure after publication is recoverable
+
+- **WHEN** the directory move succeeds but persisting its canonical database
+  location fails
+- **THEN** login is refused, and a later attempt verifies the published owner
+  manifest before retrying the database update
 
 #### Scenario: Colliding accounts leave a legacy home quarantined
 
 - **WHEN** multiple managed account names map to the same legacy slug path
 - **THEN** no account resolves to that home and the legacy contents remain
   untouched without an owner manifest
+
+#### Scenario: A selected ambiguous account blocks launch
+
+- **WHEN** a bundle or identity explicitly selects an account whose legacy home
+  is ambiguous or fails its ownership boundary
+- **THEN** launch resolution reports the refusal and does not omit the account
+  assignment to use the inherited default credential home
 
 ### Requirement: Agents and tools are config-driven argv launchers
 
