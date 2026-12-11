@@ -25,14 +25,14 @@ Getting text out of a pane, and finding it in the first place.
 | ----------------------------- | ----------------------------------------------------------------------- |
 | `Ctrl-Alt-c` / `Ctrl-Shift-c` | the current selection, or the whole visible pane if nothing is selected |
 
-Drag with the mouse to select; the drag itself copies on release. In a normal
-pane at the live tail, starting a host-side drag pins the viewport one line into
-scrollback, so streaming output does not move the text under the pointer when
-history is available. Starting from an already-scrolled view preserves that
-view. A plain click returns to the live tail if the click introduced the pin.
-Use `PageDown` or `Shift-PageDown` to scroll toward the live tail. Full-screen
-programs use the alternate screen and have no scrollback; use `Alt-r` replay to
-inspect their recorded output.
+Drag with the mouse to select; the drag itself copies on release. A pane press
+never moves the viewport. Once a press becomes a drag, the pane's visible cells
+freeze until release, so streaming output and full-screen redraws cannot change
+the text being selected. PTY output continues in the background, and the live
+pane appears again after release. Dragging past the top or bottom edge ends the
+freeze and resumes live autoscroll. A quick press and release within one cell
+per direction focuses the pane without selecting or copying. Use `PageDown` or
+`Shift-PageDown` to scroll toward the live tail.
 
 If there is no selection, the copy key takes the pane's **visible screen** —
 including what you have scrolled back to, not just the live tail.

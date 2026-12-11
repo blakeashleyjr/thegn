@@ -309,15 +309,18 @@ gestures MUST use the same rects the renderer drew.
 - **WHEN** the user drag-selects inside a zoomed pane
 - **THEN** the selection starts at the cell under the pointer in that pane
 
-### Requirement: Host-side drag selection pins a normal pane's viewport
+### Requirement: Host-side drag selection freezes the visible pane grid
 
-When a host-side text selection starts in a normal-screen pane at the live
-tail, thegn SHALL pin the viewport before anchoring the selection. If the pane
-is already scrolled, the existing viewport SHALL be preserved. The selection
-anchor and cursor SHALL remain attached to the same text as output arrives, and
-release-to-copy SHALL extract those same cells. A plain click SHALL discard its
-temporary pin. New output SHALL continue to enter the emulator while the
-viewport remains on the same content.
+A pane press SHALL NOT move its viewport. A press and release within one cell
+per axis and 300 milliseconds SHALL focus the pane without selecting or
+copying. When a host-side press becomes a drag, thegn SHALL snapshot the
+visible styled cells and use that snapshot for rendering, selection, and
+release-to-copy until the drag ends. PTY output SHALL continue into the live
+emulator while the snapshot is displayed. This SHALL work for normal-screen,
+already-scrolled, and alternate-screen panes. Dragging beyond the snapshot's
+top or bottom edge SHALL end the freeze and continue with live autoscroll.
+After release, the pane SHALL show live content again, and CopyPane SHALL
+retain the copied drag text as the last selection.
 
 After a non-empty selection is released, the pane SHALL remain paused until the
 user reaches the live tail, types in the pane, or the short pause timeout
@@ -326,17 +329,15 @@ that jumps directly to the live tail. `Alt-Shift-s` SHALL toggle following for
 reading or keyboard selection. `PageDown` and `Shift-PageDown` scroll toward
 the live tail.
 
-For an alternate-screen pane, a host-side drag SHALL freeze the painted frame
-through release and copy from that frame while PTY output continues to be
-recorded. When frame freezing is unavailable, the user-facing guidance SHALL
-point to `Alt-r` replay.
+For an alternate-screen pane, a host-side drag SHALL use the same visible-grid
+snapshot through release while PTY output continues to be recorded.
 
 #### Scenario: Streaming output arrives during a selection drag
 
 - **WHEN** the user starts a host-side drag selection in a normal-screen pane
   and the pane continues to print
-- **THEN** both selection endpoints and release-to-copy remain attached to the
-  same text until the pane resumes following
+- **THEN** rendering and release-to-copy use the same frozen text even when the
+  live emulator scrolls or redraws in place
 
 ### Requirement: Native touch snapshots reduce to stable terminal gestures
 

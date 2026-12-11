@@ -8311,10 +8311,11 @@ async fn event_loop<T: Terminal>(
     // grid selection). Drags highlight within ONE pane only and auto-copy
     // (OSC 52) on release, zellij-style.
     let mut mouse_left_down = false;
-    // A selection press may temporarily pin a pane one row above its live
-    // tail. Remember whether the user already had a scrolled view so a bare
-    // click can undo only the pin introduced by that press.
-    let mut mouse_selection_start_offset: Option<usize> = None;
+    // Pane mouse selection remains armed from press, but the styled grid is
+    // frozen only after motion turns that press into a drag.
+    let mut mouse_press: Option<(u32, usize, usize, usize, usize, usize, std::time::Instant)> =
+        None;
+    let mut mouse_freeze: Option<(u32, crate::copymode::MouseFreeze)> = None;
     let mut tab_hover = crate::chrome::TabHoverState::default();
     let mut panel_drill_drag: Option<usize> = None;
     // Panel-separator drag: press on the separator BAND (the separator column
@@ -8369,6 +8370,7 @@ async fn event_loop<T: Terminal>(
         std::collections::VecDeque::new();
     let mut mouse_selecting = false;
     let mut mouse_sel: Option<(u32, crate::copymode::Selection)> = None;
+    let mut mouse_selection_text: Option<(u32, String)> = None;
     let mut search_sel_after_switch: Option<(u32, crate::copymode::Selection)> = None;
     // A destructive delete awaiting its y/N confirmation: (question, targets).
     // A delete worktree action from menu awaiting the user choice
@@ -11112,6 +11114,7 @@ async fn event_loop<T: Terminal>(
                 drawer == Some(sp) || tree.layout(chrome.center).iter().any(|(id, _)| *id == sp);
             if crate::copymode::selection_is_stale(sel_size_before, size_after, visible) {
                 mouse_sel = None;
+                mouse_freeze = None;
                 search_walk = None;
                 mouse_selecting = false;
                 dirty = true;
@@ -17858,12 +17861,22 @@ async fn event_loop<T: Terminal>(
                             .map(|(_, _, c)| *c)
                     };
                     if let (Some(content), Some(p)) = (target, panes.table.get(sp)) {
-                        crate::compositor::compose_pane(&mut scratch, p.emulator(), content);
+                        if let Some((frozen_id, freeze)) = mouse_freeze.as_ref()
+                            && frozen_id == sp
+                        {
+                            crate::compositor::compose_mouse_freeze(&mut scratch, freeze, content);
+                        } else {
+                            crate::compositor::compose_pane(&mut scratch, p.emulator(), content);
+                        }
                         crate::compositor::overlay_selection(
                             &mut scratch,
                             content,
                             sel,
-                            p.emulator().scrollback(),
+                            mouse_freeze
+                                .as_ref()
+                                .filter(|(frozen_id, _)| *frozen_id == *sp)
+                                .map(|(_, freeze)| freeze.display_offset)
+                                .unwrap_or_else(|| p.emulator().scrollback()),
                             crate::chrome::col(crate::chrome::S::ChipFg),
                             crate::chrome::col(crate::chrome::S::Accent),
                         );
@@ -17894,7 +17907,13 @@ async fn event_loop<T: Terminal>(
                             .map(|(_, _, c)| *c)
                     };
                     if let (Some(content), Some(p)) = (target, panes.table.get(&sp)) {
-                        crate::compositor::compose_pane(&mut scratch, p.emulator(), content);
+                        if let Some((frozen_id, freeze)) = mouse_freeze.as_ref()
+                            && *frozen_id == sp
+                        {
+                            crate::compositor::compose_mouse_freeze(&mut scratch, freeze, content);
+                        } else {
+                            crate::compositor::compose_pane(&mut scratch, p.emulator(), content);
+                        }
                         if let Some((sel_pane, sel)) = &mouse_sel
                             && *sel_pane == sp
                         {
@@ -17902,7 +17921,11 @@ async fn event_loop<T: Terminal>(
                                 &mut scratch,
                                 content,
                                 sel,
-                                p.emulator().scrollback(),
+                                mouse_freeze
+                                    .as_ref()
+                                    .filter(|(frozen_id, _)| *frozen_id == sp)
+                                    .map(|(_, freeze)| freeze.display_offset)
+                                    .unwrap_or_else(|| p.emulator().scrollback()),
                                 crate::chrome::col(crate::chrome::S::ChipFg),
                                 crate::chrome::col(crate::chrome::S::Accent),
                             );
@@ -18114,10 +18137,16 @@ async fn event_loop<T: Terminal>(
                             .map(|(_, _, c)| *c)
                     }
                 {
-                    let off = panes
-                        .table
-                        .get(sel_pane)
-                        .map(|p| p.emulator().scrollback())
+                    if let Some((frozen_id, freeze)) = mouse_freeze.as_ref()
+                        && frozen_id == sel_pane
+                    {
+                        crate::compositor::compose_mouse_freeze(&mut scratch, freeze, content);
+                    }
+                    let off = mouse_freeze
+                        .as_ref()
+                        .filter(|(frozen_id, _)| frozen_id == sel_pane)
+                        .map(|(_, freeze)| freeze.display_offset)
+                        .or_else(|| panes.table.get(sel_pane).map(|p| p.emulator().scrollback()))
                         .unwrap_or(0);
                     crate::compositor::overlay_selection(
                         &mut scratch,
@@ -19721,7 +19750,9 @@ async fn event_loop<T: Terminal>(
                         need_relayout = true;
                     }
                     mouse_sel = None;
-                    mouse_selection_start_offset = None;
+                    mouse_freeze = None;
+                    mouse_press = None;
+                    mouse_selection_text = None;
                     search_walk = None;
                     if let Some((id, content)) = hit_pane {
                         // Interacting with the terminal clears selections
@@ -19735,36 +19766,26 @@ async fn event_loop<T: Terminal>(
                             let op = crate::session::SessionOp::FocusPane { pane: id };
                             let _ = tab.apply_op(&op);
                         }
-                        // Pin the normal-screen viewport before recording the
-                        // selection anchor. Alacritty keeps a non-bottom display
-                        // offset stable as new output arrives, so one row is
-                        // enough to stop the live tail from moving under a drag.
-                        // The alternate screen has no scrollback to pin.
                         let start_offset = panes
                             .table
                             .get(&id)
                             .map(|pane| pane.emulator().scrollback())
                             .unwrap_or(0);
-                        mouse_selection_start_offset = Some(start_offset);
-                        if start_offset == 0
-                            && let Some(pane) = panes.table.get_mut(&id)
-                            && !pane.emulator().alt_screen()
-                        {
-                            pane.scroll_up(1);
-                        }
-                        // Anchor in absolute grid lines (screen row - viewport
-                        // offset) so the selection stays glued to its content as
-                        // the pane scrolls during/after the drag.
-                        let off = panes
-                            .table
-                            .get(&id)
-                            .map(|p| p.emulator().scrollback())
-                            .unwrap_or(0);
-                        let cell = (
-                            (my - content.y) as i32 - off as i32,
-                            (mx - content.x) as u16,
-                        );
-                        mouse_sel = Some((id, crate::copymode::Selection::new(cell)));
+                        let row = my
+                            .saturating_sub(content.y)
+                            .min(content.rows.saturating_sub(1));
+                        let col = mx
+                            .saturating_sub(content.x)
+                            .min(content.cols.saturating_sub(1));
+                        mouse_press = Some((
+                            id,
+                            my,
+                            mx,
+                            row,
+                            col,
+                            start_offset,
+                            std::time::Instant::now(),
+                        ));
                         mouse_selecting = true;
                     } else if chrome.masthead_stats_row().contains(mx, my)
                         && crate::masthead::masthead_sidebar_chip_span(&model, &chrome)
@@ -20595,6 +20616,44 @@ async fn event_loop<T: Terminal>(
                     }
                     let mx = (m.x as usize).saturating_sub(1);
                     let my = (m.y as usize).saturating_sub(1);
+                    if mouse_sel.is_none()
+                        && let Some((pane_id, _, _, press_row, press_col, press_offset, pressed_at)) =
+                            mouse_press
+                    {
+                        let frames = tree.layout_framed(chrome.center);
+                        let target = if drawer == Some(pane_id) {
+                            chrome.drawer
+                        } else {
+                            frames
+                                .iter()
+                                .find(|(id, _, _)| *id == pane_id)
+                                .map(|(_, _, r)| *r)
+                        };
+                        if let Some(content) = target {
+                            let row = my
+                                .saturating_sub(content.y)
+                                .min(content.rows.saturating_sub(1));
+                            let col = mx
+                                .saturating_sub(content.x)
+                                .min(content.cols.saturating_sub(1));
+                            let beyond_slop =
+                                row.abs_diff(press_row) > 1 || col.abs_diff(press_col) > 1;
+                            let elapsed =
+                                std::time::Instant::now().saturating_duration_since(pressed_at);
+                            if beyond_slop || elapsed > crate::copymode::MOUSE_CLICK_THRESHOLD {
+                                if let Some(pane) = panes.table.get(&pane_id)
+                                    && let Some(freeze) =
+                                        crate::copymode::MouseFreeze::capture(pane.emulator())
+                                {
+                                    let anchor =
+                                        (press_row as i32 - press_offset as i32, press_col as u16);
+                                    mouse_sel =
+                                        Some((pane_id, crate::copymode::Selection::new(anchor)));
+                                    mouse_freeze = Some((pane_id, freeze));
+                                }
+                            }
+                        }
+                    }
                     // Drag: extend the selection, clamped to the anchored pane.
                     if let Some((id, sel)) = mouse_sel.as_mut()
                         && let Some(content) = if let Some(d) = drawer
@@ -20613,11 +20672,13 @@ async fn event_loop<T: Terminal>(
                         let pane_id = *id;
                         if my < content.y {
                             let delta = (content.y - my).min(3);
+                            mouse_freeze = None;
                             if let Some(p) = panes.table.get_mut(&pane_id) {
                                 p.scroll_up(delta);
                             }
                         } else if my >= content.y + content.rows {
                             let delta = (my - (content.y + content.rows - 1)).min(3);
+                            mouse_freeze = None;
                             if let Some(p) = panes.table.get_mut(&pane_id) {
                                 p.scroll_down(delta);
                             }
@@ -20629,10 +20690,13 @@ async fn event_loop<T: Terminal>(
                         // Autoscroll above moved the viewport; read the fresh
                         // offset so the cursor tracks the newly revealed line in
                         // absolute (scroll-stable) coordinates.
-                        let off = panes
-                            .table
-                            .get(&pane_id)
-                            .map(|p| p.emulator().scrollback())
+                        let off = mouse_freeze
+                            .as_ref()
+                            .filter(|(frozen_id, _)| *frozen_id == pane_id)
+                            .map(|(_, freeze)| freeze.display_offset)
+                            .or_else(|| {
+                                panes.table.get(&pane_id).map(|p| p.emulator().scrollback())
+                            })
                             .unwrap_or(0);
                         sel.cursor = (row as i32 - off as i32, col as u16);
                         dirty = true;
@@ -20677,26 +20741,29 @@ async fn event_loop<T: Terminal>(
                     }
                     // Release: auto-copy a non-empty selection (zellij-style).
                     mouse_selecting = false;
-                    // Copy the pane ID out of the borrowed selection before
-                    // clearing it; the click path then mutates `mouse_sel`.
-                    let click_pane = mouse_sel
-                        .as_ref()
-                        .and_then(|(id, sel)| (sel.anchor == sel.cursor).then_some(*id));
-                    if let Some(id) = click_pane {
-                        mouse_sel = None; // a plain click — nothing to copy
-                        // A click must not leave the one-row drag pin in
-                        // place. Preserve a viewport that was already
-                        // scrolled before the press.
-                        if mouse_selection_start_offset == Some(0)
-                            && let Some(pane) = panes.table.get_mut(&id)
-                        {
-                            pane.scroll_reset();
-                        }
-                    } else if let Some((id, sel)) = mouse_sel.as_ref()
+                    let released_at = std::time::Instant::now();
+                    let click_pane =
+                        mouse_press.and_then(|(id, press_y, press_x, _, _, _, pressed_at)| {
+                            crate::copymode::is_mouse_click(
+                                (press_y, press_x),
+                                (my, mx),
+                                released_at.saturating_duration_since(pressed_at),
+                            )
+                            .then_some(id)
+                        });
+                    if crate::copymode::should_copy_mouse_release(
+                        click_pane.is_some(),
+                        mouse_sel.is_some(),
+                    ) && let Some((id, sel)) = mouse_sel.as_ref()
                         && let Some(p) = panes.table.get(id)
                     {
-                        let text = crate::copymode::extract(p.emulator(), sel);
+                        let text = mouse_freeze
+                            .as_ref()
+                            .filter(|(frozen_id, _)| frozen_id == id)
+                            .map(|(_, freeze)| freeze.extract(sel))
+                            .unwrap_or_else(|| crate::copymode::extract(p.emulator(), sel));
                         if !text.trim().is_empty() {
+                            mouse_selection_text = Some((*id, text.clone()));
                             // OSC52 reaches the outer terminal (and over
                             // SSH); the native tool hits the local
                             // clipboard directly for terminals that
@@ -20723,8 +20790,12 @@ async fn event_loop<T: Terminal>(
                                 ),
                             }
                         }
+                    } else if click_pane.is_some() {
+                        mouse_sel = None;
+                        mouse_freeze = None;
                     }
-                    mouse_selection_start_offset = None;
+                    mouse_freeze = None;
+                    mouse_press = None;
                     dirty = true;
                 }
                 mouse_left_down = left;
@@ -31188,14 +31259,24 @@ async fn event_loop<T: Terminal>(
                                 // clipboard via OSC 52 (out-of-band to the outer term).
                                 if let Some(p) = panes.table.get(&focused) {
                                     let emu = p.emulator();
-                                    let text = copy_pane_text(
-                                        emu,
-                                        focused,
-                                        mouse_sel
-                                            .as_ref()
-                                            .or(cleared_mouse_sel.as_ref())
-                                            .copied(),
-                                    );
+                                    let has_mouse_selection = mouse_sel
+                                        .as_ref()
+                                        .or(cleared_mouse_sel.as_ref())
+                                        .is_some_and(|(id, _)| *id == focused);
+                                    let text = mouse_selection_text
+                                        .as_ref()
+                                        .filter(|(id, _)| has_mouse_selection && *id == focused)
+                                        .map(|(_, text)| text.clone())
+                                        .unwrap_or_else(|| {
+                                            copy_pane_text(
+                                                emu,
+                                                focused,
+                                                mouse_sel
+                                                    .as_ref()
+                                                    .or(cleared_mouse_sel.as_ref())
+                                                    .copied(),
+                                            )
+                                        });
                                     if !text.trim().is_empty() {
                                         pending_clipboard_oob
                                             .offer(crate::copymode::osc52(&text), |bytes| {
@@ -32421,7 +32502,10 @@ mod copy_pane_selection_tests {
         assert!(copy_arm.contains("copy_pane_text("));
         assert!(copy_arm.contains("cleared_mouse_sel.as_ref()"));
 
-        for modifiers in [Modifiers::CTRL | Modifiers::ALT, Modifiers::CTRL | Modifiers::SHIFT] {
+        for modifiers in [
+            Modifiers::CTRL | Modifiers::ALT,
+            Modifiers::CTRL | Modifiers::SHIFT,
+        ] {
             let mut emu = AlacrittyEmulator::new(1, 24, 0);
             emu.advance(b"selected text and more");
             let mut mouse_sel = Some((
@@ -32435,10 +32519,8 @@ mod copy_pane_selection_tests {
             assert!(mouse_sel.is_none());
 
             let mut keymap = keymap::default_keymap();
-            let dispatch = keymap.dispatch(
-                Mode::Normal,
-                Key::modified(KeyCode::Char('c'), modifiers),
-            );
+            let dispatch =
+                keymap.dispatch(Mode::Normal, Key::modified(KeyCode::Char('c'), modifiers));
             assert_eq!(dispatch, MatchResult::Matched(Action::CopyPane));
 
             let text = copy_pane_text(&emu, 7, cleared_mouse_sel);
