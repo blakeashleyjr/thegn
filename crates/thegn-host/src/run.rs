@@ -7685,6 +7685,13 @@ async fn event_loop<T: Terminal>(
     // live with the drain's exit handler (`pty_drain::CRASH_THRESHOLD`).
     let mut respawn_crash_count: std::collections::HashMap<(usize, usize), u32> =
         std::collections::HashMap::new();
+    // Fast provider failures keyed by stable pane id until the matching
+    // off-thread materialize worker can apply the health mark before its halt
+    // check.
+    let mut pending_connect_failures: std::collections::HashMap<
+        u32,
+        crate::pty_drain::PendingConnectFailure,
+    > = std::collections::HashMap::new();
     // Startup-shell watchdog deadlines live in `watchdog_deadline` (module-level,
     // unit-tested). It fires ONCE per tab (tracked here) to swap a hung login
     // shell for a clean rc-free one.
@@ -10987,6 +10994,7 @@ async fn event_loop<T: Terminal>(
                     loading_remote: &mut loading_remote,
                     loading_state: &mut loading_state,
                     spawn_pending: &mut panes.spawn_pending,
+                    pending_connect_failures: &mut pending_connect_failures,
                     dirty: &mut dirty,
                 },
                 keymap.config(),
@@ -11184,6 +11192,7 @@ async fn event_loop<T: Terminal>(
                 loading_remote: &mut loading_remote,
                 loading_retired: &mut loading_retired,
                 respawn_crash_count: &mut respawn_crash_count,
+                pending_connect_failures: &mut pending_connect_failures,
                 degraded_at: &mut degraded_at,
                 center_dormant: &mut center_dormant,
                 shutdown: &shutdown,
