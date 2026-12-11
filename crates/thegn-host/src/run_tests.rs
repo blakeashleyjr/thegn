@@ -4967,3 +4967,73 @@ fn quit_key_opens_prompt_when_confirm_quit_is_on_and_runs_at_once_when_off() {
     }
     assert!(body_ran && off.is_none());
 }
+
+#[test]
+fn split_rotation_dispatch_ignores_alt_open_bracket_after_non_wheel_mouse_then_rotates_later() {
+    use crate::center::{Branch, CenterTree, Dir};
+    use crate::compositor::Rect;
+    use crate::keymap::Action;
+    use termwiz::input::{Modifiers, MouseButtons, MouseEvent};
+
+    let t0 = std::time::Instant::now();
+    let soon = t0 + std::time::Duration::from_millis(100);
+    let later = t0 + std::time::Duration::from_millis(201);
+    let mut last_mouse = None;
+    let drag_motion = MouseEvent {
+        x: 12,
+        y: 8,
+        mouse_buttons: MouseButtons::LEFT,
+        modifiers: Modifiers::NONE,
+    };
+    crate::apps::note_mouse_event(&mut last_mouse, &drag_motion, t0);
+
+    let mut center = CenterTree::Split {
+        dir: Dir::Row,
+        children: vec![
+            Branch {
+                weight: 0.5,
+                child: CenterTree::Leaf(1),
+            },
+            Branch {
+                weight: 0.5,
+                child: CenterTree::Leaf(2),
+            },
+        ],
+    };
+    let bounds = Rect {
+        x: 0,
+        y: 0,
+        cols: 80,
+        rows: 24,
+    };
+    let initial_layout = center.layout(bounds);
+    assert_eq!(initial_layout[0].1.cols, 40);
+    assert_eq!(initial_layout[0].1.rows, 24);
+
+    assert_eq!(
+        super::dispatch_split_rotation(
+            &mut center,
+            1,
+            &Action::RotateSplitCcw,
+            last_mouse,
+            soon,
+        ),
+        None,
+    );
+    assert_eq!(center.layout(bounds), initial_layout);
+
+    assert_eq!(
+        super::dispatch_split_rotation(
+            &mut center,
+            1,
+            &Action::RotateSplitCcw,
+            last_mouse,
+            later,
+        ),
+        Some(true),
+    );
+    let rotated_layout = center.layout(bounds);
+    assert_ne!(rotated_layout, initial_layout);
+    assert_eq!(rotated_layout[0].1.cols, 80);
+    assert_eq!(rotated_layout[0].1.rows, 12);
+}

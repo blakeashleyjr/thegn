@@ -30359,21 +30359,20 @@ async fn event_loop<T: Terminal>(
                                 }
                             }
                             Action::RotateSplitCw | Action::RotateSplitCcw => {
-                                // Keep the focused split-rotation guard as well
-                                // as the pre-keymap bracket-family guard above.
-                                if action == Action::RotateSplitCcw
-                                    && crate::apps::mouse_chord_is_residue(
+                                if let Some(tab) = session.active_tab_mut() {
+                                    let Some(rotated) = dispatch_split_rotation(
+                                        &mut tab.center,
+                                        focused,
+                                        &action,
                                         last_mouse_at,
                                         std::time::Instant::now(),
-                                    )
-                                {
-                                    continue;
-                                }
-                                if session.active_tab_mut().is_some_and(|tab| {
-                                    tab.center.rotate(focused, action == Action::RotateSplitCw)
-                                }) {
-                                    persist_session_layout(&mut session, &panes);
-                                    need_relayout = true;
+                                    ) else {
+                                        continue;
+                                    };
+                                    if rotated {
+                                        persist_session_layout(&mut session, &panes);
+                                        need_relayout = true;
+                                    }
                                 }
                             }
                             // Tab/pane rearranging: pure `Session` ops. Panes keep
@@ -32220,6 +32219,26 @@ fn retain_model_for_hydration_failure(
             true
         }
     }
+}
+
+fn dispatch_split_rotation(
+    center: &mut crate::center::CenterTree,
+    focused: crate::center::PaneId,
+    action: &crate::keymap::Action,
+    last_mouse_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Option<bool> {
+    let clockwise = match action {
+        crate::keymap::Action::RotateSplitCw => true,
+        crate::keymap::Action::RotateSplitCcw => false,
+        _ => return Some(false),
+    };
+    if matches!(action, crate::keymap::Action::RotateSplitCcw)
+        && crate::apps::mouse_chord_is_residue(last_mouse_at, now)
+    {
+        return None;
+    }
+    Some(center.rotate(focused, clockwise))
 }
 
 /// Conservative read-only action surface while this build cannot interpret the
