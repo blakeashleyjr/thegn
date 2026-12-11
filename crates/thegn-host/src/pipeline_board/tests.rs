@@ -230,7 +230,7 @@ fn stage_rail_golden_frames_separate_long_labels_at_narrow_and_wide_widths() {
             gl.box_v,
         );
         let wide_flow_golden = format!(
-            "architectural-design-{}  → implementation-coding{}implementation-coding-ag{}  → independent-review{}independent-review-agent  model: none",
+            "architectural-design-{}  → implementation-coding{}implementation-coding-ag{}  → independent-review{}independent-review-agent  model error",
             gl.ellipsis,
             gl.box_v,
             gl.ellipsis,
