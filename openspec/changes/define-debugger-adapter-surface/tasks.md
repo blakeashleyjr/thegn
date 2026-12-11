@@ -10,13 +10,17 @@
       transport ownership, adapter vocabulary, and BugStalker pin policy.
 - [x] Align the debugger spec and user help with the implemented launch-only
       surface.
+- [x] Expose a fixed adapter-ID list and early-refusing CLI selector, with
+      BugStalker as the default.
+- [x] Report missing or unusable BugStalker overrides as unavailable and cover
+      selector and probe behavior with unit tests.
 
-## Explicitly deferred
+## Deferred follow-ups
 
-- [ ] Add selectable adapter configuration or a multi-provider registry.
-- [ ] Add DAP transport, plugin adapter activation, or debugger UI.
-- [ ] Add debugger capabilities to public control/API surfaces or the capability
-      catalog.
+Adapter-selection configuration, a multi-provider registry, DAP transport,
+plugin adapter activation, debugger UI, and debugger capabilities on public
+control/API surfaces or the capability catalog remain deferred. Each requires
+separate scope and its own trust, lifecycle, and conformance design.
 
 ## Validation
 

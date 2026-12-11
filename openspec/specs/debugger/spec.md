@@ -9,18 +9,30 @@ Launch-only debugging via the managed-tool resolver (BugStalker `bs`), exposed t
 ### Requirement: Debugger support is launch-only and host-owned
 
 The core SHALL expose a typed `DebugAdapter` seam for the implemented
-BugStalker launch and attach operations. The host SHALL select BugStalker as the
-only adapter. The seam SHALL NOT claim ownership of breakpoints, stepping,
+BugStalker launch and attach operations. The CLI SHALL list adapter IDs and
+accept an explicit `--adapter` selector on `path`, `run`, and `attach`. The
+fixed supported list SHALL contain only `bugstalker`, which SHALL be selected
+when the selector is omitted. `dap` SHALL remain reserved, and reserved or
+unknown IDs SHALL be refused before executable resolution or installation.
+There SHALL be no adapter-selection config key or debugger-specific feature
+flag. The existing `[managed_tools.bugstalker].path` setting SHALL select only
+the executable. The seam SHALL NOT claim ownership of breakpoints, stepping,
 stack frames, scopes, variables, evaluation, or debugger session lifecycle.
 Unsupported optional operations MUST fail locally with a stable typed
 unsupported error. The plugin `DebugAdapter` contribution and DAP kind SHALL
 remain reserved and MUST NOT negotiate or report as supported providers.
 
-#### Scenario: Implemented operations are reported truthfully
+#### Scenario: JSON doctor reports implemented operations truthfully
 
-- **WHEN** doctor probes BugStalker
+- **WHEN** a user runs `thegn doctor --json` and it probes BugStalker
 - **THEN** it reports launch and attach capability only, with advanced debugger
   operations false or absent
+
+#### Scenario: Text doctor reports availability and notes
+
+- **WHEN** a user runs text-mode `thegn doctor`
+- **THEN** it reports BugStalker's availability and resolution notes, without
+  claiming that launch or attach capabilities are shown in text
 
 #### Scenario: Reserved DAP vocabulary is requested
 
@@ -38,9 +50,10 @@ remain reserved and MUST NOT negotiate or report as supported providers.
 BugStalker SHALL run as a local CLI child replacement with the authority and
 process context of the invoking command. When invoked inside a thegn pane, it
 inherits that pane's sandbox and remote placement. The debug command SHALL NOT
-create a separate remote debugger placement or transport. Executable resolution
-SHALL retain the managed-tool precedence of user override, `PATH`, then the
-managed pin. The pin SHALL remain BugStalker `0.4.6` until separately reviewed.
+create a separate remote debugger placement or transport. For `path`, `run`,
+and `attach`, executable resolution SHALL retain the managed-tool precedence
+of `[managed_tools.bugstalker].path`, `PATH`, then the managed pin. The pin
+SHALL remain BugStalker `0.4.6` until separately reviewed.
 
 #### Scenario: Debugging from a pane
 
@@ -59,34 +72,46 @@ managed pin. The pin SHALL remain BugStalker `0.4.6` until separately reviewed.
 
 thegn SHALL describe the BugStalker debugger (`bs`) as a `managed-tools` spec
 sourced from crates.io (`cargo install bugstalker`, binary `bs`) at a pinned
-version, resolved by the shared three-tier order (user override → PATH → managed
-`cargo install`). `thegn debug setup` MUST ensure `bs` is installed through the
-resolver, and `thegn debug path` MUST report the resolved binary and tier.
+version. `thegn debug setup` MUST install or verify the managed copy directly,
+independent of the override and PATH. `thegn debug path` MUST report the
+resolved binary and tier using the shared override → PATH → managed order.
 
-#### Scenario: setup installs the pinned bs
+#### Scenario: setup installs or verifies the managed pin
 
-- **WHEN** `thegn debug setup` runs on a supported platform and `bs` is neither
-  overridden nor on PATH nor already installed at the pin
+- **WHEN** `thegn debug setup` runs on a supported platform
 - **THEN** `bs` is installed via `cargo install bugstalker --version <pin>` into
-  the managed location and the version marker is recorded
+  the managed location if needed, and the version marker is recorded
 
-#### Scenario: bs on PATH is used as-is
+`setup` SHALL take no config and SHALL perform this managed install/verification
+even when an override or PATH `bs` exists. `path` SHALL print the resolved
+override/PATH/managed path and tier even on unsupported platforms.
 
-- **WHEN** a `bs` is already on the project PATH
+#### Scenario: PATH bs is used for path inspection and sessions
+
+- **WHEN** a `bs` is already on the project PATH and the user runs `path`,
+  `run`, or `attach`
 - **THEN** resolution selects the PATH tier and no `cargo install` runs
 
 ### Requirement: The debugger is gated to its supported platform
 
-Because BugStalker supports only Linux on x86-64, thegn SHALL refuse to
-install or launch it elsewhere with a clear message, rather than attempting an
-install that cannot work. The platform gate MUST be a pure predicate over
-`(os, arch)`.
+Because BugStalker supports only Linux on x86-64, `setup`, `run`, and `attach`
+SHALL refuse there with a clear message, rather than attempting an install or
+launch that cannot work. `path` SHALL still resolve and print the selected
+path and tier, print the platform note, and return success. The platform gate
+MUST be a pure predicate over `(os, arch)`. The debugger CLI has no
+debugger-specific feature flag.
 
-#### Scenario: Unsupported platform is refused
+#### Scenario: Unsupported platform blocks setup and sessions
 
-- **WHEN** a debug verb runs on a non-Linux or non-x86-64 host
+- **WHEN** `setup`, `run`, or `attach` runs on a non-Linux or non-x86-64 host
 - **THEN** thegn reports that BugStalker is unsupported on this platform and
   does not attempt an install or launch
+
+#### Scenario: Unsupported platform still permits path inspection
+
+- **WHEN** `path` runs on a non-Linux or non-x86-64 host
+- **THEN** it prints the resolved path and tier with the platform note and
+  exits successfully
 
 #### Scenario: Supported platform proceeds
 
@@ -125,6 +150,9 @@ no extra wiring.
 resolved path when present, installed-versus-pinned state, and Linux x86-64
 platform restriction. The probe MUST be detection-only and MUST NOT launch or
 attach a debugger.
+An override that does not resolve to a usable executable MUST be reported
+unavailable, not ready. Text mode reports availability and notes; launch and
+attach capabilities are present in `doctor --json`.
 
 #### Scenario: Unsupported host explains the gate
 

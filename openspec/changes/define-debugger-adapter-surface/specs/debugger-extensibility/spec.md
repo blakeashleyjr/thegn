@@ -2,43 +2,59 @@
 
 ## ADDED Requirements
 
-### Requirement: Debugger extension layers have explicit support states
+### Requirement: Debugger support is launch-only and explicitly selected
 
-thegn SHALL classify launch adapters, DAP transport, and plugin-contributed
-debugger UI independently as supported, reserved, deferred, or rejected. Public
-CLI help, config examples, API/plugin schemas, and help MUST NOT imply support
-for a layer until its runtime and acceptance tests are delivered.
+Thegn SHALL expose the host-owned `DebugAdapter` seam for BugStalker launch
+and attach planning. The seam SHALL NOT own breakpoints, stepping, stack
+frames, scopes, variables, evaluation, or debugger session lifecycle. The CLI
+SHALL list debugger IDs and accept `--adapter <id>` on `path`, `run`, and
+`attach`. The fixed supported list SHALL contain only `bugstalker`; omission
+selects it by default, and explicit selection preserves that behavior. Reserved
+or unknown IDs SHALL fail before executable resolution or installation. No
+adapter-selection config key or debugger-specific feature flag SHALL be added.
 
-#### Scenario: DAP is not implemented
+#### Scenario: Default and explicit selection choose BugStalker
 
-- **WHEN** a user inspects debugger and plugin documentation before DAP lands
-- **THEN** only the supported BugStalker CLI handoff is claimed and no reserved
-  enum/config vocabulary is described as usable DAP support
+- **WHEN** a user runs `path`, `run`, or `attach` without `--adapter`, or with
+  `--adapter bugstalker`
+- **THEN** the CLI selects the built-in BugStalker adapter
 
-### Requirement: Adopted launch adapters are safe and deterministic
+#### Scenario: Reserved and unknown IDs are refused early
 
-IF generic launch adapters are adopted, each adapter SHALL use trusted config,
-validated argv templates rather than shell strings, explicit platform and
-run/attach capability metadata, deterministic selection, and detection-only
-doctor reporting. The built-in BugStalker adapter MUST remain the compatibility
-default and produce the pre-registry argv when no adapter is selected.
+- **WHEN** a user supplies `--adapter dap` or an unknown ID
+- **THEN** the CLI returns a clear refusal before resolving a binary or
+  installing the managed tool
 
-#### Scenario: Worktree declares an executable adapter
+### Requirement: Debugger resolution and availability are truthful
 
-- **WHEN** an untrusted worktree-local config supplies an adapter command
-- **THEN** it is ignored or rejected under the central config-trust policy and
-  cannot become executable merely by opening the worktree
+`path`, `run`, and `attach` SHALL resolve the executable in the order
+`[managed_tools.bugstalker].path` → `PATH` → managed BugStalker pin. `setup`
+SHALL take no config and install or verify the managed copy regardless of an
+override or PATH executable. The debugger SHALL be built without a
+debugger-specific feature flag. BugStalker sessions SHALL be supported only
+on Linux x86-64: `setup`, `run`, and `attach` refuse elsewhere, while `path`
+prints the selected path and tier with a platform note and succeeds.
 
-### Requirement: Adopted DAP and debugger UI use a bounded provider contract
+Doctor SHALL probe without launching or attaching. It SHALL report a missing
+or unusable override as unavailable. Text mode reports availability and notes;
+`doctor --json` also reports launch and attach capabilities, with advanced
+operations false or absent.
 
-IF DAP or a debugger UI provider is adopted, the contract SHALL version and
-bound messages, queues, payloads, timeouts, cancellation, lifecycle, and crash
-recovery; separate process-launch from display permissions; keep protocol work
-off the UI loop; and render only host-sanitized tokenized content under host
-placement and input ownership.
+#### Scenario: Missing override is not ready
 
-#### Scenario: Provider stalls or crashes
+- **WHEN** the configured BugStalker override does not resolve to a usable
+  executable
+- **THEN** doctor reports the adapter as unavailable without executing it
 
-- **WHEN** a debugger provider exceeds its deadline or exits unexpectedly
-- **THEN** the host remains responsive, tears down or degrades the surface
-  deterministically, and grants no additional process authority on restart
+#### Scenario: Unsupported host preserves path inspection
+
+- **WHEN** `path` runs outside Linux x86-64
+- **THEN** it prints the resolved path and tier with the platform note and
+  exits successfully
+
+## Deferred follow-ups
+
+DAP transport, plugin debugger-provider activation, debugger UI, advanced
+debugger actions, and public control/API capabilities remain deferred. Each
+requires a separately reviewed trust, lifecycle, transport, and conformance
+design before its support claim changes.

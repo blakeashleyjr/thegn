@@ -245,30 +245,43 @@ a child.
 ## Debugging users' programs
 
 ```sh
+thegn debug adapters
 thegn debug setup
-thegn debug path
-thegn debug run <program> [args...]
-thegn debug attach <pid>
+thegn debug path [--adapter <id>]
+thegn debug run [--adapter <id>] <program> [args...]
+thegn debug attach [--adapter <id>] <pid>
 ```
 
-These commands are BugStalker (`bs`) integration only, and are supported only
-on Linux x86-64. `setup` installs the pinned tool, `path` reports the resolved
-binary, `run` starts a program under it, and `attach` attaches to a running
-process. BugStalker is the only selected adapter; the host's typed adapter seam
-plans launch and attach commands but does not manage debugger session state.
-Run the command in a thegn pane when the program needs that pane's sandbox or
-placement. The command inherits the invoking process context; it does not
-create a separate remote placement.
+`adapters` lists `bugstalker` as the supported default and `dap` as reserved.
+`path`, `run`, and `attach` accept `--adapter <id>`; omission selects
+`bugstalker`, and explicitly selecting `bugstalker` preserves the same
+behavior. Reserved and unknown IDs are refused before resolving or installing
+an executable. There is no adapter-selection config key or debugger-specific
+feature flag. `setup` installs or verifies the managed BugStalker copy; `path`
+reports a resolved binary; `run` starts a program under it; and `attach` joins a
+running process. The host's typed adapter seam plans launch and attach commands
+but does not manage debugger session state.
 
-The executable comes from the configured managed-tool override, then `PATH`,
-then the managed BugStalker `0.4.6` pin. Overrides and PATH binaries are
-user-trusted executables and run with the invoking process's operating-system
-authority. BugStalker itself is not separately sandboxed by the debug command.
+BugStalker sessions are supported only on Linux x86-64. `setup`, `run`, and
+`attach` refuse on other hosts. `path` still reports the resolved path and tier,
+adds a platform note, and succeeds there. `setup` takes no config and installs
+or verifies the managed copy regardless of an override or `bs` on `PATH`.
+`path`, `run`, and `attach` use this executable order: the existing
+`[managed_tools.bugstalker].path` override, `PATH`, then the managed BugStalker
+`0.4.6` pin. Run a session in a thegn pane when the program needs that pane's
+sandbox or placement. The command inherits the invoking process context; it
+does not create a separate remote placement.
+
+Overrides and PATH binaries are user-trusted executables and run with the
+invoking process's operating-system authority. BugStalker itself is not
+separately sandboxed by the debug command.
 
 The System → Debug panel entry is a reserved placeholder. This release has no
 DAP transport or credentials/ports, no gdb/lldb pane integration, and no
 thegn-managed breakpoints, stepping, stack frames, variables, evaluation, or
-launch configurations. `thegn doctor` lists BugStalker under the `debug`
-provider seam with launch and attach capabilities. The plugin `DebugAdapter`
+launch configurations. `thegn doctor` reports BugStalker's availability and
+resolution notes in text mode; launch and attach capabilities are shown by
+`thegn doctor --json`. An unresolved or unusable override is reported
+unavailable. The plugin `DebugAdapter`
 extension point and DAP kind are reserved vocabulary; plugin negotiation
 rejects the extension point until a separately designed runtime bridge lands.

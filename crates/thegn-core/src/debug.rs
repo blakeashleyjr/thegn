@@ -213,6 +213,12 @@ fn bugstalker_report(
         Availability::Degraded(format!(
             "managed BugStalker {BS_PIN} not installed; run `thegn debug setup`"
         ))
+    } else if let Some(
+        Resolution::Override { path, .. } | Resolution::OnPath { path },
+    ) = resolution
+        && !is_usable_executable(path)
+    {
+        Availability::Unavailable(format!("BugStalker executable is not usable: {path}"))
     } else {
         Availability::Ready
     };
@@ -226,6 +232,49 @@ fn bugstalker_report(
         report = report.note(format!("bs: {} ({})", resolution.path(), resolution.tier()));
     }
     report.note("dap: reserved (THE-102)")
+}
+
+/// A presence-only check for a resolved executable. It never starts the
+/// debugger or inspects the target program.
+fn is_usable_executable(path: &str) -> bool {
+    let path = std::path::Path::new(path);
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolve an optional CLI adapter ID. The empty/default selection is the
+/// built-in BugStalker adapter; reserved and unknown IDs fail before tool
+/// resolution or installation.
+pub fn select_adapter(id: Option<&str>) -> Result<DebugAdapterKind, String> {
+    use crate::seam::Kind;
+
+    let Some(id) = id else {
+        return Ok(DebugAdapterKind::BugStalker);
+    };
+    let Some(kind) = DebugAdapterKind::ALL.iter().copied().find(|kind| kind.as_str() == id) else {
+        return Err(format!(
+            "unknown debug adapter '{id}'; available: {}",
+            DebugAdapterKind::implemented()
+                .map(DebugAdapterKind::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    };
+    if kind.is_reserved() {
+        return Err(format!("debug adapter '{id}' is reserved and unsupported"));
+    }
+    Ok(kind)
 }
 
 /// Build the selected adapter. BugStalker is currently the only selectable
@@ -361,16 +410,14 @@ mod tests {
         ));
 
         let on_path = Resolution::OnPath {
-            path: "/usr/bin/bs".into(),
+            path: std::env::current_exe()
+                .expect("test executable path")
+                .to_string_lossy()
+                .into_owned(),
         };
         let ready = bugstalker_report(Some(&on_path), None);
         assert_eq!(ready.availability, Availability::Ready);
-        assert!(
-            ready
-                .notes
-                .iter()
-                .any(|note| note == "bs: /usr/bin/bs (path)")
-        );
+        assert!(ready.notes.iter().any(|note| note.ends_with("(path)")));
         assert!(
             ready
                 .notes
@@ -382,6 +429,30 @@ mod tests {
         assert_eq!(ready.caps["breakpoints"], serde_json::json!(false));
         assert_eq!(ready.caps["stepping"], serde_json::json!(false));
         assert_eq!(ready.caps["variables"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn missing_override_is_not_reported_ready() {
+        let missing = Resolution::Override {
+            path: "/fixture/missing-bugstalker".into(),
+            args: Vec::new(),
+        };
+        let report = bugstalker_report(Some(&missing), None);
+        assert!(matches!(
+            report.availability,
+            Availability::Unavailable(reason) if reason.contains("not usable")
+        ));
+    }
+
+    #[test]
+    fn adapter_selection_defaults_explicitly_and_refuses_unsupported_ids() {
+        assert_eq!(select_adapter(None), Ok(DebugAdapterKind::BugStalker));
+        assert_eq!(
+            select_adapter(Some("bugstalker")),
+            Ok(DebugAdapterKind::BugStalker)
+        );
+        assert!(select_adapter(Some("dap")).unwrap_err().contains("reserved"));
+        assert!(select_adapter(Some("custom")).unwrap_err().contains("unknown"));
     }
 
     #[test]

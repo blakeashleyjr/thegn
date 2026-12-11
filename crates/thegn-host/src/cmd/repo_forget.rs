@@ -402,18 +402,19 @@ fn resolve_registered(rows: &[WorkspaceRow], arg: &str) -> Result<String> {
             return Ok(found);
         }
     }
-    if given.is_absolute() && given.is_dir() {
-        if let Ok(resolved_given) = std::fs::canonicalize(&given) {
-            let containing = rows
-                .iter()
-                .filter(|row| {
-                    std::fs::canonicalize(&row.repo_path)
-                        .is_ok_and(|root| resolved_given.starts_with(root))
-                })
-                .max_by_key(|row| row.repo_path.len());
-            if let Some(row) = containing {
-                return Ok(row.repo_path.clone());
-            }
+    if given.is_absolute()
+        && given.is_dir()
+        && let Ok(resolved_given) = std::fs::canonicalize(&given)
+    {
+        let containing = rows
+            .iter()
+            .filter(|row| {
+                std::fs::canonicalize(&row.repo_path)
+                    .is_ok_and(|root| resolved_given.starts_with(root))
+            })
+            .max_by_key(|row| row.repo_path.len());
+        if let Some(row) = containing {
+            return Ok(row.repo_path.clone());
         }
     }
     let mut matches: Vec<&WorkspaceRow> = rows
