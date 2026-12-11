@@ -1011,6 +1011,10 @@ pub const CATALOG: &[Slot] = &[
     slot("theme import", "file", SourceKind::Structural),
     slot("theme rename", "new", SourceKind::Structural),
     slot("voice setup", "model_path", SourceKind::Structural),
+    // The closed adapter IDs are a clap `ValueEnum`, including reserved DAP.
+    slot("debug path", "adapter", SourceKind::Structural),
+    slot("debug run", "adapter", SourceKind::Structural),
+    slot("debug attach", "adapter", SourceKind::Structural),
     slot("pr merge", "method", SourceKind::Structural),
     slot("pr review", "state", SourceKind::Structural),
     slot("pr queue rebind", "pr", SourceKind::Reserved(Reserved::Pr)),
