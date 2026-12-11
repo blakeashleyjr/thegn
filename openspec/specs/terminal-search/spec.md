@@ -14,7 +14,8 @@ The host SHALL recognize fragmented OSC 133 prompt and command marks in pane
 output. A completed command span between prompt-end and command-start marks
 SHALL produce one bounded command record with its pane-history position;
 ordinary output outside that span SHALL NOT produce command records. Command
-capture SHALL be reported unavailable until a valid integration mark is seen,
+capture SHALL be reported unavailable until an OSC 133 `B` input-boundary mark
+is seen,
 and records whose history positions have been evicted SHALL be removed.
 
 #### Scenario: Capture completed commands only
@@ -25,7 +26,7 @@ and records whose history positions have been evicted SHALL be removed.
 
 #### Scenario: Capture is unavailable without integration
 
-- **WHEN** a pane has received no valid OSC 133 mark
+- **WHEN** a pane has received no OSC 133 `B` input-boundary mark
 - **THEN** command capture reports unavailable
 
 #### Scenario: Evicted history removes its command records

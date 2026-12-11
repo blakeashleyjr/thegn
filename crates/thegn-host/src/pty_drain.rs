@@ -461,6 +461,7 @@ fn finish_exit(
             .clipboard
             .submit(|bytes| ctx.writer.try_submit_clipboard(bytes, || {}));
         let discarded = reset_terminal_streams(&mut p.clipboard, &mut p.query_parser);
+        p.reset_command_capture(false);
         discarded && (!refusal_was_reported || refused)
     } else {
         false
@@ -636,6 +637,7 @@ pub(crate) fn drain<T: Terminal>(
                         let refusal_was_reported = p.clipboard.refusal_was_reported();
                         let discarded =
                             reset_terminal_streams(&mut p.clipboard, &mut p.query_parser);
+                        p.reset_command_capture(true);
                         discarded && !refusal_was_reported
                     })
                     .unwrap_or(false);
@@ -655,6 +657,7 @@ pub(crate) fn drain<T: Terminal>(
                         let refusal_was_reported = p.clipboard.refusal_was_reported();
                         let discarded =
                             reset_terminal_streams(&mut p.clipboard, &mut p.query_parser);
+                        p.reset_command_capture(false);
                         discarded && !refusal_was_reported
                     })
                     .unwrap_or(false);
@@ -892,7 +895,7 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
             ctx.corner_relay.feed_with_rect(b, content_size, |piece| {
                 match piece {
                     crate::kitty_relay::Piece::Emulator(t) => {
-                        p.feed(&t);
+                        p.feed_generation(&t, admit_generation);
                         emu_text.extend_from_slice(&t);
                     }
                     crate::kitty_relay::Piece::GfxDisplay(seq) => {
@@ -953,7 +956,7 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
             // and flushes `corner_gfx`.
             ctx.dirty_panes.insert(id);
         } else {
-            p.feed(b);
+            p.feed_generation(b, admit_generation);
             // Answer terminal queries (DA/DSR/OSC color, kitty probes) the app
             // just sent — without a reply, programs like yazi warn or time out.
             let resp = if admit_generation {

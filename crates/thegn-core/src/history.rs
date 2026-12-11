@@ -84,6 +84,16 @@ fn utf8_flush_cut(bytes: &[u8]) -> usize {
 }
 
 impl AnsiStripper {
+    /// Stable history position of the row currently being written.
+    pub fn current_line_position(&self, buf: &HistoryBuffer) -> u64 {
+        if self.rewind > 0 {
+            buf.line_position_from_end(self.rewind)
+                .unwrap_or_else(|| buf.next_line_position())
+        } else {
+            buf.next_line_position()
+        }
+    }
+
     /// Strip ANSI escape sequences from `input`, appending visible bytes to
     /// `out`. Call repeatedly with successive chunks; state carries over.
     pub fn strip_into(&mut self, input: &[u8], out: &mut Vec<u8>) {
@@ -320,9 +330,6 @@ pub struct HistoryBuffer {
     /// `Arc<str>` so cloning a buffer (the search snapshot) bumps one refcount
     /// per line instead of copying every line's bytes.
     lines: VecDeque<Arc<str>>,
-    /// Stable append positions for retained lines; replacing a line does not
-    /// allocate a new position.
-    line_positions: VecDeque<u64>,
     /// Capture time of each stored line, parallel to `lines`. Only the search
     /// overlay reads it (relative age in the result rows); nothing derives a
     /// time from line order.
@@ -338,7 +345,6 @@ impl HistoryBuffer {
         let cap = capacity.max(1);
         Self {
             lines: VecDeque::with_capacity(cap.min(4096)),
-            line_positions: VecDeque::with_capacity(cap.min(4096)),
             line_times: VecDeque::with_capacity(cap.min(4096)),
             capacity: cap,
             total: 0,
@@ -358,11 +364,9 @@ impl HistoryBuffer {
     pub fn push_line_at(&mut self, line: impl Into<Arc<str>>, captured_at: SystemTime) {
         if self.lines.len() >= self.capacity {
             self.lines.pop_front();
-            self.line_positions.pop_front();
             self.line_times.pop_front();
         }
         self.lines.push_back(line.into());
-        self.line_positions.push_back(self.next_line_position);
         self.next_line_position += 1;
         self.line_times.push_back(captured_at);
         self.total += 1;
@@ -422,10 +426,15 @@ impl HistoryBuffer {
     /// Absolute position of the oldest retained line, or the next position
     /// when the buffer is empty.
     pub fn oldest_line_position(&self) -> u64 {
-        self.line_positions
-            .front()
-            .copied()
-            .unwrap_or(self.next_line_position)
+        self.next_line_position.saturating_sub(self.lines.len() as u64)
+    }
+
+    /// Return the stable position of the `k`-th retained line from the end.
+    pub(crate) fn line_position_from_end(&self, k: usize) -> Option<u64> {
+        if k == 0 || k > self.lines.len() {
+            return None;
+        }
+        Some(self.next_line_position - k as u64)
     }
 
     /// The `idx`-th stored line (0 = oldest surviving). Returns `None` if out
