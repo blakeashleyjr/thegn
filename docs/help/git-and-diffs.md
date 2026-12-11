@@ -35,7 +35,8 @@ additions and are intent-added (`add -N`) only on the first stage. In staging,
 line discard is refused in the STAGED pane (unstage with `space`) and on an
 untracked file (`d` on its Changes row deletes the file). In staging, `/`
 searches the focused staged or unstaged diff; matches are highlighted, `n` and
-`N` move between them, and Esc closes search before a second Esc leaves staging.
+`N` move between them. Esc closes search first; later Esc presses clear an active
+list filter, then a line range, before another Esc leaves staging.
 In changes and the commit-files drill, `b` opens blame when available;
 untracked and added files are refused, and other unavailable blame states are
 reported. An empty stash message becomes `WIP on <branch>`. A commit with

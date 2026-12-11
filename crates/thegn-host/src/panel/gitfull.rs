@@ -622,44 +622,69 @@ fn staging_region(
 ) -> Vec<PanelRow> {
     match (&ui.git.staging, stage_doc(ui)) {
         (Some(st), Some(state)) if state.path == st.path && state.pane == st.pane => {
+            let search_hits = st
+                .search
+                .as_ref()
+                .filter(|search| !search.query.is_empty())
+                .map(|search| super::gitui::stage_search_matches(&state.doc, &search.query))
+                .unwrap_or_default();
             let pane = match st.pane {
                 crate::panel::gitui::StagePane::Unstaged => "UNSTAGED",
                 crate::panel::gitui::StagePane::Staged => "STAGED",
             };
             let search_status = st.search.as_ref().map(|search| {
-                if search.editing {
-                    format!(" · /{}_", search.query)
+                let suffix = if search.editing {
+                    "_".to_string()
+                } else if search_hits.is_empty() {
+                    " no match".to_string()
                 } else {
-                    let matches = super::gitui::stage_search_matches(&state.doc, &search.query);
-                    if matches.is_empty() {
-                        format!(" · /{} no match", search.query)
-                    } else {
-                        let pos = matches.iter().position(|&i| i >= st.cursor).unwrap_or(0);
-                        format!(" · /{} {}/{}", search.query, pos + 1, matches.len())
-                    }
+                    let pos = search_hits
+                        .iter()
+                        .position(|&i| i >= st.cursor)
+                        .unwrap_or(0);
+                    format!(" {}/{}", pos + 1, search_hits.len())
+                };
+                let query_width = w.saturating_sub(suffix.chars().count() + 2);
+                let query: String = search.query.chars().take(query_width).collect();
+                let ellipsis = if search.query.chars().count() > query_width {
+                    "…"
+                } else {
+                    ""
+                };
+                if search.editing {
+                    format!("/{}{ellipsis}{suffix}", query)
+                } else {
+                    format!("/{}{ellipsis}{suffix}", query)
                 }
             });
-            let mut out = vec![PanelRow::plain(Line::segs(vec![
+            let mut header = Vec::new();
+            if let Some(status) = search_status {
+                header.push(seg(ac(), status).bold());
+                header.push(seg(g2(), " · "));
+            }
+            header.extend([
                 seg(ac(), st.path.clone()).bold(),
                 seg(g2(), format!(" — {pane}")),
                 seg(g3(), " · tab to switch pane"),
-                seg(g3(), search_status.unwrap_or_default()),
-            ]))];
+            ]);
+            let mut out = vec![PanelRow::plain(Line::segs(header))];
+            let hit_marks: std::collections::BTreeSet<usize> =
+                search_hits.iter().copied().collect();
             let opts = staging::RenderOpts {
                 cursor: st.cursor,
                 sel: st.anchor.map(|_| st.selection()),
                 marks: None,
+                search_hits: (!search_hits.is_empty()).then_some(&hit_marks),
                 focused,
                 cols: w,
             };
             let (mut rows, cur) = staging::rows(&state.doc, &opts);
             if let Some(search) = st.search.as_ref().filter(|search| !search.query.is_empty()) {
-                for index in super::gitui::stage_search_matches(&state.doc, &search.query) {
-                    if let Some(row) = rows.get_mut(index) {
-                        row.line = crate::diff_view::emphasise_line(
-                            row.line.clone(),
-                            &search.query,
-                        );
+                let win = window(rows.len(), avail.saturating_sub(out.len()), cur);
+                for (offset, row) in rows[win.clone()].iter_mut().enumerate() {
+                    if hit_marks.contains(&(win.start + offset)) {
+                        row.line =
+                            crate::diff_view::emphasise_line(row.line.clone(), &search.query);
                     }
                 }
             }
@@ -1198,6 +1223,7 @@ fn patch_region(ui: &PanelUi, focused: bool, w: usize, avail: usize) -> Vec<Pane
                 cursor: st.map(|s| s.cursor).unwrap_or(0),
                 sel: st.and_then(|s| s.anchor.map(|_| s.selection())),
                 marks,
+                search_hits: None,
                 focused,
                 cols: w,
             };
@@ -2662,6 +2688,97 @@ mod tests {
         assert!(staging_frame.col_hits.iter().any(|span| {
             matches!(span.hit, PanelHit::GitDrill(_)) && span.cols.start == SIDE_W
         }));
+    }
+
+    #[test]
+    fn staging_search_marks_clipped_hits_and_emphasises_unicode_hits() {
+        let m = model();
+        let clipped_doc = staging::build(
+            "src/a.rs",
+            &format!(
+                "diff --git a/src/a.rs b/src/a.rs\nindex 1111111..2222222 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -0,0 +1,1 @@\n+prefix needle\n"
+            ),
+        );
+        let clipped_hit = super::super::gitui::stage_search_matches(&clipped_doc, "needle")[0];
+        let mut clipped = ui(GitView::Staging);
+        let mut clipped_staging = StagingUi::new("src/a.rs");
+        clipped_staging.cursor = clipped_hit;
+        clipped_staging.search = Some(super::super::gitui::StageSearch {
+            query: "needle".into(),
+            editing: false,
+        });
+        clipped.git.staging = Some(clipped_staging);
+        clipped.git.stage_doc = Some(crate::panel::gitui::StageDocState {
+            path: "src/a.rs".into(),
+            pane: crate::panel::gitui::StagePane::Unstaged,
+            doc: clipped_doc,
+            diff: String::new(),
+        });
+        let clipped_rows = staging_region(&m.panel, &clipped, true, 20, 20);
+        assert!(
+            text_of(&clipped_rows[clipped_hit + 1].line).contains("●"),
+            "row-level marker remains visible when the text match is clipped"
+        );
+
+        let unicode_doc = staging::build(
+            "src/a.rs",
+            &format!(
+                "diff --git a/src/a.rs b/src/a.rs\nindex 1111111..2222222 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -0,0 +1,1 @@\n+K needle\n"
+            ),
+        );
+        let unicode_hit = super::super::gitui::stage_search_matches(&unicode_doc, "needle")[0];
+        let mut unicode = ui(GitView::Staging);
+        let mut unicode_staging = StagingUi::new("src/a.rs");
+        unicode_staging.cursor = unicode_hit;
+        unicode_staging.search = Some(super::super::gitui::StageSearch {
+            query: "needle".into(),
+            editing: false,
+        });
+        unicode.git.staging = Some(unicode_staging);
+        unicode.git.stage_doc = Some(crate::panel::gitui::StageDocState {
+            path: "src/a.rs".into(),
+            pane: crate::panel::gitui::StagePane::Unstaged,
+            doc: unicode_doc,
+            diff: String::new(),
+        });
+        let unicode_rows = staging_region(&m.panel, &unicode, true, 80, 20);
+        let Line::Segs(segs) = &unicode_rows[unicode_hit + 1].line else {
+            panic!("stage row is a segmented line");
+        };
+        assert!(
+            segs.iter()
+                .any(|segment| segment.text == "needle" && segment.bold)
+        );
+    }
+
+    #[test]
+    fn staging_search_status_precedes_a_long_path_at_half_width() {
+        let m = model();
+        let path = "src/deeply/nested/module/with/a/long/path/file.rs";
+        let doc = staging::build(
+            path,
+            &format!(
+                "diff --git a/{path} b/{path}\nindex 1111111..2222222 100644\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1,1 @@\n+needle\n"
+            ),
+        );
+        let hit = super::super::gitui::stage_search_matches(&doc, "needle")[0];
+        let mut u = ui(GitView::Staging);
+        let mut search = StagingUi::new(path);
+        search.cursor = hit;
+        search.search = Some(super::super::gitui::StageSearch {
+            query: "needle".into(),
+            editing: false,
+        });
+        u.git.staging = Some(search);
+        u.git.stage_doc = Some(crate::panel::gitui::StageDocState {
+            path: path.into(),
+            pane: crate::panel::gitui::StagePane::Unstaged,
+            doc,
+            diff: String::new(),
+        });
+        let rows = staging_region(&m.panel, &u, true, 30, 30);
+        let header = text_of(&rows[0].line);
+        assert!(header.starts_with("/needle 1/1"), "{header}");
     }
 
     #[test]
