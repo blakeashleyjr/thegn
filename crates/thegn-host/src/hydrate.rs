@@ -2846,7 +2846,7 @@ fn refresh_commit_cache_inner(db: &thegn_core::db::Db, session: &crate::session:
         return false;
     }
     let loc = git_loc_from_hydration_db(db, &cwd);
-    let mut rows = match CliGit.log_commits(&loc, 80) {
+    let rows = match CliGit.log_commits(&loc, 80) {
         Ok(rows) => rows,
         Err(_) => {
             // Distinguish "no commits yet" (unborn HEAD — `git log` exits 128

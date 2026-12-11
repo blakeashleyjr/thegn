@@ -596,6 +596,7 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
             &[
                 "log",
                 "-z",
+                "--no-show-signature",
                 "--format=%H%x00%h%x00%an%x00%ae%x00%ct%x00%P%x00%D%x00%s",
                 "-n",
                 &n,
@@ -622,12 +623,13 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
             &[
                 "log",
                 "-z",
+                "--no-show-signature",
                 "--format=%H%x00%h%x00%an%x00%ae%x00%ct%x00%P%x00%D%x00%s",
                 "-n",
                 &n,
                 "--skip",
                 &offset,
-                &tip,
+                tip,
             ],
         )?;
         thegn_core::gitrefs::parse_commits(&out)
@@ -3710,6 +3712,8 @@ mod tests {
         );
         let loc = GitLoc::for_worktree(dir.path());
 
+        assert_eq!(super::CliGit.log_commits(&loc, 2).unwrap().len(), 2);
+        assert_eq!(super::CliGit.log_commits_page(&loc, "HEAD", 0, 2).unwrap().len(), 2);
         let entries = super::CliGit.reflog(&loc, 10).unwrap();
         let head = super::run(&loc, &["rev-parse", "HEAD"]).unwrap();
         let previous = super::run(&loc, &["rev-parse", "HEAD~1"]).unwrap();
@@ -5617,7 +5621,8 @@ mod tests {
         }
         let tip = repo.loc().git_out(&["rev-parse", "HEAD"]).unwrap();
         let tip = tip.trim();
-        let first = CliGit.log_commits_page(&repo.loc(), tip, 0, 80).unwrap();
+        let first = CliGit.log_commits_page(&repo.loc(), tip, 0, 200).unwrap();
+        repo.commit_file("history.txt", "after captured tip\n", "new HEAD");
         let second = CliGit.log_commits_page(&repo.loc(), tip, 80, 80).unwrap();
         let third = CliGit.log_commits_page(&repo.loc(), tip, 160, 80).unwrap();
         assert_eq!(first.len(), 80);
@@ -5634,11 +5639,12 @@ mod tests {
                 .len(),
             165
         );
-        let full = CliGit.log_commits(&repo.loc(), 165).unwrap();
+        let full = CliGit.log_commits_ref(&repo.loc(), tip, 165).unwrap();
         assert_eq!(
             all.iter().map(|commit| &commit.sha).collect::<Vec<_>>(),
             full.iter().map(|commit| &commit.sha).collect::<Vec<_>>()
         );
+        assert_ne!(CliGit.log_commits(&repo.loc(), 1).unwrap()[0].sha, tip);
     }
 
     #[test]

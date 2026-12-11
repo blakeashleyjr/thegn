@@ -761,6 +761,9 @@ fn commits_region(data: &PanelData, ui: &PanelUi, _w: usize, avail: usize) -> Ve
     } else {
         out.push(PanelRow::plain(Line::segs(vec![seg(g2(), "no commits")])));
     }
+    if let Some(status) = crate::panel::sections::commits::page_status(ui, data) {
+        out.push(status);
+    }
     out
 }
 
@@ -909,6 +912,11 @@ fn half_commits_rows(data: &PanelData, ui: &PanelUi, focused: bool, body: usize)
             row = row.with_bg(range_tint());
         }
         rows.push(row);
+    }
+    if let Some(status) = crate::panel::sections::commits::page_status(ui, data)
+        && rows.len() < body
+    {
+        rows.push(status);
     }
     if detail_rows > 0 {
         rows.push(PanelRow::blank());

@@ -1,5 +1,83 @@
 use super::*;
 use crate::hydrate::load_or_seed_session;
+use thegn_svc::git::GitBackend;
+
+#[test]
+fn commit_page_acceptance_drops_in_flight_ref_changes_even_at_same_tip() {
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = thegn_core::util::git_cmd(dir.path())
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.test")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.test")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(dir.path().join("history.txt"), "one\n").unwrap();
+    git(&["add", "history.txt"]);
+    git(&["commit", "-q", "-m", "one"]);
+    std::fs::write(dir.path().join("history.txt"), "two\n").unwrap();
+    git(&["commit", "-q", "-am", "two"]);
+    let captured_tip = git(&["rev-parse", "HEAD"]);
+    let loc = thegn_core::remote::GitLoc::for_worktree(dir.path());
+    let initial_checkout = super::parse_commit_checkout(&git(&[
+        "status",
+        "--porcelain=v2",
+        "--branch",
+    ]))
+    .unwrap();
+    assert_eq!(initial_checkout, (captured_tip.clone(), "main".into()));
+    let in_flight_page = thegn_svc::git::CliGit
+        .log_commits_page(&loc, &captured_tip, 1, 80)
+        .unwrap();
+    assert_eq!(in_flight_page.len(), 1);
+
+    git(&["branch", "same-tip"]);
+    git(&["checkout", "-q", "same-tip"]);
+    let same_tip_other_branch = super::parse_commit_checkout(&git(&[
+        "status",
+        "--porcelain=v2",
+        "--branch",
+    ]))
+    .unwrap();
+    assert_eq!(same_tip_other_branch.0, captured_tip);
+    assert!(!crate::panel::gitui::commit_page_is_current(
+        &initial_checkout.0,
+        Some(&same_tip_other_branch.0),
+        &initial_checkout.1,
+        &same_tip_other_branch.1,
+        1,
+        1,
+    ));
+
+    std::fs::write(dir.path().join("history.txt"), "three\n").unwrap();
+    git(&["commit", "-q", "-am", "three"]);
+    let moved_tip = git(&["rev-parse", "HEAD"]);
+    let moved_checkout = super::parse_commit_checkout(&git(&[
+        "status",
+        "--porcelain=v2",
+        "--branch",
+    ]))
+    .unwrap();
+    assert_eq!(moved_checkout.0, moved_tip);
+    assert!(!crate::panel::gitui::commit_page_is_current(
+        &same_tip_other_branch.0,
+        Some(&moved_checkout.0),
+        &same_tip_other_branch.1,
+        &moved_checkout.1,
+        1,
+        1,
+    ));
+}
 
 #[test]
 fn host_minimum_frame_survives_damage_and_normal_frame_returns_after_resize() {
