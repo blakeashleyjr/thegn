@@ -832,7 +832,7 @@ pub(crate) fn drain_specs(
         let SpecBatch {
             group: name,
             worktree: wt,
-            tab: ti,
+            tab: mut ti,
             target_leaves,
             origin,
             specs,
@@ -850,7 +850,7 @@ pub(crate) fn drain_specs(
             );
         }
         ctx.loop_perf.tick(crate::perf::WakeSource::Spec);
-        let tab_key = (name.clone(), ti);
+        let mut tab_key = (name.clone(), ti);
         let Some(gi) = ctx.session.worktrees.iter().position(|g| g.name == name) else {
             // No group with this name exists, so this completed request cannot
             // belong to a replacement tab. Release only its own origin's key.
@@ -880,10 +880,9 @@ pub(crate) fn drain_specs(
                 target_leaves.iter().any(|id| leaves.contains(id))
             });
         if !target_matches {
-            // A close shifts inflight keys along with the surviving tab. Settle
-            // this request at its current index only when its captured leaves
-            // identify exactly one surviving tab; never clear the replacement
-            // at the old numeric index or guess between ambiguous targets.
+            // A close shifts inflight keys along with the surviving tab. Route
+            // this request by its captured leaves when they identify exactly
+            // one surviving tab; the old index may now name a different tab.
             let mut matching =
                 ctx.session.worktrees[gi]
                     .tabs
@@ -896,22 +895,16 @@ pub(crate) fn drain_specs(
             if let Some((current_index, _)) = matching.next()
                 && matching.next().is_none()
             {
-                let captured_key = (name.clone(), current_index);
-                match origin {
-                    SpecOrigin::Materialize => {
-                        ctx.materialize_inflight.remove(&captured_key);
-                    }
-                    SpecOrigin::Prewarm => {
-                        ctx.prewarm_inflight.remove(&captured_key);
-                    }
-                }
+                ti = current_index;
+                tab_key = (name.clone(), ti);
+            } else {
+                tracing::debug!(
+                    target: "thegn::startup",
+                    group = %name, tab = ti,
+                    "dropping a spec batch whose captured target leaves no longer belong to a tab"
+                );
+                continue;
             }
-            tracing::debug!(
-                target: "thegn::startup",
-                group = %name, tab = ti,
-                "dropping a spec batch whose captured target leaves no longer belong to the tab"
-            );
-            continue;
         }
         match origin {
             SpecOrigin::Materialize => {

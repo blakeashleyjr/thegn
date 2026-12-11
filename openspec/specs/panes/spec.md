@@ -16,6 +16,29 @@ that same id so subsequent layout snapshots continue to refer to the pane.
 - **WHEN** the layout contains a reserved leaf that has no live PTY
 - **THEN** materialization creates the PTY under that same pane id
 
+### Requirement: In-flight materialization stays with its tab owner
+
+A materialization result SHALL remain associated with the worktree, tab, and
+reserved leaves that started it while another worktree is selected or the
+owning tab's index shifts. A completion SHALL register panes only on the tab
+that still owns its captured leaves. Explicitly closing the owning tab SHALL
+retire that launch, and its late completion SHALL NOT clear or satisfy a newer
+launch reservation.
+
+#### Scenario: Selection changes while a shell is opening
+
+- **WHEN** the user selects another worktree while a materialization is in
+  flight
+- **THEN** the launch remains associated with its original worktree and tab,
+  and returning to that tab uses the same registered shell
+
+#### Scenario: Closing a tab while its launch is in flight
+
+- **WHEN** the user closes the owning tab before its materialization completes
+- **THEN** the late completion follows a surviving tab only if that tab still
+  owns the captured leaves, and it does not alter a replacement launch's
+  reservation
+
 ### Requirement: History search results identify their source
 
 History search result rows SHALL identify the source pane using the current
