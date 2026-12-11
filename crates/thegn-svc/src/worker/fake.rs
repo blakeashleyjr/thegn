@@ -3,10 +3,12 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
+use thegn_core::worker::WorkerState;
+
 use super::{
-    require_capability, BillingClass, ResultArtifact, WorkerCaps, WorkerEvent, WorkerEventRecord,
-    WorkerFuture, WorkerId, WorkerInventory, WorkerInventoryItem, WorkerPreflight,
-    WorkerProvider, WorkerProviderError, WorkerSnapshot, WorkerSpec, WorkerState, WorkerVerb,
+    require_capability, BillingClass, ResultArtifact, WorkerCaps, WorkerEventRecord, WorkerFuture,
+    WorkerId, WorkerInventory, WorkerInventoryItem, WorkerPreflight, WorkerProvider,
+    WorkerProviderError, WorkerSnapshot, WorkerSpec, WorkerVerb,
 };
 
 /// Inputs that control a fake provider instance.
@@ -34,7 +36,6 @@ impl Default for FakeWorkerScript {
                 .union(WorkerCaps::EVENTS)
                 .union(WorkerCaps::INTERRUPT)
                 .union(WorkerCaps::APPROVE)
-                .union(WorkerCaps::COLLECT)
                 .union(WorkerCaps::INVENTORY)
                 .union(WorkerCaps::ARCHIVE),
             billing_class: BillingClass::Included,
@@ -78,6 +79,23 @@ impl FakeWorkerProvider {
             Err(super::WorkerError::NotFound.into())
         }
     }
+
+    fn validate_spec(
+        &self,
+        spec: &WorkerSpec,
+        verb: WorkerVerb,
+    ) -> Result<(), WorkerProviderError> {
+        if let Some(bundle) = &spec.bundle_ref {
+            if bundle.is_empty() {
+                return Err(super::WorkerError::InvalidRequest.into());
+            }
+            self.ensure_supported(WorkerCaps::BUNDLE_INPUT, verb)?;
+        }
+        if spec.output_branch.is_some() {
+            self.ensure_supported(WorkerCaps::BRANCH_OUTPUT, verb)?;
+        }
+        Ok(())
+    }
 }
 
 impl WorkerProvider for FakeWorkerProvider {
@@ -92,15 +110,7 @@ impl WorkerProvider for FakeWorkerProvider {
     fn preflight<'a>(&'a self, spec: &'a WorkerSpec) -> WorkerFuture<'a, WorkerPreflight> {
         Box::pin(async move {
             self.ensure_supported(WorkerCaps::PREFLIGHT, WorkerVerb::Preflight)?;
-            if let Some(bundle) = &spec.bundle_ref {
-                if bundle.is_empty() {
-                    return Err(super::WorkerError::InvalidRequest.into());
-                }
-                self.ensure_supported(WorkerCaps::BUNDLE_INPUT, WorkerVerb::Preflight)?;
-            }
-            if spec.output_branch.is_some() {
-                self.ensure_supported(WorkerCaps::BRANCH_OUTPUT, WorkerVerb::Preflight)?;
-            }
+            self.validate_spec(spec, WorkerVerb::Preflight)?;
             Ok(WorkerPreflight::default())
         })
     }
@@ -108,14 +118,9 @@ impl WorkerProvider for FakeWorkerProvider {
     fn spawn<'a>(&'a self, spec: &'a WorkerSpec) -> WorkerFuture<'a, WorkerId> {
         Box::pin(async move {
             self.ensure_supported(WorkerCaps::SPAWN, WorkerVerb::Spawn)?;
+            self.validate_spec(spec, WorkerVerb::Spawn)?;
             if let Some(delay) = self.script.retry_after {
                 return Err(WorkerProviderError::RetryAfter(delay));
-            }
-            if spec.bundle_ref.is_some() {
-                self.ensure_supported(WorkerCaps::BUNDLE_INPUT, WorkerVerb::Spawn)?;
-            }
-            if spec.output_branch.is_some() {
-                self.ensure_supported(WorkerCaps::BRANCH_OUTPUT, WorkerVerb::Spawn)?;
             }
             let mut spawned = self.spawned.lock().unwrap_or_else(|error| error.into_inner());
             if *spawned {
@@ -189,13 +194,19 @@ impl WorkerProvider for FakeWorkerProvider {
     fn cancel<'a>(&'a self, id: &'a WorkerId) -> WorkerFuture<'a, ()> {
         Box::pin(async move {
             self.ensure_supported(WorkerCaps::CANCEL, WorkerVerb::Cancel)?;
-            self.ensure_worker(id)
+            let mut snapshots = self.snapshots.lock().unwrap_or_else(|error| error.into_inner());
+            let snapshot = snapshots
+                .iter_mut()
+                .find(|snapshot| snapshot.id == *id)
+                .ok_or_else(|| super::WorkerError::NotFound)?;
+            snapshot.state = WorkerState::Cancelled;
+            Ok(())
         })
     }
 
     fn collect<'a>(&'a self, id: &'a WorkerId) -> WorkerFuture<'a, Vec<ResultArtifact>> {
         Box::pin(async move {
-            self.ensure_supported(WorkerCaps::COLLECT, WorkerVerb::Collect)?;
+            self.ensure_supported(WorkerCaps::RESULTS, WorkerVerb::Collect)?;
             self.ensure_worker(id)?;
             Ok(self.script.artifacts.clone())
         })
@@ -204,7 +215,23 @@ impl WorkerProvider for FakeWorkerProvider {
     fn inventory(&self) -> WorkerFuture<'_, WorkerInventory> {
         Box::pin(async move {
             self.ensure_supported(WorkerCaps::INVENTORY, WorkerVerb::Inventory)?;
-            Ok(self.script.inventory.clone())
+            match &self.script.inventory {
+                WorkerInventory::Complete(rows) => {
+                    let mut rows = rows.clone();
+                    let snapshots = self
+                        .snapshots
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    rows.extend(
+                        snapshots
+                            .iter()
+                            .cloned()
+                            .map(|snapshot| WorkerInventoryItem { snapshot }),
+                    );
+                    Ok(WorkerInventory::Complete(rows))
+                }
+                partial => Ok(partial.clone()),
+            }
         })
     }
 
@@ -219,6 +246,7 @@ impl WorkerProvider for FakeWorkerProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use thegn_core::worker::{WorkerEvent, WorkerState};
 
     fn spec(bundle_ref: Option<&str>) -> WorkerSpec {
         WorkerSpec {
@@ -258,6 +286,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn approval_event_exposes_id_accepted_by_approve() {
+        let provider = FakeWorkerProvider::new(FakeWorkerScript {
+            events: vec![WorkerEventRecord {
+                cursor: 1,
+                event_id: "approval-event".into(),
+                event: WorkerEvent::ApprovalRequested {
+                    request_id: "approval-7".into(),
+                },
+            }],
+            ..FakeWorkerScript::default()
+        });
+        let id = provider.spawn(&spec(None)).await.unwrap();
+        let events = provider.events(&id, 0).await.unwrap();
+        let WorkerEvent::ApprovalRequested { request_id } = &events[0].event else {
+            panic!("expected approval request event");
+        };
+        provider.approve(&id, request_id).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn absent_capability_returns_a_typed_unsupported_verb() {
         let provider = FakeWorkerProvider::new(FakeWorkerScript {
             caps: WorkerCaps::SPAWN,
@@ -284,6 +332,56 @@ mod tests {
         provider.preflight(&spec(Some("bundle-a"))).await.unwrap();
         let id = provider.spawn(&spec(Some("bundle-a"))).await.unwrap();
         assert_eq!(id.0, "fake-worker-1");
+    }
+
+    #[tokio::test]
+    async fn collect_returns_scripted_bundle_metadata_with_results_capability() {
+        let artifact = ResultArtifact {
+            name: "result.tar".into(),
+            media_type: "application/x-tar".into(),
+            uri: "bundle://result-1".into(),
+        };
+        let provider = FakeWorkerProvider::new(FakeWorkerScript {
+            caps: WorkerCaps::SPAWN.union(WorkerCaps::RESULTS),
+            artifacts: vec![artifact.clone()],
+            ..FakeWorkerScript::default()
+        });
+        let id = provider.spawn(&spec(None)).await.unwrap();
+        assert_eq!(provider.collect(&id).await.unwrap(), vec![artifact]);
+    }
+
+    #[tokio::test]
+    async fn direct_spawn_rejects_an_empty_bundle_reference() {
+        let provider = FakeWorkerProvider::new(FakeWorkerScript::default());
+        let error = provider.spawn(&spec(Some(""))).await.unwrap_err();
+        assert_eq!(
+            error,
+            WorkerProviderError::Worker(super::super::WorkerError::InvalidRequest)
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_bundle_capability_takes_precedence_over_retry_after() {
+        let provider = FakeWorkerProvider::new(FakeWorkerScript {
+            caps: WorkerCaps::SPAWN,
+            retry_after: Some(Duration::from_secs(17)),
+            ..FakeWorkerScript::default()
+        });
+        let error = provider.spawn(&spec(Some("bundle-a"))).await.unwrap_err();
+        assert_eq!(error, WorkerProviderError::UnsupportedVerb(WorkerVerb::Spawn));
+    }
+
+    #[tokio::test]
+    async fn missing_branch_capability_takes_precedence_over_retry_after() {
+        let provider = FakeWorkerProvider::new(FakeWorkerScript {
+            caps: WorkerCaps::SPAWN,
+            retry_after: Some(Duration::from_secs(17)),
+            ..FakeWorkerScript::default()
+        });
+        let mut request = spec(None);
+        request.output_branch = Some("result-branch".into());
+        let error = provider.spawn(&request).await.unwrap_err();
+        assert_eq!(error, WorkerProviderError::UnsupportedVerb(WorkerVerb::Spawn));
     }
 
     #[tokio::test]
@@ -319,5 +417,27 @@ mod tests {
         });
         let error = provider.spawn(&spec(None)).await.unwrap_err();
         assert_eq!(error, WorkerProviderError::RetryAfter(Duration::from_secs(17)));
+    }
+
+    #[tokio::test]
+    async fn default_complete_inventory_includes_spawned_workers() {
+        let provider = FakeWorkerProvider::new(FakeWorkerScript::default());
+        let id = provider.spawn(&spec(None)).await.unwrap();
+        let WorkerInventory::Complete(rows) = provider.inventory().await.unwrap() else {
+            panic!("expected complete inventory");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].snapshot.id, id);
+    }
+
+    #[tokio::test]
+    async fn cancel_updates_the_reported_worker_state() {
+        let provider = FakeWorkerProvider::new(FakeWorkerScript::default());
+        let id = provider.spawn(&spec(None)).await.unwrap();
+        provider.cancel(&id).await.unwrap();
+        assert_eq!(
+            provider.status(&id).await.unwrap().state,
+            WorkerState::Cancelled
+        );
     }
 }

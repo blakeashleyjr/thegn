@@ -8,6 +8,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
+#[cfg(any(test, debug_assertions))]
+use thegn_core::channel::{Channel, Feature};
+
 pub use thegn_core::worker::{
     BillingClass, ResultArtifact, WorkerCaps, WorkerError, WorkerEvent, WorkerId, WorkerSnapshot,
     WorkerSpec,
@@ -15,6 +18,30 @@ pub use thegn_core::worker::{
 
 #[cfg(any(test, debug_assertions))]
 pub mod fake;
+
+/// Registration metadata for the scripted worker provider.
+#[cfg(any(test, debug_assertions))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FakeWorkerRegistration {
+    pub kind: &'static str,
+}
+
+/// Return the fake provider registration when the resolved channel admits it.
+/// Explicit injection is reserved for tests that need the provider on stable.
+#[cfg(any(test, debug_assertions))]
+pub fn fake_worker_registration(
+    channel: Channel,
+    explicitly_injected_for_test: bool,
+) -> Option<FakeWorkerRegistration> {
+    let test_injection = cfg!(test) && explicitly_injected_for_test;
+    if test_injection || Feature::CloudWorkers.allowed_in(channel) {
+        Some(FakeWorkerRegistration {
+            kind: "fake-worker",
+        })
+    } else {
+        None
+    }
+}
 
 /// A boxed future used by the object-safe provider contract.
 pub type WorkerFuture<'a, T> =
@@ -155,5 +182,30 @@ pub fn require_capability(
         Ok(())
     } else {
         Err(WorkerProviderError::UnsupportedVerb(verb))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fake_worker_registration, Channel};
+
+    #[test]
+    fn fake_worker_is_registered_on_dev_channel() {
+        assert_eq!(
+            fake_worker_registration(Channel::Dev, false),
+            Some(super::FakeWorkerRegistration {
+                kind: "fake-worker"
+            })
+        );
+    }
+
+    #[test]
+    fn fake_worker_is_refused_on_stable_without_test_injection() {
+        assert_eq!(fake_worker_registration(Channel::Stable, false), None);
+    }
+
+    #[test]
+    fn explicit_test_injection_admits_fake_worker_on_stable() {
+        assert!(fake_worker_registration(Channel::Stable, true).is_some());
     }
 }

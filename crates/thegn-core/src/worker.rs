@@ -23,7 +23,6 @@ impl WorkerCaps {
     pub const EVENTS: Self = Self(1 << 8);
     pub const INTERRUPT: Self = Self(1 << 9);
     pub const APPROVE: Self = Self(1 << 10);
-    pub const COLLECT: Self = Self(1 << 11);
     pub const INVENTORY: Self = Self(1 << 12);
     pub const ARCHIVE: Self = Self(1 << 13);
 
@@ -170,6 +169,9 @@ pub enum WorkerEvent {
     },
     Output {
         text: String,
+    },
+    ApprovalRequested {
+        request_id: String,
     },
     Artifact(ResultArtifact),
 }

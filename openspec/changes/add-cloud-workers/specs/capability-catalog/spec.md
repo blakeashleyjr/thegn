@@ -22,8 +22,10 @@ complete listing from a partial listing while preserving discovered rows.
 ### Requirement: The scripted worker fake stays in test and development builds
 
 The scripted fake provider SHALL be compiled only for tests and debug builds.
-It SHALL support scripted cursor-addressable events, capability refusal,
-bundle-input checks, partial inventory, and typed retry-after responses.
+Its service registration SHALL be admitted on the resolved dev release channel
+and refused on stable unless a test explicitly injects it. It SHALL support
+scripted cursor-addressable events, capability refusal, bundle-input checks,
+partial inventory, and typed retry-after responses.
 
 #### Scenario: A partial provider listing remains visible
 
