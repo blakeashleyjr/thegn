@@ -101,24 +101,22 @@ pub fn build_registry(cfg: &thegn_core::config::Config) -> (HelpRegistry, Vec<Va
 /// The shipped example remains complete so dev users retain the full reference.
 fn stable_config_example() -> String {
     let mut out = String::new();
-    let mut in_observe = false;
+    let mut skipping_observe_section = false;
     for line in EXAMPLE_CONFIG.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
-            in_observe = trimmed == "[observe]" || trimmed.starts_with("[observe.");
+            let is_observe_table = trimmed == "[observe]" || trimmed.starts_with("[observe.");
+            if skipping_observe_section && !is_observe_table {
+                skipping_observe_section = false;
+            }
         }
-        if in_observe {
-            continue;
+        // The config-reference generator treats the comments directly above a
+        // table header as that section's prose. Drop the Observe preamble as
+        // well as its table bodies, including nested tables.
+        if trimmed.starts_with("# Dev-channel only: the embedded \"Observe\"") {
+            skipping_observe_section = true;
         }
-        if trimmed.contains("Observe dashboards ([observe])") {
-            continue;
-        }
-        if trimmed.contains("\"observe\" is available when [observe]") {
-            continue;
-        }
-        if trimmed.contains("Observe is a dev-channel tab")
-            || trimmed.contains("omitted from the stable config reference")
-        {
+        if skipping_observe_section {
             continue;
         }
         if trimmed.starts_with("default_tab = \"work\"") {
