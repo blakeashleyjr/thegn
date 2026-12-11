@@ -14,7 +14,12 @@ printf 'Darwin\n'
 EOF
 cat >"$mac_bin/thegn" <<'EOF'
 #!/usr/bin/env bash
-printf 'thegn 1.2.3\n'
+if [[ ${1-} == --version ]]; then
+  printf 'thegn 1.2.3\n'
+else
+  printf '%s\n' "$(readlink -f "$0")" >"$THEGN_RUNTIME_LOG.path"
+  printf '%s' "${THEGN_ALACRITTY_CONFIG-unset}" >"$THEGN_RUNTIME_LOG.config"
+fi
 EOF
 cat >"$mac_bin/plutil" <<'EOF'
 #!/usr/bin/env bash
@@ -33,10 +38,17 @@ cat >"$mac_bin/versioned-thegn" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$FAKE_VERSION"
 EOF
-chmod 0755 "$mac_bin/uname" "$mac_bin/thegn" "$mac_bin/plutil" "$mac_bin/envdump" "$mac_bin/versioned-thegn"
+cat >"$mac_bin/install" <<'EOF'
+#!/usr/bin/env bash
+if [[ ${FAIL_BATTERIES_COPY:-0} == 1 && " $* " == *thegn-bin* ]]; then
+  exit 1
+fi
+exec /usr/bin/install "$@"
+EOF
+chmod 0755 "$mac_bin/uname" "$mac_bin/thegn" "$mac_bin/plutil" "$mac_bin/envdump" "$mac_bin/versioned-thegn" "$mac_bin/install"
 
 run_make_app() {
-  PATH="$mac_bin:$PATH" HOME="$tmp/home" FAKE_PLUTIL_STATUS="${FAKE_PLUTIL_STATUS:-0}" \
+  PATH="$mac_bin:$PATH" HOME="$tmp/home" SHELL=/bin/bash FAKE_PLUTIL_STATUS="${FAKE_PLUTIL_STATUS:-0}" \
     "$repo/packaging/macos/make-app.sh" --bin "$mac_bin/thegn" "$@"
 }
 
@@ -71,18 +83,32 @@ for required in \
 done
 [[ -x "$bundle/Contents/MacOS/thegn" ]] || fail "fresh bundle executable is not executable"
 assert_no_workdirs "$apps" || fail "fresh bundle left temporary directories"
+mkdir -p "$mac_bin/ordinary-terminal"
+cat >"$mac_bin/ordinary-terminal/alacritty" <<'EOF'
+#!/usr/bin/env bash
+[[ ${1-} == -e && ${4-} == -c ]] || exit 31
+"$2" -l -c "$5"
+EOF
+chmod 0755 "$mac_bin/ordinary-terminal/alacritty"
+ordinary_apps="$tmp/ordinary-launch"
+run_make_app --dest "$ordinary_apps" --terminal "$mac_bin/ordinary-terminal/alacritty" >/dev/null || fail "ordinary launch bundle generation failed"
+THEGN_RUNTIME_LOG="$tmp/ordinary-runtime" PATH="$mac_bin:/usr/bin:/bin" HOME="$tmp/home" USER=fixture-user \
+  bash "$ordinary_apps/thegn.app/Contents/MacOS/thegn" || fail "ordinary direct launch failed"
+grep -Fxq "$mac_bin/thegn" "$tmp/ordinary-runtime.path" || fail "ordinary launcher did not execute its selected Thegn binary"
 
 # Opt-in batteries bundle carries the launcher binary, terminal and font. The
 # stub terminal executes the generated login command and records its runtime
 # inputs so this fixture needs neither a GUI nor a real Alacritty install.
 batteries_alacritty="$tmp/alacritty-stub"
 batteries_font="$tmp/FiraCodeNerdFont-Regular.ttf"
+batteries_mono_font="$tmp/FiraCodeNerdFontMono-Regular.ttf"
 batteries_home="$tmp/batteries-home"
-batteries_apps="$tmp/batteries-apps"
+batteries_apps="$tmp/batteries apps & ampersand"
 mkdir -p "$batteries_home"
 mkdir -p "$batteries_home/.config/alacritty"
 printf 'pre-existing terminal profile\n' >"$batteries_home/.config/alacritty/alacritty.toml"
 printf 'fixture-font-bytes\n' >"$batteries_font"
+printf 'mono-font-bytes\n' >"$batteries_mono_font"
 cat >"$batteries_alacritty" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -94,7 +120,10 @@ printf '%s\n' "$2" "$FONTCONFIG_FILE" "$THEGN_BATTERIES_FONT_DIR" "$7" >"$BATTER
 "${4}" -l -c "$7"
 EOF
 chmod 0755 "$batteries_alacritty"
-run_make_app --dest "$batteries_apps" --batteries --alacritty "$batteries_alacritty" --font "$batteries_font" >/dev/null ||
+chmod 0555 "$batteries_alacritty"
+printf 'export THEGN_ALACRITTY_CONFIG=/login-profile-conflict\n' >"$batteries_home/.bash_profile"
+run_make_app --dest "$batteries_apps" --batteries --alacritty "$batteries_alacritty" --font "$batteries_font" \
+  --env THEGN_ALACRITTY_CONFIG=/environment-conflict >/dev/null ||
   fail "batteries bundle generation failed"
 batteries_bundle="$batteries_apps/thegn.app"
 for required in \
@@ -107,20 +136,103 @@ for required in \
 done
 [[ -x "$batteries_bundle/Contents/MacOS/thegn-bin" && -x "$batteries_bundle/Contents/MacOS/alacritty" ]] ||
   fail "batteries executables are not executable"
-grep -Fq '<string>Resources/fonts</string>' "$batteries_bundle/Contents/Info.plist" || fail "bundle plist does not register its bundled fonts"
+if ! python3 - "$batteries_bundle" <<'PY'
+import pathlib
+import plistlib
+import sys
+
+bundle = pathlib.Path(sys.argv[1])
+with (bundle / "Contents/Info.plist").open("rb") as source:
+    plist = plistlib.load(source)
+font_path = plist["ATSApplicationFontsPath"]
+if font_path != "fonts" or not (bundle / "Contents/Resources" / font_path).is_dir():
+    raise SystemExit("ATSApplicationFontsPath does not resolve to the bundled fonts directory")
+PY
+then
+  fail "bundle plist does not resolve its bundled fonts directory"
+fi
+if run_make_app --dest "$tmp/rejected-font" --batteries --alacritty "$batteries_alacritty" --font "$batteries_mono_font" >/dev/null 2>&1; then
+  fail "Mono-family Fira Code font was accepted for the default profile"
+fi
 cp "$batteries_bundle/Contents/Resources/alacritty.toml" "$tmp/bundled-profile"
-BATTERIES_LAUNCH_LOG="$tmp/batteries-launch.log" HOME="$batteries_home" \
+printf 'preserve linked fontconfig target\n' >"$tmp/fontconfig-target"
+mkdir -p "$batteries_home/Library/Application Support/Thegn"
+ln -s "$tmp/fontconfig-target" "$batteries_home/Library/Application Support/Thegn/fontconfig.conf"
+BATTERIES_LAUNCH_LOG="$tmp/batteries-launch.log" THEGN_RUNTIME_LOG="$tmp/batteries-runtime" \
+  PATH="$mac_bin:/usr/bin:/bin" HOME="$batteries_home" USER=fixture-user \
   bash "$batteries_bundle/Contents/MacOS/thegn" || fail "batteries launcher failed"
 [[ -f "$batteries_home/Library/Application Support/Thegn/alacritty.toml" ]] || fail "launcher did not create writable user config"
 cmp -s "$tmp/bundled-profile" "$batteries_home/Library/Application Support/Thegn/alacritty.toml" || fail "user config differs from bundled profile"
 grep -Fxq 'pre-existing terminal profile' "$batteries_home/.config/alacritty/alacritty.toml" || fail "launcher changed the user's existing Alacritty profile"
 grep -Fq "$batteries_home/Library/Application Support/Thegn/fontconfig.conf" "$tmp/batteries-launch.log" || fail "launcher did not pass generated Fontconfig path"
 grep -Fq "$batteries_bundle/Contents/Resources/fonts" "$tmp/batteries-launch.log" || fail "launcher did not expose bundled font directory"
-grep -Fq "$batteries_bundle/Contents/MacOS/thegn-bin" "$tmp/batteries-launch.log" || fail "launcher command did not resolve bundled Thegn binary"
+grep -Fxq "$batteries_bundle/Contents/MacOS/thegn-bin" "$batteries-runtime.path" || fail "launcher did not execute the physical bundled Thegn binary"
+grep -Fxq "$batteries_home/Library/Application Support/Thegn/alacritty.toml" "$batteries-runtime.config" || fail "Thegn did not receive its selected user-local Alacritty config"
+if ! python3 - "$batteries_home/Library/Application Support/Thegn/fontconfig.conf" "$batteries_bundle/Contents/Resources/fonts" "$batteries_home/Library/Application Support/Thegn/font-cache" <<'PY'
+import pathlib
+import sys
+import xml.etree.ElementTree as ET
+
+config, expected_font, expected_cache = map(pathlib.Path, sys.argv[1:])
+root = ET.parse(config).getroot()
+actual = [element.text for element in root if element.tag in {"dir", "cachedir"}]
+if actual != [str(expected_font), str(expected_cache)]:
+    raise SystemExit(f"unexpected Fontconfig paths: {actual!r}")
+PY
+then
+  fail "generated Fontconfig XML did not preserve both paths"
+fi
+[[ ! -L "$batteries_home/Library/Application Support/Thegn/fontconfig.conf" ]] || fail "Fontconfig symlink was followed"
+grep -Fxq 'preserve linked fontconfig target' "$tmp/fontconfig-target" || fail "Fontconfig write changed a linked target"
 printf 'user-owned profile\n' >"$batteries_home/Library/Application Support/Thegn/alacritty.toml"
-BATTERIES_LAUNCH_LOG="$tmp/batteries-launch-second.log" HOME="$batteries_home" \
+mv "$batteries_home/Library/Application Support/Thegn/alacritty.toml" "$tmp/user-config-target"
+ln -s "$tmp/user-config-target" "$batteries_home/Library/Application Support/Thegn/alacritty.toml"
+BATTERIES_LAUNCH_LOG="$tmp/batteries-launch-second.log" THEGN_RUNTIME_LOG="$tmp/batteries-runtime-second" \
+  PATH="$mac_bin:/usr/bin:/bin" HOME="$batteries_home" USER=fixture-user \
   bash "$batteries_bundle/Contents/MacOS/thegn" || fail "second batteries launch failed"
-grep -Fxq 'user-owned profile' "$batteries_home/Library/Application Support/Thegn/alacritty.toml" || fail "launcher replaced an existing user config"
+grep -Fxq 'user-owned profile' "$tmp/user-config-target" || fail "launcher changed a linked existing user config"
+[[ -L "$batteries_home/Library/Application Support/Thegn/alacritty.toml" ]] || fail "launcher replaced an existing user config link"
+
+# Colliding app names cannot overwrite the bundled terminal or Thegn payload.
+for collision in alacritty ALACRITTY thegn-bin THEGN-BIN; do
+  if run_make_app --dest "$tmp/collision-$collision" --name "$collision" --batteries \
+    --alacritty "$batteries_alacritty" --font "$batteries_font" >/dev/null 2>&1; then
+    fail "batteries bundle accepted colliding app name $collision"
+  fi
+done
+
+# A missing bundled Thegn must fail instead of resolving the launcher itself.
+mv "$batteries_bundle/Contents/MacOS/thegn-bin" "$tmp/thegn-bin.saved"
+if BATTERIES_LAUNCH_LOG="$tmp/missing-bin-launch.log" THEGN_RUNTIME_LOG="$tmp/missing-bin-runtime" \
+  PATH="$mac_bin:/usr/bin:/bin" HOME="$batteries_home" USER=fixture-user bash "$batteries_bundle/Contents/MacOS/thegn" >/dev/null 2>&1; then
+  fail "batteries launcher accepted a missing bundled Thegn binary"
+fi
+[[ ! -e "$tmp/missing-bin-runtime.path" ]] || fail "missing-binary launcher executed another process"
+mv "$tmp/thegn-bin.saved" "$batteries_bundle/Contents/MacOS/thegn-bin"
+
+# Relative input paths survive the helper's destination-directory re-exec.
+mkdir -p "$tmp/relative-inputs"
+cp "$batteries_alacritty" "$tmp/relative-inputs/alacritty"
+cp "$batteries_font" "$tmp/relative-inputs/FiraCodeNerdFont-Regular.ttf"
+cp "$repo/config/alacritty.toml" "$tmp/relative-inputs/profile.toml"
+chmod 0755 "$tmp/relative-inputs/alacritty"
+(
+  cd "$tmp"
+  PATH="$mac_bin:$PATH" HOME="$tmp/home" SHELL=/bin/bash \
+    "$repo/packaging/macos/make-app.sh" --bin "$mac_bin/thegn" --dest "$tmp/relative-output" --batteries \
+    --alacritty relative-inputs/alacritty --font relative-inputs/FiraCodeNerdFont-Regular.ttf \
+    --alacritty-config relative-inputs/profile.toml >/dev/null
+) || fail "relative battery input paths failed after destination pinning"
+[[ -f "$tmp/relative-output/thegn.app/Contents/Resources/alacritty.toml" ]] || fail "relative config was not bundled"
+
+# A failed payload copy removes owned staging and preserves the old generation.
+cp "$batteries_bundle/Contents/Resources/common.sh" "$tmp/common-before-copy-failure"
+if FAIL_BATTERIES_COPY=1 run_make_app --dest "$batteries_apps" --batteries \
+  --alacritty "$batteries_alacritty" --font "$batteries_font" >"$tmp/copy-failure.out" 2>"$tmp/copy-failure.err"; then
+  fail "failed payload copy was accepted"
+fi
+cmp -s "$tmp/common-before-copy-failure" "$batteries_bundle/Contents/Resources/common.sh" || fail "failed payload copy replaced the previous bundle"
+assert_no_workdirs "$batteries_apps" || fail "failed payload copy left staging/old directories"
 
 # regeneration replaces the old bundle
 printf stale >"$bundle/Contents/Resources/stale-file"

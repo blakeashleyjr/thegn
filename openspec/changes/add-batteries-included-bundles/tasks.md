@@ -14,7 +14,7 @@
       matrix, including bundled/delegated components and fallbacks.
 - [x] 2.2 Add explicit standalone-Linux batteries mode or a deterministic
       package-native equivalent without implicit terminal/font replacement.
-- [x] 2.3 Add opt-in macOS app generation with bundled Thegn, Alacritty, and
+- [ ] 2.3 Add opt-in macOS app generation with bundled Thegn, Alacritty, and
       Fira Code Nerd Font; generate user-local Alacritty/Fontconfig state and
       cover the bundle and launch flow with fixtures. Clean-host rehearsal is
       tracked separately in 3.2.
