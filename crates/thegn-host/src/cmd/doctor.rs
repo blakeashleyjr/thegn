@@ -7422,7 +7422,10 @@ fn floor_report(cfg: &Config) {
     }
     outln!(
         "{}",
-        containment_line(containment_summary(cfg.sandbox.enabled, actual))
+        containment_line(
+            containment_summary(cfg.sandbox.enabled, actual),
+            crate::agent::ProviderTrust::Unverified,
+        )
     );
     for line in crate::sandbox_admission::route_lines() {
         outln!("{line}");
@@ -7618,7 +7621,10 @@ fn effective_first_ready_with(
 }
 
 /// The human-readable containment state, kept pure for direct formatter tests.
-fn containment_line(containment: thegn_core::sandbox_floor::Containment) -> String {
+fn containment_line(
+    containment: thegn_core::sandbox_floor::Containment,
+    provider_trust: crate::agent::ProviderTrust,
+) -> String {
     use thegn_core::sandbox_floor::Containment;
     match containment {
         Containment::Uncontained => format!(
@@ -7632,16 +7638,8 @@ fn containment_line(containment: thegn_core::sandbox_floor::Containment) -> Stri
             format!("  containment   contained at `{}`", class.as_str())
         }
         Containment::ProviderManaged => {
-            format!("  containment   {} by thegn", provider_trust_label(false))
+            format!("  containment   {} by thegn", provider_trust.label())
         }
-    }
-}
-
-fn provider_trust_label(verified: bool) -> &'static str {
-    if verified {
-        crate::agent::ProviderTrust::Verified.label()
-    } else {
-        crate::agent::ProviderTrust::Unverified.label()
     }
 }
 
@@ -10629,22 +10627,26 @@ args = ["--verbose"]
     #[test]
     fn containment_line_for_each_case() {
         use thegn_core::sandbox_floor::Containment;
-        assert!(containment_line(Containment::Disabled).contains("enabled = false"));
-        let uncontained = containment_line(Containment::Uncontained);
+        let trust = crate::agent::ProviderTrust::Unverified;
+        assert!(containment_line(Containment::Disabled, trust).contains("enabled = false"));
+        let uncontained = containment_line(Containment::Uncontained, trust);
         assert!(uncontained.contains("NOT CONTAINED"));
         assert!(uncontained.contains(thegn_core::sandbox_floor::NO_BACKEND_MARKER));
         assert!(uncontained.contains("run on host"));
         assert_eq!(
-            containment_line(Containment::Contained(IsolationClass::SharedKernel)),
+            containment_line(Containment::Contained(IsolationClass::SharedKernel), trust),
             "  containment   contained at `shared-kernel`"
         );
         assert_eq!(
-            containment_line(Containment::ProviderManaged),
+            containment_line(Containment::ProviderManaged, trust),
             "  containment   provider-managed (unverified) by thegn"
         );
         assert_eq!(
-            provider_trust_label(true),
-            "provider-managed (verified)"
+            containment_line(
+                Containment::ProviderManaged,
+                crate::agent::ProviderTrust::Verified,
+            ),
+            "  containment   provider-managed (verified) by thegn"
         );
     }
 

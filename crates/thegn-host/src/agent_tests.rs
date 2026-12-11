@@ -4166,6 +4166,59 @@ fn native_exec_opens_the_database_once_with_a_provider_env_and_never_without() {
 }
 
 #[test]
+fn native_shell_spawn_result_carries_attested_or_unverified_provider_trust() {
+    use thegn_svc::provider::{NativeExecAttestation, NativeExecPolicy};
+
+    let provider = || {
+        thegn_svc::provider::Provider::Sprites(thegn_svc::provider::SpritesProvider::new(
+            "", "t", "s",
+        ))
+    };
+    let unverified_policy = NativeExecPolicy {
+        policy_id: [1; 32],
+        network_none: false,
+        home_hidden: false,
+        required_floor: None,
+    };
+    let unverified = native_shell_after_attestation(
+        provider(),
+        "sprites".into(),
+        "sandbox-unverified".into(),
+        "exec sh -l".into(),
+        "/workspace".into(),
+        Vec::new(),
+        unverified_policy,
+        None,
+    )
+    .expect("policy with no attestation requirements is admitted");
+    assert_eq!(unverified.provider_trust, ProviderTrust::Unverified);
+
+    let verified_policy = NativeExecPolicy {
+        policy_id: [2; 32],
+        network_none: true,
+        home_hidden: false,
+        required_floor: None,
+    };
+    let verified = native_shell_after_attestation(
+        provider(),
+        "sprites".into(),
+        "sandbox-verified".into(),
+        "exec sh -l".into(),
+        "/workspace".into(),
+        Vec::new(),
+        verified_policy,
+        Some(NativeExecAttestation {
+            policy_id: [2; 32],
+            network_none: true,
+            home_hidden: false,
+            floor: None,
+        }),
+    )
+    .expect("matching sufficient attestation is admitted");
+    assert_eq!(verified.provider_trust, ProviderTrust::Verified);
+}
+
+#[test]
 fn provider_pane_loc_in_matches_provider_pane_loc() {
     use thegn_core::store::WorkspaceStore;
 

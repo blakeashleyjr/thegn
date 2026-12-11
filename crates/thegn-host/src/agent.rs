@@ -2167,10 +2167,7 @@ pub(crate) fn native_bridge_provider(
     provider_for(pc)
 }
 
-/// A resolved native-exec plan for a worktree's interactive shell: the built
-/// provider, the sandbox id, the inner login-shell command to run inside it, the
-/// in-sandbox working dir, and the pane env. Consumed by the host spawner to open
-/// a CLI-free `Stream` pane (see `Panes::spawn_native`).
+/// Display-only trust state for a native provider pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderTrust {
     /// A launch-time provider attestation verified the effective policy.
@@ -2189,6 +2186,10 @@ impl ProviderTrust {
     }
 }
 
+/// A resolved native-exec plan for a worktree's interactive shell: the built
+/// provider, the sandbox id, the inner login-shell command to run inside it, the
+/// in-sandbox working dir, and the pane env. Consumed by the host spawner to open
+/// a CLI-free `Stream` pane (see `Panes::spawn_native`).
 pub struct NativeShell {
     pub provider: thegn_svc::provider::Provider,
     /// The provider name (e.g. `"sprites"`), retained for session persistence.
@@ -2788,20 +2789,63 @@ fn native_exec_for(cfg: &Config, worktree: &str, agent_cmd: Option<String>) -> P
             return PaneNativeExec::Unavailable;
         }
     };
-    // Resolve the pane cwd against the sandbox's cached `$HOME` (the workspace lives
-    // under the login user's home — see `provider_workdir`), so `cd {workdir}` lands
-    // in the repo and not a nonexistent `/workspace`.
-    let workdir = crate::provider_workdir::resolve(pc, &sandbox_id);
-    PaneNativeExec::Ready(Box::new(NativeShell {
+    let launch_policy = native_exec_policy(&environment.sandbox);
+    let attestation = provider.native_exec_attestation(&sandbox_id);
+    let native_shell = native_shell_after_attestation(
         provider,
-        provider_name: pc.provider.clone(),
+        pc.provider.clone(),
+        sandbox_id.clone(),
+        inner,
+        crate::provider_workdir::resolve(pc, &sandbox_id),
+        env,
+        launch_policy,
+        attestation,
+    );
+    let Some(native_shell) = native_shell else {
+        tracing::warn!(
+            target: "thegn::sandbox",
+            env = %environment.name,
+            "provider pane refused: requested network, home or floor policy is unsupported, stale, or mismatched"
+        );
+        return PaneNativeExec::Unavailable;
+    };
+    PaneNativeExec::Ready(Box::new(native_shell))
+}
+
+fn native_shell_after_attestation(
+    provider: thegn_svc::provider::Provider,
+    provider_name: String,
+    sandbox_id: String,
+    inner: String,
+    workdir: String,
+    env: Vec<(String, String)>,
+    policy: thegn_svc::provider::NativeExecPolicy,
+    attestation: Option<thegn_svc::provider::NativeExecAttestation>,
+) -> Option<NativeShell> {
+    let provider_trust = native_exec_admission_trust(policy, attestation)?;
+    Some(NativeShell {
+        provider,
+        provider_name,
         sandbox_id,
         inner,
         workdir,
         env,
-        // Provider adapters do not yet supply launch-time policy attestations.
-        provider_trust: ProviderTrust::Unverified,
-    }))
+        provider_trust,
+    })
+}
+
+fn native_exec_admission_trust(
+    policy: thegn_svc::provider::NativeExecPolicy,
+    attestation: Option<thegn_svc::provider::NativeExecAttestation>,
+) -> Option<ProviderTrust> {
+    let requires_attestation =
+        policy.network_none || policy.home_hidden || policy.required_floor.is_some();
+    if !requires_attestation {
+        return Some(ProviderTrust::Unverified);
+    }
+    attestation
+        .is_some_and(|report| report.satisfies(policy))
+        .then_some(ProviderTrust::Verified)
 }
 
 /// Whether `worktree`'s provider env still needs its one-time provisioning: a
