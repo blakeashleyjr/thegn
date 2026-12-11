@@ -1,1 +1,0 @@
-{"plugins":[{"id":"legacy.example","name":"Legacy example","version":"1.0.0","api":"0.6.0","capabilities":["surface:statusbar"],"command":["legacy-plugin"]}]}

@@ -1,1 +1,22 @@
-{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"Gateway response.observe result v1","type":"object","additionalProperties":false,"required":["annotations"],"properties":{"annotations":{"type":"object","additionalProperties":{"type":"string"}}}}
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Gateway response.observe result v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "annotations"
+  ],
+  "properties": {
+    "annotations": {
+      "type": "object",
+      "maxProperties": 32,
+      "propertyNames": {
+        "maxLength": 256
+      },
+      "additionalProperties": {
+        "type": "string",
+        "maxLength": 256
+      }
+    }
+  }
+}

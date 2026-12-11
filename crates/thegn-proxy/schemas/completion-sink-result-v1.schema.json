@@ -1,1 +1,14 @@
-{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"Gateway completion.sink result v1","type":"object","additionalProperties":false,"required":["acknowledged"],"properties":{"acknowledged":{"type":"boolean"}}}
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Gateway completion.sink result v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "acknowledged"
+  ],
+  "properties": {
+    "acknowledged": {
+      "type": "boolean"
+    }
+  }
+}

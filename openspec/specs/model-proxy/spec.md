@@ -29,13 +29,21 @@ gateway-hook configuration; any future conversion MUST add a separate
 policy, capability and granted fields, and MUST show a reviewable grant diff.
 
 The only v1 hook classes are `request.redact`, `route.advise`,
-`response.observe` and `completion.sink`. Request redaction sees only selected
-fields and content covered by its policy grant, and may replace/remove only
-those fields. Route advice sees a model alias, protocol/features and opaque
+`response.observe` and `completion.sink`. Request redaction grants may use the
+`request.messages[].content` wildcard, but each callback frame SHALL identify
+a message target by concrete index (for example,
+`request.messages[2].content`). A result SHALL refer to that same concrete
+request-only path; response and completion fields are invalid in redaction
+frames. Request redaction sees only selected fields and content covered by its
+policy grant, and may replace/remove only those fields. Route advice sees a model alias, protocol/features and opaque
 IDs for currently eligible lanes; it may return only an ordering/subset of
 those IDs. Response observation sees status, allowlisted headers, usage and
-event kinds; body content requires a separate grant and is redacted before
-delivery. Completion sinks receive a retention-filtered envelope and
+event kinds; only `content-type`, `retry-after`, `x-request-id`, `request-id`,
+`openai-processing-ms`, `anthropic-ratelimit-requests-remaining` and
+`anthropic-ratelimit-tokens-remaining` are visible in v1. Body content requires
+a separate grant and is redacted before delivery. Observation results contain
+no more than 32 annotations, each with a key and value of at most 256 UTF-8
+bytes. Completion sinks receive a retention-filtered envelope and
 explicitly granted redacted content. No hook may see raw provider credentials,
 change mandatory policy, loosen egress, select a prohibited lane, bypass a
 hold, mutate a receipt, or own settlement.

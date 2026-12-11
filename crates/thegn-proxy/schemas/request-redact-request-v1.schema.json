@@ -1,1 +1,46 @@
-{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"Gateway request.redact request v1","type":"object","additionalProperties":false,"required":["api_major","request_id","fields"],"properties":{"api_major":{"const":1},"request_id":{"type":"string"},"fields":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["path","value"],"properties":{"path":{"enum":["request.system","request.messages[].content"]},"value":{"type":"string"}}}}}}
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Gateway request.redact request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "api_major",
+    "request_id",
+    "fields"
+  ],
+  "properties": {
+    "api_major": {
+      "const": 1
+    },
+    "request_id": {
+      "type": "string"
+    },
+    "fields": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "value"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "oneOf": [
+              {
+                "const": "request.system"
+              },
+              {
+                "pattern": "^request\\.messages\\[[0-9]+\\]\\.content$"
+              }
+            ]
+          },
+          "value": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}
