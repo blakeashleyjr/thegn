@@ -692,10 +692,40 @@ if [[ $(uname -s) == Linux ]]; then
       cat "$tmp/batteries-install.out" >&2
       exit 1
     }
+  cmp -s "$install_repo/config/alacritty.toml" "$tmp/config/thegn/alacritty.toml" || {
+    echo "batteries install did not copy the generated Alacritty config on a fresh profile" >&2
+    exit 1
+  }
   TG_ALACRITTY_LOG="$tmp/batteries-alacritty.log" PATH="$fakebin:$PATH" "$tmp/bin/tg" --standalone
   [[ $(<"$tmp/batteries-alacritty.log") == *"$tmp/config/thegn/alacritty.toml"* ]] || {
     echo "batteries standalone wrapper did not pass the user-local config" >&2
     cat "$tmp/batteries-alacritty.log" >&2
+    exit 1
+  }
+
+  # batteries: a verified archive binary is installed byte-for-byte without a
+  # Thegn workspace build.
+  printf '#!/usr/bin/env sh\nprintf "archive release bytes\\n"\n' >"$tmp/verified-thegn"
+  chmod 0755 "$tmp/verified-thegn"
+  mkdir -p "$tmp/verified-bin"
+  cat >"$tmp/verified-bin/cargo" <<'EOF'
+#!/usr/bin/env sh
+printf '%s\n' "$*" >>"${TG_VERIFIED_CARGO_LOG:?}"
+exit 91
+EOF
+  chmod 0755 "$tmp/verified-bin/cargo"
+  TG_VERIFIED_CARGO_LOG="$tmp/verified-cargo.log" THEGN_INSTALL_BATTERIES_FONT_SRC="$tmp/FiraCode.tar.xz" \
+    PATH="$tmp/verified-bin:$fakebin:$PATH" HOME="$tmp/verified-home" \
+    XDG_CONFIG_HOME="$tmp/verified-config" XDG_DATA_HOME="$tmp/verified-data" \
+    "$install_repo/install.sh" --batteries --verified-binary "$tmp/verified-thegn" \
+    "$tmp/verified-install/bin" >"$tmp/verified-install.out"
+  cmp -s "$tmp/verified-thegn" "$tmp/verified-install/bin/thegn" || {
+    echo "verified-binary install changed the release archive bytes" >&2
+    exit 1
+  }
+  [[ ! -s $tmp/verified-cargo.log && $(<"$tmp/verified-install.out") == *"using verified release binary"* ]] || {
+    echo "verified-binary install invoked Cargo or omitted its selected input" >&2
+    cat "$tmp/verified-install.out" "$tmp/verified-cargo.log" >&2
     exit 1
   }
 
@@ -795,11 +825,11 @@ EOF
 
   # batteries: existing alacritty.toml is kept
   printf 'user-owned alacritty config\n' >"$tmp/config/thegn/alacritty.toml"
-  batteries_alacritty_config_before="$(<"$tmp/config/thegn/alacritty.toml")"
+  cp "$tmp/config/thegn/alacritty.toml" "$tmp/batteries-alacritty-config.before"
   THEGN_INSTALL_BATTERIES_FONT_SRC="$tmp/FiraCode.tar.xz" PATH="$fakebin:$PATH" HOME="$tmp/home" \
     XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" "$install_repo/install.sh" --batteries "$tmp/bin" \
     >"$tmp/batteries-kept.out"
-  [[ $(<"$tmp/config/thegn/alacritty.toml") == "$batteries_alacritty_config_before" &&
+  cmp -s "$tmp/batteries-alacritty-config.before" "$tmp/config/thegn/alacritty.toml" && [[
     $(<"$tmp/bin/tg") == *"--config-file $tmp/config/thegn/alacritty.toml"* &&
     $(<"$tmp/data/thegn/batteries/marker") == *"alacritty_config=$tmp/config/thegn/alacritty.toml"* ]] || {
     echo "batteries install replaced an existing user Alacritty config" >&2

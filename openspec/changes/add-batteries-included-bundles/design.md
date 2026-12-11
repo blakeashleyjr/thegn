@@ -25,10 +25,12 @@ existing terminal globally.
 
 Standalone Linux implements the explicit `--batteries` installer mode, with
 fixture coverage for its opt-in boundary and user-local terminal/font/config
-ownership. `test/clean-batteries-vm.sh` checks release checksums and
-attestations, both Linux launchers, previous-tag upgrades, and preservation of
-pre-existing terminal configuration; its clean-host rehearsal remains open
-until a release VM run is attached to the release record. macOS must compose the
+ownership. Its `--verified-binary` input installs a caller-verified release
+archive executable without building Thegn from source. The clean-VM script
+checks both release generations against their attested manifests, both Linux
+launchers, previous-tag upgrades, and preservation of pre-existing
+terminal/font configuration; its clean-host rehearsal remains open until a
+release VM run is attached to the release record. macOS must compose the
 existing launcher/app tooling with the terminal and font into a real artifact.
 Windows batteries support is explicitly deferred to THE-140/THE-145, with a
 supported x86_64 Linux host as the documented fallback.

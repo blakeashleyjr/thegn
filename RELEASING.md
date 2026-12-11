@@ -331,49 +331,71 @@ A published tag is never moved or deleted: a mistake gets a new tag.
 
 The batteries VM rehearsal is a release gate and has not been performed by this
 change. Do not record either Linux batteries path as clean-host verified until
-the smoke script passes on the release pair being published. Run from the
-release tag checkout in a disposable x86_64 Linux VM with a graphical session:
+the smoke script passes on the release pair being published. Use a disposable
+x86_64 Linux VM with Nix flakes enabled (`nix-command` and `flakes`), `gh`,
+`git`, `sha256sum`, `tar`, `python3`, Fontconfig (`fc-cache`, `fc-match`),
+`xvfb-run`, and Xvfb. Install the VM's normal Alacritty build prerequisites
+(Rust/Cargo, CMake, pkg-config, Fontconfig, FreeType, and xkbcommon development
+packages) if no host Alacritty is available. Before isolating HOME, run
+`gh auth login` in the VM and verify `gh auth status`; the account needs access
+to download the draft release assets and verify their attestations. The script
+preserves the ordinary GitHub CLI config path through `GH_CONFIG_DIR` while it
+uses a private HOME for all install effects. Use credentials with read/download
+access for the draft release and attestation verification only; publication or
+asset-write access is not needed.
+
+Run from a clean checkout exactly at the release tag, with the previous tag's
+commit available locally for staging its installer and configuration:
 
 ```sh
 git checkout --detach v<version>
 VM_IMAGE=<exact-vm-image-id> test/clean-batteries-vm.sh v<version> v<previous-version>
 ```
 
-The script downloads the current release record and manifest, checks the
-manifest attestation and verifies that the generation's tag/commit match the
-checkout. It downloads the GNU release archive for both tags, checks each
-SHA-256 sidecar and GitHub provenance attestation, builds and inspects the Nix
-`batteries` launcher, then runs both tag versions with `nix run` and replaces
-an isolated Nix profile from the previous tag with the current one. It installs
-the previous standalone binary and upgrades it to the current binary through
-`install.sh --batteries`. It launches the wrappers under Xvfb, verifies Fira
-Code Nerd Font selection on the standalone path, and checks that pre-existing
-terminal configuration survives launch and uninstall. Its output records the
-VM image identifier, distro, current release commit, and `flake.lock` digest.
-The release record must preserve the complete output and observed terminal,
-font, and config paths; this checkout has no completed VM run to report.
+The script verifies both generation manifests and their attestations, checks the
+GNU archive and checksum sidecar digest and size against each manifest, then
+verifies each archive's provenance against that generation. Nix resolves each
+flake by the verified commit. The standalone path stages `install.sh` and
+`config/` from each verified source commit and invokes
+`install.sh --batteries --verified-binary <archive-binary>`, which must install
+the exact supplied archive bytes without building Thegn. The script launches
+both generations before and after upgrade, records their child versions and
+selected terminal/font/config paths, and compares valid pre-existing Alacritty
+and Fontconfig fixtures byte-for-byte after installation, launch, upgrade, and
+uninstall. It also checks that removal deletes the Nix profile launcher and the
+standalone launchers, battery marker, and owned font files. Its complete output
+records both release generations, the VM image, distro, exact commands, and
+observed components. No clean-VM transcript is recorded yet.
 
 The commands exercised by the script are:
 
 ```sh
-nix profile install --profile <profile> github:blakeashleyjr/thegn/v<previous-version>#batteries
-xvfb-run -a nix run github:blakeashleyjr/thegn/v<previous-version>#batteries -- --version
+nix flake metadata github:blakeashleyjr/thegn/<verified-previous-commit> --json
+nix flake metadata github:blakeashleyjr/thegn/<verified-current-commit> --json
+nix build github:blakeashleyjr/thegn/<verified-previous-commit>#batteries --no-link --print-out-paths
+nix build github:blakeashleyjr/thegn/<verified-current-commit>#batteries --no-link --print-out-paths
+xvfb-run -a nix run github:blakeashleyjr/thegn/<verified-previous-commit>#batteries -- --version
+xvfb-run -a nix run github:blakeashleyjr/thegn/<verified-current-commit>#batteries -- --version
+nix profile install --profile <profile> github:blakeashleyjr/thegn/<verified-previous-commit>#batteries
 xvfb-run -a <profile>/bin/thegn-batteries --version
-nix profile remove --profile <profile> 0
-nix profile install --profile <profile> github:blakeashleyjr/thegn/v<version>#batteries
-xvfb-run -a nix run github:blakeashleyjr/thegn/v<version>#batteries -- --version
+nix profile remove --profile <profile> --all
+nix profile install --profile <profile> github:blakeashleyjr/thegn/<verified-current-commit>#batteries
+xvfb-run -a nix run github:blakeashleyjr/thegn/<verified-current-commit>#batteries -- --version
 xvfb-run -a <profile>/bin/thegn-batteries --version
-nix profile remove --profile <profile> 0
-nix build github:blakeashleyjr/thegn/v<version>#batteries --no-link --print-out-paths
-(cd <staged-release-checkout> && ./install.sh --batteries "$HOME/.local/bin")
+nix profile remove --profile <profile> --all
+nix build github:blakeashleyjr/thegn/<verified-current-commit>#batteries --no-link --print-out-paths
+(cd <previous-generation-checkout> && ./install.sh --batteries --verified-binary <previous-attested-archive-binary> "$HOME/.local/bin")
+xvfb-run -a "$HOME/.local/bin/thegn" --version
+xvfb-run -a "$HOME/.local/bin/tg" --standalone --version
+(cd <current-generation-checkout> && ./install.sh --batteries --verified-binary <current-attested-archive-binary> "$HOME/.local/bin")
+xvfb-run -a "$HOME/.local/bin/thegn" --version
 xvfb-run -a "$HOME/.local/bin/tg" --standalone --version
 (cd <staged-release-checkout> && ./install.sh --uninstall "$HOME/.local/bin")
 ```
 
-For the upgrade leg, `<staged-release-checkout>/target/release/thegn` and
-`thegn-musl` first contain the attested `<previous-version>` archive; the
-script replaces those files with the attested `<version>` archive and repeats
-the same batteries install command. The Nix path bundles `thegn`, Alacritty,
+For the upgrade leg, the script first installs the verified previous archive,
+launches it, and then installs the verified current archive through the same
+verified-binary entry point. The Nix path bundles `thegn`, Alacritty,
 Fira Code Nerd Font, and generated Fontconfig state, and creates a writable
 user-local Alacritty config only when absent. The non-Nix path reuses host
 Alacritty or installs pinned Alacritty user-locally, installs Fira Code Nerd
