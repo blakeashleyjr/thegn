@@ -496,6 +496,99 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_serializes_duplicate_publications_to_one_receipt_and_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(1));
+        let mut seed = queue(&path, now.clone());
+        seed.admit("run", "key", "body", 100).unwrap();
+        let attempt = seed.claim("worker", 1, 10).unwrap().remove(0);
+        drop(seed);
+
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let publishers: Vec<_> = ["first", "second"]
+            .into_iter()
+            .map(|_| {
+                let path = path.clone();
+                let now = now.clone();
+                let attempt = attempt.clone();
+                let barrier = barrier.clone();
+                thread::spawn(move || {
+                    let mut queue = queue(&path, now);
+                    barrier.wait();
+                    queue.commit(&attempt, "fingerprint", "receipt")
+                })
+            })
+            .collect();
+        barrier.wait();
+
+        let results: Vec<_> = publishers
+            .into_iter()
+            .map(|publisher| publisher.join().unwrap())
+            .collect();
+        assert!(results.iter().all(|result| result.is_ok()));
+        assert_eq!(
+            results
+                .iter()
+                .filter_map(|result| result.as_ref().ok())
+                .filter(|published| **published)
+                .count(),
+            1
+        );
+        assert_eq!(
+            results
+                .iter()
+                .filter_map(|result| result.as_ref().ok())
+                .filter(|published| !**published)
+                .count(),
+            1
+        );
+
+        let store = queue(&path, now);
+        assert_eq!(
+            store.receipt(&attempt, "fingerprint").unwrap().as_deref(),
+            Some("receipt")
+        );
+        let events = store.pending_outbox(10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "completed");
+    }
+
+    #[test]
+    fn sqlite_publication_storage_failure_rolls_back_for_safe_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(1));
+        let mut store = queue(&path, now);
+        store.admit("run", "key", "body", 100).unwrap();
+        let attempt = store.claim("worker", 1, 10).unwrap().remove(0);
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER reject_completed_outbox
+                 BEFORE INSERT ON command_outbox
+                 WHEN NEW.kind = 'completed'
+                 BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END;",
+            )
+            .unwrap();
+
+        assert!(matches!(
+            store.commit(&attempt, "fingerprint", "receipt"),
+            Err(QueueError::Sql(_))
+        ));
+        assert_eq!(store.state("run").unwrap().as_deref(), Some("leased"));
+        assert!(store.receipt(&attempt, "fingerprint").unwrap().is_none());
+        assert!(store.pending_outbox(10).unwrap().is_empty());
+
+        store
+            .conn
+            .execute_batch("DROP TRIGGER reject_completed_outbox;")
+            .unwrap();
+        assert!(store.commit(&attempt, "fingerprint", "receipt").unwrap());
+        assert_eq!(store.pending_outbox(10).unwrap().len(), 1);
+    }
+
+    #[test]
     fn sqlite_rejects_expired_heartbeat_and_failure_and_invalid_times() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("queue.db");
