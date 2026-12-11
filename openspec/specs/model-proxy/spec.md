@@ -16,13 +16,17 @@ the existing OS sandbox launch machinery. They SHALL NOT be ordinary plugin
 contributions, SHALL NOT allow `trusted_native`, and SHALL receive no provider
 credentials, ambient network, inherited shell environment or ungranted content.
 Negotiation SHALL require an exact supported major version and explicit
-capabilities; unknown versions, fields or capabilities SHALL fail validation
-before launch. This behavior contract is not a finalized wire ABI: exact JSON
-schemas, field paths, error codes and a compatibility snapshot MUST be
-published before accepting a hook implementation. Existing `[[plugins]]` configuration and plugin API 0.6 SHALL
+capabilities; unknown versions, keys, fields or capabilities SHALL fail
+validation before launch. The v1 request/result schemas, granted content field
+paths, typed error codes and compatibility snapshots are checked in under
+`crates/thegn-proxy/schemas/` and
+`crates/thegn-proxy/tests/fixtures/gateway-v1/`. These artifacts freeze the
+wire contract; they do not imply a hook runtime or enable third-party hook
+execution. Existing `[[plugins]]` configuration and plugin API 0.6 SHALL
 remain unchanged and SHALL NOT be migrated implicitly. There is no prior
-gateway-hook configuration; any future conversion MUST show an explicit grant
-diff.
+gateway-hook configuration; any future conversion MUST add a separate
+`gateway_hooks` entry with an explicit executable, API major, per-class failure
+policy, capability and granted fields, and MUST show a reviewable grant diff.
 
 The only v1 hook classes are `request.redact`, `route.advise`,
 `response.observe` and `completion.sink`. Request redaction sees only selected

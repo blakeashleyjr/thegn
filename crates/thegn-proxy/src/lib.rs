@@ -16,6 +16,7 @@ pub mod budget;
 pub mod config;
 pub mod headers;
 pub mod health;
+pub mod gateway;
 pub mod metrics;
 pub mod model;
 pub mod relay;

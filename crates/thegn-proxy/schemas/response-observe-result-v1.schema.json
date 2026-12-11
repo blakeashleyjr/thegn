@@ -1,0 +1,1 @@
+{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"Gateway response.observe result v1","type":"object","additionalProperties":false,"required":["annotations"],"properties":{"annotations":{"type":"object","additionalProperties":{"type":"string"}}}}
