@@ -40,13 +40,19 @@ posting.
 > not a boundary against a hostile agent: the rest of `$HOME` is readable,
 > networking is available, and the kernel is shared. `sealed` is stronger, but
 > toolchain caches are shared read-only and there is no private-copy workspace
-> yet. Interactive panes and the merge gate are sandboxed; headless agent and
-> batch jobs run on the host. macOS on Apple silicon is supported, but its
-> sandbox is best-effort. Windows has no release binary; WSL2 is the suggested
-> route. The known limitations and security model are in the repository docs.
+> yet. Interactive panes use a sandbox by default. The merge gate uses a sealed
+> sandbox by default and requires local bwrap; setting `gate_sandbox = "off"`
+> runs it on the host. `thegn agent run` uses its worktree's sandbox resolution;
+> tests, lifecycle scripts and language servers are batch paths that run on the
+> host. macOS on Apple silicon is supported, but its sandbox is best-effort.
+> Windows has no release binary; WSL2 is the suggested route. The known
+> limitations and security model are in the repository docs.
 >
-> **Try it.** There is no signup or account requirement. Install instructions
-> for Linux and macOS are in the README: https://github.com/blakeashleyjr/thegn#install
+> **Try it.** There is no signup or account requirement. With Nix and flakes
+> enabled, run `nix run github:blakeashleyjr/thegn`. The first run compiles the
+> workspace, so expect a long build rather than a download. For other paths,
+> see the Linux and macOS install instructions:
+> https://github.com/blakeashleyjr/thegn#install
 >
 > **Privacy.** There is no analytics or crash-upload client. Stable builds
 > check for releases daily by default; Git fetches, forge integrations and
@@ -62,12 +68,13 @@ posting.
 ### Is it fast? Is there a benchmark?
 
 There is no comparison against tmux, zellij or another product. On the Mac
-arm64 builder, the release-profile binary reached first-frame submission in
-116.8 ± 23.0 ms cold (n=22) and 85.5 ± 22.5 ms warm (n=38). The default
-14-worktree fixture used 0.0210 process CPU cores while idle over an 8-second
-settled window. These measurements use a `script(1)` PTY wrapper and measure
-submission, not physical paint. They describe that machine, commit and fixture,
-not a general speed guarantee. See
+arm64 builder, cold and warm release-profile launches reached first-frame
+submission in 116.8 ± 23.0 ms (n=22) and 85.5 ± 22.5 ms (n=38), respectively;
+these are Hyperfine means ± standard deviations using a `script(1)` PTY wrapper,
+not physical-paint timings. Separately, the default 14-worktree fixture used
+0.0210 process CPU cores while idle over an 8-second settled window. These
+results describe that machine, commit and fixture, not a general speed
+guarantee. See
 [`docs/performance-metrics.md`](../performance-metrics.md).
 
 ### Is it production ready? How solid is it?
@@ -90,15 +97,20 @@ faster.
 ### What does the sandbox actually protect?
 
 `standard` is the default accident guard: it hides well-known credential files
-and sibling repositories, blocks writes outside the worktree except approved
-state paths, and leaves the rest of `$HOME` readable with network access. It
-is not a boundary against a hostile agent. `sealed` hides `$HOME`, disables
+and documented adjacent sibling repositories where the backend can mask them
+safely, blocks writes outside the worktree except approved state paths, and
+leaves the rest of `$HOME` readable with network access. On systemd, a sibling
+can remain visible if masking it would also hide the worktree or a mount; see
+the [security model](../help/sandbox-security-model.md#profiles). It is
+not a boundary against a hostile agent. `sealed` hides `$HOME`, disables
 networking and drops capabilities on backends that can enforce it; Apple's
 `container` backend cannot run offline and refuses `sealed`. Toolchain caches
 remain shared read-only, and a private-copy workspace is not available.
-Interactive panes and the merge gate run sandboxed. Headless agent runs and
-batch jobs run on the host.
-The Linux bwrap end-to-end check covers sealed-home canaries and requires
+Interactive panes use a sandbox by default. The merge gate uses sealed mode by
+default and requires local bwrap; `gate_sandbox = "off"` runs it on the host.
+`thegn agent run` uses its worktree's sandbox resolution. Tests, lifecycle
+scripts and language servers are batch paths that run on the host. The Linux
+bwrap end-to-end check covers sealed-home canaries and requires
 `bwrap` plus usable unprivileged user namespaces. The macOS `apple` backend has
 unit tests but no automated runtime coverage. See
 [`docs/help/sandbox-security-model.md`](../help/sandbox-security-model.md) and
