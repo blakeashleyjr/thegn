@@ -38,6 +38,27 @@ agent's inherited default credential home.
 - **THEN** launch resolution fails with a visible error instead of omitting the
   account assignment and using the agent's inherited default credential home
 
+### Requirement: Legacy managed account homes migrate only with unambiguous ownership
+
+Before moving a legacy slug-based credential home, the account resolver SHALL
+discover every configured and database-managed owner for that provider. It
+SHALL move an unambiguous home to its canonical path only after verifying the
+source directory through a no-follow owner-only handle and writing its owner
+manifest. Ambiguous legacy roots SHALL remain untouched and unavailable until
+the user resolves ownership.
+
+#### Scenario: One known account adopts its legacy slug home
+
+- **WHEN** exactly one managed account maps to an existing legacy slug path
+- **THEN** its contents move to its canonical home and the moved home contains
+  a verified owner manifest
+
+#### Scenario: Colliding accounts leave a legacy home quarantined
+
+- **WHEN** multiple managed account names map to the same legacy slug path
+- **THEN** no account resolves to that home and the legacy contents remain
+  untouched without an owner manifest
+
 ### Requirement: Agents and tools are config-driven argv launchers
 
 thegn SHALL let users declare coding agents (`[[agents]]`) and per-worktree

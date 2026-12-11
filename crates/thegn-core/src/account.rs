@@ -174,7 +174,7 @@ fn parse_owner_manifest(bytes: &[u8]) -> Option<(&str, String)> {
 /// Legacy managed homes without a manifest are claimed on first use.
 pub fn ensure_managed_home(provider_id: &str, name: &str) -> Result<PathBuf, AccountHomeError> {
     validate_account_name(name)?;
-    ensure_managed_home_claiming(provider_id, name, &[])
+    ensure_managed_home_claiming(provider_id, name, &[], false)
 }
 
 /// Establish the credential home for a NEW managed account. Unlike
@@ -236,6 +236,7 @@ fn ensure_managed_home_claiming(
     provider_id: &str,
     name: &str,
     legacy_aliases: &[String],
+    discover_legacy_owners: bool,
 ) -> Result<PathBuf, AccountHomeError> {
     if provider(provider_id).is_none() {
         return Err(AccountHomeError::UnknownProvider {
@@ -248,6 +249,9 @@ fn ensure_managed_home_claiming(
         error: error.to_string(),
     };
     std::fs::create_dir_all(&anchor).map_err(anchor_error)?;
+    if discover_legacy_owners {
+        migrate_legacy_home(provider_id, name, legacy_aliases)?;
+    }
     let rel = Path::new("accounts")
         .join(provider_id)
         .join(home_component(name));
@@ -260,6 +264,74 @@ fn ensure_managed_home_claiming(
     ensure_managed_home_in_private(&private, provider_id, name, legacy_aliases)
 }
 
+/// Move one unambiguous legacy slug directory to its canonical home. The
+/// provider directory handle anchors both names so a replaced ancestor cannot
+/// redirect the rename. A colliding legacy slug stays in place for explicit
+/// ownership resolution.
+fn migrate_legacy_home(
+    provider_id: &str,
+    name: &str,
+    legacy_aliases: &[String],
+) -> Result<(), AccountHomeError> {
+    let legacy_component = util::slugify(name);
+    let canonical_component = home_component(name);
+    if legacy_component.is_empty() || legacy_component == canonical_component {
+        return Ok(());
+    }
+
+    let anchor = util::xdg_state_home().join("thegn");
+    let provider_rel = Path::new("accounts").join(provider_id);
+    let provider_dir = crate::fsperm::ensure_private_dir_beneath(&anchor, &provider_rel)
+        .map_err(|error| AccountHomeError::UnsafePath {
+            path: anchor.join(&provider_rel),
+            error: error.to_string(),
+        })?;
+    let legacy = match provider_dir
+        .open_child_nofollow(&legacy_component)
+        .map_err(|error| AccountHomeError::UnsafePath {
+            path: provider_dir.path().join(&legacy_component),
+            error: error.to_string(),
+        })? {
+        Some(legacy) => legacy,
+        None => return Ok(()),
+    };
+    let legacy_path = legacy.path().to_path_buf();
+    if !legacy_aliases.is_empty() {
+        return Err(AccountHomeError::AmbiguousLegacyHome {
+            path: legacy_path,
+            aliases: legacy_aliases.to_vec(),
+        });
+    }
+    let source_rel = provider_rel.join(&legacy_component);
+    let legacy = crate::fsperm::ensure_private_dir_beneath(&anchor, &source_rel).map_err(|error| {
+        AccountHomeError::UnsafePath {
+            path: legacy_path.clone(),
+            error: error.to_string(),
+        }
+    })?;
+    if provider_dir
+        .entry_exists_nofollow(&canonical_component)
+        .map_err(|error| AccountHomeError::UnsafePath {
+            path: provider_dir.path().join(&canonical_component),
+            error: error.to_string(),
+        })?
+    {
+        return Err(AccountHomeError::HomeExists {
+            path: provider_dir.path().join(canonical_component),
+        });
+    }
+    // Write the owner-only witness through the verified directory handle
+    // before moving. The handle pins the source inode while the provider
+    // handle pins the rename.
+    ensure_managed_home_in_private(&legacy, provider_id, name, &[])?;
+    provider_dir
+        .rename_child_noreplace(&legacy_component, &canonical_component)
+        .map_err(|error| AccountHomeError::UnsafePath {
+            path: legacy_path,
+            error: error.to_string(),
+        })
+}
+
 fn ensure_managed_home_in_private(
     private: &crate::fsperm::PrivateDir,
     provider_id: &str,
@@ -269,6 +341,10 @@ fn ensure_managed_home_in_private(
     let path = private.path().to_path_buf();
     let manifest = match private.open_regular_nofollow(OWNER_MANIFEST) {
         Ok(file) => {
+            verify_owner_manifest_file(&file).map_err(|error| AccountHomeError::UnsafePath {
+                path: path.join(OWNER_MANIFEST),
+                error: error.to_string(),
+            })?;
             let mut bytes = Vec::new();
             file.take(OWNER_MANIFEST_LIMIT + 1)
                 .read_to_end(&mut bytes)
@@ -339,6 +415,28 @@ fn ensure_managed_home_in_private(
         }
     }
     Ok(path)
+}
+
+fn verify_owner_manifest_file(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let metadata = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if metadata.uid() != nix::unistd::geteuid().as_raw() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "owner manifest belongs to another user",
+            ));
+        }
+        if metadata.permissions().mode() & 0o777 != 0o600 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "owner manifest is not owner-only",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Roll back only the directory claimed by `create_managed_home` when the
@@ -534,7 +632,15 @@ pub fn account_dir(cfg: &Config, db: &Db, provider_id: &str, name: &str) -> Opti
     if validate_account_name(name).is_err() {
         return None;
     }
-    let entries = resolved_entries(cfg, db, provider_id);
+    let entries = match resolved_entries(cfg, db, provider_id) {
+        Ok(entries) => entries,
+        Err(error) => {
+            crate::msg::warn(&format!(
+                "could not discover coding-agent account owners for {provider_id}: {error}"
+            ));
+            return None;
+        }
+    };
     let aliases = legacy_aliases(&entries, name);
     let shared = shared_dirs(
         &entries
@@ -556,7 +662,7 @@ pub fn account_dir(cfg: &Config, db: &Db, provider_id: &str, name: &str) -> Opti
         return None;
     }
     if managed {
-        match ensure_managed_home_claiming(provider_id, name, &aliases) {
+        match ensure_managed_home_claiming(provider_id, name, &aliases, true) {
             Ok(verified) => Some(verified),
             Err(error) => {
                 crate::msg::warn(&format!(
@@ -571,11 +677,14 @@ pub fn account_dir(cfg: &Config, db: &Db, provider_id: &str, name: &str) -> Opti
 }
 
 fn legacy_aliases(entries: &[(String, PathBuf, bool)], name: &str) -> Vec<String> {
-    let component = home_component(name);
+    let component = util::slugify(name);
     let mut aliases: Vec<_> = entries
         .iter()
         .filter(|(other, _, managed)| {
-            other != name && *managed && util::slugify(other) == component
+            other != name
+                && *managed
+                && !component.is_empty()
+                && util::slugify(other) == component
         })
         .map(|(other, _, _)| other.clone())
         .collect();
@@ -600,7 +709,11 @@ fn managed_home_check(
     }
 }
 
-fn resolved_entries(cfg: &Config, db: &Db, provider_id: &str) -> Vec<(String, PathBuf, bool)> {
+fn resolved_entries(
+    cfg: &Config,
+    db: &Db,
+    provider_id: &str,
+) -> anyhow::Result<Vec<(String, PathBuf, bool)>> {
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     for account in cfg.accounts.iter().filter(|a| a.provider == provider_id) {
@@ -611,12 +724,12 @@ fn resolved_entries(cfg: &Config, db: &Db, provider_id: &str) -> Vec<(String, Pa
         seen.insert(account.name.clone());
         entries.push((account.name.clone(), dir, account.dir.is_none()));
     }
-    for (name, dir, managed) in db.list_accounts(provider_id).unwrap_or_default() {
+    for (name, dir, managed) in db.list_accounts(provider_id)? {
         if seen.insert(name.clone()) {
             entries.push((name, PathBuf::from(dir), managed));
         }
     }
-    entries
+    Ok(entries)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -685,7 +798,15 @@ fn resolve_config_dir(
 /// The full merged account list for a provider (config + DB-managed), for the
 /// picker. Config entries take precedence on name collisions.
 pub fn list(cfg: &Config, db: &Db, provider_id: &str) -> Vec<AccountInfo> {
-    let entries = resolved_entries(cfg, db, provider_id);
+    let entries = match resolved_entries(cfg, db, provider_id) {
+        Ok(entries) => entries,
+        Err(error) => {
+            crate::msg::warn(&format!(
+                "could not discover coding-agent account owners for {provider_id}: {error}"
+            ));
+            return Vec::new();
+        }
+    };
     let shared = shared_dirs(
         &entries
             .iter()
@@ -987,7 +1108,7 @@ mod tests {
         assert_eq!(account_dir(&cfg, &db, "codex", "work"), None);
         assert!(!home.join(OWNER_MANIFEST).exists());
         assert!(matches!(
-            ensure_managed_home_claiming("codex", "work", &["Work".to_string()]),
+            ensure_managed_home_claiming("codex", "work", &["Work".to_string()], false),
             Err(AccountHomeError::AmbiguousLegacyHome { aliases, .. })
                 if aliases == vec!["Work".to_string()]
         ));
@@ -1028,6 +1149,62 @@ mod tests {
             std::fs::read(home.join(OWNER_MANIFEST)).unwrap(),
             owner_manifest("codex", "work")
         );
+    }
+
+    #[test]
+    fn unambiguous_legacy_slug_home_moves_to_the_canonical_home() {
+        let _state = crate::testenv::IsolatedState::new();
+        let legacy = managed_root().join("codex/work");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("auth.json"), b"legacy credential").unwrap();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.push(Account {
+            name: "Work".into(),
+            provider: "codex".into(),
+            dir: None,
+        });
+
+        let resolved = account_dir(&cfg, &db, "codex", "Work").unwrap();
+
+        assert_eq!(resolved, managed_dir("codex", "Work"));
+        assert!(!legacy.exists());
+        assert_eq!(
+            std::fs::read(resolved.join("auth.json")).unwrap(),
+            b"legacy credential"
+        );
+        assert_eq!(
+            std::fs::read(resolved.join(OWNER_MANIFEST)).unwrap(),
+            owner_manifest("codex", "Work")
+        );
+    }
+
+    #[test]
+    fn colliding_legacy_slug_home_stays_quarantined() {
+        let _state = crate::testenv::IsolatedState::new();
+        let legacy = managed_root().join("codex/work");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("auth.json"), b"legacy credential").unwrap();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.extend([
+            Account {
+                name: "Work".into(),
+                provider: "codex".into(),
+                dir: None,
+            },
+            Account {
+                name: "work".into(),
+                provider: "codex".into(),
+                dir: None,
+            },
+        ]);
+
+        assert_eq!(account_dir(&cfg, &db, "codex", "Work"), None);
+        assert_eq!(account_dir(&cfg, &db, "codex", "work"), None);
+        assert!(legacy.join("auth.json").exists());
+        assert!(!managed_dir("codex", "Work").exists());
+        assert!(!legacy.join(OWNER_MANIFEST).exists());
     }
 
     #[test]
@@ -1851,6 +2028,24 @@ mod tests {
         assert!(matches!(
             ensure_managed_home("codex", "primary"),
             Err(AccountHomeError::MalformedManifest { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_home_refuses_a_permissive_owner_manifest() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = ensure_managed_home("codex", "permissive-manifest").unwrap();
+        std::fs::set_permissions(
+            home.join(OWNER_MANIFEST),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            ensure_managed_home("codex", "permissive-manifest"),
+            Err(AccountHomeError::UnsafePath { .. })
         ));
     }
 
