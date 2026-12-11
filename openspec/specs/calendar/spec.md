@@ -349,6 +349,9 @@ cancelled label or strike-through, but MUST NOT count toward markers, reminders,
 next-event, or busy time. A cancellation-only iCalendar component without
 `DTSTART` SHALL remove its matching occurrence or series, subject to `SEQUENCE`
 ordering.
+UID-scoped iCalendar cancellations in an incremental CalDAV page SHALL remain
+separate from explicit DAV resource deletions. A cancellation in a resource
+that also contains another event MUST NOT delete that unrelated event.
 
 #### Scenario: A tentative event is displayed
 
@@ -361,6 +364,12 @@ ordering.
 - **WHEN** a full cancelled event appears in the selected day
 - **THEN** it remains labeled or struck through in the agenda, but is excluded
   from the marker, reminders, next-event, and busy-time views
+
+#### Scenario: A cancellation shares a CalDAV resource with another event
+
+- **WHEN** a delta resource contains a cancellation-only component and an
+  unrelated live event
+- **THEN** the cancelled UID is removed while the live event remains cached
 
 ### Requirement: Reminders are raised through the notification system
 

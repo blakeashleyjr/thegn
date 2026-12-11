@@ -98,6 +98,11 @@ pub enum CalendarTombstones<'a> {
     Uids(&'a [String]),
     /// Delete by resource href, falling back to legacy uid rows with NULL href.
     Resources(&'a [(String, String)]),
+    /// UID cancellations from iCalendar plus explicit DAV resource removals.
+    Mixed {
+        uids: &'a [String],
+        resources: &'a [(String, String)],
+    },
 }
 
 impl CalendarTombstones<'_> {
@@ -106,6 +111,7 @@ impl CalendarTombstones<'_> {
         match self {
             Self::Uids(uids) => uids.is_empty(),
             Self::Resources(resources) => resources.is_empty(),
+            Self::Mixed { uids, resources } => uids.is_empty() && resources.is_empty(),
         }
     }
 }

@@ -453,6 +453,10 @@ fn delete_calendar_tombstones(
                 stmt.execute(params![account, href, legacy_uid])?;
             }
         }
+        CalendarTombstones::Mixed { uids, resources } => {
+            delete_calendar_tombstones(conn, account, &CalendarTombstones::Uids(uids))?;
+            delete_calendar_tombstones(conn, account, &CalendarTombstones::Resources(resources))?;
+        }
     }
     Ok(())
 }

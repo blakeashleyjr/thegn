@@ -527,6 +527,138 @@ fn opaque_caldav_tombstone_deletes_the_cached_resource() {
 }
 
 #[test]
+fn uid_cancellation_keeps_a_neighbor_from_the_same_caldav_resource() {
+    let t = TmpDb::new("resource-cancel");
+    let (from, to) = window();
+    let admission = || {
+        thegn_svc::calendar::AccountAdmission::isolated(
+            thegn_core::calendar::AdmissionBudget::default(),
+            thegn_core::calendar::Tz::UTC,
+        )
+    };
+    let href = "/cal/shared.ics".to_owned();
+    let removed_href = "/cal/removed.ics".to_owned();
+    let initial = EventPage::try_new_with_hrefs(
+        PageMode::Snapshot,
+        vec![event("gone"), event("keep"), event("resource-gone")],
+        vec![],
+        vec![href.clone(), href.clone(), removed_href.clone()],
+        vec![],
+        "",
+        &admission(),
+    )
+    .unwrap();
+    assert!(apply_page(&t.db, "work", "caldav", &initial, from, to));
+
+    let delta = EventPage::try_new_with_hrefs_and_cancellations(
+        PageMode::Delta,
+        vec![event("keep")],
+        vec!["resource-gone".into()],
+        vec!["gone".into()],
+        vec![href],
+        vec![removed_href],
+        "next-token",
+        &admission(),
+    )
+    .unwrap();
+    assert!(apply_page(&t.db, "work", "caldav", &delta, from, to));
+
+    let cached = load_cached(&t.db, from, to).unwrap().events;
+    assert_eq!(
+        cached.iter().map(|event| event.uid.as_str()).collect::<Vec<_>>(),
+        ["keep"]
+    );
+    assert_eq!(
+        t.db.get_calendar_sync("work").unwrap().unwrap().sync_token,
+        "next-token"
+    );
+}
+
+#[test]
+fn cancellation_only_snapshot_clears_the_cached_calendar_and_advances_cursor() {
+    let t = TmpDb::new("cancel-only");
+    let (from, to) = window();
+    assert!(apply_page(
+        &t.db,
+        "work",
+        "ics_url",
+        &page(vec![event("gone")], vec![], "old-cursor"),
+        from,
+        to,
+    ));
+
+    let cancellation = EventPage::try_new_with_hrefs_and_cancellations(
+        PageMode::Reset,
+        vec![],
+        vec![],
+        vec!["gone".into()],
+        vec![],
+        vec![],
+        "new-cursor",
+        &thegn_svc::calendar::AccountAdmission::isolated(
+            thegn_core::calendar::AdmissionBudget::default(),
+            thegn_core::calendar::Tz::UTC,
+        ),
+    )
+    .unwrap();
+    assert!(apply_page(
+        &t.db,
+        "work",
+        "ics_url",
+        &cancellation,
+        from,
+        to,
+    ));
+
+    assert!(!t.db.has_calendar_events("work").unwrap());
+    assert_eq!(
+        t.db.get_calendar_sync("work").unwrap().unwrap().sync_token,
+        "new-cursor"
+    );
+}
+
+#[test]
+fn malformed_ics_refresh_keeps_the_last_good_page_and_cursor() {
+    let t = TmpDb::new("malformed-refresh");
+    let (from, to) = window();
+    apply_page(
+        &t.db,
+        "work",
+        "ics",
+        &page(vec![event("last-good")], vec![], "cursor-good"),
+        from,
+        to,
+    );
+    let file = t.dir.join("malformed.ics");
+    std::fs::write(
+        &file,
+        "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:new\nDTSTART:20260821T090000Z\nEND:VTODO\nEND:VCALENDAR\n",
+    )
+    .unwrap();
+    let cfg = CalendarConfig {
+        accounts: vec![thegn_core::config_calendar::CalendarAccount {
+            name: "work".into(),
+            provider: thegn_core::config_calendar::CalendarProviderKind::Ics,
+            path: file.display().to_string(),
+            ..Default::default()
+        }],
+        ..CalendarConfig::default()
+    };
+
+    assert!(!sync_accounts(&t.db, &cfg, from, to, true, &mut |_| {}));
+
+    let cached = load_cached(&t.db, from, to).unwrap().events;
+    assert_eq!(
+        cached.iter().map(|event| event.uid.as_str()).collect::<Vec<_>>(),
+        ["last-good"]
+    );
+    assert_eq!(
+        t.db.get_calendar_sync("work").unwrap().unwrap().sync_token,
+        "cursor-good"
+    );
+}
+
+#[test]
 fn an_empty_first_fetch_is_believed() {
     // With nothing cached there is nothing to protect — an empty calendar is
     // simply an empty calendar, and must not be treated as suspicious forever.
