@@ -5334,27 +5334,35 @@ impl Provider {
     /// record is adopted (readiness, provisioning, custody) and the record retired;
     /// an adoption failure is an error and keeps the record.
     pub async fn ensure_exists(&self, name: &str) -> Result<bool> {
+        self.ensure_exists_with_object(name)
+            .await
+            .map(|(created, _)| created)
+    }
+
+    /// As [`Self::ensure_exists`], also returning the exact listed or created
+    /// provider object identity used by the lifecycle operation.
+    pub async fn ensure_exists_with_object(&self, name: &str) -> Result<(bool, String)> {
         if let Some(owner) = self.binding_owner() {
             let name = name.to_owned();
             let owner = owner.to_owned();
             tokio::task::spawn_blocking(move || crate::vps::registry::check_owner(&name, &owner))
                 .await??;
         }
-        if self.list().await?.iter().any(|n| n == name) {
+        if let Some(object) = self.list().await?.into_iter().find(|object| object == name) {
             if let Provider::Machine0(provider) = self {
-                provider.adopt_listed_pending(name).await?;
+                provider.adopt_listed_pending(&object).await?;
             }
             if let Provider::Sprites(provider) = self {
-                provider.prove_listed_sprite(name).await?;
-                provider.write_marker(name).await;
+                provider.prove_listed_sprite(&object).await?;
+                provider.write_marker(&object).await;
             }
-            return Ok(false);
+            return Ok((false, object));
         }
-        self.create().await?;
+        let object = self.create().await?.id;
         if let Provider::Sprites(provider) = self {
-            provider.write_marker(name).await;
+            provider.write_marker(&object).await;
         }
-        Ok(true)
+        Ok((true, object))
     }
 
     fn binding_owner(&self) -> Option<&str> {

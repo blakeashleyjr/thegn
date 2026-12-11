@@ -1447,9 +1447,17 @@ pub fn provision_repo_script_with_submodules(
     // Blobless (`--filter=blob:none`): full history, but old file contents are
     // fetched on demand, so a cold sandbox downloads the checkout, not every
     // historical blob. A server without filter support ignores it (full clone).
-    let mut s = String::from(
-        "if git rev-parse --git-dir >/dev/null 2>&1; then exit 0; fi; git clone --filter=blob:none ",
-    );
+    let mut s = String::new();
+    if let Some(b) = branch.map(str::trim).filter(|b| !b.is_empty()) {
+        let bq = util::sh_quote(b);
+        write!(
+            s,
+            "if git rev-parse --git-dir >/dev/null 2>&1; then (git checkout {bq} 2>/dev/null || git checkout -b {bq}); exit $?; fi; git clone --filter=blob:none "
+        )
+        .expect("writing to String cannot fail");
+    } else {
+        s.push_str("if git rev-parse --git-dir >/dev/null 2>&1; then exit 0; fi; git clone --filter=blob:none ");
+    }
     s.push_str(&oq);
     s.push_str(" .");
     if let Some(b) = branch.map(str::trim).filter(|b| !b.is_empty()) {
