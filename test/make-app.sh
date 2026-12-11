@@ -72,6 +72,56 @@ done
 [[ -x "$bundle/Contents/MacOS/thegn" ]] || fail "fresh bundle executable is not executable"
 assert_no_workdirs "$apps" || fail "fresh bundle left temporary directories"
 
+# Opt-in batteries bundle carries the launcher binary, terminal and font. The
+# stub terminal executes the generated login command and records its runtime
+# inputs so this fixture needs neither a GUI nor a real Alacritty install.
+batteries_alacritty="$tmp/alacritty-stub"
+batteries_font="$tmp/FiraCodeNerdFont-Regular.ttf"
+batteries_home="$tmp/batteries-home"
+batteries_apps="$tmp/batteries-apps"
+mkdir -p "$batteries_home"
+mkdir -p "$batteries_home/.config/alacritty"
+printf 'pre-existing terminal profile\n' >"$batteries_home/.config/alacritty/alacritty.toml"
+printf 'fixture-font-bytes\n' >"$batteries_font"
+cat >"$batteries_alacritty" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ ${1-} == --config-file && -f ${2-} && -w ${2-} ]] || exit 21
+[[ ${FONTCONFIG_FILE-} == "$HOME/Library/Application Support/Thegn/fontconfig.conf" && -f $FONTCONFIG_FILE ]] || exit 22
+[[ ${THEGN_BATTERIES_FONT_DIR-} == */Resources/fonts && -f "$THEGN_BATTERIES_FONT_DIR/FiraCodeNerdFont-Regular.ttf" ]] || exit 23
+[[ ${3-} == -e && ${4-} == */bin/bash && ${5-} == -l && ${6-} == -c ]] || exit 24
+printf '%s\n' "$2" "$FONTCONFIG_FILE" "$THEGN_BATTERIES_FONT_DIR" "$7" >"$BATTERIES_LAUNCH_LOG"
+"${4}" -l -c "$7"
+EOF
+chmod 0755 "$batteries_alacritty"
+run_make_app --dest "$batteries_apps" --batteries --alacritty "$batteries_alacritty" --font "$batteries_font" >/dev/null ||
+  fail "batteries bundle generation failed"
+batteries_bundle="$batteries_apps/thegn.app"
+for required in \
+  "$batteries_bundle/Contents/MacOS/thegn-bin" \
+  "$batteries_bundle/Contents/MacOS/alacritty" \
+  "$batteries_bundle/Contents/Resources/fonts/FiraCodeNerdFont-Regular.ttf" \
+  "$batteries_bundle/Contents/Resources/alacritty.toml" \
+  "$batteries_bundle/Contents/Resources/fontconfig.conf"; do
+  [[ -f $required ]] || fail "batteries bundle missing $required"
+done
+[[ -x "$batteries_bundle/Contents/MacOS/thegn-bin" && -x "$batteries_bundle/Contents/MacOS/alacritty" ]] ||
+  fail "batteries executables are not executable"
+grep -Fq '<string>Resources/fonts</string>' "$batteries_bundle/Contents/Info.plist" || fail "bundle plist does not register its bundled fonts"
+cp "$batteries_bundle/Contents/Resources/alacritty.toml" "$tmp/bundled-profile"
+BATTERIES_LAUNCH_LOG="$tmp/batteries-launch.log" HOME="$batteries_home" \
+  bash "$batteries_bundle/Contents/MacOS/thegn" || fail "batteries launcher failed"
+[[ -f "$batteries_home/Library/Application Support/Thegn/alacritty.toml" ]] || fail "launcher did not create writable user config"
+cmp -s "$tmp/bundled-profile" "$batteries_home/Library/Application Support/Thegn/alacritty.toml" || fail "user config differs from bundled profile"
+grep -Fxq 'pre-existing terminal profile' "$batteries_home/.config/alacritty/alacritty.toml" || fail "launcher changed the user's existing Alacritty profile"
+grep -Fq "$batteries_home/Library/Application Support/Thegn/fontconfig.conf" "$tmp/batteries-launch.log" || fail "launcher did not pass generated Fontconfig path"
+grep -Fq "$batteries_bundle/Contents/Resources/fonts" "$tmp/batteries-launch.log" || fail "launcher did not expose bundled font directory"
+grep -Fq "$batteries_bundle/Contents/MacOS/thegn-bin" "$tmp/batteries-launch.log" || fail "launcher command did not resolve bundled Thegn binary"
+printf 'user-owned profile\n' >"$batteries_home/Library/Application Support/Thegn/alacritty.toml"
+BATTERIES_LAUNCH_LOG="$tmp/batteries-launch-second.log" HOME="$batteries_home" \
+  bash "$batteries_bundle/Contents/MacOS/thegn" || fail "second batteries launch failed"
+grep -Fxq 'user-owned profile' "$batteries_home/Library/Application Support/Thegn/alacritty.toml" || fail "launcher replaced an existing user config"
+
 # regeneration replaces the old bundle
 printf stale >"$bundle/Contents/Resources/stale-file"
 run_make_app --dest "$apps" >/dev/null || fail "bundle regeneration failed"

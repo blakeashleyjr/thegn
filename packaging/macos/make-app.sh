@@ -34,6 +34,9 @@ usage: make-app.sh [options]
                             one at runtime if unset or missing
   --alacritty-config PATH   bundled alacritty profile to use when the chosen
                             terminal is alacritty
+  --batteries               bundle Alacritty and a font for a Finder launch
+  --alacritty PATH          Alacritty executable to bundle (requires --batteries)
+  --font PATH               Fira Code Nerd Font file to bundle (requires --batteries)
   --env KEY=VALUE           export KEY in the launched session (repeatable).
                             e.g. --env THEGN_LOG=info --env THEGN_PERF=1 for a
                             watchable build, or --env THEGN_CHANNEL=dev
@@ -47,6 +50,9 @@ name="thegn"
 icon="$here/thegn.icns"
 terminal=""
 alacritty_config=""
+batteries=0
+batteries_alacritty=""
+batteries_font=""
 envs=()
 dry_run=0
 
@@ -76,6 +82,15 @@ while (($#)); do
     alacritty_config="${2-}"
     shift
     ;;
+  --batteries) batteries=1 ;;
+  --alacritty)
+    batteries_alacritty="${2-}"
+    shift
+    ;;
+  --font)
+    batteries_font="${2-}"
+    shift
+    ;;
   --env)
     if [[ ${2-} != *=* ]]; then
       echo "make-app.sh: --env wants KEY=VALUE, got: ${2-}" >&2
@@ -97,6 +112,27 @@ while (($#)); do
   esac
   shift
 done
+
+if ((batteries)); then
+  batteries_font_name="${batteries_font##*/}"
+  if [[ -z $batteries_alacritty || -z $batteries_font ]]; then
+    echo "make-app.sh: --batteries requires --alacritty PATH and --font PATH" >&2
+    exit 2
+  fi
+  if [[ ! -x $batteries_alacritty || ! -f $batteries_font || -L $batteries_font || ! $batteries_font_name =~ ^FiraCodeNerdFont.*\.ttf$ ]]; then
+    echo "make-app.sh: batteries inputs must be an executable Alacritty and a FiraCode Nerd Font .ttf file" >&2
+    exit 1
+  fi
+  [[ $batteries_alacritty == /* ]] || batteries_alacritty="$(cd "$(dirname "$batteries_alacritty")" && pwd)/$(basename "$batteries_alacritty")"
+  [[ $batteries_font == /* ]] || batteries_font="$(cd "$(dirname "$batteries_font")" && pwd)/$(basename "$batteries_font")"
+  if [[ -z $alacritty_config ]]; then
+    alacritty_config="$here/../../config/alacritty.toml"
+  fi
+  if [[ ! -f $alacritty_config || -L $alacritty_config ]]; then
+    echo "make-app.sh: batteries Alacritty config must be a regular file: $alacritty_config" >&2
+    exit 1
+  fi
+fi
 
 # These values are embedded in bundle filenames, plist XML, and generated shell.
 # The restricted key grammar is re-checked by launch.sh's load_env; values stay
@@ -140,6 +176,10 @@ fi
 [[ $bin == /* ]] || bin="$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")"
 if [[ ! -x $bin ]]; then
   echo "make-app.sh: not executable: $bin" >&2
+  exit 1
+fi
+if ((batteries)) && [[ ! -x $batteries_alacritty ]]; then
+  echo "make-app.sh: Alacritty is not executable: $batteries_alacritty" >&2
   exit 1
 fi
 
@@ -192,6 +232,11 @@ if ((dry_run)); then
   echo "  Contents/Resources/launch.sh -> static environment loader"
   echo "  Contents/Resources/$name.icns <- $icon"
   echo "  Contents/Resources/$name.command -> Terminal.app fallback runner"
+  if ((batteries)); then
+    echo "  Contents/MacOS/alacritty       <- $batteries_alacritty"
+    echo "  Contents/Resources/fonts/      <- $batteries_font"
+    echo "  Contents/Resources/alacritty.toml <- $alacritty_config"
+  fi
   echo "  Contents/Info.plist         -> CFBundleShortVersionString $short_version"
   exit 0
 fi
@@ -325,6 +370,23 @@ fi
 
 staging="$(mktemp -d "$dest/.$name.app.staging.XXXXXXXX")"
 mkdir -p "$staging/Contents/MacOS" "$staging/Contents/Resources"
+if ((batteries)); then
+  mkdir -p "$staging/Contents/Resources/fonts"
+  cp "$bin" "$staging/Contents/MacOS/thegn-bin"
+  chmod 0755 "$staging/Contents/MacOS/thegn-bin"
+  cp "$batteries_alacritty" "$staging/Contents/MacOS/alacritty"
+  chmod 0755 "$staging/Contents/MacOS/alacritty"
+  cp "$batteries_font" "$staging/Contents/Resources/fonts/$(basename "$batteries_font")"
+  cp "$alacritty_config" "$staging/Contents/Resources/alacritty.toml"
+  cat >"$staging/Contents/Resources/fontconfig.conf" <<'EOF'
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+<fontconfig>
+  <dir>__THEGN_BUNDLED_FONT_DIR__</dir>
+  <cachedir>__THEGN_FONT_CACHE_DIR__</cachedir>
+</fontconfig>
+EOF
+fi
 printf 'thegn make-app 1\n' >"$staging/Contents/Resources/.thegn-make-app"
 staging_owned=1
 
@@ -332,6 +394,9 @@ login_shell="${SHELL:-/bin/zsh}"
 
 q() { printf '%q' "$1"; }
 bin_q="$(q "$bin")"
+if ((batteries)); then
+  bin_q='"$THEGN_RES/../MacOS/thegn-bin"'
+fi
 
 # ── Contents/Resources/common.sh — shared by both entry points ────────────────
 # Paths are baked into common.sh; environment values remain data in Resources/env.
@@ -342,6 +407,8 @@ bin_q="$(q "$bin")"
 THEGN_BIN=$bin_q
 THEGN_LOGIN_SHELL=$(q "$login_shell")
 THEGN_ALACRITTY_CFG=$(q "$alacritty_config")
+THEGN_BATTERIES=$(q "$batteries")
+THEGN_BUNDLED_TERMINAL="\$THEGN_RES/../MacOS/alacritty"
 APP_NAME=$(q "$name")
 EOF
   cat <<'EOF'
@@ -439,7 +506,7 @@ set -uo pipefail
 bin="${1:?}"
 term="${2:-}"
 load_env || exit 1
-if [ -n "$THEGN_ALACRITTY_CFG" ] && [ "$(basename "$term")" = alacritty ]; then
+if [ "$THEGN_BATTERIES" != 1 ] && [ -n "$THEGN_ALACRITTY_CFG" ] && [ "$(basename "$term")" = alacritty ]; then
   export THEGN_ALACRITTY_CONFIG="$THEGN_ALACRITTY_CFG"
 fi
 exec "$bin"
@@ -462,6 +529,34 @@ bin="$(resolve_bin)" || {
   alert "thegn binary not found. Re-run ./install.sh (or 'just macos-app') to point this app at it."
   exit 1
 }
+
+if [ "$THEGN_BATTERIES" = 1 ]; then
+  config_dir="$HOME/Library/Application Support/Thegn"
+  config_file="$config_dir/alacritty.toml"
+  if [ ! -e "$config_file" ]; then
+    mkdir -p "$config_dir" || { alert "cannot create writable config directory: $config_dir"; exit 1; }
+    temp="$config_file.tmp.$$"
+    cp "$THEGN_RES/alacritty.toml" "$temp" || { alert "cannot stage Alacritty config: $temp"; exit 1; }
+    ln "$temp" "$config_file" 2>/dev/null || [ -f "$config_file" ] || {
+      rm -f -- "$temp"
+      alert "cannot write Alacritty config: $config_file"
+      exit 1
+    }
+    rm -f -- "$temp"
+  fi
+  font_dir="$THEGN_RES/fonts"
+  fontconfig="$config_dir/fontconfig.conf"
+  mkdir -p "$config_dir/font-cache" || { alert "cannot create Fontconfig cache directory: $config_dir/font-cache"; exit 1; }
+  sed -e "s|__THEGN_BUNDLED_FONT_DIR__|$font_dir|g" \
+      -e "s|__THEGN_FONT_CACHE_DIR__|$config_dir/font-cache|g" \
+      "$THEGN_RES/fontconfig.conf" >"$fontconfig" || { alert "cannot write Fontconfig config: $fontconfig"; exit 1; }
+  export FONTCONFIG_FILE="$fontconfig"
+  export THEGN_BATTERIES_FONT_DIR="$font_dir"
+  export THEGN_ALACRITTY_CONFIG="$config_file"
+  cmd="$(thegn_command "$bin" "$THEGN_BUNDLED_TERMINAL")"
+  exec "$THEGN_BUNDLED_TERMINAL" --config-file "$config_file" -e "$THEGN_LOGIN_SHELL" -l -c "$cmd"
+fi
+
 # Terminal emulators, most-preferred first. Bundle paths are checked directly
 # because a Mac terminal's CLI is usually NOT on PATH — Ghostty, kitty, WezTerm
 # and Alacritty all ship as .app bundles whose binary lives inside.
@@ -540,6 +635,12 @@ else
 fi
 
 # ── Info.plist ───────────────────────────────────────────────────────────────
+ats_font_key=""
+if ((batteries)); then
+  # macOS Alacritty uses CoreText, so advertise the bundled faces to the app
+  # process through LaunchServices rather than relying on Fontconfig alone.
+  ats_font_key='<key>ATSApplicationFontsPath</key><string>Resources/fonts</string>'
+fi
 cat >"$staging/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -555,6 +656,7 @@ cat >"$staging/Contents/Info.plist" <<EOF
   <key>CFBundleVersion</key><string>$build_version</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
+  $ats_font_key
   <key>NSHighResolutionCapable</key><true/>
   <!-- Deliberately NOT LSUIElement: the launcher execs into the terminal
        emulator, so LaunchServices ends up tracking the terminal and no
