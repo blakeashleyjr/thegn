@@ -81,9 +81,19 @@ pub fn next_queued(rows: &[QueuedLane]) -> Option<i64> {
         .map(|row| row.id)
 }
 
+/// Whether a reviewed lane has an admissible exact-head verifier candidate.
+pub fn verification_eligible(
+    head_sha: &str,
+    reviewed_head_sha: &str,
+    commits_ahead: u32,
+    verdict: &str,
+) -> bool {
+    commits_ahead > 0 && verdict == "approve" && head_sha == reviewed_head_sha
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{LaneState, QueuedLane, has_slot, next_queued};
+    use super::{LaneState, QueuedLane, has_slot, next_queued, verification_eligible};
 
     #[test]
     fn slot_admission_never_exceeds_resized_capacity() {
@@ -148,5 +158,13 @@ mod tests {
         }
         assert!(!Queued.can_transition_to(Done));
         assert!(!Running.can_transition_to(Queued));
+    }
+
+    #[test]
+    fn verification_requires_commits_approval_and_the_exact_reviewed_head() {
+        assert!(verification_eligible("abc", "abc", 1, "approve"));
+        assert!(!verification_eligible("abc", "abc", 0, "approve"));
+        assert!(!verification_eligible("abc", "abc", 1, "request_changes"));
+        assert!(!verification_eligible("def", "abc", 1, "approve"));
     }
 }
