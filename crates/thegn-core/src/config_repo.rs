@@ -600,6 +600,7 @@ mod tests {
                 provider = "sprites"
                 api_key_env = "SPRITES_TOKEN"
                 [[env.sprites.provider.native_pane_credential_grants]]
+                provider = "sprites"
                 account = "SPRITES_TOKEN"
                 categories = ["passthrough", "nix-config", "uploaded-account"]
             "#,

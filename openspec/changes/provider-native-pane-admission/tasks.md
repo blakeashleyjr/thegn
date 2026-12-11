@@ -9,5 +9,7 @@
 - [ ] 1.4 Add provider capability attestations and immutable effective-policy
       identity, then test attested acceptance with a mock provider.
 - [x] 1.5 Replace implicit passthrough credential forwarding with explicit
-      per-provider-account trusted grants for the native pane purpose.
+      per-provider-account trusted grants for the native pane purpose; resolve
+      before setup execs/uploads and cover default denial, account mismatch,
+      model-policy refusal, untrusted overlays and revocation.
 - [ ] 1.6 Show `provider-managed (unverified)` in the visible native pane label.

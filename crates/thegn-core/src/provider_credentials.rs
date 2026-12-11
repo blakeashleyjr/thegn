@@ -15,8 +15,9 @@ pub struct NativePaneGrant {
 }
 
 /// Resolve the native-pane credential categories granted to one provider
-/// account. The account is the non-secret `api_key_env` reference configured
-/// for the provider. An empty provider/account or absent grant always denies.
+/// account. The caller supplies the provider factory's effective token
+/// reference, including provider defaults and trimming. An empty
+/// provider/account or absent grant always denies.
 pub fn native_pane_grant(
     provider: &str,
     account: &str,
