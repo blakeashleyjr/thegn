@@ -876,6 +876,13 @@
       ]
     },
     {
+      "issue": "THE-2293",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "gate-proxy-fidelity-policy"
+      ]
+    },
+    {
       "issue": "THE-2297",
       "project": "Workspace Product & Observability",
       "changes": [

@@ -14,10 +14,21 @@ pub struct CacheIdentity {
     pub tenant_scope: String,
     /// Worktree identity within the tenant.
     pub worktree_scope: String,
+    /// Effective caller authorization generation.
+    pub authorization_generation: String,
+    /// Effective proxy configuration generation.
+    pub configuration_generation: String,
+    /// Provider adapter or endpoint revision.
+    pub provider_revision: String,
     /// Immutable model revision, not a moving alias.
     pub model_revision: String,
+    /// Provider wire operation, such as chat completions or messages.
+    pub wire_operation: String,
     /// Full client request, including ordered messages and opaque fields.
     pub request: serde_json::Value,
+    /// Effective wire representation when provider behavior depends on object
+    /// member order (for example, structured-output schema properties).
+    pub wire_request: String,
     /// Effective generation settings after defaults and policy are applied.
     pub generation_settings: serde_json::Value,
     /// Effective tool definitions and schemas.
@@ -33,10 +44,16 @@ pub struct CacheIdentity {
 pub struct ReuseEligibility {
     /// Explicit opt-in for this trust scope.
     pub enabled: bool,
+    /// The proxy verified the caller's attribution credential.
+    pub verified_caller: bool,
+    /// The policy and provider route have been fully resolved.
+    pub effective_configuration: bool,
     /// The requested model resolves to an immutable revision.
     pub pinned_model: bool,
-    /// Sampling and provider behavior are known to be deterministic.
-    pub deterministic: bool,
+    /// Sampling and provider behavior are qualified as deterministic.
+    pub determinism_qualified: bool,
+    /// Every effective tool is classified for mutability and external effects.
+    pub tools_classified: bool,
     /// The request continues an upstream or gateway conversation.
     pub stateful_continuation: bool,
     /// Any tool may observe or mutate state outside this request.
@@ -47,8 +64,11 @@ impl ReuseEligibility {
     /// Returns true only when every required exact-reuse condition is present.
     pub fn allows_exact_reuse(self) -> bool {
         self.enabled
+            && self.verified_caller
+            && self.effective_configuration
             && self.pinned_model
-            && self.deterministic
+            && self.determinism_qualified
+            && self.tools_classified
             && !self.stateful_continuation
             && !self.has_stateful_or_external_tools
     }
@@ -91,6 +111,8 @@ fn canonicalize(value: &serde_json::Value) -> serde_json::Value {
 pub enum SegmentKind {
     /// Ordinary prompt text.
     Text,
+    /// Output explicitly classified as terminal-rendered text.
+    TerminalOutput,
     /// Output from a stable file or search read.
     ReadOutput,
     /// A tool invocation; this is always preserved.
@@ -110,6 +132,8 @@ pub struct ContextSegment {
     pub kind: SegmentKind,
     /// Segment content.
     pub content: String,
+    /// Stable source identity, such as a file path and revision, for read reuse.
+    pub provenance: Option<String>,
     /// True when edits could invalidate a signature or opaque native payload.
     pub signed_or_opaque: bool,
 }
@@ -127,6 +151,8 @@ pub struct TransformDisclosure {
     pub affected_segments: Vec<String>,
     /// This transform does not retain originals, so reversal is unavailable.
     pub originals_available: bool,
+    /// Why reversal is unavailable when the original content was not retained.
+    pub originals_unavailable_reason: Option<&'static str>,
 }
 
 /// Result of a bounded context transform.
@@ -139,11 +165,11 @@ pub struct TransformResult {
 }
 
 /// Current deterministic transform version; bump when output semantics change.
-pub const TRANSFORM_VERSION: &str = "context-v1";
-const REPEATED_READ_MARKER: &str = "\n[unchanged read repeated; omitted by context-v1]";
-const TRUNCATED_TOOL_MARKER: &str = "\n[tool result shortened by context-v1]";
+pub const TRANSFORM_VERSION: &str = "context-v2";
+const REPEATED_READ_MARKER: &str = "\n[unchanged read repeated; omitted by context-v2]";
+const TRUNCATED_TOOL_MARKER: &str = "\n[tool result shortened by context-v2]";
 
-/// Removes terminal ANSI control sequences, keeping the visible text.
+/// Removes complete terminal ANSI control sequences, keeping visible text.
 fn strip_ansi(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -152,21 +178,31 @@ fn strip_ansi(input: &str) -> String {
         if bytes[cursor] == 0x1b && cursor + 1 < bytes.len() {
             match bytes[cursor + 1] {
                 b'[' => {
+                    let start = cursor;
                     cursor += 2;
+                    let mut complete = false;
                     while cursor < bytes.len() {
                         let byte = bytes[cursor];
                         cursor += 1;
                         if (0x40..=0x7e).contains(&byte) {
+                            complete = true;
                             break;
                         }
+                    }
+                    if !complete {
+                        out.push_str(&input[start..]);
+                        break;
                     }
                     continue;
                 }
                 b']' => {
+                    let start = cursor;
                     cursor += 2;
+                    let mut complete = false;
                     while cursor < bytes.len() {
                         if bytes[cursor] == 0x07 {
                             cursor += 1;
+                            complete = true;
                             break;
                         }
                         if bytes[cursor] == 0x1b
@@ -174,13 +210,21 @@ fn strip_ansi(input: &str) -> String {
                             && bytes[cursor + 1] == b'\\'
                         {
                             cursor += 2;
+                            complete = true;
                             break;
                         }
                         cursor += 1;
                     }
+                    if !complete {
+                        out.push_str(&input[start..]);
+                        break;
+                    }
                     continue;
                 }
-                _ => cursor += 1,
+                _ => {
+                    out.push('\u{1b}');
+                    cursor += 1;
+                }
             }
         } else {
             let tail = &input[cursor..];
@@ -208,28 +252,26 @@ fn strip_progress_overwrites(input: &str) -> String {
 
 /// Applies safe, deterministic compression and returns a disclosure record.
 ///
-/// Repeated-read collapse only replaces an identical adjacent read segment.
-/// Tool-call and tool-result segments are never removed. An input containing a
-/// signed or opaque segment is returned unchanged so transformations cannot
-/// invalidate a native signature.
+/// Repeated-read collapse requires adjacent reads with matching provenance and
+/// unchanged content, and applies only when the marker is shorter. Tool-call
+/// and tool-result segments are never removed. An input containing a signed or
+/// opaque segment is returned unchanged so transformations cannot invalidate a
+/// native signature.
 pub fn transform_context(
     segments: &[ContextSegment],
     enabled: bool,
     max_tool_result_bytes: usize,
 ) -> TransformResult {
     let before_token_estimate = token_estimate(segments);
-    let has_signed_or_opaque = segments.iter().any(|segment| {
-        segment.signed_or_opaque || segment.kind == SegmentKind::Opaque
-    });
+    let has_signed_or_opaque = segments
+        .iter()
+        .any(|segment| segment.signed_or_opaque || segment.kind == SegmentKind::Opaque);
     let mut output = segments.to_vec();
     let mut affected_segments = Vec::new();
 
     if enabled && !has_signed_or_opaque {
         for segment in &mut output {
-            if matches!(
-                segment.kind,
-                SegmentKind::Text | SegmentKind::ReadOutput | SegmentKind::ToolResult
-            ) {
+            if segment.kind == SegmentKind::TerminalOutput {
                 let stripped = strip_progress_overwrites(&strip_ansi(&segment.content));
                 if stripped != segment.content {
                     segment.content = stripped;
@@ -238,14 +280,18 @@ pub fn transform_context(
             }
         }
 
-        let mut previous_read: Option<String> = None;
+        let mut previous_read: Option<(Option<String>, String)> = None;
         for segment in &mut output {
             if segment.kind == SegmentKind::ReadOutput {
-                if previous_read.as_deref() == Some(segment.content.as_str()) {
+                if let Some((Some(previous_source), previous_content)) = &previous_read
+                    && segment.provenance.as_ref() == Some(previous_source)
+                    && segment.content.as_str() == previous_content.as_str()
+                    && REPEATED_READ_MARKER.len() < segment.content.len()
+                {
                     segment.content = REPEATED_READ_MARKER.to_string();
                     affected_segments.push(segment.id.clone());
                 } else {
-                    previous_read = Some(segment.content.clone());
+                    previous_read = Some((segment.provenance.clone(), segment.content.clone()));
                 }
             } else {
                 previous_read = None;
@@ -282,16 +328,15 @@ pub fn transform_context(
             after_token_estimate,
             affected_segments,
             originals_available: false,
+            originals_unavailable_reason: Some("originals-not-retained"),
         },
     }
 }
 
 fn token_estimate(segments: &[ContextSegment]) -> usize {
-    segments
-        .iter()
-        .fold(0usize, |total, segment| {
-            total.saturating_add(segment.content.len().saturating_add(3) / 4)
-        })
+    segments.iter().fold(0usize, |total, segment| {
+        total.saturating_add(segment.content.len().saturating_add(3) / 4)
+    })
 }
 
 #[cfg(test)]
@@ -303,8 +348,13 @@ mod tests {
         CacheIdentity {
             tenant_scope: tenant_scope.to_string(),
             worktree_scope: "worktree-a".to_string(),
+            authorization_generation: "authorization-1".to_string(),
+            configuration_generation: "config-1".to_string(),
+            provider_revision: "provider@rev-1".to_string(),
             model_revision: "model@rev-1".to_string(),
+            wire_operation: "openai.chat.completions".to_string(),
             request: request.clone(),
+            wire_request: String::new(),
             generation_settings: json!({"temperature": 0}),
             tools: json!([]),
             policy_version: "policy-1".to_string(),
@@ -332,6 +382,18 @@ mod tests {
             cache_identity(&first).unwrap(),
             cache_identity(&identity("tenant-a", &changed_request)).unwrap()
         );
+        let ordered_schema = CacheIdentity {
+            wire_request: r#"{"schema":{"properties":{"first":{},"second":{}}}}"#.into(),
+            ..first.clone()
+        };
+        let reordered_schema = CacheIdentity {
+            wire_request: r#"{"schema":{"properties":{"second":{},"first":{}}}}"#.into(),
+            ..first.clone()
+        };
+        assert_ne!(
+            cache_identity(&ordered_schema).unwrap(),
+            cache_identity(&reordered_schema).unwrap()
+        );
 
         let first_key = cache_identity(&first).unwrap();
         let changed_settings = CacheIdentity {
@@ -350,8 +412,24 @@ mod tests {
             worktree_scope: "worktree-b".to_string(),
             ..first.clone()
         };
+        let changed_authorization = CacheIdentity {
+            authorization_generation: "authorization-2".to_string(),
+            ..first.clone()
+        };
+        let changed_configuration = CacheIdentity {
+            configuration_generation: "config-2".to_string(),
+            ..first.clone()
+        };
+        let changed_provider = CacheIdentity {
+            provider_revision: "provider@rev-2".to_string(),
+            ..first.clone()
+        };
+        let changed_operation = CacheIdentity {
+            wire_operation: "anthropic.messages".to_string(),
+            ..first.clone()
+        };
         let changed_transform = CacheIdentity {
-            transform_version: "context-v2".to_string(),
+            transform_version: "context-v3".to_string(),
             ..first.clone()
         };
         for changed in [
@@ -359,6 +437,10 @@ mod tests {
             changed_tools,
             changed_policy,
             changed_worktree,
+            changed_authorization,
+            changed_configuration,
+            changed_provider,
+            changed_operation,
             changed_transform,
         ] {
             assert_ne!(first_key, cache_identity(&changed).unwrap());
@@ -374,79 +456,204 @@ mod tests {
     fn exact_reuse_requires_opt_in_and_stateless_deterministic_inputs() {
         let eligible = ReuseEligibility {
             enabled: true,
+            verified_caller: true,
+            effective_configuration: true,
             pinned_model: true,
-            deterministic: true,
+            determinism_qualified: true,
+            tools_classified: true,
             ..Default::default()
         };
         assert!(eligible.allows_exact_reuse());
-        assert!(!(ReuseEligibility {
-            enabled: false,
-            ..eligible
-        })
-        .allows_exact_reuse());
-        assert!(!(ReuseEligibility {
-            stateful_continuation: true,
-            ..eligible
-        })
-        .allows_exact_reuse());
-        assert!(!(ReuseEligibility {
-            has_stateful_or_external_tools: true,
-            ..eligible
-        })
-        .allows_exact_reuse());
-        assert!(!(ReuseEligibility {
-            pinned_model: false,
-            ..eligible
-        })
-        .allows_exact_reuse());
+        assert!(
+            !(ReuseEligibility {
+                enabled: false,
+                ..eligible
+            })
+            .allows_exact_reuse()
+        );
+        assert!(
+            !(ReuseEligibility {
+                stateful_continuation: true,
+                ..eligible
+            })
+            .allows_exact_reuse()
+        );
+        assert!(
+            !(ReuseEligibility {
+                has_stateful_or_external_tools: true,
+                ..eligible
+            })
+            .allows_exact_reuse()
+        );
+        assert!(
+            !(ReuseEligibility {
+                pinned_model: false,
+                ..eligible
+            })
+            .allows_exact_reuse()
+        );
+        assert!(
+            !(ReuseEligibility {
+                verified_caller: false,
+                ..eligible
+            })
+            .allows_exact_reuse()
+        );
+        assert!(
+            !(ReuseEligibility {
+                tools_classified: false,
+                ..eligible
+            })
+            .allows_exact_reuse()
+        );
     }
 
     #[test]
-    fn transform_discloses_ansi_progress_repeated_reads_and_tool_result_bounds() {
+    fn transform_discloses_terminal_cleanup_reads_and_tool_result_bounds() {
         let segments = vec![
+            ContextSegment {
+                id: "terminal".into(),
+                kind: SegmentKind::TerminalOutput,
+                content: "\u{1b}[31mline\u{1b}[0m\rprogress\rline".into(),
+                provenance: None,
+                signed_or_opaque: false,
+            },
             ContextSegment {
                 id: "read-1".into(),
                 kind: SegmentKind::ReadOutput,
-                content: "\u{1b}[31mline\u{1b}[0m\rprogress\rline".into(),
+                content: "unchanged file contents with enough bytes to save space".into(),
+                provenance: Some("file-a@rev-1".into()),
                 signed_or_opaque: false,
             },
             ContextSegment {
                 id: "read-2".into(),
                 kind: SegmentKind::ReadOutput,
-                content: "\u{1b}[31mline\u{1b}[0m".into(),
+                content: "unchanged file contents with enough bytes to save space".into(),
+                provenance: Some("file-a@rev-1".into()),
                 signed_or_opaque: false,
             },
             ContextSegment {
                 id: "call".into(),
                 kind: SegmentKind::ToolCall,
                 content: "read_file".into(),
+                provenance: None,
                 signed_or_opaque: false,
             },
             ContextSegment {
                 id: "result".into(),
                 kind: SegmentKind::ToolResult,
                 content: "0123456789".repeat(10),
+                provenance: None,
                 signed_or_opaque: false,
             },
         ];
         let transformed = transform_context(&segments, true, 48);
         assert_eq!(transformed.segments[0].content, "line");
-        assert_eq!(transformed.segments[1].content, REPEATED_READ_MARKER);
-        assert_eq!(transformed.segments[2].content, "read_file");
-        assert!(transformed.segments[3].content.contains(TRUNCATED_TOOL_MARKER));
+        assert_eq!(transformed.segments[2].content, REPEATED_READ_MARKER);
+        assert_eq!(transformed.segments[3].content, "read_file");
+        assert!(
+            transformed.segments[4]
+                .content
+                .contains(TRUNCATED_TOOL_MARKER)
+        );
         assert_eq!(transformed.disclosure.version, TRANSFORM_VERSION);
         assert_eq!(
             transformed.disclosure.affected_segments,
             vec![
-                "read-1".to_string(),
                 "read-2".to_string(),
-                "result".to_string()
+                "result".to_string(),
+                "terminal".to_string(),
             ]
         );
         assert!(!transformed.disclosure.originals_available);
+        assert_eq!(
+            transformed.disclosure.originals_unavailable_reason,
+            Some("originals-not-retained")
+        );
         assert!(
             transformed.disclosure.after_token_estimate
                 < transformed.disclosure.before_token_estimate
+        );
+    }
+
+    #[test]
+    fn read_collapse_requires_same_provenance_and_saves_space() {
+        let make_read = |id: &str, source: &str, content: &str| ContextSegment {
+            id: id.into(),
+            kind: SegmentKind::ReadOutput,
+            content: content.into(),
+            provenance: Some(source.into()),
+            signed_or_opaque: false,
+        };
+        let segments = vec![
+            make_read(
+                "first",
+                "file-a@rev-1",
+                "long unchanged content that saves bytes",
+            ),
+            make_read(
+                "other-source",
+                "file-b@rev-1",
+                "long unchanged content that saves bytes",
+            ),
+            make_read("short-first", "file-c@rev-1", "line"),
+            make_read("short-repeat", "file-c@rev-1", "line"),
+            make_read(
+                "same-source-first",
+                "file-d@rev-1",
+                "long unchanged content that saves bytes",
+            ),
+            make_read(
+                "same-source-repeat",
+                "file-d@rev-1",
+                "long unchanged content that saves bytes",
+            ),
+        ];
+        let transformed = transform_context(&segments, true, 1024);
+        assert_eq!(transformed.segments[1].content, segments[1].content);
+        assert_eq!(transformed.segments[3].content, "line");
+        assert_eq!(transformed.segments[5].content, REPEATED_READ_MARKER);
+    }
+
+    #[test]
+    fn only_terminal_output_normalizes_controls_and_incomplete_escapes_survive() {
+        let segments = vec![
+            ContextSegment {
+                id: "prompt".into(),
+                kind: SegmentKind::Text,
+                content: "keep\rthis".into(),
+                provenance: None,
+                signed_or_opaque: false,
+            },
+            ContextSegment {
+                id: "file".into(),
+                kind: SegmentKind::ReadOutput,
+                content: "file\rdata".into(),
+                provenance: Some("file-cr@rev-1".into()),
+                signed_or_opaque: false,
+            },
+            ContextSegment {
+                id: "tool-data".into(),
+                kind: SegmentKind::ToolResult,
+                content: "tool\rdata".into(),
+                provenance: None,
+                signed_or_opaque: false,
+            },
+            ContextSegment {
+                id: "terminal".into(),
+                kind: SegmentKind::TerminalOutput,
+                content: "visible\u{1b}]unfinished visible tail".into(),
+                provenance: None,
+                signed_or_opaque: false,
+            },
+        ];
+        let transformed = transform_context(&segments, true, 1024);
+        assert_eq!(transformed.segments[0].content, "keep\rthis");
+        assert_eq!(transformed.segments[1].content, "file\rdata");
+        assert_eq!(transformed.segments[2].content, "tool\rdata");
+        assert_eq!(
+            transformed.segments[3].content,
+            "visible\u{1b}]unfinished visible tail"
         );
     }
 
@@ -457,12 +664,14 @@ mod tests {
                 id: "output".into(),
                 kind: SegmentKind::Text,
                 content: "\u{1b}[31mkeep\u{1b}[0m".into(),
+                provenance: None,
                 signed_or_opaque: false,
             },
             ContextSegment {
                 id: "signature".into(),
                 kind: SegmentKind::Opaque,
                 content: "opaque-signature".into(),
+                provenance: None,
                 signed_or_opaque: true,
             },
         ];
@@ -477,6 +686,7 @@ mod tests {
             id: "output".into(),
             kind: SegmentKind::Text,
             content: "\u{1b}[31mkeep\u{1b}[0m".into(),
+            provenance: None,
             signed_or_opaque: false,
         }];
         let transformed = transform_context(&segments, false, 1);

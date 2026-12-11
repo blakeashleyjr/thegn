@@ -1674,6 +1674,18 @@
       "summary": "Refuse devcontainer binds of container-engine sockets and thegn control/state directories outside generic mount approval."
     },
     {
+      "change": "gate-proxy-fidelity-policy",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2293",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "Gate response reuse and context compression on verified scope, provider fidelity, and invalidation-aware derived storage; runtime integration remains outstanding."
+    },
+    {
       "change": "gate-unverified-mediaremote-transport",
       "lifecycle": "active",
       "disposition": "verification-gated",
