@@ -54,7 +54,8 @@ before repository mutation.
 #### Scenario: Update metadata on an older commit with a duplicate subject
 
 - **WHEN** the user edits author metadata for one of two commits with the same subject
-- **THEN** only the selected commit is rewritten, with its message and tree preserved
+- **THEN** the selected commit's author metadata changes while its message and tree are preserved,
+  and later commits are replayed
 - **AND** staged changes remain staged and outside the rewritten commit
 
 #### Scenario: Reject a malformed author timestamp

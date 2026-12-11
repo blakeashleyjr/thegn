@@ -5976,14 +5976,14 @@ fn handle_git_input_submit(
             }
         }
         GitInputKind::AmendAuthorIdentity { sha } => {
-            let identity = (!trimmed.is_empty()).then_some(trimmed.clone());
+            let identity = (!trimmed.is_empty()).then_some(trimmed);
             *ov.input = Some((
                 menu::InputOverlay::new("author date (RFC3339; blank to keep)", ""),
                 GitInputKind::AmendAuthorDate { sha, identity },
             ));
         }
         GitInputKind::AmendAuthorDate { sha, identity } => {
-            let date = (!trimmed.is_empty()).then_some(trimmed.clone());
+            let date = (!trimmed.is_empty()).then_some(trimmed);
             if identity.is_none() && date.is_none() {
                 model.status = "empty input — cancelled".into();
             } else {

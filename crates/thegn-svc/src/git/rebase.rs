@@ -920,7 +920,13 @@ fn parse_author_metadata(
             let has_control = |value: &str| {
                 value.chars().any(|ch| matches!(ch, '\n' | '\r' | '\0'))
             };
-            if name.is_empty() || email.is_empty() || has_control(name) || has_control(email) {
+            if name.is_empty()
+                || email.is_empty()
+                || email.contains('<')
+                || email.contains('>')
+                || has_control(name)
+                || has_control(email)
+            {
                 bail!("author must use a non-empty Name <email> identity");
             }
             (Some(name.to_owned()), Some(email.to_owned()))
@@ -932,6 +938,9 @@ fn parse_author_metadata(
             let parsed = chrono::DateTime::parse_from_rfc3339(date.trim()).map_err(|_| {
                 anyhow!("author date must be RFC3339, for example 2025-04-03T12:30:00Z")
             })?;
+            if parsed.timestamp() < 0 {
+                bail!("author date must not be before the Unix epoch");
+            }
             Some(parsed.format("%s %z").to_string())
         }
         None => None,
@@ -953,43 +962,49 @@ fn amend_author_date_within<T: RebaseOps + ?Sized>(
 ) -> Result<()> {
     let (name, email, normalized_date) = parse_author_metadata(identity, date)?;
     let sha = op::revision(sha)?;
+    refuse_existing_rebase(loc)?;
 
     with_rebase_txn(loc, &["rebase", "-i"], wait, || {
         let selected = run_read(loc, &["rev-parse", "--verify", &format!("{sha}^{{commit}}")])?;
         let head = head_oid(loc)?;
         let is_head = selected.trim() == head;
         let amend = |loc: &GitLoc| -> Result<()> {
-            let mut envs: Vec<(&str, &str)> = Vec::new();
-            if let Some(name) = name.as_deref() {
-                envs.push(("GIT_AUTHOR_NAME", name));
-            }
-            if let Some(email) = email.as_deref() {
-                envs.push(("GIT_AUTHOR_EMAIL", email));
-            }
-            if let Some(date) = normalized_date.as_deref() {
-                envs.push(("GIT_AUTHOR_DATE", date));
-            }
             let mut args = gpg_args(opts.override_gpg).to_vec();
             args.extend([
                 "commit",
                 "--amend",
                 "--only",
                 "--allow-empty",
+                "--allow-empty-message",
                 "--no-verify",
                 "--no-edit",
+                "--cleanup=verbatim",
             ]);
-            run_w(loc, &envs, &args).map(|_| ())
+            let author = match (name.as_deref(), email.as_deref()) {
+                (Some(name), Some(email)) => Some(format!("{name} <{email}>")),
+                _ => None,
+            };
+            if let Some(author) = author.as_deref() {
+                args.push("--author");
+                args.push(author);
+            }
+            if let Some(date) = normalized_date.as_deref() {
+                args.push("--date");
+                args.push(date);
+            }
+            run_w(loc, &[], &args).map(|_| ())
         };
         if is_head {
             return amend(loc);
         }
 
-        let staged = loc
-            .git_command(&["diff", "--cached", "--quiet"])
-            .output()
-            .map(|output| !output.status.success())
-            .unwrap_or(false);
-        if staged {
+        let (status, _, stderr) = run_status(loc, &["diff", "--cached", "--quiet"])?;
+        let staged = match status {
+            0 => false,
+            1 => true,
+            code => bail!("cannot inspect staged changes (git exited {code}): {stderr}"),
+        };
+        let parked_stash = if staged {
             run_w(
                 loc,
                 &[],
@@ -1003,13 +1018,24 @@ fn amend_author_date_within<T: RebaseOps + ?Sized>(
                 ],
             )
             .context("park staged changes for the author update rebase")?;
-        }
+            Some(run_read(loc, &["rev-parse", "--verify", "refs/stash"])
+                .context("identify staged changes parked for the author update")?
+                .trim()
+                .to_owned())
+        } else {
+            None
+        };
         let rewrite = || -> Result<()> {
             let base = base_for(loc, sha)?;
             let todo = todo_for(loc, &base)?;
             let todo = retag(&todo, &[sha], TodoAction::Edit)?;
             match rebase_with_todo(loc, &base, &todo, opts)? {
-                RebaseOutcome::Paused => {}
+                RebaseOutcome::Paused => {
+                    let state = backend.rebase_status(loc)?;
+                    if !matches!(state, RebaseState::Running(ref status) if status.stopped_sha.as_deref().is_some_and(|stopped| stopped == selected.trim())) {
+                        bail!("rebase did not stop at the selected commit");
+                    }
+                }
                 RebaseOutcome::Conflict => {
                     bail!("rebase hit a conflict before the author update stop")
                 }
@@ -1025,14 +1051,85 @@ fn amend_author_date_within<T: RebaseOps + ?Sized>(
             }
         };
         let result = rewrite();
-        if staged {
-            let pop = run_w(loc, &[], &["stash", "pop", "--index", "--quiet"]);
-            if result.is_ok() {
-                pop.context("restore parked staged changes after the author update")?;
+        if let Some(stash_id) = parked_stash.as_deref() {
+            if has_rebase_state(loc).with_context(|| {
+                format!("check sequencer state before restoring staged stash {stash_id}")
+            })? {
+                return match result {
+                    Err(error) => Err(error.context(format!(
+                        "staged changes remain parked in stash {stash_id}; finish or abort the rebase before restoring them"
+                    ))),
+                    Ok(()) => bail!(
+                        "rebase remains paused; staged changes remain parked in stash {stash_id}"
+                    ),
+                };
             }
+            restore_author_update_stash(loc, stash_id)?;
         }
         result
     })
+}
+
+fn has_rebase_state(loc: &GitLoc) -> Result<bool> {
+    for marker in [
+        "rebase-merge/onto",
+        "rebase-merge/head-name",
+        "rebase-merge/git-rebase-todo",
+        "rebase-merge/done",
+        "rebase-merge/stopped-sha",
+    ] {
+        if read_rebase_marker(loc, marker)?.is_some() {
+            return Ok(true);
+        }
+    }
+    for marker in APPLY_BACKEND_MARKERS {
+        if read_rebase_marker(loc, marker)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn refuse_existing_rebase(loc: &GitLoc) -> Result<()> {
+    if has_rebase_state(loc)? {
+        bail!("cannot amend author metadata while a rebase or sequencer is already in progress");
+    }
+    Ok(())
+}
+
+fn restore_author_update_stash(loc: &GitLoc, stash_id: &str) -> Result<()> {
+    run_w(loc, &[], &["stash", "apply", "--index", stash_id]).with_context(|| {
+        format!("restore staged changes from stash {stash_id}; recover it manually if needed")
+    })?;
+    let (code, stdout, stderr) = run_status(loc, &["stash", "list", "--format=%gd%x1f%H"])
+        .with_context(|| format!("locate restored stash {stash_id}"))?;
+    if code != 0 {
+        bail!(
+            "staged changes restored from stash {stash_id}, but its stash entry could not be located: {stderr}"
+        );
+    }
+    let selector = stdout.lines().find_map(|line| {
+        let (selector, oid) = line.split_once('\u{1f}')?;
+        (oid == stash_id).then_some(selector)
+    });
+    if selector.is_some() {
+        let (current_code, current, _) =
+            run_status(loc, &["stash", "list", "--format=%gd%x1f%H"])
+                .with_context(|| format!("verify stash {stash_id} before removing it"))?;
+        if current_code != 0 {
+            bail!("staged changes restored, but stash {stash_id} could not be verified for removal");
+        }
+        let current_selector = current.lines().find_map(|line| {
+            let (selector, oid) = line.split_once('\u{1f}')?;
+            (oid == stash_id).then_some(selector)
+        });
+        if let Some(selector) = current_selector {
+            run_w(loc, &[], &["stash", "drop", selector]).with_context(|| {
+                format!("staged changes were restored, but stash {stash_id} could not be removed")
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn rewrite_live_todo_within(
@@ -1869,14 +1966,30 @@ mod tests {
     fn amend_author_date_targets_exact_sha_and_preserves_staged_changes() {
         let r = repo("author-date");
         r.commit_file("f1.txt", "1\n", "c1");
-        r.commit_file("f2.txt", "2\n", "dup");
+        std::fs::write(r.dir.join("message.txt"), "dup\n\nbody with spaces  \n\n").unwrap();
+        std::fs::write(r.dir.join("f2.txt"), "2\n").unwrap();
+        git_in(&r.dir, &["add", "f2.txt"]);
+        git_in(
+            &r.dir,
+            &[
+                "-c",
+                "commit.cleanup=verbatim",
+                "commit",
+                "-q",
+                "-F",
+                "message.txt",
+            ],
+        );
+        std::fs::remove_file(r.dir.join("message.txt")).unwrap();
         let older_dup = r.head();
         r.commit_file("f3.txt", "3\n", "c3");
         r.commit_file("f4.txt", "4\n", "dup");
-        let old_tree = r.out(&["rev-parse", "HEAD^{tree}"]);
+        let old_tree = r.out(&["show", "-s", "--format=%T", &older_dup]);
+        let old_message = commit_message(&r, &older_dup);
         let older_date = r.out(&["show", "-s", "--format=%aI", &older_dup]);
-        std::fs::write(r.dir.join("staged.txt"), "staged\n").unwrap();
-        git_in(&r.dir, &["add", "staged.txt"]);
+        std::fs::write(r.dir.join("f1.txt"), "staged contents\n").unwrap();
+        git_in(&r.dir, &["add", "f1.txt"]);
+        let staged_patch = r.out_bytes(&["diff", "--cached", "--binary"]);
 
         CliGit
             .amend_author_date(
@@ -1889,8 +2002,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(r.subjects(), ["dup", "c3", "dup", "c1"]);
-        assert_eq!(r.out(&["rev-parse", "HEAD^{tree}"]), old_tree);
-        assert_eq!(r.out(&["status", "--porcelain"]), "A  staged.txt");
+        assert_eq!(r.out(&["diff", "--cached", "--binary"]), staged_patch);
         let dups = r.out(&["log", "--format=%H%x1f%s"]);
         let dup_shas: Vec<&str> = dups
             .lines()
@@ -1911,6 +2023,8 @@ mod tests {
             format!("Updated Author\u{1f}updated@example.test\u{1f}{older_date}")
         );
         assert_ne!(dup_shas[1], older_dup);
+        assert_eq!(r.out(&["show", "-s", "--format=%T", dup_shas[1]]), old_tree);
+        assert_eq!(commit_message(&r, dup_shas[1]), old_message);
 
         CliGit
             .amend_author_date(
@@ -1934,27 +2048,153 @@ mod tests {
             r.out(&["show", "-s", "--format=%aI", older_after_date]),
             "2001-02-03T04:05:06+02:00"
         );
+        assert_eq!(
+            r.out(&["show", "-s", "--format=%an%x1f%ae", older_after_date]),
+            "Updated Author\u{1f}updated@example.test"
+        );
+        assert_eq!(
+            r.out(&["show", "-s", "--format=%T", older_after_date]),
+            old_tree
+        );
+        assert_eq!(commit_message(&r, older_after_date), old_message);
 
         let head_before = r.head();
-        let previous_identity = r.out(&["show", "-s", "--format=%an%x1f%ae", "HEAD"]);
+        let head_tree = r.out(&["show", "-s", "--format=%T", "HEAD"]);
+        let head_message = commit_message(&r, &head_before);
+        let previous_date = r.out(&["show", "-s", "--format=%aI", "HEAD"]);
         CliGit
             .amend_author_date(
                 &r.loc(),
                 &head_before,
+                Some("Head Author <head@example.test>"),
                 None,
-                Some("2020-01-02T03:04:05Z"),
                 &opts(),
             )
             .unwrap();
         assert_eq!(
             r.out(&["show", "-s", "--format=%an%x1f%ae", "HEAD"]),
-            previous_identity
+            "Head Author\u{1f}head@example.test"
         );
         assert_eq!(
             r.out(&["show", "-s", "--format=%aI", "HEAD"]),
-            "2020-01-02T03:04:05+00:00"
+            previous_date
         );
-        assert_eq!(r.out(&["status", "--porcelain"]), "A  staged.txt");
+        assert_eq!(r.out(&["show", "-s", "--format=%T", "HEAD"]), head_tree);
+        assert_eq!(commit_message(&r, "HEAD"), head_message);
+        assert_eq!(r.out(&["diff", "--cached", "--binary"]), staged_patch);
+    }
+
+    fn commit_message(r: &TestRepo, revision: &str) -> Vec<u8> {
+        let commit = r.out_bytes(&["cat-file", "commit", revision]);
+        let separator = commit
+            .windows(2)
+            .position(|window| window == b"\n\n")
+            .expect("commit object has a header/message separator");
+        commit[separator + 2..].to_vec()
+    }
+
+    #[test]
+    fn older_author_metadata_rejects_invalid_input_before_parking_changes() {
+        let r = linear("author-date-invalid-older");
+        let selected = r.sha_of("c2");
+        let head = r.head();
+        std::fs::write(r.dir.join("staged.txt"), "staged\n").unwrap();
+        git_in(&r.dir, &["add", "staged.txt"]);
+        let staged_patch = r.out_bytes(&["diff", "--cached", "--binary"]);
+        let stashes = r.out_bytes(&["stash", "list", "--format=%H"]);
+
+        for (identity, date) in [
+            (Some("Name <first@example.test><second@example.test>"), None),
+            (None, Some("1960-01-02T03:04:05Z")),
+        ] {
+            let error = CliGit
+                .amend_author_date(&r.loc(), &selected, identity, date, &opts())
+                .unwrap_err();
+            assert!(error.to_string().contains("author"), "{error}");
+            assert_eq!(r.head(), head);
+            assert_eq!(
+                r.out_bytes(&["diff", "--cached", "--binary"]),
+                staged_patch
+            );
+            assert_eq!(r.out_bytes(&["stash", "list", "--format=%H"]), stashes);
+        }
+    }
+
+    #[test]
+    fn existing_edit_rebase_is_refused_without_changing_its_state() {
+        let r = linear("author-date-existing-rebase");
+        let selected = r.sha_of("c2");
+        let stop_at = r.head();
+        let base = base_for(&r.loc(), &stop_at).unwrap();
+        let todo = todo_for(&r.loc(), &base).unwrap();
+        let todo = retag(&todo, &[&stop_at], TodoAction::Edit).unwrap();
+        assert_eq!(
+            CliGit.rebase_interactive(&r.loc(), &base, &todo, &opts()).unwrap(),
+            RebaseOutcome::Paused
+        );
+        let head = r.head();
+        let todo_path = r.dir.join(".git/rebase-merge/git-rebase-todo");
+        let live_todo = std::fs::read(&todo_path).unwrap();
+        std::fs::write(r.dir.join("staged.txt"), "staged\n").unwrap();
+        git_in(&r.dir, &["add", "staged.txt"]);
+        let staged_patch = r.out_bytes(&["diff", "--cached", "--binary"]);
+
+        let error = CliGit
+            .amend_author_date(
+                &r.loc(),
+                &selected,
+                Some("Someone Else <someone@example.test>"),
+                None,
+                &opts(),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("already in progress"), "{error}");
+        assert_eq!(r.head(), head);
+        assert_eq!(std::fs::read(todo_path).unwrap(), live_todo);
+        assert_eq!(
+            r.out_bytes(&["diff", "--cached", "--binary"]),
+            staged_patch
+        );
+        CliGit.rebase_abort(&r.loc()).unwrap();
+    }
+
+    #[test]
+    fn parked_author_update_stash_is_restored_by_id_after_stack_moves() {
+        let r = linear("author-date-stash-shift");
+        std::fs::write(r.dir.join("staged.txt"), "staged contents\n").unwrap();
+        git_in(&r.dir, &["add", "staged.txt"]);
+        let staged_patch = r.out_bytes(&["diff", "--cached", "--binary"]);
+        run_w(
+            &r.loc(),
+            &[],
+            &[
+                "stash",
+                "push",
+                "--staged",
+                "--quiet",
+                "-m",
+                "thegn author update",
+            ],
+        )
+        .unwrap();
+        let parked_id = r.out(&["rev-parse", "refs/stash"]);
+        std::fs::write(r.dir.join("unrelated.txt"), "unrelated\n").unwrap();
+        git_in(&r.dir, &["add", "unrelated.txt"]);
+        git_in(&r.dir, &["commit", "-q", "-m", "unrelated stash base"]);
+        std::fs::write(r.dir.join("unrelated.txt"), "new unrelated\n").unwrap();
+        git_in(&r.dir, &["stash", "push", "--quiet", "-m", "unrelated stash"]);
+        let unrelated_id = r.out(&["rev-parse", "refs/stash"]);
+
+        restore_author_update_stash(&r.loc(), &parked_id).unwrap();
+
+        assert_eq!(
+            r.out_bytes(&["diff", "--cached", "--binary"]),
+            staged_patch
+        );
+        let stashes = r.out(&["stash", "list", "--format=%H %s"]);
+        assert!(stashes.contains("unrelated stash"), "{stashes}");
+        assert!(stashes.contains(&unrelated_id), "{stashes}");
+        assert!(!stashes.contains(&parked_id), "{stashes}");
     }
 
     #[test]
