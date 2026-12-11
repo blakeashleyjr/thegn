@@ -7365,6 +7365,7 @@ fn floor_report(cfg: &Config) {
         FloorDecision, containment_summary, decide, floor_in_force, miss_policy_in_force,
     };
     let floor = floor_in_force(&cfg.sandbox, false);
+    let macos = cfg!(target_os = "macos");
     let source = if cfg.sandbox.isolation_floor.is_some() {
         "configured"
     } else {
@@ -7409,16 +7410,10 @@ fn floor_report(cfg: &Config) {
                 )
             }
             FloorDecision::Degrade(m) => {
-                outln!(
-                    "                MISSED (would degrade + warn): {}",
-                    m.message()
-                )
+                outln!("{}", floor_miss_line(&m, false, macos))
             }
             FloorDecision::Fail(m) => {
-                outln!(
-                    "                MISSED (would refuse to launch): {}",
-                    m.refusal()
-                )
+                outln!("{}", floor_miss_line(&m, true, macos))
             }
         }
     }
@@ -7431,6 +7426,26 @@ fn floor_report(cfg: &Config) {
     );
     for line in crate::sandbox_admission::route_lines() {
         outln!("{line}");
+    }
+}
+
+/// Render the doctor row for a floor miss using the platform of this doctor
+/// process, which may differ from the class reported for a remote launch.
+fn floor_miss_line(
+    miss: &thegn_core::sandbox_floor::FloorMiss,
+    refusal: bool,
+    macos: bool,
+) -> String {
+    if refusal {
+        format!(
+            "                MISSED (would refuse to launch): {}",
+            miss.refusal_for(macos)
+        )
+    } else {
+        format!(
+            "                MISSED (would degrade + warn): {}",
+            miss.message_for(macos)
+        )
     }
 }
 
@@ -10743,6 +10758,29 @@ args = ["--verbose"]
         );
         let provider_lines = isolation_lines(&provider);
         assert!(provider_lines[2].contains("provider-managed (unverified)"));
+    }
+
+    #[test]
+    fn doctor_shared_kernel_floor_miss_names_a_macos_remedy() {
+        let cfg = Config::default();
+        let thegn_core::sandbox_floor::FloorDecision::Fail(miss) =
+            thegn_core::sandbox_floor::decide(
+                thegn_core::sandbox_floor::floor_in_force(&cfg.sandbox, false),
+                thegn_core::sandbox_floor::miss_policy_in_force(&cfg.sandbox),
+                IsolationClass::HostProcess,
+                IsolationClass::HostProcess,
+            )
+        else {
+            panic!("expected a fail-closed sandbox-floor miss");
+        };
+
+        let row = floor_miss_line(&miss, true, true);
+        assert!(row.contains("MISSED (would refuse to launch)"), "{row}");
+        assert!(row.contains("Apple `container`"), "{row}");
+        assert!(row.contains("brew install container"), "{row}");
+        assert!(row.contains("podman machine start"), "{row}");
+        assert!(row.contains("Docker Desktop"), "{row}");
+        assert!(!row.contains("bwrap"), "{row}");
     }
 
     #[test]

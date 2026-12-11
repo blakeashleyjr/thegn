@@ -95,21 +95,31 @@ impl FloorMiss {
     /// A one-line, actionable message: the floor, what was actually available,
     /// and how to satisfy it.
     pub fn message(&self) -> String {
+        self.message_for(cfg!(target_os = "macos"))
+    }
+
+    /// `message` with explicit platform selection for deterministic advice tests.
+    pub fn message_for(&self, macos: bool) -> String {
         format!(
             "isolation floor `{}` not met — this launch is `{}` (best available here: `{}`); {}",
             self.floor.as_str(),
             self.actual.as_str(),
             self.best_available.as_str(),
-            self.floor.remedy(),
+            self.floor.remedy_for(macos),
         )
     }
 
     /// An actionable refusal that names the supported floor opt-outs.
     /// `message()` remains the concise warning used by degrade paths.
     pub fn refusal(&self) -> String {
+        self.refusal_for(cfg!(target_os = "macos"))
+    }
+
+    /// `refusal` with explicit platform selection for deterministic advice tests.
+    pub fn refusal_for(&self, macos: bool) -> String {
         format!(
             "{}; to launch on the host set [sandbox] isolation_floor = \"off\"; with no explicit floor, enabled = false, backend = \"none\", or \"run on host\" also opts out; for an explicit floor, on_floor_miss = \"degrade\" permits a warned launch",
-            self.message()
+            self.message_for(macos)
         )
     }
 }
