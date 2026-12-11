@@ -1088,6 +1088,8 @@ pub enum GitMsg {
     StashPush,
     /// Stash only the staged changes (`git stash push --staged`).
     StashStaged,
+    /// Stash staged and unstaged changes while leaving staged changes applied.
+    StashKeepIndex,
     /// Stash only the unstaged + untracked changes; the index survives.
     StashUnstaged,
     StashApply,
@@ -1147,6 +1149,7 @@ pub fn context_keys(view: GitView) -> Vec<CtxKey> {
             // After `Z` so the help bar's visible prefix is unchanged.
             k("S", "stash staged", GitMsg::StashStaged),
             k("U", "stash unstaged", GitMsg::StashUnstaged),
+            k("K", "stash keep-index", GitMsg::StashKeepIndex),
             k("?", "keys", GitMsg::Cheatsheet),
         ],
         GitView::Branches => vec![
@@ -1811,6 +1814,7 @@ pub(crate) fn stash_preflight(
     use crate::panel::Stage;
     match mode {
         StashMode::All => None,
+        StashMode::KeepIndex => None,
         StashMode::Staged => changes
             .iter()
             .all(|c| c.stage == Stage::Untracked)
@@ -1829,6 +1833,7 @@ pub(crate) fn stash_prompt(mode: crate::gitmut::StashMode) -> &'static str {
     match mode {
         StashMode::All => "stash message",
         StashMode::Staged => "stash staged changes: message",
+        StashMode::KeepIndex => "stash with index kept: message",
         StashMode::Unstaged => "stash unstaged changes: message",
     }
 }
@@ -1863,6 +1868,7 @@ impl GitMsg {
             GitMsg::CreateWorktree => "worktree",
             GitMsg::StashPush => "stash",
             GitMsg::StashStaged => "stash staged",
+            GitMsg::StashKeepIndex => "stash keep-index",
             GitMsg::StashUnstaged => "stash unstaged",
             GitMsg::StashApply => "apply stash",
             GitMsg::StashPop => "pop stash",
@@ -3588,17 +3594,24 @@ mod tests {
     fn files_keys_offer_partial_stashes_after_redo() {
         let keys = context_keys(GitView::Files);
         let pos = |chord: &str| keys.iter().position(|c| c.chord == chord);
-        let (z, s, u, q) = (pos("Z"), pos("S"), pos("U"), pos("?"));
-        assert!(z.is_some() && s.is_some() && u.is_some() && q.is_some());
+        let (z, s, u, keep_index, q) =
+            (pos("Z"), pos("S"), pos("U"), pos("K"), pos("?"));
+        assert!(z.is_some() && s.is_some() && u.is_some() && keep_index.is_some() && q.is_some());
         assert_eq!(s, z.map(|z| z + 1), "S sits right after Z");
         assert_eq!(u, s.map(|s| s + 1), "U follows S");
-        assert_eq!(q, u.map(|u| u + 1), "? stays last");
+        assert_eq!(keep_index, u.map(|u| u + 1), "K follows U");
+        assert_eq!(q, keep_index.map(|keep_index| keep_index + 1), "? stays last");
         let s = &keys[s.unwrap_or_default()];
         assert_eq!((s.label, &s.msg), ("stash staged", &GitMsg::StashStaged));
         let u = &keys[u.unwrap_or_default()];
         assert_eq!(
             (u.label, &u.msg),
             ("stash unstaged", &GitMsg::StashUnstaged)
+        );
+        let keep_index = &keys[keep_index.unwrap_or_default()];
+        assert_eq!(
+            (keep_index.label, &keep_index.msg),
+            ("stash keep-index", &GitMsg::StashKeepIndex)
         );
         // The visible hint prefix keeps its leading keys.
         let chords: Vec<&str> = keys.iter().map(|c| c.chord).collect();
@@ -3608,6 +3621,7 @@ mod tests {
     #[test]
     fn partial_stash_labels() {
         assert_eq!(GitMsg::StashStaged.dwim_label(), "stash staged");
+        assert_eq!(GitMsg::StashKeepIndex.dwim_label(), "stash keep-index");
         assert_eq!(GitMsg::StashUnstaged.dwim_label(), "stash unstaged");
     }
 
@@ -3641,6 +3655,7 @@ mod tests {
                 Some("no unstaged changes to stash"),
             ),
             (StashMode::All, &[], None),
+            (StashMode::KeepIndex, &[], None),
         ];
         for (mode, changes, want) in cases {
             assert_eq!(stash_preflight(*mode, changes), *want, "{mode:?}");
@@ -3652,6 +3667,7 @@ mod tests {
         use crate::gitmut::StashMode;
         assert_eq!(stash_prompt(StashMode::All), "stash message");
         assert!(stash_prompt(StashMode::Staged).starts_with("stash staged changes"));
+        assert!(stash_prompt(StashMode::KeepIndex).starts_with("stash with index kept"));
         assert!(stash_prompt(StashMode::Unstaged).starts_with("stash unstaged changes"));
     }
 }

@@ -42,6 +42,9 @@ pub enum StashMode {
     /// Only the index (`git stash push --staged`, git >= 2.35; svc probes
     /// the version and refuses older gits with a clear error).
     Staged,
+    /// Staged and unstaged changes, while staged changes remain applied
+    /// (`git stash push --keep-index`).
+    KeepIndex,
     /// Only the unstaged and untracked changes; the index survives (svc's
     /// temp-commit sequence under the mutation lock).
     Unstaged,
@@ -53,6 +56,7 @@ impl StashMode {
         match self {
             StashMode::All => "stashing",
             StashMode::Staged => "stashing staged",
+            StashMode::KeepIndex => "stashing with index kept",
             StashMode::Unstaged => "stashing unstaged",
         }
     }
@@ -797,6 +801,7 @@ fn execute_at_with_db(
         GitOp::StashPush { message, mode } => done(match mode {
             StashMode::All => g.stash_push(loc, &message, true),
             StashMode::Staged => g.stash_staged(loc, &message),
+            StashMode::KeepIndex => g.stash_keep_index(loc, &message),
             StashMode::Unstaged => g.stash_unstaged(loc, &message),
         }),
         GitOp::StashApply { sha } => done(g.stash_apply(loc, &sha)),
@@ -1528,6 +1533,7 @@ mod tests {
         };
         assert_eq!(label(StashMode::All), "stashing");
         assert_eq!(label(StashMode::Staged), "stashing staged");
+        assert_eq!(label(StashMode::KeepIndex), "stashing with index kept");
         assert_eq!(label(StashMode::Unstaged), "stashing unstaged");
         assert_eq!(StashMode::default(), StashMode::All);
     }
@@ -1589,6 +1595,40 @@ mod tests {
     }
 
     #[test]
+    fn stash_push_keep_index_mode_captures_both_and_keeps_staged_changes() {
+        let dir = stash_fixture("stash-keep-index");
+        let loc = GitLoc::Local(dir.clone());
+        let op = GitOp::StashPush {
+            message: "wip".into(),
+            mode: StashMode::KeepIndex,
+        };
+        match execute(op, &loc, false) {
+            GitOpResult::Ok(_) => {
+                assert_eq!(
+                    git_out(&dir, &["diff", "--cached", "--name-only"]),
+                    "a.txt"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+                    "staged\n"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(dir.join("f.txt")).unwrap(),
+                    "one\n",
+                    "the unstaged change is removed from the worktree"
+                );
+                let patch = git_out(&dir, &["stash", "show", "-p", "stash@{0}"]);
+                assert!(patch.contains("a.txt"), "{patch}");
+                assert!(patch.contains("f.txt"), "{patch}");
+                assert!(patch.contains("+staged"), "{patch}");
+                assert!(patch.contains("+unstaged"), "{patch}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
     fn stash_push_all_mode_takes_everything() {
         let dir = stash_fixture("stash-all");
         let loc = GitLoc::Local(dir.clone());
@@ -1628,7 +1668,12 @@ mod tests {
             }
             .touches_remote()
         );
-        for mode in [StashMode::All, StashMode::Staged, StashMode::Unstaged] {
+        for mode in [
+            StashMode::All,
+            StashMode::Staged,
+            StashMode::KeepIndex,
+            StashMode::Unstaged,
+        ] {
             let op = GitOp::StashPush {
                 message: String::new(),
                 mode,
