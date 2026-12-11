@@ -112,6 +112,7 @@ class WorkflowPolicyTests(unittest.TestCase):
             with self.subTest(job=job_name):
                 self.assertLess(identity_index, key_index)
                 self.assertEqual("read", job.get("permissions", {}).get("actions"))
+                self.assertEqual("write", job.get("permissions", {}).get("contents"))
                 self.assertIn(".github/scripts/verify-release-publication-identity.sh", step_script)
                 for required in (
                     "actions/runs/$run_id",
@@ -843,6 +844,10 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.assertIn("--force-with-lease=", script)
                 self.assertIn("ls-remote", script)
                 self.assertIn("GITHUB_OUTPUT", script)
+                self.assertIn("publication-ledger-intent", script)
+                self.assertIn("publication-ledger-ready", script)
+                self.assertIn("publication-ledger-outcome", script)
+                self.assertIn("--force-with-lease=", script)
                 self.assertNotRegex(script, r"(?m)^\s*git .*push origin HEAD\s*$")
                 self.assertIn('[ -z "$BRANCH" ]', summary_script)
                 self.assertIn(

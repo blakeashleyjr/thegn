@@ -20,7 +20,23 @@ Compared with `origin/main` at `86ead72ccd74ae50124a2a7a691bc1df3b2befed`,
 `.github/workflows/release.yml` and `packaging/release.py` already contain
 digest-checked no-replacement uploads, generation binding, exact manifest
 verification, and a per-run cross-target saga artifact. The prior handoff's
-remaining retirement requirement was absent. Saga reconciliation is still not
-implemented: the ledger exposes partial/unknown outcomes but does not query
-remote tips and deterministically roll forward or persist a cross-run recovery
-record. Existing receipt artifacts are retained for 90 days.
+remaining retirement requirement was absent. The per-run artifact does not
+query remote tips or deterministically roll forward after a partial publish;
+the durable ledger added below preserves intents and observed outcomes for
+cross-run recovery. Receipt artifacts are still retained for 90 days.
+
+## Durable external publication ledger
+
+The two publication brokers CAS-update a dedicated repository branch under
+`refs/heads/release-publication-ledger/`, keyed by a hash of the release tag.
+The JSON record pins one manifest generation and immutable Homebrew/AUR
+old-tip and candidate-tip intents. Each broker waits until both target intents
+are present before pushing. Outcome writes use the same CAS branch and record
+the observed tip; a new workflow can read the ref without downloading a prior
+run's artifacts. Configure a repository ruleset for
+`release-publication-ledger/*` that restricts updates to the workflow's
+GitHub Actions identity. Both publisher jobs need `contents: write` for this
+ledger ref; their deploy keys remain target-scoped.
+
+The workflow source cannot create or verify repository rulesets. Without that
+ruleset, the ref is not protected against other repository writers.

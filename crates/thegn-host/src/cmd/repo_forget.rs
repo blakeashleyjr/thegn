@@ -403,17 +403,16 @@ fn resolve_registered(rows: &[WorkspaceRow], arg: &str) -> Result<String> {
         }
     }
     if given.is_absolute() && given.is_dir() {
-        let resolved_given = std::fs::canonicalize(&given).ok();
-        let containing = rows
-            .iter()
-            .filter(|row| {
-                let Some(candidate) = resolved_given.as_ref() else {
-                    return false;
-                };
-                std::fs::canonicalize(&row.repo_path)
-                    .is_ok_and(|root| candidate.starts_with(root))
-            })
-            .max_by_key(|row| row.repo_path.len());
+        let containing = match std::fs::canonicalize(&given) {
+            Ok(candidate) => rows
+                .iter()
+                .filter(|row| {
+                    std::fs::canonicalize(&row.repo_path)
+                        .is_ok_and(|root| candidate.starts_with(root))
+                })
+                .max_by_key(|row| row.repo_path.len()),
+            Err(_) => None,
+        };
         if let Some(row) = containing {
             return Ok(row.repo_path.clone());
         }

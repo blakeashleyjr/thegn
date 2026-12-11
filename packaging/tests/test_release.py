@@ -8,9 +8,11 @@ import io
 import json
 import os
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import tomllib
 import unittest
 import zipfile
@@ -2110,6 +2112,104 @@ class PublicationSagaTests(unittest.TestCase):
         )
         self.assertEqual("inconsistent", ledger["state"])
         self.assertTrue(ledger["reconcile_required"])
+
+
+class PublicationLedgerTests(unittest.TestCase):
+    TAG = "v1.2.3"
+    MANIFEST_SHA = "b" * 64
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.remote = Path(self.temporary.name) / "ledger.git"
+        subprocess.run(["git", "init", "--bare", str(self.remote)], check=True, capture_output=True)
+        self.identity = {
+            "tag": self.TAG,
+            "tag_object": "c" * 40,
+            "source_commit": "d" * 40,
+            "workflow_sha": "e" * 40,
+            "release_run_id": "12345",
+            "release_run_attempt": 1,
+            "repository": "owner/thegn",
+        }
+
+    def intent(self, target: str) -> dict[str, object]:
+        return release.publication_ledger_intent(
+            str(self.remote),
+            tag=self.TAG,
+            manifest_sha256=self.MANIFEST_SHA,
+            identity=self.identity,
+            target=target,
+            old_oid="a" * 40,
+            candidate_oid=("1" if target == "homebrew" else "2") * 40,
+        )
+
+    def test_concurrent_target_intents_are_both_retained(self) -> None:
+        barrier = threading.Barrier(2)
+        failures: list[BaseException] = []
+
+        def write_intent(target: str) -> None:
+            try:
+                barrier.wait()
+                self.intent(target)
+            except BaseException as error:
+                failures.append(error)
+
+        writers = [threading.Thread(target=write_intent, args=(target,)) for target in ("homebrew", "aur")]
+        for writer in writers:
+            writer.start()
+        for writer in writers:
+            writer.join()
+        self.assertEqual([], failures)
+        ledger = release.read_publication_ledger(str(self.remote), tag=self.TAG)
+        self.assertEqual("1" * 40, ledger["targets"]["homebrew"]["candidate_oid"])
+        self.assertEqual("2" * 40, ledger["targets"]["aur"]["candidate_oid"])
+
+    def test_intent_survives_crash_before_first_external_push(self) -> None:
+        self.intent("homebrew")
+        ledger = release.read_publication_ledger(str(self.remote), tag=self.TAG)
+        target = ledger["targets"]["homebrew"]
+        self.assertEqual("1" * 40, target["candidate_oid"])
+        self.assertIsNone(target["outcome"])
+        self.assertIsNone(ledger["targets"]["aur"])
+
+    def test_conflicting_manifest_or_intent_cannot_replace_approved_state(self) -> None:
+        self.intent("homebrew")
+        with self.assertRaisesRegex(release.ReleaseError, "different verified manifest"):
+            release.publication_ledger_intent(
+                str(self.remote),
+                tag=self.TAG,
+                manifest_sha256="f" * 64,
+                identity={**self.identity, "source_commit": "9" * 40},
+                target="aur",
+                old_oid="a" * 40,
+                candidate_oid="2" * 40,
+            )
+        with self.assertRaisesRegex(release.ReleaseError, "already fixed"):
+            release.publication_ledger_intent(
+                str(self.remote),
+                tag=self.TAG,
+                manifest_sha256=self.MANIFEST_SHA,
+                identity=self.identity,
+                target="homebrew",
+                old_oid="a" * 40,
+                candidate_oid="9" * 40,
+            )
+
+    def test_fresh_workflow_reads_durable_outcomes_from_remote_ref(self) -> None:
+        for target in ("homebrew", "aur"):
+            self.intent(target)
+        release.publication_ledger_outcome(
+            str(self.remote),
+            tag=self.TAG,
+            manifest_sha256=self.MANIFEST_SHA,
+            target="homebrew",
+            outcome="committed",
+            observed_oid="1" * 40,
+        )
+        ledger = release.read_publication_ledger(str(self.remote), tag=self.TAG)
+        self.assertEqual("committed", ledger["targets"]["homebrew"]["outcome"])
+        self.assertIsNone(ledger["targets"]["aur"]["outcome"])
 
 
 class ReleaseAssetSizePrecheckTests(unittest.TestCase):

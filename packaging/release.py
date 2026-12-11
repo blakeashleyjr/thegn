@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -44,6 +45,8 @@ FORBIDDEN_OUTPUT = ("REPLACE_WITH_", "thegn-dev", ".SRCINFO")
 WINDOWS_ERROR = "Windows release lane is not enabled"
 MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
 MAX_TRUSTED_DIGESTS_BYTES = 64 * 1024
+PUBLICATION_LEDGER_REF_PREFIX = "refs/heads/release-publication-ledger/"
+PUBLICATION_LEDGER_TARGETS = ("homebrew", "aur")
 # Bound all assets selected by one release download. The current three enabled
 # target archives total about 150 MiB in v0.1.0-alpha.103; twice the existing
 # per-archive ceiling leaves headroom for package growth while bounding a full
@@ -2335,6 +2338,289 @@ def write_publication_saga_ledger(
         raise ReleaseError(f"cannot write publication saga ledger: {error}") from error
 
 
+def _publication_ledger_ref(tag: str) -> str:
+    if RELEASE_TAG_RE.fullmatch(tag) is None:
+        raise ReleaseError(f"invalid release tag {tag!r}")
+    return PUBLICATION_LEDGER_REF_PREFIX + hashlib.sha256(tag.encode("utf-8")).hexdigest()
+
+
+def _ledger_git(remote: str, *arguments: str, cwd: Path) -> str:
+    try:
+        result = subprocess.run(
+            ["git", *arguments],
+            cwd=cwd,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        detail = (
+            error.stderr.strip()
+            if isinstance(error, subprocess.CalledProcessError)
+            else str(error)
+        )
+        raise ReleaseError(f"publication ledger git operation failed: {detail}") from error
+    return result.stdout.strip()
+
+
+def _publication_ledger_load(path: Path, *, tag: str) -> dict[str, Any]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
+        raise ReleaseError(f"cannot read publication ledger: {error}") from error
+    if not isinstance(value, dict) or value.get("schema_version") != 1 or value.get("tag") != tag:
+        raise ReleaseError("publication ledger has an invalid schema or release tag")
+    if not isinstance(value.get("targets"), dict) or set(value["targets"]) != set(
+        PUBLICATION_LEDGER_TARGETS
+    ):
+        raise ReleaseError("publication ledger does not contain exactly both publication targets")
+    generation = value.get("generation")
+    identity = value.get("identity")
+    if generation is not None and (
+        not isinstance(generation, str) or SHA256_RE.fullmatch(generation) is None
+    ):
+        raise ReleaseError("publication ledger has an invalid generation")
+    if (generation is None) != (identity is None):
+        raise ReleaseError("publication ledger generation and identity must be present together")
+    if identity is not None and (
+        not isinstance(identity, dict)
+        or set(identity)
+        != {
+            "tag",
+            "tag_object",
+            "source_commit",
+            "workflow_sha",
+            "release_run_id",
+            "release_run_attempt",
+            "repository",
+        }
+        or identity.get("tag") != tag
+    ):
+        raise ReleaseError("publication ledger has an invalid release identity")
+    for target, intent in value["targets"].items():
+        if intent is None:
+            continue
+        if generation is None:
+            raise ReleaseError("publication ledger target intent has no generation")
+        if not isinstance(intent, dict) or set(intent) != {
+            "old_oid", "candidate_oid", "outcome", "observed_oid"
+        }:
+            raise ReleaseError(f"publication ledger has an invalid {target} intent")
+        if not isinstance(intent["candidate_oid"], str) or re.fullmatch(
+            r"[0-9a-f]{40}|[0-9a-f]{64}", intent["candidate_oid"]
+        ) is None:
+            raise ReleaseError(f"publication ledger has an invalid {target} candidate tip")
+        if intent["old_oid"] is not None and (
+            not isinstance(intent["old_oid"], str)
+            or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", intent["old_oid"]) is None
+        ):
+            raise ReleaseError(f"publication ledger has an invalid {target} old tip")
+        if intent["outcome"] not in {None, "committed", "unchanged", "conflict", "unknown"}:
+            raise ReleaseError(f"publication ledger has an invalid {target} outcome")
+        observed = intent["observed_oid"]
+        if observed is not None and observed != "unknown" and (
+            not isinstance(observed, str)
+            or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", observed) is None
+        ):
+            raise ReleaseError(f"publication ledger has an invalid {target} observed tip")
+    return value
+
+
+def _publication_ledger_cas(
+    remote: str,
+    *,
+    tag: str,
+    update: Any,
+) -> dict[str, Any]:
+    ref = _publication_ledger_ref(tag)
+    for _attempt in range(20):
+        with tempfile.TemporaryDirectory(prefix="thegn-publication-ledger-") as temporary:
+            repository = Path(temporary)
+            _ledger_git(remote, "init", "--quiet", cwd=repository)
+            _ledger_git(remote, "remote", "add", "origin", remote, cwd=repository)
+            listed = _ledger_git(remote, "ls-remote", "origin", ref, cwd=repository)
+            old_oid = listed.split()[0] if listed else ""
+            if old_oid:
+                _ledger_git(remote, "fetch", "--quiet", "origin", ref, cwd=repository)
+                _ledger_git(
+                    remote, "checkout", "--quiet", "-B", "ledger", "FETCH_HEAD", cwd=repository
+                )
+                ledger = _publication_ledger_load(repository / "ledger.json", tag=tag)
+            else:
+                _ledger_git(remote, "checkout", "--quiet", "--orphan", "ledger", cwd=repository)
+                ledger = {
+                    "schema_version": 1,
+                    "tag": tag,
+                    "generation": None,
+                    "identity": None,
+                    "targets": {target: None for target in PUBLICATION_LEDGER_TARGETS},
+                }
+            changed = update(ledger)
+            if not changed:
+                return ledger
+            (repository / "ledger.json").write_text(
+                json.dumps(ledger, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            _ledger_git(remote, "add", "ledger.json", cwd=repository)
+            _ledger_git(
+                remote,
+                "-c",
+                "user.name=thegn release ledger",
+                "-c",
+                "user.email=actions@users.noreply.github.com",
+                "commit",
+                "--quiet",
+                "-m",
+                f"Record publication state for {tag}",
+                cwd=repository,
+            )
+            try:
+                _ledger_git(
+                    remote,
+                    "push",
+                    "--quiet",
+                    f"--force-with-lease={ref}:{old_oid}",
+                    "origin",
+                    f"HEAD:{ref}",
+                    cwd=repository,
+                )
+                return ledger
+            except ReleaseError as error:
+                if "stale info" not in str(error) and "failed to update ref" not in str(error):
+                    raise
+    raise ReleaseError("publication ledger compare-and-swap did not converge after 20 attempts")
+
+
+def publication_ledger_intent(
+    remote: str,
+    *,
+    tag: str,
+    manifest_sha256: str,
+    identity: Mapping[str, Any],
+    target: str,
+    old_oid: str,
+    candidate_oid: str,
+) -> dict[str, Any]:
+    if SHA256_RE.fullmatch(manifest_sha256) is None:
+        raise ReleaseError("invalid publication ledger manifest SHA-256")
+    if target not in PUBLICATION_LEDGER_TARGETS:
+        raise ReleaseError(f"invalid publication ledger target: {target!r}")
+    oid_pattern = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+    if old_oid and oid_pattern.fullmatch(old_oid) is None:
+        raise ReleaseError("invalid publication ledger old target tip")
+    if oid_pattern.fullmatch(candidate_oid) is None:
+        raise ReleaseError("invalid publication ledger candidate target tip")
+    required_identity = {
+        "tag",
+        "tag_object",
+        "source_commit",
+        "workflow_sha",
+        "release_run_id",
+        "release_run_attempt",
+        "repository",
+    }
+    if set(identity) != required_identity or identity.get("tag") != tag:
+        raise ReleaseError("publication ledger identity has an invalid shape")
+    oid_pattern = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+    for field in ("tag_object", "source_commit", "workflow_sha"):
+        if not isinstance(identity[field], str) or oid_pattern.fullmatch(identity[field]) is None:
+            raise ReleaseError(f"publication ledger identity has an invalid {field}")
+    if re.fullmatch(r"[0-9]{1,20}", identity["release_run_id"]) is None:
+        raise ReleaseError("publication ledger identity has an invalid release run id")
+    attempt = identity["release_run_attempt"]
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
+        raise ReleaseError("publication ledger identity has an invalid release run attempt")
+    if not isinstance(identity["repository"], str) or re.fullmatch(
+        r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", identity["repository"]
+    ) is None:
+        raise ReleaseError("publication ledger identity has an invalid repository")
+    generation = manifest_sha256
+    intent = {
+        "old_oid": old_oid or None,
+        "candidate_oid": candidate_oid,
+        "outcome": None,
+        "observed_oid": None,
+    }
+
+    def update(ledger: dict[str, Any]) -> bool:
+        if ledger["generation"] is not None and (
+            ledger["generation"] != generation or ledger["identity"] != dict(identity)
+        ):
+            raise ReleaseError(
+                "a different verified manifest identity is already approved for this tag"
+            )
+        current = ledger["targets"][target]
+        if current is not None:
+            if any(current.get(field) != intent[field] for field in ("old_oid", "candidate_oid")):
+                raise ReleaseError(
+                    f"publication intent for {target} is already fixed and cannot be replaced"
+                )
+            return False
+        ledger["generation"] = generation
+        ledger["identity"] = dict(identity)
+        if current is None:
+            ledger["targets"][target] = intent
+            return True
+        return False
+
+    return _publication_ledger_cas(remote, tag=tag, update=update)
+
+
+def publication_ledger_outcome(
+    remote: str,
+    *,
+    tag: str,
+    manifest_sha256: str,
+    target: str,
+    outcome: str,
+    observed_oid: str,
+) -> dict[str, Any]:
+    if SHA256_RE.fullmatch(manifest_sha256) is None:
+        raise ReleaseError("invalid publication ledger manifest SHA-256")
+    if target not in PUBLICATION_LEDGER_TARGETS or outcome not in {
+        "committed", "unchanged", "conflict", "unknown"
+    }:
+        raise ReleaseError("invalid publication ledger outcome")
+    if observed_oid != "unknown" and observed_oid and re.fullmatch(
+        r"[0-9a-f]{40}|[0-9a-f]{64}", observed_oid
+    ) is None:
+        raise ReleaseError("invalid publication ledger observed target tip")
+
+    def update(ledger: dict[str, Any]) -> bool:
+        if ledger["generation"] != manifest_sha256:
+            raise ReleaseError("publication outcome does not match the approved manifest generation")
+        current = ledger["targets"][target]
+        if not isinstance(current, dict):
+            raise ReleaseError(f"publication intent for {target} has not been approved")
+        if current["outcome"] is not None:
+            if current["outcome"] == outcome and current["observed_oid"] == observed_oid:
+                return False
+            raise ReleaseError(f"publication outcome for {target} is already recorded")
+        expected = current["candidate_oid"] if outcome == "committed" else current["old_oid"]
+        if outcome in {"committed", "unchanged"} and expected != observed_oid:
+            raise ReleaseError("observed publication tip does not match its approved intent")
+        current["outcome"] = outcome
+        current["observed_oid"] = observed_oid or None
+        return True
+
+    return _publication_ledger_cas(remote, tag=tag, update=update)
+
+
+def read_publication_ledger(remote: str, *, tag: str) -> dict[str, Any]:
+    ref = _publication_ledger_ref(tag)
+    with tempfile.TemporaryDirectory(prefix="thegn-publication-ledger-read-") as temporary:
+        repository = Path(temporary)
+        _ledger_git(remote, "init", "--quiet", cwd=repository)
+        _ledger_git(remote, "remote", "add", "origin", remote, cwd=repository)
+        listed = _ledger_git(remote, "ls-remote", "origin", ref, cwd=repository)
+        if not listed:
+            raise ReleaseError(f"publication ledger does not exist for {tag}")
+        _ledger_git(remote, "fetch", "--quiet", "origin", ref, cwd=repository)
+        _ledger_git(remote, "checkout", "--quiet", "-B", "ledger", "FETCH_HEAD", cwd=repository)
+        return _publication_ledger_load(repository / "ledger.json", tag=tag)
+
+
 def check_release_asset_sizes(document: Any, patterns: Sequence[str]) -> list[str]:
     if not isinstance(document, dict) or not isinstance(document.get("assets"), list):
         raise ReleaseError("malformed release asset listing: expected an assets list")
@@ -2641,6 +2927,50 @@ def _run(args: argparse.Namespace) -> None:
         )
         print(f"{args.tag}: publication saga state {ledger['state']}")
         return
+    if args.command == "publication-ledger-intent":
+        identity = {
+            "tag": args.tag,
+            "tag_object": args.tag_object,
+            "source_commit": args.source_commit,
+            "workflow_sha": args.workflow_sha,
+            "release_run_id": args.release_run_id,
+            "release_run_attempt": args.release_run_attempt,
+            "repository": args.repository,
+        }
+        ledger = publication_ledger_intent(
+            args.remote,
+            tag=args.tag,
+            manifest_sha256=args.manifest_sha256,
+            identity=identity,
+            target=args.target,
+            old_oid=args.old_oid,
+            candidate_oid=args.candidate_oid,
+        )
+        print(json.dumps(ledger, sort_keys=True))
+        return
+    if args.command == "publication-ledger-outcome":
+        ledger = publication_ledger_outcome(
+            args.remote,
+            tag=args.tag,
+            manifest_sha256=args.manifest_sha256,
+            target=args.target,
+            outcome=args.outcome,
+            observed_oid=args.observed_oid,
+        )
+        print(json.dumps(ledger, sort_keys=True))
+        return
+    if args.command == "publication-ledger-read":
+        ledger = read_publication_ledger(args.remote, tag=args.tag)
+        print(json.dumps(ledger, sort_keys=True))
+        return
+    if args.command == "publication-ledger-ready":
+        ledger = read_publication_ledger(args.remote, tag=args.tag)
+        ready = ledger["generation"] == args.manifest_sha256 and all(
+            isinstance(ledger["targets"][target], dict)
+            for target in PUBLICATION_LEDGER_TARGETS
+        )
+        print("true" if ready else "false")
+        return
     if args.command == "check-asset-sizes":
         selected = check_release_asset_sizes(
             load_release_asset_listing(args.assets_json), args.pattern or []
@@ -2896,6 +3226,40 @@ def build_parser() -> argparse.ArgumentParser:
         publication_saga_parser.add_argument(f"--{target}-receipt", required=True, type=Path)
     publication_saga_parser.add_argument("--output", required=True, type=Path)
     publication_saga_parser.add_argument("--summary", required=True, type=Path)
+    ledger_intent_parser = subparsers.add_parser(
+        "publication-ledger-intent",
+        help="CAS an immutable target intent into the protected ledger ref",
+    )
+    ledger_intent_parser.add_argument("--remote", required=True)
+    ledger_intent_parser.add_argument("--tag", required=True)
+    ledger_intent_parser.add_argument("--manifest-sha256", required=True)
+    ledger_intent_parser.add_argument("--tag-object", required=True)
+    ledger_intent_parser.add_argument("--source-commit", required=True)
+    ledger_intent_parser.add_argument("--workflow-sha", required=True)
+    ledger_intent_parser.add_argument("--release-run-id", required=True)
+    ledger_intent_parser.add_argument("--release-run-attempt", required=True, type=int)
+    ledger_intent_parser.add_argument("--repository", required=True)
+    ledger_intent_parser.add_argument(
+        "--target", required=True, choices=PUBLICATION_LEDGER_TARGETS
+    )
+    ledger_intent_parser.add_argument("--old-oid", default="")
+    ledger_intent_parser.add_argument("--candidate-oid", required=True)
+    for command_name in ("publication-ledger-outcome", "publication-ledger-ready"):
+        ledger_command = subparsers.add_parser(command_name)
+        ledger_command.add_argument("--remote", required=True)
+        ledger_command.add_argument("--tag", required=True)
+        ledger_command.add_argument("--manifest-sha256", required=True)
+        if command_name == "publication-ledger-outcome":
+            ledger_command.add_argument(
+                "--target", required=True, choices=PUBLICATION_LEDGER_TARGETS
+            )
+            ledger_command.add_argument(
+                "--outcome", required=True, choices=("committed", "unchanged", "conflict", "unknown")
+            )
+            ledger_command.add_argument("--observed-oid", required=True)
+    ledger_read_parser = subparsers.add_parser("publication-ledger-read")
+    ledger_read_parser.add_argument("--remote", required=True)
+    ledger_read_parser.add_argument("--tag", required=True)
     check_sizes_parser = subparsers.add_parser("check-asset-sizes")
     check_sizes_parser.add_argument("--assets-json", required=True, type=Path)
     check_sizes_parser.add_argument("--pattern", action="append")

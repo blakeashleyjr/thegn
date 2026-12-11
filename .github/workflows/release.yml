@@ -1184,7 +1184,7 @@ jobs:
       outcome: ${{ steps.publish.outputs.outcome }}
       receipt_artifact_id: ${{ steps.upload-receipt.outputs.artifact-id }}
     permissions:
-      contents: read
+      contents: write
       actions: read
       attestations: read
     steps:
@@ -1299,6 +1299,7 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
           TAP_REPOSITORY: ${{ vars.HOMEBREW_TAP_REPOSITORY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           known_hosts="$GITHUB_WORKSPACE/.github/known_hosts"
@@ -1311,6 +1312,42 @@ jobs:
             "git@github.com:$TAP_REPOSITORY.git" "$PUBLISH_ROOT/tap"
           branch="$(git -C "$PUBLISH_ROOT/tap" symbolic-ref --short HEAD)"
           old="$(git -C "$PUBLISH_ROOT/tap" rev-parse --verify -q HEAD || true)"
+          ledger_remote="https://x-access-token:${GITHUB_TOKEN}@${GITHUB_SERVER_URL#https://}/${GITHUB_REPOSITORY}.git"
+          manifest="$PUBLISH_ROOT/metadata/thegn-$TAG-manifest.json"
+          manifest_sha256="$(sha256sum "$manifest" | awk '{print $1}')"
+          ledger_identity=(
+            --tag-object "$(jq -er '.tag_object' "$manifest")"
+            --source-commit "$(jq -er '.commit' "$manifest")"
+            --workflow-sha "$(jq -er '.workflow_sha' "$manifest")"
+            --release-run-id "$(jq -er '.run_id' "$manifest")"
+            --release-run-attempt "$(jq -er '.run_attempt' "$RUNNER_TEMP/release-workflow-run.json")"
+            --repository "$GITHUB_REPOSITORY"
+          )
+          ledger_armed=false
+          ledger_recorded=false
+          candidate_oid="$old"
+          outcome_oid=unknown
+          persist_ledger_outcome() {
+            result=$?
+            if [ "$ledger_armed" = true ] && [ "$ledger_recorded" != true ]; then
+              ledger_result=unknown
+              if [ "$outcome_oid" != unknown ]; then
+                if [ "$candidate_oid" = "$old" ] && [ "$outcome_oid" = "$old" ]; then
+                  ledger_result=unchanged
+                elif [ "$outcome_oid" = "$candidate_oid" ]; then
+                  ledger_result=committed
+                else
+                  ledger_result=conflict
+                fi
+              fi
+              python3 packaging/release.py publication-ledger-outcome \
+                --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256" \
+                --target homebrew --outcome "$ledger_result" --observed-oid "$outcome_oid" \
+                || echo "::error::Could not persist the observed Homebrew publication outcome."
+            fi
+            return "$result"
+          }
+          trap persist_ledger_outcome EXIT
           {
             printf 'old=%s\n' "$old"
             printf 'branch=%s\n' "$branch"
@@ -1321,12 +1358,24 @@ jobs:
             "$PUBLISH_ROOT/tap/Formula/thegn.rb"
           git -C "$PUBLISH_ROOT/tap" add Formula/thegn.rb
           if git -C "$PUBLISH_ROOT/tap" diff --cached --quiet; then
+            python3 packaging/release.py publication-ledger-intent \
+              --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256" \
+              "${ledger_identity[@]}" --target homebrew --old-oid "$old" --candidate-oid "$old"
+            for attempt in $(seq 1 120); do
+              ready="$(python3 packaging/release.py publication-ledger-ready \
+                --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256")"
+              [ "$ready" = true ] && break
+              sleep 5
+            done
+            [ "${ready:-false}" = true ] || { echo "::error::Both publication intents were not durably approved."; exit 1; }
+            ledger_armed=true
             if ! remote="$(GIT_SSH_COMMAND="$tap_ssh" git -C "$PUBLISH_ROOT/tap" \
               ls-remote origin "refs/heads/$branch" | awk '{print $1}')"; then
               printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
               echo "::error::Could not verify the unchanged Homebrew remote branch."
               exit 1
             fi
+            outcome_oid="$remote"
             printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
             if [ "$remote" != "$old" ]; then
               echo "::error::Homebrew remote branch changed during no-op verification."
@@ -1334,11 +1383,23 @@ jobs:
             fi
             printf 'outcome=unchanged\nnew=%s\n' "$old" >> "$GITHUB_OUTPUT"
           else
-            git -C "$PUBLISH_ROOT/tap" \
+            GIT_AUTHOR_DATE='@0 +0000' GIT_COMMITTER_DATE='@0 +0000' git -C "$PUBLISH_ROOT/tap" \
               -c user.name='thegn release automation' \
               -c user.email='actions@users.noreply.github.com' \
               commit -m "thegn $TAG"
             new="$(git -C "$PUBLISH_ROOT/tap" rev-parse HEAD)"
+            python3 packaging/release.py publication-ledger-intent \
+              --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256" \
+              "${ledger_identity[@]}" --target homebrew --old-oid "$old" --candidate-oid "$new"
+            for attempt in $(seq 1 120); do
+              ready="$(python3 packaging/release.py publication-ledger-ready \
+                --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256")"
+              [ "$ready" = true ] && break
+              sleep 5
+            done
+            [ "${ready:-false}" = true ] || { echo "::error::Both publication intents were not durably approved."; exit 1; }
+            ledger_armed=true
+            candidate_oid="$new"
             printf 'new=%s\n' "$new" >> "$GITHUB_OUTPUT"
             if ! git -C "$PUBLISH_ROOT/tap" cat-file blob HEAD:Formula/thegn.rb \
               | cmp -s - "$PUBLISH_ROOT/metadata/thegn-$TAG-homebrew.rb"; then
@@ -1350,6 +1411,7 @@ jobs:
               "HEAD:refs/heads/$branch"; then
               if remote="$(GIT_SSH_COMMAND="$tap_ssh" git -C "$PUBLISH_ROOT/tap" \
                 ls-remote origin "refs/heads/$branch" | awk '{print $1}')"; then
+                outcome_oid="$remote"
                 printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
               else
                 printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
@@ -1363,13 +1425,21 @@ jobs:
               echo "::error::Could not verify the Homebrew remote branch after push."
               exit 1
             fi
+            outcome_oid="$remote"
             printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
             if [ "$remote" != "$new" ]; then
               echo "::error::Homebrew remote branch does not match the published candidate."
               exit 1
             fi
             printf 'outcome=committed\n' >> "$GITHUB_OUTPUT"
+            outcome=committed
           fi
+          if [ "${outcome:-}" = unchanged ]; then observed="$remote"; fi
+          if [ -z "${outcome:-}" ]; then outcome=unchanged; observed="$remote"; fi
+          python3 packaging/release.py publication-ledger-outcome \
+            --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256" \
+            --target homebrew --outcome "$outcome" --observed-oid "$observed"
+          ledger_recorded=true
       - name: Summarize Homebrew publication
         if: always()
         env:
@@ -1476,7 +1546,7 @@ jobs:
       outcome: ${{ steps.publish.outputs.outcome }}
       receipt_artifact_id: ${{ steps.upload-receipt.outputs.artifact-id }}
     permissions:
-      contents: read
+      contents: write
       actions: read
       attestations: read
     steps:
@@ -1632,6 +1702,7 @@ jobs:
         if: steps.publication.outputs.ready == 'true'
         env:
           TAG: ${{ inputs.tag }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           known_hosts="$GITHUB_WORKSPACE/.github/known_hosts"
@@ -1645,6 +1716,42 @@ jobs:
           branch=master
           git -C "$PUBLISH_ROOT/aur" checkout -q -B master
           old="$(git -C "$PUBLISH_ROOT/aur" rev-parse --verify -q HEAD || true)"
+          ledger_remote="https://x-access-token:${GITHUB_TOKEN}@${GITHUB_SERVER_URL#https://}/${GITHUB_REPOSITORY}.git"
+          manifest="$PUBLISH_ROOT/metadata/thegn-$TAG-manifest.json"
+          manifest_sha256="$(sha256sum "$manifest" | awk '{print $1}')"
+          ledger_identity=(
+            --tag-object "$(jq -er '.tag_object' "$manifest")"
+            --source-commit "$(jq -er '.commit' "$manifest")"
+            --workflow-sha "$(jq -er '.workflow_sha' "$manifest")"
+            --release-run-id "$(jq -er '.run_id' "$manifest")"
+            --release-run-attempt "$(jq -er '.run_attempt' "$RUNNER_TEMP/release-workflow-run.json")"
+            --repository "$GITHUB_REPOSITORY"
+          )
+          ledger_armed=false
+          ledger_recorded=false
+          candidate_oid="$old"
+          outcome_oid=unknown
+          persist_ledger_outcome() {
+            result=$?
+            if [ "$ledger_armed" = true ] && [ "$ledger_recorded" != true ]; then
+              ledger_result=unknown
+              if [ "$outcome_oid" != unknown ]; then
+                if [ "$candidate_oid" = "$old" ] && [ "$outcome_oid" = "$old" ]; then
+                  ledger_result=unchanged
+                elif [ "$outcome_oid" = "$candidate_oid" ]; then
+                  ledger_result=committed
+                else
+                  ledger_result=conflict
+                fi
+              fi
+              python3 packaging/release.py publication-ledger-outcome \
+                --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256" \
+                --target aur --outcome "$ledger_result" --observed-oid "$outcome_oid" \
+                || echo "::error::Could not persist the observed AUR publication outcome."
+            fi
+            return "$result"
+          }
+          trap persist_ledger_outcome EXIT
           {
             printf 'old=%s\n' "$old"
             printf 'branch=%s\n' "$branch"
@@ -1654,12 +1761,24 @@ jobs:
           cp "$RUNNER_TEMP/aur-metadata/.SRCINFO" "$PUBLISH_ROOT/aur/.SRCINFO"
           git -C "$PUBLISH_ROOT/aur" add PKGBUILD .SRCINFO
           if git -C "$PUBLISH_ROOT/aur" diff --cached --quiet; then
+            python3 packaging/release.py publication-ledger-intent \
+              --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256" \
+              "${ledger_identity[@]}" --target aur --old-oid "$old" --candidate-oid "$old"
+            for attempt in $(seq 1 120); do
+              ready="$(python3 packaging/release.py publication-ledger-ready \
+                --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256")"
+              [ "$ready" = true ] && break
+              sleep 5
+            done
+            [ "${ready:-false}" = true ] || { echo "::error::Both publication intents were not durably approved."; exit 1; }
+            ledger_armed=true
             if ! remote="$(GIT_SSH_COMMAND="$aur_ssh" git -C "$PUBLISH_ROOT/aur" \
               ls-remote origin "refs/heads/$branch" | awk '{print $1}')"; then
               printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
               echo "::error::Could not verify the unchanged AUR remote branch."
               exit 1
             fi
+            outcome_oid="$remote"
             printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
             if [ "$remote" != "$old" ]; then
               echo "::error::AUR remote branch changed during no-op verification."
@@ -1667,11 +1786,23 @@ jobs:
             fi
             printf 'outcome=unchanged\nnew=%s\n' "$old" >> "$GITHUB_OUTPUT"
           else
-            git -C "$PUBLISH_ROOT/aur" \
+            GIT_AUTHOR_DATE='@0 +0000' GIT_COMMITTER_DATE='@0 +0000' git -C "$PUBLISH_ROOT/aur" \
               -c user.name='thegn release automation' \
               -c user.email='actions@users.noreply.github.com' \
               commit -m "thegn $TAG"
             new="$(git -C "$PUBLISH_ROOT/aur" rev-parse HEAD)"
+            python3 packaging/release.py publication-ledger-intent \
+              --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256" \
+              "${ledger_identity[@]}" --target aur --old-oid "$old" --candidate-oid "$new"
+            for attempt in $(seq 1 120); do
+              ready="$(python3 packaging/release.py publication-ledger-ready \
+                --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256")"
+              [ "$ready" = true ] && break
+              sleep 5
+            done
+            [ "${ready:-false}" = true ] || { echo "::error::Both publication intents were not durably approved."; exit 1; }
+            ledger_armed=true
+            candidate_oid="$new"
             printf 'new=%s\n' "$new" >> "$GITHUB_OUTPUT"
             if ! git -C "$PUBLISH_ROOT/aur" cat-file blob HEAD:PKGBUILD \
               | cmp -s - "$RUNNER_TEMP/aur-metadata/PKGBUILD"; then
@@ -1688,6 +1819,7 @@ jobs:
               "HEAD:refs/heads/$branch"; then
               if remote="$(GIT_SSH_COMMAND="$aur_ssh" git -C "$PUBLISH_ROOT/aur" \
                 ls-remote origin "refs/heads/$branch" | awk '{print $1}')"; then
+                outcome_oid="$remote"
                 printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
               else
                 printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
@@ -1701,13 +1833,21 @@ jobs:
               echo "::error::Could not verify the AUR remote branch after push."
               exit 1
             fi
+            outcome_oid="$remote"
             printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
             if [ "$remote" != "$new" ]; then
               echo "::error::AUR remote branch does not match the published candidate."
               exit 1
             fi
             printf 'outcome=committed\n' >> "$GITHUB_OUTPUT"
+            outcome=committed
           fi
+          if [ "${outcome:-}" = unchanged ]; then observed="$remote"; fi
+          if [ -z "${outcome:-}" ]; then outcome=unchanged; observed="$remote"; fi
+          python3 packaging/release.py publication-ledger-outcome \
+            --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256" \
+            --target aur --outcome "$outcome" --observed-oid "$observed"
+          ledger_recorded=true
       - name: Summarize AUR publication
         if: always()
         env:

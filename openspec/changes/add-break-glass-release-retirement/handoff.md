@@ -6,15 +6,21 @@ Added a separate `retire-release` workflow for the outstanding break-glass
 retraction case. It runs only from `main`, requires the `release-retirement`
 environment approval and exact `RETRACT <tag>` confirmation, rejects drafts,
 checks the API result's tag identity, deletes by release ID, and retains the
-Git tag. Ordinary release automation remains unchanged.
+Git tag. Release creation and retirement remain separate from publication.
+
+THE-423-S1 adds a compare-and-swap publication ledger under a tag-hashed
+`refs/heads/release-publication-ledger/` ref. Both publication brokers persist
+their manifest-bound old and candidate target tips before pushing, wait for
+both intents, and persist observed outcomes. New workflow runs can read this
+record directly without Actions artifact retention.
 
 ## Evidence
 
 - Compared the release path at base commit
   `86ead72ccd74ae50124a2a7a691bc1df3b2befed`: `.github/workflows/release.yml`
   already uses no-replacement digest planning and manifest verification;
-  `packaging/release.py` already emits per-target receipts and a run-scoped
-  saga artifact.
+  `packaging/release.py` already emitted per-target receipts and a run-scoped
+  saga artifact before this lane added the protected-ref ledger.
 - Focused guard test `test_break_glass_retirement_is_separate_and_confirmed`
   in `packaging/tests/test_workflow_policy.py` — passed, including rejection of
   non-ASCII version characters under `en_US.UTF-8` (where Bash's range class
@@ -30,11 +36,15 @@ Git tag. Ordinary release automation remains unchanged.
 
 - Configure `release-retirement` with required reviewers in GitHub; this
   repository setting cannot be enforced or verified from workflow source.
-- THE-423's cross-target ledger is still a 90-day workflow artifact. It does
-  not provide cross-run durable state, query remote tips for reconciliation,
-  or implement deterministic roll-forward after a partial push.
-- Retry crash/timeout injection across saga persistence and target updates
-  remains unimplemented.
+- Configure a repository ruleset for `release-publication-ledger/*` so only the
+  release workflow identity can update the ref. The workflow source cannot
+  enforce this repository setting.
+- The cross-target saga artifact remains a 90-day summary, but recovery state
+  now lives in the protected-ref ledger. Automatic remote-tip reconciliation
+  and deterministic roll-forward after a partial push remain unimplemented.
+- Added tests cover concurrent intent CAS, a crash before the first push,
+  conflicting manifest refusal, and fresh-run readback. Crash injection after
+  a successful external push but before outcome persistence remains open.
 - The shared AgentMemory/Linear service was unavailable in this session, and
   `just agent-context THE-423` reports this issue outside the reviewed active
   inventory, so no external issue handoff or memory record was written.
