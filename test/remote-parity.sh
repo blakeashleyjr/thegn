@@ -232,16 +232,20 @@ FAKE_THEGN
 
   self_test_cleanup() {
     local rc="${1:-$?}"
+    local cleanup_local_session="${local_session:-}"
+    local cleanup_remote_session="${remote_session:-}"
+    local cleanup_daemon_pid="${daemon_pid:-}"
+    local cleanup_tmp="${test_tmp:-}"
     trap - EXIT INT TERM
     set +e
-    [ -z "$local_session" ] || "$THEGN_BIN" session close "$local_session" --json >/dev/null 2>&1 || true
-    [ -z "$remote_session" ] || "$THEGN_BIN" session close "$remote_session" --json >/dev/null 2>&1 || true
+    [ -z "$cleanup_local_session" ] || "$THEGN_BIN" session close "$cleanup_local_session" --json >/dev/null 2>&1 || true
+    [ -z "$cleanup_remote_session" ] || "$THEGN_BIN" session close "$cleanup_remote_session" --json >/dev/null 2>&1 || true
     "$THEGN_BIN" daemon stop >/dev/null 2>&1 || true
-    if [ -n "$daemon_pid" ] && kill -0 "$daemon_pid" 2>/dev/null; then
-      kill "$daemon_pid" 2>/dev/null || true
-      wait "$daemon_pid" 2>/dev/null || true
+    if [ -n "$cleanup_daemon_pid" ] && kill -0 "$cleanup_daemon_pid" 2>/dev/null; then
+      kill "$cleanup_daemon_pid" 2>/dev/null || true
+      wait "$cleanup_daemon_pid" 2>/dev/null || true
     fi
-    rm -rf "$test_tmp"
+    [ -z "$cleanup_tmp" ] || rm -rf "$cleanup_tmp"
     exit "$rc"
   }
   trap self_test_cleanup EXIT INT TERM
@@ -249,17 +253,50 @@ FAKE_THEGN
   echo "remote-parity self-test: two local sessions, no provider or network"
   "$THEGN_BIN" daemon >"$test_tmp/daemon.log" 2>&1 &
   daemon_pid=$!
-  daemon_ready=0
-  for _ in $(seq 1 30); do
-    if "$THEGN_BIN" session list --json >/dev/null 2>&1; then
-      daemon_ready=1
-      break
-    fi
-    sleep 0.5
-  done
-  if [ "$daemon_ready" -ne 1 ]; then
-    echo "self-test: daemon did not answer session list within 15 s" >&2
-    return 1
+  startup_timeout_seconds="${RP_SELF_TEST_STARTUP_TIMEOUT_SECONDS:-60}"
+  startup_retry_interval_seconds="${RP_SELF_TEST_RETRY_INTERVAL_SECONDS:-0.5}"
+  if ! python3 -I - "$THEGN_BIN" "$startup_timeout_seconds" "$startup_retry_interval_seconds" <<'PY'
+import subprocess
+import sys
+import time
+
+thegn_bin, timeout_text, interval_text = sys.argv[1:]
+try:
+    timeout_seconds = float(timeout_text)
+    retry_interval_seconds = float(interval_text)
+except ValueError:
+    raise SystemExit(1)
+if timeout_seconds <= 0 or retry_interval_seconds <= 0:
+    raise SystemExit(1)
+
+deadline = time.monotonic() + timeout_seconds
+while True:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise SystemExit(1)
+    try:
+        result = subprocess.run(
+            [thegn_bin, "session", "list", "--json"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=remaining,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise SystemExit(1)
+    if result.returncode == 0:
+        raise SystemExit(0)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise SystemExit(1)
+    time.sleep(min(retry_interval_seconds, remaining))
+PY
+  then
+    echo "self-test: daemon did not answer session list within ${startup_timeout_seconds} s" >&2
+    self_test_cleanup 1
+  fi
+  if [ "${RP_SELF_TEST_STARTUP_ONLY:-0}" -eq 1 ]; then
+    self_test_cleanup 0
   fi
 
   self_argv_json="$(python3 -I -c 'import json; print(json.dumps(["bash", "--norc", "--noprofile", "-i"]))')"

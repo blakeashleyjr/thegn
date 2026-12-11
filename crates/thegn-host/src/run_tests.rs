@@ -2888,8 +2888,10 @@ fn drain_drag_keeps_only_the_latest_position() {
     // should survive, and the release is handed back to requeue.
     let mut q: std::collections::VecDeque<InputEvent> =
         [mk_drag(5, 5), mk_drag(7, 9), mk_release(7, 9)].into();
-    let (last, leftover) = drain_drag_events(first_drag(2, 2), || q.pop_front());
+    let (last, leftover, crossed_slop) =
+        drain_drag_events(first_drag(2, 2), Some((1, 1)), || q.pop_front());
     assert_eq!((last.x, last.y), (7, 9), "latest drag wins");
+    assert!(crossed_slop, "movement beyond one cell crosses drag slop");
     assert!(
         matches!(&leftover, Some(InputEvent::Mouse(m)) if !m.mouse_buttons.contains(termwiz::input::MouseButtons::LEFT)),
         "the release stops the drain and is returned"
@@ -2899,9 +2901,11 @@ fn drain_drag_keeps_only_the_latest_position() {
 
 #[test]
 fn drain_drag_empty_queue_returns_first() {
-    let (last, leftover) = drain_drag_events(first_drag(3, 4), || None);
+    let (last, leftover, crossed_slop) =
+        drain_drag_events(first_drag(3, 4), Some((2, 3)), || None);
     assert_eq!((last.x, last.y), (3, 4));
     assert!(leftover.is_none());
+    assert!(!crossed_slop, "the press position stays within slop");
 }
 
 #[test]
@@ -2909,9 +2913,11 @@ fn drain_drag_stops_on_non_drag_event() {
     // A keypress mid-drag interrupts coalescing and is returned.
     let mut q: std::collections::VecDeque<InputEvent> =
         [mk_drag(6, 6), mk_key(KeyCode::Char('x'))].into();
-    let (last, leftover) = drain_drag_events(first_drag(1, 1), || q.pop_front());
+    let (last, leftover, crossed_slop) =
+        drain_drag_events(first_drag(1, 1), Some((0, 0)), || q.pop_front());
     assert_eq!((last.x, last.y), (6, 6));
     assert!(matches!(leftover, Some(InputEvent::Key(_))));
+    assert!(crossed_slop);
 }
 
 #[test]

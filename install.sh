@@ -17,11 +17,12 @@ batteries_alacritty_version="0.17.0"
 
 usage() {
   cat >&2 <<'EOF'
-usage: ./install.sh [--dry-run] [--uninstall] [bindir]
+usage: ./install.sh [--dry-run] [--uninstall] [--verified-binary FILE] [bindir]
 
   --dry-run  print the install plan without building or changing files
   --uninstall remove the artifacts recorded in the install manifest (only files whose hash still matches); your config is kept
   --batteries install Linux user-local Alacritty/font batteries
+  --verified-binary FILE install this pre-verified release binary without building Thegn
 
 bindir defaults to ~/.local/bin.
 EOF
@@ -78,6 +79,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 dry_run=0
 batteries=0
 uninstall=0
+verified_binary=""
 bindir=""
 
 while (($#)); do
@@ -90,6 +92,15 @@ while (($#)); do
     ;;
   --uninstall)
     uninstall=1
+    ;;
+  --verified-binary)
+    shift
+    if (($# == 0)) || [[ -n $verified_binary ]]; then
+      echo "install.sh: --verified-binary requires exactly one file" >&2
+      usage
+      exit 2
+    fi
+    verified_binary="$1"
     ;;
   -h | --help)
     usage
@@ -117,6 +128,10 @@ if ((uninstall && batteries)); then
   usage
   exit 2
 fi
+if ((uninstall)) && [[ -n $verified_binary ]]; then
+  echo "install.sh: --uninstall cannot be combined with --verified-binary" >&2
+  exit 2
+fi
 
 bindir="${bindir:-$HOME/.local/bin}"
 : "${XDG_CONFIG_HOME:=$HOME/.config}"
@@ -130,6 +145,13 @@ if [[ $bindir != /* ]]; then
 fi
 
 release_bin="$here/target/release/thegn"
+if [[ -n $verified_binary ]]; then
+  [[ -f $verified_binary && -x $verified_binary ]] || {
+    echo "install.sh: verified binary must be an executable regular file: $verified_binary" >&2
+    exit 2
+  }
+  release_bin="$verified_binary"
+fi
 alacritty_config="$here/config/alacritty.toml"
 tg_tui="$bindir/tg-tui"
 apps_dir="$XDG_DATA_HOME/applications"
@@ -742,13 +764,16 @@ maybe_inject_failure() {
   fi
 }
 
-command -v cargo >/dev/null || {
-  echo "cargo not found — install Rust or use 'nix profile install'." >&2
-  exit 1
-}
-
-echo "building release binary…"
-(cd "$here" && cargo build --release --workspace --features thegn-host/iroh)
+if [[ -z $verified_binary ]]; then
+  command -v cargo >/dev/null || {
+    echo "cargo not found — install Rust or use 'nix profile install'." >&2
+    exit 1
+  }
+  echo "building release binary…"
+  (cd "$here" && cargo build --release --workspace --features thegn-host/iroh)
+else
+  echo "using verified release binary: $verified_binary"
+fi
 
 if [[ ! -f $release_bin ]]; then
   echo "build reported success but $release_bin is missing — nothing to install." >&2
@@ -756,6 +781,10 @@ if [[ ! -f $release_bin ]]; then
 fi
 
 if ((batteries)) && [[ $batteries_terminal_source == user-local ]]; then
+  command -v cargo >/dev/null || {
+    echo "cargo not found — install Rust or provide host Alacritty." >&2
+    exit 1
+  }
   assert_destination_dirs
   mkdir -p "$batteries_root"
   # The user-local Alacritty build is intentionally outside the file rollback
