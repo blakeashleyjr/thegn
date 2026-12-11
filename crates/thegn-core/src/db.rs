@@ -2944,6 +2944,7 @@ impl Db {
         crate::db_migrate::migrate_v121(&conn)?;
         crate::db_migrate::migrate_v123(&conn)?;
         crate::db_migrate::migrate_v124(&conn)?;
+        crate::db_migrate::verify_v124_schema(&conn)?;
         crate::db_migrate::migrate_v125(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;

@@ -1,6 +1,7 @@
 //! Durable lane queue rows and their event log.
 
 use crate::db::Db;
+use crate::lanes::ReviewVerdict;
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 
@@ -70,7 +71,7 @@ pub struct LaneVerification {
     pub head_sha: String,
     pub reviewed_head_sha: String,
     pub commits_ahead: u32,
-    pub review_verdict: String,
+    pub review_verdict: ReviewVerdict,
     pub state: String,
     pub verifier_owner: Option<String>,
     pub claim_generation: i64,
@@ -97,7 +98,6 @@ pub struct VerificationResult {
     pub claim: VerificationClaim,
     pub exit_code: i32,
     pub diagnostic: Option<String>,
-    pub completed_ms: i64,
 }
 
 const VERIFICATION_COLUMNS: &str = "lane_id, head_sha, reviewed_head_sha, commits_ahead,
@@ -111,7 +111,13 @@ fn read_verification(row: &rusqlite::Row<'_>) -> rusqlite::Result<LaneVerificati
         head_sha: row.get(1)?,
         reviewed_head_sha: row.get(2)?,
         commits_ahead: row.get::<_, i64>(3)?.max(0) as u32,
-        review_verdict: row.get(4)?,
+        review_verdict: ReviewVerdict::parse(&row.get::<_, String>(4)?).ok_or_else(|| {
+            rusqlite::Error::InvalidColumnType(
+                4,
+                "review_verdict".to_owned(),
+                rusqlite::types::Type::Text,
+            )
+        })?,
         state: row.get(5)?,
         verifier_owner: row.get(6)?,
         claim_generation: row.get(7)?,
@@ -125,18 +131,36 @@ fn read_verification(row: &rusqlite::Row<'_>) -> rusqlite::Result<LaneVerificati
 
 /// Keep only compiler diagnostics, strip terminal controls, and cap output lines.
 pub fn filter_verification_diagnostic(input: &str, max_lines: usize) -> Option<String> {
-    let mut stripped = Vec::with_capacity(input.len());
-    crate::history::AnsiStripper::default().strip_into(input.as_bytes(), &mut stripped);
-    let utf8 = String::from_utf8_lossy(&stripped);
-    let clean = crate::terminal_text::log_text(&utf8);
+    if max_lines == 0 {
+        return None;
+    }
     let mut kept = Vec::new();
-    let mut kept_bytes = 0;
-    for line in clean.lines() {
-        let trimmed = line.trim_start();
+    let mut kept_bytes: usize = 0;
+    let mut processed_bytes = 0_usize;
+    for line in input.split('\n') {
+        if kept.len() >= max_lines || processed_bytes >= MAX_VERIFICATION_DIAGNOSTIC_BYTES {
+            break;
+        }
+        let remaining_input = MAX_VERIFICATION_DIAGNOSTIC_BYTES - processed_bytes;
+        let bounded_line = &line[..char_boundary_at_or_before(line, remaining_input)];
+        processed_bytes = processed_bytes.saturating_add(bounded_line.len() + 1);
+        let mut stripper = crate::history::AnsiStripper::default();
+        let mut stripped =
+            Vec::with_capacity(bounded_line.len().min(MAX_VERIFICATION_DIAGNOSTIC_BYTES));
+        for byte in bounded_line.bytes() {
+            stripper.strip_into(&[byte], &mut stripped);
+            if stripped.len() >= MAX_VERIFICATION_DIAGNOSTIC_BYTES {
+                break;
+            }
+        }
+        let utf8 = String::from_utf8_lossy(&stripped);
+        let Ok(clean) = crate::pipeline_report::report_text(&utf8) else {
+            continue;
+        };
+        let trimmed = clean.trim_start();
         if !(trimmed.starts_with("error")
             || trimmed.starts_with("warning")
             || trimmed.starts_with("-->"))
-            || kept.len() >= max_lines
         {
             continue;
         }
@@ -146,12 +170,7 @@ pub fn filter_verification_diagnostic(input: &str, max_lines: usize) -> Option<S
         if remaining == 0 {
             break;
         }
-        let end = trimmed
-            .char_indices()
-            .map(|(index, character)| index + character.len_utf8())
-            .take_while(|end| *end <= remaining)
-            .last()
-            .unwrap_or(0);
+        let end = char_boundary_at_or_before(trimmed, remaining);
         if !kept.is_empty() {
             kept_bytes += 1;
         }
@@ -162,6 +181,15 @@ pub fn filter_verification_diagnostic(input: &str, max_lines: usize) -> Option<S
         }
     }
     (!kept.is_empty()).then(|| kept.join("\n"))
+}
+
+fn char_boundary_at_or_before(value: &str, byte_limit: usize) -> usize {
+    value
+        .char_indices()
+        .map(|(index, character)| index + character.len_utf8())
+        .take_while(|end| *end <= byte_limit)
+        .last()
+        .unwrap_or(0)
 }
 
 impl Db {
@@ -249,43 +277,68 @@ impl Db {
         head_sha: &str,
         reviewed_head_sha: &str,
         commits_ahead: u32,
-        verdict: &str,
+        verdict: ReviewVerdict,
     ) -> Result<()> {
         anyhow::ensure!(
             valid_sha(head_sha) && valid_sha(reviewed_head_sha),
             "invalid lane head SHA"
         );
-        anyhow::ensure!(
-            !verdict.is_empty()
-                && verdict.len() <= 64
-                && verdict
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')),
-            "invalid lane review verdict"
-        );
+        self.transaction_immediate(|db| {
+            let existing: Option<(String, String, i64, String)> = db.conn().query_row(
+                "SELECT head_sha, reviewed_head_sha, commits_ahead, review_verdict
+                 FROM lane_verifications WHERE lane_id=?1",
+                [lane_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            ).optional()?;
+            if let Some((current_head, old_reviewed_head, old_commits, old_verdict)) = existing {
+                anyhow::ensure!(current_head == head_sha, "lane head changed since review");
+                if old_reviewed_head == reviewed_head_sha
+                    && old_commits == i64::from(commits_ahead)
+                    && ReviewVerdict::parse(&old_verdict) == Some(verdict)
+                {
+                    return Ok(());
+                }
+                db.conn().execute(
+                    "UPDATE lane_verifications SET reviewed_head_sha=?1, commits_ahead=?2,
+                       review_verdict=?3, state='reviewed', verifier_owner=NULL, lease_until_ms=NULL,
+                       claimed_head_sha=NULL, result_exit_code=NULL, diagnostic=NULL, completed_ms=NULL
+                     WHERE lane_id=?4",
+                    params![reviewed_head_sha, i64::from(commits_ahead), verdict.as_str(), lane_id],
+                )?;
+            } else {
+                let inserted = db.conn().execute(
+                    "INSERT INTO lane_verifications
+                       (lane_id, head_sha, reviewed_head_sha, commits_ahead, review_verdict, state)
+                     SELECT ?1, ?2, ?3, ?4, ?5, 'reviewed' WHERE EXISTS(SELECT 1 FROM lanes WHERE id=?1)",
+                    params![lane_id, head_sha, reviewed_head_sha, i64::from(commits_ahead), verdict.as_str()],
+                )?;
+                anyhow::ensure!(inserted == 1, "lane does not exist");
+            }
+            Ok(())
+        })
+    }
+
+    /// Record an observed lane head and invalidate a claim or result when it moves.
+    pub fn observe_lane_head(&self, lane_id: i64, head_sha: &str) -> Result<bool> {
+        anyhow::ensure!(valid_sha(head_sha), "invalid lane head SHA");
         self.transaction_immediate(|db| {
             let changed = db.conn().execute(
-                "INSERT INTO lane_verifications
-                   (lane_id, head_sha, reviewed_head_sha, commits_ahead, review_verdict, state,
-                    verifier_owner, lease_until_ms, claimed_head_sha, result_exit_code, diagnostic,
-                    completed_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'reviewed', NULL, NULL, NULL, NULL, NULL, NULL)
-                 ON CONFLICT(lane_id) DO UPDATE SET
-                   head_sha=excluded.head_sha, reviewed_head_sha=excluded.reviewed_head_sha,
-                   commits_ahead=excluded.commits_ahead, review_verdict=excluded.review_verdict,
-                   state='reviewed', verifier_owner=NULL, lease_until_ms=NULL,
-                   claimed_head_sha=NULL, result_exit_code=NULL, diagnostic=NULL, completed_ms=NULL
-                 WHERE EXISTS(SELECT 1 FROM lanes WHERE id=?1)",
-                params![
-                    lane_id,
-                    head_sha,
-                    reviewed_head_sha,
-                    i64::from(commits_ahead),
-                    verdict
-                ],
+                "UPDATE lane_verifications SET head_sha=?1, state='reviewed',
+                   verifier_owner=NULL, lease_until_ms=NULL, claimed_head_sha=NULL,
+                   result_exit_code=NULL, diagnostic=NULL, completed_ms=NULL
+                 WHERE lane_id=?2 AND head_sha<>?1",
+                params![head_sha, lane_id],
             )?;
-            anyhow::ensure!(changed == 1, "lane does not exist");
-            Ok(())
+            if changed == 1 {
+                return Ok(true);
+            }
+            let exists: bool = db.conn().query_row(
+                "SELECT EXISTS(SELECT 1 FROM lane_verifications WHERE lane_id=?1)",
+                [lane_id],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(exists, "lane review does not exist");
+            Ok(false)
         })
     }
 
@@ -327,7 +380,7 @@ impl Db {
                     "SELECT v.lane_id FROM lane_verifications v
                      JOIN lanes l ON l.id=v.lane_id
                      WHERE v.state='reviewed' AND v.commits_ahead>0
-                       AND v.review_verdict='approve' AND v.head_sha=v.reviewed_head_sha
+                       AND v.review_verdict IN ('ok', 'fixed') AND v.head_sha=v.reviewed_head_sha
                      ORDER BY l.created_ms DESC, v.lane_id DESC LIMIT 1",
                     [],
                     |row| row.get(0),
@@ -341,7 +394,7 @@ impl Db {
                    claim_generation=claim_generation+1, lease_until_ms=?2, claimed_head_sha=head_sha,
                    result_exit_code=NULL, diagnostic=NULL, completed_ms=NULL
                  WHERE lane_id=?3 AND state='reviewed' AND commits_ahead>0
-                   AND review_verdict='approve' AND head_sha=reviewed_head_sha
+                   AND review_verdict IN ('ok', 'fixed') AND head_sha=reviewed_head_sha
                    AND claim_generation<9223372036854775807",
                 params![verifier_owner, lease_until_ms, lane_id],
             )?;
@@ -368,11 +421,20 @@ impl Db {
 
     /// Complete a verifier claim only while its owner, generation, lease, and exact head remain current.
     pub fn complete_lane_verification(&self, result: &VerificationResult) -> Result<bool> {
+        self.complete_lane_verification_with_clock(result, crate::util::now_ms)
+    }
+
+    fn complete_lane_verification_with_clock(
+        &self,
+        result: &VerificationResult,
+        clock: impl FnOnce() -> i64,
+    ) -> Result<bool> {
         let diagnostic = result
             .diagnostic
             .as_deref()
             .and_then(|text| filter_verification_diagnostic(text, 60));
         self.transaction_immediate(|db| {
+            let now_ms = clock();
             let changed = db.conn().execute(
                 "UPDATE lane_verifications SET state=?1, result_exit_code=?2, diagnostic=?3,
                    completed_ms=?4, verifier_owner=NULL, lease_until_ms=NULL
@@ -380,10 +442,14 @@ impl Db {
                    AND claim_generation=?7 AND lease_until_ms>?4
                    AND claimed_head_sha=?8 AND head_sha=?8 AND reviewed_head_sha=?8",
                 params![
-                    if result.exit_code == 0 { "verified" } else { "verify-failed" },
+                    if result.exit_code == 0 {
+                        "verified"
+                    } else {
+                        "verify-failed"
+                    },
                     result.exit_code,
                     diagnostic,
-                    result.completed_ms,
+                    now_ms,
                     result.claim.lane_id,
                     result.claim.verifier_owner,
                     result.claim.generation,
@@ -396,8 +462,7 @@ impl Db {
 }
 
 fn valid_sha(value: &str) -> bool {
-    (value.len() == 40 || value.len() == 64)
-        && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    (value.len() == 40 || value.len() == 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn normalized_issue(issue: &str) -> Result<String> {
@@ -412,7 +477,9 @@ fn normalized_issue(issue: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use crate::db::{Db, NewLane};
+    use crate::db::{Db, NewLane, VerificationResult};
+    use crate::lanes::ReviewVerdict;
+    use rusqlite::params;
 
     #[test]
     fn adding_same_queue_issue_attempt_returns_existing_row_once() {
@@ -513,7 +580,13 @@ mod tests {
         assert_eq!(reopened.lane(row.id).unwrap(), Some(row));
     }
 
-    fn reviewed_lane(db: &Db, issue: &str, verdict: &str, commits: u32, head: &str) -> i64 {
+    fn reviewed_lane(
+        db: &Db,
+        issue: &str,
+        verdict: ReviewVerdict,
+        commits: u32,
+        head: &str,
+    ) -> i64 {
         let (lane, _) = db
             .add_lane(NewLane {
                 queue: "default",
@@ -537,7 +610,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("claims.db");
         let db = Db::open_at(&path).unwrap();
-        reviewed_lane(&db, "THE-2963", "approve", 1, &"a".repeat(40));
+        reviewed_lane(&db, "THE-2963", ReviewVerdict::Ok, 1, &"a".repeat(40));
         drop(db);
         let barrier = Arc::new(Barrier::new(2));
         let handles = (0..2)
@@ -562,7 +635,7 @@ mod tests {
     #[test]
     fn expired_claim_is_recovered_with_a_new_fencing_generation() {
         let db = Db::open_memory().unwrap();
-        let id = reviewed_lane(&db, "THE-1", "approve", 2, &"b".repeat(40));
+        let id = reviewed_lane(&db, "THE-1", ReviewVerdict::Ok, 2, &"b".repeat(40));
         let first = db
             .claim_lane_verification("build-host-1", 1_000, 1_100)
             .unwrap()
@@ -574,64 +647,117 @@ mod tests {
         assert_eq!(second.lane_id, id);
         assert_eq!(second.verifier_owner, "build-host-2");
         assert!(second.generation > first.generation);
-        assert!(!db
-            .complete_lane_verification(&VerificationResult {
+        assert!(
+            !db.complete_lane_verification(&VerificationResult {
                 claim: first,
                 exit_code: 0,
                 diagnostic: None,
-                completed_ms: 1_101,
             })
-            .unwrap());
-        assert_eq!(db.lane_verification(id).unwrap().unwrap().state, "verifying");
+            .unwrap()
+        );
+        assert_eq!(
+            db.lane_verification(id).unwrap().unwrap().state,
+            "verifying"
+        );
+    }
+
+    #[test]
+    fn completion_at_lease_deadline_is_rejected_without_changing_owner_or_generation() {
+        let db = Db::open_memory().unwrap();
+        let id = reviewed_lane(&db, "THE-11", ReviewVerdict::Ok, 1, &"b".repeat(40));
+        let claim = db
+            .claim_lane_verification("build-host-1", 1_000, 1_100)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !db.complete_lane_verification_with_clock(
+                &VerificationResult {
+                    claim: claim.clone(),
+                    exit_code: 0,
+                    diagnostic: None,
+                },
+                || 1_100,
+            )
+            .unwrap()
+        );
+        let saved = db.lane_verification(id).unwrap().unwrap();
+        assert_eq!(saved.verifier_owner.as_deref(), Some("build-host-1"));
+        assert_eq!(saved.claim_generation, claim.generation);
+        assert_eq!(saved.lease_until_ms, Some(1_100));
+        assert_eq!(saved.state, "verifying");
     }
 
     #[test]
     fn stale_completion_after_head_movement_is_refused() {
         let db = Db::open_memory().unwrap();
-        let id = reviewed_lane(&db, "THE-2", "approve", 1, &"c".repeat(40));
+        let id = reviewed_lane(&db, "THE-2", ReviewVerdict::Ok, 1, &"c".repeat(40));
         let claim = db
             .claim_lane_verification("example-host", 10, 100)
             .unwrap()
             .unwrap();
-        db.conn()
-            .execute(
-                "UPDATE lane_verifications SET head_sha=?1 WHERE lane_id=?2",
-                params!["d".repeat(40), id],
-            )
-            .unwrap();
-        assert!(!db
-            .complete_lane_verification(&VerificationResult {
+        assert!(db.observe_lane_head(id, &"d".repeat(40)).unwrap());
+        assert!(
+            !db.complete_lane_verification(&VerificationResult {
                 claim,
                 exit_code: 0,
                 diagnostic: None,
-                completed_ms: 20,
             })
-            .unwrap());
-        assert_eq!(db.lane_verification(id).unwrap().unwrap().state, "verifying");
+            .unwrap()
+        );
+        let saved = db.lane_verification(id).unwrap().unwrap();
+        assert_eq!(saved.state, "reviewed");
+        assert!(saved.verifier_owner.is_none());
+        assert!(
+            db.claim_lane_verification("example-host", 30, 100)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.record_lane_review(id, &"c".repeat(40), &"c".repeat(40), 1, ReviewVerdict::Ok)
+                .is_err()
+        );
     }
 
     #[test]
     fn rejected_and_zero_commit_reviews_are_not_claimed() {
         let db = Db::open_memory().unwrap();
-        reviewed_lane(&db, "THE-3", "request_changes", 3, &"e".repeat(40));
-        reviewed_lane(&db, "THE-4", "approve", 0, &"f".repeat(40));
-        assert!(db
-            .claim_lane_verification("example-host", 10, 100)
-            .unwrap()
-            .is_none());
+        reviewed_lane(&db, "THE-3", ReviewVerdict::Rejected, 3, &"e".repeat(40));
+        reviewed_lane(&db, "THE-4", ReviewVerdict::Ok, 0, &"f".repeat(40));
+        db.add_lane(NewLane {
+            queue: "default",
+            issue: "THE-12",
+            model: None,
+            reviewer: None,
+            base: None,
+            brief_path: None,
+            priority: 0,
+        })
+        .unwrap();
+        assert!(
+            db.claim_lane_verification("example-host", 10, 100)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
     fn verifier_claims_choose_the_newest_eligible_lane_first() {
         let db = Db::open_memory().unwrap();
-        let older = reviewed_lane(&db, "THE-5", "approve", 1, &"1".repeat(40));
-        let newer = reviewed_lane(&db, "THE-6", "approve", 1, &"2".repeat(40));
+        let older = reviewed_lane(&db, "THE-5", ReviewVerdict::Ok, 1, &"1".repeat(40));
+        let newer = reviewed_lane(&db, "THE-6", ReviewVerdict::Fixed, 1, &"2".repeat(40));
+        db.conn()
+            .execute(
+                "UPDATE lanes SET created_ms=CASE id WHEN ?1 THEN 200 WHEN ?2 THEN 100 END
+                 WHERE id IN (?1, ?2)",
+                params![older, newer],
+            )
+            .unwrap();
         let claim = db
             .claim_lane_verification("example-host", 10, 100)
             .unwrap()
             .unwrap();
-        assert_eq!(claim.lane_id, newer);
-        assert_ne!(claim.lane_id, older);
+        assert_eq!(claim.lane_id, older);
+        assert_ne!(claim.lane_id, newer);
     }
 
     #[test]
@@ -643,25 +769,86 @@ mod tests {
             ),
             Some("error[E0425]: missing name\n--> src/main.rs:2:1".into())
         );
-        assert_eq!(super::filter_verification_diagnostic("plain output", 60), None);
+        assert_eq!(
+            super::filter_verification_diagnostic("plain output", 60),
+            None
+        );
+    }
+
+    #[test]
+    fn verification_diagnostic_bounds_ansi_heavy_input_and_normalizes_controls() {
+        let ansi_heavy = format!("{}error: hidden", "\u{1b}[256C".repeat(20_000));
+        assert_eq!(super::filter_verification_diagnostic(&ansi_heavy, 60), None);
+        assert_eq!(
+            super::filter_verification_diagnostic("error:\tbad\u{7} value\u{202e}", 60),
+            Some("error: bad value\u{fffd}".into())
+        );
+        let utf8 = format!("error: {}", "é".repeat(9_000));
+        let diagnostic = super::filter_verification_diagnostic(&utf8, 60).unwrap();
+        assert!(diagnostic.len() <= super::MAX_VERIFICATION_DIAGNOSTIC_BYTES);
+        assert!(diagnostic.ends_with('é'));
+    }
+
+    #[test]
+    fn repeated_identical_review_preserves_live_claim_and_completed_result() {
+        let db = Db::open_memory().unwrap();
+        let head = "8".repeat(40);
+        let id = reviewed_lane(&db, "THE-13", ReviewVerdict::Fixed, 1, &head);
+        let claim = db
+            .claim_lane_verification("example-host", 10, 100)
+            .unwrap()
+            .unwrap();
+        db.record_lane_review(id, &head, &head, 1, ReviewVerdict::Fixed)
+            .unwrap();
+        assert_eq!(
+            db.lane_verification(id)
+                .unwrap()
+                .unwrap()
+                .verifier_owner
+                .as_deref(),
+            Some("example-host")
+        );
+        assert!(
+            db.complete_lane_verification_with_clock(
+                &VerificationResult {
+                    claim,
+                    exit_code: 0,
+                    diagnostic: None,
+                },
+                || 20,
+            )
+            .unwrap()
+        );
+        let completed = db.lane_verification(id).unwrap().unwrap();
+        db.record_lane_review(id, &head, &head, 1, ReviewVerdict::Fixed)
+            .unwrap();
+        assert_eq!(db.lane_verification(id).unwrap().unwrap(), completed);
+        assert!(
+            db.claim_lane_verification("example-host", 30, 100)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
     fn verifier_completion_persists_exit_status_and_filtered_diagnostic() {
         let db = Db::open_memory().unwrap();
-        let id = reviewed_lane(&db, "THE-7", "approve", 1, &"7".repeat(40));
+        let id = reviewed_lane(&db, "THE-7", ReviewVerdict::Ok, 1, &"7".repeat(40));
         let claim = db
             .claim_lane_verification("example-host", 10, 100)
             .unwrap()
             .unwrap();
-        assert!(db
-            .complete_lane_verification(&VerificationResult {
-                claim,
-                exit_code: 101,
-                diagnostic: Some("compile failed\nerror: broken\n  --> src/lib.rs:1:1".into()),
-                completed_ms: 20,
-            })
-            .unwrap());
+        assert!(
+            db.complete_lane_verification_with_clock(
+                &VerificationResult {
+                    claim,
+                    exit_code: 101,
+                    diagnostic: Some("compile failed\nerror: broken\n  --> src/lib.rs:1:1".into()),
+                },
+                || 20,
+            )
+            .unwrap()
+        );
         let result = db.lane_verification(id).unwrap().unwrap();
         assert_eq!(result.state, "verify-failed");
         assert_eq!(result.result_exit_code, Some(101));

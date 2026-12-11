@@ -1385,6 +1385,13 @@
       ]
     },
     {
+      "issue": "THE-2967",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "durable-agent-lane-queue"
+      ]
+    },
+    {
       "issue": "THE-2970",
       "project": "Agent & Workflow Platform",
       "changes": [

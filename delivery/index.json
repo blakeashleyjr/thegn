@@ -1378,6 +1378,10 @@
         {
           "issue": "THE-2963",
           "project": "Agent & Workflow Platform"
+        },
+        {
+          "issue": "THE-2967",
+          "project": "Agent & Workflow Platform"
         }
       ],
       "summary": "Deliver a durable agent lane queue and fleet controls in staged slices."

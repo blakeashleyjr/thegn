@@ -39,15 +39,17 @@ SHALL have no outgoing transitions.
 
 ### Requirement: Exact-head verifier claims and results
 
-Core SHALL persist each lane's current head, reviewed head, commit count,
-review verdict, verifier owner, lease generation, deadline, result and bounded
-diagnostic. A verifier may claim only a reviewed lane with commits above its
-base, an `approve` verdict, and a current head equal to the reviewed head.
-Claims SHALL select the newest eligible lane first. Expired claims SHALL
-return to `reviewed`, and completion SHALL be refused after lease expiry,
-owner or generation change, or head movement. Diagnostics SHALL retain only
-error, warning, and source-location lines after terminal-control stripping,
-with a bounded line count and a 16 KiB byte ceiling.
+THE-2967-S1 owns this requirement. Core SHALL persist each lane's observed
+head, reviewed head, commit count, typed review verdict, verifier owner, lease
+generation, deadline, result and bounded diagnostic. A verifier may claim only
+a reviewed lane with commits above its base, an `ok` or `fixed` verdict, and a
+current head equal to the reviewed head. Claims SHALL select the newest eligible
+lane first. Expired claims SHALL return to `reviewed`, and completion SHALL be
+refused after lease expiry, owner or generation change, or head movement.
+Repeated identical reviews SHALL preserve a live claim or stored result.
+Diagnostics SHALL retain only error, warning, and source-location lines after
+terminal-control stripping and shared report-text sanitization, with bounded
+processing, a bounded line count, and a 16 KiB byte ceiling.
 
 #### Scenario: Concurrent workers cannot claim one lane twice
 
@@ -66,8 +68,18 @@ with a bounded line count and a 16 KiB byte ceiling.
 
 #### Scenario: Rejected and empty lanes are skipped
 
-- **WHEN** a lane has a non-approval verdict or zero commits above base
+- **WHEN** a lane has a rejected verdict, no verdict, or zero commits above base
 - **THEN** it is not claimable
+
+#### Scenario: Fixed reviews are claimable and rejected reviews are not
+
+- **WHEN** reviewed lanes have `ok`, `fixed`, `rejected`, or no verdict
+- **THEN** only lanes with `ok` or `fixed` verdicts and commits above base are claimable
+
+#### Scenario: Repeated identical review preserves verification state
+
+- **WHEN** the same review is recorded during a live claim or after completion
+- **THEN** the claim or stored result remains unchanged
 
 ### Requirement: Lane queue CLI reads and writes durable rows
 
