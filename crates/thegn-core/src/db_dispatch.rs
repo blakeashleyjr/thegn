@@ -1485,7 +1485,7 @@ impl Db {
         Ok(count)
     }
 
-    /// Park a retry row and clear its durable budget in the same update.
+    /// Park a retry row while preserving the durable retry decision and spent budget.
     pub fn compare_and_set_dispatch_retry_settle_run(
         &self,
         run: &crate::issue::DispatchRunRef,
@@ -1504,7 +1504,7 @@ impl Db {
         }
         let note = crate::pipeline_report::note_text(note).map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(self.conn().execute(
-            "UPDATE agent_dispatches SET status=?1, note=?2, retry_attempt=0, retry_counted_gen=?6, retry_last_class=NULL \
+            "UPDATE agent_dispatches SET status=?1, note=?2 \
              WHERE id=?3 AND status=?4 AND COALESCE(session_id,'')=?5 AND run_gen=?6",
             rusqlite::params![
                 AgentDispatchStatus::WaitingHuman.as_str(),
@@ -6390,7 +6390,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_budget_resets_on_settle_and_on_a_fresh_launch() {
+    fn retry_budget_survives_settlement_and_resets_on_a_fresh_launch() {
         let db = Db::open_memory().unwrap();
         let (id, run) = retry_budget_run(&db, "linear:THE-976-reset");
         assert_eq!(
@@ -6406,12 +6406,12 @@ mod tests {
             )
             .unwrap()
         );
-        assert_eq!(db.dispatch_retry_attempt(id).unwrap(), Some(0));
+        assert_eq!(db.dispatch_retry_attempt(id).unwrap(), Some(1));
         assert_eq!(
             db.count_dispatch_retry_attempt_run(&run, "transport:duplicate-after-settle")
                 .unwrap(),
             None,
-            "settling clears the count but preserves this run's generation fence"
+            "settling preserves the count and this run's generation fence"
         );
 
         db.update_dispatch_status(id, AgentDispatchStatus::Queued)
