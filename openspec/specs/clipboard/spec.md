@@ -12,7 +12,8 @@ The `copy-pane` action SHALL copy the current mouse selection when it belongs
 to the focused pane. When there is no selection for the focused pane, it SHALL
 copy that pane's visible screen. The selection highlight SHALL clear after the
 copy action, and any other keypress SHALL continue to clear it before the key
-action runs.
+action runs, except `n`/`N` during an active search walk, which SHALL move the
+highlight to the next or previous search hit.
 
 #### Scenario: Copy a selected range with a key binding
 
