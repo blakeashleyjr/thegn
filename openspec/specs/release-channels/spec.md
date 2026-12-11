@@ -32,11 +32,14 @@ and to non-interactive CLI verbs so a user sees one consistent view.
 
 In the `stable` channel thegn SHALL neutralise every experimental subsystem at
 config load so an experimental key left in a user's config is inert rather than
-half-active. The gated set includes remote worktrees (`[sandbox.remote]`),
-execution providers (`[host.*]`), the LLM proxy (`[llm_proxy]`), the Observe
-dashboards (`[observe]`), and the placement engine (`[placement]`). Observe is
-experimental until its screen is redesigned, so stable MUST hide its app tab,
-palette entry points, tab-switch shortcut, and help entry points. Voice mode
+half-active. The gated set includes Kubernetes and other non-stable remote
+providers, the managed host pool (`[host.*]`), the LLM proxy (`[llm_proxy]`),
+and the Observe dashboards (`[observe]`). Sprites and Vercel environments,
+SSH/mosh remote workspaces, and host placement (`[placement]`) are available in
+stable as a preview pending paid live verification of Sprites and Vercel on a
+stable binary. Observe is experimental until its screen is redesigned, so
+stable MUST hide its app tab, palette entry points, tab-switch shortcut, and
+help entry points. Voice mode
 (`[voice]`) is stable and opt-in: it MUST NOT be clamped, and defaults to
 disabled. Issue trackers (`[issues]`: Linear/Jira/Kaneo/GitHub) and GitHub
 PR/issue viewing MUST remain available in both channels, and the `[[agents]]`
@@ -51,10 +54,10 @@ dropping the managed host pool, so env resolution retains a non-empty target.
 #### Scenario: Stable clamps experimental toggles
 
 - **WHEN** a stable binary loads a config with `[llm_proxy] enabled = true`,
-  `[observe] enabled = true`, `[placement] enabled = true`, and
-  `[sandbox.remote] host = "box"`
-- **THEN** each of those master toggles reads back as off (`host` empty), and a
-  one-line status note reports which features were disabled
+  `[observe] enabled = true`, and a non-stable remote-worktree setting
+- **THEN** those experimental settings are neutralised, and a one-line status
+  note reports which features were disabled; stable SSH/mosh and placement
+  settings remain available
 
 #### Scenario: Dev honours experimental toggles
 
@@ -93,8 +96,8 @@ disabled?".
 
 ### Requirement: Experimental CLI verbs are refused in the stable channel
 
-thegn SHALL refuse experimental non-interactive verbs (`proxy`, `agent`, `host`,
-`placement`, `kaneo`) in the stable channel with a clear error naming the
+thegn SHALL refuse experimental non-interactive verbs (`proxy`, `agent`,
+`kaneo`) in the stable channel with a clear error naming the
 feature and how to enable it (the dev build or `THEGN_CHANNEL=dev`), rather than
 silently doing nothing. In the `dev` channel those verbs MUST run normally.
 
@@ -106,9 +109,11 @@ silently doing nothing. In the `dev` channel those verbs MUST run normally.
 
 ### Requirement: Sprites and Vercel environments are available in the stable channel
 
-`thegn job` and `thegn fleet list|cost|inspect` SHALL NOT be refused in the
+`thegn job`, `thegn host`, `thegn placement` and `thegn fleet
+list|cost|inspect` SHALL NOT be refused in the
 stable channel; `thegn fleet` SHALL read only Sprites and Vercel environments
-there. `thegn host` and `thegn placement` SHALL remain refused. The "New
+there. These remote surfaces are preview until the paid Sprites and Vercel
+live run on a stable binary is complete. The "New
 environment…" wizard SHALL offer only the kinds the current channel allows:
 `local`, `ssh`, `sprites` and `vercel` on stable (SSH added by `ship-ssh-clientserver-on-stable`).
 

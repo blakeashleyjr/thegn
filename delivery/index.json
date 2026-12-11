@@ -2887,7 +2887,7 @@
       "disposition": "alpha-delivery",
       "owners": [],
       "untracked_rationale": "Public launch of 30 November 2026 (Linear project 'Public launch'); tracked by launch-project issues.",
-      "summary": "Make Sprites and Vercel environments and selected-runner jobs available on the stable channel; other providers stay dev-only."
+      "summary": "Make Sprites and Vercel environments and selected-runner jobs available on the stable channel; other providers stay dev-only. The paid Sprites and Vercel live run on a stable binary remains pending, so remote offload is pitched as a preview."
     },
     {
       "change": "ship-ssh-clientserver-on-stable",
