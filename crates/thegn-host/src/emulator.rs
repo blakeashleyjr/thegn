@@ -158,6 +158,11 @@ pub trait PaneEmulator: Send {
     fn grid_snapshot(&self) -> Option<Vec<Vec<GridCell>>> {
         None
     }
+    /// Visible cells and the viewport offset captured from the same grid state.
+    fn grid_snapshot_with_offset(&self) -> Option<(Vec<Vec<GridCell>>, usize)> {
+        let offset = self.scrollback();
+        self.grid_snapshot().map(|grid| (grid, offset))
+    }
     /// Zero-alloc variant of [`Self::grid_snapshot`]: refill the caller's
     /// reusable [`GridSnapshot`] buffer and return `true`, or return `false`
     /// (buffer untouched) to send the caller down the allocating fallback
@@ -586,6 +591,26 @@ impl PaneEmulator for AlacrittyEmulator {
             out.push(line);
         }
         Some(out)
+    }
+
+    fn grid_snapshot_with_offset(&self) -> Option<(Vec<Vec<GridCell>>, usize)> {
+        let term = self.term.lock();
+        let (rows, cols) = (term.screen_lines(), term.columns());
+        let display_offset = term.grid().display_offset();
+        let grid = term.grid();
+        let mut out = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let mut line = Vec::with_capacity(cols);
+            for col in 0..cols {
+                let point = alacritty_terminal::index::Point::new(
+                    alacritty_terminal::index::Line(row as i32 - display_offset as i32),
+                    alacritty_terminal::index::Column(col),
+                );
+                line.push(conv_cell(&grid[point]));
+            }
+            out.push(line);
+        }
+        Some((out, display_offset))
     }
 
     fn grid_snapshot_into(&self, out: &mut GridSnapshot) -> bool {
