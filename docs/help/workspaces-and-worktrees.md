@@ -231,9 +231,10 @@ are refused before anything is stopped or closed. The status line gives the
 reason and, for a locked worktree, the `git worktree unlock` command to run.
 The same refusal applies to `thegn wt rm`.
 
-For `thegn wt rm`, `--yes` skips only the confirmation prompt. If pulling a
-provider sandbox fails or it has uncommitted changes, the command keeps both
-the sandbox and its worktree row. Add `--discard-sandbox` to allow that loss;
+For `thegn wt rm`, `--yes` skips only the confirmation prompt. If pulling
+commits or synced files from a provider sandbox fails, or it has uncommitted
+changes, the command keeps both the sandbox and its worktree row. Add
+`--discard-sandbox` to allow that loss;
 without `--yes`, the confirmation names the sandbox and the work that may be
 lost. Deprecated `--force` acts as `--yes --discard-sandbox` and prints a
 warning. The combined flags retain the legacy hook-veto override and offline
