@@ -596,7 +596,10 @@ it before owner metadata disappears. The secret MUST NOT appear in argv, logs,
 DB audit text, transcripts, or generated artifacts, and the endpoint MUST
 satisfy the remote control confidentiality policy. A serving-daemon registry
 row is live only when its heartbeat is not in the future and is within the
-heartbeat freshness window.
+heartbeat freshness window. Rotation progress SHALL persist secret-free
+pending, verified, active, and retiring states. On restart, a pending successor
+that is authenticated by remote read-back SHALL be promoted; an unpublished or
+unverifiable successor SHALL be revoked while its predecessor remains usable.
 
 #### Scenario: Destroy revokes the sprite token
 
@@ -610,6 +613,20 @@ heartbeat freshness window.
   still valid for the same origin, account/host, and worktree
 - **THEN** the credential is reused without exposing it in argv or revoking the
   token already exported by a live pane
+
+#### Scenario: Restart recovers a published successor
+
+- **WHEN** a process restarts after remote publication but before recording the
+  active state
+- **THEN** authenticated read-back promotes that successor and the old grant is
+  retired only after the successor is verified
+
+#### Scenario: Restart discards an unpublished successor
+
+- **WHEN** a process restarts with a pending successor that is absent from the
+  remote credential file
+- **THEN** only the successor grant is revoked and the predecessor remains
+  usable
 
 ### Requirement: Host enqueue resolves registered remote metadata
 
