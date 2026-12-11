@@ -2,6 +2,23 @@
 
 ## MODIFIED Requirements
 
+### Requirement: Apple containers are recreated when policy identity is unverifiable
+
+Thegn SHALL NOT reuse or automatically remove a running Apple sandbox
+container for a later launch, because Apple's runtime does not expose verified
+owner and policy identity. It SHALL refuse that launch and leave the existing
+container and workspace data untouched. The create path MAY verify mounts on a
+fresh container.
+
+#### Scenario: Apple policy changes between launches
+
+- **WHEN** a later Apple launch has unchanged mounts but a changed static
+  control, such as its memory limit
+- **THEN** launch is refused, and the prior container and workspace data are
+  left untouched
+
+## MODIFIED Requirements
+
 ### Requirement: Per-worktree tunnel via a sidecar leaves the host untouched
 
 A worktree MAY attach to its own overlay network through a per-worktree sidecar container whose network namespace the worktree joins (`--network container:<sidecar>`); thegn MUST NOT embed a tunnel datapath, and the host's networking (including any host `tailscaled`) MUST remain unchanged.

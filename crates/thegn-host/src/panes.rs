@@ -524,7 +524,7 @@ pub(crate) fn terminal_launch_spec_for_group(
             Ok(None) => {
                 let mut warnings = Vec::new();
                 let admission = match admit_terminal(
-                    &cfg.sandbox,
+                    &terminal_sandbox_config(&cfg.sandbox, backend),
                     backend,
                     TerminalOutcome::HostFallback,
                     &mut warnings,
@@ -569,7 +569,7 @@ pub(crate) fn terminal_launch_spec_for_group(
         if !truth.degraded {
             let mut warnings = Vec::new();
             let admission = admit_terminal(
-                &cfg.sandbox,
+                &terminal_sandbox_config(&cfg.sandbox, backend),
                 backend,
                 TerminalOutcome::Wrapped(wrapped.isolation),
                 &mut warnings,
@@ -602,7 +602,7 @@ pub(crate) fn terminal_launch_spec_for_group(
         }
         let mut warnings = truth.warning.into_iter().collect::<Vec<_>>();
         let admission = admit_terminal(
-            &cfg.sandbox,
+            &terminal_sandbox_config(&cfg.sandbox, backend),
             backend,
             TerminalOutcome::DegradedToHost,
             &mut warnings,
@@ -684,6 +684,17 @@ fn admit_terminal(
     };
     crate::sandbox_admission::admit(sb, actual, "terminal", false, warnings)
         .map_err(|error| error.context(format!("requested terminal sandbox `{requested}`")))
+}
+
+fn terminal_sandbox_config(
+    sandbox: &thegn_core::config::SandboxConfig,
+    backend: &str,
+) -> thegn_core::config::SandboxConfig {
+    let mut effective = sandbox.clone();
+    effective.enabled = true;
+    effective.backend = thegn_core::config::SandboxBackend::from_str_validated(backend)
+        .unwrap_or(thegn_core::config::SandboxBackend::Auto);
+    effective
 }
 
 /// Apply the resource ceiling to a terminal pane that is running **uncontained**
@@ -3479,6 +3490,34 @@ mod tests {
             "{}",
             halt.reason
         );
+    }
+
+    #[test]
+    fn terminal_requested_backend_uses_effective_policy_for_fallback_admission() {
+        for (enabled, global_backend) in [
+            (false, thegn_core::config::SandboxBackend::Bwrap),
+            (true, thegn_core::config::SandboxBackend::None),
+        ] {
+            let mut cfg = thegn_core::config::Config::default();
+            cfg.sandbox.enabled = enabled;
+            cfg.sandbox.backend = global_backend;
+            cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
+            let error = terminal_launch_spec_for_group(
+                &cfg,
+                "",
+                "definitely-not-a-backend",
+                "terminal-effective-policy",
+            )
+            .expect_err("requested sandbox must not fall back to host under implicit floor");
+            assert!(error.downcast_ref::<crate::agent::SandboxHalt>().is_some());
+        }
+
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.sandbox.enabled = false;
+        cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
+        let deliberate_host = terminal_launch_spec_for_group(&cfg, "", "host", "terminal-host")
+            .expect("explicit host selection remains available");
+        assert_eq!(deliberate_host.backend, "host");
     }
 
     #[test]

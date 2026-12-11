@@ -264,13 +264,37 @@ fn isolation_json(report: &thegn_core::sandbox_floor::IsolationReport) -> serde_
         "resolved": {
             "backend": report.resolved.backend.label(),
             "class": report.resolved.class.as_str(),
+            "network": report.requested.network.resolved().as_str(),
         },
         "enforced": {
             "floor": report.enforced.floor.as_str(),
             "containment": report.enforced.containment.as_str(),
             "file_access": report.enforced.file_access,
+            "network": enforced_network_label(
+                report.requested.network,
+                report.resolved.backend,
+                report.resolved.class,
+            ),
         },
     })
+}
+
+fn enforced_network_label(
+    requested: thegn_core::config::Network,
+    backend: thegn_core::sandbox::Backend,
+    class: thegn_core::capabilities::IsolationClass,
+) -> &'static str {
+    use thegn_core::config::Network;
+    use thegn_core::sandbox::Backend;
+    if class == thegn_core::capabilities::IsolationClass::ProviderManaged {
+        return "provider-managed (unverified)";
+    }
+    match (backend, requested.resolved()) {
+        (Backend::None, _) => "host",
+        (Backend::Apple, Network::None | Network::Host) => "nat (requested mode unsupported)",
+        (_, Network::Allowlist) => "none",
+        (_, network) => network.as_str(),
+    }
 }
 
 /// Token-level warning heuristic for harnesses that offer a full-access mode.
@@ -7466,12 +7490,13 @@ fn isolation_lines(report: &thegn_core::sandbox_floor::IsolationReport) -> [Stri
             thegn_core::sandbox_floor::file_access_str(report.requested.file_access),
         ),
         format!(
-            "  resolved      `{}` at `{}`",
+            "  resolved      `{}` at `{}`, network `{}`",
             report.resolved.backend.label(),
             report.resolved.class.as_str(),
+            report.requested.network.resolved().as_str(),
         ),
         format!(
-            "  enforced      floor: {}; containment: {}; file access: {}",
+            "  enforced      floor: {}; containment: {}; file access: {}; network: {}",
             report.enforced.floor.as_str(),
             report.enforced.containment.as_str(),
             if report.enforced.file_access {
@@ -7479,6 +7504,11 @@ fn isolation_lines(report: &thegn_core::sandbox_floor::IsolationReport) -> [Stri
             } else {
                 "NOT ENFORCED"
             },
+            enforced_network_label(
+                report.requested.network,
+                report.resolved.backend,
+                report.resolved.class,
+            ),
         ),
     ]
 }
@@ -10707,6 +10737,9 @@ args = ["--verbose"]
         assert_eq!(contained["requested"]["isolation_floor"], "shared-kernel");
         assert_eq!(contained["requested"]["isolation_floor_source"], "default");
         assert_eq!(contained["resolved"]["class"], "shared-kernel");
+        assert_eq!(contained["requested"]["network"], "nat");
+        assert_eq!(contained["resolved"]["network"], "nat");
+        assert_eq!(contained["enforced"]["network"], "nat");
         assert_eq!(contained["enforced"]["floor"], "met");
 
         let uncontained =
@@ -10714,12 +10747,17 @@ args = ["--verbose"]
                 .clone();
         assert_eq!(uncontained["enforced"]["floor"], "missed-refuse");
         assert_eq!(uncontained["enforced"]["containment"], "not-contained");
+        assert_eq!(uncontained["enforced"]["network"], "host");
 
         let provider =
             sandbox_json_with(&cfg, Backend::None, IsolationClass::ProviderManaged)["isolation"]
                 .clone();
         assert_eq!(
             provider["enforced"]["floor"],
+            "provider-managed (unverified)"
+        );
+        assert_eq!(
+            provider["enforced"]["network"],
             "provider-managed (unverified)"
         );
     }
@@ -10738,8 +10776,10 @@ args = ["--verbose"]
         assert!(lines[0].contains("floor `shared-kernel` (default, on miss: fail)"));
         assert!(lines[1].starts_with("  resolved"));
         assert!(lines[1].contains("`bwrap` at `shared-kernel`"));
+        assert!(lines[1].contains("network `nat`"));
         assert!(lines[2].starts_with("  enforced"));
         assert!(lines[2].contains("floor: met; containment: contained:shared-kernel"));
+        assert!(lines[2].contains("network: nat"));
 
         let uncontained = thegn_core::sandbox_floor::isolation_report(
             &cfg.sandbox,

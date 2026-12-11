@@ -287,9 +287,12 @@ thegn manages directly, thegn SHALL verify that its `thegn.worktree` label
 matches the versioned digest of the requested sandbox's encoded worktree path.
 A foreign, missing, or unreadable owner SHALL cause launch refusal while
 leaving the live container untouched. Legacy containers without an owner label
-require explicit migration. Compose-managed and Apple containers remain outside
-this guarantee; Compose has a separate lifecycle path, and Apple's runtime has
-no verified label interface.
+require explicit migration. Compose-managed containers remain outside this
+guarantee because Compose has a separate lifecycle path. Apple's runtime has no
+verified owner label or complete live-policy interface, so a running Apple
+container MUST NOT be reused or removed automatically. thegn SHALL refuse the
+launch and leave the container and workspace data untouched. A fresh Apple
+container remains usable after the create path verifies its mounts.
 
 The `thegn.policy` reuse label SHALL cover every static input that changes
 container isolation, including the host home root used to derive sealed-home

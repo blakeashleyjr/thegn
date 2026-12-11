@@ -3685,6 +3685,12 @@ fn parse_apple_inspect_sealed(
     (true, mounts_match(&req, &active, sealed, nix_expected))
 }
 
+fn apple_policy_reusable(_expected: &str, _observed: &str, _mounts_match: bool) -> bool {
+    // The runtime does not expose a verifiable policy identity. A label-shaped
+    // value supplied by a caller cannot authorize retained reuse.
+    false
+}
+
 /// Force-remove this spec's container on the SAME daemon `run -d` creates it on.
 ///
 /// Must go through `oci_prefix` (which carries `sudo -n` for rootful, and
@@ -3781,9 +3787,13 @@ pub(crate) fn foreign_owner_refusal(
 /// Return `(running, reusable)` after checking the policy label, mounts, and
 /// the runtime image id against the current local image id. Docker reports
 /// both ids as `sha256:<64 hex>`; Podman reports both as bare 64-hex ids.
-/// Apple retains its mount-only check because its CLI has no verified Go
-/// templates or image-id probe (THE-513 residual).
+/// Apple containers are always recreated because its CLI has no verified
+/// policy label, complete live-policy probe, or image-id probe.
 fn container_status(spec: &SandboxSpec) -> (bool, bool) {
+    container_status_for_create(spec, false)
+}
+
+fn container_status_for_create(spec: &SandboxSpec, after_create: bool) -> (bool, bool) {
     let sealed = spec.seal_home.is_some();
     let nix_expected = emits_nix_bind(spec);
     let expected_fp = expected_policy(spec);
@@ -3815,8 +3825,19 @@ fn container_status(spec: &SandboxSpec) -> (bool, bool) {
                 return (false, false); // container doesn't exist
             }
             let req: Vec<&str> = required.iter().copied().collect();
-            // Apple has no verified policy label; mount-only reuse is a THE-513 residual.
-            return parse_apple_inspect_sealed(&stdout, &req, sealed, nix_expected);
+            // Apple has no verified policy identity. Existing containers are
+            // never retained across launches; the post-create probe may still
+            // verify mounts for the container just created from this spec.
+            let (running, mounts_match) =
+                parse_apple_inspect_sealed(&stdout, &req, sealed, nix_expected);
+            return (
+                running,
+                if after_create {
+                    mounts_match
+                } else {
+                    apple_policy_reusable(&expected_fp, "", mounts_match)
+                },
+            );
         }
         argv.extend([
             "container".into(),
@@ -3985,7 +4006,7 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
     ) -> Result<bool, anyhow::Error> {
         use crate::progress::{SandboxPhase, emit};
 
-        let (running, reusable) = container_status(spec);
+        let (running, reusable) = container_status_for_create(spec, true);
         match crate::sandbox_mountcheck::post_create_verdict(
             running,
             reusable,
@@ -4029,12 +4050,22 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
         // this name. Require the exact path label before either reusing or
         // replacing a live container; legacy and unreadable containers are
         // retained for explicit migration. Apple's runtime cannot emit or
-        // inspect these labels, so its existing mount-only path remains a
-        // known THE-513 gap.
+        // inspect these labels, so its retained containers are recreated.
         if spec.backend != Backend::Apple
             && let Some(error) = foreign_owner_refusal(spec, &container_owner(spec))
         {
             return Err(anyhow::Error::new(error));
+        }
+        if spec.backend == Backend::Apple {
+            return Err(anyhow::Error::new(refusal(
+                spec,
+                RefusalClass::ContainerOwner,
+                None,
+                format!(
+                    "sandbox container '{}' is running, but Apple container cannot verify its owner or live policy; it was left untouched and this launch was refused",
+                    spec.name
+                ),
+            )));
         }
         if mounts_ok {
             return Ok(()); // already running with the correct mounts
