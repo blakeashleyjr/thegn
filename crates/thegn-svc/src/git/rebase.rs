@@ -583,6 +583,20 @@ pub trait RebaseOps: GitBackend {
         reword_within(self, loc, sha, message, opts, super::MUTATION_LOCK_WAIT)
     }
 
+    /// Change a commit's author identity and/or author timestamp while keeping
+    /// its message and tree. An older target is edited by its exact object id;
+    /// staged changes are parked and restored as staged around the rebase.
+    fn amend_author_date(
+        &self,
+        loc: &GitLoc,
+        sha: &str,
+        identity: Option<&str>,
+        date: Option<&str>,
+        opts: &RebaseOpts,
+    ) -> Result<()> {
+        amend_author_date_within(self, loc, sha, identity, date, opts, super::MUTATION_LOCK_WAIT)
+    }
+
     /// Amend an old commit with the currently staged changes: a fixup commit
     /// placed (by sha, immune to subject collisions) directly after its
     /// target, then an autosquash-style rebase.
@@ -881,6 +895,143 @@ fn reword_within<T: RebaseOps + ?Sized>(
             }
         }
         res
+    })
+}
+
+/// Validate optional author fields before a history rewrite is admitted.
+pub fn validate_author_metadata(identity: Option<&str>, date: Option<&str>) -> Result<()> {
+    parse_author_metadata(identity, date).map(|_| ())
+}
+
+fn parse_author_metadata(
+    identity: Option<&str>,
+    date: Option<&str>,
+) -> Result<(Option<String>, Option<String>, Option<String>)> {
+    let (name, email) = match identity {
+        Some(identity) => {
+            let Some((name, email)) = identity
+                .trim()
+                .strip_suffix('>')
+                .and_then(|value| value.rsplit_once(" <"))
+            else {
+                bail!("author must use Name <email> format");
+            };
+            let (name, email) = (name.trim(), email.trim());
+            let has_control = |value: &str| {
+                value.chars().any(|ch| matches!(ch, '\n' | '\r' | '\0'))
+            };
+            if name.is_empty() || email.is_empty() || has_control(name) || has_control(email) {
+                bail!("author must use a non-empty Name <email> identity");
+            }
+            (Some(name.to_owned()), Some(email.to_owned()))
+        }
+        None => (None, None),
+    };
+    let normalized_date = match date {
+        Some(date) => {
+            let parsed = chrono::DateTime::parse_from_rfc3339(date.trim()).map_err(|_| {
+                anyhow!("author date must be RFC3339, for example 2025-04-03T12:30:00Z")
+            })?;
+            Some(parsed.format("%s %z").to_string())
+        }
+        None => None,
+    };
+    if name.is_none() && normalized_date.is_none() {
+        bail!("enter an author identity or timestamp");
+    }
+    Ok((name, email, normalized_date))
+}
+
+fn amend_author_date_within<T: RebaseOps + ?Sized>(
+    backend: &T,
+    loc: &GitLoc,
+    sha: &str,
+    identity: Option<&str>,
+    date: Option<&str>,
+    opts: &RebaseOpts,
+    wait: Duration,
+) -> Result<()> {
+    let (name, email, normalized_date) = parse_author_metadata(identity, date)?;
+    let sha = op::revision(sha)?;
+
+    with_rebase_txn(loc, &["rebase", "-i"], wait, || {
+        let selected = run_read(loc, &["rev-parse", "--verify", &format!("{sha}^{{commit}}")])?;
+        let head = head_oid(loc)?;
+        let is_head = selected.trim() == head;
+        let amend = |loc: &GitLoc| -> Result<()> {
+            let mut envs: Vec<(&str, &str)> = Vec::new();
+            if let Some(name) = name.as_deref() {
+                envs.push(("GIT_AUTHOR_NAME", name));
+            }
+            if let Some(email) = email.as_deref() {
+                envs.push(("GIT_AUTHOR_EMAIL", email));
+            }
+            if let Some(date) = normalized_date.as_deref() {
+                envs.push(("GIT_AUTHOR_DATE", date));
+            }
+            let mut args = gpg_args(opts.override_gpg).to_vec();
+            args.extend([
+                "commit",
+                "--amend",
+                "--only",
+                "--allow-empty",
+                "--no-verify",
+                "--no-edit",
+            ]);
+            run_w(loc, &envs, &args).map(|_| ())
+        };
+        if is_head {
+            return amend(loc);
+        }
+
+        let staged = loc
+            .git_command(&["diff", "--cached", "--quiet"])
+            .output()
+            .map(|output| !output.status.success())
+            .unwrap_or(false);
+        if staged {
+            run_w(
+                loc,
+                &[],
+                &[
+                    "stash",
+                    "push",
+                    "--staged",
+                    "--quiet",
+                    "-m",
+                    "thegn author update",
+                ],
+            )
+            .context("park staged changes for the author update rebase")?;
+        }
+        let rewrite = || -> Result<()> {
+            let base = base_for(loc, sha)?;
+            let todo = todo_for(loc, &base)?;
+            let todo = retag(&todo, &[sha], TodoAction::Edit)?;
+            match rebase_with_todo(loc, &base, &todo, opts)? {
+                RebaseOutcome::Paused => {}
+                RebaseOutcome::Conflict => {
+                    bail!("rebase hit a conflict before the author update stop")
+                }
+                RebaseOutcome::Done => bail!("rebase did not stop at the selected commit"),
+            }
+            amend(loc)?;
+            match backend.rebase_continue(loc)? {
+                RebaseOutcome::Done => Ok(()),
+                RebaseOutcome::Conflict => {
+                    bail!("conflict while replaying commits after the author update")
+                }
+                RebaseOutcome::Paused => bail!("rebase paused unexpectedly after the author update"),
+            }
+        };
+        let result = rewrite();
+        if staged {
+            let pop = run_w(loc, &[], &["stash", "pop", "--index", "--quiet"]);
+            if result.is_ok() {
+                pop.context("restore parked staged changes after the author update")?;
+            }
+        }
+        result
     })
 }
 
@@ -1712,6 +1863,114 @@ mod tests {
         assert_eq!(r.out(&["status", "--porcelain"]), "A  junk.txt");
         let files = touched(&r, "HEAD");
         assert!(!files.contains("junk.txt"), "staged file swept in: {files}");
+    }
+
+    #[test]
+    fn amend_author_date_targets_exact_sha_and_preserves_staged_changes() {
+        let r = repo("author-date");
+        r.commit_file("f1.txt", "1\n", "c1");
+        r.commit_file("f2.txt", "2\n", "dup");
+        let older_dup = r.head();
+        r.commit_file("f3.txt", "3\n", "c3");
+        r.commit_file("f4.txt", "4\n", "dup");
+        let old_tree = r.out(&["rev-parse", "HEAD^{tree}"]);
+        let older_date = r.out(&["show", "-s", "--format=%aI", &older_dup]);
+        std::fs::write(r.dir.join("staged.txt"), "staged\n").unwrap();
+        git_in(&r.dir, &["add", "staged.txt"]);
+
+        CliGit
+            .amend_author_date(
+                &r.loc(),
+                &older_dup,
+                Some("Updated Author <updated@example.test>"),
+                None,
+                &opts(),
+            )
+            .unwrap();
+
+        assert_eq!(r.subjects(), ["dup", "c3", "dup", "c1"]);
+        assert_eq!(r.out(&["rev-parse", "HEAD^{tree}"]), old_tree);
+        assert_eq!(r.out(&["status", "--porcelain"]), "A  staged.txt");
+        let dups = r.out(&["log", "--format=%H%x1f%s"]);
+        let dup_shas: Vec<&str> = dups
+            .lines()
+            .filter_map(|line| {
+                let (sha, subject) = line.split_once('\u{1f}')?;
+                (subject == "dup").then_some(sha)
+            })
+            .collect();
+        assert_eq!(dup_shas.len(), 2);
+        let older_author = r.out(&[
+            "show",
+            "-s",
+            "--format=%an%x1f%ae%x1f%aI",
+            dup_shas[1],
+        ]);
+        assert_eq!(
+            older_author,
+            format!("Updated Author\u{1f}updated@example.test\u{1f}{older_date}")
+        );
+        assert_ne!(dup_shas[1], older_dup);
+
+        CliGit
+            .amend_author_date(
+                &r.loc(),
+                dup_shas[1],
+                None,
+                Some("2001-02-03T04:05:06+02:00"),
+                &opts(),
+            )
+            .unwrap();
+        let dups_after_date = r.out(&["log", "--format=%H%x1f%s"]);
+        let older_after_date = dups_after_date
+            .lines()
+            .filter_map(|line| {
+                let (sha, subject) = line.split_once('\u{1f}')?;
+                (subject == "dup").then_some(sha)
+            })
+            .nth(1)
+            .unwrap();
+        assert_eq!(
+            r.out(&["show", "-s", "--format=%aI", older_after_date]),
+            "2001-02-03T04:05:06+02:00"
+        );
+
+        let head_before = r.head();
+        let previous_identity = r.out(&["show", "-s", "--format=%an%x1f%ae", "HEAD"]);
+        CliGit
+            .amend_author_date(
+                &r.loc(),
+                &head_before,
+                None,
+                Some("2020-01-02T03:04:05Z"),
+                &opts(),
+            )
+            .unwrap();
+        assert_eq!(
+            r.out(&["show", "-s", "--format=%an%x1f%ae", "HEAD"]),
+            previous_identity
+        );
+        assert_eq!(
+            r.out(&["show", "-s", "--format=%aI", "HEAD"]),
+            "2020-01-02T03:04:05+00:00"
+        );
+        assert_eq!(r.out(&["status", "--porcelain"]), "A  staged.txt");
+    }
+
+    #[test]
+    fn malformed_author_date_is_rejected_before_mutation() {
+        let r = linear("author-date-invalid");
+        let head = r.head();
+        let author = r.out(&["show", "-s", "--format=%an%x1f%ae%x1f%aI", "HEAD"]);
+        let error = CliGit
+            .amend_author_date(&r.loc(), &head, None, Some("not a date"), &opts())
+            .unwrap_err();
+        assert!(error.to_string().contains("RFC3339"), "{error}");
+        assert_eq!(r.head(), head);
+        assert_eq!(
+            r.out(&["show", "-s", "--format=%an%x1f%ae%x1f%aI", "HEAD"]),
+            author
+        );
     }
 
     #[test]

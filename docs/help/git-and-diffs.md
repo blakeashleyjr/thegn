@@ -74,9 +74,12 @@ custom patch; `W` diffs the selection against the mark. Merge commits show
 their diff against the first parent. If there are no changed files, the view
 says so; if commit files cannot be read, it reports that state. `E` edits
 (interactive rebase stopping at the commit); bare `e` is always the panel
-width cycle. Rebase `s` (squash), `f` (fixup), and `d` (drop) ask for
-confirmation first; `i` plans from the selected commit and refuses merge
-ranges. `B` marks the selected commit as a rebase base; press `B` on the
+width cycle. `r` rewords the selected commit; `u` opens author/date editing,
+where the author identity (`Name <email>`) and RFC3339 author timestamp can
+be changed independently by leaving either prompt blank. Rebase `s` (squash),
+`f` (fixup), and `d` (drop) ask for confirmation first; `i` plans from the
+selected commit and refuses merge ranges. `B` marks the selected commit as a
+rebase base; press `B` on the
 marked commit to clear it, or on another commit to move the mark. With a mark,
 `i` plans the commits after it up to HEAD and refuses if the mark is HEAD, is
 not an ancestor, or is gone (press `B` to

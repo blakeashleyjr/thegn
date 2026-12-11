@@ -4046,6 +4046,13 @@ enum GitInputKind {
     Reword {
         sha: String,
     },
+    AmendAuthorIdentity {
+        sha: String,
+    },
+    AmendAuthorDate {
+        sha: String,
+        identity: Option<String>,
+    },
     StashPush {
         mode: crate::gitmut::StashMode,
     },
@@ -5119,6 +5126,17 @@ fn handle_git_msg(
                 ));
             }
         }
+        GitMsg::AmendAuthorDate => {
+            if let Some(c) = sel_commit(panel_ui, model) {
+                *ov.input = Some((
+                    menu::InputOverlay::new(
+                        format!("author {} (Name <email>; blank to keep)", c.short),
+                        "",
+                    ),
+                    GitInputKind::AmendAuthorIdentity { sha: c.sha },
+                ));
+            }
+        }
         GitMsg::Squash | GitMsg::Fixup => {
             if let Some((oldest, targets)) = gitui::commit_selection(&panel_ui.git, &model.panel) {
                 panel_ui.git.sel_anchor = None;
@@ -5955,6 +5973,29 @@ fn handle_git_input_submit(
         GitInputKind::Reword { sha } => {
             if !require(model) {
                 enqueue(panel_ui, model, GitOp::Reword { sha, message: text });
+            }
+        }
+        GitInputKind::AmendAuthorIdentity { sha } => {
+            let identity = (!trimmed.is_empty()).then_some(trimmed.clone());
+            *ov.input = Some((
+                menu::InputOverlay::new("author date (RFC3339; blank to keep)", ""),
+                GitInputKind::AmendAuthorDate { sha, identity },
+            ));
+        }
+        GitInputKind::AmendAuthorDate { sha, identity } => {
+            let date = (!trimmed.is_empty()).then_some(trimmed.clone());
+            if identity.is_none() && date.is_none() {
+                model.status = "empty input — cancelled".into();
+            } else {
+                enqueue(
+                    panel_ui,
+                    model,
+                    GitOp::AmendAuthorDate {
+                        sha,
+                        identity,
+                        date,
+                    },
+                );
             }
         }
         GitInputKind::StashPush { mode } => {
