@@ -29,7 +29,9 @@ contract are accepted.
       separate from remote install/cache state.
 - [ ] 3.2 Implement remote managed delivery as default-off through the single
       accepted seam. Test AI-disabled and passthrough no-op behavior, unchanged
-      request bytes, and that package code is never executed.
+      route forwarding relative to the normal registry-off baseline, stale
+      managed-content removal before launch, and that package code is never
+      executed.
 
 ## 4. Reconcile and verify
 
