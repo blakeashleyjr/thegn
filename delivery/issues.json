@@ -424,7 +424,8 @@
       "issue": "THE-427",
       "project": "Runtime Security & Host Architecture",
       "changes": [
-        "harden-nix-copy-proxy-lifecycle"
+        "harden-nix-copy-proxy-lifecycle",
+        "scope-provider-nix-store-reuse"
       ]
     },
     {

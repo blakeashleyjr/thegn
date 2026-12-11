@@ -823,6 +823,12 @@ fn recycle_spare(cfg: &Config, env_name: &str, spare: &PoolSpare, current_lock: 
     let Some(env) = cfg.env.get(env_name) else {
         return false;
     };
+    if env.provider.host_cache {
+        thegn_core::msg::warn(&format!(
+            "warm pool: refusing checkpoint reuse for {name}; host-cache store trust scope is not recorded"
+        ));
+        return false;
+    }
     let Some(provider) = crate::agent::provider_for_named(&env.provider, name) else {
         return false;
     };

@@ -54,19 +54,26 @@ redacted view: the bundle is made for sharing.
 The **Provider dev-env cache** section prints the host-cache signer name,
 closure scope, provider-store/checkpoint sharing scope, and verification state.
 `doctor --json` exposes these as `signer`, `closure_scope`, `sharing_scope`,
-and `verification`, plus `require_sigs` and `require_sigs_explicit`. It never
-prints public or secret key material.
+`selected_store`, `host_cache_admission_state`, and `verification`, plus
+`require_sigs` and `require_sigs_explicit`. The `host_cache` setting is
+configuration; `host_cache_effective` reports whether the bridge and provider
+make that cache available. It never prints public or secret key material.
 
-When host-cache substitution is configured, Nix keeps signature checks enabled
-and verifies the installation signer on cache metadata before accepting a
-substitution; it also checks downloaded bytes against the signed NAR hash.
-Unsigned or incorrectly signed cache content therefore cannot be newly
-registered through this substituter. The current signer authorizes every
-installation-signed store path, though; there is no per-worktree closure
-manifest yet. Provider stores and their checkpoints can persist, so this
-signature guarantee does not claim that a reused store is partitioned by
-worktree, revision, or launch policy. Doctor labels that broader closure scope
-and sharing scope explicitly.
+For an effective host cache, the server offers only paths signed by the
+installation key, and the sandbox trusts that public key while leaving Nix's
+`require-sigs` check enabled. Nix checks signatures from its configured trusted
+keys; the installation-signing policy is the host cache's admission boundary,
+not a special Nix rule. Nix also checks downloaded bytes against the NAR hash
+from the signed metadata. This applies to input-addressed paths; content
+addressing provides its own hash check. The signing key covers every
+installation-signed path, and there is no per-worktree closure manifest.
+
+The selected provider store is `/nix/store` and it persists with provider
+checkpoints. Because older checkpoints have no authenticated store trust-scope
+identity, manual checkpoint restore and warm-spare recycling are refused when
+host-cache substitution is configured. This does not establish a per-worktree
+boundary for already shared provider stores; doctor reports the broader
+closure and sharing scopes. See Nix's [`require-sigs` documentation](https://releases.nixos.org/nix/nix-2.32.3/manual/command-ref/conf-file.html#conf-require-sigs).
 
 `thegn doctor` also lists a "Worktree sandbox pins" section: one line per
 pinned worktree as `<path>: <pinned profile> (default <profile>; same|differs)`,

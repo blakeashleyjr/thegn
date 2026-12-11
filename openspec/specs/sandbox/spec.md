@@ -2072,3 +2072,28 @@ cache metadata before registering the substituted path.
   by a different key
 - **THEN** Nix refuses that substitution before registering the path, while
   signature verification remains enabled
+
+### Requirement: Persistent provider Nix state is bound to authenticated trust scope
+
+Provider Nix stores and checkpoints SHALL be reused only when their admitted
+cache signer, closure scope, worktree/revision identity, tunnel generation, and
+launch security policy match the current sandbox. A restart or restore whose
+trust scope cannot be established, including a legacy checkpoint, MUST use a
+fresh isolated store or refuse reuse. Egress-policy verification alone does
+not establish Nix store trust.
+
+#### Scenario: Restart changes worktree trust scope
+
+- **WHEN** a provider sandbox restarts for a different worktree or launch
+  security policy
+- **THEN** it reuses the existing Nix store only after the cache and tunnel
+  identities are revalidated against the new trust scope
+- **AND** otherwise it uses an isolated store or refuses startup
+
+#### Scenario: Checkpoint has no matching trust identity
+
+- **WHEN** a manual restore or warm-spare recycle selects a checkpoint without
+  an authenticated trust-scope identity matching the current worktree
+- **THEN** the provider refuses the restore/recycle or clears the Nix store
+  before reuse
+- **AND** a successful network-egress recheck alone does not admit the store

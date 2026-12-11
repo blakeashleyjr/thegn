@@ -35,9 +35,9 @@ impl InstallKeyStatus {
 }
 
 pub(crate) const HOST_CACHE_SCOPE: &str =
-    "installation-signed paths (no per-worktree closure manifest)";
+    "installation-signed paths (no per-worktree manifest)";
 pub(crate) const HOST_CACHE_SHARING_SCOPE: &str =
-    "provider Nix store and its persisted checkpoints";
+    "provider store and checkpoints";
 
 /// Facts from the provider's pure environment plan that affect the host cache
 /// signing boundary. `require_sigs` follows the same `host_cache_url` gate as
@@ -46,13 +46,20 @@ pub(crate) const HOST_CACHE_SHARING_SCOPE: &str =
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HostCachePlanFacts {
     pub(crate) host_cache: bool,
+    pub(crate) effective: bool,
     pub(crate) require_sigs: bool,
 }
 
-pub(crate) fn host_cache_plan_facts(host_cache: bool, bridge_present: bool) -> HostCachePlanFacts {
+pub(crate) fn host_cache_plan_facts(
+    host_cache: bool,
+    bridge_present: bool,
+    provider_supported: bool,
+) -> HostCachePlanFacts {
+    let effective = host_cache && bridge_present && provider_supported;
     HostCachePlanFacts {
         host_cache,
-        require_sigs: host_cache && bridge_present,
+        effective,
+        require_sigs: effective,
     }
 }
 
@@ -64,6 +71,8 @@ pub(crate) struct CacheSigningReport<'a> {
     pub(crate) closure_scope: &'static str,
     pub(crate) sharing_scope: &'static str,
     pub(crate) verification: &'static str,
+    pub(crate) admission_state: &'static str,
+    pub(crate) selected_store: &'static str,
     pub(crate) require_sigs: bool,
     pub(crate) require_sigs_explicit: bool,
 }
@@ -82,25 +91,25 @@ pub(crate) fn cache_signing_report<'a>(
         } else {
             "unused"
         },
-        scope: if plan.host_cache {
+        scope: if plan.effective {
             HOST_CACHE_SCOPE
         } else {
             "disabled"
         },
-        closure_scope: if plan.host_cache {
+        closure_scope: if plan.effective {
             HOST_CACHE_SCOPE
         } else {
             "disabled"
         },
-        sharing_scope: if plan.host_cache {
+        sharing_scope: if plan.effective {
             HOST_CACHE_SHARING_SCOPE
         } else {
             "disabled"
         },
-        verification: match (plan.host_cache, status) {
+        verification: match (plan.effective, status) {
             (false, _) => "Nix signatures required by default",
             (true, InstallKeyStatus::Present { .. }) => {
-                "Nix verifies the installation signer before import"
+                "host cache serves installation-signed paths; Nix checks trusted signatures"
             }
             (true, InstallKeyStatus::Missing) => {
                 "Nix signatures required; host-cache signer not provisioned"
@@ -109,6 +118,16 @@ pub(crate) fn cache_signing_report<'a>(
                 "Nix signatures required; invalid host-cache signer"
             }
         },
+        admission_state: if !plan.host_cache {
+            "disabled"
+        } else if !plan.effective {
+            "unavailable"
+        } else if status.name().is_some() {
+            "configured and admitted"
+        } else {
+            "configured but not admitted"
+        },
+        selected_store: "provider /nix/store",
         // The plan never writes require-sigs = false: explicit when the cache is effective, Nix's default otherwise.
         require_sigs: true,
         require_sigs_explicit: plan.host_cache && plan.require_sigs,
@@ -134,7 +153,7 @@ pub(crate) fn install_key_status() -> InstallKeyStatus {
     install_key_status_in(&parent.join("nix-signing"))
 }
 
-fn install_key_status_in(dir: &Path) -> InstallKeyStatus {
+pub(crate) fn install_key_status_in(dir: &Path) -> InstallKeyStatus {
     install_key_status_in_with_owner_check(dir, thegn_core::fsperm::owned_by_current_user)
 }
 
@@ -507,6 +526,7 @@ mod tests {
         for host_cache in [false, true] {
             let plan = HostCachePlanFacts {
                 host_cache,
+                effective: host_cache,
                 require_sigs: host_cache,
             };
             for status in &statuses {
