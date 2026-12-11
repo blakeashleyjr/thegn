@@ -318,10 +318,15 @@ END:VCALENDAR";
     assert_eq!(events.len(), 2);
     let override_event = &events[1];
     assert_eq!(override_event.status, EventStatus::Cancelled);
+    assert_eq!(override_event.sequence, Some(1));
     assert_eq!(
         override_event.recurrence_id.as_ref(),
         Some(&override_event.start)
     );
+    assert_eq!(report.cancellations().len(), 1);
+    assert_eq!(report.cancellations()[0].uid, "s");
+    assert_eq!(report.cancellations()[0].recurrence_id, override_event.recurrence_id);
+    assert_eq!(report.cancellations()[0].sequence, Some(1));
     assert!(
         !report
             .diagnostics()
@@ -355,6 +360,10 @@ END:VCALENDAR";
     let (events, report) = parse_report(input);
     assert!(events.is_empty());
     assert_eq!(report.cancelled_uids(), &[String::from("s")]);
+    assert_eq!(report.cancellations().len(), 1);
+    assert_eq!(report.cancellations()[0].uid, "s");
+    assert_eq!(report.cancellations()[0].recurrence_id, None);
+    assert_eq!(report.cancellations()[0].sequence, Some(1));
 }
 
 #[test]
@@ -366,6 +375,7 @@ END:VCALENDAR";
     let (events, report) = parse_report(input);
     assert!(events.is_empty());
     assert_eq!(report.cancelled_uids(), &[String::from("s")]);
+    assert_eq!(report.cancellations()[0].sequence, None);
 }
 
 #[test]
@@ -377,6 +387,7 @@ END:VCALENDAR";
     let (events, report) = parse_report(input);
     assert_eq!(events.len(), 1);
     assert!(report.cancelled_uids().is_empty());
+    assert!(report.cancellations().is_empty());
 }
 
 #[test]
@@ -404,6 +415,36 @@ END:VCALENDAR";
     let (events, _) = parse_report(input);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].status, EventStatus::Cancelled);
+    assert_eq!(events[0].sequence, Some(2));
+}
+
+#[test]
+fn tied_revisions_keep_both_components_and_report_the_cancellation() {
+    let input = "BEGIN:VCALENDAR\n\
+BEGIN:VEVENT\nUID:s\nRECURRENCE-ID:20261013T090000Z\nDTSTART:20261013T110000Z\nSEQUENCE:2\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:s\nRECURRENCE-ID:20261013T090000Z\nSTATUS:CANCELLED\nSEQUENCE:2\nEND:VEVENT\n\
+END:VCALENDAR";
+    let (events, report) = parse_report(input);
+    assert_eq!(events.len(), 2, "ties preserve in-document components");
+    assert!(events.iter().all(|event| event.sequence == Some(2)));
+    assert_eq!(report.cancellations().len(), 1);
+    assert_eq!(report.cancellations()[0].sequence, Some(2));
+    assert!(report.cancellations()[0].recurrence_id.is_some());
+}
+
+#[test]
+fn cancellation_revisions_are_scoped_to_each_component_uid() {
+    let input = "BEGIN:VCALENDAR\n\
+BEGIN:VEVENT\nUID:active\nSEQUENCE:4\nDTSTART:20261012T090000Z\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:cancelled\nSTATUS:CANCELLED\nSEQUENCE:5\nEND:VEVENT\n\
+END:VCALENDAR";
+    let (events, report) = parse_report(input);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].uid, "active");
+    assert_eq!(events[0].sequence, Some(4));
+    assert_eq!(report.cancellations().len(), 1);
+    assert_eq!(report.cancellations()[0].uid, "cancelled");
+    assert_eq!(report.cancellations()[0].sequence, Some(5));
 }
 
 #[test]
