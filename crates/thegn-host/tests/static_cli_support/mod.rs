@@ -101,6 +101,10 @@ impl Fixture {
         self.execute(command, stdout, None)
             .expect("static child must finish")
     }
+    pub fn run_command(&mut self, command: Command) -> Output {
+        self.execute(command, None, None)
+            .expect("static child must finish")
+    }
     fn execute(
         &mut self,
         mut command: Command,

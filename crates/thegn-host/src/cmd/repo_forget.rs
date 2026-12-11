@@ -402,13 +402,24 @@ fn resolve_registered(rows: &[WorkspaceRow], arg: &str) -> Result<String> {
             return Ok(found);
         }
     }
-    if given.is_absolute()
-        && given.is_dir()
-        && let Ok(candidate) = std::fs::canonicalize(&given)
-    {
+    if given.is_absolute() && given.is_dir() {
+        let resolved_given = match std::fs::canonicalize(&given) {
+            Ok(path) => Some(path),
+            Err(error) => {
+                tracing::debug!(
+                    path = %given.display(),
+                    %error,
+                    "cannot resolve repo path for containment lookup"
+                );
+                None
+            }
+        };
         let containing = rows
             .iter()
             .filter(|row| {
+                let Some(candidate) = resolved_given.as_ref() else {
+                    return false;
+                };
                 std::fs::canonicalize(&row.repo_path)
                     .is_ok_and(|root| candidate.starts_with(root))
             })

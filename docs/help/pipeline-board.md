@@ -30,6 +30,8 @@ the model; `stage: opus` means the stage overrode it; `model: none` means
 neither supplied one. A resolution failure is shown as `model error`, never as
 a blank. That arrow chain is the org chart: it is what makes the board read as
 a pipeline rather than as a row of unrelated buckets.
+Adjacent stage labels have a visible separator, and long names end in an
+ellipsis when the rail runs short of room.
 
 Every configured stage gets a column **even with no rows in it**, so a stage
 nobody has reached yet is visibly waiting rather than missing. Stages that show

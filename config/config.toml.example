@@ -8,15 +8,20 @@
 # ── Release channel ───────────────────────────────────────────────────────────
 # thegn ships in two channels. The regular (stable) build runs the AI-free
 # workspace shell — git/worktrees/panes/sidebar/panel, the command palette,
-# sessions, sandboxing, and the CLI merge/land/integrate queue. Several
-# subsystems are still experimental and are DISABLED in the stable build even if
-# the keys below are set: remotes ([sandbox.remote]), cloud execution providers
-# ([host.*]), the placement engine ([placement]), and voice mode ([voice]).
-# Plugin app tabs are available in stable.
-# Issue trackers ([issues]) are stable.
+# sessions, sandboxing, and the CLI merge/land/integrate queue. Stable admits
+# Kubernetes and provider environments plus the configured host pool. When
+# Iroh is compiled in, direct-Iroh commands share the stable `Remote` channel
+# gate. Individual surfaces may still restrict access; for example,
+# `thegn fleet` filters stable inventory to Sprites and Vercel. Plugin app tabs
+# and issue trackers are available in stable. Voice mode remains experimental
+# and disabled in stable even if `[voice]` is configured. The Lead agent
+# remains experimental except when in-app setup writes `[lead] preview = true`;
+# config resolution preserves that preview setting. The new sandbox backends
+# and related confinement, egress, plugin, preset, and escalation features are
+# experimental. `thegn doctor` lists each feature's channel status.
 # To enable the experimental subsystems, run the dev build (`nix run .#dev`,
-# installed as `thegn-dev`) or set THEGN_CHANNEL=dev for one run. `thegn doctor`
-# prints the resolved channel and which features it allows. There is no config
+# installed as `thegn-dev`) or set THEGN_CHANNEL=dev for one run. It prints the
+# resolved channel and which features it allows. There is no config
 # key for the channel — it is a property of the binary/env, not the config file.
 
 # ── macOS ─────────────────────────────────────────────────────────────────────
@@ -4503,7 +4508,7 @@ enabled = false
 #                             #   with a one-time warning
 # [placement.fleet_budget.fly] # hourly burn budget for one provider's sandboxes,
 #                             #   keyed by the env provider name (fly, sprites,
-#                             #   daytona, hetzner, digitalocean, machine0) and
+#                             #   vercel, daytona, hetzner, digitalocean, machine0) and
 #                             #   compared to the `thegn fleet cost` estimate
 # warn_hourly = 0.0           #   USD/h at which the masthead fleet badge turns
 #                             #   amber and `fleet cost` prints a budget line
