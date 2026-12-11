@@ -18735,7 +18735,13 @@ async fn event_loop<T: Terminal>(
         match polled {
             Ok(Some(InputEvent::Mouse(m))) => {
                 plugins_state.user_input();
-                crate::apps::note_mouse_event(&mut last_mouse_at, &m, std::time::Instant::now());
+                let dispatch = crate::apps::dispatch_app_tab_input(
+                    &app_host,
+                    &mut last_mouse_at,
+                    crate::apps::AppTabDispatchInput::Mouse(&m),
+                    std::time::Instant::now(),
+                );
+                debug_assert_eq!(dispatch, crate::apps::AppTabDispatch::MouseRecorded);
                 crate::perf_timing::observe_input(&mut input_at, std::time::Instant::now());
                 loop_perf.input_event();
                 use termwiz::input::MouseButtons;
@@ -21571,11 +21577,16 @@ async fn event_loop<T: Terminal>(
                     continue;
                 }
                 search_walk = None;
-                // Any Alt bracket/brace chord can be the torn head of a split
-                // SGR report. Guard it before both the tab intercept and keymap.
-                if crate::apps::is_mouse_residue_chord(k.modifiers, &k.key)
-                    && crate::apps::mouse_chord_is_residue(last_mouse_at, std::time::Instant::now())
-                {
+                let app_tab_dispatch = crate::apps::dispatch_app_tab_input(
+                    &app_host,
+                    &mut last_mouse_at,
+                    crate::apps::AppTabDispatchInput::Key {
+                        modifiers: k.modifiers,
+                        key: &k.key,
+                    },
+                    std::time::Instant::now(),
+                );
+                if app_tab_dispatch == crate::apps::AppTabDispatch::DiscardResidue {
                     continue;
                 }
                 // Top-level app tabs. Switch chords (Alt+1 = work, Alt+2.. =
@@ -21593,24 +21604,20 @@ async fn event_loop<T: Terminal>(
                 // With tiles enabled, Alt+1..N still shadows `summon-worktree-N`
                 // for the first N tabs by design; the sidebar hints agree.
                 {
-                    let target = crate::apps::app_tab_target_for_key(
-                        &app_host,
-                        k.modifiers,
-                        &k.key,
-                        last_mouse_at,
-                        std::time::Instant::now(),
-                    );
-                    if let Some(target) = target {
-                        if ensure_app_loaded(
+                    if let crate::apps::AppTabDispatch::Target(target) = app_tab_dispatch {
+                        let loaded = ensure_app_loaded(
                             &mut app_host,
                             target,
                             &app_tx,
                             &waker,
                             &current_config,
                         )
-                        .await
-                        {
-                            app_host.set_active(target);
+                        .await;
+                        if crate::apps::apply_app_tab_dispatch(
+                            &mut app_host,
+                            app_tab_dispatch,
+                            loaded,
+                        ) {
                             dirty = true;
                         }
                         continue;

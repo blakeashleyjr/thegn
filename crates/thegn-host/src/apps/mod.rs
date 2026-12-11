@@ -1093,7 +1093,7 @@ pub fn tab_chord(
 /// well above those stacked holds.
 const MOUSE_CHORD_GUARD: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// True when `chord` is a tab-cycle chord arriving within [`MOUSE_CHORD_GUARD`] of a
+/// True when `chord` is a tab-cycle chord arriving within `MOUSE_CHORD_GUARD` of a
 /// mouse event: a torn SGR report must not flip the app tab. Direct `Alt+<digit>`
 /// selects are not guarded.
 pub fn cycle_chord_is_mouse_residue(
@@ -1133,9 +1133,64 @@ pub fn is_mouse_residue_chord(
         && matches!(key, KeyCode::Char('[' | ']' | '{' | '}'))
 }
 
-/// Resolve the run loop's app-tab key intercept, including the mouse residue
-/// guard for cycle chords.
-pub(crate) fn app_tab_target_for_key(
+/// Input handled by the run loop's app-tab dispatch seam.
+pub(crate) enum AppTabDispatchInput<'a> {
+    Mouse(&'a termwiz::input::MouseEvent),
+    Key {
+        modifiers: termwiz::input::Modifiers,
+        key: &'a termwiz::input::KeyCode,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppTabDispatch {
+    MouseRecorded,
+    DiscardResidue,
+    Target(ActiveApp),
+    ForwardKey,
+}
+
+/// Apply the run loop's app-tab interception decision to a mouse or key input.
+/// `ForwardKey` remains distinct from `DiscardResidue`: the former continues
+/// through normal routing, while the latter is intentionally consumed.
+pub(crate) fn dispatch_app_tab_input(
+    host: &AppHost,
+    last_mouse: &mut Option<std::time::Instant>,
+    input: AppTabDispatchInput<'_>,
+    now: std::time::Instant,
+) -> AppTabDispatch {
+    match input {
+        AppTabDispatchInput::Mouse(event) => {
+            note_mouse_event(last_mouse, event, now);
+            AppTabDispatch::MouseRecorded
+        }
+        AppTabDispatchInput::Key { modifiers, key } => {
+            if is_mouse_residue_chord(modifiers, key) && mouse_chord_is_residue(*last_mouse, now) {
+                return AppTabDispatch::DiscardResidue;
+            }
+            app_tab_target_for_key(host, modifiers, key, *last_mouse, now)
+                .map_or(AppTabDispatch::ForwardKey, AppTabDispatch::Target)
+        }
+    }
+}
+
+/// Commit a claimed app-tab target after any lazy app loading has succeeded.
+pub(crate) fn apply_app_tab_dispatch(
+    host: &mut AppHost,
+    dispatch: AppTabDispatch,
+    loaded: bool,
+) -> bool {
+    if let AppTabDispatch::Target(target) = dispatch {
+        if loaded {
+            host.set_active(target);
+        }
+        loaded
+    } else {
+        false
+    }
+}
+
+fn app_tab_target_for_key(
     host: &AppHost,
     mods: termwiz::input::Modifiers,
     key: &termwiz::input::KeyCode,
@@ -1157,7 +1212,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn app_tab_intercept_ignores_drag_residue_but_keeps_deliberate_switches() {
+    fn app_tab_dispatch_ignores_drag_residue_but_keeps_deliberate_switches() {
         use termwiz::input::{KeyCode, Modifiers, MouseButtons, MouseEvent};
 
         let mut host = AppHost::new(vec![
@@ -1172,34 +1227,74 @@ mod tests {
         };
         let mouse_at = std::time::Instant::now();
         let mut last_mouse_at = None;
-        note_mouse_event(&mut last_mouse_at, &drag, mouse_at);
+        assert_eq!(
+            dispatch_app_tab_input(
+                &host,
+                &mut last_mouse_at,
+                AppTabDispatchInput::Mouse(&drag),
+                mouse_at,
+            ),
+            AppTabDispatch::MouseRecorded,
+        );
         let immediate = mouse_at + std::time::Duration::from_millis(100);
 
         for (modifiers, key) in [
             (Modifiers::ALT, KeyCode::Char('}')),
             (Modifiers::ALT | Modifiers::SHIFT, KeyCode::Char(']')),
         ] {
-            let target = app_tab_target_for_key(&host, modifiers, &key, last_mouse_at, immediate);
-            assert_eq!(target, None, "drag residue must not select a tab");
+            let dispatch = dispatch_app_tab_input(
+                &host,
+                &mut last_mouse_at,
+                AppTabDispatchInput::Key {
+                    modifiers,
+                    key: &key,
+                },
+                immediate,
+            );
+            assert_eq!(dispatch, AppTabDispatch::DiscardResidue);
+            assert!(!apply_app_tab_dispatch(&mut host, dispatch, true));
             assert_eq!(host.active_id(), Some("work"));
 
             let deliberate = mouse_at + std::time::Duration::from_millis(201);
-            let target = app_tab_target_for_key(&host, modifiers, &key, last_mouse_at, deliberate);
-            assert_eq!(target, Some(ActiveApp::Tile(0)));
-            host.set_active(target.expect("deliberate cycle selects a tab"));
+            let dispatch = dispatch_app_tab_input(
+                &host,
+                &mut last_mouse_at,
+                AppTabDispatchInput::Key {
+                    modifiers,
+                    key: &key,
+                },
+                deliberate,
+            );
+            assert_eq!(dispatch, AppTabDispatch::Target(ActiveApp::Tile(0)));
+            assert!(apply_app_tab_dispatch(&mut host, dispatch, true));
             assert_eq!(host.active_id(), Some("first"));
             host.set_active(ActiveApp::Work);
         }
 
-        let target = app_tab_target_for_key(
+        let dispatch = dispatch_app_tab_input(
             &host,
-            Modifiers::ALT,
-            &KeyCode::Char('3'),
-            last_mouse_at,
+            &mut last_mouse_at,
+            AppTabDispatchInput::Key {
+                modifiers: Modifiers::ALT,
+                key: &KeyCode::Char('3'),
+            },
             immediate,
         );
-        assert_eq!(target, Some(ActiveApp::Tile(1)));
-        host.set_active(target.expect("Alt+3 selects the second app tab"));
+        assert_eq!(dispatch, AppTabDispatch::Target(ActiveApp::Tile(1)));
+        assert!(apply_app_tab_dispatch(&mut host, dispatch, true));
+        assert_eq!(host.active_id(), Some("second"));
+
+        let unclaimed = dispatch_app_tab_input(
+            &host,
+            &mut last_mouse_at,
+            AppTabDispatchInput::Key {
+                modifiers: Modifiers::ALT,
+                key: &KeyCode::Char('x'),
+            },
+            immediate,
+        );
+        assert_eq!(unclaimed, AppTabDispatch::ForwardKey);
+        assert!(!apply_app_tab_dispatch(&mut host, unclaimed, true));
         assert_eq!(host.active_id(), Some("second"));
     }
     use termwiz::input::{KeyCode, Modifiers};
