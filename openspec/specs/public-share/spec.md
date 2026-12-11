@@ -79,6 +79,19 @@ share generation.
   share on the same port
 - **THEN** it does not change the live share or report that share as stopped
 
+#### Scenario: Repeated stop waits for the owner result
+
+- **WHEN** a share is already stopping or its teardown remains unverified
+- **THEN** another stop does not delete its saved generation or report it as
+  already down
+
+#### Scenario: Old completion does not replace current port status
+
+- **WHEN** an old generation completes while a newer generation is live on the
+  same port
+- **THEN** the host preserves the newer share and does not publish a stopped
+  or failed status for that port
+
 ### Requirement: Bound tunnel-client output while preserving URL discovery
 
 Share startup SHALL bound retained output lines and queues, discard oversized

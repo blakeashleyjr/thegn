@@ -532,9 +532,15 @@ pub(crate) fn stop_status(stopped: &StopShares, port: Option<u16>) -> String {
     }
 }
 
-pub(crate) fn verified_stop_status(ev: &ShareEvent, was_stopping: bool) -> Option<String> {
+pub(crate) fn verified_stop_status(
+    ev: &ShareEvent,
+    was_stopping: bool,
+    other_generation_live: bool,
+) -> Option<String> {
     match ev {
-        ShareEvent::Down { port, .. } if was_stopping => Some(format!("Stopped share :{port}")),
+        ShareEvent::Down { port, .. } if was_stopping && !other_generation_live => {
+            Some(format!("Stopped share :{port}"))
+        }
         _ => None,
     }
 }
@@ -767,6 +773,7 @@ impl ShareSupervisor {
                     let Some(i) = self.find_mut(&worktree, port, generation) else {
                         return false;
                     };
+                    i.shared.stop_failed.store(true, Ordering::SeqCst);
                     i.state = ShareState::Failed(error);
                     true
                 }
@@ -852,7 +859,22 @@ impl ShareSupervisor {
         });
         for i in &mut self.instances {
             let matched = i.worktree == worktree && port.is_none_or(|p| p == i.port);
-            if matched && !matches!(i.state, ShareState::Stopping) {
+            if matched && matches!(i.state, ShareState::Stopping) {
+                stopped.pending.push((i.port, i.generation));
+            } else if matched
+                && matches!(i.state, ShareState::Failed(_))
+                && i.shared.stop_failed.load(Ordering::SeqCst)
+                && i.shared.stop.lock().unwrap().is_none()
+                && i.shared.teardown.lock().unwrap().is_none()
+            {
+                let error = "teardown remains unverified; recovery is unavailable".to_string();
+                stopped.failed.push(StopFailure {
+                    port: i.port,
+                    generation: i.generation,
+                    provider: i.provider,
+                    error,
+                });
+            } else if matched {
                 match kill(i) {
                     Ok(()) => {
                         i.shared.stop_failed.store(false, Ordering::SeqCst);
@@ -2168,12 +2190,108 @@ mod tests {
             teardown_unverified: true,
         };
 
-        assert_eq!(verified_stop_status(&down, false), None);
-        assert_eq!(verified_stop_status(&failed, true), None);
+        assert_eq!(verified_stop_status(&down, false, false), None);
+        assert_eq!(verified_stop_status(&failed, true, false), None);
         assert_eq!(
-            verified_stop_status(&down, true).as_deref(),
+            verified_stop_status(&down, true, false).as_deref(),
             Some("Stopped share :3000")
         );
+    }
+
+    #[test]
+    fn late_old_generation_completion_does_not_publish_port_status() {
+        let mut sup = ShareSupervisor::new();
+        for (generation, state) in [
+            (99, ShareState::Stopping),
+            (
+                100,
+                ShareState::Up(PublicEndpoint::parse_url("https://new.test").expect("URL")),
+            ),
+        ] {
+            sup.instances.push(ShareInstance {
+                worktree: "/wt".into(),
+                port: 3000,
+                generation,
+                provider: "bore",
+                public: true,
+                state,
+                shared: Shared::new(),
+                event_tx: None,
+                event_waker: None,
+            });
+        }
+
+        let old_down = ShareEvent::Down {
+            worktree: "/wt".into(),
+            port: 3000,
+            generation: 99,
+        };
+        let was_stopping = sup.is_stopping("/wt", 3000, 99);
+        assert!(sup.on_event(old_down.clone()));
+        let other_live = sup.has_other_generation("/wt", 3000, 99);
+        assert_eq!(verified_stop_status(&old_down, was_stopping, other_live), None);
+        assert!(matches!(sup.instances[0].state, ShareState::Up(_)));
+
+        sup.instances.insert(
+            0,
+            ShareInstance {
+                worktree: "/wt".into(),
+                port: 3000,
+                generation: 101,
+                provider: "bore",
+                public: true,
+                state: ShareState::Stopping,
+                shared: Shared::new(),
+                event_tx: None,
+                event_waker: None,
+            },
+        );
+        let old_failed = ShareEvent::Failed {
+            worktree: "/wt".into(),
+            port: 3000,
+            generation: 101,
+            provider: "bore",
+            error: "cleanup failed".into(),
+            teardown_unverified: true,
+        };
+        assert!(sup.on_event(old_failed.clone()));
+        let other_live = sup.has_other_generation("/wt", 3000, 101);
+        assert_eq!(verified_stop_status(&old_failed, true, other_live), None);
+        assert!(matches!(sup.instances[0].state, ShareState::Failed(_)));
+        assert!(matches!(sup.instances[1].state, ShareState::Up(_)));
+    }
+
+    #[test]
+    fn repeated_stop_keeps_stopping_and_unverified_generations_pending_or_failed() {
+        let mut sup = ShareSupervisor::new();
+        sup.instances.push(ShareInstance {
+            worktree: "/wt".into(),
+            port: 3000,
+            generation: 102,
+            provider: "bore",
+            public: true,
+            state: ShareState::Stopping,
+            shared: Shared::new(),
+            event_tx: None,
+            event_waker: None,
+        });
+        let pending = sup.stop_with("/wt", Some(3000), |_| panic!("already stopping"));
+        assert_eq!(pending.pending, vec![(3000, 102)]);
+        assert!(pending.removed.is_empty());
+
+        assert!(sup.on_event(ShareEvent::Failed {
+            worktree: "/wt".into(),
+            port: 3000,
+            generation: 102,
+            provider: "bore",
+            error: "cleanup failed".into(),
+            teardown_unverified: true,
+        }));
+        let failed = sup.stop_with("/wt", Some(3000), |_| panic!("owner is gone"));
+        assert!(failed.pending.is_empty());
+        assert!(failed.removed.is_empty());
+        assert_eq!(failed.failed.len(), 1);
+        assert!(matches!(sup.instances[0].state, ShareState::Failed(_)));
     }
 
     #[test]

@@ -17142,12 +17142,6 @@ async fn event_loop<T: Terminal>(
             };
             if share_supervisor.on_event(ev.clone()) {
                 // Surface an accepted failure where the user is looking.
-                if let crate::share::ShareEvent::Failed { port, error, .. } = &ev {
-                    model.status = format!("Share :{port} failed: {error}");
-                }
-                if let Some(status) = crate::share::verified_stop_status(&ev, stopping_generation) {
-                    model.status = status;
-                }
                 let other_generation_live = match &ev {
                     crate::share::ShareEvent::Down {
                         worktree,
@@ -17162,6 +17156,18 @@ async fn event_loop<T: Terminal>(
                     } => share_supervisor.has_other_generation(worktree, *port, *generation),
                     crate::share::ShareEvent::Up { .. } => false,
                 };
+                if let crate::share::ShareEvent::Failed { port, error, .. } = &ev
+                    && !other_generation_live
+                {
+                    model.status = format!("Share :{port} failed: {error}");
+                }
+                if let Some(status) = crate::share::verified_stop_status(
+                    &ev,
+                    stopping_generation,
+                    other_generation_live,
+                ) {
+                    model.status = status;
+                }
                 if let Some(op) = crate::share::accepted_share_persist(&ev, other_generation_live) {
                     crate::db_task::persist(move |db| crate::share::apply_share_persist(db, op));
                 }
