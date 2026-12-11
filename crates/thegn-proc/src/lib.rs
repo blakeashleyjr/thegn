@@ -32,11 +32,13 @@ pub struct OwnedPipes {
 /// Result of stopping an owned process tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TreeStopState {
-    /// The group was observed empty before a signal was needed.
+    /// Every member of the spawned process group was observed to have exited
+    /// before a signal was needed.
     Drained,
-    /// The group was observed empty after termination signals.
+    /// Every member of the spawned process group was observed to have exited
+    /// after termination signals.
     Terminated,
-    /// The group could not be verified empty within the supplied phase budgets.
+    /// The spawned process group could not be verified empty within the supplied phase budgets.
     Unverified,
 }
 
@@ -48,20 +50,23 @@ pub struct TreeStopOutcome {
     pub leader: Leader,
 }
 
-/// Owns one successfully contained child generation. Dropping it kills its
-/// process group and reaps its leader; call [`TreeOwner::stop`] to observe a
-/// bounded typed result.
+/// Owns one successfully contained child generation. Dropping it best-effort
+/// kills its process group and reaps its leader, and may block. Call
+/// [`TreeOwner::stop`] to observe a typed result from bounded teardown phases.
 pub struct TreeOwner {
     #[cfg(unix)]
     inner: unix::TreeOwnerInner,
+    #[cfg(not(unix))]
+    _private: (),
 }
 
 impl TreeOwner {
     /// Send SIGTERM for at most `term_grace`, then SIGKILL for at most
     /// `kill_settle`. Leader reaping gets a separate `kill_settle` bound.
-    /// Total blocking time is bounded by `term_grace + 2 * kill_settle` plus
-    /// polling overhead. The owner is consumed to prevent stale-generation
-    /// signals from later calls.
+    /// Each supplied phase is capped at 30 seconds. The owner is consumed to
+    /// prevent stale-generation signals from later calls. Outcomes describe
+    /// members of the spawned process group; descendants that leave it are
+    /// outside the guarantee even if they retain a pipe.
     pub fn stop(self, term_grace: Duration, kill_settle: Duration) -> TreeStopOutcome {
         #[cfg(unix)]
         {
@@ -91,12 +96,12 @@ pub struct OwnedChild {
 ///
 /// As with the synchronous runner, call lifecycle operations from a worker
 /// thread rather than the host event loop.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn spawn_tree(cmd: &mut Command, pipes: OwnedPipeRequest) -> io::Result<OwnedChild> {
     unix::spawn_tree(cmd, pipes)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn spawn_tree(_cmd: &mut Command, _pipes: OwnedPipeRequest) -> io::Result<OwnedChild> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
