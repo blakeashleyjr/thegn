@@ -1,6 +1,7 @@
 use crate::{
     BACKOFF_CAP, Capture, Containment, End, GroupState, InputFeed, Leader, LeaderExit, Limits,
-    POLL_INTERVAL, Run, StdinHandoff, Stream, StreamConsumer, Which, aggregate_fit,
+    OwnedChild, OwnedPipeRequest, OwnedPipes, POLL_INTERVAL, Run, StdinHandoff, Stream,
+    StreamConsumer, TreeOwner, TreeStopOutcome, TreeStopState, Which, aggregate_fit,
 };
 #[cfg(not(target_os = "macos"))]
 use nix::errno::Errno;
@@ -61,6 +62,101 @@ impl Guard {
     fn disarm(&mut self) {
         self.active = false;
     }
+}
+
+pub(super) struct TreeOwnerInner {
+    child: Child,
+    guard: Guard,
+}
+
+impl TreeOwnerInner {
+    fn group_empty(&mut self, liveness: &mut LivenessScan) -> bool {
+        !own_group_live(&mut self.guard, &mut self.child, liveness)
+    }
+
+    fn wait_group_empty(&mut self, deadline: Instant, liveness: &mut LivenessScan) -> bool {
+        let mut backoff = POLL_INTERVAL;
+        loop {
+            if self.group_empty(liveness) {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            std::thread::sleep(backoff.min(remaining));
+            backoff = crate::next_backoff(backoff, remaining);
+        }
+    }
+
+    fn stop(mut self, term_grace: Duration, kill_settle: Duration) -> TreeStopOutcome {
+        let mut liveness = LivenessScan::default();
+        let state = if self.group_empty(&mut liveness) {
+            TreeStopState::Drained
+        } else {
+            let term_empty = if term_grace.is_zero() {
+                false
+            } else {
+                signal_group(&self.guard, Signal::SIGTERM);
+                self.wait_group_empty(Instant::now() + term_grace, &mut liveness)
+            };
+            if term_empty {
+                TreeStopState::Terminated
+            } else {
+                signal_group(&self.guard, Signal::SIGKILL);
+                if self.wait_group_empty(Instant::now() + kill_settle, &mut liveness) {
+                    TreeStopState::Terminated
+                } else {
+                    TreeStopState::Unverified
+                }
+            }
+        };
+        let leader = reap_after(&mut self.child, &mut self.guard, kill_settle, true);
+        self.guard.disarm();
+        TreeStopOutcome { state, leader }
+    }
+}
+
+pub(super) fn spawn_tree(
+    cmd: &mut Command,
+    requested: OwnedPipeRequest,
+) -> io::Result<crate::OwnedChild> {
+    cmd.stdin(if requested.stdin {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    cmd.stdout(if requested.stdout {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    cmd.stderr(if requested.stderr {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    cmd.process_group(0);
+    let mut child = cmd.spawn()?;
+    let pid = child.id() as libc::pid_t;
+    let pipes = OwnedPipes {
+        stdin: child.stdin.take(),
+        stdout: child.stdout.take(),
+        stderr: child.stderr.take(),
+    };
+    Ok(OwnedChild {
+        owner: TreeOwner {
+            inner: TreeOwnerInner {
+                child,
+                guard: Guard {
+                    pid,
+                    active: true,
+                    reaped: None,
+                },
+            },
+        },
+        pipes,
+    })
 }
 
 struct Pipes<'a> {
@@ -2959,5 +3055,149 @@ mod tests {
         assert!(matches!(&run.end, End::TimedOut), "{:?}", run.end);
         assert!(!run.idle_expired);
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn spawn_tree_hands_off_requested_live_pipes() {
+        use std::io::Read;
+
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf ready; read line; printf ':%s' \"$line\""]);
+        let mut spawned = spawn_tree(
+            &mut command,
+            OwnedPipeRequest {
+                stdin: true,
+                stdout: true,
+                stderr: false,
+            },
+        )
+        .unwrap();
+        let stdin = spawned.pipes.stdin.take().unwrap();
+        let mut stdout = spawned.pipes.stdout.take().unwrap();
+        let writer = std::thread::spawn(move || {
+            use std::io::Write;
+            let mut stdin = stdin;
+            stdin.write_all(b"input\n").unwrap();
+        });
+        let mut output = Vec::new();
+        stdout.read_to_end(&mut output).unwrap();
+        assert_eq!(output, b"ready:input");
+        writer.join().unwrap();
+        let result = spawned
+            .owner
+            .stop(Duration::from_millis(100), Duration::from_secs(1));
+        assert_eq!(result.state, TreeStopState::Drained);
+        assert!(matches!(result.leader, Leader::Reaped(_)));
+    }
+
+    #[test]
+    fn stopping_one_spawn_generation_leaves_another_running() {
+        use std::io::Read;
+
+        let mut first_command = Command::new("sh");
+        first_command.args(["-c", "sleep 30"]);
+        let first = spawn_tree(&mut first_command, OwnedPipeRequest::default()).unwrap();
+        let mut second_command = Command::new("sh");
+        second_command.args(["-c", "sleep 0.2; printf alive"]);
+        let mut second = spawn_tree(
+            &mut second_command,
+            OwnedPipeRequest {
+                stdout: true,
+                ..OwnedPipeRequest::default()
+            },
+        )
+        .unwrap();
+
+        let first_result = first.owner.stop(Duration::ZERO, Duration::from_secs(2));
+        assert_eq!(first_result.state, TreeStopState::Terminated);
+        let mut output = [0; 5];
+        second
+            .pipes
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut output)
+            .unwrap();
+        assert_eq!(&output, b"alive");
+        let second_result = second
+            .owner
+            .stop(Duration::from_millis(100), Duration::from_secs(1));
+        assert_eq!(second_result.state, TreeStopState::Drained);
+    }
+
+    #[test]
+    fn tree_stop_deadline_returns_a_typed_bounded_outcome() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30"]);
+        let spawned = spawn_tree(&mut command, OwnedPipeRequest::default()).unwrap();
+        let started = Instant::now();
+        let result = spawned
+            .owner
+            .stop(Duration::from_millis(80), Duration::from_millis(300));
+        assert!(matches!(
+            result.state,
+            TreeStopState::Terminated | TreeStopState::Unverified
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn tree_stop_escalates_against_a_stubborn_descendant() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "trap '' TERM; while :; do sleep 1; done"]);
+        let spawned = spawn_tree(&mut command, OwnedPipeRequest::default()).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        let result = spawned
+            .owner
+            .stop(Duration::from_millis(100), Duration::from_secs(2));
+        assert_eq!(result.state, TreeStopState::Terminated);
+        assert!(matches!(result.leader, Leader::Reaped(_)));
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn exited_leader_does_not_disown_pipe_holding_descendant() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30 & exit 0"]);
+        let mut spawned = spawn_tree(
+            &mut command,
+            OwnedPipeRequest {
+                stdout: true,
+                ..OwnedPipeRequest::default()
+            },
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        let result = spawned
+            .owner
+            .stop(Duration::from_millis(100), Duration::from_secs(2));
+        assert_eq!(result.state, TreeStopState::Terminated);
+        assert!(matches!(result.leader, Leader::Reaped(_)));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let mut stdout = spawned.pipes.stdout.take().unwrap();
+        let flags = unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut byte = [0; 1];
+        loop {
+            match stdout.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => panic!("unexpected descendant output"),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "pipe did not reach EOF");
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+                Err(error) => panic!("pipe read failed: {error}"),
+            }
+        }
     }
 }
