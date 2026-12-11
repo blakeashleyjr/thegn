@@ -687,6 +687,10 @@ pub struct CalEvent {
     pub etag: String,
     #[serde(default)]
     pub updated_at_ms: i64,
+    /// Provider revision used to order updates and cancellation fences.
+    /// `None` means the provider did not supply a comparable revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
     /// Provider passthrough. Explicit, so round-tripping unknown data is a
     /// deliberate act rather than an accident of the serde config.
     #[serde(default)]
@@ -721,6 +725,7 @@ impl CalEvent {
             reminders: Vec::new(),
             etag: String::new(),
             updated_at_ms: 0,
+            revision: None,
             extra: BTreeMap::new(),
         }
     }
@@ -833,6 +838,7 @@ impl CalEvent {
             reminders: self.reminders.clone(),
             etag: self.etag.clone(),
             updated_at_ms: self.updated_at_ms,
+            revision: self.revision,
             extra: self.extra.clone(),
         }
     }

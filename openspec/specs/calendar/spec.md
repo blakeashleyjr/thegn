@@ -350,6 +350,13 @@ next-event, or busy time. A cancellation-only iCalendar component without
 `DTSTART` SHALL remove its matching occurrence or series, subject to `SEQUENCE`
 ordering.
 
+The cache SHALL retain provider revisions for event rows and cancellation
+fences, scoped by source/account, provider resource, UID and optional
+recurrence ID. A cancellation older than its cached row SHALL leave that row
+unchanged. A cancellation fence SHALL prevent replay of an older event from
+restoring the cancelled identity. Legacy cached rows without revisions SHALL
+remain readable with an explicit unknown revision.
+
 #### Scenario: A tentative event is displayed
 
 - **WHEN** a tentative event appears in the selected day
@@ -361,6 +368,18 @@ ordering.
 - **WHEN** a full cancelled event appears in the selected day
 - **THEN** it remains labeled or struck through in the agenda, but is excluded
   from the marker, reminders, next-event, and busy-time views
+
+#### Scenario: An older cancellation arrives after a newer event
+
+- **WHEN** the cache has a newer revision for the same source, resource, UID
+  and recurrence ID
+- **THEN** the older cancellation leaves that event and unrelated cache rows
+  intact
+
+#### Scenario: An older event is replayed after cancellation
+
+- **WHEN** an older event revision arrives after its cancellation fence
+- **THEN** the event remains absent, while a newer revision may restore it
 
 ### Requirement: Reminders are raised through the notification system
 

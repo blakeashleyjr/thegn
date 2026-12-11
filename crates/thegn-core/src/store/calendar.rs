@@ -26,6 +26,21 @@ pub struct CalendarRow {
     /// Opaque provider resource key (CalDAV href). `None` for providers or
     /// legacy rows without a resource identity.
     pub href: Option<String>,
+    /// Provider revision/SEQUENCE. `None` is an explicit unknown revision
+    /// (including rows written before revision tracking was added).
+    pub revision: Option<i64>,
+}
+
+/// A revisioned cancellation scoped to one provider resource and occurrence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalendarCancellation {
+    pub uid: String,
+    /// Empty for a series master; otherwise the normalized recurrence key.
+    pub recurrence_key: String,
+    /// Provider resource key (CalDAV href), if available.
+    pub href: Option<String>,
+    /// `None` is retained as an unknown-revision fence for legacy providers.
+    pub revision: Option<i64>,
 }
 
 /// Per-account sync bookkeeping.
@@ -98,6 +113,8 @@ pub enum CalendarTombstones<'a> {
     Uids(&'a [String]),
     /// Delete by resource href, falling back to legacy uid rows with NULL href.
     Resources(&'a [(String, String)]),
+    /// Revision-ordered cancellations. Older event revisions are ignored.
+    Revisions(&'a [CalendarCancellation]),
 }
 
 impl CalendarTombstones<'_> {
@@ -106,6 +123,7 @@ impl CalendarTombstones<'_> {
         match self {
             Self::Uids(uids) => uids.is_empty(),
             Self::Resources(resources) => resources.is_empty(),
+            Self::Revisions(cancellations) => cancellations.is_empty(),
         }
     }
 }

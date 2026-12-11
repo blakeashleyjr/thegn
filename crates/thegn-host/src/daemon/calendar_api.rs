@@ -228,6 +228,7 @@ mod tests {
             recurring: false,
             json: serde_json::to_string(e).unwrap(),
             href: None,
+            revision: e.revision,
         }
     }
 
