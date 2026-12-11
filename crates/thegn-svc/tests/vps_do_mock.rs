@@ -144,6 +144,13 @@ fn spec(api_base: &str, tmp: &std::path::Path) -> VpsSpec {
     }
 }
 
+fn assert_authorization(provider: &str, operation: &str, actual: &str, expected: &str) {
+    assert!(
+        actual == expected,
+        "{provider} {operation}: authorization header matches configured token"
+    );
+}
+
 #[test]
 fn create_list_destroy_round_trip_with_ledger() {
     let tmp = tempfile::tempdir().unwrap();
@@ -159,73 +166,102 @@ fn create_list_destroy_round_trip_with_ledger() {
 
     // --- create: registers our key, posts the droplet, finalizes the ledger.
     let handle = rt.block_on(p.create()).expect("create");
-    assert_eq!(handle.id, "tg-do-1");
+    assert_eq!(
+        handle.id,
+        "tg-do-1",
+        "DigitalOcean create: handle uses configured instance name"
+    );
     let reqs = recorded.lock().unwrap().clone();
     let key_list = &reqs[0];
     assert_eq!(
         (key_list.method.as_str(), key_list.path.as_str()),
-        ("GET", "/v2/account/keys?page=1&per_page=200")
+        ("GET", "/v2/account/keys?page=1&per_page=200"),
+        "DigitalOcean SSH key lookup: request method and first-page path"
     );
-    assert_eq!(key_list.auth, "Bearer mock-token");
+    assert_authorization("DigitalOcean", "SSH key lookup", &key_list.auth, "Bearer mock-token");
     let key_create = &reqs[1];
-    assert_eq!(key_create.method, "POST");
+    assert_eq!(
+        key_create.method,
+        "POST",
+        "DigitalOcean SSH key registration: request method"
+    );
     assert!(
         key_create.body.contains("TrbdfTAcSvLvB"),
-        "registers OUR key: {}",
-        key_create.body
+        "DigitalOcean SSH key registration: request contains the configured public key"
     );
     let create = &reqs[2];
     assert_eq!(
         (create.method.as_str(), create.path.as_str()),
-        ("POST", "/v2/droplets")
+        ("POST", "/v2/droplets"),
+        "DigitalOcean create: request posts a droplet"
     );
     let body: serde_json::Value = serde_json::from_str(&create.body).unwrap();
-    assert_eq!(body["name"], "tg-do-1");
-    assert_eq!(body["size"], "s-1vcpu-2gb");
-    assert_eq!(body["image"], "ubuntu-24-04-x64");
-    assert_eq!(body["region"], "nyc3");
-    assert_eq!(body["ssh_keys"], serde_json::json!([42]));
+    assert_eq!(body["name"], "tg-do-1", "DigitalOcean create: droplet name");
+    assert_eq!(body["size"], "s-1vcpu-2gb", "DigitalOcean create: droplet size");
+    assert_eq!(body["image"], "ubuntu-24-04-x64", "DigitalOcean create: image");
+    assert_eq!(body["region"], "nyc3", "DigitalOcean create: region");
+    assert_eq!(
+        body["ssh_keys"],
+        serde_json::json!([42]),
+        "DigitalOcean create: registered SSH key id"
+    );
     // Flat tags carry the managed marker + host scoping (the reaper's filter);
     // the host tag's hash is machine-derived, so assert its shape, not a value.
     let tags = body["tags"].as_array().expect("tags array");
     assert!(
         tags.iter().any(|t| t == "tg-managed"),
-        "managed tag: {tags:?}"
+        "DigitalOcean create: request includes managed tag"
     );
     assert!(
         tags.iter()
             .any(|t| t.as_str().is_some_and(|s| s.starts_with("tg-host:"))),
-        "host-scoping tag: {tags:?}"
+        "DigitalOcean create: request includes host-scoping tag"
     );
     let ud = body["user_data"].as_str().unwrap();
-    assert!(ud.starts_with("#cloud-config"), "cloud-init user data");
-    assert!(ud.contains("get.docker.com"), "stock image installs docker");
+    assert!(
+        ud.starts_with("#cloud-config"),
+        "DigitalOcean create: user data is cloud-config"
+    );
+    assert!(
+        ud.contains("get.docker.com"),
+        "DigitalOcean create: stock image installs docker"
+    );
     // Ledger finalized (skip_ready_wait ⇒ ip empty, state ready, id from create).
     let rec = registry::read("tg-do-1").expect("ledger record");
-    assert_eq!(rec.state, "ready");
-    assert_eq!(rec.provider, "digitalocean");
-    assert_eq!(rec.instance_id, "101");
+    assert_eq!(rec.state, "ready", "DigitalOcean create: ledger reaches ready state");
+    assert_eq!(
+        rec.provider,
+        "digitalocean",
+        "DigitalOcean create: ledger records provider"
+    );
+    assert_eq!(
+        rec.instance_id,
+        "101",
+        "DigitalOcean create: ledger stores provider instance id"
+    );
 
     // --- list: single-tag server-side filter.
     let names = rt.block_on(p.list()).expect("list");
-    assert_eq!(names, vec!["tg-do-1"]);
+    assert_eq!(names, vec!["tg-do-1"], "DigitalOcean list: returns managed droplet name");
     let last = recorded.lock().unwrap().last().unwrap().clone();
     assert!(
         last.path.contains("tag_name=tg-managed"),
-        "list is tag-filtered: {}",
-        last.path
+        "DigitalOcean list: request is filtered by the managed tag"
     );
     assert!(
         last.path.contains("per_page=200") && last.path.contains("page=1"),
-        "list requests the first paginated page: {}",
-        last.path
+        "DigitalOcean list: request selects the first paginated page"
     );
 
     // --- resolve_ip falls back to the API (ledger ip empty), reads the PUBLIC
     // v4 address, and persists it.
     let ip = rt.block_on(p.resolve_ip("tg-do-1")).expect("ip");
-    assert_eq!(ip, "203.0.113.9");
-    assert_eq!(registry::read("tg-do-1").unwrap().ip, "203.0.113.9");
+    assert_eq!(ip, "203.0.113.9", "DigitalOcean resolve_ip: returns public IPv4 address");
+    assert_eq!(
+        registry::read("tg-do-1").unwrap().ip,
+        "203.0.113.9",
+        "DigitalOcean resolve_ip: persists public IPv4 address"
+    );
 
     // --- destroy: DELETE by the vendor id from the ledger; ledger cleared.
     rt.block_on(p.destroy("tg-do-1")).expect("destroy");
@@ -237,15 +273,38 @@ fn create_list_destroy_round_trip_with_ledger() {
         .expect("destroy sent DELETE /v2/droplets/101");
     assert!(
         requests[delete_at + 1..].iter().any(|r| r.method == "GET"),
-        "destroy confirmed absence with a list after the DELETE: {:?}",
-        &requests[delete_at..]
+        "DigitalOcean destroy: confirms absence with a list after DELETE"
     );
     assert!(
         registry::read("tg-do-1").is_none(),
-        "ledger cleared on destroy"
+        "DigitalOcean destroy: clears the ledger row"
     );
 
     // --- destroy of an unknown name is idempotent.
     rt.block_on(p.destroy("never-existed"))
         .expect("idempotent destroy");
+}
+
+#[test]
+fn authorization_mismatch_diagnostic_redacts_values() {
+    let actual = "synthetic-actual-secret-sentinel";
+    let expected = "synthetic-expected-secret-sentinel";
+    let failure = std::panic::catch_unwind(|| {
+        assert_authorization("DigitalOcean", "SSH key lookup", actual, expected);
+    })
+    .expect_err("deliberately mismatched fixture authorization must fail");
+    let message = failure
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| failure.downcast_ref::<&str>().copied())
+        .expect("assertion panic has a text payload");
+
+    assert!(
+        message.contains("DigitalOcean SSH key lookup"),
+        "authorization mismatch diagnostic identifies provider operation"
+    );
+    assert!(
+        !message.contains(actual) && !message.contains(expected),
+        "authorization mismatch diagnostic omits both authorization values"
+    );
 }

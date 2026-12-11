@@ -143,6 +143,13 @@ fn spec(api_base: &str, tmp: &std::path::Path) -> VpsSpec {
     }
 }
 
+fn assert_authorization(provider: &str, operation: &str, actual: &str, expected: &str) {
+    assert!(
+        actual == expected,
+        "{provider} {operation}: authorization header matches configured token"
+    );
+}
+
 /// A structurally valid (throwaway) ed25519 public key.
 const TEST_PUBKEY: &str =
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn";
@@ -219,14 +226,17 @@ fn create_list_destroy_round_trip_with_ledger() {
             .block_on(VpsProvider::new(bad).create())
             .expect_err("invalid spec must be rejected locally");
         let rendered = format!("{error:#} {error:?}");
-        assert!(!rendered.contains("token@"), "{label}: {rendered}");
+        assert!(
+            !rendered.contains("token@"),
+            "Hetzner invalid {label}: endpoint userinfo is redacted"
+        );
         assert!(
             recorded.lock().unwrap().is_empty(),
-            "invalid {label} made a request (including SSH-key lookup)"
+            "Hetzner invalid {label}: rejected input made no request (including SSH-key lookup)"
         );
         assert!(
             registry::read(&ledger_key).is_none() && registry::list().is_empty(),
-            "invalid {label} wrote a ledger row"
+            "Hetzner invalid {label}: rejected input wrote no ledger row"
         );
     }
 
@@ -235,69 +245,89 @@ fn create_list_destroy_round_trip_with_ledger() {
     // --- create: registers our key (the listed one differs), posts the server,
     // and finalizes the ledger record.
     let handle = rt.block_on(p.create()).expect("create");
-    assert_eq!(handle.id, "tg-mock-1");
+    assert_eq!(
+        handle.id,
+        "tg-mock-1",
+        "Hetzner create: handle uses configured instance name"
+    );
     let reqs = recorded.lock().unwrap().clone();
     let key_list = &reqs[0];
     assert_eq!(
         (key_list.method.as_str(), key_list.path.as_str()),
-        ("GET", "/v1/ssh_keys?page=1&per_page=50")
+        ("GET", "/v1/ssh_keys?page=1&per_page=50"),
+        "Hetzner SSH key lookup: request method and first-page path"
     );
-    assert_eq!(key_list.auth, "Bearer mock-token");
+    assert_authorization("Hetzner", "SSH key lookup", &key_list.auth, "Bearer mock-token");
     let key_create = reqs
         .iter()
         .find(|request| request.method == "POST" && request.path == "/v1/ssh_keys")
         .expect("SSH key registration request");
     assert!(
         key_create.body.contains("TrbdfTAcSvLvB"),
-        "registers OUR key: {}",
-        key_create.body
+        "Hetzner SSH key registration: request contains the configured public key"
     );
     assert!(
         key_create
             .body
             .contains("thegn-managed-2e1ad7181aa2e3d23c0e200ac43abb55"),
-        "vendor key name: {}",
-        key_create.body
+            "Hetzner SSH key registration: request uses the managed key name"
     );
     let create = &reqs[2];
     assert_eq!(
         (create.method.as_str(), create.path.as_str()),
-        ("POST", "/v1/servers")
+        ("POST", "/v1/servers"),
+        "Hetzner create: request posts a server"
     );
     let body: serde_json::Value = serde_json::from_str(&create.body).unwrap();
-    assert_eq!(body["name"], "tg-mock-1");
-    assert_eq!(body["server_type"], "cx23");
-    assert_eq!(body["image"], "ubuntu-24.04");
-    assert_eq!(body["ssh_keys"], serde_json::json!([42]));
-    assert_eq!(body["labels"]["managed-by"], "thegn");
+    assert_eq!(body["name"], "tg-mock-1", "Hetzner create: server name");
+    assert_eq!(body["server_type"], "cx23", "Hetzner create: server type");
+    assert_eq!(body["image"], "ubuntu-24.04", "Hetzner create: image");
+    assert_eq!(
+        body["ssh_keys"],
+        serde_json::json!([42]),
+        "Hetzner create: registered SSH key id"
+    );
+    assert_eq!(
+        body["labels"]["managed-by"],
+        "thegn",
+        "Hetzner create: ownership label"
+    );
     let ud = body["user_data"].as_str().unwrap();
-    assert!(ud.starts_with("#cloud-config"), "cloud-init user data");
-    assert!(ud.contains("get.docker.com"), "stock image installs docker");
+    assert!(
+        ud.starts_with("#cloud-config"),
+        "Hetzner create: user data is cloud-config"
+    );
+    assert!(
+        ud.contains("get.docker.com"),
+        "Hetzner create: stock image installs docker"
+    );
     // Ledger finalized (skip_ready_wait ⇒ ip empty, but state is ready).
     let rec = registry::read("tg-mock-1").expect("ledger record");
-    assert_eq!(rec.state, "ready");
-    assert_eq!(rec.instance_id, "101");
+    assert_eq!(rec.state, "ready", "Hetzner create: ledger reaches ready state");
+    assert_eq!(rec.instance_id, "101", "Hetzner create: ledger stores provider instance id");
 
     // --- list: label-filtered server-side.
     let names = rt.block_on(p.list()).expect("list");
-    assert_eq!(names, vec!["tg-mock-1"]);
+    assert_eq!(names, vec!["tg-mock-1"], "Hetzner list: returns managed instance name");
     let last = recorded.lock().unwrap().last().unwrap().clone();
     assert!(
         last.path.contains("label_selector=managed-by%3Dthegn"),
-        "list is label-filtered: {}",
-        last.path
+        "Hetzner list: request is filtered by the managed label"
     );
     assert!(
         last.path.contains("per_page=50") && last.path.contains("page=1"),
-        "list requests the first paginated page: {}",
-        last.path
+        "Hetzner list: request selects the first paginated page"
     );
 
     // --- resolve_ip falls back to the API when the ledger has no ip yet, and
     // persists what it finds.
     let ip = rt.block_on(p.resolve_ip("tg-mock-1")).expect("ip");
-    assert_eq!(ip, "203.0.113.9");
-    assert_eq!(registry::read("tg-mock-1").unwrap().ip, "203.0.113.9");
+    assert_eq!(ip, "203.0.113.9", "Hetzner resolve_ip: returns public IPv4 address");
+    assert_eq!(
+        registry::read("tg-mock-1").unwrap().ip,
+        "203.0.113.9",
+        "Hetzner resolve_ip: persists public IPv4 address"
+    );
 
     // --- destroy: DELETE by the vendor id from the ledger; ledger cleared.
     rt.block_on(p.destroy("tg-mock-1")).expect("destroy");
@@ -309,15 +339,38 @@ fn create_list_destroy_round_trip_with_ledger() {
         .expect("destroy sent DELETE /v1/servers/101");
     assert!(
         requests[delete_at + 1..].iter().any(|r| r.method == "GET"),
-        "destroy confirmed absence with a list after the DELETE: {:?}",
-        &requests[delete_at..]
+        "Hetzner destroy: confirms absence with a list after DELETE"
     );
     assert!(
         registry::read("tg-mock-1").is_none(),
-        "ledger cleared on destroy"
+        "Hetzner destroy: clears the ledger row"
     );
 
     // --- destroy of an unknown name is idempotent (no instance, no error).
     rt.block_on(p.destroy("never-existed"))
         .expect("idempotent destroy");
+}
+
+#[test]
+fn authorization_mismatch_diagnostic_redacts_values() {
+    let actual = "synthetic-actual-secret-sentinel";
+    let expected = "synthetic-expected-secret-sentinel";
+    let failure = std::panic::catch_unwind(|| {
+        assert_authorization("Hetzner", "SSH key lookup", actual, expected);
+    })
+    .expect_err("deliberately mismatched fixture authorization must fail");
+    let message = failure
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| failure.downcast_ref::<&str>().copied())
+        .expect("assertion panic has a text payload");
+
+    assert!(
+        message.contains("Hetzner SSH key lookup"),
+        "authorization mismatch diagnostic identifies provider operation"
+    );
+    assert!(
+        !message.contains(actual) && !message.contains(expected),
+        "authorization mismatch diagnostic omits both authorization values"
+    );
 }
