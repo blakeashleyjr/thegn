@@ -3071,6 +3071,12 @@ pub struct GixGit {
     fallback: CliGit,
 }
 
+/// Worktree diff memo hits, exposed for the reproducible benchmark harness.
+#[doc(hidden)]
+pub fn native_diff_memo_hits() -> u64 {
+    native_diff::worktree_diff_memo_hits()
+}
+
 impl Default for GixGit {
     fn default() -> Self {
         Self { fallback: CliGit }

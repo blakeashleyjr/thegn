@@ -2637,6 +2637,8 @@ pub(crate) struct HydrateHints {
     /// staleness), so the periodic ticker cost stays ~0. (Stash needs no list —
     /// its summary reads the always-fetched `stash_count`.)
     pub warm_git_summaries: bool,
+    /// Marks cache-seeding hydration that does not publish to the active panel.
+    pub background_prefetch: bool,
 }
 
 impl HydrateHints {
@@ -3576,6 +3578,8 @@ fn build_panel_with_loc(
 ) -> crate::panel::PanelData {
     use thegn_core::remote::GitLoc;
 
+    let panel_started = Instant::now();
+
     // A plain terminal has no Git metadata to read. Classify it once on the
     // blocking hydration worker so the many normal Git reads below do not turn
     // a non-repository into a wall of unavailable rows.
@@ -3642,6 +3646,7 @@ fn build_panel_with_loc(
         .zip(thegn_core::git_memo::global_git_print(cwd));
     let cached_reads = watch_print.and_then(|k| crate::panel_git_cache::get(cwd, k));
     let reads_ok = std::sync::atomic::AtomicBool::new(true);
+    let diff_files_calls = std::sync::atomic::AtomicUsize::new(0);
 
     // Fan the independent, read-only git reads out across scoped threads: each
     // clones the shared read-engine handle, borrows `&loc` (read-only; `git -C` so
@@ -3678,6 +3683,7 @@ fn build_panel_with_loc(
                 return (c.diff_entries.clone(), c.entities.clone(), true);
             }
             let _cpu = crate::perf::measure(crate::perf::Subsys::HydrateChild);
+            diff_files_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let diff = crate::git_handle::get().diff_files(loc, "HEAD");
             if diff.is_err() {
                 reads_ok.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -3721,15 +3727,18 @@ fn build_panel_with_loc(
             let _cpu = crate::perf::measure(crate::perf::Subsys::HydrateChild);
             let merge = crate::git_handle::get().merge_state(loc);
             let incoming = match &merge {
-                Ok(Some(mi)) => crate::git_handle::get()
-                    .diff_files(loc, &format!("HEAD...{}", mi.kind.head_ref()))
-                    .map(|entries| {
-                        entries
-                            .into_iter()
-                            .map(|entry| entry.path)
-                            .collect::<std::collections::HashSet<String>>()
-                    })
-                    .map_err(|_| ()),
+                Ok(Some(mi)) => {
+                    diff_files_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    crate::git_handle::get()
+                        .diff_files(loc, &format!("HEAD...{}", mi.kind.head_ref()))
+                        .map(|entries| {
+                            entries
+                                .into_iter()
+                                .map(|entry| entry.path)
+                                .collect::<std::collections::HashSet<String>>()
+                        })
+                        .map_err(|_| ())
+                }
                 Ok(None) => Ok(std::collections::HashSet::new()),
                 Err(_) => Err(()),
             };
@@ -3815,6 +3824,7 @@ fn build_panel_with_loc(
     tracing::debug!(
         target: "thegn::hydrate",
         panel_git_ms = t_git.elapsed().as_millis() as u64,
+        panel_git_cache_hit = cached_reads.is_some(),
         reused_snapshot = cached_reads.is_some(),
         "panel git fan-out done"
     );
@@ -4362,6 +4372,19 @@ fn build_panel_with_loc(
         // tail window (errors older than ~256 KB back have long scrolled out).
         panel.log_tail = thegn_core::log_view::error_inclusive_tail(&tail_lines, 400, 200);
     }
+    tracing::debug!(
+        target: "thegn::hydrate",
+        panel_publish_ms = panel_started.elapsed().as_millis() as u64,
+        panel_diff_files_calls = diff_files_calls.load(std::sync::atomic::Ordering::Relaxed),
+        panel_git_cache_hit = cached_reads.is_some(),
+        git_backend = %crate::git_handle::get().probe().id,
+        panel_refresh_kind = if hints.background_prefetch {
+            "background-prefetch"
+        } else {
+            "active"
+        },
+        "panel refresh assembled"
+    );
     panel
 }
 
@@ -4851,6 +4874,8 @@ pub(crate) fn spawn_panel_prefetch(
             return;
         };
         let app_cfg = load_hydration_config();
+        let mut hints = hints;
+        hints.background_prefetch = true;
         let panel = build_panel(&cwd, &db, &hints, &app_cfg);
         let (loc, disk) = crate::handlers::switch_cache::cached_measurements(&db, &cwd, &app_cfg);
         if tx
