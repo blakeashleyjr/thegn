@@ -117,6 +117,8 @@ pub struct PtyPane {
     /// shell). Used to key per-program keybind overlays + remaps. Best-effort
     /// from the spawn argv — not a live foreground-process probe.
     program: String,
+    /// Display-only provider trust state for native provider panes.
+    provider_trust: Option<crate::agent::ProviderTrust>,
     /// Plain-text history ring (ANSI-stripped), parallel to the vt100 grid.
     /// Read by the search engine; populated by `feed` on each PTY output chunk.
     pub history: HistoryBuffer,
@@ -416,6 +418,7 @@ impl PtyPane {
             rows,
             cols,
             program: program_name(argv),
+            provider_trust: None,
             history: HistoryBuffer::new(10_000),
             history_partial: Vec::new(),
             clipboard: crate::queries::clipboard::Clipboard::default(),
@@ -456,6 +459,7 @@ impl PtyPane {
         sandbox_id: String,
         open: ExecOpen,
         program: String,
+        provider_trust: Option<crate::agent::ProviderTrust>,
         rows: u16,
         cols: u16,
         tx: tokio_mpsc::Sender<PaneEvent>,
@@ -506,6 +510,7 @@ impl PtyPane {
             rows,
             cols,
             program,
+            provider_trust,
             history: HistoryBuffer::new(10_000),
             history_partial: Vec::new(),
             clipboard: crate::queries::clipboard::Clipboard::default(),
@@ -619,6 +624,17 @@ impl PtyPane {
     /// The launched program's short name (keys per-program keybind overlays).
     pub fn program(&self) -> &str {
         &self.program
+    }
+
+    /// Pane title's stable base name, with provider trust appended for native
+    /// provider panes. The program identity itself stays unchanged.
+    pub(crate) fn display_name(&self) -> String {
+        let name = self
+            .emulator()
+            .title()
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| self.program.clone());
+        pane_display_name(&name, self.provider_trust)
     }
 
     /// Mark the output that is about to arrive as *solicited* — a repaint the
@@ -1029,6 +1045,7 @@ impl PtyPane {
             rows,
             cols,
             program: "shell".into(),
+            provider_trust: None,
             history: HistoryBuffer::new(10_000),
             history_partial: Vec::new(),
             clipboard: crate::queries::clipboard::Clipboard::default(),
@@ -1133,6 +1150,16 @@ impl PtyPane {
     }
     pub fn scroll_down(&mut self, n: usize) {
         self.emulator.scroll_down(n);
+    }
+}
+
+fn pane_display_name(
+    name: &str,
+    provider_trust: Option<crate::agent::ProviderTrust>,
+) -> String {
+    match provider_trust {
+        Some(trust) => format!("{name} · {}", trust.label()),
+        None => name.to_string(),
     }
 }
 
@@ -1680,6 +1707,26 @@ pub fn drain_until_exit(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_pane_display_label_preserves_shell_and_agent_program_identity() {
+        let (control, _rx) = tokio::sync::mpsc::channel(1);
+        let mut pane = super::PtyPane::test_stream(control, 24, 80);
+        for program in ["sh", "claude"] {
+            pane.program = program.to_string();
+            for (trust, state) in [
+                (crate::agent::ProviderTrust::Unverified, "unverified"),
+                (crate::agent::ProviderTrust::Verified, "verified"),
+            ] {
+                pane.provider_trust = Some(trust);
+                assert_eq!(pane.program(), program);
+                assert_eq!(
+                    pane.display_name(),
+                    format!("{program} · provider-managed ({state})")
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn unsent_control_survives_stream_failure_and_is_delivered_once() {
         let (events, _events_rx) = tokio_mpsc::channel(8);
@@ -3139,6 +3186,7 @@ mod tests {
                 },
             },
             "pi".into(),
+            None,
             24,
             80,
             tx,

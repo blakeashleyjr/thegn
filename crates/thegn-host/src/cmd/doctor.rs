@@ -7632,8 +7632,16 @@ fn containment_line(containment: thegn_core::sandbox_floor::Containment) -> Stri
             format!("  containment   contained at `{}`", class.as_str())
         }
         Containment::ProviderManaged => {
-            "  containment   provider-managed (unverified by thegn)".to_string()
+            format!("  containment   {} by thegn", provider_trust_label(false))
         }
+    }
+}
+
+fn provider_trust_label(verified: bool) -> &'static str {
+    if verified {
+        crate::agent::ProviderTrust::Verified.label()
+    } else {
+        crate::agent::ProviderTrust::Unverified.label()
     }
 }
 
@@ -10630,7 +10638,14 @@ args = ["--verbose"]
             containment_line(Containment::Contained(IsolationClass::SharedKernel)),
             "  containment   contained at `shared-kernel`"
         );
-        assert!(containment_line(Containment::ProviderManaged).contains("provider-managed"));
+        assert_eq!(
+            containment_line(Containment::ProviderManaged),
+            "  containment   provider-managed (unverified) by thegn"
+        );
+        assert_eq!(
+            provider_trust_label(true),
+            "provider-managed (verified)"
+        );
     }
 
     #[test]

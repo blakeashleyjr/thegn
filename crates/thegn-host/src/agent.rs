@@ -2171,6 +2171,24 @@ pub(crate) fn native_bridge_provider(
 /// provider, the sandbox id, the inner login-shell command to run inside it, the
 /// in-sandbox working dir, and the pane env. Consumed by the host spawner to open
 /// a CLI-free `Stream` pane (see `Panes::spawn_native`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderTrust {
+    /// A launch-time provider attestation verified the effective policy.
+    Verified,
+    /// No launch-time provider attestation verified the effective policy.
+    Unverified,
+}
+
+impl ProviderTrust {
+    /// The display vocabulary shared with doctor and isolation reporting.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Verified => "provider-managed (verified)",
+            Self::Unverified => thegn_core::sandbox_floor::PROVIDER_UNVERIFIED,
+        }
+    }
+}
+
 pub struct NativeShell {
     pub provider: thegn_svc::provider::Provider,
     /// The provider name (e.g. `"sprites"`), retained for session persistence.
@@ -2181,6 +2199,8 @@ pub struct NativeShell {
     /// The worktree's path inside the sandbox (the provider `workdir`).
     pub workdir: String,
     pub env: Vec<(String, String)>,
+    /// Display-only trust state; it does not change the provider command.
+    pub provider_trust: ProviderTrust,
 }
 
 impl NativeShell {
@@ -2779,6 +2799,8 @@ fn native_exec_for(cfg: &Config, worktree: &str, agent_cmd: Option<String>) -> P
         inner,
         workdir,
         env,
+        // Provider adapters do not yet supply launch-time policy attestations.
+        provider_trust: ProviderTrust::Unverified,
     }))
 }
 

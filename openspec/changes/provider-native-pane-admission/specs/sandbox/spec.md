@@ -9,7 +9,8 @@ The refusal SHALL happen before the provider exec session is opened and before
 credentials or account uploads are sent. A provider-managed pane SHALL remain
 reported by doctor and isolation-floor reporting as
 `provider-managed (unverified)`, never as a passed isolation floor. Adding that
-status to the visible pane label is tracked separately in this change's tasks.
+status to the visible native pane label SHALL preserve the pane's program name
+and use the same `provider-managed (unverified)` vocabulary.
 
 #### Scenario: Native pane requests offline networking
 
@@ -23,3 +24,9 @@ status to the visible pane label is tracked separately in this change's tasks.
   `network_block` rules
 - **THEN** the pane refuses before opening provider exec or forwarding
   credentials
+
+#### Scenario: Admitted native pane has no provider attestation
+
+- **WHEN** a native provider pane is admitted without a launch-time attestation
+- **THEN** its visible pane label includes `provider-managed (unverified)` and
+  retains its shell or agent program identity

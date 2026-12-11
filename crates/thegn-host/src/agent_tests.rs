@@ -2479,6 +2479,7 @@ fn native_open_spec_does_not_exec_prefix_the_probe_chain() {
         inner: shell_inner(true),
         workdir: "/workspace".into(),
         env: vec![],
+        provider_trust: crate::agent::ProviderTrust::Unverified,
     };
     let spec = n.open_spec(80, 24);
     let script = spec.argv.last().cloned().unwrap_or_default();

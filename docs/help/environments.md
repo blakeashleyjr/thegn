@@ -1042,7 +1042,8 @@ A remote checkout with commits or changes made since thegn last synced it is kep
 On provider placements, an explicit isolation request thegn cannot enforce is
 refused before provisioning, credential access or upload. Without such a
 request, the placement runs as `provider-managed (unverified)`; `thegn doctor`
-shows that floor.
+shows that floor. Native provider pane borders append the same status while
+keeping the shell or agent program name visible.
 
 A thegn-derived VPS or Fly sandbox name is bound to the worktree that created
 it. Another worktree resolving to the same name is refused before a provider
