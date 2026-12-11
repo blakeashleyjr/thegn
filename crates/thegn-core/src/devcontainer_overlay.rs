@@ -1721,7 +1721,7 @@ mod tests {
         );
         assert!(
             !unbound.volume_owners.contains_key("named-vol"),
-            "a fixture volume without a config path has no inferred owner"
+            "the named-vol fixture without a config path has no inferred owner"
         );
     }
 
@@ -1765,7 +1765,11 @@ mod tests {
         let mut sb = SandboxConfig::default();
         let before = sb.mounts.len();
         let warns = apply_to_sandbox(&dc, &mut sb, &ctx());
-        assert_eq!(warns.len(), 2, "tmpfs and anonymous volume fixtures each warn");
+        assert_eq!(
+            warns.len(),
+            2,
+            "tmpfs and anonymous volume fixtures each warn"
+        );
         // Neither unsupported mount was added.
         assert_eq!(
             sb.mounts.len(),
