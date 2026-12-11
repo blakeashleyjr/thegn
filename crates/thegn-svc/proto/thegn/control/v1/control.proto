@@ -319,7 +319,7 @@ message IssuesListRequest {
   string project = 3;
   string query = 4;
   string repo = 5;             // daemon-host filesystem path, empty = none
-  string cursor = 6;           // opaque cursor returned by the previous page
+  optional string cursor = 6;  // opaque cursor returned by the previous page
 }
 message IssuesListReply { string listing_json = 1; }
 message IssuesGetRequest {

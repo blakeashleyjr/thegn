@@ -12,7 +12,7 @@
 use axum::{
     Router,
     extract::{
-        ConnectInfo, FromRequestParts, Path, Query, Request, State, WebSocketUpgrade,
+        ConnectInfo, FromRequestParts, OriginalUri, Path, Query, Request, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{HeaderMap as HttpHeaderMap, StatusCode, header, request::Parts},
@@ -1583,7 +1583,7 @@ pub(super) async fn zone_assign(
 /// and status names are rejected. `repo`, when present, applies that
 /// repository's `[issues]` overlay (a filesystem path on the daemon host).
 /// `cursor`, when present, continues a previous page with the same filters.
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IssuesQuery {
     #[serde(default)]
@@ -1646,10 +1646,17 @@ pub(crate) fn parse_issue_statuses(s: &str) -> Result<Vec<thegn_core::issue::Iss
 pub(super) async fn issues_list(
     State(state): State<ControlState>,
     headers: HeaderMap,
-    Query(q): Query<IssuesQuery>,
+    OriginalUri(uri): OriginalUri,
 ) -> Response {
     if let Err(r) = authed(&state, &headers, Verb::IssuesList) {
         return r;
+    }
+    let q = match Query::<IssuesQuery>::try_from_uri(&uri) {
+        Ok(Query(query)) => query,
+        Err(error) => return ControlError::InvalidArgument(format!("invalid issues.list query: {error}")).into_response(),
+    };
+    if q.cursor.as_deref() == Some("") {
+        return ControlError::InvalidArgument("cursor must not be empty".into()).into_response();
     }
     let statuses = match q.status.as_deref().map(parse_issue_statuses).transpose() {
         Ok(statuses) => statuses.unwrap_or_default(),

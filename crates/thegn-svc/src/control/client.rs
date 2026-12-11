@@ -220,7 +220,11 @@ impl ControlRequestError {
         }
     }
 
-    fn with_code(status: u16, message: impl Into<String>, code: Option<ControlErrorCode>) -> Self {
+    pub fn with_code(
+        status: u16,
+        message: impl Into<String>,
+        code: Option<ControlErrorCode>,
+    ) -> Self {
         Self {
             status,
             message: message.into(),
@@ -1472,6 +1476,13 @@ impl ControlClient {
         filter: &thegn_core::issue::IssueFilter,
         repo: Option<&str>,
     ) -> Result<super::IssueListing> {
+        if filter.assignee_me || filter.repo.is_some() {
+            return Err(anyhow!(ControlRequestError::with_code(
+                400,
+                "issues.list supports statuses, project, query, limit and cursor; assignee_me and the filter repository are unsupported (use the repo argument for configuration scope)",
+                Some(super::ControlErrorCode::BadRequest),
+            )));
+        }
         let mut path = String::from("/v1/issues");
         let mut params: Vec<String> = Vec::new();
         if !filter.statuses.is_empty() {

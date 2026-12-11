@@ -734,6 +734,26 @@ async fn issues_list_http_decodes_cursor_with_the_existing_filters() {
     assert_eq!(filters[0].cursor.as_deref(), Some("page-2"));
 }
 
+#[tokio::test]
+async fn issues_list_http_query_rejections_use_the_control_bad_request_envelope() {
+    let r = rig(false);
+    let read = token(&r, "read");
+    for query in ["unknown=value", "limit=abc", "cursor="] {
+        let request = Request::builder()
+            .method("GET")
+            .uri(format!("/v1/issues?{query}"))
+            .header("authorization", format!("Bearer {read}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = router(r.state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "bad_request", "{query}");
+    }
+    assert!(r.api.calls().is_empty());
+}
+
 struct Rig {
     api: Arc<FakeApi>,
     state: ControlState,
@@ -1793,7 +1813,7 @@ async fn grpc_issue_handlers_authenticate_and_forward_context() {
         project: "project-1".into(),
         query: "needle".into(),
         repo: "/tmp/repo".into(),
-        cursor: "page-2".into(),
+        cursor: Some("page-2".into()),
     });
     list_request
         .metadata_mut()
@@ -3694,6 +3714,9 @@ fn issue_listing_serializes_issues_complete_and_incomplete() {
     }))
     .unwrap();
     assert_eq!(old_reply.cursor, None);
+    assert!(
+        serde_json::from_value::<super::IssueListing>(serde_json::json!({})).is_err()
+    );
 }
 
 #[test]

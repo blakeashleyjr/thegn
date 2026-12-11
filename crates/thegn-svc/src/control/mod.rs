@@ -560,7 +560,6 @@ pub struct IssueListGap {
 
 /// The `issues.list` answer: rows plus every account that was not read completely.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct IssueListing {
     pub issues: Vec<thegn_core::issue::Issue>,
     /// Opaque cursor for the next page, absent when the listing has no next page.

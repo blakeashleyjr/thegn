@@ -87,3 +87,8 @@ first-page behavior for existing callers.
 - **WHEN** a caller supplies the cursor from an `issues.list` reply
 - **THEN** the next page uses the same filter and returns its cursor and
   completeness state through the same surface
+
+#### Scenario: An explicitly empty cursor is rejected
+
+- **WHEN** a caller supplies `cursor=` instead of omitting the cursor
+- **THEN** the request returns the typed bad-request error
