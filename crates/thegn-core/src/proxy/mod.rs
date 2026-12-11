@@ -25,6 +25,7 @@ pub mod stats;
 pub mod transform;
 pub mod translate;
 pub mod usage_order;
+pub mod usage_export;
 
 pub use classify::{FailKind, classify_response, is_auth_exhaustion_reason};
 pub use cost::{

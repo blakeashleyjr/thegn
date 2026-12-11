@@ -883,6 +883,13 @@
       ]
     },
     {
+      "issue": "THE-2298",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "usage-export-issuer-interoperability"
+      ]
+    },
+    {
       "issue": "THE-2317",
       "project": "Runtime Security & Host Architecture",
       "changes": [

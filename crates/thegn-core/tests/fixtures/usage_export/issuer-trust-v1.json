@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "expected_audience": "usage-receiver",
+  "expected_tenant": "local",
+  "now_ms": 150,
+  "trusted_issuers": [
+    { "issuer": "fixture-a", "key_utf8": "fixture-issuer-a-key" },
+    { "issuer": "fixture-b", "key_utf8": "fixture-issuer-b-key" }
+  ],
+  "vectors": [
+    {
+      "name": "fixture-a-valid",
+      "accepted": true,
+      "signed_event": {
+        "event": {
+          "schema_version": 1,
+          "event_id": "event-001",
+          "receipt_id": "receipt-001",
+          "correction_of": null,
+          "issuer": "fixture-a",
+          "audience": "usage-receiver",
+          "tenant_id": "local",
+          "profile_id": "profile-1",
+          "issued_at_ms": 100,
+          "expires_at_ms": 200,
+          "usage": {
+            "input_tokens": 12,
+            "output_tokens": 4,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0
+          },
+          "local_billed_micro_usd": 0
+        },
+        "signature": "24477719a4c8d6d20dbe3a87a72a7edddb6ea763d5a71088a89536b1604f6396"
+      }
+    },
+    {
+      "name": "fixture-b-valid",
+      "accepted": true,
+      "signed_event": {
+        "event": {
+          "schema_version": 1,
+          "event_id": "event-001",
+          "receipt_id": "receipt-001",
+          "correction_of": null,
+          "issuer": "fixture-b",
+          "audience": "usage-receiver",
+          "tenant_id": "local",
+          "profile_id": "profile-1",
+          "issued_at_ms": 100,
+          "expires_at_ms": 200,
+          "usage": {
+            "input_tokens": 12,
+            "output_tokens": 4,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0
+          },
+          "local_billed_micro_usd": 0
+        },
+        "signature": "ba18b0e0a65f31377bf5186da8458377f9c2e79e5ef45afcdd3926c4f8df3930"
+      }
+    },
+    {
+      "name": "wrong-audience",
+      "accepted": false,
+      "expected_error": "audience_mismatch",
+      "mutate": { "audience": "admin-receiver" },
+      "signature_remains_valid": false
+    },
+    {
+      "name": "expired-event",
+      "accepted": false,
+      "expected_error": "expired",
+      "mutate": { "now_ms": 200 }
+    },
+    {
+      "name": "unknown-issuer",
+      "accepted": false,
+      "expected_error": "untrusted_issuer",
+      "mutate": { "issuer": "fixture-c" }
+    }
+  ]
+}
