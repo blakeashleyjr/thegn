@@ -22,9 +22,9 @@ To keep a dev instance beside your stable one, see [[two-instances]].
 If you read about one of these elsewhere in this help and cannot find it,
 this is why:
 
-| Feature | Covers                                                  | Config   |
-| ------- | ------------------------------------------------------- | -------- |
-| `lead`  | the Lead meta agent: a hosted agent CLI in a global tab | `[lead]` |
+| Feature   | Covers                                                                         | Config     |
+| --------- | ------------------------------------------------------------------------------ | ---------- |
+| `lead`    | the Lead meta agent: a hosted agent CLI in a global tab                        | `[lead]`   |
 
 Voice dictation (`[voice]`, [[voice]]) graduated and is **stable**: it is
 never clamped, and stays off until you set `[voice] enabled = true` (or run
@@ -83,13 +83,12 @@ have no recorded live verification yet (see [[known-limitations]]).
 
 ## Stable features that start off or are easy to miss
 
-These two are part of the stable channel; they are listed here because they
-look like the dev-only features above.
+Plugin app tabs are part of the stable channel; they are listed here because
+they look like the dev-only features above.
 
-| Feature       | Covers                                                        | Config                                                |
-| ------------- | ------------------------------------------------------------- | ----------------------------------------------------- |
-| `observe`     | the Observe dashboard and fleet-view app tab (off by default) | `[observe] enabled = true`; switch with `Alt-2`       |
-| `plugin_apps` | resident plugin app tabs                                      | `[apps]` (`default_tab`, `tab_order`), plugin app ids |
+| Feature       | Covers                   | Config                                                |
+| ------------- | ------------------------ | ----------------------------------------------------- |
+| `plugin_apps` | resident plugin app tabs | `[apps]` (`default_tab`, `tab_order`), plugin app ids |
 
 Plugin processes run in the plugin sandbox (bwrap on Linux, `sandbox-exec` on macOS) unless marked `trusted_native`. A plugin whose capabilities the sandbox cannot enforce is refused. See [[plugins]] and [[sandboxing]].
 
@@ -97,8 +96,8 @@ Plugin processes run in the plugin sandbox (bwrap on Linux, `sandbox-exec` on ma
 
 Everything else. The AI-free terminal shell — git, panes, the [[sidebar]], the
 [[panel]], [[daemon-and-sessions]], the merge queue and `land`/`integrate`, the
-[[sandboxing]] backends, issue trackers, Observe and plugin app tabs, and every
-[[cli]] verb, remote offload included (Sprites and Vercel environments,
+[[sandboxing]] backends, issue trackers, plugin app tabs, and every [[cli]]
+verb, remote offload included (Sprites and Vercel environments,
 `thegn host`, `thegn placement`, `thegn fleet`, `thegn job run`) — is stable
 and is never channel-gated.
 

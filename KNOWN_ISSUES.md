@@ -96,9 +96,8 @@ reproducible problems that are not listed here.
   them, SSH/mosh remote workspaces, host placement, and `thegn serve`/`attach`/
   `pair` client/server mode) is supported on the stable channel. Kubernetes
   placement, direct Iroh and providers other than Sprites and Vercel have no
-  recorded live verification on this release. Observe
-  dashboards and plugin app tabs are available on the stable channel; plugin
-  processes are native and unsandboxed.
+  recorded live verification on this release. Plugin app tabs are available
+  on the stable channel; plugin processes are native and unsandboxed.
 
 ## Distribution
 

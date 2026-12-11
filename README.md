@@ -668,10 +668,10 @@ features that are not yet implemented (`thegn doctor` lists them). Remote
 offload (Sprites and Vercel environments, SSH/mosh remotes, host placement) is
 stable and works by default.
 
-Observe dashboards (off until you set `[observe] enabled = true`), plugin
-app tabs, and voice dictation (off until you run `thegn voice setup` or set
-`[voice] enabled = true`; native engine in the Nix package and the macOS Apple
-silicon release, not in the Linux/musl tarballs) are part of the stable channel.
+Plugin app tabs are stable. Voice dictation is also stable, but it is off until
+you run `thegn voice setup` or set `[voice] enabled = true`. Native dictation is
+available in the Nix package and macOS Apple silicon release, but not in the
+Linux/musl tarballs.
 
 Enable them with `THEGN_CHANNEL=dev`, or install the dev build
 (`nix run github:blakeashleyjr/thegn#dev` / `nix profile install

@@ -10830,7 +10830,7 @@ args = ["--verbose"]
         }
         assert_eq!(
             feature_state_line(Feature::Observe, Channel::Stable),
-            "enabled"
+            "disabled (dev-only)"
         );
         assert_eq!(
             feature_state_line(Feature::Providers, Channel::Dev),
