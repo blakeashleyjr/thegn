@@ -160,6 +160,10 @@ pub enum RefusalReason {
     NoQualifiedBackend,
     /// The only option left would run the launch on the host.
     HostFallbackForbidden,
+    /// The launch command differs from the command admitted by the handle.
+    CommandMismatch,
+    /// The workspace identity or generation differs from the admitted request.
+    WorkspaceMismatch,
 }
 
 /// The admission verdict.
@@ -209,7 +213,9 @@ pub struct LaunchAdmission {
     class: LaunchClass,
     policy_id: EffectivePolicyId,
     controls: EnforcedControls,
+    workspace_key: Option<String>,
     generation: Option<u64>,
+    command_digest: [u8; 32],
 }
 
 impl LaunchAdmission {
@@ -226,10 +232,15 @@ impl LaunchAdmission {
                 class: request.class,
                 policy_id,
                 controls,
+                workspace_key: request
+                    .workspace
+                    .as_ref()
+                    .map(|workspace| workspace.worktree_key.clone()),
                 generation: request
                     .workspace
                     .as_ref()
                     .map(|workspace| workspace.generation),
+                command_digest: request.command_digest,
             }),
             AdmissionVerdict::Refuse(reason) => Err(reason),
         }
@@ -254,6 +265,30 @@ impl LaunchAdmission {
     /// workspace.
     pub fn workspace_generation(&self) -> Option<u64> {
         self.generation
+    }
+
+    /// Check that a prospective spawn still names the command and workspace
+    /// that were admitted. A generation change invalidates the handle even
+    /// when the worktree key and command are unchanged.
+    pub fn validate_binding(
+        &self,
+        workspace: Option<(&str, u64)>,
+        command_digest: &[u8; 32],
+    ) -> Result<(), RefusalReason> {
+        if &self.command_digest != command_digest {
+            return Err(RefusalReason::CommandMismatch);
+        }
+        let workspace_matches = match (&self.workspace_key, self.generation, workspace) {
+            (None, None, None) => true,
+            (Some(admitted_key), Some(admitted_generation), Some((key, generation))) => {
+                admitted_key == key && admitted_generation == generation
+            }
+            _ => false,
+        };
+        if !workspace_matches {
+            return Err(RefusalReason::WorkspaceMismatch);
+        }
+        Ok(())
     }
 }
 
@@ -385,6 +420,26 @@ mod tests {
         assert_eq!(handle.policy_id(), EffectivePolicyId([0x42; 32]));
         assert_eq!(handle.workspace_generation(), Some(3));
         assert!(handle.controls().has(EnforcedControl::NoHostFallback));
+        for (workspace, digest, expected) in [
+            (Some(("ws-1", 3)), [1; 32], Ok(())),
+            (
+                Some(("ws-1", 4)),
+                [1; 32],
+                Err(RefusalReason::WorkspaceMismatch),
+            ),
+            (
+                Some(("ws-2", 3)),
+                [1; 32],
+                Err(RefusalReason::WorkspaceMismatch),
+            ),
+            (
+                Some(("ws-1", 3)),
+                [2; 32],
+                Err(RefusalReason::CommandMismatch),
+            ),
+        ] {
+            assert_eq!(handle.validate_binding(workspace, &digest), expected);
+        }
 
         for (index, missing) in required.into_iter().enumerate() {
             let controls = required
