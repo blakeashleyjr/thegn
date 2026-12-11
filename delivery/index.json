@@ -1658,6 +1658,18 @@
       "summary": "Refuse devcontainer binds of container-engine sockets and thegn control/state directories outside generic mount approval."
     },
     {
+      "change": "gate-release-flood-echo",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-3017",
+          "project": "Distribution & Release Readiness"
+        }
+      ],
+      "summary": "Gate individual quiet-pane echoes and failed frame writes under a release flood. Native macOS and repeated x86_64 Sprites runs remain open."
+    },
+    {
       "change": "gate-unverified-mediaremote-transport",
       "lifecycle": "active",
       "disposition": "verification-gated",

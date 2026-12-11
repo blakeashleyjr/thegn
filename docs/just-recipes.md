@@ -214,7 +214,7 @@ Anything that compiles runs on the Mac (see the guard note below).
 
 ## Performance
 
-All A/B or machine-dependent; none are in CI. They refuse a stale or debug binary via `_perf-guard`.
+Machine-dependent benchmarks run as developer commands. The release flood gate also runs in nightly and opt-in dispatch CI. `_perf-guard` checks the freshness of the release binary for recipes that use it.
 
 | Recipe                      | Params  | Purpose                                                               | Heavy | Status |
 | --------------------------- | ------- | --------------------------------------------------------------------- | ----- | ------ |
@@ -230,6 +230,8 @@ All A/B or machine-dependent; none are in CI. They refuse a stale or debug binar
 | `bench-git-diff`            | `*args` | Compare gix and Git CLI working-tree status and numstat.              | Mac   | OK     |
 | `perf`                      |         | Umbrella: `bench`, `bench-idle`, `bench-micro`.                       | Mac   | OK     |
 | `perf-flood`                | `*args` | Switch/input latency under an output flood.                           | Mac   | OK     |
+| `perf-flood-gate`           |         | Release gate for quiet-pane echoes under a four-pane output flood.    | Mac   | OK     |
+| `test-perf-flood-budget`    |         | Regression tests for echo, pane layout, and frame budgets.            | light | OK     |
 | `perf-compare`              | `*args` | thegn vs tmux vs zellij: startup, cat/yes, idle CPU + RSS.            | Mac   | OK     |
 | `perf-echo`                 | `*args` | Quiet-session key → first output p50/p95/p99 (submission, not paint). | Mac   | OK     |
 | `perf-t3`                   | `*args` | Workspace-switch latency.                                             | Mac   | OK     |
