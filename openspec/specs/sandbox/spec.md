@@ -2048,3 +2048,27 @@ default ports.
 
 - **WHEN** a ceiling entry is `github.com:22` and a repo entry is `github.com`
 - **THEN** the name-only clamp match does not admit the repo entry
+
+### Requirement: Provider cache diagnostics expose the authentication and reuse scope
+
+When a provider host cache is configured, `thegn doctor` SHALL report the
+signer identity, closure scope, provider-store/checkpoint sharing scope, and
+signature-verification state in text and JSON without exposing public or
+secret key material. The report SHALL distinguish Nix signature verification
+from per-worktree closure authorization. Host-cache substitution SHALL keep
+Nix signature checks enabled; Nix SHALL reject unsigned or incorrectly signed
+cache metadata before registering the substituted path.
+
+#### Scenario: Doctor reports host-cache trust without key material
+
+- **WHEN** `thegn doctor --json` runs with host-cache substitution configured
+- **THEN** it reports the installation signer name, broad signed-path closure
+  scope, provider store/checkpoint sharing scope, and verification state
+- **AND** the output contains neither public nor secret key material
+
+#### Scenario: Cache content lacks the trusted signer
+
+- **WHEN** a configured host cache offers unsigned metadata or metadata signed
+  by a different key
+- **THEN** Nix refuses that substitution before registering the path, while
+  signature verification remains enabled

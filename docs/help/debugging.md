@@ -51,10 +51,22 @@ a triager needs and nothing that identifies you. `thegn doctor --full`
 both the text report and `--json`. `thegn doctor bundle` always archives the
 redacted view: the bundle is made for sharing.
 
-The **Provider dev-env cache** section prints host-cache `scope` and
-`require_sigs` (`yes (explicit)` or `yes (nix default)`) beside the signer;
-`doctor --json` carries these as `scope`, `require_sigs`, and
-`require_sigs_explicit`.
+The **Provider dev-env cache** section prints the host-cache signer name,
+closure scope, provider-store/checkpoint sharing scope, and verification state.
+`doctor --json` exposes these as `signer`, `closure_scope`, `sharing_scope`,
+and `verification`, plus `require_sigs` and `require_sigs_explicit`. It never
+prints public or secret key material.
+
+When host-cache substitution is configured, Nix keeps signature checks enabled
+and verifies the installation signer on cache metadata before accepting a
+substitution; it also checks downloaded bytes against the signed NAR hash.
+Unsigned or incorrectly signed cache content therefore cannot be newly
+registered through this substituter. The current signer authorizes every
+installation-signed store path, though; there is no per-worktree closure
+manifest yet. Provider stores and their checkpoints can persist, so this
+signature guarantee does not claim that a reused store is partitioned by
+worktree, revision, or launch policy. Doctor labels that broader closure scope
+and sharing scope explicitly.
 
 `thegn doctor` also lists a "Worktree sandbox pins" section: one line per
 pinned worktree as `<path>: <pinned profile> (default <profile>; same|differs)`,

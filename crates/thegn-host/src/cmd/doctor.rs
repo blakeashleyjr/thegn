@@ -5280,21 +5280,21 @@ fn signer_line(
     match status {
         InstallKeyStatus::Present { name } => {
             format!(
-                "signer: {name} (per-installation key) · scope: {} · require_sigs: {require_sigs}",
-                report.scope
+                "signer: {name} (per-installation key) · closure: {} · sharing: {} · verification: {} · require_sigs: {require_sigs}",
+                report.closure_scope, report.sharing_scope, report.verification
             )
         }
         InstallKeyStatus::Missing => {
             format!(
-                "signer: none yet (created at the first host-cache provision) · scope: {} · require_sigs: {require_sigs}",
-                report.scope
+                "signer: none yet (created at the first host-cache provision) · closure: {} · sharing: {} · verification: {} · require_sigs: {require_sigs}",
+                report.closure_scope, report.sharing_scope, report.verification
             )
         }
         InstallKeyStatus::Invalid(reason) => {
             let reason = reason.chars().take(110).collect::<String>();
             format!(
-                "signer: INVALID ({reason}); sandboxes will not trust the host cache until it is fixed · scope: {} · require_sigs: {require_sigs}",
-                report.scope
+                "signer: INVALID ({reason}); sandboxes will not trust the host cache until it is fixed · closure: {} · sharing: {} · verification: {} · require_sigs: {require_sigs}",
+                report.closure_scope, report.sharing_scope, report.verification
             )
         }
     }
@@ -5642,6 +5642,9 @@ fn provider_cache_json_with(
             "signer": report.signer,
             "signer_state": report.signer_state,
             "scope": report.scope,
+            "closure_scope": report.closure_scope,
+            "sharing_scope": report.sharing_scope,
+            "verification": report.verification,
             "require_sigs": report.require_sigs,
             "require_sigs_explicit": report.require_sigs_explicit,
         });
@@ -10190,8 +10193,26 @@ args = ["--verbose"]
             json["sprites"]["scope"]
                 .as_str()
                 .unwrap()
-                .contains("signed paths only")
+                .contains("installation-signed paths")
         );
+        assert!(
+            json["sprites"]["closure_scope"]
+                .as_str()
+                .unwrap()
+                .contains("no per-worktree")
+        );
+        assert!(
+            json["sprites"]["sharing_scope"]
+                .as_str()
+                .unwrap()
+                .contains("checkpoints")
+        );
+        assert_eq!(
+            json["sprites"]["verification"],
+            "Nix verifies the installation signer before import"
+        );
+        let rendered = json.to_string();
+        assert!(!rendered.contains("cHVibGlj"), "public key material leaked");
         assert!(json["sprites"].get("require_sigs").is_some());
         assert!(json["vps"]["signer"].is_null());
         assert_eq!(json["vps"]["signer_state"], "unused");
@@ -10260,9 +10281,9 @@ args = ["--verbose"]
                 let plan = crate::nix_signing::host_cache_plan_facts(host_cache, bridge);
                 let line = signer_line(status, plan);
                 assert!(line.contains(if host_cache {
-                    "scope: signed paths only"
+                    "closure: installation-signed paths"
                 } else {
-                    "scope: disabled"
+                    "closure: disabled"
                 }));
                 assert!(line.contains(if plan.require_sigs {
                     "require_sigs: yes (explicit)"
@@ -10273,6 +10294,9 @@ args = ["--verbose"]
                 let json = provider_cache_json_with(&cfg, Some(status));
                 let row = &json["sprites"];
                 assert!(row.get("scope").is_some());
+                assert!(row.get("closure_scope").is_some());
+                assert!(row.get("sharing_scope").is_some());
+                assert!(row.get("verification").is_some());
                 assert!(row.get("require_sigs").is_some());
                 assert_eq!(
                     row["scope"],

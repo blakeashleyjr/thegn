@@ -34,7 +34,10 @@ impl InstallKeyStatus {
     }
 }
 
-pub(crate) const HOST_CACHE_SCOPE: &str = "signed paths only (fail-closed without key)";
+pub(crate) const HOST_CACHE_SCOPE: &str =
+    "installation-signed paths (no per-worktree closure manifest)";
+pub(crate) const HOST_CACHE_SHARING_SCOPE: &str =
+    "provider Nix store and its persisted checkpoints";
 
 /// Facts from the provider's pure environment plan that affect the host cache
 /// signing boundary. `require_sigs` follows the same `host_cache_url` gate as
@@ -58,6 +61,9 @@ pub(crate) struct CacheSigningReport<'a> {
     pub(crate) signer: Option<&'a str>,
     pub(crate) signer_state: &'static str,
     pub(crate) scope: &'static str,
+    pub(crate) closure_scope: &'static str,
+    pub(crate) sharing_scope: &'static str,
+    pub(crate) verification: &'static str,
     pub(crate) require_sigs: bool,
     pub(crate) require_sigs_explicit: bool,
 }
@@ -80,6 +86,28 @@ pub(crate) fn cache_signing_report<'a>(
             HOST_CACHE_SCOPE
         } else {
             "disabled"
+        },
+        closure_scope: if plan.host_cache {
+            HOST_CACHE_SCOPE
+        } else {
+            "disabled"
+        },
+        sharing_scope: if plan.host_cache {
+            HOST_CACHE_SHARING_SCOPE
+        } else {
+            "disabled"
+        },
+        verification: match (plan.host_cache, status) {
+            (false, _) => "Nix signatures required by default",
+            (true, InstallKeyStatus::Present { .. }) => {
+                "Nix verifies the installation signer before import"
+            }
+            (true, InstallKeyStatus::Missing) => {
+                "Nix signatures required; host-cache signer not provisioned"
+            }
+            (true, InstallKeyStatus::Invalid(_)) => {
+                "Nix signatures required; invalid host-cache signer"
+            }
         },
         // The plan never writes require-sigs = false: explicit when the cache is effective, Nix's default otherwise.
         require_sigs: true,
