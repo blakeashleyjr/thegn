@@ -303,6 +303,17 @@ impl SshPlacement {
         v
     }
 
+    /// Build an SSH stdio bridge to a service bound to the remote host's
+    /// loopback. The client-side listener owns the local endpoint; this argv
+    /// only opens the selected remote TCP destination.
+    pub fn tcp_forward_argv(&self, remote_port: u16) -> Vec<String> {
+        let mut argv = self.ssh_base(true);
+        argv.push("-W".into());
+        argv.push(format!("127.0.0.1:{remote_port}"));
+        argv.push(self.host.clone());
+        argv
+    }
+
     /// Wrap a backend argv for the interactive pane (mosh or ssh -t).
     fn interactive_wrap(&self, backend_argv: &[String]) -> Vec<String> {
         // dtach wrappers to preserve network persistence without multiplexer
@@ -600,6 +611,24 @@ pub enum Placement {
     },
 }
 
+/// A placement family without a client-side TCP forwarding adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardUnsupported {
+    pub placement: String,
+}
+
+impl std::fmt::Display for ForwardUnsupported {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} placement does not support private TCP forwarding",
+            self.placement
+        )
+    }
+}
+
+impl std::error::Error for ForwardUnsupported {}
+
 impl Placement {
     /// Local placement runs argv directly with no wrapping.
     pub fn is_local(&self) -> bool {
@@ -690,6 +719,17 @@ impl Placement {
             Placement::K8s(k) => k.exec_wrap(argv, false),
             Placement::Provider(p) => ProviderPlacement::wrap(&p.control_prefix, argv),
             Placement::AgentOnly { .. } => Vec::new(),
+        }
+    }
+
+    /// Build a byte-stream bridge to a service on the selected placement's
+    /// loopback, when that placement has an adapter.
+    pub fn tcp_forward_argv(&self, remote_port: u16) -> Result<Vec<String>, ForwardUnsupported> {
+        match self {
+            Placement::Ssh(ssh) => Ok(ssh.tcp_forward_argv(remote_port)),
+            _ => Err(ForwardUnsupported {
+                placement: self.kind(),
+            }),
         }
     }
 
@@ -1548,6 +1588,26 @@ mod tests {
         // No up/down command ⇒ ensure/teardown are no-ops.
         assert!(prov.ensure().is_ok());
         assert!(prov.teardown().is_ok());
+    }
+
+    #[test]
+    fn ssh_tcp_forward_uses_remote_loopback_and_other_placements_are_typed_unsupported() {
+        let ssh = Placement::Ssh(SshPlacement::plain(
+            "build-host-1".into(),
+            22,
+            false,
+            TransportKind::Ssh,
+        ));
+        let argv = ssh.tcp_forward_argv(5173).expect("SSH has a TCP adapter");
+        assert_eq!(argv[0], "ssh");
+        assert!(argv.windows(2).any(|pair| pair == ["-W", "127.0.0.1:5173"]));
+        assert_eq!(argv.last().map(String::as_str), Some("build-host-1"));
+
+        let refusal = Placement::Local
+            .tcp_forward_argv(5173)
+            .expect_err("local loopback needs no remote adapter");
+        assert_eq!(refusal.placement, "local");
+        assert!(refusal.to_string().contains("does not support"));
     }
 
     #[test]

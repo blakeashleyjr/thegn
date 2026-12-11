@@ -18,7 +18,7 @@
 use std::collections::BTreeSet;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use termwiz::terminal::TerminalWaker;
 use thegn_core::config::ForwardConfig;
@@ -73,12 +73,52 @@ impl Drop for ProxyHandle {
 
 struct ForwardInstance {
     worktree: String,
+    generation: Option<u64>,
     container_port: u16,
+    owner: ForwardOwner,
+    expires_at: Option<Instant>,
     host_port: u16,
     url: String,
     remapped: bool,
     _proxy: ProxyHandle,
 }
+
+/// Ownership of a client-side forward determines which lifecycle may remove it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardOwner {
+    /// A port explicitly requested by the user or discovered by the normal detector.
+    User,
+    /// A short-lived forward created for a selected preview target.
+    Preview,
+}
+
+/// Identity returned when a generation-scoped forward expires or is stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardIdentity {
+    pub worktree: String,
+    pub generation: u64,
+    pub remote_port: u16,
+    pub owner: ForwardOwner,
+}
+
+/// Failure to create a private forward, preserving unsupported adapters as a
+/// distinct status for callers that can report placement capability.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrivateForwardError {
+    Unsupported(thegn_core::placement::ForwardUnsupported),
+    Failed(String),
+}
+
+impl std::fmt::Display for PrivateForwardError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported(error) => write!(formatter, "{error}"),
+            Self::Failed(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for PrivateForwardError {}
 
 /// Tracks the live auto-forwards. An event-loop local, mirroring
 /// [`crate::share::ShareSupervisor`].
@@ -158,7 +198,10 @@ impl ForwardSupervisor {
         let remapped = host_port != container_port;
         self.instances.push(ForwardInstance {
             worktree: worktree.to_string(),
+            generation: None,
             container_port,
+            owner: ForwardOwner::User,
+            expires_at: None,
             host_port,
             url: url.clone(),
             remapped,
@@ -171,6 +214,146 @@ impl ForwardSupervisor {
         })
     }
 
+    /// Start a generation-bound private forward through a placement adapter.
+    /// `expires_at` is checked by `expire_due`, which the event loop can fold
+    /// into its shared earliest-deadline calculation.
+    pub fn start_private(
+        &mut self,
+        cfg: &ForwardConfig,
+        worktree: &str,
+        generation: u64,
+        remote_port: u16,
+        placement: &thegn_core::placement::Placement,
+        owner: ForwardOwner,
+        expires_at: Option<Instant>,
+    ) -> Result<Started, PrivateForwardError> {
+        let bind_host = cfg
+            .bind_host()
+            .map_err(|refusal| PrivateForwardError::Failed(refusal.to_string()))?;
+        if self.has_generation(worktree, generation, remote_port) {
+            return Err(PrivateForwardError::Failed(format!(
+                "already forwarding port {remote_port} for generation {generation}"
+            )));
+        }
+        let argv = placement
+            .tcp_forward_argv(remote_port)
+            .map_err(PrivateForwardError::Unsupported)?;
+        let (listener, host_port) = bind_host_port(bind_host, remote_port, cfg.port_range())
+            .map_err(|e| {
+                PrivateForwardError::Failed(format!("no free host port for {remote_port}: {e}"))
+            })?;
+        let proxy = spawn_proxy(listener, argv)
+            .map_err(|e| PrivateForwardError::Failed(format!("proxy spawn failed: {e}")))?;
+        let url_host = match bind_host.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V6(_)) => format!("[{bind_host}]"),
+            _ => bind_host.to_string(),
+        };
+        let url = format!("http://{url_host}:{host_port}");
+        let remapped = host_port != remote_port;
+        self.instances.push(ForwardInstance {
+            worktree: worktree.to_string(),
+            generation: Some(generation),
+            container_port: remote_port,
+            owner,
+            expires_at,
+            host_port,
+            url: url.clone(),
+            remapped,
+            _proxy: proxy,
+        });
+        Ok(Started {
+            host_port,
+            url,
+            remapped,
+        })
+    }
+
+    /// Match a forward only when both the worktree and placement generation agree.
+    pub fn has_generation(&self, worktree: &str, generation: u64, remote_port: u16) -> bool {
+        self.instances.iter().any(|instance| {
+            instance.worktree == worktree
+                && instance.generation == Some(generation)
+                && instance.container_port == remote_port
+        })
+    }
+
+    /// Return a forward's client endpoint only for its exact worktree generation.
+    pub fn view_generation(
+        &self,
+        worktree: &str,
+        generation: u64,
+        remote_port: u16,
+    ) -> Option<ForwardView> {
+        self.instances
+            .iter()
+            .find(|instance| {
+                instance.worktree == worktree
+                    && instance.generation == Some(generation)
+                    && instance.container_port == remote_port
+            })
+            .map(|instance| ForwardView {
+                worktree: instance.worktree.clone(),
+                container_port: instance.container_port,
+                host_port: instance.host_port,
+                url: instance.url.clone(),
+                remapped: instance.remapped,
+            })
+    }
+
+    /// Stop one forward only if its full worktree, generation, and remote port match.
+    pub fn stop_generation(&mut self, worktree: &str, generation: u64, remote_port: u16) -> bool {
+        let before = self.instances.len();
+        self.instances.retain(|instance| {
+            !(instance.worktree == worktree
+                && instance.generation == Some(generation)
+                && instance.container_port == remote_port)
+        });
+        before != self.instances.len()
+    }
+
+    /// Remove preview-owned leases for exactly one worktree generation.
+    pub fn stop_preview_generation(&mut self, worktree: &str, generation: u64) -> Vec<u16> {
+        let mut stopped = Vec::new();
+        self.instances.retain(|instance| {
+            let remove = instance.worktree == worktree
+                && instance.generation == Some(generation)
+                && instance.owner == ForwardOwner::Preview;
+            if remove {
+                stopped.push(instance.container_port);
+            }
+            !remove
+        });
+        stopped
+    }
+
+    /// Expire due generation-scoped leases and return their identities.
+    pub fn expire_due(&mut self, now: Instant) -> Vec<ForwardIdentity> {
+        let mut expired = Vec::new();
+        self.instances.retain(|instance| {
+            let remove = instance.expires_at.is_some_and(|deadline| deadline <= now);
+            if remove {
+                if let Some(generation) = instance.generation {
+                    expired.push(ForwardIdentity {
+                        worktree: instance.worktree.clone(),
+                        generation,
+                        remote_port: instance.container_port,
+                        owner: instance.owner,
+                    });
+                }
+            }
+            !remove
+        });
+        expired
+    }
+
+    /// Earliest scheduled lease expiry, folded into the host loop's shared deadline.
+    pub fn next_expiry(&self) -> Option<Instant> {
+        self.instances
+            .iter()
+            .filter_map(|instance| instance.expires_at)
+            .min()
+    }
+
     /// Tear down the forward for `(worktree, container_port)`. Returns `true` if
     /// one was removed (so the loop can flip the chrome `dirty` flag).
     pub fn stop(&mut self, worktree: &str, container_port: u16) -> bool {
@@ -180,12 +363,15 @@ impl ForwardSupervisor {
         before != self.instances.len()
     }
 
-    /// Tear down every forward on `worktree` (e.g. when its sandbox stops).
-    /// Returns the host ports that were forwarded.
+    /// Tear down detector and preview-owned forwards on `worktree` (e.g. when
+    /// its sandbox stops), retaining generation-bound user-owned leases.
+    /// Returns the remote ports that were forwarded.
     pub fn stop_all_on(&mut self, worktree: &str) -> Vec<u16> {
         let mut ports = Vec::new();
         self.instances.retain(|i| {
-            if i.worktree == worktree {
+            let remove = i.worktree == worktree
+                && (i.generation.is_none() || i.owner == ForwardOwner::Preview);
+            if remove {
                 ports.push(i.container_port);
                 false
             } else {
@@ -515,6 +701,35 @@ fn manual_events(
 mod tests {
     use super::*;
 
+    fn ssh_placement() -> thegn_core::placement::Placement {
+        thegn_core::placement::Placement::Ssh(thegn_core::placement::SshPlacement::plain(
+            "build-host-1".into(),
+            22,
+            false,
+            thegn_core::placement::TransportKind::Ssh,
+        ))
+    }
+
+    fn private_forward(
+        supervisor: &mut ForwardSupervisor,
+        generation: u64,
+        remote_port: u16,
+        owner: ForwardOwner,
+        expires_at: Option<Instant>,
+    ) -> Started {
+        supervisor
+            .start_private(
+                &ForwardConfig::default(),
+                "/wt/app",
+                generation,
+                remote_port,
+                &ssh_placement(),
+                owner,
+                expires_at,
+            )
+            .expect("SSH placement provides a private TCP forward")
+    }
+
     #[test]
     fn refusal_is_reported_once_per_reason() {
         let mut reported = None;
@@ -671,6 +886,96 @@ mod tests {
             assert!(sup.stop("/wt/app", free));
             assert!(sup.views("/wt/app").is_empty());
             assert!(!sup.stop("/wt/app", free));
+        });
+    }
+
+    #[test]
+    fn private_forward_fences_lookup_and_stop_by_worktree_and_generation() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut supervisor = ForwardSupervisor::new();
+            assert!(!supervisor.has_generation("/wt/app", 7, 3000));
+            private_forward(&mut supervisor, 7, 3000, ForwardOwner::Preview, None);
+            assert!(supervisor.has_generation("/wt/app", 7, 3000));
+            assert!(supervisor.view_generation("/wt/app", 7, 3000).is_some());
+            assert!(!supervisor.has_generation("/other", 7, 3000));
+            assert!(!supervisor.has_generation("/wt/app", 8, 3000));
+            assert!(supervisor.view_generation("/other", 7, 3000).is_none());
+            assert!(supervisor.view_generation("/wt/app", 8, 3000).is_none());
+            assert!(!supervisor.stop_generation("/other", 7, 3000));
+            assert!(!supervisor.stop_generation("/wt/app", 8, 3000));
+            assert!(!supervisor.stop_generation("/wt/app", 7, 3001));
+            assert!(supervisor.stop_generation("/wt/app", 7, 3000));
+            assert!(!supervisor.stop_generation("/wt/app", 7, 3000));
+        });
+    }
+
+    #[test]
+    fn unsupported_private_forward_preserves_the_typed_status_without_starting() {
+        let mut supervisor = ForwardSupervisor::new();
+        let result = supervisor.start_private(
+            &ForwardConfig::default(),
+            "/wt/app",
+            7,
+            3000,
+            &thegn_core::placement::Placement::Local,
+            ForwardOwner::Preview,
+            None,
+        );
+        assert!(matches!(result, Err(PrivateForwardError::Unsupported(_))));
+        assert!(supervisor.views("/wt/app").is_empty());
+    }
+
+    #[test]
+    fn private_forward_restart_and_reconnect_use_fresh_generation_leases() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut supervisor = ForwardSupervisor::new();
+            private_forward(&mut supervisor, 11, 3000, ForwardOwner::Preview, None);
+            assert!(supervisor.stop_generation("/wt/app", 11, 3000));
+            private_forward(&mut supervisor, 12, 3000, ForwardOwner::Preview, None);
+            assert!(!supervisor.has_generation("/wt/app", 11, 3000));
+            assert!(supervisor.has_generation("/wt/app", 12, 3000));
+            assert!(supervisor.stop_generation("/wt/app", 12, 3000));
+            private_forward(&mut supervisor, 12, 3000, ForwardOwner::Preview, None);
+            assert!(supervisor.has_generation("/wt/app", 12, 3000));
+        });
+    }
+
+    #[test]
+    fn private_forward_expiry_and_preview_cleanup_preserve_user_owned_leases() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut supervisor = ForwardSupervisor::new();
+            let now = Instant::now();
+            private_forward(
+                &mut supervisor,
+                21,
+                3000,
+                ForwardOwner::Preview,
+                Some(now + Duration::from_secs(1)),
+            );
+            private_forward(&mut supervisor, 21, 3001, ForwardOwner::User, None);
+            let expired = supervisor.expire_due(now + Duration::from_secs(2));
+            assert_eq!(expired.len(), 1);
+            assert_eq!(expired[0].worktree, "/wt/app");
+            assert_eq!(expired[0].generation, 21);
+            assert_eq!(expired[0].owner, ForwardOwner::Preview);
+
+            private_forward(&mut supervisor, 22, 3000, ForwardOwner::Preview, None);
+            assert_eq!(supervisor.stop_preview_generation("/wt/app", 22), vec![3000]);
+            assert!(supervisor.has_generation("/wt/app", 21, 3001));
+            assert!(supervisor.stop_all_on("/wt/app").is_empty());
+            assert!(supervisor.has_generation("/wt/app", 21, 3001));
         });
     }
 

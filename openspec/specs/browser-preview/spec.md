@@ -43,9 +43,38 @@ credentials.
 - **THEN** open and copy report that the placement is unsupported and do not
   hand its loopback URL to the client's browser or clipboard
 
-- **FOLLOW-UP** Add an authorized private forward bound to the selected
-  placement generation, then allow open/copy only while that forward is live.
-  Cover restart, missing-forward, wrong-workspace, stop, and reconnect behavior.
+thegn SHALL allow open/copy only while an authorized private forward bound to
+the selected placement generation is live.
+
+### Requirement: Private forwards are fenced to a placement generation
+
+thegn SHALL bind each private forward to its worktree and placement generation.
+Lookup and stop operations SHALL require both values to match, and expiry SHALL
+remove only the matching lease. Preview-owned forwards SHALL be cleaned up with
+their preview lifecycle while user-owned forwards remain available. Placements
+without a forwarding adapter SHALL return a typed unsupported result.
+
+#### Scenario: A stale generation cannot use or stop a restarted forward
+
+- **WHEN** a worktree restarts on a new placement generation
+- **THEN** lookups and stop requests from the old generation do not match the
+  new forward
+
+#### Scenario: An absent or expired forward is unavailable
+
+- **WHEN** a forward is missing or its expiry deadline has passed
+- **THEN** it is not returned by lookup and expiry removes only that lease
+
+#### Scenario: Preview cleanup preserves a user-owned forward
+
+- **WHEN** a preview generation ends
+- **THEN** its preview-owned forwards stop and user-owned forwards remain
+
+#### Scenario: A placement has no forwarding adapter
+
+- **WHEN** a private forward is requested for an unsupported placement
+- **THEN** the request returns a typed unsupported status without opening a
+  client listener
 
 ### Requirement: Live app opening preserves its own top-level session
 
