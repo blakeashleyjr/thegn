@@ -1251,7 +1251,17 @@ authorize replacement, and checking absence MUST NOT start another daemon.
 #### Scenario: A persisted session was reaped
 
 - **WHEN** attachment fails and the same daemon's successful roster omits the session
-- **THEN** restoration opens one fresh session and emits the existing fallback event
+- **THEN** restoration resolves the fresh launch configuration once, opens one fresh session, and emits the existing fallback event
+
+#### Scenario: A live session is restored
+
+- **WHEN** attachment succeeds and replays the live session snapshot
+- **THEN** restoration does not resolve or open a replacement launch
+
+#### Scenario: Replacement resolution is cancelled or fails
+
+- **WHEN** the pane closes during deferred replacement resolution, or resolution fails
+- **THEN** restoration discards the unresolved replacement and opens no fresh session
 
 #### Scenario: The daemon cannot answer
 

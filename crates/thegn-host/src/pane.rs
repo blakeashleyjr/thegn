@@ -66,13 +66,25 @@ pub enum ExecOpen {
         session: String,
         cols: u16,
         rows: u16,
-        /// Fresh-open spec to RE-OPEN the exec if the reattach is a dead/stale
-        /// session — e.g. one that didn't survive a thegn restart or a sandbox
-        /// suspend. Without it a stale reattach can only re-attach to the corpse:
-        /// a broken/frozen shell that flaps back to the loading splash. With it,
-        /// the reconnect loop opens a fresh working shell (fs/cwd preserved).
-        fallback: thegn_svc::provider::ExecSpec,
+        /// Fresh launch configuration used only after authoritative absence.
+        /// Deferred resolvers run in the relay task, off the event loop.
+        fallback: ExecFallback,
     },
+}
+
+/// The replacement launch configuration for an attach.
+///
+/// `Prepared` keeps existing callers working while launch preparation moves
+/// behind the exact-session check. `Deferred` is consumed at most once and
+/// only after absence is proven.
+pub enum ExecFallback {
+    Prepared(thegn_svc::provider::ExecSpec),
+    Deferred(
+        Box<
+            dyn FnOnce() -> futures::future::BoxFuture<'static, Result<thegn_svc::provider::ExecSpec>>
+                + Send,
+        >,
+    ),
 }
 
 /// What a pane's reader thread emits (tagged with the pane id so one shared
@@ -1249,32 +1261,41 @@ async fn relay_exec_owned(
             let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }
     };
-    let (cols, rows) = match &open {
-        ExecOpen::Open(spec) => (spec.cols, spec.rows),
-        ExecOpen::Attach { cols, rows, .. } => (*cols, *rows),
-    };
-    // Keep the open spec so a permanently-dropped session can be RE-OPENED fresh
-    // (not just reattached) — opening a new exec resumes a suspended/restarted
-    // sandbox and restores input. Restored panes carry the same fallback spec.
-    let reopen_spec = match &open {
-        ExecOpen::Open(spec) => Some(spec.clone()),
-        ExecOpen::Attach { fallback, .. } => Some(fallback.clone()),
-    };
+    let (initial_open, initial_attach, cols, rows, mut reopen_spec, mut deferred_fallback) =
+        match open {
+            ExecOpen::Open(spec) => (
+                Some(spec.clone()),
+                None,
+                spec.cols,
+                spec.rows,
+                Some(spec),
+                None,
+            ),
+            ExecOpen::Attach {
+                session,
+                cols,
+                rows,
+                fallback,
+            } => {
+                let (prepared, deferred) = match fallback {
+                    ExecFallback::Prepared(spec) => (Some(spec), None),
+                    ExecFallback::Deferred(resolve) => (None, Some(resolve)),
+                };
+                (None, Some(session), cols, rows, prepared, deferred)
+            }
+        };
+    let is_attach = initial_attach.is_some();
     tracing::debug!(
         target: "thegn::sandbox",
         provider = %provider_name, sandbox = %sandbox_id, %cols, %rows,
-        attach = matches!(open, ExecOpen::Attach { .. }),
+        attach = is_attach,
         "native exec: opening interactive session"
     );
     let mut fell_back = false;
-    let opened = match open {
-        ExecOpen::Open(spec) => source.open(&spec).await,
-        ExecOpen::Attach {
-            session,
-            cols,
-            rows,
-            fallback,
-        } => match crate::pane_recovery::recover(
+    let opened = if let Some(spec) = initial_open {
+        source.open(&spec).await
+    } else if let Some(session) = initial_attach {
+        match crate::pane_recovery::recover(
             source.as_ref(),
             &session,
             cols,
@@ -1290,10 +1311,34 @@ async fn relay_exec_owned(
                     target: "thegn::sandbox", pane = id, sandbox = %sandbox_id, session = %session,
                     "persisted session is authoritatively absent; opening a FRESH session (the previous shell's state is gone)"
                 );
-                match source.open(&fallback).await {
-                    Ok(session) => {
-                        fell_back = true;
-                        Ok(session)
+                let spec = if let Some(spec) = reopen_spec.as_ref() {
+                    Ok(spec.clone())
+                } else if let Some(resolve) = deferred_fallback.take() {
+                    match crate::pane_recovery::cancellable(resolve(), &ctrl_rx).await {
+                        Some(result) => result,
+                        None => {
+                            crate::pane_recovery::close_owned(
+                                source.as_ref(),
+                                Some(session),
+                                detach_on_drop.load(std::sync::atomic::Ordering::Relaxed),
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                } else {
+                    Err(anyhow::anyhow!("attach fallback was already consumed"))
+                };
+                match spec {
+                    Ok(spec) => {
+                        reopen_spec = Some(spec.clone());
+                        match source.open(&spec).await {
+                            Ok(session) => {
+                                fell_back = true;
+                                Ok(session)
+                            }
+                            Err(error) => Err(error),
+                        }
                     }
                     Err(error) => Err(error),
                 }
@@ -1312,7 +1357,9 @@ async fn relay_exec_owned(
                     "session recovery exhausted without authoritative absence; refusing to open a duplicate shell");
                 Err(error)
             }
-        },
+        }
+    } else {
+        Err(anyhow::anyhow!("pane open state was empty"))
     };
     let mut session = match opened {
         Ok(s) => {
@@ -1474,6 +1521,28 @@ async fn relay_exec_owned(
                     //    shell process; fs/cwd preserved). This is the
                     //    "suspend-idle, recover-on-return" path so a backgrounded
                     //    remote pane never becomes a permanently dead shell.
+                    if may_reopen && reopen_spec.is_none()
+                        && let Some(resolve) = deferred_fallback.take()
+                    {
+                        match crate::pane_recovery::cancellable(resolve(), &ctrl_rx).await {
+                            Some(Ok(spec)) => reopen_spec = Some(spec),
+                            Some(Err(error)) => tracing::warn!(
+                                target: "thegn::sandbox",
+                                pane = id,
+                                %error,
+                                "could not resolve fresh exec fallback"
+                            ),
+                            None => {
+                                crate::pane_recovery::close_owned(
+                                    source.as_ref(),
+                                    sid.clone(),
+                                    detach_on_drop.load(std::sync::atomic::Ordering::Relaxed),
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
                     if may_reopen && let Some(spec) = &reopen_spec {
                         let mut spec = spec.clone();
                         spec.cols = current_size.0;
@@ -2433,6 +2502,7 @@ mod tests {
     struct TestSource {
         session: Mutex<Option<ExecSession>>,
         kills: Arc<Mutex<Vec<String>>>,
+        opens: Arc<std::sync::atomic::AtomicU32>,
     }
 
     impl crate::pane_source::ExecSource for TestSource {
@@ -2440,6 +2510,8 @@ mod tests {
             &'a self,
             _spec: &'a thegn_svc::provider::ExecSpec,
         ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            self.opens
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async move {
                 self.session
                     .lock()
@@ -2473,6 +2545,97 @@ mod tests {
         }
     }
 
+    struct ReplayAttachSource(Mutex<Option<ExecSession>>);
+
+    impl crate::pane_source::ExecSource for ReplayAttachSource {
+        fn open<'a>(
+            &'a self,
+            _: &'a thegn_svc::provider::ExecSpec,
+        ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            Box::pin(async { Err(anyhow::anyhow!("live attach must not open")) })
+        }
+
+        fn attach<'a>(
+            &'a self,
+            session: &'a str,
+            _: u16,
+            _: u16,
+        ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            Box::pin(async move {
+                assert_eq!(session, "live-sid");
+                self.0
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("attach exhausted"))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn live_attach_replays_without_resolving_fallback() {
+        let (frames_tx, frames) = tokio_mpsc::channel(8);
+        frames_tx
+            .send(ExecFrame::Stdout(b"replay".to_vec()))
+            .await
+            .unwrap();
+        let (control, _downstream) = tokio_mpsc::channel(8);
+        let (_sid_tx, session_id) = tokio::sync::watch::channel(Some("live-sid".into()));
+        let source = Arc::new(ReplayAttachSource(Mutex::new(Some(ExecSession {
+            frames,
+            control,
+            session_id,
+        }))));
+        let resolver_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let resolver_count = resolver_calls.clone();
+        let (events, mut event_rx) = tokio_mpsc::channel(8);
+        let (controls, control_rx) = tokio_mpsc::channel(8);
+        let relay = tokio::spawn(relay_exec_owned(
+            4,
+            source,
+            "daemon".into(),
+            "local".into(),
+            ExecOpen::Attach {
+                session: "live-sid".into(),
+                cols: 80,
+                rows: 24,
+                fallback: ExecFallback::Deferred(Box::new(move || {
+                    resolver_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async {
+                        Ok(thegn_svc::provider::ExecSpec {
+                            argv: vec!["/bin/sh".into()],
+                            tty: true,
+                            cols: 80,
+                            rows: 24,
+                            env: vec![],
+                            cwd: None,
+                        })
+                    })
+                })),
+            },
+            events,
+            None,
+            control_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            None,
+        ));
+
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), event_rx.recv())
+                .await
+                .unwrap(),
+            Some(PaneEvent::Output(4, bytes)) if bytes == b"replay"
+        ));
+        assert_eq!(resolver_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(controls);
+        tokio::time::timeout(std::time::Duration::from_secs(1), relay)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn blocked_control_owner_close_kills_once_and_detach_preserves_session() {
         for detached in [false, true] {
@@ -2490,6 +2653,7 @@ mod tests {
                     session_id,
                 })),
                 kills: kills.clone(),
+                opens: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             });
             let (input, controls) = tokio_mpsc::channel(1);
             input
@@ -2563,6 +2727,7 @@ mod tests {
         // The daemon adapter's shape: the sid is announced at construction.
         let (_sid_tx, sid_rx) = tokio::sync::watch::channel(Some("fresh-sid".to_string()));
         let kills = Arc::new(Mutex::new(Vec::new()));
+        let opens = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let source = Arc::new(TestSource {
             session: Mutex::new(Some(ExecSession {
                 frames: frames_rx,
@@ -2570,6 +2735,7 @@ mod tests {
                 session_id: sid_rx,
             })),
             kills: kills.clone(),
+            opens: opens.clone(),
         });
 
         let (tx, mut rx) = tokio_mpsc::channel::<PaneEvent>(64);
@@ -2577,6 +2743,8 @@ mod tests {
         let cell = Arc::new(Mutex::new(None));
         let detach = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let pid_cell = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let resolver_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let resolver_count = resolver_calls.clone();
         let spec = thegn_svc::provider::ExecSpec {
             argv: vec!["/bin/sh".into()],
             tty: true,
@@ -2594,7 +2762,10 @@ mod tests {
                 session: "dead-sid".into(),
                 cols: 80,
                 rows: 24,
-                fallback: spec,
+                fallback: ExecFallback::Deferred(Box::new(move || {
+                    resolver_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async move { Ok(spec) })
+                })),
             },
             tx,
             None,
@@ -2624,6 +2795,8 @@ mod tests {
             Some("fresh-sid"),
             "sid must seed from the watch's initial value"
         );
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(resolver_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         // 4. Dropping the pane WITHOUT a detach mark = explicit close: the
         //    relay kills the server-side session.
         drop(ctrl_tx);
@@ -2670,6 +2843,8 @@ mod tests {
             .build()
             .unwrap();
         let opens = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let resolver_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let resolver_count = resolver_calls.clone();
         let source = Arc::new(TransientAttachSource {
             opens: opens.clone(),
         });
@@ -2684,14 +2859,19 @@ mod tests {
                 session: "still-live".into(),
                 cols: 80,
                 rows: 24,
-                fallback: thegn_svc::provider::ExecSpec {
-                    argv: vec!["/bin/sh".into()],
-                    tty: true,
-                    cols: 80,
-                    rows: 24,
-                    env: vec![],
-                    cwd: None,
-                },
+                fallback: ExecFallback::Deferred(Box::new(move || {
+                    resolver_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async {
+                        Ok(thegn_svc::provider::ExecSpec {
+                            argv: vec!["/bin/sh".into()],
+                            tty: true,
+                            cols: 80,
+                            rows: 24,
+                            env: vec![],
+                            cwd: None,
+                        })
+                    })
+                })),
             },
             tx,
             None,
@@ -2701,11 +2881,121 @@ mod tests {
             Arc::new(std::sync::atomic::AtomicU32::new(0)),
         ));
         assert_eq!(opens.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(resolver_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(matches!(rx.blocking_recv(), Some(PaneEvent::Output(9, _))));
         assert!(matches!(
             rx.blocking_recv(),
             Some(PaneEvent::Exit(9, Some(1)))
         ));
+    }
+
+    #[tokio::test]
+    async fn fallback_resolver_failure_does_not_open() {
+        let (_frames_tx, frames) = tokio_mpsc::channel(1);
+        let (control, _downstream) = tokio_mpsc::channel(1);
+        let (_sid_tx, session_id) = tokio::sync::watch::channel(Some("replacement".into()));
+        let opens = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let source = Arc::new(TestSource {
+            session: Mutex::new(Some(ExecSession {
+                frames,
+                control,
+                session_id,
+            })),
+            kills: Arc::new(Mutex::new(Vec::new())),
+            opens: opens.clone(),
+        });
+        let resolver_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let resolver_count = resolver_calls.clone();
+        let (events, mut event_rx) = tokio_mpsc::channel(8);
+        let (_controls, control_rx) = tokio_mpsc::channel(1);
+        relay_exec(
+            5,
+            source,
+            "daemon".into(),
+            "local".into(),
+            ExecOpen::Attach {
+                session: "dead-sid".into(),
+                cols: 80,
+                rows: 24,
+                fallback: ExecFallback::Deferred(Box::new(move || {
+                    resolver_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async { Err(anyhow::anyhow!("launch resolution failed")) })
+                })),
+            },
+            events,
+            None,
+            control_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        )
+        .await;
+
+        assert_eq!(resolver_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(matches!(event_rx.recv().await, Some(PaneEvent::Output(5, _))));
+        assert!(matches!(event_rx.recv().await, Some(PaneEvent::Exit(5, Some(1)))));
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_fallback_resolution_discards_result() {
+        let (_frames_tx, frames) = tokio_mpsc::channel(1);
+        let (control, _downstream) = tokio_mpsc::channel(1);
+        let (_sid_tx, session_id) = tokio::sync::watch::channel(Some("replacement".into()));
+        let opens = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let source = Arc::new(TestSource {
+            session: Mutex::new(Some(ExecSession {
+                frames,
+                control,
+                session_id,
+            })),
+            kills: Arc::new(Mutex::new(Vec::new())),
+            opens: opens.clone(),
+        });
+        let resolver_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let resolver_count = resolver_calls.clone();
+        let resolver_started = Arc::new(tokio::sync::Notify::new());
+        let started = resolver_started.clone();
+        let (events, _event_rx) = tokio_mpsc::channel(8);
+        let (controls, control_rx) = tokio_mpsc::channel(1);
+        let relay = tokio::spawn(relay_exec_owned(
+            6,
+            source,
+            "daemon".into(),
+            "local".into(),
+            ExecOpen::Attach {
+                session: "dead-sid".into(),
+                cols: 80,
+                rows: 24,
+                fallback: ExecFallback::Deferred(Box::new(move || {
+                    resolver_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    started.notify_one();
+                    Box::pin(std::future::pending::<anyhow::Result<
+                        thegn_svc::provider::ExecSpec,
+                    >>())
+                })),
+            },
+            events,
+            None,
+            control_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            None,
+        ));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            resolver_started.notified(),
+        )
+        .await
+        .unwrap();
+        drop(controls);
+        tokio::time::timeout(std::time::Duration::from_secs(1), relay)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolver_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// The reconnect ladder's silent reopen is a DEGRADE, not a resume: the
@@ -2732,6 +3022,7 @@ mod tests {
                 session_id: sid_rx,
             })),
             kills: kills.clone(),
+            opens: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         });
 
         let (tx, mut rx) = tokio_mpsc::channel::<PaneEvent>(64);
@@ -2829,6 +3120,7 @@ mod tests {
                 session_id: sid_rx,
             })),
             kills: kills.clone(),
+            opens: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         });
         let (tx, mut rx) = tokio_mpsc::channel::<PaneEvent>(64);
         let (ctrl_tx, ctrl_rx) = tokio_mpsc::channel::<ExecControl>(8);
@@ -3133,14 +3425,14 @@ mod tests {
                 session: "live-sid".into(),
                 cols: 80,
                 rows: 24,
-                fallback: thegn_svc::provider::ExecSpec {
+                fallback: ExecFallback::Prepared(thegn_svc::provider::ExecSpec {
                     argv: vec!["/bin/sh".into()],
                     tty: true,
                     cols: 80,
                     rows: 24,
                     env: vec![],
                     cwd: None,
-                },
+                }),
             },
             "pi".into(),
             24,
