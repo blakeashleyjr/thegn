@@ -254,12 +254,21 @@ thegn debug attach <pid>
 These commands are BugStalker (`bs`) integration only, and are supported only
 on Linux x86-64. `setup` installs the pinned tool, `path` reports the resolved
 binary, `run` starts a program under it, and `attach` attaches to a running
-process. Run the command in a thegn pane when the program needs that pane's
-sandbox or placement.
+process. BugStalker is the only selected adapter; the host's typed adapter seam
+plans launch and attach commands but does not manage debugger session state.
+Run the command in a thegn pane when the program needs that pane's sandbox or
+placement. The command inherits the invoking process context; it does not
+create a separate remote placement.
+
+The executable comes from the configured managed-tool override, then `PATH`,
+then the managed BugStalker `0.4.6` pin. Overrides and PATH binaries are
+user-trusted executables and run with the invoking process's operating-system
+authority. BugStalker itself is not separately sandboxed by the debug command.
 
 The System → Debug panel entry is a reserved placeholder. This release has no
-DAP integration, no gdb/lldb pane integration, and no thegn-managed
-breakpoints, stepping, variables, or launch configurations. `thegn doctor` lists
-BugStalker under the `debug` provider seam; the plugin `DebugAdapter` (DAP)
-extension point is reserved vocabulary and `thegn plugin check` rejects it
-until its runtime lands.
+DAP transport or credentials/ports, no gdb/lldb pane integration, and no
+thegn-managed breakpoints, stepping, stack frames, variables, evaluation, or
+launch configurations. `thegn doctor` lists BugStalker under the `debug`
+provider seam with launch and attach capabilities. The plugin `DebugAdapter`
+extension point and DAP kind are reserved vocabulary; plugin negotiation
+rejects the extension point until a separately designed runtime bridge lands.

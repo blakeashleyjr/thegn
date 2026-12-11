@@ -1,32 +1,25 @@
 # Tasks — debugger adapter and DAP surface (THE-102)
 
-## Decision
+## Decision and claim alignment
 
-- [ ] Inventory debugger code, commands, docs, schemas, provider seams, plugin
-      scopes, and reserved UI surfaces.
-- [ ] Compare BugStalker-only, launch-adapter registry, native DAP, and plugin-
-      hosted DAP options against security, portability, lifecycle, and UI cost.
-- [ ] Decide adopt/defer/reject separately for launch adapters, DAP transport,
-      and plugin debugger UI; publish rationale and support matrix.
+- [x] Inventory current debugger code, CLI, doctor, docs, plugin negotiation,
+      and capability catalog.
+- [x] Compare a closed native adapter seam, runtime plugin provider, and
+      host-owned DAP client with provider-neutral launch/transport config.
+- [x] Decide supported operations, trust, placement, executable custody,
+      transport ownership, adapter vocabulary, and BugStalker pin policy.
+- [x] Align the debugger spec and user help with the implemented launch-only
+      surface.
 
-## Conditional launch-adapter delivery
+## Explicitly deferred
 
-- [ ] If adopted, define trusted config schema, pure argv templates, platform/
-      capability metadata, deterministic selection, and compatibility default.
-- [ ] Implement CLI and doctor behavior with no UI-loop or shell execution.
-- [ ] Add config trust, template, platform, resolution, run, attach, and compat
-      tests plus documentation.
-
-## Conditional DAP/provider delivery
-
-- [ ] If adopted, define versioned lifecycle/wire, ownership, cancellation,
-      bounds, failure recovery, scopes, and provider negotiation.
-- [ ] Define host-rendered debugger surfaces, placement, actions, input ownership,
-      cache/degradation, help context, and terminal safety.
-- [ ] Add fake-adapter conformance, crash, timeout, malformed payload, permission,
-      rendering-budget, and compatibility tests.
+- [ ] Add selectable adapter configuration or a multi-provider registry.
+- [ ] Add DAP transport, plugin adapter activation, or debugger UI.
+- [ ] Add debugger capabilities to public control/API surfaces or the capability
+      catalog.
 
 ## Validation
 
-- [ ] Ensure public docs/catalog/plugin schema state only adopted and delivered
-      support; run strict OpenSpec and applicable full gates.
+- [x] Review the changed docs and support claims against current source.
+- [ ] Run strict OpenSpec and applicable full gates in the central validation
+      environment; this lane cannot build or test.

@@ -2,9 +2,58 @@
 
 ## Purpose
 
-Native debugging via the managed-tool resolver (BugStalker `bs`), exposed through core debug support and `thegn debug`.
+Launch-only debugging via the managed-tool resolver (BugStalker `bs`), exposed through core debug support and `thegn debug`. The host owns a typed launch adapter seam; DAP, plugin providers, and debugger UI remain unsupported.
 
 ## Requirements
+
+### Requirement: Debugger support is launch-only and host-owned
+
+The core SHALL expose a typed `DebugAdapter` seam for the implemented
+BugStalker launch and attach operations. The host SHALL select BugStalker as the
+only adapter. The seam SHALL NOT claim ownership of breakpoints, stepping,
+stack frames, scopes, variables, evaluation, or debugger session lifecycle.
+Unsupported optional operations MUST fail locally with a stable typed
+unsupported error. The plugin `DebugAdapter` contribution and DAP kind SHALL
+remain reserved and MUST NOT negotiate or report as supported providers.
+
+#### Scenario: Implemented operations are reported truthfully
+
+- **WHEN** doctor probes BugStalker
+- **THEN** it reports launch and attach capability only, with advanced debugger
+  operations false or absent
+
+#### Scenario: Reserved DAP vocabulary is requested
+
+- **WHEN** a plugin requests the `DebugAdapter` contribution
+- **THEN** plugin negotiation rejects it as reserved before adapter activation
+
+#### Scenario: Optional operation is not implemented
+
+- **WHEN** a caller requests an operation absent from an adapter
+- **THEN** the adapter returns a typed unsupported error without starting a
+  process or claiming success
+
+### Requirement: Debugger execution inherits the invoking process context
+
+BugStalker SHALL run as a local CLI child replacement with the authority and
+process context of the invoking command. When invoked inside a thegn pane, it
+inherits that pane's sandbox and remote placement. The debug command SHALL NOT
+create a separate remote debugger placement or transport. Executable resolution
+SHALL retain the managed-tool precedence of user override, `PATH`, then the
+managed pin. The pin SHALL remain BugStalker `0.4.6` until separately reviewed.
+
+#### Scenario: Debugging from a pane
+
+- **WHEN** a user runs a debug command inside a sandboxed or remote-placed
+  pane
+- **THEN** BugStalker runs in the process context already established by that
+  pane
+
+#### Scenario: No DAP transport is present
+
+- **WHEN** the current launch-only debugger runs
+- **THEN** thegn opens no debug port or tunnel and owns no debugger transport
+  credentials
 
 ### Requirement: BugStalker is a pinned managed tool
 
