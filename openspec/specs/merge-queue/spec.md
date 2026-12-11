@@ -633,6 +633,12 @@ drain, and verify final disposition. Documentation SHALL cover configuration,
 serving/TLS prerequisites, token boundary/recovery, explicit failures, and the
 push alternative.
 
+Route credential storage SHALL bind each operation to canonical controller,
+remote target, repository and worktree generations. The host lock root and
+remote credential root SHALL be private, and publication or deletion SHALL be
+conditional on the operation generation. Credential reads and lifecycle locks
+SHALL have explicit resource bounds; interrupted locks SHALL be recoverable.
+
 #### Scenario: Full route-to-host lifecycle
 
 - **WHEN** a true remote branch is enqueued and drained through the host
