@@ -216,9 +216,9 @@ fn bugstalker_report(
     } else if let Some(
         Resolution::Override { path, .. } | Resolution::OnPath { path },
     ) = resolution
-        && !is_usable_executable(path)
+        && !is_resolved_file(path)
     {
-        Availability::Unavailable(format!("BugStalker executable is not usable: {path}"))
+        Availability::Unavailable(format!("BugStalker executable was not found as a file: {path}"))
     } else {
         Availability::Ready
     };
@@ -234,23 +234,11 @@ fn bugstalker_report(
     report.note("dap: reserved (THE-102)")
 }
 
-/// A presence-only check for a resolved executable. It never starts the
-/// debugger or inspects the target program.
-fn is_usable_executable(path: &str) -> bool {
-    let path = std::path::Path::new(path);
-    if !path.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path)
-            .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+/// A portable presence check for a resolved executable path. It never starts
+/// the debugger or inspects the target program; permission policy belongs to
+/// the host platform layer.
+fn is_resolved_file(path: &str) -> bool {
+    std::path::Path::new(path).is_file()
 }
 
 /// Resolve an optional CLI adapter ID. The empty/default selection is the
@@ -440,7 +428,7 @@ mod tests {
         let report = bugstalker_report(Some(&missing), None);
         assert!(matches!(
             report.availability,
-            Availability::Unavailable(reason) if reason.contains("not usable")
+            Availability::Unavailable(reason) if reason.contains("not found as a file")
         ));
     }
 

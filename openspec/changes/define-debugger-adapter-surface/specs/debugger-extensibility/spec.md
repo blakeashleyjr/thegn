@@ -36,14 +36,15 @@ on Linux x86-64: `setup`, `run`, and `attach` refuse elsewhere, while `path`
 prints the selected path and tier with a platform note and succeeds.
 
 Doctor SHALL probe without launching or attaching. It SHALL report a missing
-or unusable override as unavailable. Text mode reports availability and notes;
-`doctor --json` also reports launch and attach capabilities, with advanced
-operations false or absent.
+or non-file override as unavailable. The portable core probe checks file
+presence; the host enforces OS execution policy when launching. Text mode
+reports availability and notes; `doctor --json` also reports launch and attach
+capabilities, with advanced operations false or absent.
 
 #### Scenario: Missing override is not ready
 
-- **WHEN** the configured BugStalker override does not resolve to a usable
-  executable
+- **WHEN** the configured BugStalker override does not resolve to a regular
+  file
 - **THEN** doctor reports the adapter as unavailable without executing it
 
 #### Scenario: Unsupported host preserves path inspection

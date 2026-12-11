@@ -281,7 +281,7 @@ DAP transport or credentials/ports, no gdb/lldb pane integration, and no
 thegn-managed breakpoints, stepping, stack frames, variables, evaluation, or
 launch configurations. `thegn doctor` reports BugStalker's availability and
 resolution notes in text mode; launch and attach capabilities are shown by
-`thegn doctor --json`. An unresolved or unusable override is reported
-unavailable. The plugin `DebugAdapter`
+`thegn doctor --json`. An unresolved or non-file override is reported
+unavailable; OS execution policy is enforced by the host when launching. The plugin `DebugAdapter`
 extension point and DAP kind are reserved vocabulary; plugin negotiation
 rejects the extension point until a separately designed runtime bridge lands.

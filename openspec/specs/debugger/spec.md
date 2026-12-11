@@ -149,10 +149,11 @@ no extra wiring.
 `thegn doctor` SHALL report the built-in BugStalker tool's resolution tier,
 resolved path when present, installed-versus-pinned state, and Linux x86-64
 platform restriction. The probe MUST be detection-only and MUST NOT launch or
-attach a debugger.
-An override that does not resolve to a usable executable MUST be reported
-unavailable, not ready. Text mode reports availability and notes; launch and
-attach capabilities are present in `doctor --json`.
+attach a debugger. An override that does not resolve to a regular file MUST be
+reported unavailable, not ready. This detection-only core probe checks
+portable file presence; the host enforces OS execution policy when launching.
+Text mode reports availability and notes; launch and attach capabilities are
+present in `doctor --json`.
 
 #### Scenario: Unsupported host explains the gate
 
