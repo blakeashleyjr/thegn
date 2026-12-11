@@ -972,13 +972,16 @@ stand in for authenticated peer identity.
 - **THEN** request authorization receives the peer effective UID captured from
   the accepted stream
 
-### Requirement: Implicit local Admin requires same effective UID
+### Requirement: Implicit local Admin requires the same authenticated local principal
 
 When `local_admin = true`, implicit Admin SHALL be granted only when a verified
-peer effective UID equals the daemon effective UID. Mismatched or unavailable
-credentials SHALL require an otherwise valid scoped token or be rejected; they
-MUST NOT be silently upgraded. When `local_admin = false`, all peers SHALL use
-ordinary token policy regardless of UID.
+peer effective UID equals the daemon effective UID on Unix, or a verified
+named-pipe client SID equals the daemon process user SID on Windows. Windows
+named pipes SHALL use a protected DACL restricted to the daemon user and SYSTEM,
+and SHALL reject remote clients. Mismatched or unavailable credentials SHALL
+require an otherwise valid scoped token or be rejected; they MUST NOT be
+silently upgraded. When `local_admin = false`, all peers SHALL use ordinary
+token policy regardless of local identity.
 
 #### Scenario: Same UID succeeds implicitly
 
@@ -989,6 +992,18 @@ ordinary token policy regardless of UID.
 
 - **WHEN** credential retrieval is unavailable and no token is supplied
 - **THEN** authorization rejects the request rather than granting Admin
+
+#### Scenario: Same Windows SID succeeds implicitly
+
+- **WHEN** local Admin is enabled and the verified named-pipe client SID equals
+  the daemon process user SID
+- **THEN** the local request receives implicit Admin
+
+#### Scenario: Unknown or mismatched Windows SID fails closed
+
+- **WHEN** named-pipe client identity is unavailable, malformed, or differs
+  from the daemon process user SID
+- **THEN** authorization requires a valid scoped token or rejects the request
 
 #### Scenario: Local Admin is disabled
 

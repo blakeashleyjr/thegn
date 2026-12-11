@@ -354,6 +354,26 @@ mod tests {
     }
 
     #[test]
+    fn unknown_windows_peer_uses_explicit_token_scopes() {
+        let peer = PeerIdentity::Unavailable("token query failed".into());
+        assert!(!implicit_local_admin(true, None, Some(&peer)));
+
+        let db = Db::open_memory().unwrap();
+        let minted = mint(
+            TokenKind::Control,
+            ScopeSet::parse("read"),
+            "limited windows client",
+            None,
+            None,
+            1_000,
+        );
+        db.put_pairing(&minted.row).unwrap();
+        let ctx = verify(&db, &minted.token, 2_000).expect("explicit token verifies");
+        assert!(ctx.scopes.allows(Scope::Read));
+        assert!(!ctx.scopes.allows(Scope::Write));
+    }
+
+    #[test]
     fn mint_verify_round_trip_and_rejections() {
         let db = Db::open_memory().unwrap();
         let m = mint(
