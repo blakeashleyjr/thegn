@@ -26,6 +26,7 @@ pub enum ErrorClass {
 pub enum ExecFailureKind {
     Unreachable,
     Authentication,
+    Refused,
     Timeout,
     Interrupted,
     Other,
@@ -52,6 +53,12 @@ pub fn classify_exec_failure(
     {
         return (ExecFailureKind::Authentication, class);
     }
+    if ["host key verification failed", "no matching host key"]
+        .iter()
+        .any(|pattern| low.contains(pattern))
+    {
+        return (ExecFailureKind::Refused, class);
+    }
     if [
         "could not resolve hostname",
         "name or service not known",
@@ -66,10 +73,7 @@ pub fn classify_exec_failure(
     {
         return (ExecFailureKind::Unreachable, class);
     }
-    if exit_code == Some(255) {
-        return (ExecFailureKind::Interrupted, class);
-    }
-    (ExecFailureKind::Other, class)
+    (ExecFailureKind::Interrupted, class)
 }
 
 /// A failure message carrying its retry classification — the error type of
@@ -289,7 +293,7 @@ mod tests {
     #[test]
     fn exec_failure_kind_preserves_transport_cause_and_retryability() {
         use ErrorClass::{Permanent, Transient};
-        use ExecFailureKind::{Authentication, Interrupted, Timeout, Unreachable};
+        use ExecFailureKind::{Authentication, Interrupted, Refused, Timeout, Unreachable};
 
         assert_eq!(
             classify_exec_failure(Some(255), false, "connect to host: Connection timed out"),
@@ -298,6 +302,14 @@ mod tests {
         assert_eq!(
             classify_exec_failure(Some(255), false, "Permission denied (publickey)."),
             (Authentication, Permanent)
+        );
+        assert_eq!(
+            classify_exec_failure(Some(255), false, "Host key verification failed."),
+            (Refused, Permanent)
+        );
+        assert_eq!(
+            classify_exec_failure(Some(255), false, "no matching host key type found"),
+            (Refused, Permanent)
         );
         assert_eq!(
             classify_exec_failure(Some(255), true, ""),

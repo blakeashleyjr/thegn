@@ -38,12 +38,38 @@ pub(crate) struct SshStatus {
 
 /// Gather host reachability and optional remote worktree facts in one bounded SSH call.
 pub(crate) fn probe(ssh: &SshPlacement, path: Option<&str>) -> SshStatus {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<ProbeCache>> = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(ProbeCache::default()));
+    let cache = status_cache();
     let mut cache = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     probe_cached_with(&mut cache, ssh, path, Instant::now(), run_probe)
+}
+
+fn status_cache() -> &'static std::sync::Mutex<ProbeCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ProbeCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(ProbeCache::default()))
+}
+
+/// Record a transport failure observed by worktree sync for the same status
+/// cache used by `env status` and its control-API report.
+pub(crate) fn mark_unreachable(ssh: &SshPlacement) {
+    let mut cache = status_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.entries.insert(
+        placement_key(ssh),
+        (
+            Instant::now(),
+            SshStatus {
+                host: ssh.host.clone(),
+                reachable: false,
+                worktree_path: None,
+                dtach: None,
+                mosh_server: None,
+                probe_result: SshProbeResult::Unreachable,
+            },
+        ),
+    );
 }
 
 fn probe_cached_with(

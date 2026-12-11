@@ -1932,13 +1932,15 @@ classification through the streaming boundary. Unreachable hosts, rejected
 authentication, deadlines, and interrupted transfers SHALL produce distinct
 redacted outcomes with retryability derived from the shared transport
 classifier. An unreachable host SHALL be surfaced through the environment
-warning path as degraded.
+warning path as degraded, and the SSH status cache used by `env status` SHALL
+record the environment as unreachable until its normal refresh interval expires.
 
 #### Scenario: SSH transfer is unreachable
 
 - **WHEN** the SSH host cannot be reached during a worktree transfer
 - **THEN** the warning identifies the environment as degraded and says whether
-  the failure is retryable
+  the failure is retryable, and `env status` reports the SSH environment as
+  unreachable
 
 #### Scenario: SSH authentication is rejected
 

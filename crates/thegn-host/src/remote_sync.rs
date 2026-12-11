@@ -237,8 +237,10 @@ fn pipe_step_error(step: &str, fix: &str, error: PipeError) -> String {
             "{step} exceeded the remote sync budget of {limit} bytes and was aborted; {fix}"
         ),
         PipeError::Timeout { secs } => {
-            let class =
-                thegn_core::transport_error::classify_exec(None, true, "");
+            format!("{step}: timed out after {secs}s")
+        }
+        PipeError::SshTimeout { secs } => {
+            let class = thegn_core::transport_error::classify_exec(None, true, "");
             let retry = if class == thegn_core::transport_error::ErrorClass::Transient {
                 "retryable"
             } else {
@@ -254,11 +256,14 @@ fn pipe_step_error(step: &str, fix: &str, error: PipeError) -> String {
                 "not retryable"
             };
             match kind {
-                ExecFailureKind::Unreachable => format!(
-                    "environment degraded: {step}: remote host unreachable ({retry})"
-                ),
+                ExecFailureKind::Unreachable => {
+                    format!("environment degraded: {step}: remote host unreachable ({retry})")
+                }
                 ExecFailureKind::Authentication => {
                     format!("{step}: SSH authentication rejected ({retry})")
+                }
+                ExecFailureKind::Refused => {
+                    format!("{step}: SSH host key refused ({retry})")
                 }
                 ExecFailureKind::Timeout => format!("{step}: SSH timed out ({retry})"),
                 ExecFailureKind::Interrupted => {
@@ -269,6 +274,37 @@ fn pipe_step_error(step: &str, fix: &str, error: PipeError) -> String {
         }
         other => format!("{step}: {other}"),
     }
+}
+
+fn sync_host_exec(
+    runner: &OciRunner,
+    placement: &thegn_core::placement::Placement,
+    step: &str,
+    command: &str,
+    timeout: Duration,
+) -> Result<(bool, String, String), String> {
+    runner
+        .host_exec_classified(command, timeout)
+        .map_err(|error| remote_sync_pipe_error(placement, step, "retry the remote sync", error))
+}
+
+fn remote_sync_pipe_error(
+    placement: &thegn_core::placement::Placement,
+    step: &str,
+    fix: &str,
+    error: PipeError,
+) -> String {
+    if matches!(
+        &error,
+        PipeError::ExecFailure {
+            kind: thegn_core::transport_error::ExecFailureKind::Unreachable,
+            ..
+        }
+    ) && let thegn_core::placement::Placement::Ssh(ssh) = placement
+    {
+        crate::ssh_probe::mark_unreachable(ssh);
+    }
+    pipe_step_error(step, fix, error)
 }
 
 fn secs(n: u64) -> Duration {
@@ -614,7 +650,8 @@ fn sync_worktree_uncached(
     // 1. Claim the destination atomically. Never follow or remove an existing
     //    checkout, symlink, or interrupted attempt; those require reconciliation.
     let prep = claim_command(slug);
-    let (ok, path, err) = runner.host_exec(&prep, secs(60))?;
+    let placement = runner.placement();
+    let (ok, path, err) = sync_host_exec(runner, placement, "destination claim", &prep, secs(60))?;
     let claim = path.trim();
     if !ok || claim.is_empty() {
         return Err(format!(
@@ -654,14 +691,18 @@ fn sync_worktree_uncached(
             u64::MAX,
         )
         .map_err(|error| {
-            pipe_step_error(
+            remote_sync_pipe_error(
+                placement,
                 "git bundle",
                 "check the local Git worktree and retry",
                 error,
             )
         })?;
     if !reused {
-        let (ok, _o, err) = runner.host_exec(
+        let (ok, _o, err) = sync_host_exec(
+            runner,
+            placement,
+            "remote clone",
             &format!(
                 "git clone -q {bundle} {staging}",
                 bundle = q(&format!("{dir}.bundle")),
@@ -679,7 +720,10 @@ fn sync_worktree_uncached(
     // existing checkout to the newly fetched local HEAD.
     let branch = local_git(worktree, &["rev-parse", "--abbrev-ref", "HEAD"])
         .ok_or_else(|| "could not determine local worktree branch".to_string())?;
-    let (ok, _out, err) = runner.host_exec(
+    let (ok, _out, err) = sync_host_exec(
+        runner,
+        placement,
+        "remote branch setup",
         &if reused {
             refresh_command(&dir, &branch, recursive_submodules)
         } else {
@@ -716,7 +760,8 @@ fn sync_worktree_uncached(
                 MAX_SYNC_BYTES,
             )
             .map_err(|e| {
-                pipe_step_error(
+                remote_sync_pipe_error(
+                    placement,
                     "tracked diff",
                     "commit or revert large tracked changes, then retry",
                     e,
@@ -740,20 +785,35 @@ fn sync_worktree_uncached(
             UNTRACKED_STREAM_LIMIT,
         )
         .map_err(|e| {
-            pipe_step_error(
+            remote_sync_pipe_error(
+                placement,
                 "untracked files",
                 "add build outputs and other large untracked paths to .gitignore, then retry",
                 e,
             )
         })?;
     if !reused {
-        let (ok, _out, err) = runner.host_exec(&promote_command(&staging, &dir), secs(60))?;
+        let (ok, _out, err) = sync_host_exec(
+            runner,
+            placement,
+            "remote worktree promotion",
+            &promote_command(&staging, &dir),
+            secs(60),
+        )?;
         if !ok {
             return Err(format!("remote worktree promotion failed: {}", err.trim()));
         }
     }
     runner
-        .host_exec(&record_command(&dir), secs(30))
+        .host_exec_classified(&record_command(&dir), secs(30))
+        .map_err(|error| {
+            remote_sync_pipe_error(
+                placement,
+                "remote state record",
+                "retry the remote sync",
+                error,
+            )
+        })
         .and_then(|(ok, _out, err)| {
             if ok {
                 Ok(())
@@ -765,10 +825,18 @@ fn sync_worktree_uncached(
             }
         })?;
     runner
-        .host_exec(
+        .host_exec_classified(
             &format!("rm -f {d}.thegn-incomplete", d = q(&dir)),
             secs(30),
         )
+        .map_err(|error| {
+            remote_sync_pipe_error(
+                placement,
+                "completion marker cleanup",
+                "retry the remote sync",
+                error,
+            )
+        })
         .and_then(|(ok, _out, err)| {
             if ok {
                 Ok(())
@@ -789,8 +857,8 @@ mod tests {
         apply_diff_command, apply_remote_sync_with, claim_command, degrade_oci_runtime_with,
         pipe_step_error, plan_spec_before_ensure, plan_spec_before_ensure_with_host, probes_apply,
         promote_command, record_command, refresh_command, restore_command,
-        should_apply_tracked_diff, ssh_none_guard, sync_key, sync_once, untracked_budget,
-        untracked_size,
+        should_apply_tracked_diff, ssh_none_guard, sync_key, sync_once, sync_worktree_uncached,
+        untracked_budget, untracked_size,
     };
     use std::process::Command;
     use std::sync::{
@@ -798,7 +866,6 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
-    #[cfg(unix)]
     fn fake_ssh_runner(
         script: &str,
     ) -> (
@@ -817,7 +884,13 @@ mod tests {
             bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let env = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let thegn_dir = dir.path().join("thegn-home");
+        std::fs::create_dir_all(thegn_dir.join("run")).expect("create isolated SSH control dir");
+        let thegn_dir = thegn_dir.to_str().expect("UTF-8 test home");
+        let env = thegn_core::testenv::EnvGuard::mutate_pairs(&[
+            ("PATH", Some(&path)),
+            ("THEGN_DIR", Some(thegn_dir)),
+        ]);
         let ssh = thegn_core::placement::SshPlacement::plain(
             "build-host-1".into(),
             22,
@@ -928,6 +1001,45 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn local_sync_source() -> tempfile::TempDir {
+        let source = tempfile::tempdir().expect("local sync source");
+        run_git(source.path(), &["init", "-q"]);
+        run_git(
+            source.path(),
+            &["config", "user.email", "thegn@example.invalid"],
+        );
+        run_git(source.path(), &["config", "user.name", "thegn test"]);
+        std::fs::write(source.path().join("tracked.txt"), "initial\n").expect("source file");
+        run_git(source.path(), &["add", "tracked.txt"]);
+        run_git(
+            source.path(),
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "initial"],
+        );
+        source
+    }
+
+    fn sync_error_with_fake_ssh(
+        script: &str,
+    ) -> (
+        String,
+        thegn_svc::host::OciRunner,
+        tempfile::TempDir,
+        tempfile::TempDir,
+        thegn_core::testenv::EnvGuard,
+    ) {
+        let source = local_sync_source();
+        let (runner, fake_dir, env) = fake_ssh_runner(script);
+        let error = sync_worktree_uncached(
+            &runner,
+            source.path().to_str().expect("UTF-8 source path"),
+            "fake-sandbox",
+            false,
+            &mut Vec::new(),
+        )
+        .expect_err("fake SSH sync should fail");
+        (error, runner, source, fake_dir, env)
     }
 
     #[test]
@@ -1363,35 +1475,115 @@ mod tests {
 
     #[test]
     fn ssh_timeout_classified() {
-        let timeout = pipe_step_error(
-            "untracked files",
-            "unused",
-            thegn_svc::host::PipeError::Timeout { secs: 7 },
-        );
-        assert_eq!(
-            timeout,
-            "untracked files: SSH transfer timed out after 7s (retryable)"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn ssh_unreachable_marks_env_degraded() {
-        let (runner, _dir, _env) = fake_ssh_runner(
-            "cat >/dev/null; printf 'Connection timed out' >&2; exit 255",
-        );
+        if !cfg!(unix) {
+            return;
+        }
+        let (runner, _dir, _env) = fake_ssh_runner("sleep 2");
         let producer = vec!["sh".to_string(), "-c".to_string(), "printf x".to_string()];
         let pipe_error = runner
             .pipe_local_to_host_bounded(
                 &producer,
                 "cat >/dev/null",
-                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(1),
                 u64::MAX,
             )
-            .expect_err("fake SSH reports an unreachable host");
-        let error = pipe_step_error("tracked diff", "unused", pipe_error);
+            .expect_err("fake SSH exceeds the transfer deadline");
+        let timeout = pipe_step_error("untracked files", "unused", pipe_error);
+        assert_eq!(
+            timeout,
+            "untracked files: SSH transfer timed out after 1s (retryable)"
+        );
+        assert_eq!(
+            pipe_step_error(
+                "Kubernetes sync",
+                "unused",
+                thegn_svc::host::PipeError::Timeout { secs: 7 },
+            ),
+            "Kubernetes sync: timed out after 7s"
+        );
+    }
+
+    #[test]
+    fn ssh_unreachable_marks_env_degraded() {
+        if !cfg!(unix) {
+            return;
+        }
+        let (error, runner, _source, _dir, _env) = sync_error_with_fake_ssh(
+            "printf 'Connection timed out: sentinel-ssh-host' >&2; exit 255",
+        );
         assert!(error.contains("environment degraded"), "{error}");
         assert!(error.contains("retryable"), "{error}");
+        assert!(!error.contains("sentinel-ssh-host"), "{error}");
+        let ssh = match runner.placement() {
+            thegn_core::placement::Placement::Ssh(ssh) => ssh,
+            _ => unreachable!(),
+        };
+        let status = crate::ssh_probe::probe(ssh, Some("/remote/worktree"));
+        assert!(!status.reachable, "{status:?}");
+        assert_eq!(
+            status.probe_result,
+            crate::ssh_probe::SshProbeResult::Unreachable
+        );
+    }
+
+    #[test]
+    fn ssh_auth_failure_at_destination_claim_is_redacted_and_permanent() {
+        if !cfg!(unix) {
+            return;
+        }
+        let (error, _runner, _source, _dir, _env) =
+            sync_error_with_fake_ssh("printf 'Permission denied: sentinel-auth-ssh' >&2; exit 255");
+        assert!(error.contains("authentication rejected"), "{error}");
+        assert!(error.contains("not retryable"), "{error}");
+        assert!(!error.contains("sentinel-auth-ssh"), "{error}");
+    }
+
+    #[test]
+    fn remote_destination_claim_failure_stays_distinct_from_ssh_transport() {
+        if !cfg!(unix) {
+            return;
+        }
+        let (error, _runner, _source, _dir, _env) =
+            sync_error_with_fake_ssh("printf 'destination-already-claimed' >&2; exit 1");
+        assert!(error.contains("already exists"), "{error}");
+        assert!(error.contains("destination-already-claimed"), "{error}");
+        assert!(!error.contains("environment degraded"), "{error}");
+    }
+
+    #[test]
+    fn ssh_mid_stream_failure_is_classified_after_destination_claim() {
+        if !cfg!(unix) {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("fake SSH state directory");
+        let state = dir.path().join("claimed");
+        let script = format!(
+            "if [ ! -e '{}' ]; then : > '{}'; printf 'NEW:/tmp/thegn-fake-destination\\n'; exit 0; fi; head -c 1 >/dev/null; printf 'Connection reset: sentinel-midstream-ssh' >&2; exit 255",
+            state.display(),
+            state.display(),
+        );
+        let (error, _runner, _source, _fake, _env) = sync_error_with_fake_ssh(&script);
+        assert!(error.contains("transfer interrupted"), "{error}");
+        assert!(error.contains("retryable"), "{error}");
+        assert!(!error.contains("sentinel-midstream-ssh"), "{error}");
+    }
+
+    #[test]
+    fn ssh_failure_during_remote_clone_is_redacted() {
+        if !cfg!(unix) {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("fake SSH state directory");
+        let state = dir.path().join("calls");
+        let script = format!(
+            "n=$(cat '{}' 2>/dev/null || printf 0); n=$((n + 1)); printf '%s' \"$n\" > '{}'; case \"$n\" in 1) printf 'NEW:/tmp/thegn-fake-destination\\n' ;; 2) cat >/dev/null ;; 3) printf 'Connection refused: sentinel-clone-ssh' >&2; exit 255 ;; esac",
+            state.display(),
+            state.display(),
+        );
+        let (error, _runner, _source, _fake, _env) = sync_error_with_fake_ssh(&script);
+        assert!(error.contains("environment degraded"), "{error}");
+        assert!(error.contains("retryable"), "{error}");
+        assert!(!error.contains("sentinel-clone-ssh"), "{error}");
     }
 
     #[test]
@@ -1407,6 +1599,21 @@ mod tests {
         assert!(error.contains("authentication rejected"), "{error}");
         assert!(error.contains("not retryable"), "{error}");
         assert!(!error.contains("Permission denied"), "{error}");
+    }
+
+    #[test]
+    fn ssh_trust_refusal_is_redacted_and_not_retryable() {
+        let error = pipe_step_error(
+            "destination claim",
+            "unused",
+            thegn_svc::host::PipeError::ExecFailure {
+                kind: thegn_core::transport_error::ExecFailureKind::Refused,
+                class: thegn_core::transport_error::ErrorClass::Permanent,
+            },
+        );
+        assert!(error.contains("host key refused"), "{error}");
+        assert!(error.contains("not retryable"), "{error}");
+        assert!(!error.contains("Host key verification failed"), "{error}");
     }
 
     #[test]

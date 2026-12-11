@@ -467,6 +467,8 @@ fn exec_argv(argv: &[String], timeout: Duration) -> Result<ExecOut, ExecFail> {
 pub enum PipeError {
     /// The deadline passed; the producer and host command were killed.
     Timeout { secs: u64 },
+    /// The deadline passed while using SSH; the producer and host command were killed.
+    SshTimeout { secs: u64 },
     /// The producer emitted more than `limit` bytes. Both sides were killed
     /// before the host command could see end-of-input on a truncated stream.
     Budget { limit: u64 },
@@ -488,21 +490,11 @@ fn classify_host_command_failure(
     classify_ssh_failure: bool,
 ) -> PipeError {
     if !classify_ssh_failure {
-        return PipeError::Exit(describe_exec_failure(
-            "pipe: host cmd",
-            code,
-            false,
-            stderr,
-        ));
+        return PipeError::Exit(describe_exec_failure("pipe: host cmd", code, false, stderr));
     }
     let (kind, class) = classify_exec_failure(code, false, stderr);
     if kind == ExecFailureKind::Other {
-        PipeError::Exit(describe_exec_failure(
-            "pipe: host cmd",
-            code,
-            false,
-            stderr,
-        ))
+        PipeError::Exit(describe_exec_failure("pipe: host cmd", code, false, stderr))
     } else {
         PipeError::ExecFailure { kind, class }
     }
@@ -512,6 +504,7 @@ impl std::fmt::Display for PipeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PipeError::Timeout { secs } => write!(f, "pipe: timed out after {secs}s"),
+            PipeError::SshTimeout { secs } => write!(f, "pipe: SSH timed out after {secs}s"),
             PipeError::Budget { limit } => {
                 write!(f, "pipe: stream exceeded its {limit}-byte budget")
             }
@@ -640,6 +633,12 @@ fn producer_failure(
 /// held open so the consumer is killed before it can see end-of-input.
 type CopyResult = (CopyEnd, Option<std::process::ChildStdin>);
 
+struct PipeContext {
+    deadline: Instant,
+    timed_out: PipeError,
+    classify_ssh_failure: bool,
+}
+
 /// Spawn `producer_argv` and `consumer_argv`, each leading its own process
 /// group, and copy the producer's stdout into the consumer's stdin through a
 /// counter bounded by `max_bytes`. See [`OciRunner::pipe_local_to_host_bounded`].
@@ -719,8 +718,16 @@ fn pipe_argv_bounded(
         }
         String::from_utf8_lossy(&kept).into_owned()
     });
-    let timed_out = || PipeError::Timeout {
-        secs: timeout.as_secs(),
+    let timed_out = || {
+        if classify_ssh_failure {
+            PipeError::SshTimeout {
+                secs: timeout.as_secs(),
+            }
+        } else {
+            PipeError::Timeout {
+                secs: timeout.as_secs(),
+            }
+        }
     };
     loop {
         // A budget overflow wins over every other outcome: the consumer's stdin
@@ -741,8 +748,11 @@ fn pipe_argv_bounded(
                 &mut producer_stderr,
                 &mut consumer,
                 err_reader,
-                deadline,
-                timed_out(),
+                PipeContext {
+                    deadline,
+                    timed_out: timed_out(),
+                    classify_ssh_failure,
+                },
             );
         }
         match consumer.try_wait() {
@@ -797,9 +807,13 @@ fn finish_after_copy(
     producer_stderr: &mut std::fs::File,
     consumer: &mut std::process::Child,
     err_reader: std::thread::JoinHandle<String>,
-    deadline: Instant,
-    timed_out: PipeError,
+    context: PipeContext,
 ) -> Result<u64, PipeError> {
+    let PipeContext {
+        deadline,
+        timed_out,
+        classify_ssh_failure,
+    } = context;
     let consumer_status = loop {
         match consumer.try_wait() {
             Ok(Some(status)) => break status,
@@ -1015,6 +1029,30 @@ impl OciRunner {
         self.exec(cmd, timeout)
             .map(ExecOut::tuple)
             .map_err(|f| f.msg("host exec"))
+    }
+
+    /// Run a host command while retaining recognized SSH transport failures.
+    /// Non-transport command failures remain `(false, stdout, stderr)` so a
+    /// remote refusal such as an occupied destination is distinguishable.
+    pub fn host_exec_classified(
+        &self,
+        cmd: &str,
+        timeout: Duration,
+    ) -> Result<(bool, String, String), PipeError> {
+        let ssh = matches!(&self.placement, Placement::Ssh(_));
+        let out = self.exec(cmd, timeout).map_err(|failure| match failure {
+            ExecFail::Timeout { secs } if ssh => PipeError::SshTimeout { secs },
+            ExecFail::Timeout { secs } => PipeError::Timeout { secs },
+            ExecFail::Spawn(error) => PipeError::Spawn(format!("host exec: spawn: {error}")),
+            ExecFail::Wait(error) => PipeError::Exit(format!("host exec: wait: {error}")),
+        })?;
+        if ssh && out.code == Some(255) {
+            let (kind, class) = classify_exec_failure(out.code, false, &out.stderr);
+            if kind != ExecFailureKind::Other {
+                return Err(PipeError::ExecFailure { kind, class });
+            }
+        }
+        Ok(out.tuple())
     }
 
     /// Run a shell command INSIDE a container on this host (the per-worktree
@@ -1561,8 +1599,9 @@ impl HostRunner for OciRunner {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
-    fn fake_ssh_runner(script: &str) -> (OciRunner, tempfile::TempDir, thegn_core::testenv::EnvGuard) {
+    fn fake_ssh_runner(
+        script: &str,
+    ) -> (OciRunner, tempfile::TempDir, thegn_core::testenv::EnvGuard) {
         let dir = tempfile::tempdir().expect("fake ssh directory");
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).expect("create fake bin");
@@ -1574,7 +1613,13 @@ mod tests {
             bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let env = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let thegn_dir = dir.path().join("thegn-home");
+        std::fs::create_dir_all(thegn_dir.join("run")).expect("create isolated SSH control dir");
+        let thegn_dir = thegn_dir.to_str().expect("UTF-8 test home");
+        let env = thegn_core::testenv::EnvGuard::mutate_pairs(&[
+            ("PATH", Some(&path)),
+            ("THEGN_DIR", Some(thegn_dir)),
+        ]);
         let ssh = thegn_core::placement::SshPlacement::plain(
             "build-host-1".into(),
             22,
@@ -1811,17 +1856,14 @@ mod tests {
         assert!(error.contains("producer-broke"), "{error}");
     }
 
-    #[cfg(unix)]
     #[test]
     fn ssh_pipe_classifies_fake_shim_exit_255_mid_stream() {
-        let (runner, _dir, _env) = fake_ssh_runner(
-            "head -c 1 >/dev/null; printf 'Connection reset' >&2; exit 255",
-        );
-        let producer = vec![
-            "sh".to_string(),
-            "-c".to_string(),
-            "yes x".to_string(),
-        ];
+        if !cfg!(unix) {
+            return;
+        }
+        let (runner, _dir, _env) =
+            fake_ssh_runner("head -c 1 >/dev/null; printf 'Connection reset' >&2; exit 255");
+        let producer = vec!["sh".to_string(), "-c".to_string(), "yes x".to_string()];
         let error = runner
             .pipe_local_to_host_bounded(
                 &producer,
@@ -1839,9 +1881,11 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn ssh_timeout_classified() {
+        if !cfg!(unix) {
+            return;
+        }
         let (runner, _dir, _env) = fake_ssh_runner("sleep 2");
         let producer = vec!["sh".to_string(), "-c".to_string(), "printf x".to_string()];
         let error = runner
@@ -1852,7 +1896,7 @@ mod tests {
                 u64::MAX,
             )
             .expect_err("fake SSH exceeds the transfer deadline");
-        assert_eq!(error, PipeError::Timeout { secs: 1 });
+        assert_eq!(error, PipeError::SshTimeout { secs: 1 });
     }
 
     #[test]
