@@ -433,15 +433,22 @@ impl StatsSampler {
             #[cfg(not(target_os = "linux"))]
             {
                 self.nets.refresh(false);
-                Some(crate::net_kind::aggregate(
-                    // sysinfo 0.40 names interfaces with `OsString`; a non-UTF-8 name is skipped.
-                    self.nets.iter().filter_map(|(name, data)| {
+                // sysinfo 0.40 names interfaces with `OsString`; a non-UTF-8 name is skipped.
+                let readings: Vec<_> = self
+                    .nets
+                    .iter()
+                    .filter_map(|(name, data)| {
                         Some((
-                            name.to_str()?,
+                            name.to_str()?.to_owned(),
                             (data.received() as f64 / dt_net) as u64,
                             (data.transmitted() as f64 / dt_net) as u64,
                         ))
-                    }),
+                    })
+                    .collect();
+                Some(crate::net_kind::aggregate(
+                    readings
+                        .iter()
+                        .map(|(name, rx, tx)| (name.as_str(), *rx, *tx)),
                     &self.net_classes,
                     &self.net_up,
                     cfg!(target_os = "linux"),

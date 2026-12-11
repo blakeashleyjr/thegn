@@ -306,19 +306,21 @@ the next time you press `Ctrl-q` (no restart needed).
 
 ## Background measurement: `[loc]` and `[disk]`
 
-Both scanners fill a cache in the state database. LOC recounts on first sight
-and after active worktree change signals; disk walks on first sight, a
-filesystem-change signal, or a ten-minute quiet backoff. `scan_interval_secs`
-still sets the per-row planner TTL, but no longer sets a periodic pump cadence.
-`max_scan_per_round` still means walks per round (defaults 2 and 4). Neither
-default changed.
+Both scanners fill a cache in the state database. LOC recounts on first sight,
+after active worktree change signals, and on periodic backstop rounds when a
+due background worktree's Git state changed. The LOC backstop runs at one
+quarter of `[loc] scan_interval_secs`, with a 60-second minimum. Disk walks on
+first sight, a filesystem-change signal, or a fixed ten-minute backstop; its
+`scan_interval_secs` remains the per-row planner TTL and affects which rows are
+due, not the backstop cadence. `max_scan_per_round` still means walks per round
+(defaults 2 and 4). Neither default changed.
 
 | key                                | applies to  | meaning                                                                                                                     |
 | ---------------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `[loc] scan_interval_secs` (900)   | all         | Per-row planner TTL; LOC recounts only on first sight or an active worktree change signal.                                  |
+| `[loc] scan_interval_secs` (900)   | all         | Per-row planner TTL; LOC backstop uses one quarter of the TTL, at least 60 s. Due background rows walk only when Git state changed. |
 | `[loc] max_scan_per_round` (2)     | background  | tokei walks per round. A background worktree is recounted only when its git state moved (root mtime, `HEAD`, `index`).      |
 | `[loc] watch_invalidate_secs` (60) | active only | Shortest gap between edit-triggered recounts.                                                                               |
-| `[disk] scan_interval_secs` (45)   | all         | Per-row planner TTL. Disk walks use change signals and a ten-minute quiet backoff; active `du` runs at most once per 120 s. |
+| `[disk] scan_interval_secs` (45)   | all         | Per-row planner TTL; disk's backstop stays at ten minutes. Disk walks use change signals; active `du` runs at most once per 120 s. |
 | `[disk] max_scan_per_round` (4)    | all         | `du` walks per round.                                                                                                       |
 
 How many rows a round may _examine_ (a few `stat`s each, no walk) adapts to the
@@ -333,8 +335,21 @@ The database maintains itself; there is nothing to configure. Only a UI
 process runs maintenance (never the daemon), on the disk worker thread, behind
 the `locks/db-maintain.lock` file in the state directory, so two UIs never
 maintain at once. A pass runs at most every 10 minutes, the first one at least
-120 seconds after the first frame. Each pass does bounded retention, a sweep of
-stale state files (such as old `pty-shutdown/` entries), then one of:
+120 seconds after the first frame. Each admitted pass sweeps state files, then
+applies bounded database row retention, before considering one database
+reclamation action.
+
+The state-file sweep removes `pty-shutdown/*.json` notes older than 14 days and
+targets at most 500 notes when it has a complete directory listing. A shared
+budget limits the sweep to 256 deletions per pass, so 1,024 fresh notes can
+leave 768 after one pass and 512 after two. On a truncated listing the age rule
+still applies to the scanned subset, while the count target is skipped. The
+sweep considers up to 4,096 directory entries per store and may read one more
+entry to detect truncation. It also removes `thegn.db.bak-*` copies older than
+30 days while keeping the newest listed copy, and leaves other state files
+alone.
+
+The database reclamation action is one of:
 
 - A legacy (non-incremental) database up to 256 MiB live is converted with a
   full `VACUUM`, at most 3 attempts per process. It needs `2 * live + 64 MiB`
