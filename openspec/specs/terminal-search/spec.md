@@ -25,6 +25,14 @@ the same core matcher as the overlay. Output lines SHALL pass through the
 existing log redactor. MCP exposure SHALL require `[mcp] terminal_search =
 true` and a client with `read` scope; it is disabled by default.
 
+The control service SHALL also provide a tombstone-only query for the current
+daemon profile. Each match SHALL include the closed pane identity, display
+label, close time and a stable locator made from the session id, close time and
+retained-tail line index. A replay-tail lookup SHALL return only that
+unexpired tombstone's retained lines and match index; expired, replaced, live
+or other-profile identities SHALL resolve as not found. These operations SHALL
+reuse the existing graveyard limits and SHALL NOT add persisted history.
+
 #### Scenario: Worktree search excludes other sessions
 
 - **WHEN** a search is scoped to one worktree
@@ -41,6 +49,19 @@ true` and a client with `read` scope; it is disabled by default.
   line is searched
 - **THEN** the result identifies the session, includes its close time, and
   does not claim a per-line capture time
+
+#### Scenario: Closed-pane match opens retained history at its line
+
+- **WHEN** a tombstone-only search returns a locator for a retained line
+- **THEN** replay-tail lookup returns the retained tail and the exact matched
+  line index
+
+#### Scenario: Closed-pane lookup is profile and retention bound
+
+- **WHEN** a locator belongs to another daemon profile, has changed identity,
+  or its tombstone has expired
+- **THEN** search in the active profile returns no other-profile content and
+  replay-tail lookup reports not found
 
 ### Requirement: Query controls and session history
 

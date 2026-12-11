@@ -24,7 +24,8 @@ use thegn_svc::control::{
     AttachKind, AttachReply, ControlApi, ControlError, ControlResult, DispatchPage, ForkSpec,
     GitFileStatus, IssueListGap, IssueListing, LeadCaller, OpenSpec, PreviewFetchReply,
     PreviewFetchRequest, RecordSpec, RecordStatus, SessionActivityEvent, SessionInfo,
-    SessionSearchHit, SessionSearchReply, ToolRunRequest, WaitCondition, WaitOutcome,
+    SessionSearchHit, SessionSearchReply, TombstoneMatchLocator, TombstoneReplayTail,
+    TombstoneSearchHit, TombstoneSearchReply, ToolRunRequest, WaitCondition, WaitOutcome,
     check_pty_size,
 };
 use thegn_svc::git::{CliGit, GitBackend};
@@ -47,6 +48,27 @@ fn admit_session_search_hit(
     hits: &mut Vec<SessionSearchHit>,
     bytes: &mut usize,
     hit: SessionSearchHit,
+) -> Result<bool, serde_json::Error> {
+    if hits.len() >= SESSION_SEARCH_MAX_RESULTS {
+        return Ok(false);
+    }
+    let hit_bytes = serde_json::to_vec(&hit)?.len();
+    if bytes
+        .saturating_add(hit_bytes)
+        .saturating_add(SESSION_SEARCH_JSON_RESERVE)
+        > SESSION_SEARCH_MAX_BYTES
+    {
+        return Ok(false);
+    }
+    *bytes += hit_bytes;
+    hits.push(hit);
+    Ok(true)
+}
+
+fn admit_tombstone_search_hit(
+    hits: &mut Vec<TombstoneSearchHit>,
+    bytes: &mut usize,
+    hit: TombstoneSearchHit,
 ) -> Result<bool, serde_json::Error> {
     if hits.len() >= SESSION_SEARCH_MAX_RESULTS {
         return Ok(false);
@@ -2855,6 +2877,139 @@ impl ControlApi for DaemonService {
         })
     }
 
+    fn search_tombstones<'a>(
+        &'a self,
+        query: &'a str,
+        worktree: Option<&'a str>,
+        regex: bool,
+    ) -> BoxFuture<'a, ControlResult<TombstoneSearchReply>> {
+        Box::pin(async move {
+            if let Some(worktree) = worktree {
+                self.confine_worktree(worktree).await?;
+            }
+            let tombstones: Vec<_> = self
+                .tombs
+                .lock()
+                .await
+                .iter(now_ms())
+                .filter(|(_, tomb)| {
+                    session_search_scope_matches(worktree, tomb.meta.worktree.as_deref())
+                })
+                .filter_map(|(_, tomb)| {
+                    let closed_at_ms = u64::try_from(tomb.exited_at_ms).ok()?;
+                    Some((
+                        tomb.meta.id.clone(),
+                        tomb.meta.worktree.clone(),
+                        tomb.meta.program.clone(),
+                        closed_at_ms,
+                        tomb.history_tail.clone(),
+                    ))
+                })
+                .collect();
+            let query = query.to_string();
+            let regex_mode = regex;
+            let max_results = self
+                .config
+                .search
+                .max_results
+                .clamp(1, SESSION_SEARCH_MAX_RESULTS);
+            tokio::task::spawn_blocking(move || {
+                let mut metadata = Vec::with_capacity(tombstones.len());
+                let mut owned_sources = Vec::with_capacity(tombstones.len());
+                for (index, (session_id, worktree, label, closed_at_ms, lines)) in
+                    tombstones.into_iter().enumerate()
+                {
+                    let Ok(pane_id) = u32::try_from(index) else {
+                        break;
+                    };
+                    let mut history =
+                        thegn_core::history::HistoryBuffer::new(lines.len().max(1));
+                    for line in lines {
+                        history.push_line_at(line, std::time::SystemTime::UNIX_EPOCH);
+                    }
+                    metadata.push((session_id, worktree, label, closed_at_ms));
+                    owned_sources.push((pane_id, history));
+                }
+                let sources: Vec<(u32, &str, &thegn_core::history::HistoryBuffer)> = owned_sources
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (id, history))| (*id, metadata[index].2.as_str(), history))
+                    .collect();
+                let mut engine = thegn_core::search::SearchEngine::new(
+                    thegn_core::search::SearchScope::Workspace,
+                    max_results,
+                );
+                if regex_mode {
+                    engine.queue_mode(thegn_core::search::MatchMode::Regex);
+                }
+                engine.set_query(&query, &sources);
+                if let Some(error) = engine.error() {
+                    return Err(ControlError::InvalidArgument(error.to_string()));
+                }
+                let mut hits = Vec::new();
+                let mut bytes = 0usize;
+                let mut truncated = engine.truncated();
+                for matched in engine.matches() {
+                    let Some((session_id, worktree, label, closed_at_ms)) =
+                        metadata.get(matched.pane_id as usize)
+                    else {
+                        continue;
+                    };
+                    let hit = TombstoneSearchHit {
+                        session_id: session_id.clone(),
+                        worktree: worktree.clone(),
+                        pane: session_id.clone(),
+                        label: label.clone(),
+                        line: redact_session_search_line(&matched.line),
+                        closed_at_ms: *closed_at_ms,
+                        locator: TombstoneMatchLocator {
+                            session_id: session_id.clone(),
+                            closed_at_ms: *closed_at_ms,
+                            line_index: matched.line_idx,
+                        },
+                    };
+                    if !admit_tombstone_search_hit(&mut hits, &mut bytes, hit)
+                        .map_err(|error| ControlError::Internal(anyhow::anyhow!(error)))?
+                    {
+                        truncated = true;
+                        break;
+                    }
+                }
+                Ok(TombstoneSearchReply { hits, truncated })
+            })
+            .await
+            .map_err(|error| ControlError::Internal(anyhow::anyhow!(error)))?
+        })
+    }
+
+    fn tombstone_replay_tail(
+        &self,
+        locator: TombstoneMatchLocator,
+    ) -> BoxFuture<'_, ControlResult<TombstoneReplayTail>> {
+        Box::pin(async move {
+            if self.sessions.lock().await.contains_key(&locator.session_id) {
+                return Err(DaemonService::not_found(&locator.session_id));
+            }
+            let tombstones = self.tombs.lock().await;
+            let Some(tombstone) = tombstones.get(&locator.session_id, now_ms()) else {
+                return Err(DaemonService::not_found(&locator.session_id));
+            };
+            let closed_at_ms = u64::try_from(tombstone.exited_at_ms)
+                .map_err(|_| DaemonService::not_found(&locator.session_id))?;
+            if closed_at_ms != locator.closed_at_ms
+                || locator.line_index >= tombstone.history_tail.len()
+            {
+                return Err(DaemonService::not_found(&locator.session_id));
+            }
+            Ok(TombstoneReplayTail {
+                session_id: locator.session_id,
+                closed_at_ms,
+                lines: tombstone.history_tail.clone(),
+                match_line_index: locator.line_index,
+            })
+        })
+    }
+
     fn env_status<'a>(
         &'a self,
         worktree: &'a str,
@@ -5490,6 +5645,110 @@ mod tests {
             .await
             .expect("worktree-scoped tombstone search");
         assert!(other_worktree.hits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tombstone_search_returns_a_locator_that_replays_at_the_match() {
+        let (svc, _) = service(0);
+        let mut tomb = super::super::tombstone::tests::tomb("closed-pane", Some(0));
+        tomb.exited_at_ms = now_ms();
+        tomb.history_tail = vec![
+            "before marker".into(),
+            "unique-marker-123".into(),
+            "after".into(),
+        ];
+        svc.tombs
+            .lock()
+            .await
+            .insert("closed-pane".into(), tomb, now_ms());
+
+        let reply = svc
+            .search_tombstones("unique-marker-123", None, false)
+            .await
+            .expect("tombstone history search");
+
+        assert_eq!(reply.hits.len(), 1);
+        let hit = &reply.hits[0];
+        assert_eq!(hit.session_id, "closed-pane");
+        assert_eq!(hit.pane, "closed-pane");
+        assert_eq!(hit.label, "claude");
+        assert_eq!(hit.line, "unique-marker-123");
+        assert_eq!(hit.locator.line_index, 1);
+        let replay = svc
+            .tombstone_replay_tail(hit.locator.clone())
+            .await
+            .expect("retained replay tail");
+        assert_eq!(replay.lines[replay.match_line_index], hit.line);
+    }
+
+    #[tokio::test]
+    async fn tombstone_search_and_lookup_stay_inside_the_active_profile() {
+        let (profile_a, _) = service(0);
+        let (profile_b, _) = service(0);
+        let mut tomb = super::super::tombstone::tests::tomb("profile-a-pane", Some(0));
+        tomb.exited_at_ms = now_ms();
+        let closed_at_ms = u64::try_from(tomb.exited_at_ms).expect("positive wall clock");
+        tomb.history_tail = vec!["profile-a-marker".into()];
+        profile_a
+            .tombs
+            .lock()
+            .await
+            .insert("profile-a-pane".into(), tomb, now_ms());
+        let locator = TombstoneMatchLocator {
+            session_id: "profile-a-pane".into(),
+            closed_at_ms,
+            line_index: 0,
+        };
+
+        let reply = profile_b
+            .search_tombstones("profile-a-marker", None, false)
+            .await
+            .expect("search in the active profile");
+        assert!(reply.hits.is_empty());
+        assert!(matches!(
+            profile_b.tombstone_replay_tail(locator).await,
+            Err(ControlError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn tombstone_replay_lookup_refuses_expired_and_mismatched_locators() {
+        let (svc, _) = service(0);
+        let now = now_ms();
+        let mut tomb = super::super::tombstone::tests::tomb("expired-pane", Some(0));
+        tomb.exited_at_ms = now;
+        tomb.history_tail = vec!["retained line".into()];
+        svc.tombs.lock().await.insert(
+            "expired-pane".into(),
+            tomb,
+            now - super::super::tombstone::TOMBSTONE_TTL_MS - 1,
+        );
+        let expired = TombstoneMatchLocator {
+            session_id: "expired-pane".into(),
+            closed_at_ms: u64::try_from(now).expect("positive wall clock"),
+            line_index: 0,
+        };
+        assert!(matches!(
+            svc.tombstone_replay_tail(expired).await,
+            Err(ControlError::NotFound(_))
+        ));
+
+        let mut tomb = super::super::tombstone::tests::tomb("changed-pane", Some(0));
+        tomb.exited_at_ms = now;
+        tomb.history_tail = vec!["retained line".into()];
+        svc.tombs
+            .lock()
+            .await
+            .insert("changed-pane".into(), tomb, now);
+        let mismatched = TombstoneMatchLocator {
+            session_id: "changed-pane".into(),
+            closed_at_ms: u64::try_from(now - 1).expect("positive wall clock"),
+            line_index: 0,
+        };
+        assert!(matches!(
+            svc.tombstone_replay_tail(mismatched).await,
+            Err(ControlError::NotFound(_))
+        ));
     }
 
     #[test]
