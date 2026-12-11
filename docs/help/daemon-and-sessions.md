@@ -468,9 +468,12 @@ that directory, and refuses a symlinked parent or one it cannot chmod or
 verify, such as a directory owned by another user. These Unix mode rules are
 Unix-only; Windows uses a named pipe secured by its DACL instead.
 
-Control event frames have a 1 MiB payload limit. Truncated, malformed, and
-oversized frames close the stream; the decoder does not scan hostile bytes for
-a new frame boundary.
+The receiving binary event decoder limits each event payload to 1 MiB.
+Truncated, malformed, and oversized binary messages close that client stream;
+an empty binary message has its own protocol error, and the decoder does not
+scan hostile bytes for a new frame boundary. This limit applies to binary
+event messages received by clients. HTTP JSON request bodies have a separate
+body limit and receive HTTP 413 when they exceed it.
 
 ## Lifetimes
 

@@ -1009,7 +1009,7 @@ fmt-check:
 # `cargo test`. This recipe is the single source of truth shared by the CI
 # `test` job and the pre-push hook. Doctests are `test-doc` (CI-only) — see
 # the note there.
-test: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint demo-script-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance
+test: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint demo-script-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release
     #!/usr/bin/env bash
     set -euo pipefail
     if ! cargo nextest run --workspace; then
@@ -1049,6 +1049,11 @@ test: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-t
     fi
     echo "contract-discovery: found $contract_test_count tests (minimum $expected_contract_tests)"
     print_contract_owners
+
+# THE-3001: CARGO_BIN_EXE_thegn follows the test profile, so this explicit
+# release-profile invocation proves the process test launches the release CLI.
+serve-tcp-release:
+    cargo nextest run --release -p thegn-host --test serve_tcp_process -E 'test(cli_serve_tcp_pairs_and_requires_a_token)'
 
 # Doctest pass. Split out of `test` (and therefore off pre-push) because it is
 # a THIRD full-workspace compile, on top of clippy's and nextest's, and this

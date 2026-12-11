@@ -250,15 +250,26 @@ async fn cli_serve_tcp_pairs_and_requires_a_token() {
     let pairing = pairing.expect("serve prints its startup pairing URL within 20s");
     assert_eq!(pairing.port, addr.port());
 
-    let public = reqwest::get(format!("http://{addr}/")).await.unwrap();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("bounded loopback HTTP client");
+    let public = http.get(format!("http://{addr}/")).send().await.unwrap();
     assert_eq!(public.status(), reqwest::StatusCode::OK);
     assert_eq!(public.text().await.unwrap(), "isolated-browser-bundle");
-    let nested = reqwest::get(format!("http://{addr}/assets/nested/app.js"))
+    let nested = http
+        .get(format!("http://{addr}/assets/nested/app.js"))
+        .send()
         .await
         .unwrap();
     assert_eq!(nested.status(), reqwest::StatusCode::OK);
     assert_eq!(nested.text().await.unwrap(), "nested-browser-asset");
-    let protected = reqwest::get(format!("http://{addr}/v1/me")).await.unwrap();
+    let protected = http
+        .get(format!("http://{addr}/v1/me"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(protected.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     let socket = fixture.socket_path();
@@ -334,7 +345,6 @@ async fn cli_serve_tcp_pairs_and_requires_a_token() {
     assert_eq!(parent_metadata.uid(), unsafe { libc::geteuid() });
     assert_eq!(parent_metadata.permissions().mode() & 0o777, 0o700);
 
-    let http = reqwest::Client::new();
     let malformed = http
         .post(format!("http://{addr}/v1/sessions"))
         .bearer_auth(&token)
@@ -345,9 +355,9 @@ async fn cli_serve_tcp_pairs_and_requires_a_token() {
         .expect("malformed JSON response");
     assert_eq!(malformed.status(), reqwest::StatusCode::BAD_REQUEST);
     reader_client
-        .health()
+        .me()
         .await
-        .expect("daemon remains responsive after malformed JSON");
+        .expect("valid authenticated call succeeds after malformed JSON");
 
     let oversized = http
         .post(format!("http://{addr}/v1/sessions"))
@@ -359,9 +369,9 @@ async fn cli_serve_tcp_pairs_and_requires_a_token() {
         .expect("oversized request response");
     assert_eq!(oversized.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
     reader_client
-        .health()
+        .me()
         .await
-        .expect("daemon remains responsive after oversized request");
+        .expect("valid authenticated call succeeds after oversized HTTP body");
 
     let mut connections = Vec::new();
     for _ in 0..64 {
@@ -392,14 +402,21 @@ async fn cli_serve_tcp_pairs_and_requires_a_token() {
             token: "tgp1_invalid".into(),
         },
     );
-    assert!(
-        unknown.me().await.is_err(),
-        "unknown bearer token is refused"
+    let invalid = unknown
+        .me()
+        .await
+        .expect_err("unknown bearer token is refused");
+    assert_eq!(
+        invalid
+            .downcast_ref::<thegn_svc::control::client::ControlRequestError>()
+            .map(thegn_svc::control::client::ControlRequestError::status),
+        Some(401),
+        "garbage bearer token receives HTTP 401"
     );
     reader_client
-        .health()
+        .me()
         .await
-        .expect("daemon remains responsive after an invalid token");
+        .expect("valid authenticated call succeeds after an invalid token");
 
     let status = child
         .terminate()
