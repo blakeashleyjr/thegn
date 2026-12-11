@@ -121,8 +121,82 @@ printf '%s\n' "$2" "$FONTCONFIG_FILE" "$THEGN_BATTERIES_FONT_DIR" "$7" >"$BATTER
 EOF
 chmod 0755 "$batteries_alacritty"
 chmod 0555 "$batteries_alacritty"
+release_tag=v1.2.3
+release_target=aarch64-apple-darwin
+release_assets="$tmp/release-assets"
+release_manifest="$tmp/release-manifest.json"
+release_verification="$tmp/release-verification.json"
+mkdir -p "$release_assets"
+python3 - "$release_assets" "$release_manifest" "$release_verification" "$mac_bin/thegn" "$release_tag" "$release_target" <<'PY'
+import hashlib
+import io
+import json
+import pathlib
+import sys
+import tarfile
+
+assets = pathlib.Path(sys.argv[1])
+manifest_path = pathlib.Path(sys.argv[2])
+verification_path = pathlib.Path(sys.argv[3])
+binary_path = pathlib.Path(sys.argv[4])
+tag, target = sys.argv[5:]
+archive_name = f"thegn-{tag}-{target}.tar.gz"
+archive_path = assets / archive_name
+with tarfile.open(archive_path, "w:gz") as archive:
+    binary = binary_path.read_bytes()
+    for name, contents, mode in (
+        ("thegn", binary, 0o755),
+        ("thegn-musl", b"bridge-fixture\n", 0o755),
+        ("LICENSE-MIT", b"MIT fixture\n", 0o644),
+        ("LICENSE-APACHE", b"Apache fixture\n", 0o644),
+        ("README.md", b"release fixture\n", 0o644),
+    ):
+        info = tarfile.TarInfo(name)
+        info.size = len(contents)
+        info.mode = mode
+        archive.addfile(info, io.BytesIO(contents))
+digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+manifest_path.write_text(
+    json.dumps(
+        {
+            "schema_version": 1,
+            "tag": tag,
+            "commit": "a" * 40,
+            "tag_object": "b" * 40,
+            "workflow_sha": "c" * 40,
+            "run_id": "12345",
+            "assets": [{"name": archive_name, "sha256": digest, "size": archive_path.stat().st_size}],
+        }
+    ),
+    encoding="utf-8",
+)
+verification_path.write_text(
+    json.dumps(
+        [
+            {
+                "verificationResult": {
+                    "signature": {
+                        "certificate": {
+                            "sourceRepositoryURI": "https://github.com/blakeashleyjr/thegn",
+                            "buildSignerURI": "https://github.com/blakeashleyjr/thegn/.github/workflows/release.yml@refs/tags/v1.2.3",
+                            "sourceRepositoryDigest": "a" * 40,
+                            "runnerEnvironment": "github-hosted",
+                            "runInvocationURI": "https://github.com/blakeashleyjr/thegn/actions/runs/12345/attempts/1",
+                        }
+                    },
+                    "statement": {
+                        "subject": [{"digest": {"sha256": digest}}]
+                    },
+                }
+            }
+        ]
+    ),
+    encoding="utf-8",
+)
+PY
 printf 'export THEGN_ALACRITTY_CONFIG=/login-profile-conflict\n' >"$batteries_home/.bash_profile"
-run_make_app --dest "$batteries_apps" --batteries --alacritty "$batteries_alacritty" --font "$batteries_font" \
+release_args=(--release-tag "$release_tag" --release-assets "$release_assets" --release-manifest "$release_manifest" --verification "$release_verification" --target "$release_target")
+run_make_app --dest "$batteries_apps" --batteries "${release_args[@]}" --alacritty "$batteries_alacritty" --font "$batteries_font" \
   --env THEGN_ALACRITTY_CONFIG=/environment-conflict >/dev/null ||
   fail "batteries bundle generation failed"
 batteries_bundle="$batteries_apps/thegn.app"
@@ -131,12 +205,15 @@ for required in \
   "$batteries_bundle/Contents/MacOS/alacritty" \
   "$batteries_bundle/Contents/Resources/fonts/FiraCodeNerdFont-Regular.ttf" \
   "$batteries_bundle/Contents/Resources/alacritty.toml" \
-  "$batteries_bundle/Contents/Resources/fontconfig.conf"; do
+  "$batteries_bundle/Contents/Resources/fontconfig.conf" \
+  "$batteries_bundle/Contents/Resources/thegn-release-identity.json"; do
   [[ -f $required ]] || fail "batteries bundle missing $required"
 done
 [[ -x "$batteries_bundle/Contents/MacOS/thegn-bin" && -x "$batteries_bundle/Contents/MacOS/alacritty" ]] ||
   fail "batteries executables are not executable"
 if ! python3 - "$batteries_bundle" <<'PY'
+import hashlib
+import json
 import pathlib
 import plistlib
 import sys
@@ -147,11 +224,49 @@ with (bundle / "Contents/Info.plist").open("rb") as source:
 font_path = plist["ATSApplicationFontsPath"]
 if font_path != "fonts" or not (bundle / "Contents/Resources" / font_path).is_dir():
     raise SystemExit("ATSApplicationFontsPath does not resolve to the bundled fonts directory")
+identity = json.loads((bundle / "Contents/Resources/thegn-release-identity.json").read_text())
+binary = (bundle / "Contents/MacOS/thegn-bin").read_bytes()
+if identity["target"] != "aarch64-apple-darwin" or identity["tag"] != "v1.2.3":
+    raise SystemExit("release identity does not name the selected Darwin asset")
+if identity["binary_sha256"] != hashlib.sha256(binary).hexdigest():
+    raise SystemExit("release identity binary digest does not match bundled Thegn")
+if identity["source_commit"] != "a" * 40 or not identity["archive_sha256"] or identity["attestation_count"] != 1:
+    raise SystemExit("release identity omitted source or archive metadata")
 PY
 then
-  fail "bundle plist does not resolve its bundled fonts directory"
+  fail "bundle plist or verified release identity is invalid"
 fi
-if run_make_app --dest "$tmp/rejected-font" --batteries --alacritty "$batteries_alacritty" --font "$batteries_mono_font" >/dev/null 2>&1; then
+
+# Missing, wrong-target, and modified release inputs refuse before promotion.
+# Each case runs against the existing app and preserves its ownership marker.
+preserved_marker="$tmp/existing-bundle-marker"
+cp "$batteries_bundle/Contents/Resources/.thegn-make-app" "$preserved_marker"
+printf 'preserve this existing generation\n' >"$batteries_bundle/Contents/Resources/refusal-sentinel"
+preserved_sentinel="$tmp/existing-bundle-sentinel"
+cp "$batteries_bundle/Contents/Resources/refusal-sentinel" "$preserved_sentinel"
+assert_release_refusal_preserves_bundle() {
+  local label="$1"
+  shift
+  if run_make_app --dest "$batteries_apps" --batteries "${release_args[@]}" "$@" \
+    --alacritty "$batteries_alacritty" --font "$batteries_font" >/dev/null 2>&1; then
+    fail "$label release inputs were accepted"
+  fi
+  cmp -s "$preserved_marker" "$batteries_bundle/Contents/Resources/.thegn-make-app" ||
+    fail "$label release refusal replaced the existing bundle"
+  cmp -s "$preserved_sentinel" "$batteries_bundle/Contents/Resources/refusal-sentinel" ||
+    fail "$label release refusal changed the existing bundle payload"
+  assert_no_workdirs "$batteries_apps" || fail "$label release refusal left bundle workdirs"
+}
+missing_assets="$tmp/missing-release-assets"
+cp -R "$release_assets" "$missing_assets"
+rm "$missing_assets/thegn-$release_tag-$release_target.tar.gz"
+assert_release_refusal_preserves_bundle "missing" --release-assets "$missing_assets"
+assert_release_refusal_preserves_bundle "wrong-target" --target x86_64-apple-darwin
+tampered_assets="$tmp/tampered-release-assets"
+cp -R "$release_assets" "$tampered_assets"
+printf 'tampered' >>"$tampered_assets/thegn-$release_tag-$release_target.tar.gz"
+assert_release_refusal_preserves_bundle "tampered" --release-assets "$tampered_assets"
+if run_make_app --dest "$tmp/rejected-font" --batteries "${release_args[@]}" --alacritty "$batteries_alacritty" --font "$batteries_mono_font" >/dev/null 2>&1; then
   fail "Mono-family Fira Code font was accepted for the default profile"
 fi
 cp "$batteries_bundle/Contents/Resources/alacritty.toml" "$tmp/bundled-profile"
@@ -196,7 +311,7 @@ grep -Fxq 'user-owned profile' "$tmp/user-config-target" || fail "launcher chang
 # Colliding app names cannot overwrite the bundled terminal or Thegn payload.
 for collision in alacritty ALACRITTY thegn-bin THEGN-BIN; do
   if run_make_app --dest "$tmp/collision-$collision" --name "$collision" --batteries \
-    --alacritty "$batteries_alacritty" --font "$batteries_font" >/dev/null 2>&1; then
+    "${release_args[@]}" --alacritty "$batteries_alacritty" --font "$batteries_font" >/dev/null 2>&1; then
     fail "batteries bundle accepted colliding app name $collision"
   fi
 done
@@ -220,6 +335,7 @@ chmod 0755 "$tmp/relative-inputs/alacritty"
   cd "$tmp"
   PATH="$mac_bin:$PATH" HOME="$tmp/home" SHELL=/bin/bash \
     "$repo/packaging/macos/make-app.sh" --bin "$mac_bin/thegn" --dest "$tmp/relative-output" --batteries \
+    "${release_args[@]}" \
     --alacritty relative-inputs/alacritty --font relative-inputs/FiraCodeNerdFont-Regular.ttf \
     --alacritty-config relative-inputs/profile.toml >/dev/null
 ) || fail "relative battery input paths failed after destination pinning"
@@ -227,7 +343,7 @@ chmod 0755 "$tmp/relative-inputs/alacritty"
 
 # A failed payload copy removes owned staging and preserves the old generation.
 cp "$batteries_bundle/Contents/Resources/common.sh" "$tmp/common-before-copy-failure"
-if FAIL_BATTERIES_COPY=1 run_make_app --dest "$batteries_apps" --batteries \
+if FAIL_BATTERIES_COPY=1 run_make_app --dest "$batteries_apps" --batteries "${release_args[@]}" \
   --alacritty "$batteries_alacritty" --font "$batteries_font" >"$tmp/copy-failure.out" 2>"$tmp/copy-failure.err"; then
   fail "failed payload copy was accepted"
 fi

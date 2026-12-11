@@ -365,6 +365,7 @@ supported until its clean-host rehearsal is recorded.
 | Linux, standalone installer | host terminal; host Alacritty reused or pinned user-local Alacritty 0.17.0 with `--batteries` | host, or verified FiraCode Nerd Font v3.5.0 user-local with `--batteries` | generated Thegn config; writable user-local Alacritty config with `--batteries` | installed source build                | partial; no clean-host rehearsal; use the ordinary current-terminal path or the Nix batteries path |
 | macOS, Nix batteries        | bundled Alacritty                                                                             | bundled FiraCode Nerd Font                                                | generated user-local copy                                                       | flake-built Thegn                     | composition exists; the macOS clean-host checklist is still open                                   |
 | macOS app launcher          | selected host terminal                                                                        | host                                                                      | generated Thegn config and local `.app` launcher                                | installed source build or PATH binary | partial; use Nix or the source install while signing and full bundle rehearsal remain open         |
+| macOS app batteries         | bundled Alacritty                                                                             | bundled FiraCode Nerd Font                                                | generated user-local copy                                                       | verified Darwin release binary        | opt-in builder path; clean-host rehearsal remains open                                              |
 | Windows native              | host Windows Terminal                                                                         | host                                                                      | host                                                                            | source build only                     | under development, unsupported; no release binary; use WSL2 (Linux binary; maintainer validation pending) |
 
 ### nix-darwin (macOS)
@@ -502,6 +503,15 @@ just macos-app                                  # points at `thegn` on PATH
 just macos-app "$(command -v thegn)" /Applications
 ./packaging/macos/make-app.sh --help            # the generator's own options
 ```
+
+The opt-in batteries bundle takes its Thegn executable from a release archive
+whose digest is recorded in the supplied release manifest and whose build
+attestation matches the release source and workflow run. Pass `--batteries`,
+the Alacritty and font inputs, `--release-tag`, `--release-assets`,
+`--release-manifest`, `--verification`, and the exact Darwin `--target`; the
+bundle records that release identity in
+`Contents/Resources/thegn-release-identity.json`. Ordinary `--bin` launches
+remain available for development and local installs.
 
 It picks the first terminal it finds — Ghostty, WezTerm, kitty, Alacritty, then
 Terminal.app — and runs thegn through a login shell so the tools it shells out

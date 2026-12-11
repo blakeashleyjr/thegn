@@ -35,6 +35,11 @@ usage: make-app.sh [options]
   --alacritty-config PATH   bundled alacritty profile to use when the chosen
                             terminal is alacritty
   --batteries               bundle Alacritty and a font for a Finder launch
+  --release-tag TAG         release tag for the verified batteries Thegn binary
+  --release-assets DIR      directory containing the release target archive
+  --release-manifest PATH   release record containing the archive digest
+  --verification PATH       verified build attestation for the release archive
+  --target TARGET           release target (for example aarch64-apple-darwin)
   --alacritty PATH          Alacritty executable to bundle (requires --batteries)
   --font PATH               Fira Code Nerd Font file to bundle (requires --batteries)
   --env KEY=VALUE           export KEY in the launched session (repeatable).
@@ -53,6 +58,11 @@ alacritty_config=""
 batteries=0
 batteries_alacritty=""
 batteries_font=""
+release_tag=""
+release_assets=""
+release_manifest=""
+release_verification=""
+release_target=""
 envs=()
 dry_run=0
 
@@ -91,6 +101,26 @@ while (($#)); do
     batteries_font="${2-}"
     shift
     ;;
+  --release-tag)
+    release_tag="${2-}"
+    shift
+    ;;
+  --release-assets)
+    release_assets="${2-}"
+    shift
+    ;;
+  --release-manifest)
+    release_manifest="${2-}"
+    shift
+    ;;
+  --verification)
+    release_verification="${2-}"
+    shift
+    ;;
+  --target)
+    release_target="${2-}"
+    shift
+    ;;
   --env)
     if [[ ${2-} != *=* ]]; then
       echo "make-app.sh: --env wants KEY=VALUE, got: ${2-}" >&2
@@ -115,8 +145,8 @@ done
 
 if ((batteries)); then
   batteries_font_name="${batteries_font##*/}"
-  if [[ -z $batteries_alacritty || -z $batteries_font ]]; then
-    echo "make-app.sh: --batteries requires --alacritty PATH and --font PATH" >&2
+  if [[ -z $batteries_alacritty || -z $batteries_font || -z $release_tag || -z $release_assets || -z $release_manifest || -z $release_verification || -z $release_target ]]; then
+    echo "make-app.sh: --batteries requires --alacritty, --font, --release-tag, --release-assets, --release-manifest, --verification, and --target" >&2
     exit 2
   fi
   if [[ ! -x $batteries_alacritty || ! -f $batteries_font || -L $batteries_font || $batteries_font_name != FiraCodeNerdFont-Regular.ttf ]]; then
@@ -133,6 +163,13 @@ if ((batteries)); then
     exit 1
   fi
   [[ $alacritty_config == /* ]] || alacritty_config="$(cd "$(dirname "$alacritty_config")" && pwd)/$(basename "$alacritty_config")"
+  [[ $release_assets == /* ]] || release_assets="$(cd "$(dirname "$release_assets")" && pwd)/$(basename "$release_assets")"
+  [[ $release_manifest == /* ]] || release_manifest="$(cd "$(dirname "$release_manifest")" && pwd)/$(basename "$release_manifest")"
+  [[ $release_verification == /* ]] || release_verification="$(cd "$(dirname "$release_verification")" && pwd)/$(basename "$release_verification")"
+fi
+if ((!batteries)) && [[ -n $release_tag || -n $release_assets || -n $release_manifest || -n $release_verification || -n $release_target ]]; then
+  echo "make-app.sh: release input options require --batteries" >&2
+  exit 2
 fi
 
 # These values are embedded in bundle filenames, plist XML, and generated shell.
@@ -169,23 +206,32 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
-if [[ -z $bin ]]; then
+if ((!batteries)) && [[ -z $bin ]]; then
   bin="$(command -v thegn || true)"
 fi
-if [[ -z $bin ]]; then
+if ((!batteries)) && [[ -z $bin ]]; then
   echo "make-app.sh: no thegn binary given and none on PATH — pass --bin PATH" >&2
   exit 1
 fi
 # Absolute + resolved: the launcher runs with launchd's PATH and no cwd of ours.
 # A `~/.nix-profile` or `~/.local/bin` path is kept as-is (it survives upgrades);
 # only a relative path is made absolute.
-[[ $bin == /* ]] || bin="$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")"
-if [[ ! -x $bin ]]; then
+if ((!batteries)); then
+  [[ $bin == /* ]] || bin="$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")"
+fi
+if ((!batteries)) && [[ ! -x $bin ]]; then
   echo "make-app.sh: not executable: $bin" >&2
   exit 1
 fi
 app="$dest/$name.app"
-version_output="$(
+if ((batteries)); then
+  if [[ ! $release_tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+    echo "make-app.sh: invalid release tag: $release_tag" >&2
+    exit 1
+  fi
+  version="${release_tag#v}"
+else
+  version_output="$(
   python3 - "$bin" 2>/dev/null <<'PY'
 import re
 import subprocess
@@ -218,8 +264,9 @@ PY
     echo "make-app.sh: could not read version from $bin" >&2
   fi
   exit 1
-}
-version="${version_output#thegn }"
+  }
+  version="${version_output#thegn }"
+fi
 # CFBundleVersion must be numeric-dotted; a pre-release suffix (0.1.0-alpha.2)
 # is only legal in CFBundleShortVersionString.
 short_version="$version"
@@ -228,13 +275,17 @@ build_version="${version%%-*}"
 if ((dry_run)); then
   echo "dry-run: no files will be changed"
   echo "$app"
-  echo "  Contents/MacOS/$name        -> launcher (opens a terminal running $bin)"
+  if ((batteries)); then
+    echo "  Contents/MacOS/$name        -> launcher (verified $release_target release binary)"
+  else
+    echo "  Contents/MacOS/$name        -> launcher (opens a terminal running $bin)"
+  fi
   echo "  Contents/Resources/env      <- launcher environment data"
   echo "  Contents/Resources/launch.sh -> static environment loader"
   echo "  Contents/Resources/$name.icns <- $icon"
   echo "  Contents/Resources/$name.command -> Terminal.app fallback runner"
   if ((batteries)); then
-    echo "  Contents/MacOS/thegn-bin    <- $bin"
+    echo "  Contents/MacOS/thegn-bin    <- verified $release_target release binary"
     echo "  Contents/MacOS/alacritty       <- $batteries_alacritty"
     echo "  Contents/Resources/fonts/      <- $batteries_font"
     echo "  Contents/Resources/alacritty.toml <- $alacritty_config"
@@ -257,6 +308,9 @@ if [[ -z ${THEGN_MAKE_APP_PINNED-} ]]; then
     --alacritty) original_args[i+1]="$batteries_alacritty"; ((i += 1)) ;;
     --font) original_args[i+1]="$batteries_font"; ((i += 1)) ;;
     --alacritty-config) original_args[i+1]="$alacritty_config"; ((i += 1)) ;;
+    --release-assets) original_args[i+1]="$release_assets"; ((i += 1)) ;;
+    --release-manifest) original_args[i+1]="$release_manifest"; ((i += 1)) ;;
+    --verification) original_args[i+1]="$release_verification"; ((i += 1)) ;;
     esac
   done
   python3 "$fs_helper" pin --dest "$dest" -- "$here/make-app.sh" "${original_args[@]}"
@@ -273,6 +327,7 @@ app="$dest/$name.app"
 app_display="$dest_display/$name.app"
 
 staging=""
+verified_input_dir=""
 lock=""
 lock_held=0
 lock_identity=""
@@ -289,8 +344,27 @@ cleanup() {
       rmdir -- "$staging" 2>/dev/null || true
     fi
   fi
+  if [[ -n $verified_input_dir && -e $verified_input_dir ]]; then
+    rm -rf -- "$verified_input_dir"
+  fi
 }
 trap cleanup EXIT
+
+if ((batteries)); then
+  verified_input_dir="$(mktemp -d "${TMPDIR:-/tmp}/thegn-macos-release.XXXXXXXX")"
+  if ! python3 "$here/../release.py" stage-verified-binary --tag "$release_tag" \
+    --target "$release_target" --assets-dir "$release_assets" \
+    --release-manifest "$release_manifest" --verification "$release_verification" \
+    --output-dir "$verified_input_dir/staged"; then
+    echo "make-app.sh: could not stage the verified $release_target release binary" >&2
+    exit 1
+  fi
+  bin="$verified_input_dir/staged/thegn"
+  if [[ ! -x $bin || ! -f $verified_input_dir/staged/thegn-release-identity.json ]]; then
+    echo "make-app.sh: verified release staging omitted its binary or identity" >&2
+    exit 1
+  fi
+fi
 
 lock="$dest/.$name.app.lock"
 # Record our pid through a no-follow directory descriptor and retain that
@@ -385,6 +459,7 @@ staging_owned=1
 if ((batteries)); then
   mkdir -p "$staging/Contents/Resources/fonts"
   install -m 0755 "$bin" "$staging/Contents/MacOS/thegn-bin"
+  cp "$verified_input_dir/staged/thegn-release-identity.json" "$staging/Contents/Resources/thegn-release-identity.json"
   install -m 0755 "$batteries_alacritty" "$staging/Contents/MacOS/alacritty"
   cp "$batteries_font" "$staging/Contents/Resources/fonts/$(basename "$batteries_font")"
   cp "$alacritty_config" "$staging/Contents/Resources/alacritty.toml"

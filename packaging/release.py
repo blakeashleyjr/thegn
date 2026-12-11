@@ -606,6 +606,83 @@ def stage_archive(
             os.close(parent_fd)
 
 
+def stage_verified_binary(
+    manifest: Mapping[str, Any],
+    tag: str,
+    target: str,
+    assets_dir: Path,
+    release_manifest_path: Path,
+    verification_path: Path,
+    output_dir: Path,
+) -> None:
+    """Stage one release binary together with the metadata that identifies it."""
+    target_config = manifest["targets"].get(target)
+    if target_config is None or not target_config.get("enabled"):
+        raise ReleaseError(f"release target is absent or disabled: {target}")
+    archive_name, _ = _asset_names(manifest, tag, target)
+    archive_path = assets_dir / archive_name
+    record = load_release_manifest_record(release_manifest_path, tag)
+    assets = {
+        asset["name"]: (asset["sha256"], asset["size"])
+        for asset in record["assets"]
+    }
+    if archive_name not in assets:
+        raise ReleaseError(
+            f"release manifest {release_manifest_path} does not attest target archive {archive_name}"
+        )
+    archive_digest = verify_release_asset_files(assets, [archive_path])[archive_name]
+    repository_url = manifest["project"]["repository"]
+    if not isinstance(repository_url, str) or not repository_url.startswith("https://"):
+        raise ReleaseError("project.repository must be an HTTPS URL for attestation verification")
+    server_and_repository = repository_url.removeprefix("https://")
+    server, separator, repository = server_and_repository.partition("/")
+    if not separator or not server or not repository:
+        raise ReleaseError("project.repository must include a server and repository path")
+    attestation_count = check_attestation_verification(
+        load_attestation_verification(verification_path),
+        archive_sha256=archive_digest,
+        repository=repository,
+        server_url=f"https://{server}",
+        source_digest=record["commit"],
+        run_id=record["run_id"],
+    )
+    staged = stage_archive(
+        manifest,
+        tag,
+        assets_dir,
+        target,
+        output_dir,
+        {archive_name: archive_digest},
+    )
+    identity = {
+        "schema_version": 1,
+        "tag": tag,
+        "target": target,
+        "source_commit": record["commit"],
+        "tag_object": record["tag_object"],
+        "workflow_sha": record["workflow_sha"],
+        "run_id": record["run_id"],
+        "archive": archive_name,
+        "archive_sha256": archive_digest,
+        "binary_sha256": staged[target_config.get("binary", manifest["project"]["binary"])],
+        "attestation_count": attestation_count,
+    }
+    identity_path = output_dir / "thegn-release-identity.json"
+    try:
+        descriptor = os.open(
+            identity_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+        )
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(identity, handle, sort_keys=True, separators=(",", ":"))
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError as error:
+        raise ReleaseError(f"cannot write staged release identity {identity_path}: {error}") from error
+
+
 def verify_package_payload(staged: Mapping[str, str], payload_root: Path, label: str) -> None:
     expected = {
         "usr/bin/thegn": ("thegn", "file"),
@@ -2496,6 +2573,20 @@ def _run(args: argparse.Namespace) -> None:
         for name in verified:
             print(f"{name}: matches the release manifest")
         return
+    if args.command == "stage-verified-binary":
+        if RELEASE_TAG_RE.fullmatch(args.tag) is None:
+            raise ReleaseError(f"invalid release tag {args.tag!r}")
+        stage_verified_binary(
+            load_manifest(args.manifest),
+            args.tag,
+            args.target,
+            args.assets_dir,
+            args.release_manifest,
+            args.verification,
+            args.output_dir,
+        )
+        print(f"{args.target}: staged verified Thegn binary and release identity")
+        return
     if args.command == "verify-attestation":
         count = check_attestation_verification(
             load_attestation_verification(args.verification),
@@ -2812,6 +2903,17 @@ def build_parser() -> argparse.ArgumentParser:
     verify_assets_parser.add_argument("--exact", action="store_true")
     verify_assets_parser.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
     verify_assets_parser.add_argument("--repo-root", type=Path, default=REPOSITORY_ROOT)
+    verified_binary_parser = subparsers.add_parser(
+        "stage-verified-binary", help="verify and stage one target's release executable"
+    )
+    verified_binary_parser.add_argument("--tag", required=True)
+    verified_binary_parser.add_argument("--target", required=True)
+    verified_binary_parser.add_argument("--assets-dir", required=True, type=Path)
+    verified_binary_parser.add_argument("--release-manifest", required=True, type=Path)
+    verified_binary_parser.add_argument("--verification", required=True, type=Path)
+    verified_binary_parser.add_argument("--output-dir", required=True, type=Path)
+    verified_binary_parser.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
+    verified_binary_parser.add_argument("--repo-root", type=Path, default=REPOSITORY_ROOT)
     verify_attestation_parser = subparsers.add_parser("verify-attestation")
     verify_attestation_parser.add_argument("--archive", required=True, type=Path)
     verify_attestation_parser.add_argument("--verification", required=True, type=Path)
