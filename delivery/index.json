@@ -280,9 +280,13 @@
         {
           "issue": "THE-2945",
           "project": "Agent & Workflow Platform"
+        },
+        {
+          "issue": "THE-2575",
+          "project": "Thegn hosted execution — pools and recovery"
         }
       ],
-      "summary": "Shared input, result, directory, lease and handshake fixtures land first. Durable queue and executor conformance remain open."
+      "summary": "Shared job contracts and durable, verified CAS pins are specified; durable queue and executor conformance remain open."
     },
     {
       "change": "add-launch-admission",
