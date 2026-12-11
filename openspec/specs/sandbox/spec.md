@@ -658,7 +658,12 @@ Missing or unreadable records, and legacy instances carrying only `tg-host`,
 SHALL be quarantined regardless of age. The reaper drops ledger records with
 no live instance only after a complete provider inventory, and enforces the
 env's `max_lifetime_secs` ceiling. Creates MUST be refused beyond the env's
-`max_instances` cap (default 5).
+`max_instances` cap (default 5). Lookup, attach, stop, snapshot, and destroy
+SHALL require the exact provider account,
+controller generation, and immutable provider object id recorded locally.
+Provider labels and names SHALL only locate candidates. A failed inventory or
+object read, ambiguous candidate, or changed object SHALL fail closed; destroy
+SHALL never retarget a same-name successor.
 
 #### Scenario: Missing ledger state cannot authorize deletion
 
@@ -691,6 +696,13 @@ env's `max_lifetime_secs` ceiling. Creates MUST be refused beyond the env's
   `creating` record left by a lost provider response
 - **THEN** a new create with that name is refused until reconciliation or
   destruction settles the existing record
+
+#### Scenario: A same-name successor is not deleted
+
+- **WHEN** the provider replaces an instance after the local record was
+  written, and the replacement reuses its name or labels
+- **THEN** lifecycle operations retain the record and refuse to mutate the
+  replacement
 
 ### Requirement: Vercel capacity refusals identify their holders
 
