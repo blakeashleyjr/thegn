@@ -1582,6 +1582,7 @@ pub(super) async fn zone_assign(
 /// `open` for backlog, todo, and in-progress issues. Unknown query parameters
 /// and status names are rejected. `repo`, when present, applies that
 /// repository's `[issues]` overlay (a filesystem path on the daemon host).
+/// `cursor`, when present, continues a previous page with the same filters.
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IssuesQuery {
@@ -1593,13 +1594,16 @@ pub struct IssuesQuery {
     project: Option<String>,
     #[serde(default)]
     query: Option<String>,
+    /// Opaque cursor returned by the previous `issues.list` page.
+    #[serde(default)]
+    cursor: Option<String>,
     /// Filesystem path on the daemon host used to apply a repo's `[issues]` overlay.
     #[serde(default)]
     repo: Option<String>,
 }
 
 /// Repo and account context, for `issues.get` / `update` / `comment` — they take no
-/// status/limit/project/query filters, so those must not even parse.
+/// status/limit/project/query/cursor filters, so those must not even parse.
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IssueRepoQuery {
@@ -1656,6 +1660,7 @@ pub(super) async fn issues_list(
         project_id: q.project,
         query: q.query,
         limit: q.limit.unwrap_or(0),
+        cursor: q.cursor,
         ..Default::default()
     };
     match state.api.issues_list(&filter, q.repo.as_deref()).await {

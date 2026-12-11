@@ -31,6 +31,7 @@ use super::{
 #[derive(Default)]
 struct FakeApi {
     calls: Mutex<Vec<String>>,
+    issue_filters: Mutex<Vec<thegn_core::issue::IssueFilter>>,
     issue_patches: Mutex<Vec<thegn_core::issue::IssuePatch>>,
     fail_issues_list_with_resource_exhausted: std::sync::atomic::AtomicBool,
     events: std::sync::OnceLock<tokio::sync::broadcast::Sender<Arc<EventFrame>>>,
@@ -58,9 +59,10 @@ impl FakeApi {
 impl ControlApi for FakeApi {
     fn issues_list<'a>(
         &'a self,
-        _filter: &'a thegn_core::issue::IssueFilter,
+        filter: &'a thegn_core::issue::IssueFilter,
         repo: Option<&'a str>,
     ) -> BoxFuture<'a, ControlResult<super::IssueListing>> {
+        self.issue_filters.lock().unwrap().push(filter.clone());
         self.record(&repo.map_or_else(
             || "issues_list".to_string(),
             |repo| format!("issues_list:repo={repo}"),
@@ -708,6 +710,28 @@ impl ControlApi for FakeApi {
         ));
         Box::pin(async { Ok(()) })
     }
+}
+
+#[tokio::test]
+async fn issues_list_http_decodes_cursor_with_the_existing_filters() {
+    let r = rig(false);
+    let read = token(&r, "read");
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/issues?status=todo&limit=2&project=project-1&query=needle&cursor=page-2")
+        .header("authorization", format!("Bearer {read}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+    let filters = r.api.issue_filters.lock().unwrap();
+    assert_eq!(filters.len(), 1);
+    assert_eq!(filters[0].statuses, [thegn_core::issue::IssueStatus::Todo]);
+    assert_eq!(filters[0].limit, 2);
+    assert_eq!(filters[0].project_id.as_deref(), Some("project-1"));
+    assert_eq!(filters[0].query.as_deref(), Some("needle"));
+    assert_eq!(filters[0].cursor.as_deref(), Some("page-2"));
 }
 
 struct Rig {
@@ -1769,6 +1793,7 @@ async fn grpc_issue_handlers_authenticate_and_forward_context() {
         project: "project-1".into(),
         query: "needle".into(),
         repo: "/tmp/repo".into(),
+        cursor: "page-2".into(),
     });
     list_request
         .metadata_mut()
@@ -1797,6 +1822,12 @@ async fn grpc_issue_handlers_authenticate_and_forward_context() {
             "issues_get:linear:ABC-1:repo=/tmp/repo:account=work"
         ]
     );
+    let filters = r.api.issue_filters.lock().unwrap();
+    assert_eq!(filters[0].statuses, [thegn_core::issue::IssueStatus::Todo]);
+    assert_eq!(filters[0].limit, 3);
+    assert_eq!(filters[0].project_id.as_deref(), Some("project-1"));
+    assert_eq!(filters[0].query.as_deref(), Some("needle"));
+    assert_eq!(filters[0].cursor.as_deref(), Some("page-2"));
 }
 
 #[cfg(feature = "control-grpc")]
@@ -3636,6 +3667,7 @@ fn ci_logs_reply_carries_redaction_changed_and_older_replies_decode() {
 fn issue_listing_serializes_issues_complete_and_incomplete() {
     let encoded = serde_json::to_value(super::IssueListing {
         issues: vec![],
+        cursor: Some("page-2".into()),
         complete: false,
         incomplete: vec![super::IssueListGap {
             account: "work".into(),
@@ -3656,6 +3688,12 @@ fn issue_listing_serializes_issues_complete_and_incomplete() {
         Some(&serde_json::Value::Bool(false))
     );
     assert_eq!(encoded["incomplete"][0]["kind"], "partial");
+    assert_eq!(encoded["cursor"], "page-2");
+    let old_reply: super::IssueListing = serde_json::from_value(serde_json::json!({
+        "issues": [], "complete": true, "incomplete": []
+    }))
+    .unwrap();
+    assert_eq!(old_reply.cursor, None);
 }
 
 #[test]

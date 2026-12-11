@@ -560,8 +560,12 @@ pub struct IssueListGap {
 
 /// The `issues.list` answer: rows plus every account that was not read completely.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct IssueListing {
     pub issues: Vec<thegn_core::issue::Issue>,
+    /// Opaque cursor for the next page, absent when the listing has no next page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
     /// True only when every configured account answered completely.
     pub complete: bool,
     pub incomplete: Vec<IssueListGap>,

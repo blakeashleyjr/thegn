@@ -1459,7 +1459,7 @@ impl ControlClient {
         Ok(serde_json::from_value(v)?)
     }
 
-    /// `GET /v1/issues` — tracker issues, filtered by status/limit.
+    /// `GET /v1/issues` — one page of tracker issues matching `filter`.
     ///
     /// # Errors
     ///
@@ -1469,22 +1469,30 @@ impl ControlClient {
     /// does not decode.
     pub async fn issues_list(
         &self,
-        statuses: &[thegn_core::issue::IssueStatus],
-        limit: usize,
+        filter: &thegn_core::issue::IssueFilter,
         repo: Option<&str>,
-    ) -> Result<Vec<thegn_core::issue::Issue>> {
+    ) -> Result<super::IssueListing> {
         let mut path = String::from("/v1/issues");
         let mut params: Vec<String> = Vec::new();
-        if !statuses.is_empty() {
-            let csv = statuses
+        if !filter.statuses.is_empty() {
+            let csv = filter.statuses
                 .iter()
                 .map(|s| s.as_str())
                 .collect::<Vec<_>>()
                 .join(",");
             params.push(format!("status={csv}"));
         }
-        if limit > 0 {
-            params.push(format!("limit={limit}"));
+        if filter.limit > 0 {
+            params.push(format!("limit={}", filter.limit));
+        }
+        if let Some(project) = filter.project_id.as_deref() {
+            params.push(format!("project={}", percent_encode(project)));
+        }
+        if let Some(query) = filter.query.as_deref() {
+            params.push(format!("query={}", percent_encode(query)));
+        }
+        if let Some(cursor) = filter.cursor.as_deref() {
+            params.push(format!("cursor={}", percent_encode(cursor)));
         }
         if let Some(repo) = repo {
             params.push(format!("repo={}", percent_encode(repo)));
@@ -1494,9 +1502,7 @@ impl ControlClient {
             path.push_str(&params.join("&"));
         }
         let v = self.request_long("GET", &path, None).await?;
-        Ok(serde_json::from_value(
-            required_array(&v, "issues")?.clone(),
-        )?)
+        Ok(serde_json::from_value(v)?)
     }
 
     /// `GET /v1/issues/{id}` — one issue with detail/comments.
@@ -3535,7 +3541,7 @@ mod tests {
             "/v1/pr/status" => client.pr_status().await.map(|_| Value::Bool(true)),
             "/v1/automations" => client.automations_list().await.map(|_| Value::Bool(true)),
             "/v1/issues" => client
-                .issues_list(&[], 0, None)
+                .issues_list(&thegn_core::issue::IssueFilter::default(), None)
                 .await
                 .map(|_| Value::Bool(true)),
             "/v1/dispatches" => client

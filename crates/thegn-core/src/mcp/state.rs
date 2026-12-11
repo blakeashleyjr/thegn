@@ -453,7 +453,8 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
     StateToolSpec {
         cap: "issues.list",
         description: "List tracker issues matching optional status, project, query, and \
-                      limit filters. Read-only; requires a running daemon.",
+                      limit filters. Pass the returned cursor to fetch the next page. \
+                      Read-only; requires a running daemon.",
         args: &[
             ArgSpec {
                 name: "status",
@@ -478,6 +479,12 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
                 kind: ArgKind::String,
                 required: false,
                 description: "Text query filter",
+            },
+            ArgSpec {
+                name: "cursor",
+                kind: ArgKind::String,
+                required: false,
+                description: "Opaque cursor returned by the previous page",
             },
             ArgSpec {
                 name: "repo",

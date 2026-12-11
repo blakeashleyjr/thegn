@@ -975,6 +975,7 @@ impl Control for GrpcControl {
             project_id: (!request.project.is_empty()).then_some(request.project),
             query: (!request.query.is_empty()).then_some(request.query),
             limit: request.limit as usize,
+            cursor: nonempty(&request.cursor).map(str::to_owned),
             ..Default::default()
         };
         let listing = self

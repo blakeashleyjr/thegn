@@ -262,6 +262,9 @@ pub struct IssueFilter {
     /// `PartialList` (in svc), never as complete. A positive limit that is met
     /// is complete.
     pub limit: usize,
+    /// Provider pagination cursor for the next page, when supported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 impl IssueFilter {

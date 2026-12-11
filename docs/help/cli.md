@@ -191,7 +191,8 @@ preview` renders an app-tab fixture or recorded trace with no plugin process
 (see [[plugins]]).
 
 The `issues.list` capability (`thegn api call issues.list` or HTTP `GET
-/v1/issues`) returns `issues`, `complete` and `incomplete`. A partial or failed
+/v1/issues`) returns `issues`, an optional `cursor`, `complete` and
+`incomplete`. Pass the cursor with the same filters to continue a listing. A partial or failed
 account is listed with its account, provider, kind and reason; validated rows
 from a partial account are kept. `complete` is true only when all accounts
 answer fully, and the call fails only if every configured account fails.

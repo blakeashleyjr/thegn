@@ -1811,6 +1811,7 @@ fn merge_issue_accounts(
     Ok(IssueListing {
         complete: incomplete.is_empty(),
         issues,
+        cursor: None,
         incomplete,
     })
 }
