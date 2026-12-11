@@ -177,6 +177,59 @@ pub fn compose_pane(surface: &mut Surface, emu: &dyn PaneEmulator, rect: Rect) {
     }
 }
 
+/// Paint the immutable grid captured at the start of a mouse drag.
+pub fn compose_mouse_freeze(
+    surface: &mut Surface,
+    freeze: &crate::copymode::MouseFreeze,
+    rect: Rect,
+) {
+    use unicode_width::UnicodeWidthStr;
+    let last_col = rect.cols.min(freeze.cols).saturating_sub(1);
+    let (def_fg, def_bg) = default_pair();
+    let mut current_style: Option<CellStyle> = None;
+    let mut run = String::new();
+    for row in 0..rect.rows.min(freeze.rows) {
+        flush_run(surface, &mut run);
+        surface.add_change(Change::CursorPosition {
+            x: Position::Absolute(rect.x),
+            y: Position::Absolute(rect.y + row),
+        });
+        let mut skip_spacer = false;
+        for col in 0..rect.cols.min(freeze.cols) {
+            if skip_spacer {
+                skip_spacer = false;
+                continue;
+            }
+            let Some(c) = freeze.cell(row, col) else {
+                continue;
+            };
+            let style = CellStyle {
+                fg: c.fg,
+                bg: c.bg,
+                bold: c.bold,
+                italic: c.italic,
+                underline: c.underline,
+            }
+            .resolved(def_fg, def_bg, c.inverse);
+            if current_style != Some(style) {
+                flush_run(surface, &mut run);
+                emit_style(surface, style);
+                current_style = Some(style);
+            }
+            let width = UnicodeWidthStr::width(c.text.as_str());
+            if width > 1 && col == last_col {
+                run.push(' ');
+            } else {
+                if width > 1 {
+                    skip_spacer = true;
+                }
+                run.push_str(&c.text);
+            }
+        }
+    }
+    flush_run(surface, &mut run);
+}
+
 /// Compose only the emulator rows damaged since the previous compose. Returns
 /// the visible pane row indices painted, so callers can restrict the surface
 /// diff to the same rows. Emulators without damage tracking use the full path.
@@ -607,6 +660,32 @@ mod tests {
         assert!(text.contains("alpha"), "got: {text:?}");
         assert!(text.contains("bravo"), "got: {text:?}");
         assert!(text.contains("charlie"), "got: {text:?}");
+    }
+
+    #[test]
+    fn mouse_freeze_paints_the_captured_frame_until_live_recompose() {
+        let mut emu = AlacrittyEmulator::new(2, 20, 10);
+        emu.advance(b"pressed frame");
+        let freeze =
+            crate::copymode::MouseFreeze::capture(&emu).expect("alacritty exposes a grid snapshot");
+        emu.advance(b"\x1b[2J\x1b[3J\x1b[Hlive frame");
+
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 20,
+            rows: 2,
+        };
+        let mut surface = Surface::new(20, 2);
+        compose_pane(&mut surface, &emu, rect);
+        compose_mouse_freeze(&mut surface, &freeze, rect);
+        let frozen = surface.screen_chars_to_string();
+        assert!(frozen.contains("pressed frame"), "got: {frozen:?}");
+        assert!(!frozen.contains("live frame"), "got: {frozen:?}");
+
+        compose_pane(&mut surface, &emu, rect);
+        let live = surface.screen_chars_to_string();
+        assert!(live.contains("live frame"), "got: {live:?}");
     }
 
     #[test]

@@ -31,9 +31,15 @@ detail; if the two differ, `KNOWN_ISSUES.md` is newer.
   services bound on your Mac; `network = "host"` is refused too (`nat` is the
   supported mode). Use podman or docker for offline or sealed worktrees. See
   [[sandbox-network]].
-- **Windows is deferred, with no published binary.** Use the Linux build
-  inside WSL2 instead; see [[wsl2]]. WSL2 is not yet verified by the
-  maintainers.
+- **Native Windows is under development, with no published binary.** Run
+  45091904082 passed the workspace check but failed to compile the service
+  test target before any IPC assertion ran; Unix-only callers were gated in
+  `7bfff6e660`. The later attempt recorded in `677e917975` passed the
+  named-pipe and Job-Object tests but timed out during release linking with
+  the old 40-minute producer budget.
+  The current budget is 90 minutes; the downloaded-artifact smoke remains
+  unproven. Use the Linux build inside WSL2 instead; see [[wsl2]]. WSL2 is
+  not yet verified by the maintainers.
 - **Windows hosts: Win32-OpenSSH has no connection sharing (ControlMaster).**
   thegn opens one ssh connection per control call there. This is not verified
   on hardware yet. On any OS, a control socket path longer than 84 bytes (a
