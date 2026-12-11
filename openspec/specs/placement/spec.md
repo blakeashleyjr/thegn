@@ -174,6 +174,15 @@ never be double-counted across the claim transition.
 - **THEN** the host's reserved totals are unchanged by the claim (the row is
   rebound, not re-added)
 
+#### Scenario: Destroy retains ownership until absence and cleanup commit
+
+- **WHEN** a pool spare is selected for destruction
+- **THEN** its ledger row and tenancy remain until the authenticated provider
+  confirms the resource is absent and the matching ledger generation and
+  tenancy release commit together
+- **AND** a failed destroy or a replaced ledger generation leaves the newer
+  ownership record untouched for retry
+
 ### Requirement: Fleet inventory defaults to actionable rows
 
 `thegn fleet list` SHALL use the same Sprites usage pricing source as
