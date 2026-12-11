@@ -50,17 +50,21 @@ only after a complete provider inventory, and enforces the env's
 `max_lifetime_secs` ceiling. Creates MUST be refused beyond the env's
 `max_instances` cap (default 5).
 
-#### Scenario: A crash between create and record cannot leak
+#### Scenario: A lost create response is reconciled from its durable intent
 
-- **WHEN** the process dies after the create POST but before the ledger record
-  is finalized
-- **THEN** a later reaper pass finds the labeled instance without a ledger
-  record and destroys it once it exceeds the grace age
+- **WHEN** the create POST may have succeeded but its response was lost
+- **THEN** a later lifecycle attempt reads the persisted request identity and
+  recovers only one exact object whose authenticated account, controller and
+  object generation, request identity, immutable ID, and policy all match
+- **AND** failed inventory or ambiguous evidence retains the intent and
+  quarantines every candidate without issuing another create or a delete
 
 #### Scenario: Another host's instances are never reaped
 
 - **WHEN** two thegn hosts share one vendor account
-- **THEN** the reaper only considers instances whose host label matches its own
+- **THEN** host labels only locate candidates, while authenticated account,
+  controller generation, exact immutable ID, and worktree policy authorize
+  lifecycle consideration
 
 #### Scenario: The instance cap refuses runaway creates
 
@@ -72,8 +76,8 @@ only after a complete provider inventory, and enforces the env's
 
 - **WHEN** the provider replaces an instance after the local record was
   written, and the replacement reuses its name or labels
-- **THEN** lifecycle operations retain the record and refuse to mutate the
-  replacement
+- **THEN** lifecycle operations revalidate the recorded generation immediately
+  before mutation and retain the record when the object changed
 
 ### Requirement: VPS envs have no checkpoint semantics; speed comes from baked images
 

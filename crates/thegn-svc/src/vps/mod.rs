@@ -1080,9 +1080,9 @@ impl VpsProvider {
             .ok_or_else(|| anyhow!("vps: no ssh key id in response"))
     }
 
-    /// Resolve the instance's public IP: cache → registry → API (then persist).
+    /// Resolve the public IP from a live object authenticated against its
+    /// finalized ownership record.
     pub async fn resolve_ip(&self, name: &str) -> Result<String> {
-        registry::checked_name(name)?;
         let inst = self.authenticated_instance(name).await?;
         let ip = inst
             .ip
@@ -2549,7 +2549,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn destroy_lookup_failure_keeps_ledger_and_custody() {
+    async fn destroy_refuses_unfinalized_intent_and_keeps_ledger_and_custody() {
         let _state = thegn_core::testenv::IsolatedState::new();
         let name = "tg-vps-lost";
         registry::write(&registry::VpsRecord {
@@ -2581,7 +2581,7 @@ mod tests {
         });
 
         let error = match provider.destroy(name).await {
-            Ok(()) => panic!("inventory failure must refuse destroy"),
+            Ok(()) => panic!("unfinalized create intent must refuse destroy"),
             Err(error) => error,
         };
         assert!(error.to_string().contains("not finalized"));
@@ -2655,6 +2655,7 @@ mod tests {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     return;
                 };
+                let controller = controller.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0_u8; 8192];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
