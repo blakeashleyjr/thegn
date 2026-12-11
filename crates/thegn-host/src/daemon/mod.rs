@@ -1683,8 +1683,16 @@ async fn run(
         );
     }
     if let Some(parent) = sock.parent() {
-        thegn_svc::ipc::prepare_control_directory(parent, cfg.serve.local_admin)
-            .with_context(|| format!("harden control directory {}", parent.display()))?;
+        thegn_svc::ipc::prepare_control_directory(parent, cfg.serve.local_admin).map_err(
+            |error| {
+                if let Some(refusal) = control_socket_parent_refusal(parent) {
+                    refusal
+                } else {
+                    anyhow::Error::new(error)
+                        .context(format!("harden control directory {}", parent.display()))
+                }
+            },
+        )?;
     }
     // Pre-check the `sun_path` bound. The compositor degrades to in-process
     // panes on this (see `handlers::startup::daemon_active`), but a DIRECT
@@ -1809,7 +1817,7 @@ async fn run(
         shared_layouts: Arc::new(std::sync::Mutex::new(HashMap::new())),
         layout_owners: Arc::new(std::sync::Mutex::new(HashMap::new())),
         actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
-            shutdown_serial: tokio::sync::Mutex::new(()),
+        shutdown_serial: tokio::sync::Mutex::new(()),
         accepting: std::sync::atomic::AtomicBool::new(true),
         tombs: Arc::new(tokio::sync::Mutex::new(
             thegn_core::graveyard::Graveyard::new(
@@ -2128,6 +2136,17 @@ async fn run(
     result.context("daemon serve")
 }
 
+fn control_socket_parent_refusal(parent: &std::path::Path) -> Option<anyhow::Error> {
+    let is_symlink = std::fs::symlink_metadata(parent)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false);
+    is_symlink.then(|| {
+        crate::public_refusal(
+            "control socket parent must not be a symlink; move [daemon] socket into a private directory",
+        )
+    })
+}
+
 fn pid_alive(pid: i64) -> bool {
     crate::platform::pid_alive(pid)
 }
@@ -2391,8 +2410,7 @@ mod tests {
 
         let bundle = tempfile::tempdir().unwrap();
         std::fs::write(bundle.path().join("index.html"), "browser bundle").unwrap();
-        let app = axum::Router::new()
-            .merge(tonic::service::Routes::default().into_axum_router());
+        let app = axum::Router::new().merge(tonic::service::Routes::default().into_axum_router());
         let app = super::with_browser_bundle(app, Some(bundle.path().to_path_buf()));
         let app = thegn_svc::control::http::normalize_assembled_router(app);
 
@@ -2436,20 +2454,40 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(grpc.status(), StatusCode::OK);
-        assert!(grpc
-            .headers()
-            .get("content-type")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.starts_with("application/grpc")));
+        assert!(
+            grpc.headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("application/grpc"))
+        );
     }
 
     #[test]
     fn daemon_runtime_uses_the_configured_async_worker_floor() {
         let runtime = super::daemon_runtime().expect("build daemon runtime");
-        assert_eq!(runtime.metrics().num_workers(), super::DAEMON_RUNTIME_WORKERS);
+        assert_eq!(
+            runtime.metrics().num_workers(),
+            super::DAEMON_RUNTIME_WORKERS
+        );
     }
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_parent_symlink_refusal_uses_filesystem_type_not_error_text() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        let link = temp.path().join("parent");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let actual = control_socket_parent_refusal(&link).expect("symlink parent refusal");
+        assert!(crate::user_error_message(&actual).contains("must not be a symlink"));
+
+        let unrelated = temp.path().join("must not be a symlink");
+        std::fs::create_dir(&unrelated).unwrap();
+        assert!(control_socket_parent_refusal(&unrelated).is_none());
+    }
 
     #[cfg(unix)]
     #[test]

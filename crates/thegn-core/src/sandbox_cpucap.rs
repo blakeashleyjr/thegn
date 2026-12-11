@@ -1330,10 +1330,7 @@ pub fn wrap_background_argv_tagged_reporting(
 /// environment deliberately removes the session bus variables. The outer
 /// systemd client gets the validated host values, while systemd removes them
 /// from the inner service environment.
-pub fn wrap_background_argv_tagged_scrubbed(
-    argv: Vec<String>,
-    tag: &ScopeTag,
-) -> Vec<String> {
+pub fn wrap_background_argv_tagged_scrubbed(argv: Vec<String>, tag: &ScopeTag) -> Vec<String> {
     wrap_reporting_inner(argv, false, Some(tag), true).0
 }
 
@@ -1354,12 +1351,8 @@ fn wrap_reporting_inner(
         // There is no cgroup slice on macOS. Keep the nice path as the
         // deterministic fallback, and use taskpolicy only after its real
         // utility-class invocation succeeds on this host.
-        let has_policy = slice_enabled(limits)
-            || limits
-                .memory
-                .as_deref()
-                .and_then(systemd_mem_arg)
-                .is_some();
+        let has_policy =
+            slice_enabled(limits) || limits.memory.as_deref().and_then(systemd_mem_arg).is_some();
         if !has_policy {
             return (argv, background_wrap_outcome(false, true, false, false));
         }
@@ -1381,7 +1374,10 @@ fn wrap_reporting_inner(
             CapRole::Background,
             None,
         );
-        return (nice_wrapped, background_wrap_outcome(false, true, false, false));
+        return (
+            nice_wrapped,
+            background_wrap_outcome(false, true, false, false),
+        );
     }
     let bus_env = current_scope_bus_env();
     let facts = detect_cap_facts();
@@ -1656,10 +1652,16 @@ mod tests {
             vec!["--", "agent"]
         );
         assert!(wrapped.iter().any(|word| word == "--expand-environment=no"));
-        assert!(wrapped.iter().any(|word| word == "--unsetenv=XDG_RUNTIME_DIR"));
-        assert!(wrapped
-            .iter()
-            .any(|word| word == "--unsetenv=DBUS_SESSION_BUS_ADDRESS"));
+        assert!(
+            wrapped
+                .iter()
+                .any(|word| word == "--unsetenv=XDG_RUNTIME_DIR")
+        );
+        assert!(
+            wrapped
+                .iter()
+                .any(|word| word == "--unsetenv=DBUS_SESSION_BUS_ADDRESS")
+        );
     }
 
     #[test]
@@ -1972,12 +1974,12 @@ mod tests {
             CapRole::Background,
         );
         let wrapped = macos_background_argv(argv.clone(), true, fallback.clone());
-        assert_eq!(
-            &wrapped[..3],
-            ["/usr/sbin/taskpolicy", "-c", "utility"]
-        );
+        assert_eq!(&wrapped[..3], ["/usr/sbin/taskpolicy", "-c", "utility"]);
         assert_eq!(&wrapped[3..], argv.as_slice());
-        assert_eq!(macos_background_argv(argv.clone(), false, fallback.clone()), fallback);
+        assert_eq!(
+            macos_background_argv(argv.clone(), false, fallback.clone()),
+            fallback
+        );
 
         // The evidence-gated macOS path is background-only; pane launches
         // retain the nice fallback even when taskpolicy is proven.

@@ -72,6 +72,13 @@ entered, never what was requested.
   the opt-outs named: `isolation_floor = "off"`, `enabled = false`,
   `backend = "none"`, or run on host
 
+#### Scenario: Doctor gives a macOS-valid floor remedy
+
+- **WHEN** `thegn doctor` reports a missed `shared-kernel` floor on macOS
+- **THEN** its advice names Apple `container`, podman with `podman machine`,
+  or Docker Desktop as a supported local remedy
+- **AND** the advice does not recommend Linux-only `bwrap`
+
 #### Scenario: Terminal backend miss uses the sandbox halt route
 
 - **WHEN** a standalone terminal requests a sandbox backend but no configured

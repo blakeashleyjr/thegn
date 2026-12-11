@@ -10,20 +10,17 @@ fn assert_source_refused(fixture: &mut Fixture, args: &[&str], config: &Path, pr
         // Named-profile startup prepares its private THEGN_DIR before command
         // dispatch. That bootstrap is part of profile selection, not a write
         // by the refused config inspection command.
-        before_refusal.retain(|path, _| {
-            path != Path::new("app") && !path.starts_with("app/profiles")
-        });
+        before_refusal
+            .retain(|path, _| path != Path::new("app") && !path.starts_with("app/profiles"));
     }
     assert_fifo_source_refused(fixture, args, config, profile);
     let mut after_refusal = fixture.snapshot();
     if profile {
-        after_refusal.retain(|path, _| {
-            path != Path::new("app") && !path.starts_with("app/profiles")
-        });
+        after_refusal
+            .retain(|path, _| path != Path::new("app") && !path.starts_with("app/profiles"));
     }
     assert_eq!(
-        after_refusal,
-        before_refusal,
+        after_refusal, before_refusal,
         "configured command refusal mutated root: {args:?}"
     );
     let regular_config = config.with_extension("regular.toml");

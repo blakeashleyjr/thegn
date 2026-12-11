@@ -267,11 +267,8 @@ pub(crate) fn visit(
         }
         Ok(sample) => match record_sample(db, target, &sample, schedule.was_cold(&key), now_ms) {
             Ok(events) => {
-                let lifetime_left = lifetime_left_secs(
-                    target.created_ms,
-                    target.max_lifetime_secs,
-                    now_ms,
-                );
+                let lifetime_left =
+                    lifetime_left_secs(target.created_ms, target.max_lifetime_secs, now_ms);
                 let warning = events
                     .first()
                     .map(|event| remote_health::warning(noun(&target.provider), event))

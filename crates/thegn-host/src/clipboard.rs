@@ -394,7 +394,9 @@ fn read_from(argv: &[&str], deadline: Instant) -> Option<String> {
     let (output_tx, output_rx) = std::sync::mpsc::sync_channel(1);
     let reader = thegn_core::thread_name::spawn_named("thegn-clip-read", move || {
         let mut bytes = Vec::new();
-        let result = stdout.take((MAX_PAYLOAD_BYTES + 1) as u64).read_to_end(&mut bytes);
+        let result = stdout
+            .take((MAX_PAYLOAD_BYTES + 1) as u64)
+            .read_to_end(&mut bytes);
         drop(output_tx.send(result.map(|_| bytes)));
     });
     let (exit_tx, exit_rx) = std::sync::mpsc::sync_channel(1);
@@ -624,11 +626,13 @@ mod tests {
     #[cfg(unix)]
     fn stalled_clipboard_read_helper_is_killed_at_its_deadline() {
         let started = Instant::now();
-        assert!(read_from(
-            &["sh", "-c", "sleep 30"],
-            Instant::now() + Duration::from_secs(2),
-        )
-        .is_none());
+        assert!(
+            read_from(
+                &["sh", "-c", "sleep 30"],
+                Instant::now() + Duration::from_secs(2),
+            )
+            .is_none()
+        );
         assert!(started.elapsed() < Duration::from_secs(4));
     }
 

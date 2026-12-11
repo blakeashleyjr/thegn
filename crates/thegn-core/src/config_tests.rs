@@ -3672,6 +3672,7 @@ fn clamp_to_channel_neutralises_experimental_in_stable() {
     cfg.sandbox.remote.host = "box.example".into();
     cfg.host.insert("gpu".into(), Default::default());
     cfg.voice.enabled = true;
+    cfg.observe.enabled = true;
     cfg.lead = Some(crate::config_lead::LeadConfig::default());
 
     let clamped = cfg.clamp_to_channel(Channel::Stable);
@@ -3688,11 +3689,12 @@ fn clamp_to_channel_neutralises_experimental_in_stable() {
     // Voice graduated to stable, so its opt-in survives the clamp.
     assert!(cfg.voice.enabled);
     assert!(!clamped.contains(&Feature::Voice));
+    assert!(!cfg.observe.enabled);
+    assert!(clamped.contains(&Feature::Observe));
     assert!(cfg.lead.is_none());
     assert!(clamped.contains(&Feature::Lead));
-    // Only the still-experimental Lead reports as clamped.
-    assert_eq!(clamped, [Feature::Lead]);
-    assert!(!clamped.contains(&Feature::Observe));
+    // The still-experimental Observe and Lead report as clamped.
+    assert_eq!(clamped, [Feature::Observe, Feature::Lead]);
     assert!(!clamped.contains(&Feature::PluginApps));
 
     let mut graduated = Config::default();
@@ -3702,13 +3704,18 @@ fn clamp_to_channel_neutralises_experimental_in_stable() {
         .apps
         .tab_order
         .push("plugin:todoist:workspace".into());
-    assert!(graduated.clamp_to_channel(Channel::Stable).is_empty());
-    assert!(graduated.observe.enabled);
+    assert_eq!(graduated.clamp_to_channel(Channel::Stable), [Feature::Observe]);
+    assert!(!graduated.observe.enabled);
     assert_eq!(graduated.apps.default_tab, "plugin:todoist:workspace");
     assert_eq!(
         graduated.apps.tab_order,
         ["work", "plugin:todoist:workspace"]
     );
+
+    let mut dev = Config::default();
+    dev.observe.enabled = true;
+    assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
+    assert!(dev.observe.enabled);
 }
 
 #[test]
@@ -3732,8 +3739,14 @@ fn starter_replay_stays_enabled_when_stable_clamp_removes_dev_only_config() {
     let clamped = cfg.clamp_to_channel(Channel::Stable);
 
     assert_eq!(clamped, [Feature::Lead]);
-    assert!(cfg.lead.is_none(), "dev-only Lead config is removed on stable");
-    assert!(cfg.replay.enabled, "starter replay remains enabled on stable");
+    assert!(
+        cfg.lead.is_none(),
+        "dev-only Lead config is removed on stable"
+    );
+    assert!(
+        cfg.replay.enabled,
+        "starter replay remains enabled on stable"
+    );
 }
 
 #[test]
@@ -3932,7 +3945,10 @@ fn placement_channel_clamp() {
     let worktree = Path::new("/worktrees/feature");
     let loc = crate::remote::GitLoc::Local(worktree.to_path_buf());
     for (name, expected_provider) in [("sprites", "sprites"), ("vercel", "vercel")] {
-        let env = stable.env.get(name).expect("provider env survives stable clamp");
+        let env = stable
+            .env
+            .get(name)
+            .expect("provider env survives stable clamp");
         assert_eq!(env.provider.provider, expected_provider);
         let placement = crate::envbuild::build_env_placement(
             env,
@@ -3944,7 +3960,10 @@ fn placement_channel_clamp() {
         let Placement::Provider(placement) = placement else {
             panic!("{name} should resolve to a provider placement");
         };
-        assert!(placement.has_transport(), "{name} must have usable transport");
+        assert!(
+            placement.has_transport(),
+            "{name} must have usable transport"
+        );
         let policy = crate::config_placement::resolve_placement(&stable, Some(env), None);
         assert_eq!(policy.mode, PlacementModePref::Packed);
         assert_eq!(policy.pack_strategy, PackStrategy::Spread);
@@ -3967,7 +3986,10 @@ fn placement_channel_clamp() {
         let Placement::Provider(placement) = placement else {
             panic!("{name} should resolve to a provider placement");
         };
-        assert!(placement.has_transport(), "{name} must have usable transport");
+        assert!(
+            placement.has_transport(),
+            "{name} must have usable transport"
+        );
         let policy = crate::config_placement::resolve_placement(&dev, Some(env), None);
         assert_eq!(policy.mode, PlacementModePref::Packed);
         assert_eq!(policy.pack_strategy, PackStrategy::Spread);

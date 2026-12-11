@@ -95,14 +95,17 @@ and the network but shares toolchain caches read-only. Only interactive panes
 are sandboxed, and so is the merge gate when local bwrap is configured.
 Headless agent runs, the queue, tests and language servers run on the host.
 Plugins run in the plugin sandbox on Linux and macOS and need
-`trusted_native = true` where it cannot be enforced (see [[plugins]]). If no
-sandbox backend is usable, the launch is refused; set `[sandbox] enabled = false`
-to opt out. On a clean Mac with no backend (Apple `container`, podman or docker),
-the refusal and `thegn doctor` name the missing backend and the fix, for example
-`brew install podman && podman machine init && podman machine start`. The refusal
-prompt also offers `[h] run on host`, which runs that worktree with no sandbox
-for this session only; nothing is remembered. See [[sandboxing]], and
-[[sandbox-profiles]] to choose a profile per worktree.
+`trusted_native = true` where it cannot be enforced (see [[plugins]]). The
+default sandbox floor refuses launches until a usable backend is installed and
+started. On macOS, use Apple `container` on Apple silicon with macOS 26 or
+later (`brew install container && container system start`), podman with a
+running VM (`brew install podman && podman machine init && podman machine
+start`), or Docker Desktop, which you need to open after installing. `thegn
+doctor` reports the available fixes.
+To deliberately run without a sandbox, set `[sandbox] enabled = false` or
+choose `[h] run on host` in the refusal prompt; the latter applies only to that
+worktree for this session. See [[sandboxing]] and [[sandbox-profiles]] to choose
+a profile per worktree.
 
 ## When you're stuck
 

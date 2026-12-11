@@ -92,13 +92,12 @@ pub fn collect(cfg: &Config) -> Result<Vec<WorktreeView>> {
         }
         let checkout_present = crate::hydrate::checkout_present(&row.worktree, &row.repo_root);
         let path_exists = Path::new(&row.worktree).try_exists().unwrap_or(true);
-        let git_listed = crate::hydrate::row_is_git_listed(
-            &row.repo_root,
-            &row.worktree,
-            &mut git_cache,
-        );
+        let git_listed =
+            crate::hydrate::row_is_git_listed(&row.repo_root, &row.worktree, &mut git_cache);
         if !crate::hydrate::is_folder_gone(false, checkout_present, path_exists, git_listed)
-            || out.iter().any(|listed: &WorktreeView| listed.path == row.worktree)
+            || out
+                .iter()
+                .any(|listed: &WorktreeView| listed.path == row.worktree)
         {
             continue;
         }
@@ -266,7 +265,11 @@ pub fn run(cfg: &Config, json: bool) -> Result<()> {
         };
         let branch_label = if r.folder_gone {
             let prefix: String = r.branch.chars().take(10).collect();
-            let ellipsis = if r.branch.chars().count() > 10 { "…" } else { "" };
+            let ellipsis = if r.branch.chars().count() > 10 {
+                "…"
+            } else {
+                ""
+            };
             format!("{prefix}{ellipsis} [folder gone]")
         } else {
             r.branch.clone()

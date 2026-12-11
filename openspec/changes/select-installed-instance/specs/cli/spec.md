@@ -18,7 +18,7 @@ mismatch before opening a migration path.
 #### Scenario: Stable command from a dev shell
 
 - **WHEN** a caller runs `thegn --profile work --instance stable api call
-  issues.list` with dev overrides in its environment
+issues.list` with dev overrides in its environment
 - **THEN** the stable binary sees stable config and state paths, and none of
   the inherited instance overrides or credentials
 

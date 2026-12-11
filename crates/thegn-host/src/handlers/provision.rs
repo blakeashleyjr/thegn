@@ -3207,7 +3207,10 @@ mod tests {
             &mut status,
         ));
         assert!(crate::agent::force_host_requested(group_name));
-        assert_eq!(status, "Running on the host (env unavailable) — retry from the env menu");
+        assert_eq!(
+            status,
+            "Running on the host (env unavailable) — retry from the env menu"
+        );
         assert!(handle_sandbox_retry_choice(
             &menu::MenuChoice::SandboxRetry,
             &thegn_core::config::Config::default(),

@@ -277,7 +277,10 @@ fn memory_for(backend: Backend, os: HostOs) -> CeilingStrength {
 /// OCI runtimes enforce their process-count limits natively.
 fn pids_for(backend: Backend) -> CeilingStrength {
     match backend {
-        Backend::Podman | Backend::PodmanRootful | Backend::Docker | Backend::Smol
+        Backend::Podman
+        | Backend::PodmanRootful
+        | Backend::Docker
+        | Backend::Smol
         | Backend::Wsl => CeilingStrength::Hard,
         Backend::Systemd => CeilingStrength::Hard,
         Backend::Apple | Backend::Bwrap | Backend::None => CeilingStrength::None,

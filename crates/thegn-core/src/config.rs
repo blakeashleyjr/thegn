@@ -714,10 +714,24 @@ impl IsolationFloor {
 
     /// A concrete way to satisfy this floor, for a miss message.
     pub fn remedy(self) -> &'static str {
+        self.remedy_for(cfg!(target_os = "macos"))
+    }
+
+    /// A concrete way to satisfy this floor on the requested platform.
+    /// `macos` is explicit so platform-specific advice can be tested on any host.
+    pub fn remedy_for(self, macos: bool) -> &'static str {
         match self {
             IsolationFloor::Off => "",
             IsolationFloor::SharedKernel => {
-                "start a container runtime (podman/docker/bwrap) — see `thegn doctor`"
+                if macos {
+                    concat!(
+                        "start Apple `container` (`brew install container && container system start`), ",
+                        "podman (`brew install podman && podman machine init && podman machine start`), ",
+                        "or Docker Desktop — see `thegn doctor`"
+                    )
+                } else {
+                    "start a container runtime (podman/docker/bwrap) — see `thegn doctor`"
+                }
             }
             IsolationFloor::UserspaceKernel => {
                 "set [sandbox] oci_runtime = \"runsc\" (gVisor) on podman or docker"
@@ -7383,7 +7397,9 @@ impl Config {
     /// precedence over scope inferred from branch and issue-link history.
     pub fn repo_has_explicit_issue_scope(&self, repo_root: &std::path::Path) -> bool {
         self.repo_has_explicit_issue_selection(repo_root)
-            || !self.repo_explicit_issue_scope_accounts(repo_root).is_empty()
+            || !self
+                .repo_explicit_issue_scope_accounts(repo_root)
+                .is_empty()
     }
 
     /// Whether the repo overlay explicitly selects providers or accounts.
@@ -7419,8 +7435,16 @@ impl Config {
                     .as_ref()
                     .is_some_and(|pin| &account.project_key == pin),
                 crate::config_issues::IssueProviderKind::Kaneo => {
-                    scope.kaneo.project_id.as_ref().is_some_and(|pin| &account.project_id == pin)
-                        || scope.kaneo.workspace_id.as_ref().is_some_and(|pin| &account.workspace_id == pin)
+                    scope
+                        .kaneo
+                        .project_id
+                        .as_ref()
+                        .is_some_and(|pin| &account.project_id == pin)
+                        || scope
+                            .kaneo
+                            .workspace_id
+                            .as_ref()
+                            .is_some_and(|pin| &account.workspace_id == pin)
                 }
                 _ => false,
             })
@@ -8192,15 +8216,16 @@ mod usage_default_tests {
             usage: cfg,
             ..Config::default()
         };
-        assert!(stable
-            .clamp_to_channel(crate::channel::Channel::Stable)
-            .is_empty());
+        assert!(
+            stable
+                .clamp_to_channel(crate::channel::Channel::Stable)
+                .is_empty()
+        );
         assert!(!stable.usage.enabled);
 
-        let mut shipped: Config = toml::from_str(include_str!(
-            "../../../config/config.toml.example"
-        ))
-        .expect("shipped example config parses");
+        let mut shipped: Config =
+            toml::from_str(include_str!("../../../config/config.toml.example"))
+                .expect("shipped example config parses");
         let clamp_notes = shipped.clamp_to_channel(crate::channel::Channel::Stable);
         assert!(
             clamp_notes.iter().all(|feature| feature.id() != "usage"),

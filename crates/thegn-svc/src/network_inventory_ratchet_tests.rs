@@ -23,9 +23,9 @@ fn background_destinations_and_opt_outs_stay_documented_ratchet() {
     }
     assert!(UPDATE_SOURCE.contains("RELEASE_URL: &str = \"https://api.github.com/"));
     assert!(USAGE_SOURCE.contains("https://api.anthropic.com/api/oauth/usage"));
-    assert!(USAGE_SOURCE.contains(
-        "cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
-    ));
+    assert!(
+        USAGE_SOURCE.contains("cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary")
+    );
     assert!(CONFIG_SOURCE.contains("allow_network: false"));
     assert!(CONFIG_SOURCE.contains("self.check.unwrap_or(!dev_channel)"));
     assert!(PRIVACY_DOC.contains("[update] check = false"));

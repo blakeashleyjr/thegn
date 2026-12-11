@@ -650,9 +650,10 @@ mod tests {
         db.put_pr_cache("/wt/a", "br", "{\"n\":1}").unwrap();
         pin_pr_cache_at(&db, "/wt/a", 100);
 
-        assert!(!db
-            .put_pr_cache_if("/wt/a", "br", "{\"n\":1}", Some(("{\"n\":1}", 100)))
-            .unwrap());
+        assert!(
+            !db.put_pr_cache_if("/wt/a", "br", "{\"n\":1}", Some(("{\"n\":1}", 100)))
+                .unwrap()
+        );
         assert_eq!(db.get_pr_cache("/wt/a").unwrap().unwrap().1, 100);
     }
 
@@ -803,7 +804,8 @@ mod tests {
         db.put_pr_cache("/wt/pr", "main", "[]").unwrap();
         db.put_ci_cache("/wt/ci", "main", "[]").unwrap();
         db.put_pr_branch_cache("/repo/pr", "[]").unwrap();
-        db.put_issue_cache("/repo/issues", "linear", "default", "{}").unwrap();
+        db.put_issue_cache("/repo/issues", "linear", "default", "{}")
+            .unwrap();
         db.put_my_work_cache("scope-a", "{}").unwrap();
         db.put_diff_cache("/wt/diff", "[]").unwrap();
         db.put_commit_cache("/wt/commits", "[]").unwrap();
@@ -822,7 +824,8 @@ mod tests {
         db.put_pr_cache("/wt/pr", "main", "[]").unwrap();
         db.put_ci_cache("/wt/ci", "main", "[]").unwrap();
         db.put_pr_branch_cache("/repo/pr", "[]").unwrap();
-        db.put_issue_cache("/repo/issues", "linear", "default", "{}").unwrap();
+        db.put_issue_cache("/repo/issues", "linear", "default", "{}")
+            .unwrap();
         db.put_my_work_cache("scope-a", "{}").unwrap();
         db.put_diff_cache("/wt/diff", "[]").unwrap();
         db.put_commit_cache("/wt/commits", "[]").unwrap();

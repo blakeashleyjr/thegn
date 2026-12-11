@@ -177,7 +177,10 @@ mod unix {
             16 * 1024,
         )
         .unwrap_err();
-        assert_eq!(error.kind(), crate::bounded_git_probe::ProbeErrorKind::Timeout);
+        assert_eq!(
+            error.kind(),
+            crate::bounded_git_probe::ProbeErrorKind::Timeout
+        );
         assert!(started.elapsed() < Duration::from_secs(2));
         let pid: u32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
         let proc_entry = PathBuf::from(format!("/proc/{pid}"));
@@ -215,7 +218,10 @@ mod unix {
         while proc_entry.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(!proc_entry.exists(), "timed-out SSH child {pid} was not reaped");
+        assert!(
+            !proc_entry.exists(),
+            "timed-out SSH child {pid} was not reaped"
+        );
     }
 
     #[test]

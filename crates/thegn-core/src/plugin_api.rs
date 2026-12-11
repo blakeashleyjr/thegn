@@ -3039,7 +3039,10 @@ enabled = false
     #[test]
     fn api_version_schema_matches_unchanged_string_wire_format() {
         let schema = schemars::schema_for!(ApiVersion);
-        assert_eq!(<ApiVersion as schemars::JsonSchema>::schema_name(), "ApiVersion");
+        assert_eq!(
+            <ApiVersion as schemars::JsonSchema>::schema_name(),
+            "ApiVersion"
+        );
         let schema = schema.to_value();
         assert_eq!(schema["type"], "string");
         assert!(schema.get("properties").is_none());

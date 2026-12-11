@@ -294,10 +294,7 @@ mod tests {
         let jitter_max = Duration::from_secs(10);
 
         assert_eq!(base, Duration::from_secs(40));
-        assert_eq!(
-            backoff_from_config_jittered(cfg, 1, 0),
-            base - jitter_max
-        );
+        assert_eq!(backoff_from_config_jittered(cfg, 1, 0), base - jitter_max);
         assert_eq!(
             backoff_from_config_jittered(cfg, 1, -1),
             base + jitter_max - Duration::from_nanos(1)

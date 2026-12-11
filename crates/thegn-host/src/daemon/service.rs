@@ -546,14 +546,11 @@ impl DaemonService {
                     .map_err(Self::layout_error)?;
             layouts.insert(update.session_id.clone(), snapshot);
         }
-        let snapshot = layouts
-            .get(&update.session_id)
-            .cloned()
-            .ok_or_else(|| {
-                ControlError::Internal(anyhow::anyhow!(
-                    "layout authority entry disappeared while locked"
-                ))
-            })?;
+        let snapshot = layouts.get(&update.session_id).cloned().ok_or_else(|| {
+            ControlError::Internal(anyhow::anyhow!(
+                "layout authority entry disappeared while locked"
+            ))
+        })?;
         let updated = shared_layout::apply(
             snapshot,
             update,
@@ -795,9 +792,15 @@ impl DaemonService {
                     }
                     while let Some(result) = tasks.join_next().await {
                         match result {
-                            Ok((id, Some(_))) => tracing::debug!(session_id = %id, "residual session process reaped"),
-                            Ok((id, None)) => tracing::warn!(session_id = %id, "residual session process was not reaped"),
-                            Err(error) => tracing::warn!(%error, "residual session process reap task failed"),
+                            Ok((id, Some(_))) => {
+                                tracing::debug!(session_id = %id, "residual session process reaped")
+                            }
+                            Ok((id, None)) => {
+                                tracing::warn!(session_id = %id, "residual session process was not reaped")
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "residual session process reap task failed")
+                            }
                         }
                     }
                 };
@@ -4860,15 +4863,11 @@ impl ControlApi for DaemonService {
                     })?;
                     let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
                     require_live_plugin_issue(&router, id)?;
-                    let detail = router.get_issue(id).await.map_err(|e| {
-                        match e {
-                            thegn_svc::issue::IssueError::NotConfigured => {
-                                unavailable_plugin_issue(id)
-                            }
-                            error => ControlError::Internal(anyhow::anyhow!(
-                                "worktrees.create {id}: {error}"
-                            )),
-                        }
+                    let detail = router.get_issue(id).await.map_err(|e| match e {
+                        thegn_svc::issue::IssueError::NotConfigured => unavailable_plugin_issue(id),
+                        error => ControlError::Internal(anyhow::anyhow!(
+                            "worktrees.create {id}: {error}"
+                        )),
                     })?;
                     thegn_core::issue::issue_branch_seed(
                         detail.issue.branch_hint.as_deref(),
@@ -5856,7 +5855,10 @@ mod tests {
         let shutdown_service = Arc::clone(&svc);
         let shutdown = tokio::spawn(async move { shutdown_service.shutdown_sessions().await });
         tokio::task::yield_now().await;
-        assert!(!shutdown.is_finished(), "shutdown must wait for registration");
+        assert!(
+            !shutdown.is_finished(),
+            "shutdown must wait for registration"
+        );
         let sessions = Arc::clone(&svc.sessions);
         let actor = tokio::spawn(async move {
             if matches!(msg_rx.recv().await, Some(SessionMsg::Kill)) {
@@ -10225,6 +10227,7 @@ mod tests {
         let error = anyhow::Error::new(crate::cmd::dispatch::DoneGateRefused {
             id: 7,
             reasons: vec!["x".into()],
+            evidence: vec![thegn_core::pipeline_run::VerifyRefusal::TrustedGateUnproven],
         });
         assert!(matches!(
             map_dispatch_status_error(error),

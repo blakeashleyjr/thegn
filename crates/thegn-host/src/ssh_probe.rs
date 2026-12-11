@@ -184,7 +184,10 @@ mod tests {
             assert_eq!(argv[0], "ssh");
             assert!(argv.iter().any(|arg| arg.contains("dtach")));
             assert!(argv.iter().any(|arg| arg.contains("mosh-server")));
-            Some((SshProbeResult::Reachable, format!("{PROBE_MARKER} DTACH=1 MOSH=0")))
+            Some((
+                SshProbeResult::Reachable,
+                format!("{PROBE_MARKER} DTACH=1 MOSH=0"),
+            ))
         });
         assert_eq!(status.host, "test-host");
         assert!(status.reachable);
@@ -207,8 +210,14 @@ mod tests {
                 let remote_command = argv.last().expect("quoted remote command");
                 assert!(remote_command.contains("/bin/sh"), "{remote_command}");
                 assert!(remote_command.contains("-lc"), "{remote_command}");
-                assert!(remote_command.contains("command -v dtach"), "{remote_command}");
-                Some((SshProbeResult::Reachable, format!("{PROBE_MARKER} {answer}")))
+                assert!(
+                    remote_command.contains("command -v dtach"),
+                    "{remote_command}"
+                );
+                Some((
+                    SshProbeResult::Reachable,
+                    format!("{PROBE_MARKER} {answer}"),
+                ))
             });
             assert_eq!(status.dtach, Some(expected_dtach), "{answer}");
             assert_eq!(status.mosh_server, Some(expected_mosh), "{answer}");
@@ -216,7 +225,10 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::disallowed_methods, reason = "probe fixture executes the bounded remote shell locally")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "probe fixture executes the bounded remote shell locally"
+    )]
     fn fake_openssh_argument_joining_preserves_the_probe_shell_command() {
         let Some(shell) = thegn_core::util::which_path("sh") else {
             return;
@@ -347,5 +359,4 @@ mod tests {
         }
         assert_eq!(launches, 2);
     }
-
 }

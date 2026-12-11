@@ -572,10 +572,7 @@ mod tests {
         let mut input = String::new();
         for credential in crate::secret_test_corpus::CREDENTIALS {
             match credential.name {
-                "jwt" => input.push_str(&format!(
-                    "Authorization: Bearer {}\n",
-                    credential.value
-                )),
+                "jwt" => input.push_str(&format!("Authorization: Bearer {}\n", credential.value)),
                 "ssh" => input.push_str(&format!("{}\n", credential.value)),
                 _ => input.push_str(&format!("{}={}\n", credential.key, credential.value)),
             }

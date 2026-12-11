@@ -203,7 +203,9 @@ fn extend_issue_router_scoped(
         if cfg.is_some_and(|cfg| !plugin_allowed_by_scope(cfg, &plugin, &account, &route_account)) {
             continue;
         }
-        if let Err(error) = router.push_backend_with_display_account(route_account, account, backend) {
+        if let Err(error) =
+            router.push_backend_with_display_account(route_account, account, backend)
+        {
             tracing::warn!(error = %error, "rejecting invalid issue provider registration");
         }
     }
@@ -318,23 +320,27 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert!(daemon_issue_router(&allowed_scope)
-            .provider_ids()
-            .contains(&"plugin:demo"));
+        assert!(
+            daemon_issue_router(&allowed_scope)
+                .provider_ids()
+                .contains(&"plugin:demo")
+        );
         let excluded_scope = thegn_core::config::IssuesConfig {
             accounts_restricted: true,
             issue_accounts: Vec::new(),
             ..Default::default()
         };
-        assert!(daemon_issue_router(&excluded_scope).provider_ids().is_empty());
+        assert!(
+            daemon_issue_router(&excluded_scope)
+                .provider_ids()
+                .is_empty()
+        );
 
         // Replacing the registry generation makes an already-built daemon
         // router stale before it can dispatch into the old plugin session.
         let (replacement_session, _replacement_rx) = fake_session();
-        let replacement = ProviderBridge::new(
-            replacement_session,
-            std::time::Duration::from_millis(50),
-        );
+        let replacement =
+            ProviderBridge::new(replacement_session, std::time::Duration::from_millis(50));
         set_issue_providers(vec![(
             "demo".into(),
             "demo-account".into(),

@@ -130,7 +130,8 @@ impl CgroupSliceCollector {
                 dir.join("memory.high"),
             ]
         });
-        self.held.discover(own_paths.chain(SLICE_FILES.iter().map(|name| slice_path.join(name))));
+        self.held
+            .discover(own_paths.chain(SLICE_FILES.iter().map(|name| slice_path.join(name))));
     }
 }
 
@@ -185,17 +186,11 @@ impl Collector for CgroupSliceCollector {
             part.sample.mem_current =
                 crate::collect::parse::cgroup::single_u64(&self.buffer[..length]);
         }
-        if let Some(length) = self
-            .held
-            .read(slice_file_base + 11, &mut self.buffer)
-        {
+        if let Some(length) = self.held.read(slice_file_base + 11, &mut self.buffer) {
             part.sample.mem_max =
                 crate::collect::parse::cgroup::memory_limit(&self.buffer[..length]);
         }
-        if let Some(length) = self
-            .held
-            .read(slice_file_base + 12, &mut self.buffer)
-        {
+        if let Some(length) = self.held.read(slice_file_base + 12, &mut self.buffer) {
             part.sample.mem_high =
                 crate::collect::parse::cgroup::memory_limit(&self.buffer[..length]);
         }

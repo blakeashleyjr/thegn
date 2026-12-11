@@ -6219,9 +6219,8 @@ mod tests {
     #[test]
     fn duplicate_issue_dispatch_refused() {
         let db = Db::open_memory().unwrap();
-        let request = || {
-            crate::issue::NewDispatch::new("linear:THE-2940-DUP", "/wt/duplicate", "claude")
-        };
+        let request =
+            || crate::issue::NewDispatch::new("linear:THE-2940-DUP", "/wt/duplicate", "claude");
         let first = db.claim_dispatch(request(), 2, None).unwrap().unwrap();
         let duplicate = db.claim_dispatch(request(), 2, None).unwrap().unwrap_err();
 

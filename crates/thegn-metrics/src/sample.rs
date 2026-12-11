@@ -366,12 +366,7 @@ impl StatsSampler {
             self.sys.refresh_cpu_usage();
             if self.cpu_primed {
                 snap.cpu_pct = Some(pct_u8(self.sys.global_cpu_usage()));
-                snap.cpu_cores = self
-                    .sys
-                    .cpus()
-                    .iter()
-                    .map(|c| pct_u8(c.usage()))
-                    .collect();
+                snap.cpu_cores = self.sys.cpus().iter().map(|c| pct_u8(c.usage())).collect();
             } else {
                 self.cpu_primed = true;
             }
@@ -438,15 +433,16 @@ impl StatsSampler {
             #[cfg(not(target_os = "linux"))]
             {
                 self.nets.refresh(false);
+                // sysinfo 0.40 names interfaces with `OsString`; a non-UTF-8 name is skipped.
                 let readings: Vec<_> = self
                     .nets
                     .iter()
-                    .map(|(name, data)| {
-                        (
-                            name.to_string_lossy().into_owned(),
+                    .filter_map(|(name, data)| {
+                        Some((
+                            name.to_str()?.to_owned(),
                             (data.received() as f64 / dt_net) as u64,
                             (data.transmitted() as f64 / dt_net) as u64,
-                        )
+                        ))
                     })
                     .collect();
                 Some(crate::net_kind::aggregate(

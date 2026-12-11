@@ -42,12 +42,7 @@ pub(crate) fn read_head_image(
     let authorized_root = worktree
         .canonicalize()
         .map_err(|_| "authorized worktree is unavailable")?;
-    let discovered_root = git_capture(
-        worktree,
-        &["rev-parse", "--show-toplevel"],
-        4096,
-        cancel,
-    )?;
+    let discovered_root = git_capture(worktree, &["rev-parse", "--show-toplevel"], 4096, cancel)?;
     let discovered_root = Path::new(trim_line(&discovered_root)?)
         .canonicalize()
         .map_err(|_| "Git returned an invalid worktree root")?;
@@ -117,14 +112,14 @@ fn git_capture(
             "--literal-pathspecs",
         ])
         .args(args);
-    crate::preview_jobs::bounded_capture(&mut command, cancel, GIT_DEADLINE, cap).map_err(
-        |error| match error {
+    crate::preview_jobs::bounded_capture(&mut command, cancel, GIT_DEADLINE, cap).map_err(|error| {
+        match error {
             crate::preview_jobs::CaptureError::Capped(_) if args.first() == Some(&"cat-file") => {
                 "committed image exceeds the 32 MiB comparison limit".to_string()
             }
             error => format!("committed image lookup failed: {error:?}"),
-        },
-    )
+        }
+    })
 }
 
 fn trim_line(bytes: &[u8]) -> Result<&str, String> {

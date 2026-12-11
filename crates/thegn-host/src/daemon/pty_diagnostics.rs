@@ -136,9 +136,8 @@ mod tests {
         }
         let state = crate::testenv::IsolatedState::with_real_home_layout();
         let dir = crate::handlers::task_output::task_output_dir();
-        let refused = std::panic::catch_unwind(|| {
-            crate::handlers::task_output::ensure_task_output_dir(&dir)
-        });
+        let refused =
+            std::panic::catch_unwind(|| crate::handlers::task_output::ensure_task_output_dir(&dir));
         assert!(
             matches!(refused, Err(payload) if panic_message(payload.as_ref()).is_some_and(|message| message.contains("THE-744")))
         );

@@ -147,7 +147,11 @@ pub fn status() -> UsernsStatus {
     }
     let (result, path) = probe_uncached();
     if let Ok(mut slot) = cache().try_lock() {
-        *slot = Some(Cached { status: result.clone(), path, at: Instant::now() });
+        *slot = Some(Cached {
+            status: result.clone(),
+            path,
+            at: Instant::now(),
+        });
     }
     result
 }

@@ -262,6 +262,8 @@ pub(crate) fn state_means_on_ac(state: starship_battery::State, macos: bool) -> 
     match state {
         State::Charging | State::Full | State::Paused => true,
         State::Discharging | State::Empty => false,
+        // starship-battery 0.12: charging held at a charge limit, so the adapter is connected.
+        State::Paused => true,
         State::Unknown => macos,
     }
 }

@@ -81,7 +81,10 @@ credential = "user-token"
         repo.path(),
         &crate::config_resolve::Approvals::deny_all(),
     );
-    assert!(resolved.sandbox.enabled, "the repo cannot disable sandboxing");
+    assert!(
+        resolved.sandbox.enabled,
+        "the repo cannot disable sandboxing"
+    );
     assert_eq!(resolved.sandbox.profile, SandboxProfile::Sealed);
     assert_eq!(resolved.sandbox.network, crate::config::Network::None);
     assert_eq!(
@@ -92,16 +95,42 @@ credential = "user-token"
         resolved.sandbox.network_allow,
         vec!["safe.example".to_string()]
     );
-    assert!(resolved.sandbox.network_block.iter().any(|entry| entry == "*"));
-    assert_eq!(resolved.sandbox.git.mode, crate::config::SandboxGitMode::ReadOnly);
+    assert!(
+        resolved
+            .sandbox
+            .network_block
+            .iter()
+            .any(|entry| entry == "*")
+    );
+    assert_eq!(
+        resolved.sandbox.git.mode,
+        crate::config::SandboxGitMode::ReadOnly
+    );
     assert!(!resolved.sandbox.git.admits_git_token());
-    assert!(resolved
-        .events
-        .iter()
-        .any(|event| event.key == "sandbox.git"));
-    assert!(resolved.events.iter().any(|event| event.key == "sandbox.backend"));
-    assert!(resolved.events.iter().any(|event| event.key == "sandbox.profile"));
-    assert!(resolved.events.iter().any(|event| event.key == "sandbox.network"));
+    assert!(
+        resolved
+            .events
+            .iter()
+            .any(|event| event.key == "sandbox.git")
+    );
+    assert!(
+        resolved
+            .events
+            .iter()
+            .any(|event| event.key == "sandbox.backend")
+    );
+    assert!(
+        resolved
+            .events
+            .iter()
+            .any(|event| event.key == "sandbox.profile")
+    );
+    assert!(
+        resolved
+            .events
+            .iter()
+            .any(|event| event.key == "sandbox.network")
+    );
 }
 
 #[test]
@@ -155,11 +184,13 @@ credential = "user-token"
 
     assert!(approved.pending.is_empty());
     assert_eq!(approved.sandbox.image, "example-image");
-    assert!(approved
-        .sandbox
-        .mounts
-        .iter()
-        .any(|mount| mount == "/repo-data:/data:ro"));
+    assert!(
+        approved
+            .sandbox
+            .mounts
+            .iter()
+            .any(|mount| mount == "/repo-data:/data:ro")
+    );
     assert!(approved.sandbox.volumes.contains_key("named-volume"));
     assert!(approved.sandbox.enabled);
     assert_eq!(approved.sandbox.profile, SandboxProfile::Sealed);
@@ -177,7 +208,10 @@ credential = "user-token"
         approved.sandbox.network_allow,
         vec!["safe.example".to_string()]
     );
-    assert_eq!(approved.sandbox.git.mode, crate::config::SandboxGitMode::ReadOnly);
+    assert_eq!(
+        approved.sandbox.git.mode,
+        crate::config::SandboxGitMode::ReadOnly
+    );
     assert!(!approved.sandbox.git.admits_git_token());
     for key in [
         "sandbox.enabled",
@@ -221,18 +255,33 @@ fn trusted_workspace_mounts_extend_repo_sandbox_mounts() {
         repo.path(),
         &crate::config_resolve::Approvals::deny_all(),
     );
-    assert!(resolved
-        .sandbox
-        .mounts
-        .iter()
-        .any(|mount| mount == "/srv/global"));
-    assert!(resolved
-        .sandbox
-        .mounts
-        .iter()
-        .any(|mount| mount == "/srv/workspace:ro"));
-    assert!(!resolved.sandbox.mounts.iter().any(|mount| mount == "/repo-data:ro"));
-    assert!(resolved.pending.iter().any(|request| request.key == "sandbox.mounts"));
+    assert!(
+        resolved
+            .sandbox
+            .mounts
+            .iter()
+            .any(|mount| mount == "/srv/global")
+    );
+    assert!(
+        resolved
+            .sandbox
+            .mounts
+            .iter()
+            .any(|mount| mount == "/srv/workspace:ro")
+    );
+    assert!(
+        !resolved
+            .sandbox
+            .mounts
+            .iter()
+            .any(|mount| mount == "/repo-data:ro")
+    );
+    assert!(
+        resolved
+            .pending
+            .iter()
+            .any(|request| request.key == "sandbox.mounts")
+    );
 }
 
 #[test]

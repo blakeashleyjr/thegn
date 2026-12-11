@@ -195,8 +195,9 @@ impl Feature {
             // Remote offload graduated (THE-2633): Sprites/Vercel envs and
             // placement ship on stable.
             Feature::Remote | Feature::Providers | Feature::Placement => Stability::Stable,
+            // Observe stays dev-only until its dashboards are redesigned.
             // The confirmed experimental set for the pre-alpha.
-            Feature::Lead => Stability::Experimental,
+            Feature::Observe | Feature::Lead => Stability::Experimental,
             // The sandbox + remote programme (WS00-P1-01): experimental until each
             // owner item graduates its feature.
             Feature::SandboxBackends
@@ -210,7 +211,7 @@ impl Feature {
             | Feature::Escalation => Stability::Experimental,
             // Voice graduated (2026-11-25): shippable on stable, still opt-in
             // via `[voice] enabled = true` and a model pull.
-            Feature::Observe | Feature::PluginApps | Feature::Voice => Stability::Stable,
+            Feature::PluginApps | Feature::Voice => Stability::Stable,
         }
     }
 
@@ -265,6 +266,13 @@ mod tests {
         assert_eq!(Feature::Voice.stability(), Stability::Stable);
         assert!(Feature::Voice.allowed_in(Channel::Stable));
         assert!(!crate::config::Config::default().voice.enabled);
+    }
+
+    #[test]
+    fn observe_is_dev_only_until_redesigned() {
+        assert_eq!(Feature::Observe.stability(), Stability::Experimental);
+        assert!(!Feature::Observe.allowed_in(Channel::Stable));
+        assert!(Feature::Observe.allowed_in(Channel::Dev));
     }
 
     #[test]

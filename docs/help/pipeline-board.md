@@ -233,6 +233,8 @@ row. Existing rows keep their recorded handoff paths through migration.
 `set-status done` and the wake handoff refuse a different artifact or an
 empty committed handoff. `dispatch put` and `dispatch claim` refuse
 `--artifact` on a staged row; the path is always assigned for you.
+Chunk-scope refusals use a safe summary, keeping the requested repository-relative
+chunk name and conflicting dispatch row ids while omitting raw chunk metadata.
 Plain dispatch rows keep their existing behavior except
 that a `spawning` reservation needs a published session before `set-status done`
 succeeds. A handoff must be valid text no larger than 1 MiB or 8,192 lines;

@@ -1502,13 +1502,12 @@ fn is_linear_issue_key(key: &str) -> bool {
 }
 
 fn fetch_issue_error_message(issue_id: &str, error: &str, skipped: &[String]) -> String {
-    let account_hint = if error.contains("ambiguous across accounts")
-        || error.contains("AmbiguousAccount")
-    {
-        "; rerun with --account <name>"
-    } else {
-        ""
-    };
+    let account_hint =
+        if error.contains("ambiguous across accounts") || error.contains("AmbiguousAccount") {
+            "; rerun with --account <name>"
+        } else {
+            ""
+        };
     format!(
         "fetch issue {issue_id}: {error}{account_hint}{}",
         crate::cmd::issue::plugin_fetch_hint(skipped)
@@ -1665,7 +1664,15 @@ pub(super) fn rm(
     discard_sandbox: bool,
     legacy_force: bool,
 ) -> Result<()> {
-    rm_with(cfg, target, delete_branch, yes, discard_sandbox, legacy_force, true)
+    rm_with(
+        cfg,
+        target,
+        delete_branch,
+        yes,
+        discard_sandbox,
+        legacy_force,
+        true,
+    )
 }
 
 fn should_observe_remote_rows(force: bool, local_hit: bool) -> bool {
@@ -1947,10 +1954,7 @@ pub(super) fn rm_with(
         // Without a TTY there's no way to answer the prompt — refuse (non-zero)
         // rather than silently no-op on a piped/scripted invocation that forgot
         // --yes; an interactive decline is a clean abort.
-        require_rm_confirmation_tty(
-            std::io::IsTerminal::is_terminal(&std::io::stdin()),
-            &prompt,
-        )?;
+        require_rm_confirmation_tty(std::io::IsTerminal::is_terminal(&std::io::stdin()), &prompt)?;
         if !super::confirm(&prompt) {
             outln!("aborted");
             return Ok(());
@@ -2156,7 +2160,10 @@ mod rm_tests {
     #[test]
     fn rm_success_reports_provider_confirmed_absence() {
         assert_eq!(
-            rm_success_line("/wt/a", "removed; sandbox sprite-a is already gone; nothing was lost"),
+            rm_success_line(
+                "/wt/a",
+                "removed; sandbox sprite-a is already gone; nothing was lost"
+            ),
             "removed /wt/a; sandbox sprite-a is already gone; nothing was lost"
         );
         assert_eq!(rm_success_line("/wt/a", "removed"), "removed /wt/a");
@@ -2992,8 +2999,7 @@ mod folder_tests {
 
     #[test]
     fn wt_create_records_created_at() {
-        let scratch =
-            std::env::temp_dir().join(format!("tg-wt-created-at-{}", std::process::id()));
+        let scratch = std::env::temp_dir().join(format!("tg-wt-created-at-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch); // best-effort: test tmp cleanup
         std::fs::create_dir_all(&scratch).unwrap();
         let repo = temp_repo(&scratch, "repo");

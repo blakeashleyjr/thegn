@@ -304,6 +304,13 @@
       ]
     },
     {
+      "issue": "THE-229",
+      "project": "Alpha Reliability & State Compatibility",
+      "changes": [
+        "fence-merge-queue-transitions"
+      ]
+    },
+    {
       "issue": "THE-236",
       "project": "Client API & Remote Access",
       "changes": [],
@@ -321,6 +328,13 @@
       "project": "Runtime Security & Host Architecture",
       "changes": [
         "the-250c-compose-runtime-attestation"
+      ]
+    },
+    {
+      "issue": "THE-262",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "canonicalize-pipeline-roster-identities"
       ]
     },
     {

@@ -270,9 +270,7 @@ pub fn rank_main_palette_indices(q: &Query, hits: &[Hit]) -> Vec<usize> {
     let mut ranked = hits
         .iter()
         .enumerate()
-        .filter_map(|(index, hit)| {
-            match_hit(q.text(), hit).map(|score| (index, hit, score))
-        })
+        .filter_map(|(index, hit)| match_hit(q.text(), hit).map(|score| (index, hit, score)))
         .collect::<Vec<_>>();
     ranked.sort_by(|(_, left, left_score), (_, right, right_score)| {
         let left_strong_action = left.action && *left_score >= ScoreClass::WordPrefix;
@@ -419,13 +417,8 @@ mod tests {
     #[test]
     fn new_pane_ranks_action_first_and_limits_help() {
         let q = Query::new("new pane");
-        let actions = ActionProvider::new(vec![hit(
-            Source::Actions,
-            "new-pane",
-            "New pane",
-            0.0,
-        )])
-        .query(&q, Budget::new(6));
+        let actions = ActionProvider::new(vec![hit(Source::Actions, "new-pane", "New pane", 0.0)])
+            .query(&q, Budget::new(6));
         let help = HelpTopicProvider::new(
             (0..8)
                 .map(|n| hit(Source::Help, &format!("h{n}"), "New pane guide", 0.0))
@@ -483,37 +476,36 @@ mod tests {
         let q = Query::new("new pane");
         let help = HelpTopicProvider::new(vec![hit(Source::Help, "help", "New pane guide", 0.0)])
             .query(&q, Budget::new(30));
-        let action = ActionProvider::new(vec![
-            hit(Source::Actions, "new-pane", "New pane", 0.0),
-        ])
-        .query(&q, Budget::new(30));
+        let action = ActionProvider::new(vec![hit(Source::Actions, "new-pane", "New pane", 0.0)])
+            .query(&q, Budget::new(30));
         let merged = merge_hits(&q, action.into_iter().chain(help.clone()));
         assert!(!merged.iter().any(|hit| hit.source == Source::Help));
 
-        let worktree = WorktreeProvider::new(vec![
-            hit(Source::Worktrees, "tab:smart", "New pane tab", 0.0),
-        ])
+        let worktree = WorktreeProvider::new(vec![hit(
+            Source::Worktrees,
+            "tab:smart",
+            "New pane tab",
+            0.0,
+        )])
         .query(&q, Budget::new(30));
         let merged = merge_hits(&q, worktree.into_iter().chain(help));
         assert!(!merged.iter().any(|hit| hit.source == Source::Help));
 
         let fuzzy_q = Query::new("npe");
-        let weak_hits = ActionProvider::new(vec![
-            hit(Source::Actions, "weak", "New pane", 0.0),
-        ])
-        .query(&fuzzy_q, Budget::new(30))
-        .into_iter()
-        .chain(
-            WorktreeProvider::new(vec![hit(Source::Worktrees, "weak-wt", "New pane", 0.0)])
+        let weak_hits = ActionProvider::new(vec![hit(Source::Actions, "weak", "New pane", 0.0)])
+            .query(&fuzzy_q, Budget::new(30))
+            .into_iter()
+            .chain(
+                WorktreeProvider::new(vec![hit(Source::Worktrees, "weak-wt", "New pane", 0.0)])
+                    .query(&fuzzy_q, Budget::new(30)),
+            )
+            .chain(
+                HelpTopicProvider::new(vec![
+                    hit(Source::Help, "h1", "New pane guide", 0.0),
+                    hit(Source::Help, "h2", "New pane help", 0.0),
+                ])
                 .query(&fuzzy_q, Budget::new(30)),
-        )
-        .chain(
-            HelpTopicProvider::new(vec![
-                hit(Source::Help, "h1", "New pane guide", 0.0),
-                hit(Source::Help, "h2", "New pane help", 0.0),
-            ])
-                .query(&fuzzy_q, Budget::new(30)),
-        );
+            );
         assert_eq!(
             merge_hits(&fuzzy_q, weak_hits)
                 .iter()
@@ -526,8 +518,10 @@ mod tests {
     #[test]
     fn help_prefix_is_checked_before_empty_query_shortcut() {
         for q in [Query::new("?"), Query::new("?split")] {
-            assert!(rank_action_indices(&q, &[hit(Source::Actions, "split", "Split pane", 0.0)])
-                .is_empty());
+            assert!(
+                rank_action_indices(&q, &[hit(Source::Actions, "split", "Split pane", 0.0)])
+                    .is_empty()
+            );
         }
     }
 
@@ -664,7 +658,10 @@ mod tests {
             expected_keys
         );
         for (source, cap) in sources.into_iter().zip(caps) {
-            assert_eq!(merged.iter().filter(|hit| hit.source == source).count(), cap);
+            assert_eq!(
+                merged.iter().filter(|hit| hit.source == source).count(),
+                cap
+            );
         }
     }
 

@@ -76,7 +76,11 @@ fn wt_create_existing_branch() {
     )
     .expect_err("an existing branch must not be reused");
     assert!(!error.branch_created);
-    assert!(error.message.contains("already exists"), "{}", error.message);
+    assert!(
+        error.message.contains("already exists"),
+        "{}",
+        error.message
+    );
     assert!(!error.lock_unavailable);
     assert!(!error.branch_probe_failed);
     assert!(!error.destination_preexisted);
@@ -167,7 +171,13 @@ fn wt_prune_merged_only() {
     let unmerged_path_str = unmerged_path.to_string_lossy().into_owned();
     git(
         &repo,
-        &["worktree", "add", "-q", unmerged_path_str.as_str(), "unmerged"],
+        &[
+            "worktree",
+            "add",
+            "-q",
+            unmerged_path_str.as_str(),
+            "unmerged",
+        ],
     );
     let detached_path = tmp.path().join("detached checkout");
     let detached_path_str = detached_path.to_string_lossy().into_owned();
@@ -183,8 +193,8 @@ fn wt_prune_merged_only() {
         ],
     );
 
-    let merged_identity = worktree::inspect_registered(&repo, &merged_path)
-        .expect("inspect merged checkout");
+    let merged_identity =
+        worktree::inspect_registered(&repo, &merged_path).expect("inspect merged checkout");
     let merged_branch = merged_identity
         .branch()
         .map(|branch| String::from_utf8_lossy(branch.raw()).into_owned());
@@ -206,7 +216,9 @@ fn wt_prune_merged_only() {
             .args([
                 "merge-base",
                 "--is-ancestor",
-                merged_branch.as_deref().expect("merged checkout is attached"),
+                merged_branch
+                    .as_deref()
+                    .expect("merged checkout is attached"),
                 "main",
             ])
             .status()
@@ -224,12 +236,14 @@ fn wt_prune_merged_only() {
     };
     assert_eq!(
         thegn_core::wt_prune::decide(&facts),
-        PruneDecision::Remove { delete_branch: true }
+        PruneDecision::Remove {
+            delete_branch: true
+        }
     );
     assert!(!facts.tip_equals_target);
     assert!(merged_path.is_dir());
-    let unmerged_identity = worktree::inspect_registered(&repo, &unmerged_path)
-        .expect("inspect unmerged checkout");
+    let unmerged_identity =
+        worktree::inspect_registered(&repo, &unmerged_path).expect("inspect unmerged checkout");
     let unmerged_branch = unmerged_identity
         .branch()
         .map(|branch| String::from_utf8_lossy(branch.raw()).into_owned());
@@ -283,7 +297,10 @@ fn worktree_lifecycle_accepts_a_submodule_repository() {
     git(&superproject, &["add", "-A"]);
     git(&superproject, &["commit", "-q", "-m", "add submodule"]);
     let module = superproject.join("module");
-    assert!(module.join(".git").is_file(), "submodule uses a gitdir file");
+    assert!(
+        module.join(".git").is_file(),
+        "submodule uses a gitdir file"
+    );
     let module_common = thegn_core::util::git_common_dir(&module)
         .canonicalize()
         .expect("canonicalize submodule common directory");

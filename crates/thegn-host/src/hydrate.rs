@@ -1550,7 +1550,9 @@ pub(crate) fn db_worktree_list_with_snapshot(
     // Sidebar display may use cached observations, but only scoped glyph scans
     // below are allowed to perform fresh branch reads during model hydration.
     let cached_branches: std::collections::HashMap<String, String> = {
-        let cache = glyph_cache().lock().unwrap_or_else(|error| error.into_inner());
+        let cache = glyph_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         rows.iter()
             .filter_map(|row| {
                 cache
@@ -2081,12 +2083,12 @@ fn collect_sidebar_status(
     // Session membership is not sidebar visibility: collapsed workspaces keep
     // their groups in the session. The active row, recent activity, and live
     // pane/agent signals below are the admission signals for fresh Git work.
-    let visible_paths: std::collections::HashSet<String> = active_path
+    let visible_paths: std::collections::HashSet<String> = active_path.iter().cloned().collect();
+    let live_paths: std::collections::HashSet<String> = live_agents
         .iter()
+        .chain(live_panes.iter())
         .cloned()
         .collect();
-    let live_paths: std::collections::HashSet<String> =
-        live_agents.iter().chain(live_panes.iter()).cloned().collect();
     let mut seen = std::collections::HashSet::new();
     let candidates: Vec<String> = db_worktrees
         .iter()
@@ -3667,9 +3669,7 @@ fn build_panel_with_loc(
         // Raw `Result`s (branch/ahead/merge) merged post-scope: `panel_header_cache`.
         let h_branch = s.spawn(|| {
             let _cpu = crate::perf::measure(crate::perf::Subsys::HydrateChild);
-            crate::git_handle::get()
-                .current_branch(loc)
-                .map_err(|_| ())
+            crate::git_handle::get().current_branch(loc).map_err(|_| ())
         });
         // diff + the semantic entity summary share the diff result and need only
         // `loc`, so they ride one thread (entity parsing is CPU, kept off the rest).
@@ -4382,6 +4382,14 @@ fn local_repo_presence(cwd: &std::path::Path) -> bool {
         return *found;
     }
 
+    let found = local_repo_presence_from(cwd, None);
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(cwd.to_path_buf(), (Instant::now(), found));
+    }
+    found
+}
+
+fn local_repo_presence_from(cwd: &std::path::Path, boundary: Option<&std::path::Path>) -> bool {
     let mut found = false;
     let mut path = cwd;
     loop {
@@ -4397,6 +4405,9 @@ fn local_repo_presence(cwd: &std::path::Path) -> bool {
                 break;
             }
         }
+        if boundary == Some(path) {
+            break;
+        }
         let Some(parent) = path.parent() else {
             break;
         };
@@ -4404,9 +4415,6 @@ fn local_repo_presence(cwd: &std::path::Path) -> bool {
             break;
         }
         path = parent;
-    }
-    if let Ok(mut cache) = cache.lock() {
-        cache.insert(cwd.to_path_buf(), (Instant::now(), found));
     }
     found
 }
@@ -6140,8 +6148,7 @@ pub(crate) fn spawn_my_work_refresh(
         } else {
             cfg.repo_issues(Some(&repo_root))
         };
-        let explicit_issue_selection =
-            !all && cfg.repo_has_explicit_issue_selection(&repo_root);
+        let explicit_issue_selection = !all && cfg.repo_has_explicit_issue_selection(&repo_root);
         let explicit_scope_accounts = if all {
             std::collections::HashSet::new()
         } else {
@@ -6435,7 +6442,10 @@ fn inferred_issue_refs(
         &loc.origin_url().unwrap_or_default(),
     );
     let mut refs = std::collections::HashSet::new();
-    for row in rows.iter().filter(|row| row.kind == thegn_core::work::WorkKind::Issue) {
+    for row in rows
+        .iter()
+        .filter(|row| row.kind == thegn_core::work::WorkKind::Issue)
+    {
         let Some(issue_id) = row.issue_id.as_deref() else {
             continue;
         };
@@ -6444,15 +6454,13 @@ fn inferred_issue_refs(
         };
         let explicitly_scoped = explicit_scope_accounts.contains(account);
         let linked = issue_ids.contains(issue_id);
-        let branch_match = branches.lines().any(|branch| {
-            branch_names_issue(branch, &row.number)
-        });
+        let branch_match = branches
+            .lines()
+            .any(|branch| branch_names_issue(branch, &row.number));
         let integration_match = origin.as_ref().is_some_and(|origin| {
             row.integration_urls.iter().any(|url| {
                 thegn_core::forge::model::repo_identity_from_pr_url(url)
-                    .or_else(|| {
-                        thegn_core::forge::model::repo_identity_from_remote_url(url)
-                    })
+                    .or_else(|| thegn_core::forge::model::repo_identity_from_remote_url(url))
                     .is_some_and(|identity| identity.matches(origin))
             })
         });

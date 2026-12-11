@@ -323,7 +323,7 @@ the write request and applied by the issue handler.
 #### Scenario: Account-qualified generic writes
 
 - **WHEN** `thegn api call issues.comment --params
-  '{"id":"linear:THE-1","account":"a","repo":"/repo-a","body":"x"}'`
+'{"id":"linear:THE-1","account":"a","repo":"/repo-a","body":"x"}'`
   is dispatched
 - **THEN** the request applies both account `a` and repo `/repo-a` to the
   write handler and posts comment `x`
@@ -460,16 +460,24 @@ row it left `failed`.
 
 `thegn dispatch set-status <id> done` SHALL verify the row's artifact through
 the run-completion contract (exists under the worktree, tracked by git) before
-writing `done`, SHALL print the refusal reasons verbatim on failure, SHALL
-report an uncommitted-worktree state without blocking on it, and SHALL leave
+writing `done`, SHALL show a concise public summary selected from typed
+completion evidence on refusal, SHALL report an uncommitted-worktree state
+without blocking on it, and SHALL leave
 `failed`/`abandoned`/`merged` and artifact-less rows ungated. Every other
 status SHALL behave exactly as before.
+
+The public `set-status done` summary SHALL omit raw artifact paths and internal
+diagnostics. `dispatch verify` remains the detailed inspection command and
+continues to report its sanitized artifact path, evidence flags, and refusal
+reasons. An unpublished stage reservation SHALL direct the caller to wait for
+session publication; an uncommitted artifact SHALL direct the caller to commit
+it; a missing trusted attestation SHALL name that requirement.
 
 #### Scenario: An uncommitted artifact refuses done
 
 - **WHEN** a roster row's artifact is written but not committed
-- **THEN** `set-status done` exits non-zero and names the artifact with the
-  reason to commit it
+- **THEN** `set-status done` exits non-zero with a safe summary directing the
+  caller to commit the artifact, without exposing its path
 
 #### Scenario: A no-artifact row is set done as before
 

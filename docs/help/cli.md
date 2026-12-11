@@ -462,6 +462,9 @@ a dispatch roster row visible to `dispatch list`, `dispatch wait` and
 `--vars` bindings render `{key}` placeholders in the file. These options cannot
 be combined with `--prompt`, `--issue` or `--resume-work`, and `--vars` requires
 `--brief-file`.
+If a staged open cannot complete, the CLI names its dispatch row and directs
+you to inspect the row status and daemon configuration; detailed daemon errors
+remain redacted.
 
 For `session snapshot`, `session attach`, and `session wait`, provide exactly
 one target: positional `SESSION` or `--session SESSION`. `snapshot` emits the current raw
@@ -955,6 +958,12 @@ a finished row's artifact (exists under the worktree, tracked by git — exit
 refuses a row whose artifact is missing or untracked unless you pass
 `--force --why '<reason>'`; that reason is stored on the row and shown by
 `dispatch list` and `dispatch status`. An untracked artifact is not a handoff.
+The `set-status done` refusal uses a concise summary selected from the typed
+completion evidence and does not print raw artifact paths or internal error
+details. It directs an unpublished reservation to wait for session publication,
+an uncommitted artifact to be committed, and a missing trusted attestation to
+the required gate. Use `dispatch verify <id>` for the detailed, sanitized
+artifact path, evidence flags, and verification reasons.
 See [[daemon-and-sessions]] for the
 dispatch door (`session open --stage --issue`) that creates these rows.
 

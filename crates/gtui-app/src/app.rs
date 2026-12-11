@@ -229,7 +229,10 @@ mod tests {
         // change hook was enabled. Its signal can be lost, but the first show
         // still drains buffered results and clears the coalesced pending bit.
         app.set_visible(true);
-        assert!(app.tick(), "first show must drain the buffered panel result");
+        assert!(
+            app.tick(),
+            "first show must drain the buffered panel result"
+        );
         assert!(app.panel_generation(1) > 0);
     }
 

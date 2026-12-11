@@ -1253,11 +1253,7 @@ fn sandbox_pull_guard(
     };
     let pre = crate::provider_git::pull_before_destroy(cfg, worktree);
     let gone = matches!(&pre, Ok(crate::provider_git::BeforeDestroy::Gone));
-    let notes = crate::provider_git::destroy_guard(
-        pre,
-        &sandbox,
-        accept_loss,
-    )?;
+    let notes = crate::provider_git::destroy_guard(pre, &sandbox, accept_loss)?;
     let notes = notes
         .into_iter()
         .map(|note| {
@@ -1383,9 +1379,7 @@ fn teardown_runtime(
         &env.name,
         &path,
         sync_succeeded && !sandbox_gone && refused.is_none(),
-        &mut || {
-            crate::agent_teardown::destroy_provider_sandbox_with(cfg, &path, &env.name)
-        },
+        &mut || crate::agent_teardown::destroy_provider_sandbox_with(cfg, &path, &env.name),
     ));
     if refused.is_some() {
         return Err(failures.join("; "));
@@ -1508,7 +1502,10 @@ mod remote_session_reaper_tests {
         assert!(arguments.contains("/srv/work/feature"), "{arguments}");
         assert!(arguments.contains("(dtach|mosh-server)"), "{arguments}");
         assert!(arguments.contains("kill -TERM \"$pid\""), "{arguments}");
-        assert!(arguments.contains(".cache/thegn/dtach/*) rel="), "{arguments}");
+        assert!(
+            arguments.contains(".cache/thegn/dtach/*) rel="),
+            "{arguments}"
+        );
         assert!(arguments.contains("*/*|.|.."), "{arguments}");
     }
 

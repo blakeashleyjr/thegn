@@ -443,7 +443,11 @@ fn linear_issue_to_domain(li: LinearIssue) -> Result<Issue, IssueError> {
             .nodes
             .into_iter()
             .filter_map(|attachment| {
-                let url = attachment.url.split(['?', '#']).next()?.trim_end_matches('/');
+                let url = attachment
+                    .url
+                    .split(['?', '#'])
+                    .next()?
+                    .trim_end_matches('/');
                 (!url.is_empty()).then(|| url.to_string())
             })
             .collect(),
@@ -922,12 +926,12 @@ where
         let page_info = data.issues.page_info;
         let mut linear_issues = data.issues.nodes;
         for issue in &mut linear_issues {
-            let first_relations = issue.inverse_relations.take().ok_or_else(|| {
-                IssueError::Parse("Linear issue omitted inverseRelations".into())
-            })?;
-            issue.inverse_relations = Some(
-                collect_relation_pages(op, &issue.identifier, first_relations).await?,
-            );
+            let first_relations = issue
+                .inverse_relations
+                .take()
+                .ok_or_else(|| IssueError::Parse("Linear issue omitted inverseRelations".into()))?;
+            issue.inverse_relations =
+                Some(collect_relation_pages(op, &issue.identifier, first_relations).await?);
         }
         let nodes = linear_issues
             .into_iter()
@@ -1032,12 +1036,12 @@ impl IssueBackend for LinearBackend {
             let query = build_get_query(identifier);
             let data: LinearIssueWithComments = Self::gql(&mut op, &query, Vars {}).await?;
             let mut li = data.issue;
-            let first_relation_page = li.issue.inverse_relations.take().ok_or_else(|| {
-                IssueError::Parse("Linear issue omitted inverseRelations".into())
-            })?;
-            li.issue.inverse_relations = Some(
-                collect_relation_pages(&mut op, identifier, first_relation_page).await?,
-            );
+            let first_relation_page =
+                li.issue.inverse_relations.take().ok_or_else(|| {
+                    IssueError::Parse("Linear issue omitted inverseRelations".into())
+                })?;
+            li.issue.inverse_relations =
+                Some(collect_relation_pages(&mut op, identifier, first_relation_page).await?);
             let first_label_info = li
                 .issue
                 .labels

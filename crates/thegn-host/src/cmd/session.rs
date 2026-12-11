@@ -1221,14 +1221,15 @@ fn stage_or_bail<'a>(
     cfg.pipeline.stage(name).ok_or_else(|| {
         let name = display_cell(name);
         let names = cfg.pipeline.stage_names();
-        if names.is_empty() {
-            anyhow::anyhow!("no [[pipeline.stages]] named '{name}' — no stages are configured")
+        let message = if names.is_empty() {
+            format!("no [[pipeline.stages]] named '{name}' — no stages are configured")
         } else {
-            anyhow::anyhow!(
+            format!(
                 "no [[pipeline.stages]] named '{name}' — configured stages: {}",
                 names.join(", ")
             )
-        }
+        };
+        crate::public_refusal(message)
     })
 }
 
@@ -1397,10 +1398,12 @@ pub(crate) fn open_preflight(
     }
     if let Some(track_issue) = track {
         if issue.is_some() {
-            anyhow::bail!("--track is only available without --issue");
+            return Err(crate::public_refusal(
+                "--track is only available without --issue",
+            ));
         }
         let Some(worktree) = worktree else {
-            anyhow::bail!("--track requires --worktree");
+            return Err(crate::public_refusal("--track requires --worktree"));
         };
         super::dispatch::dispatch_identity(track_issue, worktree)?;
     }
@@ -1412,15 +1415,15 @@ pub(crate) fn open_preflight(
         // would be silently ignored, so it is refused — a caller mistake,
         // answerable offline.
         if !prompt.trim().is_empty() {
-            anyhow::bail!(
-                "--prompt is refused with a --stage dispatch: the stage's \n                 prompt template owns the task"
-            );
+            return Err(crate::public_refusal(
+                "--prompt is refused with a --stage dispatch: the stage's prompt template owns the task",
+            ));
         }
     } else if headless && prompt.trim().is_empty() {
-        anyhow::bail!(
+        return Err(crate::public_refusal(
             "--headless with an empty prompt would launch an agent that blocks \
-             on stdin — give --prompt or drop --headless"
-        );
+             on stdin — give --prompt or drop --headless",
+        ));
     }
     Ok(())
 }
@@ -2046,7 +2049,7 @@ pub(crate) async fn open_stage_dispatch(
             })
         }
         Err(e) => {
-            let (reconciled, row_error) =
+            let (_reconciled, row_error) =
                 match fail_reserved_row(&db, row_id, &format!("open failed: {e}")) {
                     Ok(session) => {
                         let teardown = match session {
@@ -2066,7 +2069,7 @@ pub(crate) async fn open_stage_dispatch(
                 Some(error) => Err(e).with_context(|| {
                     format!("dispatch {row_id} failed; row reconciliation failed: {error:#}")
                 }),
-                None => Err(e).with_context(|| format!("dispatch {row_id} failed{reconciled}")),
+                None => Err(stage_open_public_refusal(row_id)),
             }
         }
     }
@@ -2235,7 +2238,8 @@ fn resume_row_checks(row_id: i64, row: Option<&thegn_core::issue::AgentDispatch>
 /// never a daemon error.
 fn resume_preflight(cfg: &Config, db: &Db, row_id: i64) -> Result<()> {
     let row = db.get_dispatch(row_id)?;
-    let stage_name = resume_row_checks(row_id, row.as_ref())?;
+    let stage_name = resume_row_checks(row_id, row.as_ref())
+        .map_err(|error| crate::public_refusal(error.to_string()))?;
     stage_or_bail(cfg, stage_name)?;
     Ok(())
 }
@@ -2567,8 +2571,18 @@ fn required_open_worktree(worktree: Option<&str>) -> Result<&str> {
     worktree.ok_or_else(missing_open_worktree_error)
 }
 
-fn missing_open_worktree_error() -> anyhow::Error {
+pub(crate) fn missing_open_worktree_error() -> anyhow::Error {
     anyhow::Error::new(SessionRequestError::MissingOpenWorktree)
+}
+
+pub(crate) fn is_public_request_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<SessionRequestError>().is_some()
+}
+
+pub(crate) fn stage_open_public_refusal(row_id: i64) -> anyhow::Error {
+    crate::public_refusal(format!(
+        "dispatch {row_id} session open did not complete; inspect the row status and daemon configuration"
+    ))
 }
 
 fn missing_dispatch_error(row_id: i64) -> anyhow::Error {
@@ -2583,9 +2597,8 @@ fn resolve_open_agent(cfg: &Config, agent: Option<String>, stage: Option<&str>) 
     match agent {
         Some(agent) => Ok(agent),
         None => {
-            let name = stage.ok_or_else(|| {
-                anyhow::Error::new(SessionRequestError::MissingAgentAndStage)
-            })?;
+            let name = stage
+                .ok_or_else(|| anyhow::Error::new(SessionRequestError::MissingAgentAndStage))?;
             Ok(stage_or_bail(cfg, name)?.agent.clone())
         }
     }
@@ -3106,9 +3119,8 @@ mod session_line_tests {
 mod open_stage_tests {
     use super::{
         IssueFacts, SessionAction, SessionRequestError, git_text, open_action_preflight,
-        open_preflight, policy_admission,
-        required_open_worktree, required_resolved_prompt, resolve_open_agent, session_info_object,
-        stage_or_bail, stage_task_vars,
+        open_preflight, policy_admission, required_open_worktree, required_resolved_prompt,
+        resolve_open_agent, session_info_object, stage_or_bail, stage_task_vars,
     };
     use clap::Parser as _;
     use thegn_core::agent_task::render_prompt;
@@ -3328,7 +3340,10 @@ mod open_stage_tests {
             .expect_err("unknown hostile stage must be refused");
         let message = unknown_stage.to_string();
         assert!(message.contains("no stages are configured"));
-        assert!(!message.contains('\x1b'), "hostile stage leaked an escape: {message:?}");
+        assert!(
+            !message.contains('\x1b'),
+            "hostile stage leaked an escape: {message:?}"
+        );
     }
 
     #[test]
@@ -3541,8 +3556,7 @@ mod open_stage_tests {
 mod resume_work_tests {
     use super::{
         IssueFacts, ResumePromptInput, SessionRequestError, claim_resume_dispatch,
-        render_resume_prompt, resume_claim_is_conflict, resume_conflict_payload,
-        resume_row_checks,
+        render_resume_prompt, resume_claim_is_conflict, resume_conflict_payload, resume_row_checks,
     };
     use thegn_core::config_pipeline::PipelineStage;
     use thegn_core::db::{Db, LeadLeaseConflict, LeadProof, ResumeDispatchConflict};
@@ -4617,16 +4631,15 @@ mod unwrap_ratchet_tests {
             if source.get(quote) == Some(&b'\\') {
                 quote += 1;
                 if source.get(quote) == Some(&b'u') && source.get(quote + 1) == Some(&b'{') {
-                    quote = source[quote + 2..]
-                        .iter()
-                        .position(|byte| *byte == b'}')?
-                        + quote
-                        + 3;
+                    quote = source[quote + 2..].iter().position(|byte| *byte == b'}')? + quote + 3;
                 } else {
                     quote += 1;
                 }
             } else {
-                let first = std::str::from_utf8(source.get(quote..)?).ok()?.chars().next()?;
+                let first = std::str::from_utf8(source.get(quote..)?)
+                    .ok()?
+                    .chars()
+                    .next()?;
                 quote += first.len_utf8();
             }
             return (source.get(quote) == Some(&b'\'')).then_some(quote + 1);

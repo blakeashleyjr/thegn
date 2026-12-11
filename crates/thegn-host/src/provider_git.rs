@@ -1475,7 +1475,9 @@ pub(crate) fn destroy_guard(
         } => match sandbox_dirty {
             Some(0) => Ok(vec![GuardNote {
                 warn: false,
-                text: format!("sandbox {sandbox}: no pull (read-only git policy); sandbox is clean"),
+                text: format!(
+                    "sandbox {sandbox}: no pull (read-only git policy); sandbox is clean"
+                ),
             }]),
             Some(n) if !accept_loss => Err(format!(
                 "sandbox {sandbox} has {n} uncommitted or untracked path(s) under the read-only git policy; nothing was destroyed. Use this command's explicit sandbox-loss override to continue"
@@ -1485,11 +1487,15 @@ pub(crate) fn destroy_guard(
             )),
             Some(n) => Ok(vec![GuardNote {
                 warn: true,
-                text: format!("sandbox {sandbox}: {n} uncommitted or untracked path(s) are lost with it"),
+                text: format!(
+                    "sandbox {sandbox}: {n} uncommitted or untracked path(s) are lost with it"
+                ),
             }]),
             None => Ok(vec![GuardNote {
                 warn: true,
-                text: format!("sandbox {sandbox}: cleanliness is unknown; uncommitted changes may be lost with it"),
+                text: format!(
+                    "sandbox {sandbox}: cleanliness is unknown; uncommitted changes may be lost with it"
+                ),
             }]),
         },
         BeforeDestroy::Pulled {
@@ -2913,7 +2919,11 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(notes.iter().any(|note| note.warn && note.text.contains("lost")));
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.warn && note.text.contains("lost"))
+        );
     }
 
     #[test]
@@ -2922,7 +2932,11 @@ mod tests {
         let notes = destroy_guard(Ok(BeforeDestroy::Gone), "sandbox-gone", false).unwrap();
         assert_eq!(notes.len(), 1);
         assert!(notes[0].text.contains("already gone"), "{}", notes[0].text);
-        assert!(notes[0].text.contains("nothing was lost"), "{}", notes[0].text);
+        assert!(
+            notes[0].text.contains("nothing was lost"),
+            "{}",
+            notes[0].text
+        );
     }
 
     #[test]

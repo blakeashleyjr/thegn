@@ -1122,9 +1122,33 @@ fn is_terminal_hangup(error: &anyhow::Error) -> bool {
     })
 }
 
+/// A command refusal whose text is deliberately safe to show to the user.
+/// Callers must pass only fixed wording and validated identifiers, never
+/// implementation diagnostics or arbitrary error chains.
+#[derive(Debug)]
+pub(crate) struct PublicRefusal(String);
+
+impl std::fmt::Display for PublicRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PublicRefusal {}
+
+pub(crate) fn public_refusal(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(PublicRefusal(message.into()))
+}
+
 /// Keep implementation details from an error chain out of the terminal while
 /// preserving only refusals identified by fixed contexts or typed causes.
 fn user_error_message(error: &anyhow::Error) -> String {
+    if let Some(refusal) = error.downcast_ref::<PublicRefusal>() {
+        return refusal.to_string();
+    }
+    if crate::cmd::session::is_public_request_error(error) {
+        return error.to_string();
+    }
     let chain = error.chain().map(ToString::to_string).collect::<Vec<_>>();
     if chain
         .iter()
@@ -1257,6 +1281,38 @@ mod user_error_tests {
     fn dynamic_error_detail_cannot_select_a_special_refusal_message() {
         let error = anyhow::anyhow!(
             "remote diagnostic mentions unknown configured agent and /private/worktree"
+        );
+        let message = user_error_message(&error);
+        assert!(message.contains("Check the command options"));
+        assert!(!message.contains("unknown configured agent"));
+        assert!(!message.contains("/private/worktree"));
+    }
+
+    #[test]
+    fn typed_public_refusal_is_displayed_verbatim() {
+        let error = super::public_refusal("the refusal names a validated row 42");
+        let message = user_error_message(&error);
+        assert_eq!(message, "the refusal names a validated row 42");
+    }
+
+    #[test]
+    fn missing_open_worktree_keeps_its_typed_safe_cli_wording() {
+        let error = crate::cmd::session::missing_open_worktree_error();
+        assert_eq!(
+            user_error_message(&error),
+            "session open requires --worktree"
+        );
+    }
+
+    #[test]
+    fn unrelated_open_error_cannot_select_the_unknown_agent_public_refusal() {
+        let actual_refusal = crate::cmd::session::stage_open_public_refusal(42);
+        assert_eq!(
+            user_error_message(&actual_refusal),
+            "dispatch 42 session open did not complete; inspect the row status and daemon configuration"
+        );
+        let error = anyhow::anyhow!(
+            "filesystem failure for /private/worktree mentioning unknown configured agent"
         );
         let message = user_error_message(&error);
         assert!(message.contains("Check the command options"));
@@ -1590,6 +1646,7 @@ fn experimental_command(command: &Command) -> Option<(&'static str, thegn_core::
     use thegn_core::channel::Feature;
     Some(match command {
         Command::Host { .. } => ("host", Feature::Providers),
+        Command::Lead { .. } => ("lead", Feature::Lead),
         Command::Placement { .. } => ("placement", Feature::Placement),
         // Plain `serve`, `attach`, `pair` and `session` (client/server over the
         // TCP/unix control API) are stable. Only the separate direct-iroh
@@ -1654,7 +1711,10 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
     if let Some((verb, feat)) = experimental_command(&command)
         && !feat.allowed_in(channel)
     {
-        anyhow::bail!("{}", stable_refusal_message(verb, feat.id()));
+        return Err(crate::public_refusal(stable_refusal_message(
+            verb,
+            feat.id(),
+        )));
     }
     // Tidy owns its own no-init DB admission: preview must not enter configured
     // startup (which opens and prunes the writable state store) before choosing

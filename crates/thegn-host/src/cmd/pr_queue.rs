@@ -83,7 +83,9 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
         ) {
             thegn_core::msg::warn(&format!("{}: {refusal}", root.display()));
             if !cfg.pr_queue.enabled {
-                anyhow::bail!("PR queue disabled — set [pr_queue] enabled = true");
+                return Err(crate::public_refusal(
+                    "PR queue disabled — set [pr_queue] enabled = true",
+                ));
             }
         } else {
             anyhow::bail!("{}: {refusal}", root.display());
@@ -93,10 +95,10 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
         .map(|root| cfg.repo_pr_queue(root).enabled)
         .unwrap_or(cfg.pr_queue.enabled)
     {
-        anyhow::bail!(
+        return Err(crate::public_refusal(
             "PR queue is disabled — set [pr_queue] enabled = true (or \
-             [workspace.<slug>.pr_queue] enabled = true for just this repo)"
-        );
+             [workspace.<slug>.pr_queue] enabled = true for just this repo)",
+        ));
     }
     match action {
         Action::List { json } => list(json),

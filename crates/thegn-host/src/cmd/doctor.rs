@@ -5908,13 +5908,21 @@ fn core_deps_report() {
 /// Presence-only inventory of external tools whose absence can otherwise
 /// surface later as a failed sandbox, remote connection, or Nix operation.
 fn local_tool_lines_with(mut find: impl FnMut(&str) -> Option<String>) -> Vec<String> {
-    ["podman", "docker", "bwrap", "systemd-run", "ssh", "nix", "git"]
-        .into_iter()
-        .map(|name| match find(name) {
-            Some(path) => format!("  {name:<13} present — {}", escape_path_display(&path)),
-            None => format!("  {name:<13} MISSING — install `{name}` to use this feature"),
-        })
-        .collect()
+    [
+        "podman",
+        "docker",
+        "bwrap",
+        "systemd-run",
+        "ssh",
+        "nix",
+        "git",
+    ]
+    .into_iter()
+    .map(|name| match find(name) {
+        Some(path) => format!("  {name:<13} present — {}", escape_path_display(&path)),
+        None => format!("  {name:<13} MISSING — install `{name}` to use this feature"),
+    })
+    .collect()
 }
 
 /// The core-dependency surface for `--json`: Git and gh details plus local
@@ -5927,19 +5935,27 @@ fn core_deps_json() -> serde_json::Value {
         .as_ref()
         .and_then(|_| cmd_first_line("git", &["--version"]));
     let gh_auth = gh_path.as_ref().map(|_| gh_authenticated());
-    let local_tools = ["podman", "docker", "bwrap", "systemd-run", "ssh", "nix", "git"]
-        .into_iter()
-        .map(|name| {
-            let path = thegn_core::util::which_path(name);
-            (
-                name.to_string(),
-                serde_json::json!({
-                    "present": path.is_some(),
-                    "path": path,
-                }),
-            )
-        })
-        .collect::<serde_json::Map<_, _>>();
+    let local_tools = [
+        "podman",
+        "docker",
+        "bwrap",
+        "systemd-run",
+        "ssh",
+        "nix",
+        "git",
+    ]
+    .into_iter()
+    .map(|name| {
+        let path = thegn_core::util::which_path(name);
+        (
+            name.to_string(),
+            serde_json::json!({
+                "present": path.is_some(),
+                "path": path,
+            }),
+        )
+    })
+    .collect::<serde_json::Map<_, _>>();
     serde_json::json!({
         "git": {
             "present": git_path.is_some(),
@@ -6779,7 +6795,10 @@ fn active_escape_hatches(cfg: &Config) -> Vec<String> {
         active.push("sandbox disabled ([sandbox] enabled = false)".to_string());
     }
     if sandbox.backend == SandboxBackend::None
-        || sandbox.backend_chain.iter().any(|backend| backend == "none" || backend == "host")
+        || sandbox
+            .backend_chain
+            .iter()
+            .any(|backend| backend == "none" || backend == "host")
     {
         active.push("host backend selected (backend/backend_chain)".to_string());
     }
@@ -6790,7 +6809,10 @@ fn active_escape_hatches(cfg: &Config) -> Vec<String> {
         active.push("open sandbox profile".to_string());
     }
     if !sandbox.mounts.is_empty() {
-        active.push(format!("additional sandbox mounts ({})", sandbox.mounts.len()));
+        active.push(format!(
+            "additional sandbox mounts ({})",
+            sandbox.mounts.len()
+        ));
     }
     if !sandbox.env_passthrough.is_empty() {
         active.push(format!(
@@ -6808,7 +6830,9 @@ fn active_escape_hatches(cfg: &Config) -> Vec<String> {
         }
         if overlay.backend == Some(SandboxBackend::None)
             || overlay.backend_chain.as_ref().is_some_and(|chain| {
-                chain.iter().any(|backend| backend == "none" || backend == "host")
+                chain
+                    .iter()
+                    .any(|backend| backend == "none" || backend == "host")
             })
         {
             active.push(format!("{prefix} selects host execution"));
@@ -6819,7 +6843,11 @@ fn active_escape_hatches(cfg: &Config) -> Vec<String> {
         if overlay.profile == Some(SandboxProfile::Open) {
             active.push(format!("{prefix} selects the open profile"));
         }
-        if overlay.mounts.as_ref().is_some_and(|mounts| !mounts.is_empty()) {
+        if overlay
+            .mounts
+            .as_ref()
+            .is_some_and(|mounts| !mounts.is_empty())
+        {
             active.push(format!("{prefix} adds sandbox mounts"));
         }
         if overlay
@@ -7337,6 +7365,7 @@ fn floor_report(cfg: &Config) {
         FloorDecision, containment_summary, decide, floor_in_force, miss_policy_in_force,
     };
     let floor = floor_in_force(&cfg.sandbox, false);
+    let macos = cfg!(target_os = "macos");
     let source = if cfg.sandbox.isolation_floor.is_some() {
         "configured"
     } else {
@@ -7381,16 +7410,10 @@ fn floor_report(cfg: &Config) {
                 )
             }
             FloorDecision::Degrade(m) => {
-                outln!(
-                    "                MISSED (would degrade + warn): {}",
-                    m.message()
-                )
+                outln!("{}", floor_miss_line(&m, false, macos))
             }
             FloorDecision::Fail(m) => {
-                outln!(
-                    "                MISSED (would refuse to launch): {}",
-                    m.refusal()
-                )
+                outln!("{}", floor_miss_line(&m, true, macos))
             }
         }
     }
@@ -7403,6 +7426,26 @@ fn floor_report(cfg: &Config) {
     );
     for line in crate::sandbox_admission::route_lines() {
         outln!("{line}");
+    }
+}
+
+/// Render the doctor row for a floor miss using the platform of this doctor
+/// process, which may differ from the class reported for a remote launch.
+fn floor_miss_line(
+    miss: &thegn_core::sandbox_floor::FloorMiss,
+    refusal: bool,
+    macos: bool,
+) -> String {
+    if refusal {
+        format!(
+            "                MISSED (would refuse to launch): {}",
+            miss.refusal_for(macos)
+        )
+    } else {
+        format!(
+            "                MISSED (would degrade + warn): {}",
+            miss.message_for(macos)
+        )
     }
 }
 
@@ -7496,7 +7539,13 @@ fn systemd_probe_remedy(evidence: Option<&str>) -> Option<String> {
 fn sanitize_terminal_detail(detail: &str, max_chars: usize) -> String {
     detail
         .chars()
-        .map(|ch| if ch.is_control() || ch.is_whitespace() { ' ' } else { ch })
+        .map(|ch| {
+            if ch.is_control() || ch.is_whitespace() {
+                ' '
+            } else {
+                ch
+            }
+        })
         .filter(|ch| *ch != '\u{1b}')
         .take(max_chars)
         .collect::<String>()
@@ -7717,7 +7766,9 @@ fn memory_cap_summary(
     }
     if let Some(memory) = total {
         if macos {
-            parts.push(format!("{memory} total not enforceable without a cgroup-backed host"));
+            parts.push(format!(
+                "{memory} total not enforceable without a cgroup-backed host"
+            ));
         } else {
             parts.push(format!("{memory} total (high-water)"));
         }
@@ -8174,9 +8225,7 @@ mod tests {
             &[],
         );
         assert!(
-            lines
-                .join("\n")
-                .contains("refusing to start this ssh pane"),
+            lines.join("\n").contains("refusing to start this ssh pane"),
             "{lines:?}"
         );
     }
@@ -8233,9 +8282,7 @@ mod tests {
         assert!(text.contains("dtach       absent"), "{text}");
         assert!(text.contains("refusing to start this ssh pane"), "{text}");
         assert!(
-            text.contains(
-                "install dtach, or install the local mosh client and remote mosh-server"
-            ),
+            text.contains("install dtach, or install the local mosh client and remote mosh-server"),
             "{text}"
         );
 
@@ -9583,9 +9630,7 @@ agent = "plain-agent"
     #[test]
     fn doctor_sanitizes_other_bwrap_probe_detail_for_terminal_output() {
         let remedy = bwrap_probe_remedy(&thegn_core::sandbox_userns::UsernsStatus::Denied(
-            thegn_core::sandbox_userns::BwrapFailure::Other(
-                "bad\u{1b}[31m\nsecond line".into(),
-            ),
+            thegn_core::sandbox_userns::BwrapFailure::Other("bad\u{1b}[31m\nsecond line".into()),
         ))
         .unwrap();
         assert!(!remedy.contains('\u{1b}'));
@@ -9816,7 +9861,15 @@ args = ["--verbose"]
             v["gh"]["present"].as_bool().unwrap(),
             !v["gh"]["path"].is_null()
         );
-        for name in ["podman", "docker", "bwrap", "systemd-run", "ssh", "nix", "git"] {
+        for name in [
+            "podman",
+            "docker",
+            "bwrap",
+            "systemd-run",
+            "ssh",
+            "nix",
+            "git",
+        ] {
             assert!(v["local_tools"][name]["present"].is_boolean(), "{name}");
             assert_eq!(
                 v["local_tools"][name]["present"].as_bool().unwrap(),
@@ -9836,7 +9889,15 @@ args = ["--verbose"]
                 .iter()
                 .map(|line| line.split_whitespace().next().unwrap_or_default())
                 .collect::<Vec<_>>(),
-            ["podman", "docker", "bwrap", "systemd-run", "ssh", "nix", "git"]
+            [
+                "podman",
+                "docker",
+                "bwrap",
+                "systemd-run",
+                "ssh",
+                "nix",
+                "git"
+            ]
         );
         for line in lines {
             assert!(line.contains("MISSING"), "{line}");
@@ -9847,7 +9908,11 @@ args = ["--verbose"]
     #[test]
     fn local_tool_rows_escape_control_characters_in_present_paths() {
         let lines = local_tool_lines_with(|_| Some("/tmp/tool\n\t\u{1b}[31m".into()));
-        assert!(lines[0].contains(r"/tmp/tool\n\t\u{1b}[31m"), "{}", lines[0]);
+        assert!(
+            lines[0].contains(r"/tmp/tool\n\t\u{1b}[31m"),
+            "{}",
+            lines[0]
+        );
         assert!(!lines[0].contains('\n'));
         assert!(!lines[0].contains('\t'));
     }
@@ -10696,6 +10761,29 @@ args = ["--verbose"]
     }
 
     #[test]
+    fn doctor_shared_kernel_floor_miss_names_a_macos_remedy() {
+        let cfg = Config::default();
+        let thegn_core::sandbox_floor::FloorDecision::Fail(miss) =
+            thegn_core::sandbox_floor::decide(
+                thegn_core::sandbox_floor::floor_in_force(&cfg.sandbox, false),
+                thegn_core::sandbox_floor::miss_policy_in_force(&cfg.sandbox),
+                IsolationClass::HostProcess,
+                IsolationClass::HostProcess,
+            )
+        else {
+            panic!("expected a fail-closed sandbox-floor miss");
+        };
+
+        let row = floor_miss_line(&miss, true, true);
+        assert!(row.contains("MISSED (would refuse to launch)"), "{row}");
+        assert!(row.contains("Apple `container`"), "{row}");
+        assert!(row.contains("brew install container"), "{row}");
+        assert!(row.contains("podman machine start"), "{row}");
+        assert!(row.contains("Docker Desktop"), "{row}");
+        assert!(!row.contains("bwrap"), "{row}");
+    }
+
+    #[test]
     fn iroh_reach_json_reports_the_build() {
         let report = channel_json();
         let expected = if thegn_svc::iroh_reach::BUILT {
@@ -10742,7 +10830,7 @@ args = ["--verbose"]
         }
         assert_eq!(
             feature_state_line(Feature::Observe, Channel::Stable),
-            "enabled"
+            "disabled (dev-only)"
         );
         assert_eq!(
             feature_state_line(Feature::Providers, Channel::Dev),

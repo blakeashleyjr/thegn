@@ -1216,7 +1216,10 @@ mod tests {
     fn hostile_forge_title_is_sanitized_before_segment_width_is_measured() {
         let segment = seg(Tok::Slot(S::Text), "title\nforged\u{202e}");
         assert_eq!(segment.text, "title\u{FFFD}forged\u{FFFD}");
-        assert_eq!(segment.width(), thegn_core::ui_text::text_cells(&segment.text));
+        assert_eq!(
+            segment.width(),
+            thegn_core::ui_text::text_cells(&segment.text)
+        );
         assert_eq!(segment.width(), 13);
     }
 
@@ -1269,7 +1272,9 @@ mod tests {
             assert_eq!(crate::chrome_text::chrome_safe_text(text), text);
         }
         assert_eq!(
-            crate::chrome_text::chrome_safe_text("\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}"),
+            crate::chrome_text::chrome_safe_text(
+                "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}"
+            ),
             "\u{1F3F4}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"
         );
     }

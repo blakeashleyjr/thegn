@@ -142,9 +142,7 @@ fn exited(row: &AgentDispatch) -> bool {
 /// concurrently.
 fn same_work(row: &AgentDispatch, req: &ClaimRequest) -> bool {
     fn norm(value: Option<&str>) -> Option<&str> {
-        value
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
+        value.map(str::trim).filter(|v| !v.is_empty())
     }
     let same_assignment = match (
         norm(row.artifact_path.as_deref()),

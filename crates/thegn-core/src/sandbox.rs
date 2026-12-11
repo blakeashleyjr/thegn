@@ -4777,7 +4777,10 @@ fn backend_enter_argv(spec: &SandboxSpec, script: &str) -> Result<Vec<String>, E
 /// backend's argv is left untouched.
 fn detach_background_tty(argv: &mut [String]) {
     let compose = argv.iter().any(|arg| arg == "compose");
-    if let Some(index) = argv.windows(2).position(|w| w[0] == "exec" && w[1] == "-it") {
+    if let Some(index) = argv
+        .windows(2)
+        .position(|w| w[0] == "exec" && w[1] == "-it")
+    {
         argv[index + 1] = if compose { "-T" } else { "-i" }.to_string();
     }
 }
