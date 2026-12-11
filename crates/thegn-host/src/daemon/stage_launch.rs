@@ -11,6 +11,7 @@ use thegn_svc::control::{OpenSpec, SessionInfo};
 use super::tombstone::{MAX_TOMBSTONES, TOMBSTONE_TTL_MS};
 
 pub(crate) const STAGE_LAUNCH_ENV: &str = "THEGN_STAGE_LAUNCH";
+pub(crate) const STAGE_RUN_GEN_ENV: &str = "THEGN_STAGE_RUN_GEN";
 
 pub(crate) fn should_reconcile_existing_run(
     status: thegn_core::issue::AgentDispatchStatus,

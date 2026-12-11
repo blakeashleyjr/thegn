@@ -255,7 +255,8 @@ mod db_open_memo;
 /// v122: stores whether the merge-gate result used the sealed runner.
 /// v123: quarantines invalid legacy pipeline lease identities and constrains stored identity bytes.
 /// v124: durable lane queue rows and lane event log (THE-2963).
-pub const SCHEMA_VERSION: i64 = 124;
+/// v125: immutable client stage-launch intent on the dispatch roster (THE-272).
+pub const SCHEMA_VERSION: i64 = 125;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -1449,6 +1450,7 @@ impl PrQueueRow {
 // `crate::db::{ShareRow, ForwardRow}` paths stay valid via this re-export.
 pub use crate::db_dispatch::DispatchAdmissionDecision;
 pub use crate::db_dispatch::ResumeDispatchConflict;
+pub use crate::db_dispatch::StageLaunchIntent;
 pub use crate::db_dispatch::{DispatchNoteQuotaExceeded, NoteQuotaKind};
 pub use crate::db_dispatch::{DispatchOverride, FORCE_REASON_MAX_CHARS};
 pub use crate::db_dispatch::{
@@ -2190,6 +2192,7 @@ impl Db {
                     crate::db_migrate::verify_v117_schema(&conn)?;
                     crate::db_migrate::verify_v118_schema(&conn)?;
                     crate::db_migrate::verify_v124_schema(&conn)?;
+                    crate::db_migrate::verify_v125_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -2940,6 +2943,7 @@ impl Db {
         crate::db_migrate::migrate_v121(&conn)?;
         crate::db_migrate::migrate_v123(&conn)?;
         crate::db_migrate::migrate_v124(&conn)?;
+        crate::db_migrate::migrate_v125(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -2997,6 +3001,7 @@ impl Db {
             crate::db_migrate::verify_v118_schema(&conn)?;
             crate::db_migrate::verify_v121_schema(&conn)?;
             crate::db_migrate::verify_v123_schema(&conn)?;
+            crate::db_migrate::verify_v125_schema(&conn)?;
         }
         // v69 is an authority ledger, not an optional cache. Verify its full
         // shape even on the fast/current-version path so a malformed table can
@@ -3004,6 +3009,7 @@ impl Db {
         crate::db_migrate::verify_v69_schema(&conn)?;
         crate::db_migrate::verify_v121_schema(&conn)?;
         crate::db_migrate::verify_v123_schema(&conn)?;
+        crate::db_migrate::verify_v125_schema(&conn)?;
         // v46: one-time cleanup of the spurious `process_failed` notification
         // pile that accrued while routine shell teardown (and unreapable /
         // relay-lost `None` exits) were mis-classified as failures — see
@@ -3054,6 +3060,7 @@ impl Db {
         // instead of skipping a migration that never completed.
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v124_schema(&conn)?;
+            crate::db_migrate::verify_v125_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {

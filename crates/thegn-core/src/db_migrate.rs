@@ -2865,6 +2865,57 @@ pub(crate) fn verify_v121_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v125: persist the immutable client intent for a stage launch on its roster row.
+pub(crate) fn migrate_v125(conn: &Connection) -> Result<()> {
+    for (column, definition) in [
+        ("stage_launch_id", "TEXT"),
+        ("stage_launch_run_gen", "INTEGER"),
+        ("stage_launch_config_digest", "TEXT"),
+        ("stage_launch_issuer", "TEXT"),
+    ] {
+        if !has_column(conn, "agent_dispatches", column) {
+            conn.execute(
+                &format!("ALTER TABLE agent_dispatches ADD COLUMN {column} {definition}"),
+                [],
+            )?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_dispatch_stage_launch_id \
+         ON agent_dispatches(stage_launch_id) WHERE stage_launch_id IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_v125_schema(conn: &Connection) -> Result<()> {
+    for column in [
+        "stage_launch_id",
+        "stage_launch_run_gen",
+        "stage_launch_config_digest",
+        "stage_launch_issuer",
+    ] {
+        if !has_column(conn, "agent_dispatches", column) {
+            bail!("schema v125 migration did not add agent_dispatches.{column}");
+        }
+    }
+    let index_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='index' \
+             AND name='idx_agent_dispatch_stage_launch_id'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let normalized_index = index_sql.unwrap_or_default().to_ascii_lowercase();
+    if !normalized_index.contains("create unique index")
+        || !normalized_index.contains("on agent_dispatches(stage_launch_id)")
+        || !normalized_index.contains("where stage_launch_id is not null")
+    {
+        bail!("schema v125 migration did not add the unique stage launch id index");
+    }
+    Ok(())
+}
+
 /// v123: quarantine legacy lease rows whose identity cannot pass the DB API's
 /// printable non-whitespace ASCII and 128-byte contract, then enforce it in
 /// SQLite as well. Quarantine stores the original identity bytes so malformed
@@ -7711,5 +7762,28 @@ mod tests {
             [],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn v125_adds_immutable_stage_launch_identity_columns_and_unique_id() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE agent_dispatches (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        assert!(super::verify_v125_schema(&conn).is_err());
+        super::migrate_v125(&conn).unwrap();
+        super::migrate_v125(&conn).unwrap();
+        super::verify_v125_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO agent_dispatches (id, stage_launch_id) VALUES (1, 'launch-1')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO agent_dispatches (id, stage_launch_id) VALUES (2, 'launch-1')",
+                [],
+            )
+            .is_err()
+        );
     }
 }

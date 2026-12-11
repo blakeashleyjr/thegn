@@ -1623,26 +1623,64 @@ fn resolve_branch(wt: &str) -> String {
     crate::worktree_snapshot::current_branch(Path::new(wt)).unwrap_or_default()
 }
 
+fn persist_stage_launch_intent(
+    db: &Db,
+    cfg: &Config,
+    row_id: i64,
+    worktree: &str,
+    agent_name: &str,
+    stage_name: &str,
+) -> Result<thegn_core::db::StageLaunchIntent> {
+    let config_digest =
+        thegn_core::pipeline_launch_digest::stage_launch_digest(cfg, agent_name, stage_name)
+            .map_err(anyhow::Error::msg)?;
+    let launch_id = crate::daemon::stage_launch::mint_launch_id()
+        .ok_or_else(|| anyhow::anyhow!("no entropy for a stage launch id"))?;
+    let run = db
+        .dispatch_run_ref(row_id)?
+        .ok_or_else(|| anyhow::anyhow!("dispatch {row_id} disappeared before launch"))?;
+    db.claim_stage_launch_intent(&thegn_core::db::StageLaunchIntent {
+        dispatch_id: row_id,
+        launch_id,
+        run_gen: run.run_gen,
+        worktree_path: worktree.to_string(),
+        stage: stage_name.to_string(),
+        config_digest,
+        issuer: agent_name.to_string(),
+    })
+}
+
 fn stage_dispatch_env(
     cfg: &Config,
     agent_name: &str,
     stage_name: &str,
     row_id: i64,
+    run_gen: i64,
+    launch_id: &str,
+    config_digest: &str,
 ) -> Result<Vec<(String, String)>> {
-    let config_digest =
+    let current_digest =
         thegn_core::pipeline_launch_digest::stage_launch_digest(cfg, agent_name, stage_name)
             .map_err(anyhow::Error::msg)?;
-    let launch = crate::daemon::stage_launch::mint_launch_id()
-        .ok_or_else(|| anyhow::anyhow!("no entropy for a stage launch id"))?;
+    if current_digest != config_digest {
+        anyhow::bail!("stage launch config changed after its intent was persisted");
+    }
     Ok(vec![
         (
             thegn_core::issue::DISPATCH_ROW_ENV.into(),
             row_id.to_string(),
         ),
-        (crate::daemon::stage_launch::STAGE_LAUNCH_ENV.into(), launch),
+        (
+            crate::daemon::stage_launch::STAGE_LAUNCH_ENV.into(),
+            launch_id.to_string(),
+        ),
+        (
+            crate::daemon::stage_launch::STAGE_RUN_GEN_ENV.into(),
+            run_gen.to_string(),
+        ),
         (
             thegn_core::pipeline_launch_digest::STAGE_CONFIG_DIGEST_ENV.into(),
-            config_digest,
+            config_digest.to_string(),
         ),
     ])
 }
@@ -1984,7 +2022,16 @@ pub(crate) async fn open_stage_dispatch(
         // behavior for an unknown override. This is deliberately after claim:
         // resolution failures belong to the named failed roster row.
         crate::daemon::agent_open::ensure_configured_agent(cfg, &agent_name)?;
-        let env = stage_dispatch_env(cfg, &agent_name, &stage.name, row_id)?;
+        let intent = persist_stage_launch_intent(&db, cfg, row_id, &wt, &agent_name, &stage.name)?;
+        let env = stage_dispatch_env(
+            cfg,
+            &agent_name,
+            &stage.name,
+            row_id,
+            intent.run_gen,
+            &intent.launch_id,
+            &intent.config_digest,
+        )?;
         let vars = stage_task_vars(
             &facts,
             &branch,
@@ -2479,7 +2526,16 @@ async fn resume_work(
     // 7. Open — the same headless, stage-layered launch a fresh dispatch
     //    builds, seeded with the finisher prompt instead of the bare task.
     let opened = async {
-        let env = stage_dispatch_env(cfg, &agent_name, &stage.name, new_row)?;
+        let intent = persist_stage_launch_intent(&db, cfg, new_row, &wt, &agent_name, &stage.name)?;
+        let env = stage_dispatch_env(
+            cfg,
+            &agent_name,
+            &stage.name,
+            new_row,
+            intent.run_gen,
+            &intent.launch_id,
+            &intent.config_digest,
+        )?;
         let spec = OpenSpec {
             automation_origin: None,
             argv: Vec::new(),
@@ -3515,8 +3571,20 @@ mod open_stage_tests {
     #[test]
     fn stage_dispatch_env_carries_row_launch_id_and_digest() {
         let cfg = cfg_with_stage();
-        let env = super::stage_dispatch_env(&cfg, "claude", "code", 42).expect("dispatch env");
-        assert_eq!(env.len(), 3);
+        let digest =
+            thegn_core::pipeline_launch_digest::stage_launch_digest(&cfg, "claude", "code")
+                .expect("digest");
+        let env = super::stage_dispatch_env(
+            &cfg,
+            "claude",
+            "code",
+            42,
+            0,
+            "0123456789abcdef0123456789abcdef",
+            &digest,
+        )
+        .expect("dispatch env");
+        assert_eq!(env.len(), 4);
         assert!(
             env.iter().any(|(key, value)| {
                 key == thegn_core::issue::DISPATCH_ROW_ENV && value == "42"
@@ -3530,6 +3598,9 @@ mod open_stage_tests {
             crate::daemon::stage_launch::launch_id_of(&spec),
             Some(Ok(_))
         ));
+        assert!(env.iter().any(|(key, value)| {
+            key == crate::daemon::stage_launch::STAGE_RUN_GEN_ENV && value == "0"
+        }));
         let digest = env
             .iter()
             .find(|(key, _)| key == thegn_core::pipeline_launch_digest::STAGE_CONFIG_DIGEST_ENV)
@@ -3542,8 +3613,17 @@ mod open_stage_tests {
 
     #[test]
     fn stage_dispatch_env_refuses_an_unknown_stage() {
-        let error = super::stage_dispatch_env(&cfg_with_stage(), "claude", "missing", 42)
-            .expect_err("unknown stage refuses");
+        let cfg = cfg_with_stage();
+        let error = super::stage_dispatch_env(
+            &cfg,
+            "claude",
+            "missing",
+            42,
+            0,
+            "0123456789abcdef0123456789abcdef",
+            "digest",
+        )
+        .expect_err("unknown stage refuses");
         assert!(
             error
                 .to_string()

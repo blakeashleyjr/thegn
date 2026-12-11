@@ -382,6 +382,32 @@ and transport retry SHALL emit the same envelope.
 - **THEN** it includes the versioned `thegn.pipeline-handoff/v1` envelope and
   the dispatch row id, regardless of the configured task prose
 
+### Requirement: A stage launch intent is durable before session open
+
+Before opening a stage session, the host SHALL persist a unique client launch id
+on the roster row with the row's exact `run_gen`, worktree, stage, effective
+config digest, and agent issuer. The claim SHALL serialize with competing claims.
+An exact retry SHALL return the same stored intent; reuse with a changed launch
+id binding or a stale generation SHALL be refused. The open request SHALL carry
+the persisted launch id, run generation, row id, and config digest.
+
+#### Scenario: A stage launch intent is retried exactly
+
+- **WHEN** the same launch id is claimed again with the same row, generation,
+  worktree, stage, config digest, and issuer
+- **THEN** the database returns the same durable intent
+
+#### Scenario: A launch id is reused with changed authority or configuration
+
+- **WHEN** a launch id is claimed again with a changed generation, issuer, or
+  config digest
+- **THEN** the claim is refused and the stored intent remains unchanged
+
+#### Scenario: Concurrent claimants present the same stage intent
+
+- **WHEN** concurrent transactions claim the same launch id and row identity
+- **THEN** they observe one identical persisted intent
+
 ### Requirement: Reclaiming build output never fights a running build
 
 thegn SHALL NOT reclaim a worktree's build output when that worktree still
