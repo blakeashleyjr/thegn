@@ -133,6 +133,12 @@ impl Drop for StartGuard<'_> {
         if matches!(state.map.get(&self.map_key), Some(ClientSlot::Starting { cell, .. }) if Arc::ptr_eq(cell, &self.cell))
         {
             state.map.remove(&self.map_key);
+            record_retired_slot(
+                &mut state,
+                self.map_key.clone(),
+                self.generation,
+                Instant::now(),
+            );
         }
         drop(state);
         self.inner
@@ -147,6 +153,9 @@ const LSP_RESTART_STABILITY: Duration = Duration::from_secs(10);
 
 /// Maximum live or starting language-server processes across the host.
 const MAX_TOTAL_INSTANCES: usize = 64;
+/// Keep retirement visible briefly, without letting closed roots accumulate.
+const LSP_CLOSED_STATE_TTL: Duration = Duration::from_secs(limits::START_BACKOFF_MAX_SECS);
+const MAX_CLOSED_SLOT_STATES: usize = MAX_TOTAL_INSTANCES;
 /// Most simultaneously live-or-starting servers of ONE registry key across every root.
 // TODO(pin): primary sets this from a measurement
 const MAX_INSTANCES_PER_LANGUAGE: usize = 16;
@@ -188,15 +197,18 @@ pub struct LspSlotCounts {
 }
 
 /// The observable state of one language-server slot.
-///
-/// Teardown removes slots from the map, so no closed state exists in this
-/// snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LspSlotState {
     Starting,
     Ready,
     Degraded { failures: u32 },
     Backoff { retry_in_secs: u64 },
+    Closed,
+}
+
+struct RetiredSlot {
+    generation: u64,
+    expires_at: Instant,
 }
 
 /// A non-blocking snapshot of the live LSP resource footprint.
@@ -214,6 +226,9 @@ pub struct LspResourceCounts {
 #[derive(Default)]
 struct ClientState {
     map: ClientMap,
+    /// Bounded, short-lived tombstones for retired generations. These do not
+    /// participate in root or instance admission.
+    retired: HashMap<(PathBuf, String), RetiredSlot>,
     /// `None` until the host first reconciles; afterwards only these roots
     /// may start servers.
     live: Option<HashSet<PathBuf>>,
@@ -222,6 +237,52 @@ struct ClientState {
     epoch: u64,
     /// Epoch of the applied LSP configuration.
     config_epoch: u64,
+}
+
+fn record_retired_slot(
+    state: &mut ClientState,
+    key: (PathBuf, String),
+    generation: u64,
+    now: Instant,
+) {
+    state.retired.retain(|_, retired| now < retired.expires_at);
+    if state.map.get(&key).is_some_and(|slot| {
+        client_slot_generation(slot)
+            .is_none_or(|active_generation| active_generation >= generation)
+    })
+        || state
+            .retired
+            .get(&key)
+            .is_some_and(|retired| retired.generation >= generation)
+    {
+        return;
+    }
+    if !state.retired.contains_key(&key) && state.retired.len() >= MAX_CLOSED_SLOT_STATES {
+        if let Some(oldest) = state
+            .retired
+            .iter()
+            .min_by_key(|(_, retired)| retired.expires_at)
+            .map(|(key, _)| key.clone())
+        {
+            state.retired.remove(&oldest);
+        }
+    }
+    state.retired.insert(
+        key,
+        RetiredSlot {
+            generation,
+            expires_at: now + LSP_CLOSED_STATE_TTL,
+        },
+    );
+}
+
+fn client_slot_generation(slot: &ClientSlot) -> Option<u64> {
+    match slot {
+        ClientSlot::Live { generation, .. } | ClientSlot::Starting { generation, .. } => {
+            Some(*generation)
+        }
+        ClientSlot::Unavailable | ClientSlot::Failed { .. } => None,
+    }
 }
 
 pub struct LspInner {
@@ -565,6 +626,7 @@ impl LspInner {
                     generation,
                 },
             );
+            state.retired.remove(&map_key);
             (
                 cell,
                 generation,
@@ -671,11 +733,19 @@ impl LspInner {
     /// publication from the old reader is stale from this point on.
     #[allow(dead_code)] // single-server close seam; the loop reconciles whole roots
     pub fn close(&self, root: &Path, key: &str) {
-        let removed = self
-            .clients
-            .lock()
-            .ok()
-            .and_then(|mut state| state.map.remove(&(root.to_path_buf(), key.to_string())));
+        let map_key = (root.to_path_buf(), key.to_string());
+        let removed = self.clients.lock().ok().and_then(|mut state| {
+            let removed = state.map.remove(&map_key);
+            let generation = match &removed {
+                Some(ClientSlot::Live { generation, .. })
+                | Some(ClientSlot::Starting { generation, .. }) => Some(*generation),
+                _ => None,
+            };
+            if let Some(generation) = generation {
+                record_retired_slot(&mut state, map_key, generation, Instant::now());
+            }
+            removed
+        });
         match removed {
             Some(ClientSlot::Live {
                 client, generation, ..
@@ -727,6 +797,7 @@ impl LspInner {
                     client, generation, ..
                 }) = state.map.remove(&(root.clone(), key.clone()))
                 {
+                    record_retired_slot(&mut state, (root.clone(), key.clone()), generation, now);
                     self.diag_tx.retire(&root, &key, generation);
                     teardown.push(client);
                     removed_count += 1;
@@ -790,14 +861,14 @@ impl LspInner {
     /// Read-only, NON-BLOCKING per-root slot states. `None` when the map lock
     /// is busy or poisoned (the caller keeps what it last showed).
     ///
-    /// Ready and degraded live slots, starts in flight, and active backoffs
-    /// are reported in sorted key order. Unavailable slots and expired
-    /// backoffs have no actionable state and are omitted. Teardown removes
-    /// slots from the map, so no closed state exists in this snapshot.
+    /// Ready and degraded live slots, starts in flight, active backoffs, and
+    /// recent retirements are reported in sorted key order. Unavailable slots
+    /// and expired records have no actionable state and are omitted.
     /// Results are bounded by `limits::MAX_SERVERS_PER_ROOT`.
     pub fn slot_states(&self, root: &Path) -> Option<Vec<(String, LspSlotState)>> {
-        let state = self.clients.try_lock().ok()?;
+        let mut state = self.clients.try_lock().ok()?;
         let now = Instant::now();
+        state.retired.retain(|_, retired| now < retired.expires_at);
         let mut states: Vec<(String, LspSlotState)> = state
             .map
             .iter()
@@ -820,6 +891,12 @@ impl LspInner {
                 Some((key.clone(), slot_state))
             })
             .collect();
+        for ((slot_root, key), _) in &state.retired {
+            let map_key = (slot_root.clone(), key.clone());
+            if slot_root == root && !state.map.contains_key(&map_key) {
+                states.push((key.clone(), LspSlotState::Closed));
+            }
+        }
         states.sort_by(|a, b| a.0.cmp(&b.0));
         states.truncate(limits::MAX_SERVERS_PER_ROOT);
         Some(states)
@@ -860,17 +937,25 @@ impl LspInner {
                 return 0;
             }
             state.epoch = epoch;
-            let clients = &mut state.map;
-            let stale: Vec<(PathBuf, String)> = clients
+            let stale: Vec<(PathBuf, String)> = state
+                .map
                 .keys()
                 .filter(|(root, _)| !live_roots.contains(root))
                 .cloned()
                 .collect();
             for map_key in stale {
-                let Some(slot) = clients.remove(&map_key) else {
+                let Some(slot) = state.map.remove(&map_key) else {
                     continue;
                 };
                 released += 1;
+                let generation = match &slot {
+                    ClientSlot::Live { generation, .. }
+                    | ClientSlot::Starting { generation, .. } => Some(*generation),
+                    _ => None,
+                };
+                if let Some(generation) = generation {
+                    record_retired_slot(&mut state, map_key.clone(), generation, Instant::now());
+                }
                 match slot {
                     ClientSlot::Live {
                         client, generation, ..
@@ -933,6 +1018,14 @@ impl LspInner {
                 continue;
             };
             released += 1;
+            let generation = match &slot {
+                ClientSlot::Live { generation, .. }
+                | ClientSlot::Starting { generation, .. } => Some(*generation),
+                _ => None,
+            };
+            if let Some(generation) = generation {
+                record_retired_slot(&mut state, map_key.clone(), generation, Instant::now());
+            }
             match slot {
                 ClientSlot::Live {
                     client, generation, ..
@@ -1399,6 +1492,7 @@ fn slot_state_label(state: &LspSlotState) -> String {
         LspSlotState::Ready => "ready".to_string(),
         LspSlotState::Degraded { failures } => format!("degraded({failures})"),
         LspSlotState::Backoff { retry_in_secs } => format!("backoff({retry_in_secs}s)"),
+        LspSlotState::Closed => "closed".to_string(),
     }
 }
 
@@ -1657,6 +1751,7 @@ impl LspDiagnostics {
                         LspSlotState::Backoff { .. } => {
                             counts.backing_off = counts.backing_off.saturating_add(1)
                         }
+                        LspSlotState::Closed => {}
                     }
                     counts
                 })
@@ -4591,6 +4686,57 @@ mod tests {
             states[3].1,
             LspSlotState::Backoff { retry_in_secs } if (1..=31).contains(&retry_in_secs)
         ));
+    }
+
+    #[test]
+    fn retired_slot_state_is_visible_until_same_key_restarts() {
+        let (inner, _rx) = enabled_inner();
+        let root = Path::new("/retired-state");
+        let mut live_roots = HashSet::new();
+        live_roots.insert(root.to_path_buf());
+        inner.reconcile_roots(1, live_roots);
+        let first = inner.client_with(root, "rust", live_fake_client).unwrap();
+        let old_generation = first.generation();
+
+        inner.reconcile_roots(2, HashSet::new());
+
+        assert_eq!(inner.slot_counts(root), Some(LspSlotCounts::default()));
+        assert_eq!(inner.resource_counts(), Some(LspResourceCounts::default()));
+        assert_eq!(
+            inner.slot_states(root),
+            Some(vec![("rust".into(), LspSlotState::Closed)])
+        );
+        let mut store = LspDiagnostics::new();
+        store.set_slot_counts(root, LspSlotCounts::default());
+        store.set_slot_states(root, inner.slot_states(root).unwrap());
+        let mut diagnostics = Vec::new();
+        store.merge_into(root, &mut diagnostics);
+        assert!(diagnostics
+            .iter()
+            .any(|item| item.message.contains("rust=closed")));
+
+        let mut reopened_roots = HashSet::new();
+        reopened_roots.insert(root.to_path_buf());
+        inner.reconcile_roots(3, reopened_roots);
+        let restarted = inner.client_with(root, "rust", live_fake_client).unwrap();
+        assert!(restarted.generation() > old_generation);
+        assert_eq!(
+            inner.slot_states(root),
+            Some(vec![("rust".into(), LspSlotState::Ready)])
+        );
+        {
+            let mut state = inner.clients.lock().unwrap();
+            record_retired_slot(
+                &mut state,
+                (root.to_path_buf(), "rust".into()),
+                old_generation,
+                Instant::now(),
+            );
+        }
+        assert_eq!(
+            inner.slot_states(root),
+            Some(vec![("rust".into(), LspSlotState::Ready)])
+        );
     }
 
     #[test]
