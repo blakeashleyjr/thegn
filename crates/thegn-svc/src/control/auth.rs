@@ -74,9 +74,11 @@ pub fn implicit_local_admin(
     }
     match peer {
         Some(PeerIdentity::UnixEuid(peer_euid)) => daemon_euid == Some(*peer_euid),
-        // Windows named pipes reject remote clients at creation time. Internal
-        // dispatch is separately authenticated before entering the router.
-        Some(PeerIdentity::LocalPipe | PeerIdentity::TrustedInternal) => true,
+        Some(PeerIdentity::WindowsPipeSids { client, daemon }) => {
+            crate::ipc::matching_windows_sids(client, daemon)
+        }
+        // Internal dispatch is separately authenticated before entering the router.
+        Some(PeerIdentity::TrustedInternal) => true,
         Some(PeerIdentity::IrohEndpointId(_) | PeerIdentity::Unavailable(_)) | None => false,
     }
 }
@@ -301,15 +303,53 @@ mod tests {
             Some(&PeerIdentity::IrohEndpointId("authenticated-peer".into()))
         ));
         assert!(!implicit_local_admin(true, Some(1000), None));
-        assert!(implicit_local_admin(
+        let same_windows_sid = PeerIdentity::WindowsPipeSids {
+            client: vec![1, 1, 0, 0, 0, 0, 0, 5, 0, 0, 0, 1],
+            daemon: vec![1, 1, 0, 0, 0, 0, 0, 5, 0, 0, 0, 1],
+        };
+        let other_windows_sid = PeerIdentity::WindowsPipeSids {
+            client: vec![1, 1, 0, 0, 0, 0, 0, 5, 0, 0, 0, 2],
+            daemon: vec![1, 1, 0, 0, 0, 0, 0, 5, 0, 0, 0, 1],
+        };
+        let malformed_windows_sid = PeerIdentity::WindowsPipeSids {
+            client: vec![1, 2, 0, 0, 0, 0, 0, 5, 0, 0, 0, 1],
+            daemon: vec![1, 2, 0, 0, 0, 0, 0, 5, 0, 0, 0, 1],
+        };
+        assert!(implicit_local_admin(true, None, Some(&same_windows_sid)));
+        assert!(!implicit_local_admin(true, None, Some(&other_windows_sid)));
+        assert!(!implicit_local_admin(
             true,
             None,
-            Some(&PeerIdentity::LocalPipe)
+            Some(&malformed_windows_sid)
+        ));
+        assert!(!implicit_local_admin(false, None, Some(&same_windows_sid)));
+        assert!(!implicit_local_admin(
+            true,
+            None,
+            Some(&PeerIdentity::Unavailable(
+                "Windows pipe SID query failed".into()
+            ))
         ));
         assert!(implicit_local_admin(
             true,
             Some(1000),
             Some(&PeerIdentity::TrustedInternal)
+        ));
+    }
+
+    #[test]
+    fn windows_pipe_sids_require_valid_matching_sid_bytes() {
+        assert!(crate::ipc::matching_windows_sids(
+            &[1, 1, 0, 0, 0, 0, 0, 5, 0, 0, 0, 1],
+            &[1, 1, 0, 0, 0, 0, 0, 5, 0, 0, 0, 1]
+        ));
+        assert!(!crate::ipc::matching_windows_sids(
+            &[1, 1, 0, 0, 0, 0, 0, 5, 0, 0, 0, 1],
+            &[1, 1, 0, 0, 0, 0, 0, 5, 0, 0, 0, 2]
+        ));
+        assert!(!crate::ipc::matching_windows_sids(
+            &[1, 1, 0, 0, 0, 0, 0, 5],
+            &[1, 1, 0, 0, 0, 0, 0, 5]
         ));
     }
 
