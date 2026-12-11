@@ -33,56 +33,17 @@ fn halt_after_pending_connect_failures(
 ) -> Option<crate::agent::SandboxHalt> {
     for failure in failures {
         if missing.contains(&failure.leaf_id) && failure.worktree == worktree {
-            crate::pty_drain::report_pane_connect_failure(cfg, worktree, false);
+            if let Err(error) = failure.report_done.recv() {
+                tracing::warn!(
+                    target: "thegn::sandbox",
+                    worktree,
+                    %error,
+                    "pane connect-failure report worker ended before completion"
+                );
+            }
         }
     }
     crate::agent::env_halt_reason(cfg, worktree)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use thegn_core::store::WorkspaceStore;
-
-    #[test]
-    fn fast_failure_is_applied_before_the_respawn_halt_check() {
-        let state =
-            thegn_core::testenv::IsolatedState::with_env(&[("TG_TEST_THE_2001_TOKEN", "present")]);
-        let cfg: thegn_core::config::Config = toml::from_str(
-            "[sandbox]\nprofile = \"standard\"\nnetwork = \"nat\"\n\
-             [env.m0c]\nplacement = \"provider\"\n\
-             [env.m0c.provider]\nprovider = \"machine0\"\n\
-             api_key_env = \"TG_TEST_THE_2001_TOKEN\"\n",
-        )
-        .expect("parse test provider config");
-        let worktree = state.root().join("worktree").to_string_lossy().into_owned();
-        let db = thegn_core::db::Db::open().expect("open isolated database");
-        db.put_worktree(
-            "app/the-2001",
-            "/fixture/repo",
-            &worktree,
-            "tg/the-2001",
-            None,
-            None,
-        )
-        .expect("record test worktree");
-        db.set_worktree_env(&worktree, "m0c")
-            .expect("select provider env");
-
-        crate::agent::native_exec_report("machine0", true);
-        let failure = crate::pty_drain::PendingConnectFailure {
-            leaf_id: 41,
-            worktree: worktree.clone(),
-        };
-        assert!(
-            halt_after_pending_connect_failures(&cfg, &worktree, &[42], &[failure.clone()])
-                .is_none()
-        );
-
-        let halt = halt_after_pending_connect_failures(&cfg, &worktree, &[41], &[failure])
-            .expect("the fast failure must be marked before the respawn halt check");
-        assert!(halt.reason.contains("connection failure") || halt.reason.contains("unreachable"));
-    }
 }
 
 /// The event-loop locals the materialize kick mutates, borrowed for one call.
@@ -97,8 +58,8 @@ pub(crate) struct MaterializeCtx<'a> {
     /// still-missing leaf id)`: seeded here at the kick, re-keyed to the
     /// pane id at the fork.
     pub spawn_pending: &'a mut HashMap<crate::spawn_progress::PendingKey, SpawnProgress>,
-    /// Fast pane failures waiting to be applied by their matching respawn
-    /// worker, keyed by the stable leaf id.
+    /// Fast pane failures whose off-loop health report must finish before their
+    /// matching respawn worker checks whether to halt.
     pub pending_connect_failures: &'a mut HashMap<u32, crate::pty_drain::PendingConnectFailure>,
     pub dirty: &'a mut bool,
 }
@@ -485,4 +446,85 @@ pub(crate) fn maybe_materialize(
             crate::provision_bg::finish_in_background(&cfg, &wt, handoff);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thegn_core::store::WorkspaceStore;
+
+    #[test]
+    fn fast_failure_is_applied_before_the_respawn_halt_check() {
+        let state =
+            thegn_core::testenv::IsolatedState::with_env(&[("TG_TEST_THE_2001_TOKEN", "present")]);
+        let cfg: thegn_core::config::Config = toml::from_str(
+            "[sandbox]\nprofile = \"standard\"\nnetwork = \"nat\"\n\
+             [env.m0c]\nplacement = \"provider\"\n\
+             [env.m0c.provider]\nprovider = \"machine0\"\n\
+             api_key_env = \"TG_TEST_THE_2001_TOKEN\"\n",
+        )
+        .expect("parse test provider config");
+        let worktree = state.root().join("worktree").to_string_lossy().into_owned();
+        let db = thegn_core::db::Db::open().expect("open isolated database");
+        db.put_worktree(
+            "app/the-2001",
+            "/fixture/repo",
+            &worktree,
+            "tg/the-2001",
+            None,
+            None,
+        )
+        .expect("record test worktree");
+        db.set_worktree_env(&worktree, "m0c")
+            .expect("select provider env");
+
+        crate::agent::native_exec_report("hetzner", true);
+        let (report_tx, report_rx) = std::sync::mpsc::channel();
+        let failure = crate::pty_drain::PendingConnectFailure {
+            leaf_id: 41,
+            worktree: worktree.clone(),
+            report_done: report_rx,
+        };
+        assert!(
+            halt_after_pending_connect_failures(
+                &cfg,
+                &worktree,
+                &[42],
+                std::slice::from_ref(&failure)
+            )
+            .is_none()
+        );
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).expect("signal worker start");
+            let halt = halt_after_pending_connect_failures(
+                &cfg,
+                &worktree,
+                &[41],
+                std::slice::from_ref(&failure),
+            );
+            result_tx
+                .send(halt.is_some())
+                .expect("report halt decision");
+        });
+        started_rx
+            .recv()
+            .expect("wait for materialize worker start");
+        assert!(
+            result_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err()
+        );
+        crate::agent::native_exec_report("hetzner", false);
+        report_tx
+            .send(std::thread::current().id())
+            .expect("release materialize worker");
+        assert!(
+            result_rx
+                .recv()
+                .expect("materialize worker returns after its report")
+        );
+        worker.join().expect("materialize worker completes");
+    }
 }

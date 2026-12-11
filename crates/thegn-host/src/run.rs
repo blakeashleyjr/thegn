@@ -11211,6 +11211,19 @@ async fn event_loop<T: Terminal>(
                 &mut input_at,
             )
         };
+        // A leaf can be parked or closed before its materialize kick consumes
+        // the provider-health handoff. Pane ids are monotonic, so discard any
+        // record whose leaf has left every tab to keep the loop-owned map
+        // bounded over the lifetime of the UI.
+        if !pending_connect_failures.is_empty() {
+            let live_leaf_ids: std::collections::HashSet<u32> = session
+                .worktrees
+                .iter()
+                .flat_map(|group| group.tabs.iter())
+                .flat_map(|tab| tab.center.pane_ids())
+                .collect();
+            pending_connect_failures.retain(|leaf_id, _| live_leaf_ids.contains(leaf_id));
+        }
         let budget_exhausted = drain_summary.budget_exhausted;
         // Attribute the PTY chunks/bytes drained this wake + the drain's
         // loop-thread cost. Only iterations that actually drained sample
