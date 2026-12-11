@@ -236,6 +236,37 @@ fn pipe_step_error(step: &str, fix: &str, error: PipeError) -> String {
         PipeError::Budget { limit } => format!(
             "{step} exceeded the remote sync budget of {limit} bytes and was aborted; {fix}"
         ),
+        PipeError::Timeout { secs } => {
+            let class =
+                thegn_core::transport_error::classify_exec(None, true, "");
+            let retry = if class == thegn_core::transport_error::ErrorClass::Transient {
+                "retryable"
+            } else {
+                "not retryable"
+            };
+            format!("{step}: SSH transfer timed out after {secs}s ({retry})")
+        }
+        PipeError::ExecFailure { kind, class } => {
+            use thegn_core::transport_error::{ErrorClass, ExecFailureKind};
+            let retry = if class == ErrorClass::Transient {
+                "retryable"
+            } else {
+                "not retryable"
+            };
+            match kind {
+                ExecFailureKind::Unreachable => format!(
+                    "environment degraded: {step}: remote host unreachable ({retry})"
+                ),
+                ExecFailureKind::Authentication => {
+                    format!("{step}: SSH authentication rejected ({retry})")
+                }
+                ExecFailureKind::Timeout => format!("{step}: SSH timed out ({retry})"),
+                ExecFailureKind::Interrupted => {
+                    format!("{step}: SSH transfer interrupted ({retry})")
+                }
+                ExecFailureKind::Other => format!("{step}: SSH command failed ({retry})"),
+            }
+        }
         other => format!("{step}: {other}"),
     }
 }
@@ -607,19 +638,28 @@ fn sync_worktree_uncached(
     }
 
     // 2. Stream a bundle of HEAD's history, then clone it on the remote.
-    runner.pipe_local_to_host(
-        &[
-            "git".into(),
-            "-C".into(),
-            worktree.into(),
-            "bundle".into(),
-            "create".into(),
-            "-".into(),
-            "HEAD".into(),
-        ],
-        &format!("set -C; cat > {}.bundle", q(&dir)),
-        secs(600),
-    )?;
+    runner
+        .pipe_local_to_host_bounded(
+            &[
+                "git".into(),
+                "-C".into(),
+                worktree.into(),
+                "bundle".into(),
+                "create".into(),
+                "-".into(),
+                "HEAD".into(),
+            ],
+            &format!("set -C; cat > {}.bundle", q(&dir)),
+            secs(600),
+            u64::MAX,
+        )
+        .map_err(|error| {
+            pipe_step_error(
+                "git bundle",
+                "check the local Git worktree and retry",
+                error,
+            )
+        })?;
     if !reused {
         let (ok, _o, err) = runner.host_exec(
             &format!(
@@ -757,6 +797,39 @@ mod tests {
         Arc, Barrier,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[cfg(unix)]
+    fn fake_ssh_runner(
+        script: &str,
+    ) -> (
+        thegn_svc::host::OciRunner,
+        tempfile::TempDir,
+        thegn_core::testenv::EnvGuard,
+    ) {
+        let dir = tempfile::tempdir().expect("fake ssh directory");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("create fake bin");
+        let ssh = bin.join("ssh");
+        std::fs::write(&ssh, format!("#!/bin/sh\n{script}\n")).expect("write fake ssh");
+        thegn_core::fsperm::make_executable_for_test(&ssh).expect("make fake ssh executable");
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let env = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let ssh = thegn_core::placement::SshPlacement::plain(
+            "build-host-1".into(),
+            22,
+            false,
+            thegn_core::placement::TransportKind::Ssh,
+        );
+        (
+            thegn_svc::host::OciRunner::new(thegn_core::placement::Placement::Ssh(ssh)),
+            dir,
+            env,
+        )
+    }
 
     #[test]
     fn remote_sync_sealed_ssh_none_refuses_a_bare_remote_shell() {
@@ -1286,12 +1359,68 @@ mod tests {
         assert!(budget.contains("tracked diff"), "{budget}");
         assert!(budget.contains("42 bytes"), "{budget}");
         assert!(budget.contains("commit or revert"), "{budget}");
+    }
+
+    #[test]
+    fn ssh_timeout_classified() {
         let timeout = pipe_step_error(
             "untracked files",
             "unused",
             thegn_svc::host::PipeError::Timeout { secs: 7 },
         );
-        assert_eq!(timeout, "untracked files: pipe: timed out after 7s");
+        assert_eq!(
+            timeout,
+            "untracked files: SSH transfer timed out after 7s (retryable)"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_unreachable_marks_env_degraded() {
+        let (runner, _dir, _env) = fake_ssh_runner(
+            "cat >/dev/null; printf 'Connection timed out' >&2; exit 255",
+        );
+        let producer = vec!["sh".to_string(), "-c".to_string(), "printf x".to_string()];
+        let pipe_error = runner
+            .pipe_local_to_host_bounded(
+                &producer,
+                "cat >/dev/null",
+                std::time::Duration::from_secs(5),
+                u64::MAX,
+            )
+            .expect_err("fake SSH reports an unreachable host");
+        let error = pipe_step_error("tracked diff", "unused", pipe_error);
+        assert!(error.contains("environment degraded"), "{error}");
+        assert!(error.contains("retryable"), "{error}");
+    }
+
+    #[test]
+    fn ssh_auth_failure_is_redacted_and_not_retryable() {
+        let error = pipe_step_error(
+            "git bundle",
+            "unused",
+            thegn_svc::host::PipeError::ExecFailure {
+                kind: thegn_core::transport_error::ExecFailureKind::Authentication,
+                class: thegn_core::transport_error::ErrorClass::Permanent,
+            },
+        );
+        assert!(error.contains("authentication rejected"), "{error}");
+        assert!(error.contains("not retryable"), "{error}");
+        assert!(!error.contains("Permission denied"), "{error}");
+    }
+
+    #[test]
+    fn ssh_mid_stream_exit_is_reported_as_interrupted() {
+        let error = pipe_step_error(
+            "tracked diff",
+            "unused",
+            thegn_svc::host::PipeError::ExecFailure {
+                kind: thegn_core::transport_error::ExecFailureKind::Interrupted,
+                class: thegn_core::transport_error::ErrorClass::Transient,
+            },
+        );
+        assert!(error.contains("transfer interrupted"), "{error}");
+        assert!(error.contains("retryable"), "{error}");
     }
 
     #[test]

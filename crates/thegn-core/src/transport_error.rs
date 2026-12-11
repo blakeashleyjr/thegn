@@ -20,6 +20,58 @@ pub enum ErrorClass {
     Permanent,
 }
 
+/// Transport-level outcome for an SSH control command. The class remains the
+/// retry policy; this kind preserves why the transfer failed for callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecFailureKind {
+    Unreachable,
+    Authentication,
+    Timeout,
+    Interrupted,
+    Other,
+}
+
+/// Classify the recognizable SSH failure while retaining the shared retry
+/// policy from `classify_exec`.
+pub fn classify_exec_failure(
+    exit_code: Option<i32>,
+    timed_out: bool,
+    stderr: &str,
+) -> (ExecFailureKind, ErrorClass) {
+    let class = classify_exec(exit_code, timed_out, stderr);
+    if timed_out {
+        return (ExecFailureKind::Timeout, class);
+    }
+    if exit_code != Some(255) {
+        return (ExecFailureKind::Other, class);
+    }
+    let low = stderr.to_lowercase();
+    if ["permission denied", "too many authentication failures"]
+        .iter()
+        .any(|pattern| low.contains(pattern))
+    {
+        return (ExecFailureKind::Authentication, class);
+    }
+    if [
+        "could not resolve hostname",
+        "name or service not known",
+        "no route to host",
+        "network is unreachable",
+        "connection timed out",
+        "connection refused",
+        "operation timed out",
+    ]
+    .iter()
+    .any(|pattern| low.contains(pattern))
+    {
+        return (ExecFailureKind::Unreachable, class);
+    }
+    if exit_code == Some(255) {
+        return (ExecFailureKind::Interrupted, class);
+    }
+    (ExecFailureKind::Other, class)
+}
+
 /// A failure message carrying its retry classification — the error type of
 /// the host-runner seam, so retry ladders upstream know whether another
 /// attempt is worth it without re-parsing strings.
@@ -232,6 +284,29 @@ mod tests {
                 "exit={code:?} timed_out={to} stderr={err:?}"
             );
         }
+    }
+
+    #[test]
+    fn exec_failure_kind_preserves_transport_cause_and_retryability() {
+        use ErrorClass::{Permanent, Transient};
+        use ExecFailureKind::{Authentication, Interrupted, Timeout, Unreachable};
+
+        assert_eq!(
+            classify_exec_failure(Some(255), false, "connect to host: Connection timed out"),
+            (Unreachable, Transient)
+        );
+        assert_eq!(
+            classify_exec_failure(Some(255), false, "Permission denied (publickey)."),
+            (Authentication, Permanent)
+        );
+        assert_eq!(
+            classify_exec_failure(Some(255), true, ""),
+            (Timeout, Transient)
+        );
+        assert_eq!(
+            classify_exec_failure(Some(255), false, "Connection reset"),
+            (Interrupted, Transient)
+        );
     }
 
     #[test]
