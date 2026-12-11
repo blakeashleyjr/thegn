@@ -764,8 +764,9 @@ is required.
 
 - **WHEN** a DigitalOcean droplet is created
 - **THEN** an intent record is ledgered before the create call and the
-  label/tag-scoped reaper enforces `max_lifetime_secs` and destroys unledgered
-  managed droplets — identical to the Hetzner path
+  label/tag-scoped reaper enforces `max_lifetime_secs` only for a readable
+  ledger record whose provider kind, account and immutable object id match;
+  unledgered managed droplets are quarantined for reconciliation
 
 ### Requirement: Fly.io is a CLI-free managed sandbox provider
 

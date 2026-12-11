@@ -345,7 +345,7 @@ fn fenced_cleanup(
 }
 
 pub(crate) fn record_account_matches(record: &registry::VpsRecord, ours: &str) -> bool {
-    record.account.is_empty() || record.account == ours
+    !record.account.is_empty() && !ours.is_empty() && record.account == ours
 }
 
 fn cleanup_candidates(
@@ -810,7 +810,7 @@ mod tests {
         assert!(record_account_matches(&record, "acct1-ours"));
         assert!(!record_account_matches(&record, "acct1-other"));
         record.account.clear();
-        assert!(record_account_matches(&record, "acct1-other"));
+        assert!(!record_account_matches(&record, "acct1-other"));
     }
 
     #[test]

@@ -102,6 +102,12 @@ thegn SHALL compare the current capacity ownership row with the row used to
 plan scale-down immediately before invoking the provider destroy operation. A
 missing, unreadable, or changed row MUST cancel that planned destroy and keep
 the host running for a later pass.
+The plan SHALL also bind the provider account and exact immutable resource
+generation. Immediately before mutation, the provider broker SHALL revalidate
+that identity and that the host remains drained; capacity, host and meter
+retirement SHALL be conditional on the same generation. Cost and capacity
+diagnostics SHALL show the credential-free owner, canonical account,
+generation and whether ownership is owned, legacy or quarantined.
 
 #### Scenario: A replaced capacity row cancels stale scale-down
 

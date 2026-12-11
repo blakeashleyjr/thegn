@@ -454,14 +454,13 @@ fn auto_host_name(size: &str, nonce: [u8; 8]) -> String {
 
 #[derive(Debug, PartialEq, Eq)]
 enum AutoOrphan {
-    Reap,
     Quarantine(&'static str),
     Skip,
 }
 
 /// Pure ownership/orphan classification for an old, unregistered `tg-auto-*`
-/// engine host. The exact `tg-ctl` id is the ownership proof; `tg-host` alone
-/// no longer is.
+/// engine host. Labels locate candidates only. Without a readable capacity
+/// ownership record and an exact-object mutation fence, candidates quarantine.
 fn classify_auto_orphan(
     inst: &thegn_svc::vps::VpsInstance,
     ours_ctl: &str,
@@ -479,7 +478,9 @@ fn classify_auto_orphan(
         return AutoOrphan::Skip;
     }
     match thegn_svc::vps::controller::classify_ownership(&inst.labels, ours_ctl, ours_host) {
-        thegn_svc::vps::controller::Ownership::Ours => AutoOrphan::Reap,
+        thegn_svc::vps::controller::Ownership::Ours => AutoOrphan::Quarantine(
+            "matching controller label has no capacity ownership record; reconcile the provider ledger before cleanup",
+        ),
         thegn_svc::vps::controller::Ownership::LegacyHost => AutoOrphan::Quarantine(
             "legacy tg-host label without a controller id; ownership is ambiguous",
         ),
@@ -488,9 +489,8 @@ fn classify_auto_orphan(
     }
 }
 
-/// Destroy `tg-auto-*` instances that exist at the vendor but have no
-/// capacity row and are older than the orphan threshold (a crash between
-/// create and register). Only an exact `tg-ctl` match authorizes destruction.
+/// Quarantine old `tg-auto-*` candidates without a capacity row. Labels
+/// locate candidates only; they do not authorize a provider mutation.
 fn reap_unregistered(cfg: &Config, _db: &Db, rows: &[HostCapacityRow]) {
     let ours_ctl = match thegn_svc::vps::controller::controller_id() {
         Ok(id) => id,
@@ -509,12 +509,37 @@ fn reap_unregistered(cfg: &Config, _db: &Db, rows: &[HostCapacityRow]) {
         }
         let pc = lane_provider_config(cfg, t);
         let Some(provider) = crate::provider_factory::vps_provider_for(&pc, "reap-probe") else {
+            thegn_core::msg::warn(&format!(
+                "placement: autoscale orphan scan for {}/{} skipped: provider credentials or managed identity unavailable; no candidates changed",
+                t.provider, t.size
+            ));
             continue;
         };
-        let Ok(instances) =
-            crate::agent::block_on_provider(|| async { provider.list_detailed_priority().await })
-        else {
-            continue;
+        let instances = match crate::agent::block_on_provider(|| async {
+            provider.list_detailed_inventory(true).await
+        }) {
+            Ok(thegn_svc::vps::Inventory::Complete(instances)) => instances,
+            Ok(thegn_svc::vps::Inventory::Partial { reason, .. }) => {
+                thegn_core::msg::warn(&format!(
+                    "placement: autoscale orphan scan for {}/{} incomplete ({reason}); no candidates changed",
+                    t.provider, t.size
+                ));
+                continue;
+            }
+            Ok(thegn_svc::vps::Inventory::Unknown(reason)) => {
+                thegn_core::msg::warn(&format!(
+                    "placement: autoscale orphan scan for {}/{} unavailable ({reason}); no candidates changed",
+                    t.provider, t.size
+                ));
+                continue;
+            }
+            Err(error) => {
+                thegn_core::msg::warn(&format!(
+                    "placement: autoscale orphan scan for {}/{} failed ({error:#}); no candidates changed",
+                    t.provider, t.size
+                ));
+                continue;
+            }
         };
         for inst in instances {
             match classify_auto_orphan(&inst, &ours_ctl, &ours, rows, now) {
@@ -523,20 +548,6 @@ fn reap_unregistered(cfg: &Config, _db: &Db, rows: &[HostCapacityRow]) {
                     "placement: quarantined unregistered engine host {}: {reason}; not destroyed",
                     inst.name
                 )),
-                AutoOrphan::Reap => {
-                    let name = inst.name.clone();
-                    match crate::agent::block_on_provider(|| async {
-                        use thegn_svc::provider::RemoteProvider;
-                        provider.destroy(&name).await
-                    }) {
-                        Ok(()) => thegn_core::msg::warn(&format!(
-                            "placement: reaped unregistered engine host {name} (crashed create?)"
-                        )),
-                        Err(error) => thegn_core::msg::warn(&format!(
-                            "placement: destroy of unregistered engine host {name} failed: {error:#}; will retry next scan"
-                        )),
-                    }
-                }
             }
         }
     }
@@ -690,17 +701,18 @@ mod tests {
             AutoOrphan::Skip,
             "a different controller label decides ownership alone"
         );
-        // Same shape but with our exact controller identity ⇒ reapable orphan.
+        // A matching controller label locates it, but cannot authorize a
+        // destroy without a readable fenced ownership record.
         let ours = auto_inst(
             "tg-auto-cx32-abc123",
             Some("other-host-xyz"),
             Some(&"a".repeat(32)),
             1_000_000,
         );
-        assert_eq!(
+        assert!(matches!(
             classify_auto_orphan(&ours, &"a".repeat(32), "our-host-abc", &rows, now),
-            AutoOrphan::Reap
-        );
+            AutoOrphan::Quarantine(_)
+        ));
     }
 
     #[test]
@@ -771,10 +783,10 @@ mod tests {
             Some(&ours_ctl),
             1_000_000,
         );
-        assert_eq!(
+        assert!(matches!(
             classify_auto_orphan(&ours, &ours_ctl, "our-host-abc", &rows, now),
-            AutoOrphan::Reap
-        );
+            AutoOrphan::Quarantine(_)
+        ));
         let foreign_ctl = "b".repeat(32);
         let foreign = auto_inst(
             "tg-auto-cx32-0000000000000002",
