@@ -844,7 +844,8 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     .await?;
     // A quota response is the only failure that triggers an automatic retry.
     // Retry at most once and only on a distinct backend with known headroom;
-    // operator pins are authoritative and never silently switched.
+    // an unknown snapshot may select the initial launch but cannot justify a
+    // quota failover. Operator pins are authoritative and never switched.
     if let (Some(current), Some(role)) = (
         backend.as_deref(),
         cfg.agents.iter().find(|entry| entry.name == agent),
@@ -878,10 +879,9 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             let attempted = vec![current.to_string()];
             let (cfg_for_select, agent_for_select) = (cfg.clone(), agent.clone());
             let next = tokio::task::spawn_blocking(move || {
-                super::agent::choose_backend_excluding(
+                super::agent::choose_backend_for_retry_excluding(
                     &cfg_for_select,
                     &agent_for_select,
-                    None,
                     &attempted,
                 )
             })

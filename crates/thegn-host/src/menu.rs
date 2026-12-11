@@ -2823,6 +2823,55 @@ mod tests {
     }
 
     #[test]
+    fn live_usage_consent_is_readable_on_narrow_terminal_and_enter_cancels() {
+        let mut menu =
+            confirm_menu_default_cancel("Live usage consent", "", "usage-network", String::new())
+                .with_body_lines([
+                    "Claude token goes to api.anthropic.com.".into(),
+                    "Antigravity token goes to Google's quota API.".into(),
+                    "Codex app-server queries OpenAI for quota.".into(),
+                    "Requests run once per usage poll (60s minimum).".into(),
+                    "Claude OAuth is intended for native apps;".into(),
+                    "third-party token routing is unsupported.".into(),
+                ]);
+        assert_eq!(menu.selected(), 1);
+        assert_eq!(
+            menu.handle_key(&KeyCode::Enter, NONE),
+            MenuOutcome::Pick(MenuChoice::Dismiss)
+        );
+
+        let mut menu =
+            confirm_menu_default_cancel("Live usage consent", "", "usage-network", String::new())
+                .with_body_lines([
+                    "Claude token goes to api.anthropic.com.".into(),
+                    "Antigravity token goes to Google's quota API.".into(),
+                    "Codex app-server queries OpenAI for quota.".into(),
+                    "Requests run once per usage poll (60s minimum).".into(),
+                    "Claude OAuth is intended for native apps;".into(),
+                    "third-party token routing is unsupported.".into(),
+                ]);
+        let mut surface = Surface::new(52, 12);
+        menu.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 52,
+                rows: 12,
+            },
+        );
+        let rendered = surface.screen_chars_to_string();
+        assert!(rendered.contains("api.anthropic.com"), "{rendered:?}");
+        assert!(rendered.contains("OpenAI for quota"), "{rendered:?}");
+        assert!(rendered.contains("60s minimum"), "{rendered:?}");
+        assert!(rendered.contains("third-party token"), "{rendered:?}");
+        assert_eq!(
+            menu.handle_key(&KeyCode::Char('n'), NONE),
+            MenuOutcome::Pick(MenuChoice::Dismiss)
+        );
+    }
+
+    #[test]
     fn host_actions_menu_gates_remove_on_db_hosts() {
         // A config host offers p/r/c/x but not remove.
         let cfg_host = host_actions_menu("build-box", "host:build-box", false);

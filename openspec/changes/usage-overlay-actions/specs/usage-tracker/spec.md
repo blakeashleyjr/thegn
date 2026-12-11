@@ -5,20 +5,25 @@
 ### Requirement: Live usage fetch consent is confirmed in the overlay
 
 When `[usage] allow_network` is false, the Usage overlay SHALL offer `n` to
-open a confirmation that names the saved Claude token transmission destination
-and cadence. A yes SHALL persist `usage.allow_network = true` through the
-checked config writer and trigger a usage refresh; a no SHALL leave config
-unchanged.
+open a multiline confirmation naming the Claude OAuth token destination, the
+Antigravity token destination, the Codex app-server quota query, and the usage
+polling cadence. The prompt SHALL
+state that Claude subscription OAuth is intended for native apps and that this
+fallback is unsupported. The prompt SHALL default to cancel, so Enter, `n`, or
+Esc leaves consent off. Explicit `y` SHALL persist `usage.allow_network = true`
+through the checked config writer and trigger a usage refresh.
 
 #### Scenario: User enables live fetch
 
 - **WHEN** the user confirms the overlay prompt
 - **THEN** consent is saved and an immediate usage refresh starts
+- **AND** the user explicitly chose `y` rather than accepting the default
 
 #### Scenario: User declines live fetch
 
 - **WHEN** the user dismisses or declines the prompt
 - **THEN** consent remains off and no config write occurs
+- **AND** Enter alone selects cancel
 
 ### Requirement: Hidden usage accounts can be revealed for one session
 
