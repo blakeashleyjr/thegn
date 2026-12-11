@@ -4,8 +4,8 @@
 //! deterministically, plus the leak-safety ledger flow (intent → ready →
 //! removed-on-destroy). Mirrors `sprites_mock.rs`.
 //!
-//! One #[test] only: the registry lives under `XDG_STATE_HOME` (legacy `THEGN_DIR`), set process-wide
-//! here — parallel tests in this binary would race the env var.
+//! The round-trip test sets `XDG_STATE_HOME` (legacy `THEGN_DIR`) process-wide
+//! to isolate the registry; the mismatch diagnostic test does not touch registry state.
 //!
 //! Run: `cargo test -p thegn-svc --test vps_mock`.
 
@@ -246,8 +246,7 @@ fn create_list_destroy_round_trip_with_ledger() {
     // and finalizes the ledger record.
     let handle = rt.block_on(p.create()).expect("create");
     assert_eq!(
-        handle.id,
-        "tg-mock-1",
+        handle.id, "tg-mock-1",
         "Hetzner create: handle uses configured instance name"
     );
     let reqs = recorded.lock().unwrap().clone();
@@ -257,7 +256,12 @@ fn create_list_destroy_round_trip_with_ledger() {
         ("GET", "/v1/ssh_keys?page=1&per_page=50"),
         "Hetzner SSH key lookup: request method and first-page path"
     );
-    assert_authorization("Hetzner", "SSH key lookup", &key_list.auth, "Bearer mock-token");
+    assert_authorization(
+        "Hetzner",
+        "SSH key lookup",
+        &key_list.auth,
+        "Bearer mock-token",
+    );
     let key_create = reqs
         .iter()
         .find(|request| request.method == "POST" && request.path == "/v1/ssh_keys")
@@ -270,7 +274,7 @@ fn create_list_destroy_round_trip_with_ledger() {
         key_create
             .body
             .contains("thegn-managed-2e1ad7181aa2e3d23c0e200ac43abb55"),
-            "Hetzner SSH key registration: request uses the managed key name"
+        "Hetzner SSH key registration: request uses the managed key name"
     );
     let create = &reqs[2];
     assert_eq!(
@@ -288,8 +292,7 @@ fn create_list_destroy_round_trip_with_ledger() {
         "Hetzner create: registered SSH key id"
     );
     assert_eq!(
-        body["labels"]["managed-by"],
-        "thegn",
+        body["labels"]["managed-by"], "thegn",
         "Hetzner create: ownership label"
     );
     let ud = body["user_data"].as_str().unwrap();
@@ -303,12 +306,22 @@ fn create_list_destroy_round_trip_with_ledger() {
     );
     // Ledger finalized (skip_ready_wait ⇒ ip empty, but state is ready).
     let rec = registry::read("tg-mock-1").expect("ledger record");
-    assert_eq!(rec.state, "ready", "Hetzner create: ledger reaches ready state");
-    assert_eq!(rec.instance_id, "101", "Hetzner create: ledger stores provider instance id");
+    assert_eq!(
+        rec.state, "ready",
+        "Hetzner create: ledger reaches ready state"
+    );
+    assert_eq!(
+        rec.instance_id, "101",
+        "Hetzner create: ledger stores provider instance id"
+    );
 
     // --- list: label-filtered server-side.
     let names = rt.block_on(p.list()).expect("list");
-    assert_eq!(names, vec!["tg-mock-1"], "Hetzner list: returns managed instance name");
+    assert_eq!(
+        names,
+        vec!["tg-mock-1"],
+        "Hetzner list: returns managed instance name"
+    );
     let last = recorded.lock().unwrap().last().unwrap().clone();
     assert!(
         last.path.contains("label_selector=managed-by%3Dthegn"),
@@ -322,7 +335,10 @@ fn create_list_destroy_round_trip_with_ledger() {
     // --- resolve_ip falls back to the API when the ledger has no ip yet, and
     // persists what it finds.
     let ip = rt.block_on(p.resolve_ip("tg-mock-1")).expect("ip");
-    assert_eq!(ip, "203.0.113.9", "Hetzner resolve_ip: returns public IPv4 address");
+    assert_eq!(
+        ip, "203.0.113.9",
+        "Hetzner resolve_ip: returns public IPv4 address"
+    );
     assert_eq!(
         registry::read("tg-mock-1").unwrap().ip,
         "203.0.113.9",

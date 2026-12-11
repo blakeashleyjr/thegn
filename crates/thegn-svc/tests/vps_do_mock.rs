@@ -5,7 +5,8 @@
 //! ledger flow. Mirrors `vps_mock.rs` (Hetzner), proving the shared driver +
 //! `VpsShaper` seam works unchanged for a second vendor with flat-tag scoping.
 //!
-//! One #[test] only: the registry lives under `XDG_STATE_HOME` (legacy `THEGN_DIR`), set process-wide.
+//! The round-trip test sets `XDG_STATE_HOME` (legacy `THEGN_DIR`) process-wide
+//! to isolate the registry; the mismatch diagnostic test does not touch registry state.
 //!
 //! Run: `cargo test -p thegn-svc --test vps_do_mock`.
 
@@ -167,8 +168,7 @@ fn create_list_destroy_round_trip_with_ledger() {
     // --- create: registers our key, posts the droplet, finalizes the ledger.
     let handle = rt.block_on(p.create()).expect("create");
     assert_eq!(
-        handle.id,
-        "tg-do-1",
+        handle.id, "tg-do-1",
         "DigitalOcean create: handle uses configured instance name"
     );
     let reqs = recorded.lock().unwrap().clone();
@@ -178,11 +178,15 @@ fn create_list_destroy_round_trip_with_ledger() {
         ("GET", "/v2/account/keys?page=1&per_page=200"),
         "DigitalOcean SSH key lookup: request method and first-page path"
     );
-    assert_authorization("DigitalOcean", "SSH key lookup", &key_list.auth, "Bearer mock-token");
+    assert_authorization(
+        "DigitalOcean",
+        "SSH key lookup",
+        &key_list.auth,
+        "Bearer mock-token",
+    );
     let key_create = &reqs[1];
     assert_eq!(
-        key_create.method,
-        "POST",
+        key_create.method, "POST",
         "DigitalOcean SSH key registration: request method"
     );
     assert!(
@@ -197,8 +201,14 @@ fn create_list_destroy_round_trip_with_ledger() {
     );
     let body: serde_json::Value = serde_json::from_str(&create.body).unwrap();
     assert_eq!(body["name"], "tg-do-1", "DigitalOcean create: droplet name");
-    assert_eq!(body["size"], "s-1vcpu-2gb", "DigitalOcean create: droplet size");
-    assert_eq!(body["image"], "ubuntu-24-04-x64", "DigitalOcean create: image");
+    assert_eq!(
+        body["size"], "s-1vcpu-2gb",
+        "DigitalOcean create: droplet size"
+    );
+    assert_eq!(
+        body["image"], "ubuntu-24-04-x64",
+        "DigitalOcean create: image"
+    );
     assert_eq!(body["region"], "nyc3", "DigitalOcean create: region");
     assert_eq!(
         body["ssh_keys"],
@@ -228,21 +238,26 @@ fn create_list_destroy_round_trip_with_ledger() {
     );
     // Ledger finalized (skip_ready_wait ⇒ ip empty, state ready, id from create).
     let rec = registry::read("tg-do-1").expect("ledger record");
-    assert_eq!(rec.state, "ready", "DigitalOcean create: ledger reaches ready state");
     assert_eq!(
-        rec.provider,
-        "digitalocean",
+        rec.state, "ready",
+        "DigitalOcean create: ledger reaches ready state"
+    );
+    assert_eq!(
+        rec.provider, "digitalocean",
         "DigitalOcean create: ledger records provider"
     );
     assert_eq!(
-        rec.instance_id,
-        "101",
+        rec.instance_id, "101",
         "DigitalOcean create: ledger stores provider instance id"
     );
 
     // --- list: single-tag server-side filter.
     let names = rt.block_on(p.list()).expect("list");
-    assert_eq!(names, vec!["tg-do-1"], "DigitalOcean list: returns managed droplet name");
+    assert_eq!(
+        names,
+        vec!["tg-do-1"],
+        "DigitalOcean list: returns managed droplet name"
+    );
     let last = recorded.lock().unwrap().last().unwrap().clone();
     assert!(
         last.path.contains("tag_name=tg-managed"),
@@ -256,7 +271,10 @@ fn create_list_destroy_round_trip_with_ledger() {
     // --- resolve_ip falls back to the API (ledger ip empty), reads the PUBLIC
     // v4 address, and persists it.
     let ip = rt.block_on(p.resolve_ip("tg-do-1")).expect("ip");
-    assert_eq!(ip, "203.0.113.9", "DigitalOcean resolve_ip: returns public IPv4 address");
+    assert_eq!(
+        ip, "203.0.113.9",
+        "DigitalOcean resolve_ip: returns public IPv4 address"
+    );
     assert_eq!(
         registry::read("tg-do-1").unwrap().ip,
         "203.0.113.9",

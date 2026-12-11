@@ -13,6 +13,50 @@ use vercel_mock_support::*;
 // --- control plane -----------------------------------------------------------
 
 #[test]
+fn authorization_custody_mismatch_diagnostic_redacts_values() {
+    let actual = "synthetic-actual-token-sentinel";
+    let expected = "synthetic-expected-token-sentinel";
+    let failure = std::panic::catch_unwind(|| assert_authorization(actual, expected))
+        .expect_err("deliberately mismatched Vercel authorization must fail");
+    let message = failure
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| failure.downcast_ref::<&str>().copied())
+        .expect("authorization assertion panic has a text payload");
+
+    assert!(
+        message.contains("Vercel request custody: authorization header"),
+        "Vercel authorization mismatch identifies the custody check"
+    );
+    assert!(
+        !message.contains(actual) && !message.contains(expected),
+        "Vercel authorization mismatch omits both authorization values"
+    );
+}
+
+#[test]
+fn error_custody_mismatch_diagnostic_redacts_synthetic_token() {
+    let token = "synthetic-error-token-sentinel";
+    let shown = format!("simulated provider error contains {token}");
+    let failure = std::panic::catch_unwind(|| assert_error_excludes_token(&shown, token))
+        .expect_err("deliberately leaked synthetic token must fail custody check");
+    let message = failure
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| failure.downcast_ref::<&str>().copied())
+        .expect("error custody assertion panic has a text payload");
+
+    assert!(
+        message.contains("Vercel error custody: rendered error excludes the token"),
+        "Vercel error custody mismatch identifies the redaction check"
+    );
+    assert!(
+        !message.contains(token),
+        "Vercel error custody mismatch omits the synthetic token"
+    );
+}
+
+#[test]
 fn create_get_list_encode_method_path_scope_and_auth() {
     let mock = Mock::start(|r| match (r.method.as_str(), r.path()) {
         ("POST", "/v3/sandboxes") => Reply::json("200 OK", sandbox_json("tg-a")),
