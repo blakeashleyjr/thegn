@@ -21,6 +21,25 @@ impl ThemeId {
         Self(format!("theme-v1-{hex}"))
     }
 
+    /// Create an independent identity for a newly-authored theme.
+    pub fn new() -> Self {
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let sequence = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let digest =
+            Sha256::digest(format!("{}:{timestamp}:{sequence}", std::process::id()).as_bytes());
+        let hex = digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        Self(format!("theme-v1-{hex}"))
+    }
+
     /// Parse and validate an externally supplied versioned ID.
     pub fn parse(value: &str) -> Option<Self> {
         let id = Self(value.to_owned());
@@ -71,16 +90,30 @@ impl<'a> ThemeCatalog<'a> {
         &self,
         selection: &str,
     ) -> Result<Option<&'a crate::theme_user::UserTheme>, ThemeSelectionError> {
-        let candidates = if let Some(id) = ThemeId::parse(selection) {
+        let id_candidates = ThemeId::parse(selection).map(|id| {
             self.users
                 .iter()
                 .filter(move |theme| theme.id() == id)
                 .collect::<Vec<_>>()
-        } else {
-            self.users
-                .iter()
-                .filter(|theme| matches(&theme.meta.name, selection))
-                .collect::<Vec<_>>()
+        });
+        let name_candidates = self
+            .users
+            .iter()
+            .filter(|theme| matches(&theme.meta.name, selection))
+            .collect::<Vec<_>>();
+        let candidates = match id_candidates {
+            Some(ids) if !ids.is_empty() && !name_candidates.is_empty() => {
+                if ids
+                    .iter()
+                    .any(|id| name_candidates.iter().any(|name| id.id() == name.id()))
+                {
+                    ids
+                } else {
+                    return Err(ThemeSelectionError::Ambiguous);
+                }
+            }
+            Some(ids) if !ids.is_empty() => ids,
+            _ => name_candidates,
         };
         match candidates.as_slice() {
             [] => Ok(None),
@@ -133,5 +166,31 @@ mod tests {
         assert!(ThemeId::for_name("Café").is_valid());
         assert_eq!(ThemeId::for_name("Café"), ThemeId::for_name("Cafe\u{301}"));
         assert!(ThemeId::parse("theme-v2-not-an-id").is_none());
+    }
+
+    #[test]
+    fn id_shaped_legacy_names_resolve_as_names_and_id_name_conflicts_are_ambiguous() {
+        let name = format!("theme-v1-{}", "a".repeat(64));
+        let legacy_name = crate::theme_user::UserTheme::from_palette(
+            name.clone(),
+            &crate::theme::Palette::default(),
+        );
+        let catalog = super::ThemeCatalog::new(std::slice::from_ref(&legacy_name));
+        assert_eq!(
+            catalog.resolve_user(&name).unwrap().map(|theme| theme.id()),
+            Some(legacy_name.id())
+        );
+
+        let id_owner = crate::theme_user::UserTheme::from_palette(
+            "ID owner",
+            &crate::theme::Palette::default(),
+        );
+        let mut id_owner = id_owner;
+        id_owner.meta.id = Some(ThemeId::parse(&name).unwrap());
+        let conflict = [legacy_name, id_owner];
+        assert_eq!(
+            super::ThemeCatalog::new(&conflict).resolve_user(&name),
+            Err(super::ThemeSelectionError::Ambiguous)
+        );
     }
 }

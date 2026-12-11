@@ -72,17 +72,18 @@ fn print_preview(name: &str, pal: &theme::Palette) {
 }
 
 fn set(name: &str, config_path: &Path) -> Result<()> {
-    let users = read_user_themes(Some(name));
+    let dir = util::thegn_config_dir().join("themes");
+    let (users, warnings) = crate::theme_store::scan_dir(&dir, Some(name));
+    for warning in &warnings {
+        msg::warn(warning);
+    }
     let selection = if thegn_core::theme_identity::is_builtin(name) {
         name.to_owned()
     } else {
-        match thegn_core::theme_identity::ThemeCatalog::new(&users).resolve_user(name) {
-            Ok(Some(theme)) => theme.id().to_string(),
-            Ok(None) => anyhow::bail!("unknown theme `{name}`; run `thegn theme list`"),
-            Err(_) => {
-                anyhow::bail!("theme selection `{name}` is ambiguous; choose a listed theme ID")
-            }
-        }
+        let selection =
+            selection_from_catalog(name, &users, &warnings).map_err(anyhow::Error::msg)?;
+        let (id_users, id_warnings) = crate::theme_store::scan_dir(&dir, Some(&selection));
+        selection_from_catalog(&selection, &id_users, &id_warnings).map_err(anyhow::Error::msg)?
     };
     write_selection(config_path, &selection)?;
     msg::info(&format!(
@@ -92,12 +93,45 @@ fn set(name: &str, config_path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn selection_from_catalog(
+    name: &str,
+    users: &[UserTheme],
+    warnings: &[String],
+) -> Result<String, String> {
+    let ambiguous_in_scan = if thegn_core::theme_identity::ThemeId::parse(name).is_some() {
+        warnings
+            .iter()
+            .any(|warning| warning.contains("ambiguous user theme ID") && warning.contains(name))
+    } else {
+        let identity = thegn_core::theme_identity::identity(name);
+        let filename = format!("{identity}.toml");
+        warnings.iter().any(|warning| {
+            warning.starts_with("ambiguous")
+                && (warning.contains(name)
+                    || warning.contains(&identity)
+                    || (warning.contains("ambiguous user theme ID") && warning.contains(&filename)))
+        })
+    };
+    if ambiguous_in_scan {
+        return Err(format!(
+            "theme selection `{name}` is ambiguous; choose a listed theme ID"
+        ));
+    }
+    match thegn_core::theme_identity::ThemeCatalog::new(users).resolve_user(name) {
+        Ok(Some(theme)) => Ok(theme.id().to_string()),
+        Ok(None) => Err(format!("unknown theme `{name}`; run `thegn theme list`")),
+        Err(_) => Err(format!(
+            "theme selection `{name}` is ambiguous; choose a listed theme ID"
+        )),
+    }
+}
+
 fn import(path: &Path, name: Option<&str>) -> Result<()> {
     let bytes = crate::theme_store::read_bounded(path).map_err(anyhow::Error::msg)?;
     let mut theme = thegn_core::theme_import::import_gogh(&bytes)?;
     if let Some(name) = name {
         theme.meta.name = name.to_owned();
-        theme.meta.id = Some(thegn_core::theme_identity::ThemeId::for_name(name));
+        theme.meta.id = Some(thegn_core::theme_identity::ThemeId::new());
     }
     theme.validate()?;
     let dir = util::thegn_config_dir().join("themes");
@@ -143,6 +177,29 @@ fn read_user_themes(active: Option<&str>) -> Vec<UserTheme> {
         msg::warn(&warning);
     }
     themes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::selection_from_catalog;
+    use thegn_core::theme_user::UserTheme;
+
+    #[test]
+    fn cli_selection_reports_a_quarantined_duplicate_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let palette = thegn_core::theme::Palette::default();
+        let mut first = UserTheme::from_palette("First", &palette);
+        let mut second = UserTheme::from_palette("Second", &palette);
+        second.meta.id = first.meta.id.clone();
+        std::fs::write(dir.path().join("first.toml"), first.to_toml().unwrap()).unwrap();
+        std::fs::write(dir.path().join("second.toml"), second.to_toml().unwrap()).unwrap();
+
+        let (users, warnings) = crate::theme_store::scan_dir(dir.path(), None);
+        assert!(users.is_empty());
+        let id = first.id().to_string();
+        let error = selection_from_catalog(&id, &users, &warnings).unwrap_err();
+        assert!(error.contains("ambiguous"));
+    }
 }
 
 fn write_selection(path: &Path, preset: &str) -> Result<()> {

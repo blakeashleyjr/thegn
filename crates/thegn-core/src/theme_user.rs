@@ -122,7 +122,7 @@ impl UserTheme {
         Self {
             version: USER_THEME_VERSION,
             meta: UserThemeMeta {
-                id: Some(crate::theme_identity::ThemeId::for_name(&name)),
+                id: Some(crate::theme_identity::ThemeId::new()),
                 name,
                 variant: None,
                 origin: None,
@@ -164,6 +164,7 @@ impl UserTheme {
 
     /// Serialize this theme in the stable user-theme format.
     pub fn to_toml(&self) -> Result<String, UserThemeError> {
+        self.validate()?;
         let mut current = self.clone();
         current.ensure_identity();
         current.validate()?;
@@ -272,6 +273,32 @@ mod tests {
         let legacy = UserTheme::from_toml(&legacy).unwrap();
         assert!(legacy.meta.id.is_none());
         assert_eq!(legacy.id(), theme.id());
+    }
+
+    #[test]
+    fn serialization_upgrades_only_valid_legacy_themes() {
+        let current = UserTheme::from_palette("legacy", &Palette::default());
+        let mut legacy = current.clone();
+        legacy.version = LEGACY_USER_THEME_VERSION;
+        legacy.meta.id = None;
+        let serialized = legacy.to_toml().unwrap();
+        let upgraded = UserTheme::from_toml(&serialized).unwrap();
+        assert_eq!(upgraded.version, USER_THEME_VERSION);
+        assert_eq!(
+            upgraded.id(),
+            crate::theme_identity::ThemeId::for_name("legacy")
+        );
+
+        let mut unsupported = current.clone();
+        unsupported.version = USER_THEME_VERSION + 1;
+        assert!(matches!(
+            unsupported.to_toml(),
+            Err(UserThemeError::UnsupportedVersion(_))
+        ));
+
+        let mut missing_current_id = current;
+        missing_current_id.meta.id = None;
+        assert_eq!(missing_current_id.to_toml(), Err(UserThemeError::InvalidId));
     }
 
     #[test]

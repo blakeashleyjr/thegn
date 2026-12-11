@@ -6177,9 +6177,8 @@ fn drain_drag_events(
         (first.x as usize).saturating_sub(1),
     );
     let mut last = first;
-    let mut crossed_slop = press.is_some_and(|(y, x)| {
-        first_position.0.abs_diff(y) > 1 || first_position.1.abs_diff(x) > 1
-    });
+    let mut crossed_slop = press
+        .is_some_and(|(y, x)| first_position.0.abs_diff(y) > 1 || first_position.1.abs_diff(x) > 1);
     loop {
         match next() {
             Some(InputEvent::Mouse(m))
@@ -15422,12 +15421,13 @@ async fn event_loop<T: Terminal>(
                     );
                     if new_cfg.theme.preset != current_config.theme.preset {
                         theme_store.set_active(&new_cfg.theme.preset);
-                        if !theme_users.iter().any(|theme| {
-                            thegn_core::theme_identity::matches(
-                                &theme.meta.name,
-                                &new_cfg.theme.preset,
-                            )
-                        }) && let Err(error) = theme_store.scan()
+                        if !thegn_core::theme_identity::is_builtin(&new_cfg.theme.preset)
+                            && thegn_core::theme_identity::ThemeCatalog::new(&theme_users)
+                                .resolve_user(&new_cfg.theme.preset)
+                                .ok()
+                                .flatten()
+                                .is_none()
+                            && let Err(error) = theme_store.scan()
                         {
                             tracing::debug!(
                                 target: "thegn::theme",

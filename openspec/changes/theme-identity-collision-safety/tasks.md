@@ -5,5 +5,5 @@
 - [x] Report all source paths for duplicate identities and filename mismatches.
 - [x] Cover normalized collisions, built-ins, save refusal, and active-theme pinning.
 - [x] Add versioned theme IDs with legacy-name lookup across config, CLI, builder, watcher, and palette resolution.
-- [x] Cover active-ID pinning beyond the catalog cap and apply during watcher refresh after rename.
+- [x] Cover active-ID pinning beyond the catalog cap, collision claimants beyond the cap, and applying a pre-publication selection against the published renamed generation.
 - [ ] Validate the change and record remote build/test evidence.

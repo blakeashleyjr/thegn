@@ -307,11 +307,16 @@ mod tests {
             Some(user.id())
         );
 
+        let user_id = user.id().to_string();
         let duplicate = user.clone();
         let duplicates = [user, duplicate];
         let ambiguous = crate::theme_identity::ThemeCatalog::new(&duplicates);
         assert_eq!(
             ambiguous.resolve_user("Legacy Name"),
+            Err(crate::theme_identity::ThemeSelectionError::Ambiguous)
+        );
+        assert_eq!(
+            ambiguous.resolve_user(&user_id),
             Err(crate::theme_identity::ThemeSelectionError::Ambiguous)
         );
     }

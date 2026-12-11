@@ -519,8 +519,30 @@ fn process_request(
             theme,
             overrides,
         } => {
-            let result =
-                write_theme_selection(config_path, &preset, overrides.as_deref()).map(|_| theme);
+            let result = if thegn_core::theme_identity::is_builtin(&preset) {
+                write_theme_selection(config_path, &preset, overrides.as_deref()).map(|_| theme)
+            } else {
+                let (themes, warnings) = scan_dir(themes_dir, Some(&preset));
+                match thegn_core::theme_identity::ThemeCatalog::new(&themes).resolve_user(&preset) {
+                    Ok(Some(current)) if current.id() == theme.id() => {
+                        let current = current.clone();
+                        if warnings.iter().any(|warning| {
+                            warning.contains("ambiguous user theme ID")
+                                && warning.contains(current.id().as_str())
+                        }) {
+                            Err(format!("theme selection `{preset}` is ambiguous"))
+                        } else {
+                            write_theme_selection(config_path, &preset, overrides.as_deref())
+                                .map(|_| current)
+                        }
+                    }
+                    Ok(Some(_)) => Err(format!(
+                        "theme selection `{preset}` changed while applying; reopen the builder"
+                    )),
+                    Ok(None) => Err(format!("theme selection `{preset}` is no longer available")),
+                    Err(_) => Err(format!("theme selection `{preset}` is ambiguous")),
+                }
+            };
             publish(result_tx, waker, ThemeStoreResult::Applied(result));
         }
     }
@@ -581,9 +603,6 @@ pub(crate) fn scan_dir_hashed(
         .as_ref()
         .and_then(|id| find_theme_path_by_id(dir, id, &mut warnings));
     let pinned = active.and_then(|selection| {
-        if thegn_core::theme_identity::ThemeId::parse(selection).is_some() {
-            return None;
-        }
         let slug = identity_slug(selection);
         (!slug.is_empty() && slug.len() <= 80 && !thegn_core::theme_identity::is_builtin(selection))
             .then(|| format!("{slug}.toml"))
@@ -928,6 +947,12 @@ pub(crate) fn write_theme_expect(
                     "theme filename collision: `{}` already belongs to `{}`",
                     destination.display(),
                     existing.meta.name
+                ));
+            }
+            if existing.id() != theme.id() {
+                return Err(format!(
+                    "theme `{}` ID does not match the stored theme; it was not overwritten",
+                    theme.meta.name
                 ));
             }
         }
@@ -1311,7 +1336,7 @@ mod tests {
             .unwrap();
         request_tx
             .send(Work::Request(Box::new(Request::Apply {
-                preset: "applied".into(),
+                preset: "prism".into(),
                 theme: applied,
                 overrides: None,
             })))
@@ -1339,64 +1364,51 @@ mod tests {
         let dir = temp_dir("watcher-rename-generation");
         let themes_dir = dir.join("themes");
         std::fs::create_dir_all(&themes_dir).unwrap();
-        write_theme(&themes_dir, &theme("before")).unwrap();
+        let prepublication = theme("before");
+        write_theme(&themes_dir, &prepublication).unwrap();
         let config_path = dir.join("config.toml");
         std::fs::write(&config_path, "[theme]\npreset = \"prism\"\n").unwrap();
-        let (request_tx, request_rx) = mpsc::channel();
-        let (watcher_tx, _watcher_rx) = mpsc::channel();
-        let (result_tx, mut result_rx) = tokio_mpsc::unbounded_channel();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let worker_shutdown = Arc::clone(&shutdown);
-        let worker_themes = themes_dir.clone();
-        let worker_config = config_path.clone();
-        let worker = std::thread::spawn(move || {
-            worker(
-                request_rx,
-                result_tx,
-                None,
-                worker_themes,
-                worker_config,
-                watcher_tx,
-                WorkerState {
-                    shutdown: worker_shutdown,
-                    active: Arc::new(Mutex::new("prism".into())),
-                },
-            );
-        });
-        let _initial = result_rx.blocking_recv().unwrap();
-        request_tx.send(Work::Changed).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        let mut store = ThemeStore::start(
+            None,
+            themes_dir.clone(),
+            config_path.clone(),
+            "prism".into(),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _initial = runtime.block_on(store.initial_catalog());
 
         crate::theme_rename::rename_theme(&themes_dir, "before", "after", Some("prism")).unwrap();
-        let (renamed_themes, _) = scan_dir(&themes_dir, None);
-        let renamed = renamed_themes.into_iter().next().unwrap();
-        request_tx
-            .send(Work::Request(Box::new(Request::Apply {
-                preset: renamed.id().to_string(),
-                theme: renamed.clone(),
-                overrides: None,
-            })))
+        store.scan().unwrap();
+        let (published, _) = runtime.block_on(store.initial_catalog());
+        let renamed = published.into_iter().next().unwrap();
+        assert_eq!(renamed.meta.name, "after");
+        store
+            .apply(prepublication.id().to_string(), prepublication, None)
             .unwrap();
-        drop(request_tx);
-        worker.join().unwrap();
-
-        let mut saw_renamed_generation = false;
-        let mut saw_apply = false;
-        while let Ok(result) = result_rx.try_recv() {
-            match result {
-                ThemeStoreResult::Catalog { themes, .. } => {
-                    saw_renamed_generation |= themes.iter().any(|item| item.id() == renamed.id());
+        let applied = runtime.block_on(async {
+            loop {
+                match store.results.recv().await {
+                    Some(ThemeStoreResult::Applied(result)) => break result.unwrap(),
+                    Some(ThemeStoreResult::Catalog { .. }) => {}
+                    _ => panic!("expected apply result"),
                 }
-                ThemeStoreResult::Applied(Ok(theme)) => {
-                    saw_apply = theme.id() == renamed.id();
-                }
-                _ => {}
             }
-        }
-        assert!(saw_renamed_generation);
-        assert!(saw_apply);
+        });
+        assert_eq!(applied.meta.name, "after");
+        let palette = thegn_core::theme_resolve::palette_with_catalog(
+            applied.id().as_str(),
+            std::slice::from_ref(&applied),
+            &Default::default(),
+            &Default::default(),
+            "#6ee7d8",
+            "#6ee7d8",
+        );
+        assert_eq!(palette, applied.palette().unwrap());
         let config = std::fs::read_to_string(&config_path).unwrap();
-        assert!(config.contains(&renamed.id().to_string()));
+        assert!(config.contains(&applied.id().to_string()));
+        drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1763,6 +1775,33 @@ mod tests {
     }
 
     #[test]
+    fn active_id_claimed_again_beyond_the_catalog_cap_is_quarantined() {
+        let temp = private_temp_dir();
+        let dir = temp.path().join("themes");
+        std::fs::create_dir_all(&dir).unwrap();
+        for index in 0..MAX_THEME_FILES {
+            let candidate = theme(&format!("a-{index:03}"));
+            std::fs::write(
+                dir.join(format!("a-{index:03}.toml")),
+                candidate.to_toml().unwrap(),
+            )
+            .unwrap();
+        }
+        let selected = theme("zz-selected");
+        let mut claimant = theme("zzz-claimant");
+        claimant.meta.id = selected.meta.id.clone();
+        std::fs::write(dir.join("zz-selected.toml"), selected.to_toml().unwrap()).unwrap();
+        std::fs::write(dir.join("zzz-claimant.toml"), claimant.to_toml().unwrap()).unwrap();
+
+        let id = selected.id().to_string();
+        let (themes, warnings) = scan_dir(&dir, Some(&id));
+        assert!(!themes.iter().any(|theme| theme.id().to_string() == id));
+        assert!(warnings.iter().any(|warning| {
+            warning.contains("ambiguous user theme ID") && warning.contains(&id)
+        }));
+    }
+
+    #[test]
     fn bounded_reader_rejects_a_final_component_symlink() {
         let dir = temp_dir("read-symlink");
         let target = dir.join("target.toml");
@@ -1992,17 +2031,18 @@ mod tests {
         let temp = private_temp_dir();
         let dir = temp.path().join("themes");
         std::fs::create_dir_all(&dir).unwrap();
-        write_theme(&dir, &theme("mutable")).unwrap();
+        let original = theme("mutable");
+        write_theme(&dir, &original).unwrap();
         let (themes, _, hashes) = scan_dir_hashed(&dir, None);
         assert_eq!(themes.len(), 1);
         let expected = hashes.get("mutable").copied().unwrap();
-        let mut external = theme("mutable");
+        let mut external = original.clone();
         external.colors.text = "#123456".into();
         let external_bytes = external.to_toml().unwrap();
         let path = dir.join("mutable.toml");
         std::fs::write(&path, external_bytes.as_bytes()).unwrap();
 
-        let mut replacement = theme("mutable");
+        let mut replacement = original;
         replacement.colors.text = "#abcdef".into();
         let error =
             write_theme_expect(&dir, &replacement, SaveExpect::Replace(expected)).unwrap_err();
@@ -2015,11 +2055,12 @@ mod tests {
         let temp = private_temp_dir();
         let dir = temp.path().join("themes");
         std::fs::create_dir_all(&dir).unwrap();
-        write_theme(&dir, &theme("mutable")).unwrap();
+        let original = theme("mutable");
+        write_theme(&dir, &original).unwrap();
         let (themes, _, hashes) = scan_dir_hashed(&dir, None);
         assert_eq!(themes.len(), 1);
         let expected = hashes.get("mutable").copied().unwrap();
-        let mut replacement = theme("mutable");
+        let mut replacement = original;
         replacement.colors.text = "#abcdef".into();
         let bytes = replacement.to_toml().unwrap();
 
@@ -2081,7 +2122,7 @@ mod tests {
             Some(ThemeStoreResult::Catalog { .. })
         ));
 
-        let mut second = theme("tracked");
+        let mut second = first.clone();
         second.colors.text = "#222222".into();
         request_tx
             .send(Work::Request(Box::new(Request::Save(second))))
@@ -2091,17 +2132,17 @@ mod tests {
             Some(ThemeStoreResult::Saved(Ok(_)))
         ));
 
-        let mut third = theme("tracked");
+        let mut third = second.clone();
         third.colors.text = "#333333".into();
         request_tx
-            .send(Work::Request(Box::new(Request::Save(third))))
+            .send(Work::Request(Box::new(Request::Save(third.clone()))))
             .unwrap();
         assert!(matches!(
             result_rx.blocking_recv(),
             Some(ThemeStoreResult::Saved(Ok(_)))
         ));
 
-        let mut external = theme("tracked");
+        let mut external = third.clone();
         external.colors.text = "#444444".into();
         let external_bytes = external.to_toml().unwrap();
         std::fs::write(
@@ -2109,7 +2150,7 @@ mod tests {
             external_bytes.as_bytes(),
         )
         .unwrap();
-        let mut stale = theme("tracked");
+        let mut stale = third;
         stale.colors.text = "#555555".into();
         request_tx
             .send(Work::Request(Box::new(Request::Save(stale))))
@@ -2183,7 +2224,8 @@ mod tests {
         assert_eq!(after_warnings, before_warnings);
 
         std::fs::remove_file(&claimant).unwrap();
-        write_theme(&dir, &theme("Dusk")).unwrap();
+        let original = theme("Dusk");
+        write_theme(&dir, &original).unwrap();
         let (themes, warnings) = scan_dir(&dir, None);
         assert!(themes.iter().any(|candidate| candidate.meta.name == "Dusk"));
         assert!(
@@ -2198,14 +2240,15 @@ mod tests {
     fn refused_replace_keeps_both_files() {
         let dir = temp_dir("replace-claim");
         let destination = dir.join("dusk.toml");
-        write_theme(&dir, &theme("Dusk")).unwrap();
+        let original = theme("Dusk");
+        write_theme(&dir, &original).unwrap();
         let destination_before = std::fs::read(&destination).unwrap();
         let hash: [u8; 32] = Sha256::digest(&destination_before).into();
         let claimant = dir.join("other.toml");
-        let claimant_bytes = theme("Dusk").to_toml().unwrap();
+        let claimant_bytes = original.clone().to_toml().unwrap();
         std::fs::write(&claimant, claimant_bytes.as_bytes()).unwrap();
         let claimant_before = std::fs::read(&claimant).unwrap();
-        let mut modified = theme("Dusk");
+        let mut modified = original;
         modified.colors.text = "#555555".into();
 
         let error = write_theme_expect(&dir, &modified, SaveExpect::Replace(hash)).unwrap_err();
