@@ -24,7 +24,7 @@ use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use thegn_core::config::{
     BoreConfig, FrpConfig, FrpProxyType, IrohShareConfig, TailscaleShareConfig, expand_env_ref,
@@ -452,6 +452,14 @@ impl fmt::Debug for UrlRule {
 }
 
 impl UrlRule {
+    fn might_match(&self, line: &[u8]) -> bool {
+        let marker = match self {
+            UrlRule::AfterMarker { marker, .. } | UrlRule::AfterMarkerRaw { marker } => marker,
+            UrlRule::Fixed(_) => return false,
+        };
+        !marker.is_empty() && line.windows(marker.len()).any(|window| window == marker.as_bytes())
+    }
+
     /// Apply the rule to one output line, returning the URL if this line matches.
     /// `Fixed` never matches a line (it's resolved at spawn time, see [`start`]).
     pub fn apply(&self, line: &str) -> Option<PublicEndpoint> {
@@ -1489,17 +1497,15 @@ impl RunningShare {
         self.endpoint_tracker.conflict.load(Ordering::Acquire)
     }
 
-    /// Run `hook` once when a changed endpoint announcement is observed.
-    /// Installing after the conflict was observed still runs it immediately.
+    /// Dispatch `hook` once when a changed endpoint announcement is observed.
+    /// Installing after an observed conflict still dispatches the pending hook.
     pub fn on_endpoint_conflict(&self, hook: ConflictHook) {
-        let mut hook_slot = self.endpoint_tracker.conflict_hook.lock().unwrap();
-        *hook_slot = Some(hook);
-        if self.endpoint_tracker.conflict.load(Ordering::Acquire)
-            && let Some(hook) = hook_slot.take()
-        {
-            drop(hook_slot);
-            hook();
-        }
+        *self
+            .endpoint_tracker
+            .conflict_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+        self.endpoint_tracker.start_conflict_dispatcher();
     }
 
     /// Best-effort terminate the child.
@@ -1536,9 +1542,9 @@ impl RunningShare {
     }
 
     pub fn stop_verified(mut self) -> ShareTeardown {
-        self.endpoint_tracker.close_updates();
         let outcome = self.child.stop();
         let outcome = self.reap(outcome);
+        self.endpoint_tracker.close_updates();
         let leaked_readers = self.join_readers();
         self.cleanup_files();
         let truncated_lines = self
@@ -1560,8 +1566,8 @@ impl RunningShare {
     }
 
     pub fn wait_verified(mut self) -> ShareTeardown {
-        self.endpoint_tracker.close_updates();
         let outcome = self.reap(StopOutcome::AlreadyExited);
+        self.endpoint_tracker.close_updates();
         let leaked_readers = self.join_readers();
         self.cleanup_files();
         let truncated_lines = self
@@ -1700,7 +1706,10 @@ struct EndpointTracker {
     accepted: Arc<OnceLock<String>>,
     conflict: Arc<AtomicBool>,
     conflict_hook: Arc<Mutex<Option<ConflictHook>>>,
-    update_gate: Arc<Mutex<bool>>,
+    conflict_dispatcher: Arc<Mutex<Option<ConflictDispatcher>>>,
+    update_gate: Arc<(Mutex<UpdateGate>, Condvar)>,
+    update_open_flag: Arc<AtomicBool>,
+    diagnostics_enabled: Arc<AtomicBool>,
     forwarded_bytes: Arc<std::sync::atomic::AtomicUsize>,
     truncated_lines: Arc<std::sync::atomic::AtomicUsize>,
     dropped_lines: Arc<std::sync::atomic::AtomicUsize>,
@@ -1714,7 +1723,17 @@ impl Default for EndpointTracker {
             accepted: Arc::new(OnceLock::new()),
             conflict: Arc::new(AtomicBool::new(false)),
             conflict_hook: Arc::new(Mutex::new(None)),
-            update_gate: Arc::new(Mutex::new(true)),
+            conflict_dispatcher: Arc::new(Mutex::new(None)),
+            update_gate: Arc::new((
+                Mutex::new(UpdateGate {
+                    open: true,
+                    conflict_pending: false,
+                    conflict_in_flight: false,
+                }),
+                Condvar::new(),
+            )),
+            update_open_flag: Arc::new(AtomicBool::new(true)),
+            diagnostics_enabled: Arc::new(AtomicBool::new(true)),
             forwarded_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             truncated_lines: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             dropped_lines: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -1722,6 +1741,23 @@ impl Default for EndpointTracker {
             diagnostic_budget: Arc::new(Mutex::new(DiagnosticBudget::default())),
         }
     }
+}
+
+#[derive(Default)]
+struct UpdateGate {
+    open: bool,
+    conflict_pending: bool,
+    conflict_in_flight: bool,
+}
+
+struct ConflictDispatcher {
+    tx: mpsc::SyncSender<ConflictSignal>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+enum ConflictSignal {
+    Notify,
+    Stop,
 }
 
 struct DiagnosticBudget {
@@ -1740,19 +1776,45 @@ impl Default for DiagnosticBudget {
 
 impl EndpointTracker {
     fn close_updates(&self) {
-        let mut open = self
-            .update_gate
+        let (gate_lock, settled) = &*self.update_gate;
+        let mut gate = gate_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *open = false;
+        gate.open = false;
+        self.update_open_flag.store(false, Ordering::Release);
+        gate.conflict_pending = false;
+        while gate.conflict_in_flight {
+            gate = settled
+                .wait(gate)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        drop(gate);
+        if let Some(dispatcher) = self
+            .conflict_dispatcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            if dispatcher.tx.send(ConflictSignal::Stop).is_err() {
+                tracing::debug!("share conflict dispatcher stopped before teardown");
+            }
+            if dispatcher.thread.join().is_err() {
+                tracing::debug!("share conflict dispatcher panicked");
+            }
+        }
+    }
+
+    fn updates_open(&self) -> bool {
+        self.update_open_flag.load(Ordering::Acquire)
     }
 
     fn record_truncated_line(&self) {
         let open = self
             .update_gate
+            .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *open {
+        if open.open {
             self.truncated_lines.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1795,9 +1857,80 @@ impl EndpointTracker {
     }
 
     fn run_conflict_hook(&self) {
-        let hook = self.conflict_hook.lock().unwrap().take();
-        if let Some(hook) = hook {
-            hook();
+        if let Some(dispatcher) = self
+            .conflict_dispatcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            match dispatcher.tx.try_send(ConflictSignal::Notify) {
+                Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    tracing::debug!("share conflict dispatcher disconnected");
+                }
+            }
+        }
+    }
+
+    fn start_conflict_dispatcher(&self) {
+        let mut dispatcher = self
+            .conflict_dispatcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if dispatcher.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        let tracker = self.clone();
+        let thread = thegn_core::thread_name::spawn_named("thegn-share-cf", move || {
+            while let Ok(signal) = rx.recv() {
+                match signal {
+                    ConflictSignal::Notify => tracker.deliver_conflict(),
+                    ConflictSignal::Stop => return,
+                }
+            }
+        });
+        *dispatcher = Some(ConflictDispatcher { tx, thread });
+        let conflict_pending = self
+            .update_gate
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .conflict_pending;
+        drop(dispatcher);
+        if conflict_pending {
+            self.run_conflict_hook();
+        }
+    }
+
+    fn deliver_conflict(&self) {
+        let (gate_lock, settled) = &*self.update_gate;
+        let mut gate = gate_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !gate.open || !gate.conflict_pending || gate.conflict_in_flight {
+            return;
+        }
+        gate.conflict_pending = false;
+        let hook = self
+            .conflict_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(hook) = hook else {
+            gate.conflict_pending = true;
+            return;
+        };
+        gate.conflict_in_flight = true;
+        drop(gate);
+        let hook_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook));
+        let mut gate = gate_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gate.conflict_in_flight = false;
+        settled.notify_all();
+        if hook_result.is_err() {
+            tracing::warn!("share endpoint-conflict hook panicked");
         }
     }
 }
@@ -2249,7 +2382,7 @@ fn start_inner(
         .spawn()
         .with_context(|| format!("share: failed to spawn '{}'", plan.program))?;
 
-    let (tx, rx) = mpsc::sync_channel::<String>(64);
+    let (tx, rx) = mpsc::sync_channel::<String>(1);
     // URL discovery has a separate bounded signal so noisy diagnostics cannot
     // consume the only startup result.
     let (url_tx, url_rx) = mpsc::sync_channel::<PublicEndpoint>(2);
@@ -2306,6 +2439,7 @@ fn start_inner(
             abort_child(child, grouping);
             return Err(ShareStartCancelled.into());
         }
+        endpoint_tracker.diagnostics_enabled.store(false, Ordering::Release);
         return Ok(RunningShare {
             readers,
             child: StopHandle {
@@ -2357,6 +2491,7 @@ fn start_inner(
                 abort_child(child, grouping);
                 return Err(ShareStartCancelled.into());
             }
+            endpoint_tracker.diagnostics_enabled.store(false, Ordering::Release);
             return Ok(RunningShare {
                 readers,
                 child: StopHandle {
@@ -2396,6 +2531,7 @@ fn start_inner(
                         abort_child(child, grouping);
                         return Err(ShareStartCancelled.into());
                     }
+                    endpoint_tracker.diagnostics_enabled.store(false, Ordering::Release);
                     return Ok(RunningShare {
                         readers,
                         child: StopHandle {
@@ -2573,7 +2709,7 @@ const MAX_FORWARDED_DIAGNOSTIC_BYTES: usize = 1024 * 1024;
 
 /// Drain a provider stream for the child's full lifetime without retaining an
 /// unbounded line or queue. Oversized lines are discarded through newline;
-/// diagnostics use a bounded best-effort queue while URL matches use a
+/// diagnostics use one coalesced pending slot while URL matches use a
 /// separate bounded priority signal.
 fn drain_stream(
     stream: Streamable,
@@ -2599,6 +2735,9 @@ fn drain_reader<R: Read>(
     let mut line = Vec::with_capacity(MAX_PROVIDER_LINE);
     let mut oversized = false;
     loop {
+        if !endpoint_tracker.updates_open() {
+            return;
+        }
         let count = match reader.read(&mut bytes) {
             Ok(0) => {
                 emit_line(
@@ -2615,7 +2754,15 @@ fn drain_reader<R: Read>(
             Err(_) => return,
             Ok(count) => count,
         };
+        // A stop may close the gate while read is blocked. Discard that read
+        // without framing it or beginning another read after cancellation.
+        if !endpoint_tracker.updates_open() {
+            return;
+        }
         for byte in &bytes[..count] {
+            if !endpoint_tracker.updates_open() {
+                return;
+            }
             if *byte == b'\n' {
                 emit_line(
                     &mut line,
@@ -2659,61 +2806,86 @@ fn emit_line(
     url_rule: &UrlRule,
     endpoint_tracker: &EndpointTracker,
 ) {
-    let notify_conflict = {
-        let updates_open = endpoint_tracker
-            .update_gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !*updates_open {
-            line.clear();
-            *oversized = false;
-            return;
+    if !endpoint_tracker.updates_open() {
+        line.clear();
+        *oversized = false;
+        return;
+    }
+    let mut url = None;
+    let mut text = None;
+    let mut diagnostic_admitted = false;
+    if !*oversized && !line.is_empty() {
+        diagnostic_admitted = endpoint_tracker.diagnostics_enabled.load(Ordering::Acquire)
+            && endpoint_tracker.admit_diagnostic();
+        // Diagnostic rate admission happens before lossy conversion. A
+        // candidate URL still gets the bounded conversion needed for parsing.
+        if diagnostic_admitted || url_rule.might_match(line) {
+            let converted = bounded_lossy(line);
+            if url_rule.might_match(line) {
+                url = url_rule.apply(&converted);
+            }
+            if diagnostic_admitted {
+                text = Some(converted);
+            }
         }
-        let mut notify_conflict = false;
-        if !*oversized && !line.is_empty() {
-            let text = bounded_lossy(line);
-            if let Some(url) = url_rule.apply(&text) {
-                notify_conflict = endpoint_tracker.observe(&url);
-                let _ = url_tx.try_send(url);
+    }
+    let mut notify_conflict = false;
+    let mut gate = endpoint_tracker
+        .update_gate
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !gate.open {
+        line.clear();
+        *oversized = false;
+        return;
+    }
+    if let Some(url) = url {
+        let first_endpoint = endpoint_tracker.accepted.get().is_none();
+        notify_conflict = endpoint_tracker.observe(&url);
+        if notify_conflict {
+            gate.conflict_pending = true;
+        } else if first_endpoint {
+            // The bounded startup signal carries only the first accepted URL.
+            match url_tx.try_send(url) {
+                Ok(())
+                | Err(mpsc::TrySendError::Full(_))
+                | Err(mpsc::TrySendError::Disconnected(_)) => {}
             }
-            let text_len = text.len();
-            if endpoint_tracker
-                .forwarded_bytes
-                .load(Ordering::Relaxed)
-                .saturating_add(text_len)
-                > MAX_FORWARDED_DIAGNOSTIC_BYTES
-                || !endpoint_tracker.admit_diagnostic()
-            {
-                endpoint_tracker
-                    .budget_dropped_bytes
-                    .fetch_add(text_len, Ordering::Relaxed);
-                line.clear();
-                *oversized = false;
-            } else {
-                match tx.try_send(text) {
-                    Ok(()) => {
-                        endpoint_tracker
-                            .forwarded_bytes
-                            .fetch_add(text_len, Ordering::Relaxed);
-                    }
-                    Err(mpsc::TrySendError::Full(_)) => {
-                        endpoint_tracker
-                            .dropped_lines
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    // The receiver is dropped once startup returns, so post-startup
-                    // diagnostics are discarded by design.
-                    Err(mpsc::TrySendError::Disconnected(_)) => {}
-                }
-                line.clear();
-                *oversized = false;
-            }
+        }
+    }
+    if let Some(text) = text {
+        let text_len = text.len();
+        if endpoint_tracker
+            .forwarded_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(text_len)
+            > MAX_FORWARDED_DIAGNOSTIC_BYTES
+        {
+            endpoint_tracker
+                .budget_dropped_bytes
+                .fetch_add(text_len, Ordering::Relaxed);
         } else {
-            line.clear();
-            *oversized = false;
+            match tx.try_send(text) {
+                Ok(()) => {
+                    endpoint_tracker
+                        .forwarded_bytes
+                        .fetch_add(text_len, Ordering::Relaxed);
+                }
+                Err(mpsc::TrySendError::Full(_)) => {
+                    endpoint_tracker.dropped_lines.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {}
+            }
         }
-        notify_conflict
-    };
+    } else if !line.is_empty() {
+        endpoint_tracker
+            .budget_dropped_bytes
+            .fetch_add(line.len(), Ordering::Relaxed);
+    }
+    drop(gate);
+    line.clear();
+    *oversized = false;
     if notify_conflict {
         endpoint_tracker.run_conflict_hook();
     }

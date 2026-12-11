@@ -61,8 +61,12 @@ SHALL NOT discard the separate startup URL signal.
 The reader SHALL cap each frame, diagnostic rate, pending diagnostic updates,
 and total retained diagnostic bytes. A late valid URL SHALL remain observable
 within the bounded URL signal policy. Stop and wait SHALL close a synchronized
-update gate before teardown, so readers that outlive a pipe join deadline
-cannot change endpoint state or retained-output counters after return.
+update gate once the child has been stopped or exited and reaped, before
+joining remaining readers and taking the final output snapshot. Wait SHALL
+keep updates open for the full live-child lifetime. Readers that outlive a pipe
+join deadline cannot change endpoint state or retained-output counters after
+the gate closes. A conflict notification already pending at closure SHALL be
+cancelled; a callback already in flight SHALL settle before the final snapshot.
 
 #### Scenario: Output flood precedes the address
 
