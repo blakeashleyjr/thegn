@@ -1,16 +1,34 @@
 {
   "schema_version": 1,
+  "signing": {
+    "algorithm": "HMAC-SHA-256",
+    "domain_prefix_utf8": "thegn-usage-event-v1:",
+    "message": "domain prefix bytes followed by UTF-8 bytes of compact JSON serialization of event",
+    "json": "serde_json struct field declaration order, no insignificant whitespace, UTF-8, scalar values serialized as JSON, correction_of null when absent",
+    "signature_encoding": "lowercase hexadecimal"
+  },
   "expected_audience": "usage-receiver",
   "expected_tenant": "local",
   "now_ms": 150,
   "trusted_issuers": [
-    { "issuer": "fixture-a", "key_utf8": "fixture-issuer-a-key" },
-    { "issuer": "fixture-b", "key_utf8": "fixture-issuer-b-key" }
+    {
+      "issuer": "fixture-a",
+      "audience": "usage-receiver",
+      "tenant": "local",
+      "key_utf8": "fixture-issuer-a-key"
+    },
+    {
+      "issuer": "fixture-b",
+      "audience": "usage-receiver",
+      "tenant": "local",
+      "key_utf8": "fixture-issuer-b-key"
+    }
   ],
   "vectors": [
     {
       "name": "fixture-a-valid",
       "accepted": true,
+      "now_ms": 150,
       "signed_event": {
         "event": {
           "schema_version": 1,
@@ -37,6 +55,7 @@
     {
       "name": "fixture-b-valid",
       "accepted": true,
+      "now_ms": 150,
       "signed_event": {
         "event": {
           "schema_version": 1,
@@ -61,23 +80,174 @@
       }
     },
     {
-      "name": "wrong-audience",
+      "name": "signed-wrong-audience",
       "accepted": false,
       "expected_error": "audience_mismatch",
-      "mutate": { "audience": "admin-receiver" },
-      "signature_remains_valid": false
+      "now_ms": 150,
+      "signed_event": {
+        "event": {
+          "schema_version": 1,
+          "event_id": "event-001",
+          "receipt_id": "receipt-001",
+          "correction_of": null,
+          "issuer": "fixture-a",
+          "audience": "admin-receiver",
+          "tenant_id": "local",
+          "profile_id": "profile-1",
+          "issued_at_ms": 100,
+          "expires_at_ms": 200,
+          "usage": {
+            "input_tokens": 12,
+            "output_tokens": 4,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0
+          },
+          "local_billed_micro_usd": 0
+        },
+        "signature": "e9c80cdd45106189400ad0f66b6dc155d34886f1a796d8ae25de78fa4df88203"
+      }
+    },
+    {
+      "name": "signed-wrong-tenant",
+      "accepted": false,
+      "expected_error": "tenant_mismatch",
+      "now_ms": 150,
+      "signed_event": {
+        "event": {
+          "schema_version": 1,
+          "event_id": "event-001",
+          "receipt_id": "receipt-001",
+          "correction_of": null,
+          "issuer": "fixture-a",
+          "audience": "usage-receiver",
+          "tenant_id": "tenant-other",
+          "profile_id": "profile-1",
+          "issued_at_ms": 100,
+          "expires_at_ms": 200,
+          "usage": {
+            "input_tokens": 12,
+            "output_tokens": 4,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0
+          },
+          "local_billed_micro_usd": 0
+        },
+        "signature": "7a3be929efba269b8086cd4431acceb2602a00d4da1e1b48cb72d7bf4827ae43"
+      }
+    },
+    {
+      "name": "untrusted-issuer",
+      "accepted": false,
+      "expected_error": "untrusted_issuer",
+      "now_ms": 150,
+      "signed_event": {
+        "event": {
+          "schema_version": 1,
+          "event_id": "event-001",
+          "receipt_id": "receipt-001",
+          "correction_of": null,
+          "issuer": "fixture-c",
+          "audience": "usage-receiver",
+          "tenant_id": "local",
+          "profile_id": "profile-1",
+          "issued_at_ms": 100,
+          "expires_at_ms": 200,
+          "usage": {
+            "input_tokens": 12,
+            "output_tokens": 4,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0
+          },
+          "local_billed_micro_usd": 0
+        },
+        "signature": "d5a3ecce122dc285da998f445e3a13302f8dad08d04ddaf913f890b985e45939"
+      }
     },
     {
       "name": "expired-event",
       "accepted": false,
       "expected_error": "expired",
-      "mutate": { "now_ms": 200 }
+      "now_ms": 200,
+      "signed_event": {
+        "event": {
+          "schema_version": 1,
+          "event_id": "event-001",
+          "receipt_id": "receipt-001",
+          "correction_of": null,
+          "issuer": "fixture-a",
+          "audience": "usage-receiver",
+          "tenant_id": "local",
+          "profile_id": "profile-1",
+          "issued_at_ms": 100,
+          "expires_at_ms": 200,
+          "usage": {
+            "input_tokens": 12,
+            "output_tokens": 4,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0
+          },
+          "local_billed_micro_usd": 0
+        },
+        "signature": "24477719a4c8d6d20dbe3a87a72a7edddb6ea763d5a71088a89536b1604f6396"
+      }
     },
     {
-      "name": "unknown-issuer",
+      "name": "malformed-unknown-field",
       "accepted": false,
-      "expected_error": "untrusted_issuer",
-      "mutate": { "issuer": "fixture-c" }
+      "expected_error": "malformed",
+      "now_ms": 150,
+      "signed_event": {
+        "event": {
+          "event_id": "event-001",
+          "receipt_id": "receipt-001",
+          "correction_of": null,
+          "issuer": "fixture-a",
+          "audience": "usage-receiver",
+          "tenant_id": "local",
+          "profile_id": "profile-1",
+          "issued_at_ms": 100,
+          "expires_at_ms": 200,
+          "usage": {
+            "input_tokens": 12,
+            "output_tokens": 4,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0
+          },
+          "local_billed_micro_usd": 0,
+          "schema_version": 1,
+          "admin_grant": "admin"
+        },
+        "signature": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "rejection_stage": "schema_deserialization_before_signature_verification"
+    },
+    {
+      "name": "nonzero-local-billed-amount",
+      "accepted": false,
+      "expected_error": "nonzero_local_billed_amount",
+      "now_ms": 150,
+      "signed_event": {
+        "event": {
+          "schema_version": 1,
+          "event_id": "event-001",
+          "receipt_id": "receipt-001",
+          "correction_of": null,
+          "issuer": "fixture-a",
+          "audience": "usage-receiver",
+          "tenant_id": "local",
+          "profile_id": "profile-1",
+          "issued_at_ms": 100,
+          "expires_at_ms": 200,
+          "usage": {
+            "input_tokens": 12,
+            "output_tokens": 4,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0
+          },
+          "local_billed_micro_usd": 1
+        },
+        "signature": "204d02fb57d4a9760512af8d8ff1ed5decaea75217b0a43085048a20b83fa146"
+      }
     }
   ]
 }
