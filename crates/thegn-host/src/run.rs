@@ -17145,8 +17145,8 @@ async fn event_loop<T: Terminal>(
                 if let crate::share::ShareEvent::Failed { port, error, .. } = &ev {
                     model.status = format!("Share :{port} failed: {error}");
                 }
-                if stopping_generation && let crate::share::ShareEvent::Down { port, .. } = &ev {
-                    model.status = format!("Stopped share :{port}");
+                if let Some(status) = crate::share::verified_stop_status(&ev, stopping_generation) {
+                    model.status = status;
                 }
                 let other_generation_live = match &ev {
                     crate::share::ShareEvent::Down {

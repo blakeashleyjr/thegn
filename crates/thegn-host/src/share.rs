@@ -532,6 +532,27 @@ pub(crate) fn stop_status(stopped: &StopShares, port: Option<u16>) -> String {
     }
 }
 
+pub(crate) fn verified_stop_status(ev: &ShareEvent, was_stopping: bool) -> Option<String> {
+    match ev {
+        ShareEvent::Down { port, .. } if was_stopping => Some(format!("Stopped share :{port}")),
+        _ => None,
+    }
+}
+
+pub(crate) fn teardown_failure(teardown: &thegn_svc::share::ShareTeardown) -> Option<String> {
+    let mut failures = Vec::new();
+    if let thegn_svc::share::StopOutcome::Failed(error) = &teardown.outcome {
+        failures.push(error.clone());
+    }
+    if teardown.leaked_readers > 0 {
+        failures.push(format!(
+            "{} provider output reader(s) did not stop",
+            teardown.leaked_readers
+        ));
+    }
+    (!failures.is_empty()).then(|| failures.join("; "))
+}
+
 static NEXT_SHARE_GENERATION: AtomicU64 = AtomicU64::new(1);
 static SHARE_PROCESS_NONCE: OnceLock<u64> = OnceLock::new();
 
@@ -929,8 +950,8 @@ fn supervise(
             tracing::debug!(%error, "share waker is unavailable");
         }
     };
-    let fail = |e: String| {
-        if shared.shutdown.load(Ordering::SeqCst) {
+    let fail = |e: String, teardown_unverified: bool| {
+        if shared.shutdown.load(Ordering::SeqCst) && !teardown_unverified {
             if let Err(error) = tx.send(ShareEvent::Down {
                 worktree: worktree.clone(),
                 port,
@@ -949,7 +970,7 @@ fn supervise(
             generation,
             provider,
             error: e,
-            teardown_unverified: false,
+            teardown_unverified,
         }) {
             tracing::debug!(%error, "share failure receiver is gone");
         }
@@ -969,7 +990,12 @@ fn supervise(
 
     let launch = match share::for_provider(&spec).launch() {
         Ok(l) => l,
-        Err(e) => return fail(e.to_string()),
+        Err(e) => {
+            let unverified = e
+                .downcast_ref::<share::TeardownUnverified>()
+                .is_some();
+            return fail(e.to_string(), unverified);
+        }
     };
 
     match launch {
@@ -983,7 +1009,7 @@ fn supervise(
                 generation,
             ) {
                 Ok(path) => path,
-                Err(e) => return fail(e.to_string()),
+                Err(e) => return fail(e.to_string(), false),
             };
             match share::start_cancellable(&plan, &statedir, spec.ready_timeout, &shared.shutdown) {
                 Ok(running) => {
@@ -999,12 +1025,24 @@ fn supervise(
                         }
                     }));
                     if shared.shutdown.load(Ordering::SeqCst) {
-                        running.stop();
-                        emit(ShareEvent::Down {
-                            worktree,
-                            port,
-                            generation,
-                        });
+                        let teardown = running.stop_verified();
+                        match teardown_failure(&teardown) {
+                            Some(error) => emit(ShareEvent::Failed {
+                                worktree,
+                                port,
+                                generation,
+                                provider,
+                                error: format!(
+                                    "share teardown was not verified: {error}; stop it again to retry"
+                                ),
+                                teardown_unverified: true,
+                            }),
+                            None => emit(ShareEvent::Down {
+                                worktree,
+                                port,
+                                generation,
+                            }),
+                        }
                         return;
                     }
                     emit(ShareEvent::Up {
@@ -1014,11 +1052,23 @@ fn supervise(
                         provider,
                         url: running.public_url.clone(),
                     });
-                    running.wait();
+                    let teardown = running.wait_verified();
                     *shared.stop.lock().unwrap() = None;
-                    if shared.endpoint_conflict.load(Ordering::Acquire) {
+                    if let Some(error) = teardown_failure(&teardown) {
+                        emit(ShareEvent::Failed {
+                            worktree,
+                            port,
+                            generation,
+                            provider,
+                            error: format!(
+                                "share teardown was not verified: {error}; stop it again to retry"
+                            ),
+                            teardown_unverified: true,
+                        });
+                    } else if shared.endpoint_conflict.load(Ordering::Acquire) {
                         fail(
                             "provider announced a different public endpoint; share stopped".into(),
+                            false,
                         );
                     } else {
                         emit(ShareEvent::Down {
@@ -1035,7 +1085,12 @@ fn supervise(
                         generation,
                     });
                 }
-                Err(e) => fail(e.to_string()),
+                Err(e) => {
+                    let unverified = e
+                        .downcast_ref::<share::TeardownUnverified>()
+                        .is_some();
+                    fail(e.to_string(), unverified)
+                }
             }
         }
         // tailscale: drive `serve`/`funnel` inside the worktree's VPN sidecar.
@@ -1093,7 +1148,12 @@ fn supervise(
                         url,
                     });
                 }
-                Err(e) => fail(e.to_string()),
+                Err(e) => {
+                    let unverified = e
+                        .downcast_ref::<share::TeardownUnverified>()
+                        .is_some();
+                    fail(e.to_string(), unverified)
+                }
             }
         }
     }
@@ -2090,6 +2150,64 @@ mod tests {
         };
         assert_eq!(stop_status(&pending, Some(3000)), "Stopping share :3000…");
         assert_eq!(stop_status(&pending, None), "Stopping 2 share(s)…");
+    }
+
+    #[test]
+    fn stop_is_reported_successful_only_after_verified_down() {
+        let down = ShareEvent::Down {
+            worktree: "/wt".into(),
+            port: 3000,
+            generation: 99,
+        };
+        let failed = ShareEvent::Failed {
+            worktree: "/wt".into(),
+            port: 3000,
+            generation: 99,
+            provider: "bore",
+            error: "teardown deadline expired".into(),
+            teardown_unverified: true,
+        };
+
+        assert_eq!(verified_stop_status(&down, false), None);
+        assert_eq!(verified_stop_status(&failed, true), None);
+        assert_eq!(
+            verified_stop_status(&down, true).as_deref(),
+            Some("Stopped share :3000")
+        );
+    }
+
+    #[test]
+    fn failed_teardown_stays_visible_and_ignores_late_prior_generation() {
+        let mut sup = ShareSupervisor::new();
+        sup.instances.push(ShareInstance {
+            worktree: "/wt".into(),
+            port: 3000,
+            generation: 102,
+            provider: "bore",
+            public: true,
+            state: ShareState::Stopping,
+            shared: Shared::new(),
+            event_tx: None,
+            event_waker: None,
+        });
+        let failed = ShareEvent::Failed {
+            worktree: "/wt".into(),
+            port: 3000,
+            generation: 102,
+            provider: "bore",
+            error: "teardown deadline expired; 1 reader did not stop".into(),
+            teardown_unverified: true,
+        };
+
+        assert!(sup.on_event(failed));
+        assert!(matches!(sup.instances[0].state, ShareState::Failed(_)));
+        assert_eq!(sup.views("/wt").len(), 1);
+        assert!(!sup.on_event(ShareEvent::Down {
+            worktree: "/wt".into(),
+            port: 3000,
+            generation: 101,
+        }));
+        assert_eq!(sup.views("/wt").len(), 1);
     }
 
     #[test]
