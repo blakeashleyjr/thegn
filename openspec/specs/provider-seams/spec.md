@@ -110,6 +110,20 @@ The probe registry's output SHALL satisfy machine-checked shape invariants (`the
 - **WHEN** a CLI-backed provider's binary is absent from `PATH`
 - **THEN** its availability is `Unavailable` with a reason containing the binary name
 
+### Requirement: Initial provider create and seed are replayable
+
+Before creating a provider sandbox for initial provisioning, the host SHALL persist a versioned create intent keyed by the resolved provider sandbox identity. After a create is confirmed, it SHALL persist that identity before seeding the repository. On restart, the host SHALL reconcile an ambiguous create through that same provider identity and SHALL resume against the named sandbox without creating a duplicate or destroying a resource whose ownership is unknown. This initial attempt record SHALL remain separate from the deferred setup journal.
+
+#### Scenario: Create completed before the host checkpoint
+
+- **WHEN** the provider created the named sandbox and the host stopped before recording the create result
+- **THEN** replay checks the same provider identity, uses the existing sandbox and does not create a duplicate
+
+#### Scenario: Repository seed stopped partway through
+
+- **WHEN** an initial attempt has recorded its created sandbox and the repository seed stopped partway through
+- **THEN** replay resumes the seed against that exact sandbox identity and repeated replay does not duplicate the sandbox
+
 ### Requirement: Authenticated tracker operations share bounded HTTP resources
 
 Linear, Jira, and Kaneo adapters SHALL share one process-wide capacity budget of

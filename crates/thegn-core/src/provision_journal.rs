@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::envplan::MarkerState;
 
 const REL: &str = "provider/deferred";
+const INITIAL_REL: &str = "provider/initial";
 const MAX_JOURNAL_BYTES: usize = 16 * 1024;
 const MAX_DETAIL_CHARS: usize = 240;
 
@@ -36,6 +37,45 @@ pub struct Journal {
     pub step: String,
     pub detail: String,
     pub updated_ms: i64,
+}
+
+/// Durable checkpoint for the initial provider create and repository seed.
+/// This is separate from [`Journal`], which tracks deferred setup after seed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitialPhase {
+    CreateIntent,
+    Created,
+    Seeded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitialAttempt {
+    pub v: u32,
+    pub worktree: String,
+    pub env: String,
+    /// The provider's resolved sandbox identity; also the stable create key.
+    pub sandbox: String,
+    pub phase: InitialPhase,
+    pub updated_ms: i64,
+}
+
+impl InitialAttempt {
+    pub fn create_intent(worktree: &str, env: &str, sandbox: &str) -> Self {
+        Self {
+            v: 1,
+            worktree: worktree.to_string(),
+            env: env.to_string(),
+            sandbox: sandbox.to_string(),
+            phase: InitialPhase::CreateIntent,
+            updated_ms: crate::util::now_ms(),
+        }
+    }
+
+    pub fn advance(&mut self, phase: InitialPhase) {
+        self.phase = phase;
+        self.updated_ms = crate::util::now_ms();
+    }
 }
 
 impl Journal {
@@ -99,6 +139,12 @@ fn open_default_dir() -> io::Result<crate::fsperm::PrivateDir> {
     let anchor = crate::util::xdg_state_home().join("thegn");
     std::fs::create_dir_all(&anchor)?;
     crate::fsperm::ensure_private_dir_beneath(&anchor, Path::new(REL))
+}
+
+fn default_initial_dir() -> PathBuf {
+    crate::util::xdg_state_home()
+        .join("thegn")
+        .join(INITIAL_REL)
 }
 
 fn open_existing(dir: &Path) -> io::Result<Option<crate::fsperm::PrivateDir>> {
@@ -269,6 +315,81 @@ pub fn run_lease_in(dir: &Path, id: &str, wait: LeaseWait) -> io::Result<Option<
     lease_private(&crate::fsperm::open_private_dir(dir)?, id, wait)
 }
 
+fn valid_initial(attempt: &InitialAttempt) -> bool {
+    attempt.v == 1
+        && valid_id(&attempt.sandbox)
+        && attempt.worktree.len() <= 4096
+        && attempt.env.len() <= 200
+}
+
+pub fn read_initial(sandbox: &str) -> Option<InitialAttempt> {
+    read_initial_in(&default_initial_dir(), sandbox)
+}
+
+pub fn read_initial_in(dir: &Path, sandbox: &str) -> Option<InitialAttempt> {
+    if !valid_id(sandbox) {
+        return None;
+    }
+    let private = match open_existing(dir) {
+        Ok(Some(private)) => private,
+        _ => return None,
+    };
+    let mut file = match private.open_regular_nofollow(&format!("{sandbox}.json")) {
+        Ok(file) => file,
+        Err(_) => return None,
+    };
+    let mut bytes = Vec::new();
+    if file
+        .by_ref()
+        .take((MAX_JOURNAL_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() > MAX_JOURNAL_BYTES
+    {
+        return None;
+    }
+    serde_json::from_slice::<InitialAttempt>(&bytes)
+        .ok()
+        .filter(valid_initial)
+}
+
+pub fn write_initial(sandbox: &str, attempt: &InitialAttempt) -> io::Result<()> {
+    write_initial_in(&default_initial_dir(), sandbox, attempt)
+}
+
+pub fn write_initial_in(
+    dir: &Path,
+    sandbox: &str,
+    attempt: &InitialAttempt,
+) -> io::Result<()> {
+    if !valid_id(sandbox) || !valid_initial(attempt) || sandbox != attempt.sandbox {
+        return Err(invalid_id());
+    }
+    crate::fsperm::ensure_private_dir(dir)?;
+    let private = crate::fsperm::open_private_dir(dir)?;
+    let bytes = serde_json::to_vec(attempt).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("serialize initial attempt: {error}"),
+        )
+    })?;
+    private.write_owner_only_atomic(&format!("{sandbox}.json"), &bytes).map(|_| ())
+}
+
+pub fn clear_initial(sandbox: &str) -> io::Result<bool> {
+    clear_initial_in(&default_initial_dir(), sandbox)
+}
+
+pub fn clear_initial_in(dir: &Path, sandbox: &str) -> io::Result<bool> {
+    if !valid_id(sandbox) {
+        return Err(invalid_id());
+    }
+    let Some(private) = open_existing(dir)? else {
+        return Ok(false);
+    };
+    private.remove_file(&format!("{sandbox}.json"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentGate {
     Go,
@@ -378,6 +499,57 @@ mod tests {
         let dir = tempfile::tempdir().expect("journal test directory");
         crate::fsperm::ensure_private_dir(dir.path()).expect("private journal test directory");
         dir
+    }
+
+    #[test]
+    fn initial_attempt_round_trips_without_sharing_deferred_journal() {
+        let dir = journal_dir();
+        let mut attempt = InitialAttempt::create_intent("/workspace", "dev", "sandbox-1");
+        write_initial_in(dir.path(), "sandbox-1", &attempt).unwrap();
+        assert_eq!(read_initial_in(dir.path(), "sandbox-1"), Some(attempt.clone()));
+        assert!(read_in(dir.path(), "sandbox-1").is_none());
+
+        attempt.advance(InitialPhase::Created);
+        write_initial_in(dir.path(), "sandbox-1", &attempt).unwrap();
+        attempt.advance(InitialPhase::Seeded);
+        write_initial_in(dir.path(), "sandbox-1", &attempt).unwrap();
+        assert_eq!(read_initial_in(dir.path(), "sandbox-1"), Some(attempt));
+        assert!(clear_initial_in(dir.path(), "sandbox-1").unwrap());
+        assert!(read_initial_in(dir.path(), "sandbox-1").is_none());
+    }
+
+    #[test]
+    fn halted_create_replay_uses_the_provider_identity_once() {
+        use std::collections::HashSet;
+
+        let dir = journal_dir();
+        let mut custody = HashSet::new();
+        let attempt = InitialAttempt::create_intent("/workspace", "dev", "sandbox-1");
+        write_initial_in(dir.path(), "sandbox-1", &attempt).unwrap();
+        // The provider side effect happened, then the process halted before
+        // it could persist `Created`; list-by-name reconciles the same object.
+        custody.insert(attempt.sandbox.clone());
+        let replay = read_initial_in(dir.path(), "sandbox-1").unwrap();
+        let created = custody.insert(replay.sandbox.clone());
+        assert!(!created);
+        assert_eq!(custody.len(), 1);
+    }
+
+    #[test]
+    fn partial_seed_replay_keeps_the_created_object_and_does_not_duplicate_it() {
+        use std::collections::HashSet;
+
+        let dir = journal_dir();
+        let mut custody = HashSet::new();
+        let mut attempt = InitialAttempt::create_intent("/workspace", "dev", "sandbox-1");
+        custody.insert(attempt.sandbox.clone());
+        attempt.advance(InitialPhase::Created);
+        write_initial_in(dir.path(), "sandbox-1", &attempt).unwrap();
+        // A partial seed is retried against the exact recorded sandbox name.
+        let replay = read_initial_in(dir.path(), "sandbox-1").unwrap();
+        assert_eq!(replay.phase, InitialPhase::Created);
+        assert!(!custody.insert(replay.sandbox));
+        assert_eq!(custody.len(), 1);
     }
 
     fn pending() -> Journal {

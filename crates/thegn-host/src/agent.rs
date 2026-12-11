@@ -3819,6 +3819,27 @@ fn provision_provider_env_inner_run(
     // Surface the create/list phase (which precedes the step plan below) as a
     // labeled active step + a log breadcrumb — this is the phase that, untimed,
     // hung provisioning on startup, so make it observable rather than a blank.
+    let initial_attempt = if deferred_only {
+        None
+    } else {
+        let attempt = match journal::read_initial(&id) {
+            Some(attempt)
+                if attempt.worktree == worktree
+                    && attempt.env == env_name
+                    && attempt.sandbox == id =>
+            {
+                attempt
+            }
+            Some(_) => anyhow::bail!(
+                "initial provider attempt for sandbox {id} belongs to a different worktree or env"
+            ),
+            None => journal::InitialAttempt::create_intent(worktree, env_name, &id),
+        };
+        // Persist intent before `ensure_exists` can reach the provider create API.
+        journal::write_initial(&id, &attempt)?;
+        Some(attempt)
+    };
+    let initial_attempt = std::sync::Mutex::new(initial_attempt);
     let created = if deferred_only {
         false
     } else {
@@ -3831,6 +3852,15 @@ fn provision_provider_env_inner_run(
         let create_started = std::time::Instant::now();
         match block_on_provider(|| async { provider.ensure_exists(&id).await }) {
             Ok(created) => {
+                if created
+                    && let Some(attempt) = initial_attempt
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_mut()
+                {
+                    attempt.advance(journal::InitialPhase::Created);
+                    journal::write_initial(&id, attempt)?;
+                }
                 tracing::info!(
                     target: "thegn::startup",
                     %id,
@@ -4603,7 +4633,16 @@ fn provision_provider_env_inner_run(
             } => {
                 // Host-executed, NOT best-effort (fatal like `clone`): without it
                 // the sandbox has no repository.
-                crate::provider_git::seed_from_bundle(&provider, &id, wt, wd, b, &exec_env)
+                crate::provider_git::seed_from_bundle(&provider, &id, wt, wd, b, &exec_env)?;
+                if let Some(attempt) = initial_attempt
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_mut()
+                {
+                    attempt.advance(journal::InitialPhase::Seeded);
+                    journal::write_initial(&id, attempt)?;
+                }
+                Ok(())
             }
             StepKind::Checkpoint => {
                 return with_provision_timeout(
@@ -4873,6 +4912,14 @@ fn provision_provider_env_inner_run(
             block_on_provider(|| async { provider.write(&id, &marker, envplan::MARKER_DONE).await })
         {
             tracing::debug!(target: "thegn::provider", %id, %error, "could not write completed provision marker");
+        }
+        if initial_attempt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+            && let Err(error) = journal::clear_initial(&id)
+        {
+            tracing::debug!(target: "thegn::provider", %id, %error, "could not clear completed initial provision attempt");
         }
         if let Some(cp) = &base_checkpoint {
             let lock = crate::provision_gate::flake_lock_hash(&repo_root);
