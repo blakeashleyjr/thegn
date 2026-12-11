@@ -96,6 +96,12 @@ Every top-level scalar key and every `section.key` one level deep SHALL either h
 - **WHEN** an env line is added to `env_overlay` but not to `env_overlay_covers_every_knob`
 - **THEN** the coverage test fails naming the knob
 
+#### Scenario: Worktree auto-suspend can be configured or disabled
+
+- **WHEN** `[worktree] auto_suspend_secs = 420` is set, or
+  `THEGN_WORKTREE_AUTO_SUSPEND_SECS=0` is supplied
+- **THEN** the effective value is respectively `420` or `0`
+
 ### Requirement: Unknown keys are reported by strict validation
 
 `thegn config validate` SHALL strict-check every configuration layer it can

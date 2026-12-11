@@ -1107,6 +1107,7 @@ fn config_overlay_apply_sets_every_field() {
         worktree_mode: Some(WorktreeMode::InRepo),
         name_scheme: Some(NameScheme::Numbered),
         auto_remove_worktree: Some(true),
+        worktree_auto_suspend_secs: Some(420),
         repo_scan_depth: Some(7),
         profile: Some("vim".into()),
         accent: Some("#111111".into()),
@@ -1192,6 +1193,7 @@ fn config_overlay_apply_sets_every_field() {
     assert_eq!(cfg.worktree_mode, WorktreeMode::InRepo);
     assert_eq!(cfg.name_scheme, NameScheme::Numbered);
     assert!(cfg.auto_remove_worktree);
+    assert_eq!(cfg.worktree.auto_suspend_secs, 420);
     assert_eq!(cfg.repo_scan_depth, 7);
     assert_eq!(cfg.profile, "vim");
     assert_eq!(cfg.theme.accent, "#111111");

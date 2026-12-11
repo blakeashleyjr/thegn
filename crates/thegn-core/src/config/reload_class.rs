@@ -149,6 +149,7 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     ("worktree_mode", NextUse, H::None),
     ("name_scheme", NextUse, H::None),
     ("auto_remove_worktree", NextUse, H::None),
+    ("worktree.auto_suspend_secs", NextUse, H::None),
     ("confirm_delete", NextUse, H::None),
     ("repo_roots", NextUse, H::None),
     ("repo_scan_depth", NextUse, H::None),
