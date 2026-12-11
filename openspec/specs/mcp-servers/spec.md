@@ -119,3 +119,52 @@ only when `[lead]` is configured.
 
 - **WHEN** the Lead lists its MCP tools
 - **THEN** no approval-resolving tool appears
+
+### Requirement: State tool results are scoped, redacted, bounded and typed
+
+`thegn mcp serve` SHALL return state tool results in the standard MCP
+`content` text envelope containing JSON. When a state tool accepts a
+`worktree` argument, a read tool SHALL reject a target outside its startup-
+resolved worktree (except `worktrees.list`, which is an inventory). Authorized
+state writes SHALL continue through daemon authorization. Session listings and
+terminal searches SHALL include only sessions belonging to the resolved
+worktree; wait and snapshot calls SHALL verify session membership before
+reading output; searches SHALL NOT accept workspace-wide scope. State payloads SHALL
+pass through the canonical secret redactor before serialization. A
+payload above the fixed 64 KiB encoded MCP result limit SHALL return valid
+JSON with `truncated: true` while retaining each tool's documented JSON paths
+and field types; session-list rows and encoded terminal payloads SHALL be
+trimmed as complete units. State-fetch failures SHALL preserve their stable
+control error class in the JSON-RPC error code. Calls for unknown tool names
+SHALL return JSON-RPC `-32601`; known tools hidden by policy SHALL return
+`-32001`.
+
+#### Scenario: State call cannot cross worktree boundary
+
+- **WHEN** a state tool is called with a different worktree than the server's
+  resolved worktree
+- **THEN** the call is denied before fetching state
+
+#### Scenario: Session reads stay in the resolved worktree
+
+- **WHEN** the server lists or searches terminal sessions
+- **THEN** results include only the resolved worktree and workspace-wide
+  session search is denied
+
+#### Scenario: Session output reads stay in the resolved worktree
+
+- **WHEN** the server waits on or snapshots a session outside its resolved
+  worktree
+- **THEN** the request is denied before reading session output
+
+#### Scenario: State output is redacted and bounded
+
+- **WHEN** a state response contains a value under a sensitive key or exceeds
+  the MCP response limit
+- **THEN** secret values are masked and oversized responses report
+  `truncated: true` in valid JSON
+
+#### Scenario: Unknown state tool is typed
+
+- **WHEN** a caller names a tool not advertised by the server
+- **THEN** the server returns JSON-RPC error code `-32601`

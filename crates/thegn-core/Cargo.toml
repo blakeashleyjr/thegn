@@ -117,6 +117,7 @@ sysinfo = { workspace = true }
 # Integration tests (tests/*.rs) use `testenv::require_or_skip`, which is
 # compiled only under `test-utils`; enable it for this crate's own tests.
 thegn-core = { path = ".", features = ["test-utils"] }
+base64 = "0.22"
 criterion.workspace = true
 log = "0.4"
 tempfile.workspace = true
