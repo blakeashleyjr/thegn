@@ -888,6 +888,25 @@ async fn e2e_logs_never_contain_prompts_responses_or_keys() {
         result.1
     );
     wait_for_audit_row(&db, &result).await;
+    let audit_rows = db
+        .lock()
+        .unwrap()
+        .model_proxy_requests_since(0, 10)
+        .unwrap();
+    for row in audit_rows {
+        let audit = format!("{row:?}");
+        for marker in [
+            PROMPT_MARKER,
+            RESPONSE_MARKER,
+            "e2e-upstream-key",
+            bearer.as_str(),
+        ] {
+            assert!(
+                !audit.contains(marker),
+                "accounting row leaked marker {marker:?}: {audit}"
+            );
+        }
+    }
 
     let stream_failing = upstream(Script::Json(500, json!({"error":"busy"}), vec![])).await;
     let stream_serving = upstream(Script::Sse(vec![
