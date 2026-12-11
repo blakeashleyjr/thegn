@@ -328,7 +328,8 @@ pub fn ensure_known_hosts_dir() -> Result<PathBuf> {
     ensure_known_hosts_dir_at(&dir())
 }
 
-/// Subdirectory of the registry root holding machine0 pending-create records (`<name>.json`).
+/// Subdirectory of the registry root holding scoped machine0 pending-create
+/// records (`<scope>--<name>.json`).
 pub const MACHINE0_PENDING_DIR: &str = "machine0-pending.d";
 
 /// Create (owner-only, no-follow) and open the machine0 pending-create directory.

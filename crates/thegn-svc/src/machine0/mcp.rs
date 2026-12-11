@@ -226,18 +226,32 @@ impl Mcp0Client {
     /// status after the retry budget. Each attempt shares the provider control
     /// gate with the other provider control-plane requests.
     pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value> {
-        self.call_tool_with_priority(name, arguments, false).await
+        self.call_tool_with_options(name, arguments, false, None).await
+    }
+
+    /// Call a tool with a caller-owned JSON-RPC id. Machine0 create intents
+    /// persist this id before the request, so the request can be correlated
+    /// with its durable operation generation after an interrupted response.
+    pub(crate) async fn call_tool_with_request_id(
+        &self,
+        name: &str,
+        arguments: Value,
+        request_id: u64,
+    ) -> Result<Value> {
+        self.call_tool_with_options(name, arguments, false, Some(request_id))
+            .await
     }
 
     pub(crate) async fn call_tool_priority(&self, name: &str, arguments: Value) -> Result<Value> {
-        self.call_tool_with_priority(name, arguments, true).await
+        self.call_tool_with_options(name, arguments, true, None).await
     }
 
-    async fn call_tool_with_priority(
+    async fn call_tool_with_options(
         &self,
         name: &str,
         arguments: Value,
         priority: bool,
+        request_id: Option<u64>,
     ) -> Result<Value> {
         self.ensure_initialized(priority).await;
         let session = self.session.lock().await.clone();
@@ -258,7 +272,11 @@ impl Mcp0Client {
                 crate::provider::CONTROL_GATE.acquire(&authority).await
             }
             .with_context(|| format!("machine0 mcp {name}"))?;
-            let body = tools_call_body(self.id(), name, arguments.clone());
+            let body = tools_call_body(
+                request_id.unwrap_or_else(|| self.id()),
+                name,
+                arguments.clone(),
+            );
             let mut req = self
                 .http
                 .post(&self.endpoint)
@@ -819,6 +837,27 @@ mod tests {
             .call_tool("vm_create", json!({}))
             .await;
         assert!(result.is_err());
+        assert_eq!(server.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn call_tool_uses_the_persisted_request_id() {
+        let (endpoint, server) = fault_server(|request| {
+            assert!(request.contains(r#""id":424242"#), "{request}");
+            let body = r#"{"jsonrpc":"2.0","id":424242,"result":{"structuredContent":{"ok":true}}}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        })
+        .await;
+        let result = Mcp0Client::new(&endpoint, "test-api-key")
+            .call_tool_with_request_id("vm_create", json!({}), 424242)
+            .await
+            .unwrap();
+
+        assert!(result["ok"].as_bool().unwrap());
         assert_eq!(server.await.unwrap(), 1);
     }
 
