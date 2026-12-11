@@ -403,18 +403,7 @@ fn resolve_registered(rows: &[WorkspaceRow], arg: &str) -> Result<String> {
         }
     }
     if given.is_absolute() && given.is_dir() {
-        let resolved_given = match std::fs::canonicalize(&given) {
-            Ok(path) => Some(path),
-            Err(error) => {
-                tracing::debug!(
-                    target: "thegn::repo",
-                    path = %given.display(),
-                    %error,
-                    "workspace path canonicalization failed; continuing name resolution"
-                );
-                None
-            }
-        };
+        let resolved_given = std::fs::canonicalize(&given).ok();
         let containing = rows
             .iter()
             .filter(|row| {
