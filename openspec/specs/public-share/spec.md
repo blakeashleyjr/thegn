@@ -58,6 +58,12 @@ lines, retry interrupted reads, and preserve a valid unterminated URL at EOF.
 Readers SHALL continue draining after startup returns. A full diagnostic queue
 SHALL NOT discard the separate startup URL signal.
 
+The reader SHALL cap each frame, diagnostic rate, pending diagnostic updates,
+and total retained diagnostic bytes. A late valid URL SHALL remain observable
+within the bounded URL signal policy. Stop and wait SHALL close a synchronized
+update gate before teardown, so readers that outlive a pipe join deadline
+cannot change endpoint state or retained-output counters after return.
+
 #### Scenario: Output flood precedes the address
 
 - **WHEN** diagnostics fill their bounded queue before a valid URL arrives
@@ -72,6 +78,12 @@ SHALL NOT discard the separate startup URL signal.
 
 - **WHEN** startup has returned its URL and the provider continues writing
 - **THEN** readers continue consuming its pipes through EOF
+
+#### Scenario: Teardown fences late reader updates
+
+- **WHEN** a reader reports a URL or diagnostic after stop or wait has closed
+  the update gate
+- **THEN** endpoint state and retained-output counters remain unchanged
 
 ### Requirement: Redact credential-bearing share diagnostics
 

@@ -1536,6 +1536,7 @@ impl RunningShare {
     }
 
     pub fn stop_verified(mut self) -> ShareTeardown {
+        self.endpoint_tracker.close_updates();
         let outcome = self.child.stop();
         let outcome = self.reap(outcome);
         let leaked_readers = self.join_readers();
@@ -1559,6 +1560,7 @@ impl RunningShare {
     }
 
     pub fn wait_verified(mut self) -> ShareTeardown {
+        self.endpoint_tracker.close_updates();
         let outcome = self.reap(StopOutcome::AlreadyExited);
         let leaked_readers = self.join_readers();
         self.cleanup_files();
@@ -1693,16 +1695,33 @@ pub struct ShareTeardown {
 }
 
 /// Carries endpoint coordination and shared reader output-bound counters.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct EndpointTracker {
     accepted: Arc<OnceLock<String>>,
     conflict: Arc<AtomicBool>,
     conflict_hook: Arc<Mutex<Option<ConflictHook>>>,
+    update_gate: Arc<Mutex<bool>>,
     forwarded_bytes: Arc<std::sync::atomic::AtomicUsize>,
     truncated_lines: Arc<std::sync::atomic::AtomicUsize>,
     dropped_lines: Arc<std::sync::atomic::AtomicUsize>,
     budget_dropped_bytes: Arc<std::sync::atomic::AtomicUsize>,
     diagnostic_budget: Arc<Mutex<DiagnosticBudget>>,
+}
+
+impl Default for EndpointTracker {
+    fn default() -> Self {
+        Self {
+            accepted: Arc::new(OnceLock::new()),
+            conflict: Arc::new(AtomicBool::new(false)),
+            conflict_hook: Arc::new(Mutex::new(None)),
+            update_gate: Arc::new(Mutex::new(true)),
+            forwarded_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            truncated_lines: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            dropped_lines: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            budget_dropped_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            diagnostic_budget: Arc::new(Mutex::new(DiagnosticBudget::default())),
+        }
+    }
 }
 
 struct DiagnosticBudget {
@@ -1720,11 +1739,29 @@ impl Default for DiagnosticBudget {
 }
 
 impl EndpointTracker {
-    fn observe(&self, endpoint: &PublicEndpoint) {
+    fn close_updates(&self) {
+        let mut open = self
+            .update_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *open = false;
+    }
+
+    fn record_truncated_line(&self) {
+        let open = self
+            .update_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *open {
+            self.truncated_lines.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn observe(&self, endpoint: &PublicEndpoint) -> bool {
         let canonical = endpoint.canonical();
         if let Some(accepted) = self.accepted.get() {
             if accepted != &canonical {
-                self.signal_conflict();
+                return self.signal_conflict();
             }
         } else if self.accepted.set(canonical.clone()).is_err()
             && self
@@ -1732,14 +1769,13 @@ impl EndpointTracker {
                 .get()
                 .is_some_and(|accepted| accepted != &canonical)
         {
-            self.signal_conflict();
+            return self.signal_conflict();
         }
+        false
     }
 
-    fn signal_conflict(&self) {
-        if !self.conflict.swap(true, Ordering::AcqRel) {
-            self.run_conflict_hook();
-        }
+    fn signal_conflict(&self) -> bool {
+        !self.conflict.swap(true, Ordering::AcqRel)
     }
 
     fn admit_diagnostic(&self) -> bool {
@@ -2592,9 +2628,7 @@ fn drain_reader<R: Read>(
             } else if !oversized {
                 if line.len() == MAX_PROVIDER_LINE {
                     oversized = true;
-                    endpoint_tracker
-                        .truncated_lines
-                        .fetch_add(1, Ordering::Relaxed);
+                    endpoint_tracker.record_truncated_line();
                     line.clear();
                 } else {
                     line.push(*byte);
@@ -2625,43 +2659,62 @@ fn emit_line(
     url_rule: &UrlRule,
     endpoint_tracker: &EndpointTracker,
 ) {
-    if !*oversized && !line.is_empty() {
-        let text = bounded_lossy(line);
-        if let Some(url) = url_rule.apply(&text) {
-            endpoint_tracker.observe(&url);
-            let _ = url_tx.try_send(url);
-        }
-        let text_len = text.len();
-        if endpoint_tracker
-            .forwarded_bytes
-            .load(Ordering::Relaxed)
-            .saturating_add(text_len)
-            > MAX_FORWARDED_DIAGNOSTIC_BYTES
-            || !endpoint_tracker.admit_diagnostic()
-        {
-            endpoint_tracker
-                .budget_dropped_bytes
-                .fetch_add(text_len, Ordering::Relaxed);
+    let notify_conflict = {
+        let updates_open = endpoint_tracker
+            .update_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*updates_open {
             line.clear();
             *oversized = false;
             return;
         }
-        match tx.try_send(text) {
-            Ok(()) => {
+        let mut notify_conflict = false;
+        if !*oversized && !line.is_empty() {
+            let text = bounded_lossy(line);
+            if let Some(url) = url_rule.apply(&text) {
+                notify_conflict = endpoint_tracker.observe(&url);
+                let _ = url_tx.try_send(url);
+            }
+            let text_len = text.len();
+            if endpoint_tracker
+                .forwarded_bytes
+                .load(Ordering::Relaxed)
+                .saturating_add(text_len)
+                > MAX_FORWARDED_DIAGNOSTIC_BYTES
+                || !endpoint_tracker.admit_diagnostic()
+            {
                 endpoint_tracker
-                    .forwarded_bytes
+                    .budget_dropped_bytes
                     .fetch_add(text_len, Ordering::Relaxed);
+                line.clear();
+                *oversized = false;
+            } else {
+                match tx.try_send(text) {
+                    Ok(()) => {
+                        endpoint_tracker
+                            .forwarded_bytes
+                            .fetch_add(text_len, Ordering::Relaxed);
+                    }
+                    Err(mpsc::TrySendError::Full(_)) => {
+                        endpoint_tracker
+                            .dropped_lines
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    // The receiver is dropped once startup returns, so post-startup
+                    // diagnostics are discarded by design.
+                    Err(mpsc::TrySendError::Disconnected(_)) => {}
+                }
+                line.clear();
+                *oversized = false;
             }
-            Err(mpsc::TrySendError::Full(_)) => {
-                endpoint_tracker
-                    .dropped_lines
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            // The receiver is dropped once startup returns, so post-startup
-            // diagnostics are discarded by design.
-            Err(mpsc::TrySendError::Disconnected(_)) => {}
+        } else {
+            line.clear();
+            *oversized = false;
         }
+        notify_conflict
+    };
+    if notify_conflict {
+        endpoint_tracker.run_conflict_hook();
     }
-    line.clear();
-    *oversized = false;
 }

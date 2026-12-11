@@ -2083,6 +2083,59 @@ fn running_share_accepts_post_startup_identical_announcements() {
 
 #[cfg(unix)]
 #[test]
+fn stop_barrier_closes_endpoint_and_output_updates() {
+    let state = tempfile::tempdir().expect("private temporary state");
+    let plan = SharePlan {
+        program: "sh".into(),
+        args: vec![
+            "-c".into(),
+            "printf 'public: first.example:4123\\n'; exec sleep 30".into(),
+        ],
+        env: Vec::new(),
+        files: Vec::new(),
+        url_rule: UrlRule::AfterMarker {
+            marker: "public: ".into(),
+            scheme: "https".into(),
+        },
+    };
+    let running = start(&plan, state.path(), Duration::from_secs(2)).expect("start share");
+    let tracker = running.endpoint_tracker.clone();
+    let accepted_before = tracker.accepted.get().cloned();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let reader_barrier = barrier.clone();
+    let late_tracker = tracker.clone();
+    let late_reader = std::thread::spawn(move || {
+        reader_barrier.wait();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let (url_tx, _url_rx) = std::sync::mpsc::sync_channel(1);
+        super::drain_reader(
+            std::io::Cursor::new(b"public: after-stop.example:4123\n".to_vec()),
+            tx,
+            url_tx,
+            UrlRule::AfterMarker {
+                marker: "public: ".into(),
+                scheme: "https".into(),
+            },
+            late_tracker,
+        );
+    });
+
+    let report = running.stop_verified();
+    let retained_bytes = tracker.forwarded_bytes.load(std::sync::atomic::Ordering::Relaxed);
+    barrier.wait();
+    late_reader.join().expect("late reader exits");
+
+    assert!(!tracker.conflict.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(tracker.accepted.get().cloned(), accepted_before);
+    assert_eq!(
+        tracker.forwarded_bytes.load(std::sync::atomic::Ordering::Relaxed),
+        retained_bytes
+    );
+    assert_eq!(report.leaked_readers, 0);
+}
+
+#[cfg(unix)]
+#[test]
 fn endpoint_conflict_hook_fires_once_for_post_startup_changes() {
     // Acceptance: a mutating announcement invokes the conflict hook exactly
     // once even if later output changes again.
@@ -2461,6 +2514,38 @@ fn bounded_reader_caps_forwarded_diagnostic_bytes() {
             .load(std::sync::atomic::Ordering::Relaxed)
             > 0
     );
+}
+
+#[test]
+fn oversized_unterminated_line_is_bounded_and_does_not_hide_late_url() {
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    let (url_tx, url_rx) = std::sync::mpsc::sync_channel(1);
+    let tracker = super::EndpointTracker::default();
+    let mut input = vec![b'x'; 8 * super::MAX_PROVIDER_LINE];
+    input.extend_from_slice(b"\nlistening at after-line.example:4123\n");
+
+    super::drain_reader(
+        std::io::Cursor::new(input),
+        tx,
+        url_tx,
+        UrlRule::AfterMarker {
+            marker: "listening at ".into(),
+            scheme: "http".into(),
+        },
+        tracker.clone(),
+    );
+
+    assert_eq!(
+        url_rx.recv().expect("late URL after unterminated line").canonical(),
+        "http://after-line.example:4123"
+    );
+    assert_eq!(
+        tracker.truncated_lines.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    let retained = rx.into_iter().map(|line| line.len()).sum::<usize>();
+    assert!(retained <= super::MAX_FORWARDED_DIAGNOSTIC_BYTES);
+    assert!(retained <= 8 * super::MAX_PROVIDER_LINE);
 }
 
 #[test]
