@@ -3,13 +3,13 @@
 
 import codecs
 import fcntl
+import hashlib
 import os
 import pty
 import select
 import signal
 import sqlite3
 import struct
-import subprocess
 import sys
 import termios
 import time
@@ -117,17 +117,20 @@ class Screen:
         return "\n".join(self.lines())
 
 
+RUN_DEADLINE = None
+
+
 class PtyApp:
     def __init__(self, binary, cwd):
-        self.master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
-        env = dict(os.environ, TERM="xterm-256color", THEGN_LOG="error")
-        self.proc = subprocess.Popen(
-            [binary], cwd=cwd, stdin=slave, stdout=slave, stderr=slave,
-            env=env, start_new_session=True, close_fds=True,
-        )
-        os.close(slave)
+        self.master, self.pid = pty.fork()
+        if self.pid == 0:
+            os.chdir(cwd)
+            os.environ.update(TERM="xterm-256color", THEGN_LOG="error")
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+            os.execvpe(binary, [binary], os.environ)
+            os._exit(127)
         self.screen = Screen()
+        self.exit_status = None
 
     def pump(self, seconds):
         deadline = time.monotonic() + seconds
@@ -141,18 +144,38 @@ class PtyApp:
                 return
 
     def wait_for(self, text, timeout=15):
-        deadline = time.monotonic() + timeout
+        deadline = min(time.monotonic() + timeout, RUN_DEADLINE)
         while time.monotonic() < deadline:
             self.pump(0.1)
             if text in self.screen.text():
                 return
-            if self.proc.poll() is not None:
+            self._poll()
+            if self.exit_status is not None:
                 break
         raise AssertionError(f"timed out waiting for {text!r}; screen:\n{self.screen.text()}")
 
+    def wait_frame(self, predicate, description, timeout=15):
+        deadline = min(time.monotonic() + timeout, RUN_DEADLINE)
+        while time.monotonic() < deadline:
+            self.pump(0.1)
+            if predicate(self.screen):
+                return
+            self._poll()
+            if self.exit_status is not None:
+                break
+        raise AssertionError(f"timed out waiting for {description}; screen:\n{self.screen.text()}")
+
+    def _poll(self):
+        if self.exit_status is None:
+            try:
+                pid, status = os.waitpid(self.pid, os.WNOHANG)
+            except ChildProcessError:
+                return
+            if pid:
+                self.exit_status = status
+
     def send(self, data):
         os.write(self.master, data)
-        self.pump(0.25)
 
     def click_label(self, label):
         for row, line in enumerate(self.screen.lines()):
@@ -172,13 +195,21 @@ class PtyApp:
         raise AssertionError(f"selected row {label!r} is absent:\n{self.screen.text()}")
 
     def stop(self):
-        if self.proc.poll() is None:
-            os.killpg(self.proc.pid, signal.SIGTERM)
+        self._poll()
+        if self.exit_status is None:
+            os.kill(self.pid, signal.SIGTERM)
             try:
-                self.proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                os.killpg(self.proc.pid, signal.SIGKILL)
-                self.proc.wait()
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    self._poll()
+                    if self.exit_status is not None:
+                        break
+                    time.sleep(0.05)
+                if self.exit_status is None:
+                    os.kill(self.pid, signal.SIGKILL)
+                    os.waitpid(self.pid, 0)
+            except ProcessLookupError:
+                pass
         os.close(self.master)
 
 
@@ -192,6 +223,19 @@ def hidden(app, text):
         raise AssertionError(f"expected {text!r} folded out of frame:\n{app.screen.text()}")
 
 
+def rows_contain(screen, *labels):
+    lines = screen.lines()
+    return all(any(label in line for line in lines) for label in labels)
+
+
+def wait_rows(app, labels, cursor, description):
+    app.wait_frame(
+        lambda screen: rows_contain(screen, *labels)
+        and any(cursor in line and line[:1] in ("▐", "|") for line in screen.lines()),
+        description,
+    )
+
+
 def batch_open_values(db_path):
     with sqlite3.connect(db_path) as db:
         return dict(db.execute(
@@ -200,39 +244,66 @@ def batch_open_values(db_path):
 
 
 def run():
+    global RUN_DEADLINE
+    RUN_DEADLINE = time.monotonic() + 60
     binary, repo = sys.argv[1:]
     state_db = os.path.join(os.environ["XDG_STATE_HOME"], "thegn", "thegn.db")
-    integration = subprocess.check_output(
-        ["git", "-C", os.path.dirname(os.path.dirname(__file__)), "rev-parse", "--short", "HEAD"],
-        text=True,
-    ).strip()
-    print(f"integration_sha={integration}")
+    with open(binary, "rb") as executable:
+        binary_sha256 = hashlib.file_digest(executable, "sha256").hexdigest()
+    print(f"binary_sha256={binary_sha256}")
     print("input_sequence=SGR click b159; Enter; Right; Left; Right; restart; click b159; restart")
 
     app = PtyApp(binary, repo)
     try:
         app.wait_for("b159")
-        app.wait_for("show")
+        app.wait_frame(
+            lambda screen: rows_contain(screen, "b159", "show 1 more")
+            and not rows_contain(screen, "alpha", "beta")
+            and any("b159" in line and line[:1] in ("▐", "|") for line in screen.lines()),
+            "initial folded batch and seven-entry limit",
+        )
         app.click_label("b159")
-        visible(app, "alpha")
-        visible(app, "beta")
-        app.assert_cursor("b159")
-        member_line = next(line for line in app.screen.lines() if "alpha" in line)
-        if not any(glyph in member_line for glyph in ("│", "├", "└", "|", "+", "\\")):
-            raise AssertionError(f"expanded member row has no painted guide: {member_line!r}")
-        visible(app, "show")
-        visible(app, "more")
+        wait_rows(app, ("alpha", "beta", "show 1 more", "b158"), "b159", "expanded first batch")
+        lines = app.screen.lines()
+        alpha_row = next(i for i, line in enumerate(lines) if "alpha" in line)
+        beta_row = next(i for i, line in enumerate(lines) if "beta" in line)
+        show_row = next(i for i, line in enumerate(lines) if "show 1 more" in line)
+        b158_row = next(i for i, line in enumerate(lines) if "b158" in line)
+        if not alpha_row < beta_row < show_row < b158_row:
+            raise AssertionError(f"second batch is not grouped behind show-more: {lines!r}")
+        guide_col = next(
+            (i for i, char in enumerate(lines[alpha_row]) if char in ("│", "|")), None
+        )
+        if guide_col is None or any(
+            lines[row][guide_col:guide_col + 1] not in ("│", "|")
+            for row in range(alpha_row, beta_row + 1)
+        ):
+            raise AssertionError(f"ancestor guide is not continuous across expanded members: {lines!r}")
+        if not any(
+            lines[beta_row].find(char, guide_col + 1) >= 0
+            for char in ("└", "\\", "+")
+        ):
+            raise AssertionError(f"expanded batch closing corner is absent: {lines[beta_row]!r}")
 
         # The SGR click focuses and selects the batch; exercise Enter and both
         # cursor arrows against that painted row.
         app.send(b"\r")
-        hidden(app, "alpha")
+        app.wait_frame(
+            lambda screen: not rows_contain(screen, "alpha", "beta")
+            and rows_contain(screen, "b159")
+            and any("b159" in line and line[:1] in ("▐", "|") for line in screen.lines()),
+            "Enter-folded frame",
+        )
         app.send(b"\x1b[C")
-        visible(app, "alpha")
+        wait_rows(app, ("alpha", "beta"), "b159", "Right-expanded frame")
         app.send(b"\x1b[D")
-        hidden(app, "alpha")
+        app.wait_frame(
+            lambda screen: not rows_contain(screen, "alpha", "beta")
+            and any("b159" in line and line[:1] in ("▐", "|") for line in screen.lines()),
+            "Left-folded frame",
+        )
         app.send(b"\x1b[C")
-        visible(app, "alpha")
+        wait_rows(app, ("alpha", "beta"), "b159", "second Right-expanded frame")
     finally:
         app.stop()
 
@@ -244,12 +315,13 @@ def run():
     app = PtyApp(binary, repo)
     try:
         app.wait_for("b159")
-        app.wait_for("home")
-        visible(app, "alpha")
-        visible(app, "beta")
-        app.assert_cursor("home")
+        wait_rows(app, ("alpha", "beta"), "home", "open state and restored selection")
         app.click_label("b159")
-        hidden(app, "alpha")
+        app.wait_frame(
+            lambda screen: not rows_contain(screen, "alpha", "beta")
+            and any("b159" in line and line[:1] in ("▐", "|") for line in screen.lines()),
+            "second-restart click-folded frame",
+        )
     finally:
         app.stop()
 
@@ -260,10 +332,12 @@ def run():
     app = PtyApp(binary, repo)
     try:
         app.wait_for("b159")
-        app.wait_for("home")
-        hidden(app, "alpha")
-        app.assert_cursor("home")
-        visible(app, "show")
+        app.wait_frame(
+            lambda screen: not rows_contain(screen, "alpha", "beta")
+            and rows_contain(screen, "show 1 more")
+            and any("home" in line and line[:1] in ("▐", "|") for line in screen.lines()),
+            "folded state and restored selection",
+        )
     finally:
         app.stop()
     print("assertions=expanded members and continuous guide; seven-entry show-more row; Enter/Right/Left; SGR click; open and folded restart state; home selection restored")

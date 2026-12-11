@@ -11,13 +11,13 @@ source "$HERE/lib/pty.sh"
 for var in "${!THEGN_@}"; do
   unset "$var"
 done
+for var in "${!GIT_@}"; do
+  unset "$var"
+done
 
 TG="${1:-$(cd "$HERE/.." && pwd)/target/debug/thegn}"
 TG="$(cd "$(dirname "$TG")" && pwd)/$(basename "$TG")"
 [[ -x $TG ]] || { echo "not executable: $TG" >&2; exit 1; }
-TIMEOUT="$(pty_timeout_bin)"
-[[ -n $TIMEOUT ]] || { echo "skip sidebar PTY: no timeout(1)/gtimeout(1)"; exit 0; }
-
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 ROOT="$TMP/repo"
@@ -27,6 +27,10 @@ export XDG_CONFIG_HOME="$TMP/config"
 export XDG_STATE_HOME="$TMP/state"
 export XDG_RUNTIME_DIR="$TMP/run"
 export THEGN_SANDBOX_BACKEND=none
+export THEGN_SKIP_ONBOARDING=1
+export THEGN_NO_DAEMON=1
+export GIT_CONFIG_NOSYSTEM=1
+export GIT_CONFIG_GLOBAL=/dev/null
 mkdir -p "$ROOT" "$HOME" "$XDG_CONFIG_HOME/thegn" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$TMP/worktrees"
 chmod 700 "$XDG_RUNTIME_DIR"
 
@@ -56,5 +60,5 @@ for n in {1..5}; do
   add_worktree "loose-$n"
 done
 
-echo "thegn sidebar batch PTY test (integration $(git -C "$HERE/.." rev-parse --short HEAD))"
-"$TIMEOUT" 45s python3 "$HERE/pty-sidebar-batches.py" "$TG" "$ROOT"
+echo "thegn sidebar batch PTY test"
+python3 "$HERE/pty-sidebar-batches.py" "$TG" "$ROOT"
