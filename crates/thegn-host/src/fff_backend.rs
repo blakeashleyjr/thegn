@@ -54,7 +54,7 @@ fn ignored_registry() -> &'static Mutex<HashMap<PathBuf, Arc<Vec<String>>>> {
 const MAX_IGNORED: usize = 50_000;
 
 /// List the paths git ignores under `root` (relative, forward-slashed), bounded
-/// at [`MAX_IGNORED`]. Empty off a git repo or on any error. Blocking.
+/// at `MAX_IGNORED`. Empty off a git repo or on any error. Blocking.
 fn compute_ignored(root: &Path) -> Vec<String> {
     // `--others --ignored --exclude-standard` = files present but git-ignored;
     // `-z` = NUL-separated so paths with odd bytes survive. This is the precise
