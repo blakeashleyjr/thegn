@@ -207,6 +207,14 @@ impl std::error::Error for IssueError {
     }
 }
 
+/// One provider page of issues and the opaque continuation for the next page.
+/// A missing continuation means the provider reported that the listing is complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuePage {
+    pub issues: Vec<Issue>,
+    pub next_cursor: Option<String>,
+}
+
 impl IssueError {
     /// Construct the typed error returned by an absent optional operation.
     pub fn unsupported(op: &'static str) -> Self {
@@ -414,6 +422,25 @@ pub trait IssueBackend: Send + Sync {
         &'a self,
         filter: &'a IssueFilter,
     ) -> BoxFuture<'a, Result<Vec<Issue>, IssueError>>;
+    /// Fetch one provider page. For this operation, a positive `filter.limit`
+    /// bounds rows in each page; callers continuing through pages should set it
+    /// to zero or their desired page size. Providers that only implement the
+    /// legacy list operation expose it as one complete page and reject cursors.
+    fn list_issues_page<'a>(
+        &'a self,
+        filter: &'a IssueFilter,
+        continuation: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<IssuePage, IssueError>> {
+        Box::pin(async move {
+            if continuation.is_some() {
+                return Err(IssueError::unsupported("issue list pagination"));
+            }
+            Ok(IssuePage {
+                issues: self.list_issues(filter).await?,
+                next_cursor: None,
+            })
+        })
+    }
     fn get_issue<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<IssueDetail, IssueError>>;
     fn create_issue<'a>(
         &'a self,

@@ -12,7 +12,7 @@ use thegn_core::issue::{
 use super::http::{
     TrackerHttpBudget, TrackerHttpClient, TrackerHttpOperation, ensure_dynamic_input,
 };
-use super::{IssueBackend, IssueError};
+use super::{IssueBackend, IssueError, IssuePage};
 use futures_util::future::BoxFuture;
 
 const LINEAR_API: &str = "https://api.linear.app";
@@ -569,7 +569,6 @@ const SEARCH_REASONS: PageReasons = PageReasons {
 
 /// `limit == 0` means "no cap" to our callers (`cmd/issue.rs` only truncates
 /// when `limit > 0`), so it maps to the page maximum, not to 1.
-#[cfg(test)]
 fn page_size(limit: usize) -> usize {
     if limit == 0 {
         MAX_ISSUE_PAGE_SIZE
@@ -1006,6 +1005,9 @@ impl IssueBackend for LinearBackend {
         filter: &'a IssueFilter,
     ) -> BoxFuture<'a, Result<Vec<Issue>, IssueError>> {
         Box::pin(async move {
+            if filter.repo.is_some() {
+                return Err(IssueError::unsupported("Linear repository issue filter"));
+            }
             let http = self.http()?;
             let mut op = http.operation();
             op.prepare().await?;
@@ -1020,6 +1022,77 @@ impl IssueBackend for LinearBackend {
                 |after, first| build_list_page_query(filter, self.team_id.as_deref(), after, first),
             )
             .await
+        })
+    }
+
+    fn list_issues_page<'a>(
+        &'a self,
+        filter: &'a IssueFilter,
+        continuation: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<IssuePage, IssueError>> {
+        Box::pin(async move {
+            if filter.repo.is_some() {
+                return Err(IssueError::unsupported("Linear repository issue filter"));
+            }
+            let http = self.http()?;
+            let mut op = http.operation();
+            op.prepare().await?;
+            if let Some(team_id) = self.team_id.as_deref() {
+                ensure_dynamic_input(team_id)?;
+            }
+            if let Some(cursor) = continuation {
+                ensure_dynamic_input(cursor)?;
+            }
+            let first = page_size(filter.limit);
+            let query = build_list_page_query(
+                filter,
+                self.team_id.as_deref(),
+                continuation,
+                first,
+            );
+            let data: IssueNodes = Self::gql(&mut op, &query, serde_json::json!({})).await?;
+            let page_info = data.issues.page_info;
+            let mut linear_issues = data.issues.nodes;
+            for issue in &mut linear_issues {
+                let first_relations = issue.inverse_relations.take().ok_or_else(|| {
+                    IssueError::Parse("Linear issue omitted inverseRelations".into())
+                })?;
+                issue.inverse_relations = Some(
+                    collect_relation_pages(&mut op, &issue.identifier, first_relations).await?,
+                );
+            }
+            let issues = linear_issues
+                .into_iter()
+                .map(linear_issue_to_domain)
+                .collect::<Result<Vec<_>, _>>()?;
+            let Some(info) = page_info else {
+                return Err(IssueError::PartialList {
+                    issues,
+                    reason: LIST_REASONS.no_page_info,
+                });
+            };
+            if !info.has_next_page {
+                return Ok(IssuePage {
+                    issues,
+                    next_cursor: None,
+                });
+            }
+            let Some(cursor) = info.end_cursor else {
+                return Err(IssueError::PartialList {
+                    issues,
+                    reason: LIST_REASONS.no_cursor,
+                });
+            };
+            if continuation == Some(cursor.as_str()) {
+                return Err(IssueError::PartialList {
+                    issues,
+                    reason: LIST_REASONS.repeated_cursor,
+                });
+            }
+            Ok(IssuePage {
+                issues,
+                next_cursor: Some(cursor),
+            })
         })
     }
 
@@ -1864,6 +1937,153 @@ mod tests {
         assert!(server.await.unwrap_err().is_cancelled());
         let queries = queries.lock().unwrap().clone();
         (result, queries)
+    }
+
+    #[tokio::test]
+    async fn paged_listing_reaches_beyond_200_and_reapplies_filters() {
+        use std::sync::Mutex;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let route_queries = Arc::clone(&queries);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let route_calls = Arc::clone(&calls);
+        let server = tokio::spawn(async move {
+            let app = Router::new().fallback(any(move |request: Request| {
+                let route_queries = Arc::clone(&route_queries);
+                let route_calls = Arc::clone(&route_calls);
+                async move {
+                    let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    route_queries
+                        .lock()
+                        .unwrap()
+                        .push(request["query"].as_str().unwrap().to_string());
+                    let call = route_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let start = call * 100 + 1;
+                    let nodes = (start..start + 100).map(list_item).collect::<Vec<_>>();
+                    let payload = json!({"data":{"issues":{
+                        "nodes":nodes,
+                        "pageInfo":{"hasNextPage":call < 2,"endCursor":format!("cursor-{call}")}
+                    }}});
+                    let mut response =
+                        (StatusCode::OK, Body::from(payload.to_string())).into_response();
+                    response.headers_mut().insert(
+                        reqwest::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    response
+                }
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        let backend = LinearBackend::new_for_test(
+            "linear-secret".into(),
+            Some("THE".into()),
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+            &format!("http://{address}"),
+        );
+        let filter = IssueFilter {
+            statuses: vec![IssueStatus::Todo],
+            project_id: Some("runtime".into()),
+            query: Some("sandbox".into()),
+            ..Default::default()
+        };
+        let mut cursor = None;
+        let mut issues = Vec::new();
+        loop {
+            let page = backend
+                .list_issues_page(&filter, cursor.as_deref())
+                .await
+                .unwrap();
+            issues.extend(page.issues);
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(issues.len(), 300);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let queries = queries.lock().unwrap();
+        for query in queries.iter() {
+            assert!(query.contains(r#"state: { type: { in: ["unstarted"] } }"#));
+            assert!(query.contains(r#"project: { name: { eq: "runtime" } }"#));
+            assert!(query.contains(r#"title: { containsIgnoreCase: "sandbox" }"#));
+            assert!(query.contains(r#"team: { id: { eq: "THE" } }"#));
+        }
+        assert!(queries[1].contains(r#"after: "cursor-0""#));
+        assert!(queries[2].contains(r#"after: "cursor-1""#));
+        drop(queries);
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn paged_listing_reports_repeated_cursor_and_unsupported_repo_filter() {
+        use std::sync::Mutex;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let route_queries = Arc::clone(&queries);
+        let server = tokio::spawn(async move {
+            let app = Router::new().fallback(any(move |request: Request| {
+                let route_queries = Arc::clone(&route_queries);
+                async move {
+                    let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    route_queries
+                        .lock()
+                        .unwrap()
+                        .push(request["query"].as_str().unwrap().to_string());
+                    let payload = json!({"data":{"issues":{
+                        "nodes":[list_item(1)],
+                        "pageInfo":{"hasNextPage":true,"endCursor":"repeat"}
+                    }}});
+                    let mut response =
+                        (StatusCode::OK, Body::from(payload.to_string())).into_response();
+                    response.headers_mut().insert(
+                        reqwest::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    response
+                }
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        let backend = LinearBackend::new_for_test(
+            "linear-secret".into(),
+            None,
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+            &format!("http://{address}"),
+        );
+        let filter = IssueFilter::default();
+        let first = backend.list_issues_page(&filter, None).await.unwrap();
+        assert_eq!(first.next_cursor.as_deref(), Some("repeat"));
+        let repeated = backend
+            .list_issues_page(&filter, first.next_cursor.as_deref())
+            .await;
+        assert!(matches!(
+            repeated,
+            Err(IssueError::PartialList { issues, reason })
+                if issues.len() == 1 && reason == super::LIST_REASONS.repeated_cursor
+        ));
+        let unsupported = IssueFilter {
+            repo: Some("example/repo".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            backend.list_issues_page(&unsupported, None).await,
+            Err(IssueError::Unsupported("Linear repository issue filter"))
+        ));
+        assert_eq!(queries.lock().unwrap().len(), 2);
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]
