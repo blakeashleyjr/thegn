@@ -96,6 +96,20 @@ Independent host has no destroy capability by construction.
   and an idle Managed host past the idle threshold
 - **THEN** only the Managed host is destroyed
 
+### Requirement: Autoscale revalidates managed host ownership before destroy
+
+thegn SHALL compare the current capacity ownership row with the row used to
+plan scale-down immediately before invoking the provider destroy operation. A
+missing, unreadable, or changed row MUST cancel that planned destroy and keep
+the host running for a later pass.
+
+#### Scenario: A replaced capacity row cancels stale scale-down
+
+- **WHEN** the capacity row for a planned victim changes or disappears before
+  the provider mutation
+- **THEN** autoscale reports that the host was kept and does not invoke
+  destroy
+
 ### Requirement: The engine is inert when disabled and bypassed by pins
 
 thegn SHALL keep every existing spawn path byte-identical while

@@ -363,6 +363,20 @@ fn destroy_engine_host(cfg: &Config, db: &Db, host: &HostId, rows: &[HostCapacit
         );
         return;
     };
+    // The victim list was planned from an earlier capacity snapshot. A host
+    // that was replaced or reclassified since then must not inherit that plan.
+    let current = db.capacity_get(host);
+    if !capacity_plan_unchanged(row, current) {
+        report_scale_down_blocked(
+            name,
+            &scale_down_blocked_message(
+                name,
+                &row.provider,
+                "its capacity ownership record changed during this scale-down pass",
+            ),
+        );
+        return;
+    }
     match crate::agent::block_on_provider(|| async {
         use thegn_svc::provider::RemoteProvider;
         provider.destroy(name).await
@@ -379,6 +393,13 @@ fn destroy_engine_host(cfg: &Config, db: &Db, host: &HostId, rows: &[HostCapacit
             &scale_down_blocked_message(name, &row.provider, &format!("the destroy failed ({e})")),
         ),
     }
+}
+
+fn capacity_plan_unchanged(
+    planned: &HostCapacityRow,
+    current: anyhow::Result<Option<HostCapacityRow>>,
+) -> bool {
+    matches!(current, Ok(Some(ref row)) if row == planned)
 }
 
 fn scale_down_blocked_message(name: &str, provider: &str, why: &str) -> String {
@@ -964,6 +985,18 @@ mod tests {
         report_scale_down_blocked_with(name, "t", true, |_| toasts += 1);
         assert_eq!(toasts, 2);
         rearm_scale_down_report(name);
+    }
+
+    #[test]
+    fn scale_down_stale_capacity_plan_is_rejected() {
+        let planned = managed_row("tg-auto-small-0000000000000000", 10);
+        assert!(capacity_plan_unchanged(&planned, Ok(Some(planned.clone()))));
+
+        let mut replaced = planned.clone();
+        replaced.updated_at += 1;
+        assert!(!capacity_plan_unchanged(&planned, Ok(Some(replaced))));
+        assert!(!capacity_plan_unchanged(&planned, Ok(None)));
+        assert!(!capacity_plan_unchanged(&planned, Err(anyhow::anyhow!("db unavailable"))));
     }
 
     #[test]
