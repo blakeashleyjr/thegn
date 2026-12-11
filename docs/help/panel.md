@@ -228,6 +228,7 @@ width cycle. `B` marks the rebase base for `i` and `r`; see
 `y` copies the selected commit sha(s) (full, one per line for a `v` range) to
 the system clipboard via OSC 52; the terminal must allow clipboard writes. `C`
 stays the internal cherry-pick clipboard, pasted with `V`.
+`L` loads the next bounded page of older commits from the current branch tip.
 
 {{keys:commits}}
 

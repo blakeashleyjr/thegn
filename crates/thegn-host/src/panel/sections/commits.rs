@@ -100,6 +100,15 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
             PanelRow::plain(Line::split(l, r)).with_hit(PanelHit::Row(Section::Commits, display)),
         );
     }
+    if ui.git.commit_page_loading {
+        rows.push(PanelRow::plain(Line::segs(vec![seg(g(), "loading older commits…")])));
+    } else if ui.git.commit_pages_exhausted
+        && ui.git.commit_page_tip.as_deref()
+            == data.commits.first().map(|commit| commit.sha.as_str())
+        && ui.git.commit_page_selection.as_deref() == Some(data.branch.as_str())
+    {
+        rows.push(PanelRow::plain(Line::segs(vec![seg(g(), "end of history")])));
+    }
     if ctx.full() {
         rows.push(super::rule());
         rows.push(super::context_hint_row(GitView::Commits));

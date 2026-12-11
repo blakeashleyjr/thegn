@@ -3614,6 +3614,14 @@ enum GitDoc {
         tip: String,
         result: std::result::Result<Vec<crate::panel::CommitRow>, String>,
     },
+    /// A bounded older-commit page, keyed by its starting tip and offset.
+    CommitPage {
+        worktree: std::path::PathBuf,
+        tip: String,
+        selection: String,
+        offset: usize,
+        result: std::result::Result<Vec<crate::panel::CommitRow>, String>,
+    },
 }
 
 fn apply_rebase_doc(
@@ -3756,6 +3764,70 @@ fn spawn_branch_log_fetch(
             .is_ok()
         {
             let _ = wk.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+        }
+    });
+}
+
+const COMMIT_PAGE_SIZE: usize = 80;
+
+fn spawn_commit_page_fetch(
+    generation: u64,
+    session: &crate::session::Session,
+    tip: String,
+    selection: String,
+    offset: usize,
+    tx: &tokio_mpsc::UnboundedSender<(u64, GitDoc)>,
+    waker: &TerminalWaker,
+) {
+    let wt = active_tab_path(session);
+    let tx = tx.clone();
+    let wk = waker.clone();
+    tokio::task::spawn_blocking(move || {
+        use thegn_svc::git::GitBackend;
+        let loc = thegn_core::remote::GitLoc::for_worktree(&wt);
+        let result = thegn_svc::git::CliGit
+            .log_commits_page(&loc, &tip, offset, COMMIT_PAGE_SIZE)
+            .map(|commits| {
+                commits
+                    .into_iter()
+                    .map(|c| crate::panel::CommitRow {
+                        sha: c.sha,
+                        short: c.short,
+                        subject: c.subject,
+                        author: c.author,
+                        date: c.date,
+                        refs: c.refs,
+                        parents: c.parents,
+                    })
+                    .collect()
+            })
+            .and_then(|page| {
+                let current_tip = loc
+                    .git_out(&["rev-parse", "--verify", "HEAD"])
+                    .map(|sha| sha.trim().to_string());
+                let current_selection = thegn_svc::git::CliGit.current_branch(&loc).ok();
+                anyhow::ensure!(
+                    current_tip.as_deref() == Some(tip.as_str())
+                        && current_selection.as_deref() == Some(selection.as_str()),
+                    "ref changed while loading"
+                );
+                Ok(page)
+            })
+            .map_err(|error| error.to_string());
+        if tx
+            .send((
+                generation,
+                GitDoc::CommitPage {
+                    worktree: wt,
+                    tip,
+                    selection,
+                    offset,
+                    result,
+                },
+            ))
+            .is_ok()
+        {
+            let _ = wk.wake();
         }
     });
 }
@@ -4592,6 +4664,35 @@ fn handle_git_msg(
         // ---- navigation -------------------------------------------------
         GitMsg::CursorDown | GitMsg::CursorUp => {
             panel_ui.git.step_view_cursor(msg == GitMsg::CursorDown);
+        }
+        GitMsg::LoadMoreCommits => {
+            if panel_ui.git.focus == GitView::Commits {
+                let tip = model.panel.commits.first().map(|row| row.sha.clone());
+                let selection = model.panel.branch.clone();
+                if panel_ui.git.commit_page_tip.as_ref() != tip.as_ref()
+                    || panel_ui.git.commit_page_selection.as_deref()
+                        != Some(selection.as_str())
+                {
+                    panel_ui.git.commit_page_tip = tip.clone();
+                    panel_ui.git.commit_page_selection = Some(selection.clone());
+                    panel_ui.git.commit_pages_exhausted = false;
+                }
+                if let Some(tip) = tip
+                    && !panel_ui.git.commit_page_loading
+                    && !panel_ui.git.commit_pages_exhausted
+                {
+                    panel_ui.git.commit_page_loading = true;
+                    spawn_commit_page_fetch(
+                        panel_ui.git.op_gen,
+                        wires.session,
+                        tip,
+                        selection,
+                        model.panel.commits.len(),
+                        wires.doc_tx,
+                        wires.waker,
+                    );
+                }
+            }
         }
         GitMsg::OpenFile => {
             if let Some((path, ..)) = panel_ui.git.commit_files.get(panel_ui.git.cur.commit_files) {
@@ -13128,6 +13229,61 @@ async fn event_loop<T: Terminal>(
                 GitDoc::BranchLog { name, tip, result } => {
                     branch_log_inflight = None;
                     panel_ui.git.branch_log = Some((name, tip, result));
+                }
+                GitDoc::CommitPage {
+                    worktree,
+                    tip,
+                    selection,
+                    offset,
+                    result,
+                } => {
+                    panel_ui.git.commit_page_loading = false;
+                    let current_worktree = active_tab_path(&session);
+                    let current_tip = model.panel.commits.first().map(|row| row.sha.as_str());
+                    if worktree != current_worktree
+                        || !gitui::commit_page_is_current(
+                            &tip,
+                            current_tip,
+                            &selection,
+                            &model.panel.branch,
+                            offset,
+                            model.panel.commits.len(),
+                        )
+                    {
+                        tracing::debug!(target: "thegn::git", %tip, "dropping stale commit page");
+                        continue;
+                    }
+                    match result {
+                        Ok(page) => {
+                            let mut commits = model.panel.commits.clone();
+                            let mut known: std::collections::HashSet<String> = commits
+                                .iter()
+                                .map(|row| row.sha.clone())
+                                .collect();
+                            let count = page.len();
+                            commits.extend(
+                                page.into_iter().filter(|row| known.insert(row.sha.clone())),
+                            );
+                            panel_ui.git.commit_pages_exhausted = count < COMMIT_PAGE_SIZE;
+                            if let Ok(json) = serde_json::to_string(&commits) {
+                                if let Some(db) = startup_db.as_ref() {
+                                    let cache_key =
+                                        thegn_core::remote::GitLoc::worktree_cache_key(&worktree);
+                                    if let Err(error) = db.put_commit_cache(&cache_key, &json) {
+                                        tracing::debug!(
+                                            target: "thegn::git",
+                                            %error,
+                                            "could not cache older commits"
+                                        );
+                                    }
+                                }
+                                model.panel.commits = commits;
+                            }
+                        }
+                        Err(error) => {
+                            model.status = format!("could not load older commits: {error}");
+                        }
+                    }
                 }
             }
             dirty = true;
