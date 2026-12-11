@@ -1,5 +1,6 @@
-- [ ] Test SQLite expiry, reassignment, stale-worker fencing, duplicate receipt replay after reopen, persisted artifact references and per-attempt usage.
-- [x] Add transaction-race coverage for concurrent claims/publications, cancellation and storage failure boundaries.
+- [x] Test SQLite expiry, reassignment, stale-worker fencing, duplicate receipt replay after reopen, persisted artifact references and per-attempt usage.
+- [x] Add command-queue transaction-race coverage for duplicate publication, cancellation and storage failure boundaries.
+- [x] Add Jobs-authority transaction-race coverage for duplicate publication, cancellation versus publication and storage rollback.
 - [ ] Run a two-service-pool loss drill: verify eligible placement, residency, tenant fairness, cost ceilings, shard result selection, per-physical-attempt usage, dispatch recovery time and standby cost at the declared workload.
 - [ ] Store inputs, acknowledged result bytes and eligible parked-agent state in an independent surviving failure domain; restore and measure recovery after the execution pool is gone.
 - [ ] Run a separate control-plane authority failure drill; document single-authority failure domains and reconcile uncertain external effects before replay.
