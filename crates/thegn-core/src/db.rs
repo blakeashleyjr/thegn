@@ -3001,7 +3001,6 @@ impl Db {
             crate::db_migrate::verify_v118_schema(&conn)?;
             crate::db_migrate::verify_v121_schema(&conn)?;
             crate::db_migrate::verify_v123_schema(&conn)?;
-            crate::db_migrate::verify_v125_schema(&conn)?;
         }
         // v69 is an authority ledger, not an optional cache. Verify its full
         // shape even on the fast/current-version path so a malformed table can

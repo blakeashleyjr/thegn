@@ -386,20 +386,32 @@ and transport retry SHALL emit the same envelope.
 
 Before opening a stage session, the host SHALL persist a unique client launch id
 on the roster row with the row's exact `run_gen`, worktree, stage, effective
-config digest, and agent issuer. The claim SHALL serialize with competing claims.
-An exact retry SHALL return the same stored intent; reuse with a changed launch
-id binding or a stale generation SHALL be refused. The open request SHALL carry
-the persisted launch id, run generation, row id, and config digest.
+config digest, and stable issuing authority. The worker identity SHALL still
+match the agent recorded on the roster row. The claim SHALL serialize with
+competing claims and SHALL only authorize an unbound `queued` reservation with
+no session id. An exact retry SHALL return the same stored intent only while the
+row remains at that generation and is still an unbound `queued` reservation;
+closed, session-bound, or advanced rows SHALL refuse permission to open. Reuse
+with a changed launch id binding or authority SHALL be refused. The open request
+SHALL carry the persisted launch id, run generation, row id, and config digest.
 
 #### Scenario: A stage launch intent is retried exactly
 
 - **WHEN** the same launch id is claimed again with the same row, generation,
-  worktree, stage, config digest, and issuer
+  worktree, stage, config digest, and authority while the reservation is still
+  queued and unbound
 - **THEN** the database returns the same durable intent
+
+#### Scenario: A retry cannot open a reservation after it has advanced or closed
+
+- **WHEN** an exact historical intent is retried after the row generation
+  advances, the row closes, or a session becomes bound
+- **THEN** the claim is refused as permission to open; historical intent
+  data, if read for reconciliation, does not authorize another open
 
 #### Scenario: A launch id is reused with changed authority or configuration
 
-- **WHEN** a launch id is claimed again with a changed generation, issuer, or
+- **WHEN** a launch id is claimed again with a changed generation, authority, or
   config digest
 - **THEN** the claim is refused and the stored intent remains unchanged
 

@@ -1630,6 +1630,7 @@ fn persist_stage_launch_intent(
     worktree: &str,
     agent_name: &str,
     stage_name: &str,
+    issuer: &str,
 ) -> Result<thegn_core::db::StageLaunchIntent> {
     let config_digest =
         thegn_core::pipeline_launch_digest::stage_launch_digest(cfg, agent_name, stage_name)
@@ -1639,15 +1640,48 @@ fn persist_stage_launch_intent(
     let run = db
         .dispatch_run_ref(row_id)?
         .ok_or_else(|| anyhow::anyhow!("dispatch {row_id} disappeared before launch"))?;
-    db.claim_stage_launch_intent(&thegn_core::db::StageLaunchIntent {
-        dispatch_id: row_id,
-        launch_id,
-        run_gen: run.run_gen,
-        worktree_path: worktree.to_string(),
-        stage: stage_name.to_string(),
-        config_digest,
-        issuer: agent_name.to_string(),
-    })
+    db.claim_stage_launch_intent(
+        &thegn_core::db::StageLaunchIntent {
+            dispatch_id: row_id,
+            launch_id,
+            run_gen: run.run_gen,
+            worktree_path: worktree.to_string(),
+            stage: stage_name.to_string(),
+            config_digest,
+            issuer: issuer.to_string(),
+        },
+        agent_name,
+    )
+}
+
+fn stage_launch_issuer(
+    automation_origin: Option<&thegn_svc::control::AutomationOrigin>,
+    proof: LeadProof<'_>,
+) -> Result<String> {
+    let authority = if let Some(origin) = automation_origin {
+        serde_json::to_string(&(
+            "automation",
+            &origin.root_event_id,
+            &origin.rule_id,
+            &origin.run_id,
+        ))?
+    } else {
+        match proof {
+            LeadProof::Fenced {
+                name,
+                owner,
+                generation,
+            } => {
+                serde_json::to_string(&("lead-fenced", name, owner, generation))?
+            }
+            LeadProof::Lease { name, owner } => {
+                serde_json::to_string(&("lead-lease", name, owner))?
+            }
+            LeadProof::Admin { why } => serde_json::to_string(&("admin", why))?,
+            LeadProof::Unbound => "interactive".to_string(),
+        }
+    };
+    Ok(authority)
 }
 
 fn stage_dispatch_env(
@@ -2022,7 +2056,16 @@ pub(crate) async fn open_stage_dispatch(
         // behavior for an unknown override. This is deliberately after claim:
         // resolution failures belong to the named failed roster row.
         crate::daemon::agent_open::ensure_configured_agent(cfg, &agent_name)?;
-        let intent = persist_stage_launch_intent(&db, cfg, row_id, &wt, &agent_name, &stage.name)?;
+        let issuer = stage_launch_issuer(d.automation_origin.as_ref(), proof)?;
+        let intent = persist_stage_launch_intent(
+            &db,
+            cfg,
+            row_id,
+            &wt,
+            &agent_name,
+            &stage.name,
+            &issuer,
+        )?;
         let env = stage_dispatch_env(
             cfg,
             &agent_name,
@@ -3175,13 +3218,17 @@ mod session_line_tests {
 mod open_stage_tests {
     use super::{
         IssueFacts, SessionAction, SessionRequestError, git_text, open_action_preflight,
-        open_preflight, policy_admission, required_open_worktree, required_resolved_prompt,
-        resolve_open_agent, session_info_object, stage_or_bail, stage_task_vars,
+        open_preflight, persist_stage_launch_intent, policy_admission, required_open_worktree,
+        required_resolved_prompt, resolve_open_agent, session_info_object, stage_or_bail,
+        stage_task_vars,
     };
     use clap::Parser as _;
     use thegn_core::agent_task::render_prompt;
     use thegn_core::config::Config;
     use thegn_core::config_pipeline::PipelineStage;
+    use thegn_core::db::Db;
+    use thegn_core::issue::NewDispatch;
+    use thegn_core::store::NotificationStore as _;
 
     fn cfg_with_stage() -> Config {
         let mut cfg = Config::default();
@@ -3571,23 +3618,42 @@ mod open_stage_tests {
     #[test]
     fn stage_dispatch_env_carries_row_launch_id_and_digest() {
         let cfg = cfg_with_stage();
+        let db = Db::open_memory().expect("memory DB");
+        let row_id = db
+            .put_agent_dispatch(NewDispatch {
+                stage: Some("code"),
+                ..NewDispatch::new("linear:THE-272", "/wt/launch", "claude")
+            })
+            .expect("persist queued stage row");
+        let intent = persist_stage_launch_intent(
+            &db,
+            &cfg,
+            row_id,
+            "/wt/launch",
+            "claude",
+            "code",
+            "interactive",
+        )
+        .expect("persist stage launch intent");
         let digest =
             thegn_core::pipeline_launch_digest::stage_launch_digest(&cfg, "claude", "code")
                 .expect("digest");
+        assert_eq!(intent.config_digest, digest);
         let env = super::stage_dispatch_env(
             &cfg,
             "claude",
             "code",
-            42,
-            0,
-            "0123456789abcdef0123456789abcdef",
-            &digest,
+            intent.dispatch_id,
+            intent.run_gen,
+            &intent.launch_id,
+            &intent.config_digest,
         )
         .expect("dispatch env");
         assert_eq!(env.len(), 4);
         assert!(
             env.iter().any(|(key, value)| {
-                key == thegn_core::issue::DISPATCH_ROW_ENV && value == "42"
+                key == thegn_core::issue::DISPATCH_ROW_ENV
+                    && value == &intent.dispatch_id.to_string()
             })
         );
         let spec = thegn_svc::control::OpenSpec {
@@ -3596,10 +3662,11 @@ mod open_stage_tests {
         };
         assert!(matches!(
             crate::daemon::stage_launch::launch_id_of(&spec),
-            Some(Ok(_))
+            Some(Ok(ref id)) if id == &intent.launch_id
         ));
         assert!(env.iter().any(|(key, value)| {
-            key == crate::daemon::stage_launch::STAGE_RUN_GEN_ENV && value == "0"
+            key == crate::daemon::stage_launch::STAGE_RUN_GEN_ENV
+                && value == &intent.run_gen.to_string()
         }));
         let digest = env
             .iter()
