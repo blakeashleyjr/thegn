@@ -21,8 +21,10 @@
 # runnable again on a lean dev shell (opt-in per run, `extras: true`), so the
 # target is no longer unproven — though nothing is enforced until someone
 # dispatches it. x86_64-apple-darwin stays out: the pinned nixpkgs dropped it
-# and no Intel Mac is available to prove it. windows-msvc also stays out — that
-# job has still never executed; see openspec/changes/add-windows-native-compile.
+# and no Intel Mac is available to prove it. windows-msvc stays out: its
+# opt-in run passed the workspace check but failed in the service IPC test step,
+# before the release build and downloaded-artifact smoke; see
+# openspec/changes/add-windows-ci-distribution.
 #
 # GATEKEEPER. These archives are UNSIGNED. A macOS binary downloaded through a
 # browser carries `com.apple.quarantine` and is refused on first launch until the

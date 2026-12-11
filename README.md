@@ -6,8 +6,8 @@
 > Apple silicon are supported;** on macOS install with `brew install blakeashleyjr/thegn/thegn`,
 > the release tarball (see [Install](#install)), the flake, or a source build. Pull requests run lean CI checks
 > (format, lint, test, smoke); the full gate runs nightly and on demand, and
-> the interactive on-device checklist is unfinished. Windows is deferred and
-> has no release binary.
+> the interactive on-device checklist is unfinished. Native Windows remains
+> under development, with no published release binary.
 > Expect rough edges; see [`CHANGELOG.md`](CHANGELOG.md) and
 > [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md), and please file issues.
 
@@ -47,7 +47,10 @@ sandbox-and-credentials note under [First run](#3-first-run).
 
 ## Quickstart (Linux x86_64)
 
-Linux x86_64 and macOS on Apple silicon are supported; Windows is deferred. On Windows, run the Linux build inside WSL2: see `docs/help/wsl2.md` for the Ubuntu 24.04 steps. See [Install](#install) for platform details.
+Linux x86_64 and macOS on Apple silicon are supported. Native Windows remains
+under development and is not a supported install path; use the Linux build
+inside WSL2 on Windows. See [`docs/help/wsl2.md`](docs/help/wsl2.md) for the
+Ubuntu 24.04 steps and [Install](#install) for platform details.
 
 ### 1. Install
 
@@ -231,6 +234,20 @@ familiar IDE chords._
 
 ## Install
 
+### Windows (native, experimental)
+
+Native Windows builds are under development and are not a supported install
+path. There is no Windows binary in public releases. Contributors and early
+testers can build from source with rustup's `x86_64-pc-windows-msvc` toolchain
+and Visual Studio Build Tools ("Desktop development with C++"), then run
+`cargo install --path crates/thegn-host` inside Windows Terminal. The
+`windows` CI job is opt-in and retains a candidate artifact named
+`thegn-x86_64-pc-windows-msvc`; it is not a download or install channel, and
+the job is not routine until a complete build, kernel-test, and downloaded
+artifact smoke run passes. See
+[CONTRIBUTING.md](CONTRIBUTING.md#windows-native-notes) for the current
+validation status and development notes.
+
 ### One-command try (Nix)
 
 `nix run github:blakeashleyjr/thegn` builds the stable host from the flake and
@@ -346,7 +363,7 @@ supported until its clean-host rehearsal is recorded.
 | Linux, standalone installer | host terminal; host Alacritty reused or pinned user-local Alacritty 0.17.0 with `--batteries` | host, or verified FiraCode Nerd Font v3.5.0 user-local with `--batteries` | generated Thegn config; writable user-local Alacritty config with `--batteries` | installed source build                | partial; no clean-host rehearsal; use the ordinary current-terminal path or the Nix batteries path |
 | macOS, Nix batteries        | bundled Alacritty                                                                             | bundled FiraCode Nerd Font                                                | generated user-local copy                                                       | flake-built Thegn                     | composition exists; the macOS clean-host checklist is still open                                   |
 | macOS app launcher          | selected host terminal                                                                        | host                                                                      | generated Thegn config and local `.app` launcher                                | installed source build or PATH binary | partial; use Nix or the source install while signing and full bundle rehearsal remain open         |
-| Windows native              | host Windows Terminal                                                                         | host                                                                      | host                                                                            | source build only                     | deferred; use a supported x86_64 Linux host when verified behavior is required                     |
+| Windows native              | host Windows Terminal                                                                         | host                                                                      | host                                                                            | source build only                     | under development, unsupported; no release binary; use WSL2 for a supported path                   |
 
 ### nix-darwin (macOS)
 
@@ -493,18 +510,20 @@ prebuilt `.app` would need Developer ID signing and notarization first. Re-run
 after moving or reinstalling the binary (the launcher falls back to searching
 the usual prefixes, but the baked path is what it prefers).
 
-**macOS (Apple silicon) is supported; Windows is deferred.** Use the release
-tarball, the flake or the source setup; pull requests run lean CI checks, the full gate runs nightly and on demand,
-and the interactive on-device checklist is unfinished (see
-[`KNOWN_ISSUES.md`](KNOWN_ISSUES.md)). Windows has no release binary; source
-build notes below are for contributors, not a supported install path:
+**macOS (Apple silicon) is supported; native Windows remains under
+development.** Use the release tarball, the flake or the source setup; pull
+requests run lean CI checks, the full gate runs nightly and on demand, and the
+interactive on-device checklist is unfinished (see
+[`KNOWN_ISSUES.md`](KNOWN_ISSUES.md)). Windows has no published release
+binary; its source build path is for contributors and early testers, not a
+supported install path:
 
 - **macOS:** `./setup-macos.sh` checks every prerequisite (Xcode CLT, Nix or
   rustup + Homebrew deps) and offers to install what's missing, then builds.
   Nothing is installed without asking.
-- **Windows (native, no WSL):** contributor build notes are in CONTRIBUTING
-  "Windows (native) notes". Windows is deferred and no release binary is
-  published.
+- **Windows (native, no WSL):** use the experimental source path above and
+  contributor build notes in CONTRIBUTING "Windows (native) notes". For a
+  supported Windows-host path, use the Linux build inside WSL2.
 
 Reports from either platform are welcome.
 

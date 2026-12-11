@@ -47,9 +47,10 @@ downloaded in a browser are quarantined by Gatekeeper; run
 `xattr -d com.apple.quarantine ./thegn ./thegn-musl` once before the first
 launch. Keep both binaries side by side. Homebrew downloads are not quarantined.
 
-Windows has no published binary. On Windows, install the Linux archive inside
-WSL2 instead; [[wsl2]] has the steps. Run `thegn doctor` after installing to
-check your setup.
+Windows has no published binary. Native Windows is under development and is
+not a supported install path; its opt-in CI candidate is not a release asset.
+On Windows, install the Linux archive inside WSL2 instead; [[wsl2]] has the
+steps. Run `thegn doctor` after installing to check your setup.
 
 `thegn doctor` also shows the last update check result: whether an applicable
 release was found, no applicable release was found, or the request failed. When
@@ -69,7 +70,7 @@ It checks the pane-daemon listeners it knows about and reports any it cannot
 check or stop. It prints that no pane daemon is running only after checking all
 listeners.
 
-Windows support is deferred. On Linux and macOS, config is under
+Native Windows support is under development. On Linux and macOS, config is under
 `$XDG_CONFIG_HOME/thegn` (usually `~/.config/thegn`); run `thegn config path`
 to print the config file path. State is under `$XDG_STATE_HOME/thegn` (usually
 `~/.local/state/thegn`) and includes `thegn.db`, logs, and crash reports.
