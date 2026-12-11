@@ -576,14 +576,30 @@ pub(crate) fn scan_dir_hashed(
         warnings.push(format!("theme directory unavailable: {e}"));
         return (themes, warnings, hashes);
     }
-    let pinned = active.and_then(|name| {
-        let slug = identity_slug(name);
-        (!slug.is_empty() && slug.len() <= 80 && !thegn_core::theme_identity::is_builtin(name))
+    let active_id = active.and_then(thegn_core::theme_identity::ThemeId::parse);
+    let pinned_id_paths = active_id
+        .as_ref()
+        .and_then(|id| find_theme_path_by_id(dir, id, &mut warnings));
+    let pinned = active.and_then(|selection| {
+        if thegn_core::theme_identity::ThemeId::parse(selection).is_some() {
+            return None;
+        }
+        let slug = identity_slug(selection);
+        (!slug.is_empty() && slug.len() <= 80 && !thegn_core::theme_identity::is_builtin(selection))
             .then(|| format!("{slug}.toml"))
     });
-    let paths = bounded_theme_paths(dir, pinned.as_deref(), &mut warnings);
+    let mut paths = bounded_theme_paths(dir, pinned.as_deref(), &mut warnings);
+    if let Some(pinned_id_paths) = pinned_id_paths {
+        for path in pinned_id_paths {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+    }
     let mut exact = HashMap::<String, Vec<PathBuf>>::new();
     let mut normalized = HashMap::<String, Vec<PathBuf>>::new();
+    let mut ids = HashMap::<thegn_core::theme_identity::ThemeId, Vec<PathBuf>>::new();
     for path in paths {
         match read_bounded(&path) {
             Ok(bytes) => match std::str::from_utf8(&bytes)
@@ -597,6 +613,7 @@ pub(crate) fn scan_dir_hashed(
                         .or_default()
                         .push(path.clone());
                     let identity = identity_slug(&theme.meta.name);
+                    ids.entry(theme.id()).or_default().push(path.clone());
                     normalized
                         .entry(identity.clone())
                         .or_default()
@@ -649,13 +666,21 @@ pub(crate) fn scan_dir_hashed(
             ));
         }
     }
+    for (id, paths) in &ids {
+        if paths.len() > 1 {
+            warnings.push(format!(
+                "ambiguous user theme ID `{id}` in {}",
+                display_paths(paths)
+            ));
+        }
+    }
     themes.retain(|theme| {
         let exact_count = exact.get(&theme.meta.name).map_or(0, Vec::len);
         let normalized_count = normalized
             .get(&identity_slug(&theme.meta.name))
             .map(Vec::len)
             .unwrap_or(0);
-        exact_count <= 1 && normalized_count <= 1
+        exact_count <= 1 && normalized_count <= 1 && ids.get(&theme.id()).map_or(0, Vec::len) <= 1
     });
     hashes.retain(|slug, _| {
         themes
@@ -665,6 +690,45 @@ pub(crate) fn scan_dir_hashed(
     themes.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
     warnings.sort();
     (themes, warnings, hashes)
+}
+
+fn find_theme_path_by_id(
+    dir: &Path,
+    id: &thegn_core::theme_identity::ThemeId,
+    warnings: &mut Vec<String>,
+) -> Option<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            warnings.push(format!("theme directory could not be read: {error}"));
+            return None;
+        }
+    };
+    let mut matches = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("toml")
+            || !entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            continue;
+        }
+        let Ok(bytes) = read_bounded(&path) else {
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        if UserTheme::from_toml(text).is_ok_and(|theme| theme.id() == *id) {
+            matches.push(path);
+        }
+    }
+    if matches.len() > 1 {
+        warnings.push(format!(
+            "active theme ID `{id}` is ambiguous in {}",
+            display_paths(&matches)
+        ));
+    }
+    (!matches.is_empty()).then_some(matches)
 }
 
 fn display_paths(paths: &[PathBuf]) -> String {
@@ -1271,6 +1335,72 @@ mod tests {
     }
 
     #[test]
+    fn watcher_generation_and_id_apply_survive_a_concurrent_rename() {
+        let dir = temp_dir("watcher-rename-generation");
+        let themes_dir = dir.join("themes");
+        std::fs::create_dir_all(&themes_dir).unwrap();
+        write_theme(&themes_dir, &theme("before")).unwrap();
+        let config_path = dir.join("config.toml");
+        std::fs::write(&config_path, "[theme]\npreset = \"prism\"\n").unwrap();
+        let (request_tx, request_rx) = mpsc::channel();
+        let (watcher_tx, _watcher_rx) = mpsc::channel();
+        let (result_tx, mut result_rx) = tokio_mpsc::unbounded_channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = Arc::clone(&shutdown);
+        let worker_themes = themes_dir.clone();
+        let worker_config = config_path.clone();
+        let worker = std::thread::spawn(move || {
+            worker(
+                request_rx,
+                result_tx,
+                None,
+                worker_themes,
+                worker_config,
+                watcher_tx,
+                WorkerState {
+                    shutdown: worker_shutdown,
+                    active: Arc::new(Mutex::new("prism".into())),
+                },
+            );
+        });
+        let _initial = result_rx.blocking_recv().unwrap();
+        request_tx.send(Work::Changed).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        crate::theme_rename::rename_theme(&themes_dir, "before", "after", Some("prism")).unwrap();
+        let (renamed_themes, _) = scan_dir(&themes_dir, None);
+        let renamed = renamed_themes.into_iter().next().unwrap();
+        request_tx
+            .send(Work::Request(Box::new(Request::Apply {
+                preset: renamed.id().to_string(),
+                theme: renamed.clone(),
+                overrides: None,
+            })))
+            .unwrap();
+        drop(request_tx);
+        worker.join().unwrap();
+
+        let mut saw_renamed_generation = false;
+        let mut saw_apply = false;
+        while let Ok(result) = result_rx.try_recv() {
+            match result {
+                ThemeStoreResult::Catalog { themes, .. } => {
+                    saw_renamed_generation |= themes.iter().any(|item| item.id() == renamed.id());
+                }
+                ThemeStoreResult::Applied(Ok(theme)) => {
+                    saw_apply = theme.id() == renamed.id();
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_renamed_generation);
+        assert!(saw_apply);
+        let config = std::fs::read_to_string(&config_path).unwrap();
+        assert!(config.contains(&renamed.id().to_string()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn valid_builtin_collision_is_reported_with_path_and_name() {
         let dir = temp_dir("collision");
         let path = dir.join("shadow.toml");
@@ -1602,6 +1732,34 @@ mod tests {
                 .contains("preset = \"storm\"")
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn catalog_cap_pins_the_selected_theme_by_id() {
+        let temp = private_temp_dir();
+        let dir = temp.path().join("themes");
+        std::fs::create_dir_all(&dir).unwrap();
+        for index in 0..=256 {
+            let candidate = theme(&format!("t{index:03}"));
+            std::fs::write(
+                dir.join(format!("t{index:03}.toml")),
+                candidate.to_toml().unwrap(),
+            )
+            .unwrap();
+        }
+        let selected = theme("zz-selected");
+        let selected_id = selected.id().to_string();
+        std::fs::write(dir.join("zz-selected.toml"), selected.to_toml().unwrap()).unwrap();
+
+        let (themes, warnings) = scan_dir(&dir, Some(&selected_id));
+
+        assert_eq!(themes.len(), 257);
+        assert!(
+            themes
+                .iter()
+                .any(|item| item.id().to_string() == selected_id)
+        );
+        assert!(warnings.iter().any(|warning| warning.contains("first 256")));
     }
 
     #[test]

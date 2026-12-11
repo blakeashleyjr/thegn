@@ -13,9 +13,9 @@ use thegn_core::{msg, outln, util};
 pub enum Action {
     /// List all available built-in and valid local themes.
     List,
-    /// Select a theme by its built-in or local name.
+    /// Select a theme by its built-in name, local name, or local ID.
     Set {
-        /// Built-in preset or local theme name.
+        /// Built-in preset, local theme name, or local theme ID.
         name: String,
     },
     /// Import a local Gogh YAML or JSON file as a user theme.
@@ -26,7 +26,7 @@ pub enum Action {
         #[arg(long)]
         name: Option<String>,
     },
-    /// Rename a local theme (its storage identity is its name); the active theme cannot be renamed.
+    /// Rename a local theme's display name while preserving its ID.
     Rename {
         /// Current local theme name.
         old: String,
@@ -57,7 +57,7 @@ fn list(active: &str) -> Result<()> {
             continue;
         }
         if let Ok(pal) = user.palette() {
-            print_preview(&user.meta.name, &pal);
+            print_preview(&format!("{} ({})", user.meta.name, user.id()), &pal);
         }
     }
     Ok(())
@@ -72,15 +72,19 @@ fn print_preview(name: &str, pal: &theme::Palette) {
 }
 
 fn set(name: &str, config_path: &Path) -> Result<()> {
-    let known = thegn_core::theme_identity::is_builtin(name)
-        || read_user_themes(Some(name))
-            .iter()
-            .any(|theme| thegn_core::theme_identity::matches(&theme.meta.name, name));
-    if known {
-        write_selection(config_path, name)?;
+    let users = read_user_themes(Some(name));
+    let selection = if thegn_core::theme_identity::is_builtin(name) {
+        name.to_owned()
     } else {
-        anyhow::bail!("unknown theme `{name}`; run `thegn theme list`");
-    }
+        match thegn_core::theme_identity::ThemeCatalog::new(&users).resolve_user(name) {
+            Ok(Some(theme)) => theme.id().to_string(),
+            Ok(None) => anyhow::bail!("unknown theme `{name}`; run `thegn theme list`"),
+            Err(_) => {
+                anyhow::bail!("theme selection `{name}` is ambiguous; choose a listed theme ID")
+            }
+        }
+    };
+    write_selection(config_path, &selection)?;
     msg::info(&format!(
         "theme set to `{name}` in {}",
         config_path.display()
@@ -93,6 +97,7 @@ fn import(path: &Path, name: Option<&str>) -> Result<()> {
     let mut theme = thegn_core::theme_import::import_gogh(&bytes)?;
     if let Some(name) = name {
         theme.meta.name = name.to_owned();
+        theme.meta.id = Some(thegn_core::theme_identity::ThemeId::for_name(name));
     }
     theme.validate()?;
     let dir = util::thegn_config_dir().join("themes");

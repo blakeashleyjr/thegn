@@ -34,14 +34,11 @@ pub fn palette_with_catalog(
         .find(|name| crate::theme_identity::matches(name, preset_name))
         .and_then(|name| preset(name))
         .or_else(|| {
-            let mut candidates = user_themes
-                .iter()
-                .filter(|theme| crate::theme_identity::matches(&theme.meta.name, preset_name));
-            let theme = candidates.next()?;
-            if candidates.next().is_some() {
-                return None;
-            }
-            palette_from_user_theme(theme).ok()
+            crate::theme_identity::ThemeCatalog::new(user_themes)
+                .resolve_user(preset_name)
+                .ok()
+                .flatten()
+                .and_then(|theme| palette_from_user_theme(theme).ok())
         })
         .unwrap_or_default();
     apply_config_overrides(&mut palette, colors, hues, accent, focus);
@@ -274,6 +271,15 @@ mod tests {
         );
         assert_eq!(first, after_reload);
         assert_eq!(first.bg0, "18;52;86");
+        let by_id = palette_with_catalog(
+            user.id().as_str(),
+            std::slice::from_ref(&user),
+            &colors,
+            &hues,
+            "#6ee7d8",
+            "#6ee7d8",
+        );
+        assert_eq!(first, by_id);
         assert_eq!(
             palette_with_catalog(
                 "prism",
@@ -285,6 +291,28 @@ mod tests {
             )
             .bg0,
             "18;52;86"
+        );
+    }
+
+    #[test]
+    fn theme_catalog_migrates_unambiguous_legacy_names_and_rejects_ambiguous_ids() {
+        let user = UserTheme::from_palette("Legacy Name", &Palette::default());
+        let catalog = crate::theme_identity::ThemeCatalog::new(std::slice::from_ref(&user));
+        assert!(catalog.resolve_user("legacy-name").unwrap().is_some());
+        assert_eq!(
+            catalog
+                .resolve_user(user.id().as_str())
+                .unwrap()
+                .map(UserTheme::id),
+            Some(user.id())
+        );
+
+        let duplicate = user.clone();
+        let duplicates = [user, duplicate];
+        let ambiguous = crate::theme_identity::ThemeCatalog::new(&duplicates);
+        assert_eq!(
+            ambiguous.resolve_user("Legacy Name"),
+            Err(crate::theme_identity::ThemeSelectionError::Ambiguous)
         );
     }
 

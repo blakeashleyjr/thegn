@@ -91,19 +91,21 @@ thegn theme import ~/Downloads/theme.yml --name my-theme
 thegn theme rename my-theme my-new-theme
 ```
 
-`theme set` accepts a built-in or valid local name and writes the existing
-`[theme].preset` key; the runtime resolver loads the selected local file and
-applies any existing `[theme.colors]` and `[theme.hues]` overrides on top.
+`theme set` accepts a built-in name, a local theme name, or a listed local
+theme ID and writes the existing `[theme].preset` key. Local selections are
+stored as versioned IDs; an unambiguous older name in the config still
+resolves. The runtime resolver applies any existing `[theme.colors]` and
+`[theme.hues]` overrides on top.
 `theme import` reads only a bounded local file, validates the Gogh scheme, and
 saves a versioned TOML user theme. It reports any contrast warnings and
 performs no network access.
 
-`theme rename OLD NEW` moves a local theme to a new name: the theme's file is
-renamed with it, because the file name is the theme's identity. The new file is
-written first and the old one removed afterwards, so an interruption never
-loses a theme. It refuses to rename a built-in, the theme you currently have
-selected (select another with `theme set` first), a name another theme already
-uses, or a name that maps to the same file as the old one.
+`theme list` shows each local theme's ID beside its display name. The ID stays
+the same when `theme rename OLD NEW` changes the display name and filename.
+The new file is written first and the old one removed afterwards. Rename
+refuses to rename a built-in, the theme you currently have selected (select
+another with `theme set` first), a name another theme already uses, or a name
+that maps to the same file as the old one.
 
 User themes live under `$XDG_CONFIG_HOME/thegn/themes` (normally
 `~/.config/thegn/themes`). Files with invalid content are ignored by the
@@ -113,7 +115,8 @@ Duplicate exact or normalized names are reported with their file paths and
 ignored, and a filename that does not match its embedded name is reported and
 ignored. A local file whose name normalizes to a built-in cannot shadow that
 built-in. The selected theme remains visible even when the catalog reaches its
-file limit.
+file limit, including when selection is stored by ID. Legacy version 1 files
+remain readable; the next write stores the current version and a versioned ID.
 Saving or importing never replaces a theme file that already exists unless
 the builder loaded that exact file: `thegn theme import` refuses a name that
 is already taken, and **Save as** over an existing theme is refused when the

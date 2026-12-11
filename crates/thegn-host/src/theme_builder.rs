@@ -42,6 +42,8 @@ enum EditorView {
 
 #[derive(Debug, Clone)]
 pub(crate) struct CatalogItem {
+    /// ID for user themes; the preset name for built-ins.
+    pub selection: String,
     pub name: String,
     pub theme: UserTheme,
     pub builtin: bool,
@@ -107,14 +109,19 @@ impl ThemeBuilder {
         let catalog = catalog(cfg, user_themes);
         let selected = catalog
             .iter()
-            .position(|item| thegn_core::theme_identity::matches(&item.name, &cfg.theme.preset))
+            .position(|item| {
+                item.selection == cfg.theme.preset
+                    || (!item.builtin
+                        && thegn_core::theme_identity::matches(&item.name, &cfg.theme.preset))
+            })
             .unwrap_or(0);
         let candidate = cfg.palette_with_user_themes(&cfg.theme.preset, user_themes);
-        let draft = UserTheme::from_palette(&cfg.theme.preset, &candidate);
+        let active_selection = catalog[selected].selection.clone();
+        let draft = UserTheme::from_palette(&catalog[selected].name, &candidate);
         Self {
             config: cfg.clone(),
             users: user_themes.to_vec(),
-            active_name: cfg.theme.preset.clone(),
+            active_name: active_selection,
             snapshot: cfg.palette_with_user_themes(&cfg.theme.preset, user_themes),
             candidate,
             draft,
@@ -152,7 +159,7 @@ impl ThemeBuilder {
         if let Some(index) = self
             .catalog
             .iter()
-            .position(|item| thegn_core::theme_identity::matches(&item.name, &self.active_name))
+            .position(|item| item.selection == self.active_name)
         {
             self.selected = index;
         }
@@ -534,7 +541,18 @@ impl ThemeBuilder {
                     } else {
                         match mode {
                             InputMode::SaveName => {
+                                let same_theme = thegn_core::theme_identity::matches(
+                                    &self.draft.meta.name,
+                                    &value,
+                                );
                                 self.draft.meta.name = value;
+                                if !same_theme {
+                                    self.draft.meta.id =
+                                        Some(thegn_core::theme_identity::ThemeId::for_name(
+                                            &self.draft.meta.name,
+                                        ));
+                                }
+                                self.draft.ensure_identity();
                                 self.candidate = self
                                     .draft
                                     .palette()
@@ -691,11 +709,15 @@ impl ThemeBuilder {
         };
         self.selected = index;
         self.catalog_scroll = None;
-        self.active_name = item.name.clone();
+        self.active_name = item.selection.clone();
         let palette = self
             .config
             .palette_with_user_themes(&self.active_name, &self.users);
-        self.draft = UserTheme::from_palette(&self.active_name, &palette);
+        self.draft = if item.builtin {
+            UserTheme::from_palette(&item.name, &palette)
+        } else {
+            item.theme.clone()
+        };
         self.requires_save = false;
         self.edited.clear();
         self.refresh_candidate();
@@ -704,9 +726,11 @@ impl ThemeBuilder {
 
     fn refresh_candidate(&mut self) {
         let mut users = self.users.clone();
-        if !users
-            .iter()
-            .any(|theme| thegn_core::theme_identity::matches(&theme.meta.name, &self.active_name))
+        if thegn_core::theme_identity::ThemeCatalog::new(&users)
+            .resolve_user(&self.active_name)
+            .ok()
+            .flatten()
+            .is_none()
             && !thegn_core::theme_identity::is_builtin(&self.active_name)
         {
             users.push(self.draft.clone());
@@ -803,7 +827,7 @@ impl ThemeBuilder {
         match result {
             Ok(theme) => {
                 self.draft = theme;
-                self.active_name = self.draft.meta.name.clone();
+                self.active_name = self.draft.id().to_string();
                 self.requires_save = false;
                 self.edited.clear();
                 self.refresh_candidate();
@@ -830,7 +854,7 @@ impl ThemeBuilder {
         match result {
             Ok(theme) => {
                 self.draft = theme;
-                self.active_name = self.draft.meta.name.clone();
+                self.active_name = self.draft.id().to_string();
                 self.requires_save = true;
                 self.edited.clear();
                 self.refresh_candidate();
@@ -844,10 +868,12 @@ impl ThemeBuilder {
         match result {
             Ok(theme) => {
                 self.store_completed(Ok(theme.clone()));
-                self.active_name = theme.meta.name.clone();
-                if let Some(index) = self.catalog.iter().position(|item| {
-                    thegn_core::theme_identity::matches(&item.name, &theme.meta.name)
-                }) {
+                self.active_name = theme.id().to_string();
+                if let Some(index) = self
+                    .catalog
+                    .iter()
+                    .position(|item| item.selection == self.active_name)
+                {
                     if !self.catalog[index].builtin {
                         self.catalog[index].palette = thegn_core::theme_user::to_palette(&theme);
                         self.catalog[index].theme = theme;
@@ -855,6 +881,7 @@ impl ThemeBuilder {
                     }
                 } else {
                     self.catalog.push(CatalogItem {
+                        selection: theme.id().to_string(),
                         name: theme.meta.name.clone(),
                         palette: thegn_core::theme_user::to_palette(&theme),
                         theme,
@@ -887,6 +914,7 @@ fn catalog(cfg: &thegn_core::config::Config, users: &[UserTheme]) -> Vec<Catalog
         .map(|name| {
             let palette = cfg.palette_with_user_themes(name, users);
             CatalogItem {
+                selection: (*name).into(),
                 name: (*name).into(),
                 theme: UserTheme::from_palette(*name, &palette),
                 builtin: true,
@@ -898,10 +926,17 @@ fn catalog(cfg: &thegn_core::config::Config, users: &[UserTheme]) -> Vec<Catalog
         .iter()
         .map(|item| thegn_core::theme_identity::identity(&item.name))
         .collect::<std::collections::HashSet<_>>();
+    let shared_catalog = thegn_core::theme_identity::ThemeCatalog::new(users);
     for user in users {
         let identity = thegn_core::theme_identity::identity(&user.meta.name);
-        if !identity.is_empty() && identities.insert(identity) {
+        if !identity.is_empty()
+            && identities.insert(identity)
+            && shared_catalog
+                .resolve_user(user.id().as_str())
+                .is_ok_and(|resolved| resolved.is_some())
+        {
             out.push(CatalogItem {
+                selection: user.id().to_string(),
                 name: user.meta.name.clone(),
                 theme: user.clone(),
                 builtin: false,
@@ -919,7 +954,7 @@ pub(crate) fn cycle_catalog(
     catalog(cfg, users)
         .into_iter()
         .map(|item| {
-            let palette = cfg.palette_with_user_themes(&item.name, users);
+            let palette = cfg.palette_with_user_themes(&item.selection, users);
             (item.name, palette)
         })
         .collect()
@@ -2304,6 +2339,13 @@ mod tests {
             non_builtin_names,
             ["Aurora Borealis".to_string()],
             "unexpected non-built-in catalog names for quarantined fixture names {fixture_names:?}: {catalog_names:?}"
+        );
+        let local_item = items.iter().find(|item| !item.builtin).unwrap();
+        assert_eq!(local_item.selection, local_item.theme.id().to_string());
+        assert_eq!(
+            cfg.palette_with_user_themes(&local_item.selection, &users)
+                .bg0,
+            local_item.palette.bg0
         );
         assert!(
             fixture_names

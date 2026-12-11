@@ -8,13 +8,17 @@
 use serde::{Deserialize, Serialize};
 
 /// The only user-theme file format currently understood by thegn.
-pub const USER_THEME_VERSION: u16 = 1;
+pub const USER_THEME_VERSION: u16 = 2;
+pub const LEGACY_USER_THEME_VERSION: u16 = 1;
 
 /// Metadata stored in the `[meta]` table of a user theme.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UserThemeMeta {
     pub name: String,
+    /// Stable, versioned identity. Missing only in legacy version 1 files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<crate::theme_identity::ThemeId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -87,6 +91,7 @@ pub enum UserThemeError {
     InvalidHex { field: String, value: String },
     EmptyName,
     UnsafeName,
+    InvalidId,
 }
 
 impl std::fmt::Display for UserThemeError {
@@ -103,6 +108,7 @@ impl std::fmt::Display for UserThemeError {
             Self::UnsafeName => {
                 f.write_str("user theme name contains control or non-printing data")
             }
+            Self::InvalidId => f.write_str("user theme ID is missing or invalid for its version"),
         }
     }
 }
@@ -112,10 +118,12 @@ impl std::error::Error for UserThemeError {}
 impl UserTheme {
     /// Construct a complete user theme from a resolved palette.
     pub fn from_palette(name: impl Into<String>, palette: &crate::theme::Palette) -> Self {
+        let name = name.into();
         Self {
             version: USER_THEME_VERSION,
             meta: UserThemeMeta {
-                name: name.into(),
+                id: Some(crate::theme_identity::ThemeId::for_name(&name)),
+                name,
                 variant: None,
                 origin: None,
             },
@@ -156,14 +164,37 @@ impl UserTheme {
 
     /// Serialize this theme in the stable user-theme format.
     pub fn to_toml(&self) -> Result<String, UserThemeError> {
-        self.validate()?;
-        toml::to_string_pretty(self).map_err(|error| UserThemeError::Toml(error.to_string()))
+        let mut current = self.clone();
+        current.ensure_identity();
+        current.validate()?;
+        toml::to_string_pretty(&current).map_err(|error| UserThemeError::Toml(error.to_string()))
+    }
+
+    /// Return the persisted ID, or the deterministic ID used to read a legacy file.
+    pub fn id(&self) -> crate::theme_identity::ThemeId {
+        self.meta
+            .id
+            .clone()
+            .unwrap_or_else(|| crate::theme_identity::ThemeId::for_name(&self.meta.name))
+    }
+
+    /// Upgrade a legacy model before writing it as the current file version.
+    pub fn ensure_identity(&mut self) {
+        self.version = USER_THEME_VERSION;
+        if self.meta.id.is_none() {
+            self.meta.id = Some(crate::theme_identity::ThemeId::for_name(&self.meta.name));
+        }
     }
 
     /// Validate the closed model before handing it to a host provider.
     pub fn validate(&self) -> Result<(), UserThemeError> {
-        if self.version != USER_THEME_VERSION {
+        if self.version != USER_THEME_VERSION && self.version != LEGACY_USER_THEME_VERSION {
             return Err(UserThemeError::UnsupportedVersion(self.version));
+        }
+        match (&self.meta.id, self.version) {
+            (None, LEGACY_USER_THEME_VERSION) => {}
+            (Some(id), USER_THEME_VERSION) if id.is_valid() => {}
+            _ => return Err(UserThemeError::InvalidId),
         }
         if self.meta.name.trim().is_empty() {
             return Err(UserThemeError::EmptyName);
@@ -230,8 +261,17 @@ mod tests {
         let text = theme.to_toml().unwrap();
         let decoded = UserTheme::from_toml(&text).unwrap();
         assert_eq!(decoded, theme);
-        assert!(UserTheme::from_toml(&text.replace("version = 1", "version = 2")).is_err());
+        assert!(UserTheme::from_toml(&text.replace("version = 2", "version = 3")).is_err());
         assert!(UserTheme::from_toml(&format!("{text}\nextra = true\n")).is_err());
+        let legacy = text
+            .replace("version = 2", "version = 1")
+            .lines()
+            .filter(|line| !line.starts_with("id = "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let legacy = UserTheme::from_toml(&legacy).unwrap();
+        assert!(legacy.meta.id.is_none());
+        assert_eq!(legacy.id(), theme.id());
     }
 
     #[test]

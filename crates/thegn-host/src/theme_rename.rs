@@ -36,7 +36,14 @@ pub(crate) fn rename_theme(
         ));
     };
 
-    if active.map(crate::theme_store::identity_slug) == Some(old_slug.clone()) {
+    let active_matches = active.is_some_and(|selection| {
+        if let Some(id) = thegn_core::theme_identity::ThemeId::parse(selection) {
+            found.id() == id
+        } else {
+            crate::theme_store::identity_slug(selection) == old_slug
+        }
+    });
+    if active_matches {
         return Err(format!(
             "theme `{old}` is the active theme; select another with `thegn theme set <name>` first (nothing was written)"
         ));
@@ -48,6 +55,7 @@ pub(crate) fn rename_theme(
     }
 
     let mut renamed = found.clone();
+    renamed.meta.id = Some(found.id());
     renamed.meta.name = new.to_owned();
     crate::theme_store::write_theme(dir, &renamed).map_err(with_nothing_written_note)?;
 
@@ -126,6 +134,7 @@ mod tests {
         let (themes, _) = crate::theme_store::scan_dir(dir, None);
         assert_eq!(themes.len(), 1);
         assert_eq!(themes[0].meta.name, "New Name");
+        assert_eq!(themes[0].id(), original.id());
         assert_eq!(themes[0].palette().unwrap(), original.palette().unwrap());
     }
 
@@ -144,6 +153,14 @@ mod tests {
             assert_eq!(std::fs::read(dir.join("old-name.toml")).unwrap(), old_bytes);
             assert!(!dir.join("new-name.toml").exists());
         }
+        let temp = private_temp_dir();
+        let dir = temp.path();
+        save(dir, "Old Name");
+        let (themes, _) = crate::theme_store::scan_dir(dir, None);
+        let active_id = themes[0].id().to_string();
+        let error = rename_theme(dir, "Old Name", "New Name", Some(&active_id)).unwrap_err();
+        assert!(error.contains("active theme"));
+        assert!(!dir.join("new-name.toml").exists());
     }
 
     #[test]
