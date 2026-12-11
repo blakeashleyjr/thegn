@@ -17,7 +17,7 @@ batteries_alacritty_version="0.17.0"
 
 usage() {
   cat >&2 <<'EOF'
-usage: ./install.sh [--dry-run] [--uninstall] [--verified-binary FILE --release-metadata FILE] [bindir]
+usage: ./install.sh [--dry-run] [--uninstall] [--batteries] [--verified-binary FILE --release-metadata FILE] [bindir]
 
   --dry-run  print the install plan without building or changing files
   --uninstall remove the artifacts recorded in the install manifest (only files whose hash still matches); your config is kept
@@ -678,6 +678,9 @@ fi
 if ((dry_run)); then
   echo "dry-run: preflight passed; no files will be changed"
   echo "$bindir/thegn <- copy of $release_bin"
+  if [[ -n $release_metadata ]]; then
+    echo "$release_metadata_file <- copy of verified release metadata $release_metadata"
+  fi
   echo "$bindir/tg-tui wrapper -> $bindir/thegn (current terminal)"
   if ((batteries)); then
     echo "$bindir/tg wrapper -> $tg_tui (current terminal); tg -s|--standalone -> $batteries_terminal --config-file $batteries_config -e $tg_tui"
