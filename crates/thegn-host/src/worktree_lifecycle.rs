@@ -954,6 +954,64 @@ pub(crate) fn destroy_one_with_loss(
     discard_sandbox: bool,
     db: Option<&Db>,
 ) -> (bool, String) {
+    destroy_one_with_loss_policy(
+        cfg,
+        repo_root,
+        worktree,
+        branch,
+        workspace,
+        keep_files,
+        delete_branch,
+        mode,
+        discard_sandbox,
+        false,
+        db,
+    )
+}
+
+/// `wt rm` alone opts into discarding a failed provider file-sync pull.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn destroy_one_with_file_sync_discard(
+    cfg: &Config,
+    repo_root: &Path,
+    worktree: &Path,
+    branch: &str,
+    workspace: &str,
+    keep_files: bool,
+    delete_branch: bool,
+    mode: HookExecutionMode,
+    discard_sandbox: bool,
+    db: Option<&Db>,
+) -> (bool, String) {
+    destroy_one_with_loss_policy(
+        cfg,
+        repo_root,
+        worktree,
+        branch,
+        workspace,
+        keep_files,
+        delete_branch,
+        mode,
+        discard_sandbox,
+        discard_sandbox,
+        db,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn destroy_one_with_loss_policy(
+    cfg: &Config,
+    repo_root: &Path,
+    worktree: &Path,
+    branch: &str,
+    workspace: &str,
+    keep_files: bool,
+    delete_branch: bool,
+    mode: HookExecutionMode,
+    discard_sandbox: bool,
+    discard_file_sync: bool,
+    db: Option<&Db>,
+) -> (bool, String) {
     destroy_one_checked_with_loss(
         cfg,
         repo_root,
@@ -964,6 +1022,7 @@ pub(crate) fn destroy_one_with_loss(
         delete_branch,
         mode,
         discard_sandbox,
+        discard_file_sync,
         db,
         &|| Ok(()),
         None,
@@ -998,6 +1057,7 @@ pub(crate) fn destroy_one_checked(
         delete_branch,
         mode,
         accept_loss(mode),
+        false,
         db,
         guard,
         remove,
@@ -1016,6 +1076,7 @@ fn destroy_one_checked_with_loss(
     delete_branch: bool,
     mode: HookExecutionMode,
     discard_sandbox: bool,
+    discard_file_sync: bool,
     db: Option<&Db>,
     guard: &dyn Fn() -> Result<(), String>,
     remove: Option<&dyn Fn() -> Result<(), String>>,
@@ -1092,7 +1153,15 @@ fn destroy_one_checked_with_loss(
 
     let notes = match automatic_teardown {
         Some(teardown) => teardown().map(|()| Vec::new()),
-        None => teardown_runtime(cfg, repo_root, worktree, &location, db, discard_sandbox),
+        None => teardown_runtime(
+            cfg,
+            repo_root,
+            worktree,
+            &location,
+            db,
+            discard_sandbox,
+            discard_file_sync,
+        ),
     };
     let mut notes = match notes {
         Ok(notes) => notes,
@@ -1222,6 +1291,28 @@ fn close_checkpoint_wanted(placement_is_local: bool, sync_succeeded: bool) -> bo
     placement_is_local || !sync_succeeded
 }
 
+#[derive(Debug)]
+enum ProviderSyncResult {
+    Succeeded,
+    Failed(String),
+    InProgress(String),
+}
+
+impl ProviderSyncResult {
+    fn from_result(result: Result<(), String>) -> Self {
+        match result {
+            Ok(()) => Self::Succeeded,
+            Err(error)
+                if error.contains("already in progress")
+                    || error.contains("already running in another thegn process") =>
+            {
+                Self::InProgress(error)
+            }
+            Err(error) => Self::Failed(error),
+        }
+    }
+}
+
 fn accept_loss(mode: HookExecutionMode) -> bool {
     mode == HookExecutionMode::Force
 }
@@ -1232,28 +1323,52 @@ fn sandbox_pull_guard(
     cfg: &Config,
     worktree: &str,
     accept_loss: bool,
+    fail_closed_uncertain: bool,
 ) -> Result<(Vec<String>, bool), String> {
-    let sandbox = match crate::provider_git::bound_offline(cfg, worktree) {
+    sandbox_pull_guard_with(
+        crate::provider_git::bound_offline(cfg, worktree).map_err(|error| format!("{error:#}")),
+        accept_loss,
+        fail_closed_uncertain,
+        || {
+            crate::provider_git::pull_before_destroy(cfg, worktree)
+                .map_err(|error| format!("{error:#}"))
+        },
+    )
+}
+
+fn sandbox_pull_guard_with(
+    binding: Result<crate::provider_git::OfflineBinding, String>,
+    accept_loss: bool,
+    fail_closed_uncertain: bool,
+    pull: impl FnOnce() -> Result<crate::provider_git::BeforeDestroy, String>,
+) -> Result<(Vec<String>, bool), String> {
+    let sandbox = match binding {
         Ok(crate::provider_git::OfflineBinding::Unbound) => return Ok((Vec::new(), false)),
         Ok(crate::provider_git::OfflineBinding::Bound { sandbox }) => sandbox,
         Ok(crate::provider_git::OfflineBinding::BoundUnknown) => "of this worktree".into(),
-        Err(error) if !accept_loss => {
+        Err(error) if !accept_loss || fail_closed_uncertain => {
             return Err(format!(
-                "cannot tell whether {worktree} has a provider sandbox ({error:#}); nothing was removed — retry, or use this command's explicit sandbox-loss override"
+                "cannot tell whether the worktree has a provider sandbox ({error}); nothing was removed — retry, or use this command's explicit sandbox-loss override"
             ));
         }
         Err(error) => {
             let note = format!(
-                "cannot tell whether {worktree} has a provider sandbox ({error:#}); removing it \
-                 anyway under the explicit sandbox-loss override"
+                "cannot tell whether the worktree has a provider sandbox ({error}); removing it anyway under the explicit sandbox-loss override"
             );
             thegn_core::msg::warn(&note);
             return Ok((vec![note], false));
         }
     };
-    let pre = crate::provider_git::pull_before_destroy(cfg, worktree);
+    let pre = pull();
     let gone = matches!(&pre, Ok(crate::provider_git::BeforeDestroy::Gone));
-    let notes = crate::provider_git::destroy_guard(pre, &sandbox, accept_loss)?;
+    if fail_closed_uncertain && let Ok(crate::provider_git::BeforeDestroy::Uncertain(reason)) = &pre
+    {
+        return Err(format!(
+            "{reason}; nothing was destroyed because sandbox identity or presence is uncertain"
+        ));
+    }
+    let notes =
+        crate::provider_git::destroy_guard(pre.map_err(anyhow::Error::msg), &sandbox, accept_loss)?;
     let notes = notes
         .into_iter()
         .map(|note| {
@@ -1296,6 +1411,7 @@ fn teardown_runtime(
     loc: &thegn_core::remote::GitLoc,
     db: Option<&Db>,
     discard_sandbox: bool,
+    discard_file_sync: bool,
 ) -> Result<Vec<String>, String> {
     #[cfg(test)]
     teardown_fixture::refuse_observed_path(worktree)?;
@@ -1344,29 +1460,56 @@ fn teardown_runtime(
             guard_notes.push(note);
         }
     }
-    let sync_result = crate::agent::deprovision_sync(&path);
-    let sync_succeeded = sync_result.is_ok();
+    #[cfg(test)]
+    let provider_override = teardown_fixture::provider_teardown_override(&path);
+    #[cfg(test)]
+    let sync = provider_override
+        .as_ref()
+        .map(|(sync, _, _, _)| sync.clone())
+        .unwrap_or_else(|| crate::agent::deprovision_sync(&path));
+    #[cfg(not(test))]
+    let sync = crate::agent::deprovision_sync(&path);
+    let sync_result = ProviderSyncResult::from_result(sync);
     let is_provider = env.placement.is_provider();
     let pull_guard = if is_provider {
-        sandbox_pull_guard(cfg, &path, discard_sandbox)
+        #[cfg(test)]
+        if let Some((_, pull_guard, _, _)) = provider_override.as_ref() {
+            pull_guard.clone()
+        } else {
+            sandbox_pull_guard(cfg, &path, discard_sandbox, discard_file_sync)
+        }
+        #[cfg(not(test))]
+        sandbox_pull_guard(cfg, &path, discard_sandbox, discard_file_sync)
     } else {
         Ok((Vec::new(), false))
     };
-    guard_notes.extend(provider_teardown_after_pulls(
+    let teardown = provider_teardown_after_pulls(
         sync_result,
         pull_guard,
-        matches!(loc, thegn_core::remote::GitLoc::Provider { .. }),
-        &env.placement,
-        &env.name,
-        &path,
-        discard_sandbox,
-        &mut || crate::agent_teardown::destroy_provider_sandbox_with(cfg, &path, &env.name),
-    )?);
+        ProviderTeardownContext {
+            loc_is_provider: matches!(loc, thegn_core::remote::GitLoc::Provider { .. }),
+            placement: &env.placement,
+            env_name: &env.name,
+            worktree: &path,
+            discard_file_sync,
+        },
+        &mut || {
+            #[cfg(test)]
+            if let Some((_, _, destroy, calls)) = provider_override.as_ref() {
+                calls.set(calls.get() + 1);
+                return destroy.clone();
+            }
+            crate::agent_teardown::destroy_provider_sandbox_with(cfg, &path, &env.name)
+        },
+    )?;
+    guard_notes.extend(teardown.notes);
     crate::agent::deregister_vpn(&path);
     crate::agent::deproject(&path);
     // THE-2055: after a successful provider destroy/recycle the sandbox is gone
     // or reset to its pool base, so a close checkpoint would only 404.
-    if close_checkpoint_wanted(env.placement.is_local(), sync_succeeded) {
+    if close_checkpoint_wanted(env.placement.is_local(), teardown.sync_succeeded)
+        && !teardown.sandbox_consumed
+    {
         crate::agent::checkpoint_on_close(&path);
     }
     crate::bridge_sup::disconnect_path(&path);
@@ -1564,10 +1707,11 @@ fn orphan_refusal(
     })
 }
 
-/// The provider-sandbox step of [`teardown_runtime`]. An orphaning teardown is
+/// The provider-sandbox step of `teardown_runtime`. An orphaning teardown is
 /// refused without calling `destroy`; otherwise a remote env whose sync
 /// succeeded destroys (or recycles) its sandbox, and only an `Err` is a
 /// failure. Returns the failure to record, if any.
+#[cfg(test)]
 fn provider_destroy_step(
     loc_is_provider: bool,
     placement: &thegn_core::placement::Placement,
@@ -1590,60 +1734,106 @@ fn provider_destroy_step(
     }
 }
 
+struct ProviderTeardownContext<'a> {
+    loc_is_provider: bool,
+    placement: &'a thegn_core::placement::Placement,
+    env_name: &'a str,
+    worktree: &'a str,
+    discard_file_sync: bool,
+}
+
+struct ProviderTeardownOutcome {
+    notes: Vec<String>,
+    sync_succeeded: bool,
+    sandbox_consumed: bool,
+}
+
 /// Apply the provider pull-back and destruction policy after both pull paths
 /// have been attempted. Explicit discard may accept a failed provider file
 /// sync, but only after the sandbox identity/Git pull guard has completed; a
 /// confirmed-absent sandbox is never sent to the destroy operation.
 fn provider_teardown_after_pulls(
-    sync: Result<(), String>,
+    sync: ProviderSyncResult,
     pull_guard: Result<(Vec<String>, bool), String>,
-    loc_is_provider: bool,
-    placement: &thegn_core::placement::Placement,
-    env_name: &str,
-    worktree: &str,
-    discard_sandbox: bool,
+    context: ProviderTeardownContext<'_>,
     destroy: &mut dyn FnMut() -> Result<crate::agent_teardown::Teardown, String>,
-) -> Result<Vec<String>, String> {
+) -> Result<ProviderTeardownOutcome, String> {
     let (mut notes, sandbox_gone) = pull_guard?;
 
     // Check ownership before reporting or authorizing any pull loss. The
     // location/env mismatch is still an orphaning refusal, even for a missing
     // sandbox, and must keep the worktree row available for recovery.
     if let Some(refusal) = orphan_refusal(
-        loc_is_provider,
-        placement.is_provider(),
-        worktree,
-        env_name,
+        context.loc_is_provider,
+        context.placement.is_provider(),
+        context.worktree,
+        context.env_name,
     ) {
         return Err(refusal);
     }
     if sandbox_gone {
-        return Ok(notes);
+        return Ok(ProviderTeardownOutcome {
+            notes,
+            sync_succeeded: false,
+            sandbox_consumed: true,
+        });
     }
 
     let sync_succeeded = match sync {
-        Ok(()) => true,
-        Err(error) if discard_sandbox && placement.is_provider() => {
-            let note =
-                format!("provider sync {env_name}: {error}; unpulled sandbox files may be lost");
+        ProviderSyncResult::Succeeded => true,
+        ProviderSyncResult::Failed(error)
+            if context.discard_file_sync && context.placement.is_provider() =>
+        {
+            let note = format!(
+                "provider sync {}: {error}; unpulled sandbox files may be lost",
+                context.env_name
+            );
             thegn_core::msg::warn(&note);
             notes.push(note);
             true
         }
-        Err(error) => return Err(format!("provider sync {env_name}: {error}")),
+        ProviderSyncResult::Failed(error) => {
+            return Err(format!("provider sync {}: {error}", context.env_name));
+        }
+        ProviderSyncResult::InProgress(error) => {
+            return Err(format!(
+                "provider sync {} is still in progress: {error}; removal is blocked",
+                context.env_name
+            ));
+        }
     };
 
-    if let Some(error) = provider_destroy_step(
-        loc_is_provider,
-        placement,
-        env_name,
-        worktree,
-        sync_succeeded,
-        destroy,
+    if let Some(refusal) = orphan_refusal(
+        context.loc_is_provider,
+        context.placement.is_provider(),
+        context.worktree,
+        context.env_name,
     ) {
-        return Err(error);
+        return Err(refusal);
     }
-    Ok(notes)
+    if !sync_succeeded || context.placement.is_local() {
+        return Ok(ProviderTeardownOutcome {
+            notes,
+            sync_succeeded,
+            sandbox_consumed: false,
+        });
+    }
+    match destroy() {
+        Ok(
+            crate::agent_teardown::Teardown::Destroyed { .. }
+            | crate::agent_teardown::Teardown::Recycled { .. },
+        ) => Ok(ProviderTeardownOutcome {
+            notes,
+            sync_succeeded,
+            sandbox_consumed: true,
+        }),
+        Ok(crate::agent_teardown::Teardown::NoSandbox) => Ok(ProviderTeardownOutcome {
+            notes,
+            sync_succeeded,
+            sandbox_consumed: false,
+        }),
+        Err(error) => Err(format!("provider sandbox {}: {error}", context.env_name)),
+    }
 }
 
 /// The env selection explicit teardown acts on. A failed read refuses the
@@ -2621,19 +2811,107 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_offline_binding_refuses_before_a_later_destroy_lookup() {
+        use crate::agent_teardown::Teardown;
+
+        let binding_error = sandbox_pull_guard_with(
+            Err("offline binding database read failed".into()),
+            true,
+            true,
+            || panic!("pull lookup must not run after the binding read fails"),
+        );
+        let destroy_calls = std::cell::Cell::new(0);
+        let result = provider_teardown_after_pulls(
+            ProviderSyncResult::Succeeded,
+            binding_error,
+            ProviderTeardownContext {
+                loc_is_provider: true,
+                placement: &provider_placement(),
+                env_name: "box",
+                worktree: "/wt/a",
+                discard_file_sync: true,
+            },
+            &mut || {
+                destroy_calls.set(destroy_calls.get() + 1);
+                // This models the later provider destroy lookup succeeding.
+                Ok(Teardown::Destroyed {
+                    name: "tg-a".into(),
+                })
+            },
+        );
+
+        assert!(
+            result
+                .expect_err("an unreadable offline binding refuses even with discard")
+                .contains("offline binding database read failed")
+        );
+        assert_eq!(destroy_calls.get(), 0);
+    }
+
+    #[test]
+    fn uncertain_provider_presence_stays_fenced_for_rm_discard_but_force_keeps_legacy_file_sync_policy()
+     {
+        let provider = provider_placement();
+        let uncertain = sandbox_pull_guard_with(
+            Ok(crate::provider_git::OfflineBinding::Bound {
+                sandbox: "tg-a".into(),
+            }),
+            true,
+            true,
+            || {
+                Ok(crate::provider_git::BeforeDestroy::Uncertain(
+                    "inventory incomplete".into(),
+                ))
+            },
+        );
+        assert!(
+            uncertain
+                .expect_err("rm discard cannot authorize uncertain presence")
+                .contains("presence is uncertain")
+        );
+
+        let mut destroy_calls = 0;
+        let tui_force = provider_teardown_after_pulls(
+            ProviderSyncResult::from_result(Err("completed file sync failed".into())),
+            Ok((Vec::new(), false)),
+            ProviderTeardownContext {
+                loc_is_provider: true,
+                placement: &provider,
+                env_name: "box",
+                worktree: "/wt/a",
+                discard_file_sync: false,
+            },
+            &mut || {
+                destroy_calls += 1;
+                Ok(crate::agent_teardown::Teardown::Destroyed {
+                    name: "tg-a".into(),
+                })
+            },
+        );
+        assert!(
+            tui_force
+                .expect_err("TUI force keeps its original file-sync refusal")
+                .contains("provider sync box")
+        );
+        assert_eq!(destroy_calls, 0);
+    }
+
+    #[test]
     fn provider_sync_failure_requires_discard_and_discard_warns_before_destroy() {
         use crate::agent_teardown::Teardown;
 
         let provider = provider_placement();
         let mut yes_destroy_calls = 0;
         let yes_only = provider_teardown_after_pulls(
-            Err("file pull failed".into()),
+            ProviderSyncResult::from_result(Err("file pull failed".into())),
             Ok((Vec::new(), false)),
-            true,
-            &provider,
-            "box",
-            "/wt/a",
-            false,
+            ProviderTeardownContext {
+                loc_is_provider: true,
+                placement: &provider,
+                env_name: "box",
+                worktree: "/wt/a",
+                discard_file_sync: false,
+            },
             &mut || {
                 yes_destroy_calls += 1;
                 Ok(Teardown::Destroyed {
@@ -2641,20 +2919,24 @@ mod tests {
                 })
             },
         );
-        assert!(yes_only
-            .expect_err("--yes must retain the sandbox after a failed provider sync")
-            .contains("provider sync box: file pull failed"));
+        assert!(
+            yes_only
+                .expect_err("--yes must retain the sandbox after a failed provider sync")
+                .contains("provider sync box: file pull failed")
+        );
         assert_eq!(yes_destroy_calls, 0);
 
         let mut discard_destroy_calls = 0;
         let discarded = provider_teardown_after_pulls(
-            Err("file pull failed".into()),
+            ProviderSyncResult::from_result(Err("file pull failed".into())),
             Ok((Vec::new(), false)),
-            true,
-            &provider,
-            "box",
-            "/wt/a",
-            true,
+            ProviderTeardownContext {
+                loc_is_provider: true,
+                placement: &provider,
+                env_name: "box",
+                worktree: "/wt/a",
+                discard_file_sync: true,
+            },
             &mut || {
                 discard_destroy_calls += 1;
                 Ok(Teardown::Destroyed {
@@ -2664,11 +2946,16 @@ mod tests {
         )
         .expect("explicit discard authorizes the provider sync failure");
         assert_eq!(discard_destroy_calls, 1);
-        assert!(discarded.iter().any(|note| note.contains("file pull failed")));
+        assert!(
+            discarded
+                .notes
+                .iter()
+                .any(|note| note.contains("file pull failed"))
+        );
     }
 
     #[test]
-    fn yes_provider_sync_failure_keeps_the_worktree_and_registered_row() {
+    fn yes_provider_sync_failure_keeps_the_worktree_and_registered_row_through_runtime() {
         use crate::agent_teardown::Teardown;
         use thegn_core::store::WorkspaceStore;
 
@@ -2680,46 +2967,26 @@ mod tests {
         git(&root, &["init", "-q", "-b", "main"]);
         git(&root, &["config", "user.name", "test"]);
         git(&root, &["config", "user.email", "test@example.com"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
         git(&root, &["commit", "--allow-empty", "-q", "-m", "base"]);
         let worktree_s = worktree.to_string_lossy().into_owned();
-        git(&root, &["worktree", "add", "-q", "-b", "feature", &worktree_s]);
+        git(
+            &root,
+            &["worktree", "add", "-q", "-b", "feature", &worktree_s],
+        );
 
         let db = Db::open_memory().unwrap();
         let repo_s = root.to_string_lossy().into_owned();
-        let location = thegn_core::remote::GitLoc::provider_db_string(
-            &["sprite".into(), "exec".into()],
-            "/workspace",
+        db.put_worktree("repo/feature", &repo_s, &worktree_s, "feature", None, None)
+            .unwrap();
+        let teardown = teardown_fixture::ProviderTeardownOverride::install(
+            &worktree,
+            Err("file pull failed".into()),
+            Ok((Vec::new(), false)),
+            Ok(Teardown::Destroyed {
+                name: "tg-a".into(),
+            }),
         );
-        db.put_worktree(
-            "repo/feature",
-            &repo_s,
-            &worktree_s,
-            "feature",
-            Some(&location),
-            None,
-        )
-        .unwrap();
-
-        let provider = provider_placement();
-        let destroy_calls = std::cell::Cell::new(0);
-        let injected_teardown = || {
-            provider_teardown_after_pulls(
-                Err("file pull failed".into()),
-                Ok((Vec::new(), false)),
-                true,
-                &provider,
-                "box",
-                &worktree_s,
-                false,
-                &mut || {
-                    destroy_calls.set(destroy_calls.get() + 1);
-                    Ok(Teardown::Destroyed {
-                        name: "tg-a".into(),
-                    })
-                },
-            )
-            .map(|_| ())
-        };
         let (removed, message) = destroy_one_checked_with_loss(
             &Config::default(),
             &root,
@@ -2730,21 +2997,23 @@ mod tests {
             false,
             HookExecutionMode::User,
             false,
+            false,
             Some(&db),
             &|| Ok(()),
             None,
-            Some(&injected_teardown),
+            None,
         );
 
         assert!(!removed);
         assert!(message.contains("provider sync box: file pull failed"));
-        assert_eq!(destroy_calls.get(), 0);
+        assert_eq!(teardown.destroy_calls(), 0);
         assert!(worktree.exists());
-        assert!(db
-            .worktrees()
-            .unwrap()
-            .iter()
-            .any(|row| row.worktree == worktree_s));
+        assert!(
+            db.worktrees()
+                .unwrap()
+                .iter()
+                .any(|row| row.worktree == worktree_s)
+        );
     }
 
     #[test]
@@ -2754,13 +3023,15 @@ mod tests {
         let provider = provider_placement();
         let mut calls = 0;
         let git_refusal = provider_teardown_after_pulls(
-            Err("file pull failed".into()),
+            ProviderSyncResult::from_result(Err("file pull failed".into())),
             Err("provider identity is ambiguous".into()),
-            true,
-            &provider,
-            "box",
-            "/wt/a",
-            true,
+            ProviderTeardownContext {
+                loc_is_provider: true,
+                placement: &provider,
+                env_name: "box",
+                worktree: "/wt/a",
+                discard_file_sync: true,
+            },
             &mut || {
                 calls += 1;
                 Ok(Teardown::Destroyed {
@@ -2768,19 +3039,23 @@ mod tests {
                 })
             },
         );
-        assert!(git_refusal
-            .expect_err("a failed identity/Git pull guard still refuses teardown")
-            .contains("provider identity is ambiguous"));
+        assert!(
+            git_refusal
+                .expect_err("a failed identity/Git pull guard still refuses teardown")
+                .contains("provider identity is ambiguous")
+        );
         assert_eq!(calls, 0);
 
         let absent = provider_teardown_after_pulls(
-            Err("file pull failed".into()),
+            ProviderSyncResult::from_result(Err("file pull failed".into())),
             Ok((vec!["sandbox tg-a is already gone".into()], true)),
-            true,
-            &provider,
-            "box",
-            "/wt/a",
-            false,
+            ProviderTeardownContext {
+                loc_is_provider: true,
+                placement: &provider,
+                env_name: "box",
+                worktree: "/wt/a",
+                discard_file_sync: false,
+            },
             &mut || {
                 calls += 1;
                 Ok(Teardown::Destroyed {
@@ -2789,40 +3064,103 @@ mod tests {
             },
         )
         .expect("provider-confirmed absence permits row cleanup");
-        assert!(absent.iter().any(|note| note.contains("already gone")));
+        assert!(
+            absent
+                .notes
+                .iter()
+                .any(|note| note.contains("already gone"))
+        );
         assert_eq!(calls, 0);
 
         let destroy_failure = provider_teardown_after_pulls(
-            Ok(()),
+            ProviderSyncResult::Succeeded,
             Ok((Vec::new(), false)),
-            true,
-            &provider,
-            "box",
-            "/wt/a",
-            true,
+            ProviderTeardownContext {
+                loc_is_provider: true,
+                placement: &provider,
+                env_name: "box",
+                worktree: "/wt/a",
+                discard_file_sync: true,
+            },
             &mut || Err("provider refused destroy".into()),
         );
-        assert!(destroy_failure
-            .expect_err("a failed provider destroy keeps the row")
-            .contains("provider refused destroy"));
+        assert!(
+            destroy_failure
+                .expect_err("a failed provider destroy keeps the row")
+                .contains("provider refused destroy")
+        );
 
         let ownership_failure = provider_teardown_after_pulls(
-            Err("file pull failed".into()),
+            ProviderSyncResult::from_result(Err("file pull failed".into())),
             Ok((Vec::new(), false)),
-            true,
-            &thegn_core::placement::Placement::Local,
-            "local",
-            "/wt/a",
-            true,
+            ProviderTeardownContext {
+                loc_is_provider: true,
+                placement: &thegn_core::placement::Placement::Local,
+                env_name: "local",
+                worktree: "/wt/a",
+                discard_file_sync: true,
+            },
             &mut || {
                 calls += 1;
                 Ok(Teardown::NoSandbox)
             },
         );
-        assert!(ownership_failure
-            .expect_err("provider location under a local env remains fenced")
-            .contains("orphan the sandbox"));
+        assert!(
+            ownership_failure
+                .expect_err("provider location under a local env remains fenced")
+                .contains("orphan the sandbox")
+        );
         assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn provider_sync_in_progress_blocks_explicit_discard_and_recycle_skips_checkpoint() {
+        use crate::agent_teardown::Teardown;
+
+        let provider = provider_placement();
+        let mut calls = 0;
+        let in_progress = provider_teardown_after_pulls(
+            ProviderSyncResult::from_result(Err("provider sync is already in progress".into())),
+            Ok((Vec::new(), false)),
+            ProviderTeardownContext {
+                loc_is_provider: true,
+                placement: &provider,
+                env_name: "box",
+                worktree: "/wt/a",
+                discard_file_sync: true,
+            },
+            &mut || {
+                calls += 1;
+                Ok(Teardown::Destroyed {
+                    name: "tg-a".into(),
+                })
+            },
+        )
+        .expect_err("an active pull must block discard");
+        assert!(in_progress.contains("still in progress"));
+        assert_eq!(calls, 0);
+
+        let recycled = provider_teardown_after_pulls(
+            ProviderSyncResult::from_result(Err(
+                "provider sync journal baseline is unreadable".into()
+            )),
+            Ok((Vec::new(), false)),
+            ProviderTeardownContext {
+                loc_is_provider: true,
+                placement: &provider,
+                env_name: "box",
+                worktree: "/wt/a",
+                discard_file_sync: true,
+            },
+            &mut || {
+                Ok(Teardown::Recycled {
+                    name: "tg-a".into(),
+                })
+            },
+        )
+        .expect("explicit discard allows a completed pull failure");
+        assert!(recycled.sandbox_consumed);
+        assert!(!close_checkpoint_wanted(false, recycled.sync_succeeded));
     }
 
     #[test]

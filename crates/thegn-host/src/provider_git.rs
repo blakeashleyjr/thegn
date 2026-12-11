@@ -1422,10 +1422,16 @@ pub(crate) fn pull_before_destroy_with(
         };
     }
     match ops.pull_counted(worktree) {
-        Ok(None) => Ok(BeforeDestroy::Pulled {
-            report: None,
-            sandbox_dirty: None,
-        }),
+        Ok(None) => match ops.sandbox_listed(worktree) {
+            Some(false) => Ok(BeforeDestroy::Gone),
+            Some(true) => Ok(BeforeDestroy::Pulled {
+                report: None,
+                sandbox_dirty: None,
+            }),
+            None => Ok(BeforeDestroy::Uncertain(format!(
+                "could not prove whether {worktree}'s sandbox is present under the read-only git policy"
+            ))),
+        },
         Ok(Some((report, sandbox_dirty))) => Ok(BeforeDestroy::Pulled {
             report: Some(report),
             sandbox_dirty,
@@ -1481,9 +1487,13 @@ pub(crate) fn destroy_guard(
             warn: false,
             text: format!("sandbox {sandbox} is already gone; nothing was lost"),
         }]),
-        BeforeDestroy::Uncertain(reason) => Err(format!(
+        BeforeDestroy::Uncertain(reason) if !accept_loss => Err(format!(
             "{reason}; nothing was destroyed because sandbox identity or presence is uncertain"
         )),
+        BeforeDestroy::Uncertain(reason) => Ok(vec![GuardNote {
+            warn: true,
+            text: format!("{reason}; proceeding under the explicit sandbox-loss option"),
+        }]),
         BeforeDestroy::Pulled {
             report: None,
             sandbox_dirty,
@@ -2921,12 +2931,39 @@ mod tests {
         assert!(notes[0].warn && notes[0].text.contains("lost"));
 
         let uncertain = destroy_guard(
-            Ok(BeforeDestroy::Uncertain("provider listing unavailable".into())),
+            Ok(BeforeDestroy::Uncertain(
+                "provider listing unavailable".into(),
+            )),
             "tg-box",
-            true,
+            false,
         )
         .unwrap_err();
         assert!(uncertain.contains("identity or presence is uncertain"));
+        let forced_uncertain = destroy_guard(
+            Ok(BeforeDestroy::Uncertain(
+                "provider listing unavailable".into(),
+            )),
+            "tg-box",
+            true,
+        )
+        .unwrap();
+        assert!(forced_uncertain[0].warn);
+    }
+
+    #[test]
+    fn read_only_bound_sandbox_uses_inventory_to_prove_absence() {
+        let worktree = "/wt/read-only";
+        let absent = FakePreLand::new(true, Ok(None), Some(false));
+        assert_eq!(
+            pull_before_destroy_with(&absent, worktree).unwrap(),
+            BeforeDestroy::Gone
+        );
+
+        let unknown = FakePreLand::new(true, Ok(None), None);
+        assert!(matches!(
+            pull_before_destroy_with(&unknown, worktree),
+            Ok(BeforeDestroy::Uncertain(reason)) if reason.contains("read-only git policy")
+        ));
     }
 
     #[test]
