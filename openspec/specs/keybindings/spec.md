@@ -41,13 +41,13 @@ Bindings SHALL layer in order — preset (IDE/vim/emacs) → user `[keybinds]` �
 - **WHEN** a workspace defines a keybind that differs from the user default
 - **THEN** the workspace binding takes effect in that workspace
 
-#### Scenario: IDE presets map file keys to palette modes
+#### Scenario: IDE presets map palette and search shortcuts
 
 - **WHEN** the `vscode` keymap preset is active
 - **THEN** `Ctrl-p` opens the command palette in file-path mode and `Ctrl-Shift-f` opens it in file-contents mode
 
 - **WHEN** the `jetbrains` keymap preset is active
-- **THEN** `Ctrl-Shift-f` opens Search & Replace and `Ctrl-e` opens the command palette
+- **THEN** `Ctrl-Shift-f` opens Search & Replace and `Ctrl-e` opens the command palette, which shows recent files when available
 
 #### Scenario: Which-key hint for a pending sequence
 
