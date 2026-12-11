@@ -6,6 +6,25 @@ TBD - created by archiving change add-remote-image-paste. Update Purpose after a
 
 ## Requirements
 
+### Requirement: Copy keys use the active selection
+
+The `copy-pane` action SHALL copy the current mouse selection when it belongs
+to the focused pane. When there is no selection for the focused pane, it SHALL
+copy that pane's visible screen. The selection highlight SHALL clear after the
+copy action, and any other keypress SHALL continue to clear it before the key
+action runs.
+
+#### Scenario: Copy a selected range with a key binding
+
+- **WHEN** the user selects text in the focused pane and invokes `copy-pane`
+- **THEN** the selected text is sent through the normal copy destinations,
+  including OSC 52, the system clipboard, and the default register
+
+#### Scenario: Copy the visible screen without a selection
+
+- **WHEN** the user invokes `copy-pane` with no selection in the focused pane
+- **THEN** the pane's visible screen is sent through the normal copy destinations
+
 ### Requirement: Pasting a clipboard image drops a file and pastes its path
 
 When an explicit paste action finds an image (and no text) on the system

@@ -21521,7 +21521,12 @@ async fn event_loop<T: Terminal>(
                     && search_walk.is_some()
                     && matches!(k.key, KeyCode::Char('n') | KeyCode::Char('N'))
                     && (k.modifiers.is_empty() || k.modifiers == Modifiers::SHIFT);
-                if mouse_sel.take().is_some() {
+                // Keep the selection available to the eventual CopyPane arm.
+                // The action is resolved later by the keymap (and may be
+                // rebound), while every other key still clears the highlight
+                // immediately as before.
+                let cleared_mouse_sel = mouse_sel.take();
+                if cleared_mouse_sel.is_some() {
                     dirty = true;
                 }
                 if search_sel_after_switch.take().is_some() {
@@ -31174,11 +31179,14 @@ async fn event_loop<T: Terminal>(
                                 // clipboard via OSC 52 (out-of-band to the outer term).
                                 if let Some(p) = panes.table.get(&focused) {
                                     let emu = p.emulator();
-                                    let sel = mouse_sel
-                                        .as_ref()
-                                        .filter(|(id, _)| *id == focused)
-                                        .map(|(_, sel)| *sel)
-                                        .unwrap_or_else(|| crate::copymode::whole(emu));
+                                    let sel = copy_pane_selection(
+                                        emu,
+                                        focused,
+                                        mouse_sel
+                                            .as_ref()
+                                            .or(cleared_mouse_sel.as_ref())
+                                            .copied(),
+                                    );
                                     let text = crate::copymode::extract(emu, &sel);
                                     if !text.trim().is_empty() {
                                         pending_clipboard_oob
@@ -32259,6 +32267,19 @@ fn action_allowed_during_schema_refusal(action: &crate::keymap::Action) -> bool 
     )
 }
 
+/// Choose the copied selection for the focused pane, falling back to its
+/// visible screen when no selection is anchored there.
+fn copy_pane_selection(
+    emu: &dyn crate::emulator::PaneEmulator,
+    focused: u32,
+    selection: Option<(u32, crate::copymode::Selection)>,
+) -> crate::copymode::Selection {
+    selection
+        .filter(|(id, _)| *id == focused)
+        .map(|(_, selection)| selection)
+        .unwrap_or_else(|| crate::copymode::whole(emu))
+}
+
 /// THE-657: a fresh ingress budget for exactly one budgeted drain.
 ///
 /// A budget measures only the drain it is created for. Sharing one across
@@ -32355,6 +32376,40 @@ mod drain_budget_tests {
             budget.deadline_at(),
             start + Duration::from_millis(1) + LOOP_DEADLINE / 2
         );
+    }
+}
+
+#[cfg(test)]
+mod copy_pane_selection_tests {
+    use super::copy_pane_selection;
+    use crate::copymode::{self, Selection};
+    use crate::emulator::{AlacrittyEmulator, PaneEmulator};
+
+    #[test]
+    fn copy_key_uses_the_selection_taken_before_key_dispatch() {
+        let mut emu = AlacrittyEmulator::new(1, 24, 0);
+        emu.advance(b"selected text and more");
+        let mut mouse_sel = Some((
+            7,
+            Selection {
+                anchor: (0, 0),
+                cursor: (0, 12),
+            },
+        ));
+        let cleared_mouse_sel = mouse_sel.take();
+        assert!(mouse_sel.is_none());
+
+        let selection = copy_pane_selection(&emu, 7, cleared_mouse_sel);
+        assert_eq!(copymode::extract(&emu, &selection), "selected text");
+    }
+
+    #[test]
+    fn copy_key_without_a_selection_uses_the_visible_screen() {
+        let mut emu = AlacrittyEmulator::new(1, 24, 0);
+        emu.advance(b"whole visible screen");
+
+        let selection = copy_pane_selection(&emu, 7, None);
+        assert_eq!(copymode::extract(&emu, &selection), "whole visible screen");
     }
 }
 
