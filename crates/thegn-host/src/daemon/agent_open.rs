@@ -82,13 +82,8 @@ pub(crate) fn resolve(
             "a named backend can only be selected for a fresh, non-stage launch"
         );
     }
-    let backend_cfg;
-    let cfg = if let Some(backend_name) = launch.backend.as_deref() {
-        backend_cfg = config_with_backend(cfg, launch.agent.trim(), backend_name)?;
-        &backend_cfg
-    } else {
-        cfg
-    };
+    let effective_cfg = config_for_launch(cfg, launch)?;
+    let cfg = &effective_cfg;
     if let Some(stage) = launch
         .stage
         .as_deref()
@@ -127,6 +122,13 @@ pub(crate) fn resolve(
 
 /// Apply one named backend to a cloned role config. The daemon still resolves
 /// all credential and sandbox behavior through the ordinary launch path.
+pub(crate) fn config_for_launch(cfg: &Config, launch: &AgentLaunch) -> Result<Config> {
+    match launch.backend.as_deref() {
+        Some(backend_name) => config_with_backend(cfg, launch.agent.trim(), backend_name),
+        None => Ok(cfg.clone()),
+    }
+}
+
 fn config_with_backend(cfg: &Config, agent: &str, backend_name: &str) -> Result<Config> {
     let mut selected = cfg.clone();
     let entry = selected
@@ -597,7 +599,8 @@ pub(crate) fn assign_native_session_id(
         .native_session_id
         .take()
         .filter(|s| thegn_core::harness::session_id_ok(s));
-    let vouched = vouched_native_session_id(cfg, launch, random);
+    let effective_cfg = config_for_launch(cfg, launch).ok()?;
+    let vouched = vouched_native_session_id(&effective_cfg, launch, random);
     launch.native_session_id = vouched.clone().or(caller);
     vouched
 }
@@ -609,6 +612,28 @@ fn vouched_native_session_id(
 ) -> Option<String> {
     if launch.continue_last {
         return None;
+    }
+    let headless = launch.headless.unwrap_or(!launch.prompt.is_empty());
+    if !headless {
+        let effective = thegn_core::agent_task::effective_agent_with(
+            cfg,
+            launch.agent.trim(),
+            launch.stage.as_deref(),
+            &launch.permissions,
+            launch.widen_permissions,
+        )
+        .ok()?;
+        // `command_for_with` preserves the configured command for interactive
+        // opens. These shapes cannot safely accept an appended fresh-session
+        // option: `--continue` conflicts with Claude's `--session-id`, while
+        // `--` makes the suffix positional input.
+        if effective
+            .command
+            .split_whitespace()
+            .any(|arg| arg == "--continue" || arg == "--")
+        {
+            return None;
+        }
     }
     let harness = harness_for_agent_stage(cfg, launch.agent.trim(), launch.stage.as_deref())?;
     if let Some(id) = launch.resume.as_deref().filter(|s| !s.is_empty()) {
@@ -1452,6 +1477,76 @@ mod tests {
     }
 
     #[test]
+    fn backend_identity_matches_recipe_and_resolved_command_in_both_directions() {
+        for (base, backend, expected_command, expected_id) in [
+            ("claude", "codex", "codex exec", false),
+            ("codex", "claude", "claude -p", true),
+        ] {
+            let worktree = tempfile::tempdir().expect("disposable worktree");
+            let worktree_path = worktree.path().to_string_lossy().into_owned();
+            let db = Db::open_memory().expect("in-memory db");
+            let config = Config {
+                sandbox: thegn_core::config::SandboxConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                ..cfg()
+            };
+            let mut config = config;
+            let mut role = named("worker", base);
+            role.backends = vec![thegn_core::config::AgentBackend {
+                name: "selected".into(),
+                harness: backend.into(),
+                model: None,
+                env: Default::default(),
+                account: None,
+            }];
+            config.agents.push(role);
+            let mut launch = launch("worker", "");
+            launch.backend = Some("selected".into());
+            launch.headless = Some(true);
+            let effective_cfg = config_for_launch(&config, &launch).expect("effective backend");
+            let assigned = assign_native_session_id(&config, &mut launch, || Some([7; 16]));
+            assert_eq!(assigned.is_some(), expected_id, "{base} -> {backend}");
+            let recipe = crate::daemon::fork::agent_recipe(
+                &effective_cfg,
+                &launch,
+                &OpenSpec {
+                    cwd: Some(worktree_path.clone()),
+                    worktree: Some(worktree_path.clone()),
+                    ..OpenSpec::default()
+                },
+            )
+            .expect("agent recipe");
+            assert!(matches!(
+                recipe,
+                thegn_core::session_fork::DaemonRecipe::Agent {
+                    harness,
+                    native_session_id,
+                    ..
+                } if harness == backend && native_session_id.as_deref() == assigned.as_deref()
+            ));
+            let resolved = resolve(
+                &config,
+                &db,
+                &OpenSpec {
+                    cwd: Some(worktree_path.clone()),
+                    worktree: Some(worktree_path),
+                    ..OpenSpec::default()
+                },
+                &launch,
+                None,
+            )
+            .expect("resolved backend launch");
+            let command = resolved.argv.join(" ");
+            assert!(command.contains(expected_command), "got {command}");
+            if let Some(id) = assigned {
+                assert!(command.contains(&id), "assigned id missing from {command}");
+            }
+        }
+    }
+
+    #[test]
     fn native_fork_requires_the_configured_agent_provider_to_match() {
         let mut c = cfg();
         c.agents.push(thegn_core::config::NamedCommand {
@@ -1704,6 +1799,22 @@ mod tests {
             assign_native_session_id(&cfg(), &mut l, || Some([1; 16])).as_deref(),
             Some("sess-9")
         );
+    }
+
+    #[test]
+    fn interactive_continue_command_keeps_its_configured_shape_without_an_id() {
+        let mut config = cfg();
+        config.agents.push(named("claude", "claude --continue"));
+        let mut launch = launch("claude", "");
+        launch.headless = Some(false);
+        assert_eq!(
+            assign_native_session_id(&config, &mut launch, || Some([7; 16])),
+            None
+        );
+        let command = command_for(&config, "claude", "", false, None, false, None)
+            .expect("configured interactive command resolves");
+        assert_eq!(command, "claude --continue");
+        assert!(!command.contains("--session-id"));
     }
 
     #[test]
