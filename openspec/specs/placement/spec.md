@@ -82,6 +82,10 @@ admission that counts registered Managed hosts and unresolved fixed-cost meter
 rows in one serialized operation before any provider create request. Metering
 MUST begin with that admission and remain live across restart or ambiguous
 create/destroy outcomes until remote deletion is confirmed.
+The controller ceiling MUST compose with the provider's independent
+per-account create ceiling; configuring `max_hosts` MUST NOT replace or weaken
+the provider ceiling. An explicit provider refusal before submission retires
+the controller admission, while an ambiguous create result retains it.
 
 #### Scenario: Lane failure fails over and fails back
 
