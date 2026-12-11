@@ -106,6 +106,8 @@ fn credential_locks_at(
     owner: Option<&str>,
     worktree: Option<&str>,
 ) -> Result<Vec<std::fs::File>> {
+    thegn_core::fsperm::ensure_private_dir(root)
+        .context("initialize private route-credential lock anchor")?;
     let dir = thegn_core::fsperm::ensure_private_dir_beneath(
         root,
         std::path::Path::new("run/route-credential-locks"),
@@ -121,10 +123,22 @@ fn credential_locks_at(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                let metadata = file.metadata().context("inspect route-credential lock")?;
+                let mut metadata = file.metadata().context("inspect route-credential lock")?;
                 anyhow::ensure!(
-                    metadata.uid() == nix::unistd::geteuid().as_raw()
-                        && metadata.permissions().mode() & 0o077 == 0,
+                    metadata.is_file() && metadata.uid() == nix::unistd::geteuid().as_raw(),
+                    "route-credential lock is not an owner-owned regular file"
+                );
+                // The prior implementation created lock files under the
+                // process umask, so eligible locks may be 0644. Tighten the
+                // already-open inode in place; never replace it while another
+                // process may still hold its advisory lock.
+                if metadata.permissions().mode() & 0o077 != 0 {
+                    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                        .context("restrict legacy route-credential lock")?;
+                    metadata = file.metadata().context("recheck route-credential lock")?;
+                }
+                anyhow::ensure!(
+                    metadata.permissions().mode() & 0o077 == 0,
                     "route-credential lock is not owner-only"
                 );
             }
@@ -1188,8 +1202,9 @@ mod tests {
     #[test]
     fn credential_response_rejects_output_beyond_the_read_bound() {
         let oversized = format!(
-            "__THEGN_ROUTE_V1__\n{}\n__THEGN_ROUTE_END__\n",
-            "x".repeat(CREDENTIAL_READ_CAP + 1)
+            "__THEGN_ROUTE_V1__\nhttps://o\n{}\n__THEGN_ROUTE_END__\n{}",
+            "x".repeat(CREDENTIAL_LINE_MAX),
+            "warning".repeat(CREDENTIAL_READ_CAP)
         );
         assert!(
             parse_credential_response(&oversized)
@@ -1269,6 +1284,39 @@ mod tests {
         assert!(
             credential_locks_at(temp.path(), Some("same-owner"), Some("same-worktree")).is_ok()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lifecycle_lock_initializes_missing_anchor_and_tightens_legacy_inode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("new-thegn-root");
+        let initial = credential_locks_at(&root, Some("upgrade-owner"), None).unwrap();
+        drop(initial);
+        let stable_key = "owner:upgrade-owner";
+        let digest = thegn_core::util::hex_lower(Sha256::digest(stable_key.as_bytes()));
+        let legacy = root
+            .join("run/route-credential-locks")
+            .join(format!("{digest}.lock"));
+        let original_inode = std::fs::metadata(&legacy).unwrap().ino();
+        std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let locks = credential_locks_at(&root, Some("upgrade-owner"), None).unwrap();
+        assert_eq!(
+            std::fs::metadata(root.join("run/route-credential-locks"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            locks[0].metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(locks[0].metadata().unwrap().ino(), original_inode);
     }
 
     #[test]

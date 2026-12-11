@@ -639,6 +639,37 @@ remote credential root SHALL be private, and publication or deletion SHALL be
 conditional on the operation generation. Credential reads and lifecycle locks
 SHALL have explicit resource bounds; interrupted locks SHALL be recoverable.
 
+#### Scenario: Identity replacement retires the old slot
+
+- **WHEN** a controller alias resolves to an already-bound controller and
+  repository, or a target instance or registered worktree is replaced at the
+  same display ID or path
+- **THEN** aliases select the same credential slot and replacement generations
+  select a new slot
+- **AND** the old generation cannot be reused by the replacement
+
+#### Scenario: Stale publication and cleanup are rejected
+
+- **WHEN** a delayed publisher or cleanup reaches the remote root after a
+  successor generation has been published
+- **THEN** the remote root compares and mutates under one serialized operation
+  using the captured generation
+- **AND** the stale operation leaves the successor's credential and lock intact
+
+#### Scenario: Interrupted lifecycle operation recovers
+
+- **WHEN** an operation exits or expires while holding a lifecycle lock
+- **THEN** a later operation can recover within the configured bound
+- **AND** live lock contention remains serialized without deleting or replacing
+  the live owner's lock inode
+
+#### Scenario: Credential reads reject substituted entries and overflow
+
+- **WHEN** a credential directory or leaf is replaced by a symlink, FIFO, or
+  non-owner-only file, or the credential exceeds its byte limit
+- **THEN** both provider and SSH transports reject the entry without following
+  it, blocking on it, or capturing output beyond the configured limit
+
 #### Scenario: Full route-to-host lifecycle
 
 - **WHEN** a true remote branch is enqueued and drained through the host
