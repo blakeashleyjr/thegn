@@ -310,7 +310,7 @@ See [CHANGELOG.md](CHANGELOG.md).
 - [ ] The draft has the exact asset set, including `SHA256SUMS` and `thegn-<tag>-THIRD_PARTY_NOTICES.md`.
 - [ ] `sha256sum -c SHA256SUMS` passes in a clean download directory.
 - [ ] `gh attestation verify` passes for one archive and for the manifest.
-- [ ] Clean-host rehearsals are recorded for the GNU tarball, musl tarball, and Nix flake, covering install, first launch, upgrade over the previous alpha, and uninstall.
+- [ ] Clean-host rehearsals are recorded for the GNU tarball, musl tarball, and Nix flake, covering install, first launch, upgrade over the previous alpha, and uninstall. The macOS batteries Finder evidence belongs to [the `add-batteries-included-bundles` change](openspec/changes/add-batteries-included-bundles/tasks.md) and is tracked in [the macOS rehearsal record](docs/release/macos-finder-rehearsal.md); run its smoke check with `bash test/macos/batteries-finder-smoke.sh` on macOS.
 - [ ] `bash scripts/first-run-net-trace.sh` (or `just net-trace`) ran on the release binary and its summary is attached.
 - [ ] Release notes are written from the template above.
 - [ ] The `release-admission` environment and the `v*` tag ruleset are confirmed.
