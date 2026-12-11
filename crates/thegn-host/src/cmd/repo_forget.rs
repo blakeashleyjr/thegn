@@ -139,6 +139,10 @@ pub fn run(cfg: &Config, args: ForgetArgs) -> Result<()> {
             thegn_core::db::SCHEMA_VERSION
         );
     }
+    // Resolve the entire selection while the database is still read-only.
+    // In particular, a rejected --copy-from must not seed the destination and
+    // a rejected local selection must not leave a backup behind.
+    resolve_selection(&reader.workspaces()?, &args)?;
     let mut report = if args.apply {
         let backup = if let Some(source) = copied_from.as_ref() {
             reader
@@ -247,41 +251,9 @@ pub fn forget(db: &Db, args: &ForgetArgs, env: &ForgetEnv<'_>) -> Result<ForgetR
     if let Some(reason) = (env.running)() {
         bail!(refusal(&reason));
     }
-    match (args.paths.is_empty(), args.keep.is_empty()) {
-        (false, false) => bail!("pass either workspace paths to forget or --keep, not both"),
-        (true, true) => {
-            bail!("name the workspaces to forget, or pass --keep <PATH> to forget every other one")
-        }
-        _ => {}
-    }
     let rows = db.workspaces()?;
     let worktrees = db.worktrees()?;
-    let forget_paths: Vec<String> = if args.keep.is_empty() {
-        let mut selected = Vec::new();
-        for arg in &args.paths {
-            let path = resolve_registered(&rows, arg)?;
-            if !selected.contains(&path) {
-                selected.push(path);
-            }
-        }
-        selected
-    } else {
-        let mut keep = Vec::new();
-        for arg in &args.keep {
-            keep.push(
-                resolve_registered(&rows, arg)
-                    .with_context(|| {
-                        format!(
-                            "--keep {arg} must name exactly one registered workspace; refusing so a typo cannot forget everything"
-                        )
-                    })?,
-            );
-        }
-        rows.iter()
-            .map(|row| row.repo_path.clone())
-            .filter(|path| !keep.contains(path))
-            .collect()
-    };
+    let forget_paths = resolve_selection(&rows, args)?;
 
     let mut forgotten = Vec::new();
     let mut kept = Vec::new();
@@ -364,6 +336,43 @@ pub fn forget(db: &Db, args: &ForgetArgs, env: &ForgetEnv<'_>) -> Result<ForgetR
     Ok(report)
 }
 
+fn resolve_selection(rows: &[WorkspaceRow], args: &ForgetArgs) -> Result<Vec<String>> {
+    match (args.paths.is_empty(), args.keep.is_empty()) {
+        (false, false) => bail!("pass either workspace paths to forget or --keep, not both"),
+        (true, true) => {
+            bail!("name the workspaces to forget, or pass --keep <PATH> to forget every other one")
+        }
+        _ => {}
+    }
+    if args.keep.is_empty() {
+        let mut selected = Vec::new();
+        for arg in &args.paths {
+            let path = resolve_registered(rows, arg)?;
+            if !selected.contains(&path) {
+                selected.push(path);
+            }
+        }
+        Ok(selected)
+    } else {
+        let mut keep = Vec::new();
+        for arg in &args.keep {
+            keep.push(
+                resolve_registered(rows, arg)
+                    .with_context(|| {
+                        format!(
+                            "--keep {arg} must name exactly one registered workspace; refusing so a typo cannot forget everything"
+                        )
+                    })?,
+            );
+        }
+        Ok(rows
+            .iter()
+            .map(|row| row.repo_path.clone())
+            .filter(|path| !keep.contains(path))
+            .collect())
+    }
+}
+
 /// Resolve an argument to a REGISTERED workspace path: the exact registered
 /// path; else, for an existing directory, its repo root (as `thegn open`
 /// resolves it) or its canonical path; else the registered workspace that
@@ -393,13 +402,16 @@ fn resolve_registered(rows: &[WorkspaceRow], arg: &str) -> Result<String> {
             return Ok(found);
         }
     }
-    if given.is_absolute() {
+    if given.is_absolute() && given.is_dir() {
+        let resolved_given = std::fs::canonicalize(&given).ok();
         let containing = rows
             .iter()
             .filter(|row| {
-                candidates
-                    .iter()
-                    .any(|candidate| candidate.starts_with(Path::new(&row.repo_path)))
+                let Some(candidate) = resolved_given.as_ref() else {
+                    return false;
+                };
+                std::fs::canonicalize(&row.repo_path)
+                    .is_ok_and(|root| candidate.starts_with(root))
             })
             .max_by_key(|row| row.repo_path.len());
         if let Some(row) = containing {
