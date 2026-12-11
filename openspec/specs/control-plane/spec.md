@@ -128,6 +128,26 @@ ahead of the greeting. After `Hello`, a warm attach SHALL provide its initial
 - **THEN** the client-visible stream still yields `Hello` first, followed by
   the snapshot
 
+### Requirement: Control event frames are bounded
+
+The control event protocol SHALL reject any frame whose payload exceeds
+1 MiB. A truncated, malformed, or oversized frame SHALL fail that stream
+without panicking or attempting to resynchronize at an attacker-chosen byte
+offset.
+
+#### Scenario: Oversized frame is rejected
+
+- **WHEN** an event stream receives a frame declaring a payload larger than
+  1 MiB
+- **THEN** the decoder returns a typed protocol error and the stream is
+  discarded
+
+#### Scenario: Truncated frame is rejected
+
+- **WHEN** a complete-message decoder receives fewer bytes than the frame
+  header or declared payload requires
+- **THEN** it returns a typed truncated-frame error
+
 ### Requirement: Control API drives a running instance
 
 The daemon SHALL expose a control API (HTTP/gRPC plus an SSE/WebSocket event

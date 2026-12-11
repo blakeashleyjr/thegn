@@ -311,7 +311,7 @@ async fn cli_serve_tcp_pairs_and_requires_a_token() {
     let reader_client = thegn_svc::control::client::ControlClient::new(
         thegn_svc::control::client::ControlAddr::Tcp {
             addr: addr.to_string(),
-            token,
+            token: token.clone(),
         },
     );
     reader_client
@@ -322,6 +322,70 @@ async fn cli_serve_tcp_pairs_and_requires_a_token() {
         .sessions()
         .await
         .expect("redeemed token can read sessions");
+
+    // Check the filesystem boundary on the real daemon process, not only the
+    // listener helpers. A local socket is usable only from its private parent.
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let socket_metadata = std::fs::symlink_metadata(&socket).expect("control socket metadata");
+    let parent_metadata = std::fs::metadata(socket.parent().expect("socket parent"))
+        .expect("control socket parent metadata");
+    assert_eq!(socket_metadata.uid(), unsafe { libc::geteuid() });
+    assert_eq!(socket_metadata.permissions().mode() & 0o777, 0o600);
+    assert_eq!(parent_metadata.uid(), unsafe { libc::geteuid() });
+    assert_eq!(parent_metadata.permissions().mode() & 0o777, 0o700);
+
+    let http = reqwest::Client::new();
+    let malformed = http
+        .post(format!("http://{addr}/v1/sessions"))
+        .bearer_auth(&token)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body("{truncated")
+        .send()
+        .await
+        .expect("malformed JSON response");
+    assert_eq!(malformed.status(), reqwest::StatusCode::BAD_REQUEST);
+    reader_client
+        .health()
+        .await
+        .expect("daemon remains responsive after malformed JSON");
+
+    let oversized = http
+        .post(format!("http://{addr}/v1/sessions"))
+        .bearer_auth(&token)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(vec![b' '; 3 * 1024 * 1024])
+        .send()
+        .await
+        .expect("oversized request response");
+    assert_eq!(oversized.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+    reader_client
+        .health()
+        .await
+        .expect("daemon remains responsive after oversized request");
+
+    let mut connections = Vec::new();
+    for _ in 0..64 {
+        let http = http.clone();
+        let token = token.clone();
+        connections.push(tokio::spawn(async move {
+            http.get(format!("http://{addr}/v1/me"))
+                .bearer_auth(token)
+                .send()
+                .await
+        }));
+    }
+    for connection in connections {
+        let response = connection
+            .await
+            .expect("connection task completes")
+            .expect("connection receives response");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+    }
+    reader_client
+        .health()
+        .await
+        .expect("daemon remains responsive after many connections");
+
     let unknown = thegn_svc::control::client::ControlClient::new(
         thegn_svc::control::client::ControlAddr::Tcp {
             addr: addr.to_string(),
@@ -332,6 +396,10 @@ async fn cli_serve_tcp_pairs_and_requires_a_token() {
         unknown.me().await.is_err(),
         "unknown bearer token is refused"
     );
+    reader_client
+        .health()
+        .await
+        .expect("daemon remains responsive after an invalid token");
 
     let status = child
         .terminate()

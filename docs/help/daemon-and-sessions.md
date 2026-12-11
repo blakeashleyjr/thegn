@@ -468,6 +468,10 @@ that directory, and refuses a symlinked parent or one it cannot chmod or
 verify, such as a directory owned by another user. These Unix mode rules are
 Unix-only; Windows uses a named pipe secured by its DACL instead.
 
+Control event frames have a 1 MiB payload limit. Truncated, malformed, and
+oversized frames close the stream; the decoder does not scan hostile bytes for
+a new frame boundary.
+
 ## Lifetimes
 
 `[daemon] lease_grace_secs` decides how long a session's PTY stays warm
