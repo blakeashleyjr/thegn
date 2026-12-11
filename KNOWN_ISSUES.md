@@ -24,11 +24,16 @@ reproducible problems that are not listed here.
   `network-unexpressible` because Apple's internal network still reaches
   services bound on the Mac; `network = "host"` is refused too (`nat` is the
   supported mode). Use podman or docker for offline or sealed worktrees.
-- **Windows is deferred.** No Windows binary is published. To run thegn on a
-  Windows host, use WSL2 with the supported Linux x86_64 archive; see the
+- **Native Windows is under development and is not supported.** No Windows
+  binary is published. Run 45091904082 passed the workspace check but failed
+  to compile the service test target before any IPC assertion ran; Unix-only
+  callers were gated in `7bfff6e660`. The later attempt recorded in
+  `677e917975` passed the named-pipe and Job-Object tests but timed out during
+  release linking with the old 40-minute producer budget. The current budget
+  is 90 minutes; a complete producer and downloaded-artifact smoke run remains
+  unproven. Use the supported Linux
+  x86_64 build inside WSL2 on a Windows host; see the
   [Windows and WSL test handoff](docs/superpowers/guides/windows-wsl-test-handoff.md).
-  The native port compiles for MSVC, but its first opt-in CI run failed in the
-  named-pipe IPC tests and no `thegn.exe` is published.
 - **Homebrew works** (`brew install blakeashleyjr/thegn/thegn`, from the
   `homebrew-thegn` tap, updated each release). AUR publication is pending
   owner setup and is not an install channel yet; see

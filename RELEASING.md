@@ -124,8 +124,15 @@ install github:blakeashleyjr/thegn` gives users `.#default`, bridge included,
    `LICENSE-APACHE`, and `README.md`. Third-party notices travel as a separate
    asset until the archive layout contract is extended.
 
-   windows-msvc is still out: that CI job has never executed. Add a target only
-   once its CI job is green. Check the package job's
+   windows-msvc is still out of the release matrix. Run 45091904082 passed the
+   workspace check but failed to compile the service test target before IPC
+   assertions; the Unix-only callers were gated in `7bfff6e660`. Run
+   the later attempt recorded in `677e917975` passed named-pipe and Job-Object
+   tests but timed out during release linking with the former 40-minute
+   producer budget. The current
+   producer budget is 90 minutes. Add a target only after the complete CI
+   producer-and-consumer gate and interactive Windows validation are green.
+   Check the package job's
    summary for its exact outputs and target/checksum mapping. The
    `verify-manifest` job is the completeness proof: it checks the exact asset
    set, then requires every release asset to match the digest output of its
@@ -277,7 +284,7 @@ CHANGELOG entries rather than copying them.
 | --------------------------------------------- | ---------------------------------------------------------------- |
 | Linux x86_64 GNU and musl tarballs; Nix flake | Supported                                                        |
 | aarch64-apple-darwin tarball; Homebrew tap    | Supported (tarball unsigned; see the macOS first-launch command) |
-| Windows                                       | Deferred; no binary is provided                                  |
+| Windows                                       | Deferred; no binary is provided. An opt-in CI candidate artifact is not a release asset. |
 
 ## Install
 
@@ -311,6 +318,13 @@ See [CHANGELOG.md](CHANGELOG.md).
 - [ ] `sha256sum -c SHA256SUMS` passes in a clean download directory.
 - [ ] `gh attestation verify` passes for one archive and for the manifest.
 - [ ] Clean-host rehearsals are recorded for the GNU tarball, musl tarball, and Nix flake, covering install, first launch, upgrade over the previous alpha, and uninstall. The macOS batteries Finder evidence belongs to [the `add-batteries-included-bundles` change](openspec/changes/add-batteries-included-bundles/tasks.md) and is tracked in [the macOS rehearsal record](docs/release/macos-finder-rehearsal.md); run its smoke check with `bash test/macos/batteries-finder-smoke.sh` on macOS.
+- [ ] Linux batteries rehearsal is recorded from a clean x86_64 Linux VM for
+      `nix run github:blakeashleyjr/thegn/<tag>#batteries` and
+      `./install.sh --batteries`, including a previous-tag upgrade, launch,
+      uninstall, the selected terminal/font/config inputs, and byte-for-byte
+      preservation of a pre-existing Alacritty config. Use
+      `test/clean-batteries-vm.sh <tag> <previous-tag>` from a checkout exactly
+      at `<tag>`; attach its complete output to the release record.
 - [ ] `bash scripts/first-run-net-trace.sh` (or `just net-trace`) ran on the release binary and its summary is attached.
 - [ ] Release notes are written from the template above.
 - [ ] The `release-admission` environment and the `v*` tag ruleset are confirmed.
@@ -319,6 +333,83 @@ See [CHANGELOG.md](CHANGELOG.md).
 A published tag is never moved or deleted: a mistake gets a new tag.
 
 ## Install paths this enables
+
+### Linux batteries clean-VM evidence
+
+The batteries VM rehearsal is a release gate and has not been performed by this
+change. Do not record either Linux batteries path as clean-host verified until
+the smoke script passes on the release pair being published. Use a disposable
+x86_64 Linux VM with Nix flakes enabled (`nix-command` and `flakes`), `gh`,
+`git`, `sha256sum`, `tar`, `python3`, Fontconfig (`fc-cache`, `fc-match`),
+`xvfb-run`, and Xvfb. Install the VM's normal Alacritty build prerequisites
+(Rust/Cargo, CMake, pkg-config, Fontconfig, FreeType, and xkbcommon development
+packages) if no host Alacritty is available. Before isolating HOME, run
+`gh auth login` in the VM and verify `gh auth status`; the account needs access
+to download the draft release assets and verify their attestations. The script
+preserves the ordinary GitHub CLI config path through `GH_CONFIG_DIR` while it
+uses a private HOME for all install effects. Use credentials with read/download
+access for the draft release and attestation verification only; publication or
+asset-write access is not needed.
+
+Run from a clean checkout exactly at the release tag, with the previous tag's
+commit available locally for staging its installer and configuration:
+
+```sh
+git checkout --detach v<version>
+VM_IMAGE=<exact-vm-image-id> test/clean-batteries-vm.sh v<version> v<previous-version>
+```
+
+The script verifies both generation manifests and their attestations, checks the
+GNU archive and checksum sidecar digest and size against each manifest, then
+verifies each archive's provenance against that generation. Nix resolves each
+flake by the verified commit. The standalone path stages `install.sh` and
+`config/` from each verified source commit and invokes
+`install.sh --batteries --verified-binary <archive-binary>`, which must install
+the exact supplied archive bytes without building Thegn. The script launches
+both generations before and after upgrade, records their child versions and
+selected terminal/font/config paths, and compares valid pre-existing Alacritty
+and Fontconfig fixtures byte-for-byte after installation, launch, upgrade, and
+uninstall. It also checks that removal deletes the Nix profile launcher and the
+standalone launchers, battery marker, and owned font files. Its complete output
+records both release generations, the VM image, distro, exact commands, and
+observed components. No clean-VM transcript is recorded yet.
+
+The commands exercised by the script are:
+
+```sh
+nix flake metadata github:blakeashleyjr/thegn/<verified-previous-commit> --json
+nix flake metadata github:blakeashleyjr/thegn/<verified-current-commit> --json
+nix build github:blakeashleyjr/thegn/<verified-previous-commit>#batteries --no-link --print-out-paths
+nix build github:blakeashleyjr/thegn/<verified-current-commit>#batteries --no-link --print-out-paths
+xvfb-run -a nix run github:blakeashleyjr/thegn/<verified-previous-commit>#batteries -- --version
+xvfb-run -a nix run github:blakeashleyjr/thegn/<verified-current-commit>#batteries -- --version
+nix profile install --profile <profile> github:blakeashleyjr/thegn/<verified-previous-commit>#batteries
+xvfb-run -a <profile>/bin/thegn-batteries --version
+nix profile remove --profile <profile> --all
+nix profile install --profile <profile> github:blakeashleyjr/thegn/<verified-current-commit>#batteries
+xvfb-run -a nix run github:blakeashleyjr/thegn/<verified-current-commit>#batteries -- --version
+xvfb-run -a <profile>/bin/thegn-batteries --version
+nix profile remove --profile <profile> --all
+nix build github:blakeashleyjr/thegn/<verified-current-commit>#batteries --no-link --print-out-paths
+(cd <previous-generation-checkout> && ./install.sh --batteries --verified-binary <previous-attested-archive-binary> "$HOME/.local/bin")
+xvfb-run -a "$HOME/.local/bin/thegn" --version
+xvfb-run -a "$HOME/.local/bin/tg" --standalone --version
+(cd <current-generation-checkout> && ./install.sh --batteries --verified-binary <current-attested-archive-binary> "$HOME/.local/bin")
+xvfb-run -a "$HOME/.local/bin/thegn" --version
+xvfb-run -a "$HOME/.local/bin/tg" --standalone --version
+(cd <staged-release-checkout> && ./install.sh --uninstall "$HOME/.local/bin")
+```
+
+For the upgrade leg, the script first installs the verified previous archive,
+launches it, and then installs the verified current archive through the same
+verified-binary entry point. The Nix path bundles `thegn`, Alacritty,
+Fira Code Nerd Font, and generated Fontconfig state, and creates a writable
+user-local Alacritty config only when absent. The non-Nix path reuses host
+Alacritty or installs pinned Alacritty user-locally, installs Fira Code Nerd
+Font under user data, and creates its user-local Alacritty config only when
+absent; host build dependencies remain delegated. The smoke output, rather
+than this component declaration, is the evidence of what a specific release
+actually launched.
 
 On the supported x86_64 Linux platform, the advertised install paths are Nix,
 source installation, and the x86_64 Linux release archives. Nix and source

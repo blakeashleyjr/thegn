@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,6 +24,9 @@ use tokio::task::JoinHandle;
 const SECRET: &[u8] = b"e2e-attribution-secret";
 const PROMPT_MARKER: &str = "e2e-secret-prompt-7f3a";
 const RESPONSE_MARKER: &str = "e2e-secret-response-4c91";
+const STREAM_RESPONSE_MARKER: &str = "e2e-secret-stream-response-35ca";
+const FAILURE_PROMPT_MARKER: &str = "e2e-failed-prompt-2b8d";
+const FAILURE_RESPONSE_MARKER: &str = "e2e-failed-response-6a30";
 
 struct Task(JoinHandle<()>);
 
@@ -213,7 +217,10 @@ async fn start_proxy(cfg: ModelProxyConfig) -> (String, SharedDb, Task) {
     install_secret();
     let proxy_config = config::build(&cfg).unwrap();
     let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
-    let state = AppState::new(proxy_config, db.clone(), now_ms());
+    let mut state = AppState::new(proxy_config, db.clone(), now_ms());
+    Arc::get_mut(&mut state)
+        .expect("new proxy state has one owner")
+        .client = direct_client();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
@@ -831,6 +838,13 @@ fn captured_logs() -> &'static Arc<Mutex<Vec<u8>>> {
     })
 }
 
+fn direct_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("direct e2e client builds")
+}
+
 async fn wait_for_audit_row(db: &SharedDb, response: &(u16, String, String)) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -854,6 +868,28 @@ async fn wait_for_audit_row(db: &SharedDb, response: &(u16, String, String)) {
 
 #[tokio::test]
 async fn e2e_logs_never_contain_prompts_responses_or_keys() {
+    if std::env::var_os("THEGN_E2E_PROXY_ENV_CHILD").is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "e2e_logs_never_contain_prompts_responses_or_keys",
+                "--nocapture",
+            ])
+            .env("THEGN_E2E_PROXY_ENV_CHILD", "1")
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env("ALL_PROXY", "http://127.0.0.1:1")
+            .env("http_proxy", "http://127.0.0.1:1")
+            .env("https_proxy", "http://127.0.0.1:1")
+            .env("all_proxy", "http://127.0.0.1:1")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .status()
+            .unwrap();
+        assert!(status.success(), "e2e child failed with ambient proxies set");
+        return;
+    }
+
     let logs = captured_logs();
     let dir = TempDir::new().unwrap();
     let failing = upstream(Script::Json(500, json!({"error":"busy"}), vec![])).await;
@@ -869,7 +905,7 @@ async fn e2e_logs_never_contain_prompts_responses_or_keys() {
     )];
     let (proxy, db, _proxy_task) = start_proxy(cfg).await;
     let bearer = signed_key();
-    let response = reqwest::Client::new()
+    let response = direct_client()
         .post(format!("{proxy}/v1/chat/completions"))
         .bearer_auth(&bearer)
         .json(&request("standard", PROMPT_MARKER, false))
@@ -888,10 +924,33 @@ async fn e2e_logs_never_contain_prompts_responses_or_keys() {
         result.1
     );
     wait_for_audit_row(&db, &result).await;
+    let audit_rows = db
+        .lock()
+        .unwrap()
+        .model_proxy_requests_since(0, 10)
+        .unwrap();
+    assert!(
+        audit_rows.iter().any(|row| row.outcome == "ok"),
+        "JSON failover audit should record a successful outcome"
+    );
+    for row in audit_rows {
+        let audit = format!("{row:?}");
+        for (label, marker) in [
+            ("prompt", PROMPT_MARKER),
+            ("response", RESPONSE_MARKER),
+            ("upstream credential", "e2e-upstream-key"),
+            ("client credential", bearer.as_str()),
+        ] {
+            assert!(
+                !audit.contains(marker),
+                "accounting row leaked {label} marker"
+            );
+        }
+    }
 
     let stream_failing = upstream(Script::Json(500, json!({"error":"busy"}), vec![])).await;
     let stream_serving = upstream(Script::Sse(vec![
-        "data: {\"choices\":[{\"delta\":{\"content\":\"streamed\"}}]}",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"e2e-secret-stream-response-35ca\"}}]}",
     ]))
     .await;
     let mut stream_cfg = base_config();
@@ -904,7 +963,7 @@ async fn e2e_logs_never_contain_prompts_responses_or_keys() {
         vec![backend("a", "a-model"), backend("b", "b-model")],
     )];
     let (stream_proxy, stream_db, _stream_proxy_task) = start_proxy(stream_cfg).await;
-    let stream_response = reqwest::Client::new()
+    let stream_response = direct_client()
         .post(format!("{stream_proxy}/v1/chat/completions"))
         .bearer_auth(&bearer)
         .json(&request("standard", PROMPT_MARKER, true))
@@ -918,27 +977,113 @@ async fn e2e_logs_never_contain_prompts_responses_or_keys() {
         stream_result.0, stream_result.1
     );
     assert!(
-        stream_result.1.contains("streamed"),
+        stream_result.1.contains(STREAM_RESPONSE_MARKER),
         "stream response body: {}",
         stream_result.1
     );
     wait_for_audit_row(&stream_db, &stream_result).await;
+    let stream_rows = stream_db
+        .lock()
+        .unwrap()
+        .model_proxy_requests_since(0, 10)
+        .unwrap();
+    assert!(
+        stream_rows.iter().any(|row| row.outcome == "ok_stream"),
+        "stream audit should record a successful streaming outcome"
+    );
+    for row in stream_rows {
+        let audit = format!("{row:?}");
+        for (label, marker) in [
+            ("prompt", PROMPT_MARKER),
+            ("stream response", STREAM_RESPONSE_MARKER),
+            ("upstream credential", "e2e-upstream-key"),
+            ("client credential", bearer.as_str()),
+        ] {
+            assert!(
+                !audit.contains(marker),
+                "stream accounting row leaked {label} marker"
+            );
+        }
+    }
+
+    let failed = upstream(Script::Json(
+        500,
+        json!({"error": FAILURE_RESPONSE_MARKER}),
+        vec![],
+    ))
+    .await;
+    let second_failed = upstream(Script::Json(
+        500,
+        json!({"error": FAILURE_RESPONSE_MARKER}),
+        vec![],
+    ))
+    .await;
+    let mut failed_cfg = base_config();
+    failed_cfg.providers = vec![
+        provider("a", &failed, key_file(dir.path(), "failed-a-key")),
+        provider(
+            "b",
+            &second_failed,
+            key_file(dir.path(), "failed-b-key"),
+        ),
+    ];
+    failed_cfg.routes = vec![route(
+        "standard",
+        vec![backend("a", "a-model"), backend("b", "b-model")],
+    )];
+    let (failed_proxy, failed_db, _failed_proxy_task) = start_proxy(failed_cfg).await;
+    let failed_response = direct_client()
+        .post(format!("{failed_proxy}/v1/chat/completions"))
+        .bearer_auth(&bearer)
+        .json(&request("standard", FAILURE_PROMPT_MARKER, false))
+        .send()
+        .await
+        .unwrap();
+    let failed_result = content(failed_response).await;
+    assert_eq!(failed_result.0, 503, "all-backends-failed status/body");
+    wait_for_audit_row(&failed_db, &failed_result).await;
+    let failed_rows = failed_db
+        .lock()
+        .unwrap()
+        .model_proxy_requests_since(0, 10)
+        .unwrap();
+    assert!(
+        failed_rows.iter().any(|row| row.outcome == "all_failed"),
+        "total failure should record an all_failed audit outcome"
+    );
+    for row in failed_rows {
+        let audit = format!("{row:?}");
+        for (label, marker) in [
+            ("request", FAILURE_PROMPT_MARKER),
+            ("upstream error", FAILURE_RESPONSE_MARKER),
+            ("upstream credential", "e2e-upstream-key"),
+            ("client credential", bearer.as_str()),
+        ] {
+            assert!(
+                !audit.contains(marker),
+                "failure accounting row leaked {label} marker"
+            );
+        }
+    }
 
     tracing::warn!(target: "e2e", "log capture is live");
     let captured = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
     assert!(
         captured.contains("log capture is live"),
-        "positive control missing from captured logs: {captured}"
+        "positive control missing from captured logs"
     );
-    for marker in [
-        PROMPT_MARKER,
-        RESPONSE_MARKER,
-        "e2e-upstream-key",
-        bearer.as_str(),
+    for (label, marker) in [
+        ("prompt", PROMPT_MARKER),
+        ("response", RESPONSE_MARKER),
+        ("stream response", STREAM_RESPONSE_MARKER),
+        ("failed request", FAILURE_PROMPT_MARKER),
+        ("failed upstream error", FAILURE_RESPONSE_MARKER),
+        ("upstream credential", "e2e-upstream-key"),
+        ("client credential", bearer.as_str()),
     ] {
         assert!(
             !captured.contains(marker),
-            "captured logs leaked marker {marker:?}: {captured}"
+            "captured logs leaked {label} marker"
         );
     }
 }

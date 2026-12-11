@@ -5,7 +5,7 @@
 | Platform path      | Current state            | Bundle contract                                                                                                                                                                                                                                           |
 | ------------------ | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Nix Linux/macOS    | Shipped baseline         | Thegn + pinned Alacritty + Fira Code Nerd Font + generated Fontconfig and writable Alacritty config                                                                                                                                                       |
-| Standalone Linux   | Implemented; unrehearsed | `install.sh --batteries` reuses host Alacritty or builds pinned Alacritty user-locally, verifies and installs the pinned font user-locally, and copies the config only when absent; host dependencies remain delegated; clean-host rehearsal remains open |
+| Standalone Linux   | Implemented; unrehearsed | `install.sh --batteries` reuses host Alacritty or builds pinned Alacritty user-locally, verifies and installs the pinned font user-locally, and copies the config only when absent; host dependencies remain delegated; `test/clean-batteries-vm.sh` covers signed release inputs and previous-tag upgrade, but clean-host rehearsal remains open until its output is recorded |
 | macOS app/launcher | Partial                  | App builder accepts Alacritty config; complete terminal/font/binary artifact and clean-host rehearsal remain                                                                                                                                              |
 | Windows            | Deferred                 | No batteries components are bundled; host terminal/font/config and source-built binary remain delegated; use a supported x86_64 Linux host; implementation is tracked by THE-140/THE-145                                                                  |
 
@@ -25,7 +25,12 @@ existing terminal globally.
 
 Standalone Linux implements the explicit `--batteries` installer mode, with
 fixture coverage for its opt-in boundary and user-local terminal/font/config
-ownership; its clean-host rehearsal remains open. macOS must compose the
+ownership. Its `--verified-binary` input installs a caller-verified release
+archive executable without building Thegn from source. The clean-VM script
+checks both release generations against their attested manifests, both Linux
+launchers, previous-tag upgrades, and preservation of pre-existing
+terminal/font configuration; its clean-host rehearsal remains open until a
+release VM run is attached to the release record. macOS must compose the
 existing launcher/app tooling with the terminal and font into a real artifact.
 Windows batteries support is explicitly deferred to THE-140/THE-145, with a
 supported x86_64 Linux host as the documented fallback.
