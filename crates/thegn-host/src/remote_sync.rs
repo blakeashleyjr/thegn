@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
 use thegn_svc::host::{OciRunner, PipeError};
 
 /// Container-internal mountpoint for a worktree materialized on a remote host.
@@ -248,17 +249,35 @@ fn q(s: &str) -> String {
     thegn_core::util::sh_quote(s)
 }
 
-fn claim_command(slug: &str) -> String {
+fn attempt_identity(
+    canonical_worktree: &str,
+    authority: &str,
+    slug: &str,
+    generation: &str,
+) -> String {
+    let mut hash = Sha256::new();
+    for part in [canonical_worktree, authority, slug, generation] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    thegn_core::util::hex_lower(hash.finalize())
+}
+
+fn claim_command(slug: &str, identity: &str) -> String {
     format!(
-        "set -e; d=\"$HOME/thegn-worktrees\"/{slug}; s=\"$d.thegn-staging\"; marker=\"$d.thegn-incomplete\"; \
+        "set -e; d=\"$HOME/thegn-worktrees\"/{slug}; s=\"$d.thegn-staging\"; marker=\"$d.thegn-incomplete\"; bundle=\"$d.bundle\"; identity={identity}; \
          mkdir -p \"$(dirname \"$d\")\"; \
          set -C; \
-         if [ ! -e \"$d\" ] && [ ! -L \"$d\" ] && [ ! -e \"$s\" ] && [ ! -L \"$s\" ] && : > \"$marker\" 2>/dev/null; then \
+         if [ ! -e \"$d\" ] && [ ! -L \"$d\" ] && [ ! -e \"$s\" ] && [ ! -L \"$s\" ] && printf '%s' \"$identity\" > \"$marker\" 2>/dev/null; then \
               if mkdir \"$s\"; then printf 'NEW:%s' \"$d\"; \
               else printf '%s' 'remote destination exists and was retained' >&2; exit 1; fi; \
+         elif [ ! -e \"$d\" ] && [ ! -L \"$d\" ] && [ -f \"$marker\" ] && [ ! -L \"$marker\" ] && \
+              [ \"$(cat \"$marker\")\" = \"$identity\" ] && \
+              { [ ! -e \"$s\" ] && [ ! -L \"$s\" ] || [ -d \"$s\" ] && [ ! -L \"$s\" ]; }; then \
+              rm -rf \"$s\"; rm -f \"$bundle\"; mkdir \"$s\"; printf 'RESUME:%s' \"$d\"; \
          elif [ -d \"$d\" ] && [ ! -L \"$d\" ] && [ ! -e \"$marker\" ] && \
               [ -e \"$d/.git\" ] && top=$(git -C \"$d\" rev-parse --show-cdup 2>/dev/null) && [ -z \"$top\" ] && \
-              : > \"$marker\" 2>/dev/null; then \
+              printf '%s' \"$identity\" > \"$marker\" 2>/dev/null; then \
               rm -f \"$d.bundle\"; \
               printf 'REUSED:%s' \"$d\"; \
          else printf '%s' 'remote destination exists but is incomplete or not a Git checkout; retained for reconciliation' >&2; exit 1; fi",
@@ -565,8 +584,9 @@ pub(crate) fn sync_worktree(
     let head = local_git(worktree, &["rev-parse", "HEAD"])
         .ok_or_else(|| "could not determine local HEAD for remote sync".to_string())?;
     let key = sync_key(canonical, authority, slug, &head);
+    let identity = attempt_identity(canonical, authority, slug, &head);
     sync_once(&SYNCED, &key, || {
-        sync_worktree_uncached(runner, worktree, slug, recursive_submodules, warnings)
+        sync_worktree_uncached(runner, worktree, slug, &identity, recursive_submodules, warnings)
     })
 }
 
@@ -574,6 +594,7 @@ fn sync_worktree_uncached(
     runner: &OciRunner,
     worktree: &str,
     slug: &str,
+    identity: &str,
     recursive_submodules: bool,
     warnings: &mut Vec<String>,
 ) -> Result<String, String> {
@@ -582,7 +603,7 @@ fn sync_worktree_uncached(
 
     // 1. Claim the destination atomically. Never follow or remove an existing
     //    checkout, symlink, or interrupted attempt; those require reconciliation.
-    let prep = claim_command(slug);
+    let prep = claim_command(slug, identity);
     let (ok, path, err) = runner.host_exec(&prep, secs(60))?;
     let claim = path.trim();
     if !ok || claim.is_empty() {
@@ -594,6 +615,8 @@ fn sync_worktree_uncached(
     let (reused, dir) = if let Some(path) = claim.strip_prefix("REUSED:") {
         (true, path.to_string())
     } else if let Some(path) = claim.strip_prefix("NEW:") {
+        (false, path.to_string())
+    } else if let Some(path) = claim.strip_prefix("RESUME:") {
         (false, path.to_string())
     } else {
         return Err("remote destination claim returned an invalid response".to_string());
@@ -746,7 +769,8 @@ fn sync_worktree_uncached(
 mod tests {
     use super::{
         MAX_SYNC_BYTES, MAX_SYNC_FILES, SyncCache, UNTRACKED_STREAM_LIMIT, UntrackedSize,
-        apply_diff_command, apply_remote_sync_with, claim_command, degrade_oci_runtime_with,
+        apply_diff_command, apply_remote_sync_with, attempt_identity, claim_command,
+        degrade_oci_runtime_with,
         pipe_step_error, plan_spec_before_ensure, plan_spec_before_ensure_with_host, probes_apply,
         promote_command, record_command, refresh_command, restore_command,
         should_apply_tracked_diff, ssh_none_guard, sync_key, sync_once, untracked_budget,
@@ -858,24 +882,91 @@ mod tests {
     }
 
     #[test]
-    fn destination_claim_refuses_existing_checkout_without_removing_it() {
+    fn attempt_identity_mismatch_retains_staging_and_marker() {
         let home = temp_home("claim");
-        let command = claim_command("sandbox");
+        let identity = attempt_identity("/source", "ssh:build-host-1", "sandbox", "head-a");
+        assert_ne!(
+            identity,
+            attempt_identity("/source", "ssh:other-host", "sandbox", "head-a")
+        );
+        assert_ne!(
+            identity,
+            attempt_identity("/source", "ssh:build-host-1", "other-sandbox", "head-a")
+        );
+        let command = claim_command("sandbox", &identity);
         let first = run_sh(&home, &command);
         assert!(first.status.success());
         let marker = home.join("thegn-worktrees/sandbox.thegn-staging/user-data");
         std::fs::write(&marker, b"keep").unwrap();
+        let identity = home.join("thegn-worktrees/sandbox.thegn-incomplete");
+        let recorded_identity = std::fs::read(&identity).unwrap();
 
-        let second = run_sh(&home, &command);
+        let changed_generation =
+            attempt_identity("/source", "ssh:build-host-1", "sandbox", "head-b");
+        let second = run_sh(&home, &claim_command("sandbox", &changed_generation));
         assert!(!second.status.success());
         assert_eq!(std::fs::read(&marker).unwrap(), b"keep");
+        assert_eq!(std::fs::read(identity).unwrap(), recorded_identity);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn ssh_sync_drop_leaves_journal_resumable() {
+        let home = temp_home("resume-transfer");
+        let identity = attempt_identity("/source", "ssh:build-host-1", "sandbox", "head-a");
+        let claim = claim_command("sandbox", &identity);
+        let first = run_sh(&home, &claim);
+        assert!(String::from_utf8_lossy(&first.stdout).starts_with("NEW:"));
+
+        let staging = home.join("thegn-worktrees/sandbox.thegn-staging");
+        let destination = home.join("thegn-worktrees/sandbox");
+        let synced = home.join("thegn-worktrees/sandbox.thegn-synced");
+        let dropped = run_sh(
+            &home,
+            &format!(
+                "printf half > {}; exit 255",
+                super::q(staging.join("payload").to_str().unwrap())
+            ),
+        );
+        assert_eq!(dropped.status.code(), Some(255));
+        assert_eq!(std::fs::read(staging.join("payload")).unwrap(), b"half");
+        assert!(!destination.exists());
+        assert!(!synced.exists());
+
+        let retry = run_sh(&home, &claim);
+        assert!(String::from_utf8_lossy(&retry.stdout).starts_with("RESUME:"));
+        assert!(!staging.join("payload").exists());
+        std::fs::write(staging.join("payload"), b"complete").unwrap();
+        run_git(&staging, &["init", "-q"]);
+        run_git(&staging, &["add", "payload"]);
+        run_git(
+            &staging,
+            &[
+                "-c",
+                "user.email=agent@example.invalid",
+                "-c",
+                "user.name=agent",
+                "commit",
+                "-qm",
+                "complete",
+            ],
+        );
+        let promoted = run_sh(
+            &home,
+            &promote_command(staging.to_str().unwrap(), destination.to_str().unwrap()),
+        );
+        assert!(promoted.status.success());
+        let recorded = run_sh(&home, &record_command(destination.to_str().unwrap()));
+        assert!(recorded.status.success());
+        assert!(synced.exists());
+        assert_eq!(std::fs::read(destination.join("payload")).unwrap(), b"complete");
         std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
     fn new_destination_claim_creates_staging_not_destination() {
         let home = temp_home("claim-staging");
-        let result = run_sh(&home, &claim_command("fresh"));
+        let result = run_sh(&home, &claim_command("fresh", "attempt-a"));
         let destination = home.join("thegn-worktrees/fresh");
         let staging = home.join("thegn-worktrees/fresh.thegn-staging");
         assert!(result.status.success());
@@ -894,7 +985,7 @@ mod tests {
         let home = temp_home("claim-staging-leftover");
         let staging = home.join("thegn-worktrees/fresh.thegn-staging");
         std::fs::create_dir_all(&staging).unwrap();
-        let result = run_sh(&home, &claim_command("fresh"));
+        let result = run_sh(&home, &claim_command("fresh", "attempt-a"));
         assert!(!result.status.success());
         assert!(staging.is_dir());
         assert!(!home.join("thegn-worktrees/fresh").exists());
@@ -1040,7 +1131,7 @@ mod tests {
     #[test]
     fn destination_claim_reuses_completed_checkout_and_refuses_incomplete_one() {
         let home = temp_home("reconcile");
-        let command = claim_command("complete");
+        let command = claim_command("complete", "attempt-a");
         let first = run_sh(&home, &command);
         assert!(first.status.success());
         let complete = home.join("thegn-worktrees/complete");
@@ -1060,10 +1151,10 @@ mod tests {
             format!("REUSED:{}", complete.display())
         );
 
-        let incomplete_command = claim_command("incomplete");
+        let incomplete_command = claim_command("incomplete", "attempt-a");
         let incomplete_first = run_sh(&home, &incomplete_command);
         assert!(incomplete_first.status.success());
-        let refuse = run_sh(&home, &incomplete_command);
+        let refuse = run_sh(&home, &claim_command("incomplete", "attempt-b"));
         assert!(!refuse.status.success());
         assert!(
             home.join("thegn-worktrees/incomplete.thegn-incomplete")
@@ -1079,7 +1170,7 @@ mod tests {
         let destination = home.join("thegn-worktrees/sandbox");
         std::fs::create_dir_all(&destination).unwrap();
 
-        let result = run_sh(&home, &claim_command("sandbox"));
+        let result = run_sh(&home, &claim_command("sandbox", "attempt-a"));
         assert!(!result.status.success());
         assert!(!destination.join(".git").exists());
         assert!(
