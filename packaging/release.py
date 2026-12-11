@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Validate release assets and render deterministic package-manager metadata.
+"""Validate release assets, render package metadata, and manage release state.
 
-This module deliberately uses only the Python standard library. It performs no
-network access, invokes no package manager or project binary, and reads no
-credentials.
+Most operations are local and credential-free. Publication-ledger commands use
+Git to read and update a remote repository ref; callers supply its credentials.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import fnmatch
 import hashlib
 import json
@@ -2344,7 +2345,7 @@ def _publication_ledger_ref(tag: str) -> str:
     return PUBLICATION_LEDGER_REF_PREFIX + hashlib.sha256(tag.encode("utf-8")).hexdigest()
 
 
-def _ledger_git(remote: str, *arguments: str, cwd: Path) -> str:
+def _ledger_git(*arguments: str, cwd: Path) -> str:
     try:
         result = subprocess.run(
             ["git", *arguments],
@@ -2369,7 +2370,7 @@ def _publication_ledger_load(path: Path, *, tag: str) -> dict[str, Any]:
         value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
         raise ReleaseError(f"cannot read publication ledger: {error}") from error
-    if not isinstance(value, dict) or value.get("schema_version") != 1 or value.get("tag") != tag:
+    if not isinstance(value, dict) or value.get("schema_version") != 2 or value.get("tag") != tag:
         raise ReleaseError("publication ledger has an invalid schema or release tag")
     if not isinstance(value.get("targets"), dict) or set(value["targets"]) != set(
         PUBLICATION_LEDGER_TARGETS
@@ -2404,7 +2405,8 @@ def _publication_ledger_load(path: Path, *, tag: str) -> dict[str, Any]:
         if generation is None:
             raise ReleaseError("publication ledger target intent has no generation")
         if not isinstance(intent, dict) or set(intent) != {
-            "old_oid", "candidate_oid", "outcome", "observed_oid"
+            "old_oid", "candidate_oid", "target_repository", "target_ref",
+            "candidate_bundle", "outcome", "observed_oid", "observations"
         }:
             raise ReleaseError(f"publication ledger has an invalid {target} intent")
         if not isinstance(intent["candidate_oid"], str) or re.fullmatch(
@@ -2416,8 +2418,26 @@ def _publication_ledger_load(path: Path, *, tag: str) -> dict[str, Any]:
             or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", intent["old_oid"]) is None
         ):
             raise ReleaseError(f"publication ledger has an invalid {target} old tip")
-        if intent["outcome"] not in {None, "committed", "unchanged", "conflict", "unknown"}:
+        if intent["outcome"] not in {
+            None, "committed", "unchanged", "old", "missing", "conflict", "unknown"
+        }:
             raise ReleaseError(f"publication ledger has an invalid {target} outcome")
+        if not isinstance(intent["target_repository"], str) or re.fullmatch(
+            r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", intent["target_repository"]
+        ) is None or not isinstance(intent["target_ref"], str) or re.fullmatch(
+            r"refs/heads/(?!.*(?:\.\.|//|/\.|/\.lock$))[A-Za-z0-9._/-]+",
+            intent["target_ref"],
+        ) is None:
+            raise ReleaseError(f"publication ledger has an invalid {target} destination")
+        if not isinstance(intent["candidate_bundle"], str) or not isinstance(
+            intent["observations"], list
+        ):
+            raise ReleaseError(f"publication ledger has invalid {target} recovery data")
+        try:
+            if not base64.b64decode(intent["candidate_bundle"], validate=True):
+                raise ValueError("empty bundle")
+        except (ValueError, binascii.Error) as error:
+            raise ReleaseError(f"publication ledger has invalid {target} candidate bundle") from error
         observed = intent["observed_oid"]
         if observed is not None and observed != "unknown" and (
             not isinstance(observed, str)
@@ -2437,20 +2457,20 @@ def _publication_ledger_cas(
     for _attempt in range(20):
         with tempfile.TemporaryDirectory(prefix="thegn-publication-ledger-") as temporary:
             repository = Path(temporary)
-            _ledger_git(remote, "init", "--quiet", cwd=repository)
-            _ledger_git(remote, "remote", "add", "origin", remote, cwd=repository)
-            listed = _ledger_git(remote, "ls-remote", "origin", ref, cwd=repository)
+            _ledger_git("init", "--quiet", cwd=repository)
+            _ledger_git("remote", "add", "origin", remote, cwd=repository)
+            listed = _ledger_git("ls-remote", "origin", ref, cwd=repository)
             old_oid = listed.split()[0] if listed else ""
             if old_oid:
-                _ledger_git(remote, "fetch", "--quiet", "origin", ref, cwd=repository)
+                _ledger_git("fetch", "--quiet", "origin", ref, cwd=repository)
                 _ledger_git(
-                    remote, "checkout", "--quiet", "-B", "ledger", "FETCH_HEAD", cwd=repository
+                    "checkout", "--quiet", "-B", "ledger", "FETCH_HEAD", cwd=repository
                 )
                 ledger = _publication_ledger_load(repository / "ledger.json", tag=tag)
             else:
-                _ledger_git(remote, "checkout", "--quiet", "--orphan", "ledger", cwd=repository)
+                _ledger_git("checkout", "--quiet", "--orphan", "ledger", cwd=repository)
                 ledger = {
-                    "schema_version": 1,
+                    "schema_version": 2,
                     "tag": tag,
                     "generation": None,
                     "identity": None,
@@ -2462,9 +2482,8 @@ def _publication_ledger_cas(
             (repository / "ledger.json").write_text(
                 json.dumps(ledger, indent=2, sort_keys=True) + "\n", encoding="utf-8"
             )
-            _ledger_git(remote, "add", "ledger.json", cwd=repository)
+            _ledger_git("add", "ledger.json", cwd=repository)
             _ledger_git(
-                remote,
                 "-c",
                 "user.name=thegn release ledger",
                 "-c",
@@ -2477,7 +2496,6 @@ def _publication_ledger_cas(
             )
             try:
                 _ledger_git(
-                    remote,
                     "push",
                     "--quiet",
                     f"--force-with-lease={ref}:{old_oid}",
@@ -2501,6 +2519,9 @@ def publication_ledger_intent(
     target: str,
     old_oid: str,
     candidate_oid: str,
+    target_repository: str,
+    target_ref: str,
+    candidate_bundle: Path,
 ) -> dict[str, Any]:
     if SHA256_RE.fullmatch(manifest_sha256) is None:
         raise ReleaseError("invalid publication ledger manifest SHA-256")
@@ -2511,6 +2532,16 @@ def publication_ledger_intent(
         raise ReleaseError("invalid publication ledger old target tip")
     if oid_pattern.fullmatch(candidate_oid) is None:
         raise ReleaseError("invalid publication ledger candidate target tip")
+    if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", target_repository) is None:
+        raise ReleaseError("invalid publication ledger target repository")
+    if re.fullmatch(
+        r"refs/heads/(?!.*(?:\.\.|//|/\.|/\.lock$))[A-Za-z0-9._/-]+", target_ref
+    ) is None:
+        raise ReleaseError("invalid publication ledger target ref")
+    try:
+        bundle_data = base64.b64encode(candidate_bundle.read_bytes()).decode("ascii")
+    except OSError as error:
+        raise ReleaseError(f"cannot read publication candidate bundle: {error}") from error
     required_identity = {
         "tag",
         "tag_object",
@@ -2539,8 +2570,12 @@ def publication_ledger_intent(
     intent = {
         "old_oid": old_oid or None,
         "candidate_oid": candidate_oid,
+        "target_repository": target_repository,
+        "target_ref": target_ref,
+        "candidate_bundle": bundle_data,
         "outcome": None,
         "observed_oid": None,
+        "observations": [],
     }
 
     def update(ledger: dict[str, Any]) -> bool:
@@ -2552,7 +2587,17 @@ def publication_ledger_intent(
             )
         current = ledger["targets"][target]
         if current is not None:
-            if any(current.get(field) != intent[field] for field in ("old_oid", "candidate_oid")):
+            if (
+                current.get("candidate_oid") == (old_oid or None)
+                and current.get("candidate_oid") == candidate_oid
+                and current.get("target_repository") == target_repository
+                and current.get("target_ref") == target_ref
+            ):
+                return False
+            if any(current.get(field) != intent[field] for field in (
+                "old_oid", "candidate_oid", "target_repository", "target_ref",
+                "candidate_bundle"
+            )):
                 raise ReleaseError(
                     f"publication intent for {target} is already fixed and cannot be replaced"
                 )
@@ -2579,7 +2624,7 @@ def publication_ledger_outcome(
     if SHA256_RE.fullmatch(manifest_sha256) is None:
         raise ReleaseError("invalid publication ledger manifest SHA-256")
     if target not in PUBLICATION_LEDGER_TARGETS or outcome not in {
-        "committed", "unchanged", "conflict", "unknown"
+        "committed", "unchanged", "old", "missing", "conflict", "unknown"
     }:
         raise ReleaseError("invalid publication ledger outcome")
     if observed_oid != "unknown" and observed_oid and re.fullmatch(
@@ -2593,13 +2638,13 @@ def publication_ledger_outcome(
         current = ledger["targets"][target]
         if not isinstance(current, dict):
             raise ReleaseError(f"publication intent for {target} has not been approved")
-        if current["outcome"] is not None:
-            if current["outcome"] == outcome and current["observed_oid"] == observed_oid:
-                return False
-            raise ReleaseError(f"publication outcome for {target} is already recorded")
         expected = current["candidate_oid"] if outcome == "committed" else current["old_oid"]
         if outcome in {"committed", "unchanged"} and expected != observed_oid:
             raise ReleaseError("observed publication tip does not match its approved intent")
+        observation = {"outcome": outcome, "observed_oid": observed_oid or None}
+        if observation in current["observations"]:
+            return False
+        current["observations"].append(observation)
         current["outcome"] = outcome
         current["observed_oid"] = observed_oid or None
         return True
@@ -2611,13 +2656,13 @@ def read_publication_ledger(remote: str, *, tag: str) -> dict[str, Any]:
     ref = _publication_ledger_ref(tag)
     with tempfile.TemporaryDirectory(prefix="thegn-publication-ledger-read-") as temporary:
         repository = Path(temporary)
-        _ledger_git(remote, "init", "--quiet", cwd=repository)
-        _ledger_git(remote, "remote", "add", "origin", remote, cwd=repository)
-        listed = _ledger_git(remote, "ls-remote", "origin", ref, cwd=repository)
+        _ledger_git("init", "--quiet", cwd=repository)
+        _ledger_git("remote", "add", "origin", remote, cwd=repository)
+        listed = _ledger_git("ls-remote", "origin", ref, cwd=repository)
         if not listed:
             raise ReleaseError(f"publication ledger does not exist for {tag}")
-        _ledger_git(remote, "fetch", "--quiet", "origin", ref, cwd=repository)
-        _ledger_git(remote, "checkout", "--quiet", "-B", "ledger", "FETCH_HEAD", cwd=repository)
+        _ledger_git("fetch", "--quiet", "origin", ref, cwd=repository)
+        _ledger_git("checkout", "--quiet", "-B", "ledger", "FETCH_HEAD", cwd=repository)
         return _publication_ledger_load(repository / "ledger.json", tag=tag)
 
 
@@ -2945,6 +2990,9 @@ def _run(args: argparse.Namespace) -> None:
             target=args.target,
             old_oid=args.old_oid,
             candidate_oid=args.candidate_oid,
+            target_repository=args.target_repository,
+            target_ref=args.target_ref,
+            candidate_bundle=args.candidate_bundle,
         )
         print(json.dumps(ledger, sort_keys=True))
         return
@@ -3244,6 +3292,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ledger_intent_parser.add_argument("--old-oid", default="")
     ledger_intent_parser.add_argument("--candidate-oid", required=True)
+    ledger_intent_parser.add_argument("--target-repository", required=True)
+    ledger_intent_parser.add_argument("--target-ref", required=True)
+    ledger_intent_parser.add_argument("--candidate-bundle", required=True, type=Path)
     for command_name in ("publication-ledger-outcome", "publication-ledger-ready"):
         ledger_command = subparsers.add_parser(command_name)
         ledger_command.add_argument("--remote", required=True)
@@ -3254,7 +3305,8 @@ def build_parser() -> argparse.ArgumentParser:
                 "--target", required=True, choices=PUBLICATION_LEDGER_TARGETS
             )
             ledger_command.add_argument(
-                "--outcome", required=True, choices=("committed", "unchanged", "conflict", "unknown")
+                "--outcome", required=True,
+                choices=("committed", "unchanged", "old", "missing", "conflict", "unknown")
             )
             ledger_command.add_argument("--observed-oid", required=True)
     ledger_read_parser = subparsers.add_parser("publication-ledger-read")

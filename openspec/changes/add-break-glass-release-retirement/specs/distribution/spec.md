@@ -28,11 +28,12 @@ release.
 
 The Homebrew and AUR publication brokers SHALL persist the verified release
 manifest identity and both targets' approved old and candidate tips to a
-dedicated protected Git ref before either target is updated. Ledger writes
-SHALL compare-and-swap the ref, preserve approved intents, and reject a
-conflicting manifest identity for the same tag. Each broker SHALL persist its
-observed target outcome to the same ref so a later workflow run can recover
-state without Actions artifacts.
+dedicated protected Git ref before either target is updated. Each immutable
+intent SHALL bind the exact target repository and full branch ref and retain a
+recoverable candidate Git bundle. Ledger writes SHALL compare-and-swap the ref,
+preserve approved intents, and reject a conflicting manifest identity for the
+same tag. Each broker SHALL append observed target outcomes to the same ref so
+a later workflow run can recover state without Actions artifacts.
 
 #### Scenario: Concurrent brokers approve their target intents
 

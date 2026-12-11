@@ -180,11 +180,10 @@ install github:blakeashleyjr/thegn` gives users `.#default`, bridge included,
    existing state.
 
 7. **Publish generated external metadata only after the draft is published.**
-   The `publish-release` dispatch above automatically runs the Homebrew
-   publisher after the verified release is published and pushes the formula to
-   `blakeashleyjr/homebrew-thegn` when its protected environment is approved.
-   The AUR remains a separate `publish-external` dispatch; that path also
-   retries Homebrew idempotently so the cross-target receipt saga stays complete.
+   After the verified release is published, run one `publish-external` dispatch.
+   That paired operation prepares both Homebrew and AUR intents before either
+   publisher can push, and pushes the formula to `blakeashleyjr/homebrew-thegn`
+   when its protected environment is approved.
    These operations are isolated from `create-release`, so they cannot change
    any release asset. Each publisher refuses to proceed unless the release
    manifest is present, its attestation verifies, it names the requested tag,
@@ -208,6 +207,15 @@ install github:blakeashleyjr/thegn` gives users `.#default`, bridge included,
    contain identical output.
 
    Publication remains visibly pending until this one-time checklist is done:
+   - Configure the `release-publication-ledger/*` ruleset for creation,
+     updates, deletion and non-fast-forward writes. Restrict bypass to the
+     dedicated ledger writer. Configure repository variables
+     `RELEASE_LEDGER_RULESET_ID` and `RELEASE_LEDGER_WRITER_ACTOR_ID`, plus
+     secret `RELEASE_LEDGER_TOKEN` for that writer with repository contents
+     write and administration read access. The publisher stops if the active
+     ruleset does not match this policy. Because the token has repository-wide
+     contents access, protect other source refs so this writer cannot update
+     them.
    - The `homebrew-thegn` tap repository exists. Create the AUR package
      repository named `thegn-bin`.
    - Add separate write-enabled deploy keys scoped only to the tap and AUR
@@ -229,9 +237,8 @@ install github:blakeashleyjr/thegn` gives users `.#default`, bridge included,
      checking it against the fingerprints published on the AUR home page with
      `ssh-keygen -lf`.
    - Only after the rehearsal passes, set repository variable
-     `PACKAGE_PUBLICATION_ENABLED=true`. Homebrew then runs from
-     `publish-release`; dispatch `publish-external` only when publishing AUR
-     metadata.
+     `PACKAGE_PUBLICATION_ENABLED=true`. Then dispatch `publish-external` once
+     for the tag to create both approved intents and run both publishers.
 
    If any flag, repository, or credential is absent, the workflow emits an
    explicit warning containing this setup checklist and pushes nothing. It

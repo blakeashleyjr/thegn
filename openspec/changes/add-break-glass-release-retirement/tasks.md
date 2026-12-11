@@ -7,7 +7,8 @@
       reviewers and document its owner setup.
 - [x] Persist manifest-bound Homebrew/AUR intents and observed outcomes in a
       compare-and-swap protected-ref ledger.
-- [ ] Configure the `release-publication-ledger/*` repository ruleset to
-      restrict updates to the release workflow identity.
+- [ ] Configure and verify the active `release-publication-ledger/*` ruleset,
+      writer token and actor identity, and restrict that writer from other
+      source refs before enabling external publication.
 - [ ] Add automatic cross-target reconciliation and roll-forward after a
       partial publication.

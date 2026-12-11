@@ -29,14 +29,19 @@ cross-run recovery. Receipt artifacts are still retained for 90 days.
 
 The two publication brokers CAS-update a dedicated repository branch under
 `refs/heads/release-publication-ledger/`, keyed by a hash of the release tag.
-The JSON record pins one manifest generation and immutable Homebrew/AUR
-old-tip and candidate-tip intents. Each broker waits until both target intents
-are present before pushing. Outcome writes use the same CAS branch and record
-the observed tip; a new workflow can read the ref without downloading a prior
-run's artifacts. Configure a repository ruleset for
-`release-publication-ledger/*` that restricts updates to the workflow's
-GitHub Actions identity. Both publisher jobs need `contents: write` for this
-ledger ref; their deploy keys remain target-scoped.
+The JSON record pins one manifest generation, each exact destination repository
+and full branch ref, immutable old and candidate tips, candidate Git bundles,
+and an append-only observation history. Each broker validates candidate bytes
+before making the intent eligible and waits until both target intents are
+present before pushing. Outcome writes use the same CAS branch; a new workflow
+can recover candidate objects and observations without a prior Actions run.
 
-The workflow source cannot create or verify repository rulesets. Without that
-ruleset, the ref is not protected against other repository writers.
+The publication jobs require a dedicated ledger writer token and verify the
+active `release-publication-ledger/*` ruleset before publishing. The ruleset
+must require create, update, delete and non-fast-forward restrictions, with
+bypass limited to the configured writer actor. The token's repository-wide
+contents permission is not ref-scoped by GitHub, so the ruleset setup must also
+prevent that actor from writing any other source ref. The external deploy keys
+remain scoped to their respective package repositories. Repository setup is
+still a prerequisite; an absent or mismatched ruleset makes both brokers fail
+closed.

@@ -2122,6 +2122,8 @@ class PublicationLedgerTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.remote = Path(self.temporary.name) / "ledger.git"
+        self.bundle = Path(self.temporary.name) / "candidate.bundle"
+        self.bundle.write_bytes(b"recoverable candidate fixture")
         subprocess.run(["git", "init", "--bare", str(self.remote)], check=True, capture_output=True)
         self.identity = {
             "tag": self.TAG,
@@ -2142,6 +2144,9 @@ class PublicationLedgerTests(unittest.TestCase):
             target=target,
             old_oid="a" * 40,
             candidate_oid=("1" if target == "homebrew" else "2") * 40,
+            target_repository=("owner/homebrew-thegn" if target == "homebrew" else "archlinux/thegn-bin"),
+            target_ref=("refs/heads/main" if target == "homebrew" else "refs/heads/master"),
+            candidate_bundle=self.bundle,
         )
 
     def test_concurrent_target_intents_are_both_retained(self) -> None:
@@ -2164,14 +2169,18 @@ class PublicationLedgerTests(unittest.TestCase):
         ledger = release.read_publication_ledger(str(self.remote), tag=self.TAG)
         self.assertEqual("1" * 40, ledger["targets"]["homebrew"]["candidate_oid"])
         self.assertEqual("2" * 40, ledger["targets"]["aur"]["candidate_oid"])
+        self.assertTrue(ledger["targets"]["homebrew"]["candidate_bundle"])
 
     def test_intent_survives_crash_before_first_external_push(self) -> None:
         self.intent("homebrew")
+        self.intent("aur")
+        self.bundle.unlink()
         ledger = release.read_publication_ledger(str(self.remote), tag=self.TAG)
         target = ledger["targets"]["homebrew"]
         self.assertEqual("1" * 40, target["candidate_oid"])
+        self.assertIn("cmVjb3ZlcmFibGUgY2FuZGlkYXRlIGZpeHR1cmU=", target["candidate_bundle"])
         self.assertIsNone(target["outcome"])
-        self.assertIsNone(ledger["targets"]["aur"])
+        self.assertEqual("2" * 40, ledger["targets"]["aur"]["candidate_oid"])
 
     def test_conflicting_manifest_or_intent_cannot_replace_approved_state(self) -> None:
         self.intent("homebrew")
@@ -2184,6 +2193,9 @@ class PublicationLedgerTests(unittest.TestCase):
                 target="aur",
                 old_oid="a" * 40,
                 candidate_oid="2" * 40,
+                target_repository="archlinux/thegn-bin",
+                target_ref="refs/heads/master",
+                candidate_bundle=self.bundle,
             )
         with self.assertRaisesRegex(release.ReleaseError, "already fixed"):
             release.publication_ledger_intent(
@@ -2194,6 +2206,9 @@ class PublicationLedgerTests(unittest.TestCase):
                 target="homebrew",
                 old_oid="a" * 40,
                 candidate_oid="9" * 40,
+                target_repository="owner/homebrew-thegn",
+                target_ref="refs/heads/main",
+                candidate_bundle=self.bundle,
             )
 
     def test_fresh_workflow_reads_durable_outcomes_from_remote_ref(self) -> None:
@@ -2210,6 +2225,22 @@ class PublicationLedgerTests(unittest.TestCase):
         ledger = release.read_publication_ledger(str(self.remote), tag=self.TAG)
         self.assertEqual("committed", ledger["targets"]["homebrew"]["outcome"])
         self.assertIsNone(ledger["targets"]["aur"]["outcome"])
+
+    def test_unknown_observation_can_be_followed_by_verified_candidate(self) -> None:
+        self.intent("homebrew")
+        for outcome, observed in (("unknown", "unknown"), ("committed", "1" * 40)):
+            release.publication_ledger_outcome(
+                str(self.remote),
+                tag=self.TAG,
+                manifest_sha256=self.MANIFEST_SHA,
+                target="homebrew",
+                outcome=outcome,
+                observed_oid=observed,
+            )
+        ledger = release.read_publication_ledger(str(self.remote), tag=self.TAG)
+        target = ledger["targets"]["homebrew"]
+        self.assertEqual("committed", target["outcome"])
+        self.assertEqual(2, len(target["observations"]))
 
 
 class ReleaseAssetSizePrecheckTests(unittest.TestCase):
