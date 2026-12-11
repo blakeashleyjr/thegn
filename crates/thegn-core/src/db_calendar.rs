@@ -240,7 +240,11 @@ impl CalendarStore for Db {
                 write_calendar_cursor(&tx, account, cursor)?;
                 CalendarPageApplied::FreshnessOnly
             }
-            CalendarPageWrite::Replace { rows, empty } => {
+            CalendarPageWrite::Replace {
+                rows,
+                empty,
+                cancellations,
+            } => {
                 let reject = rows.is_empty()
                     && matches!(empty, EmptySnapshot::KeepCachedEvents)
                     && calendar_account_has_events(&tx, account)?;
@@ -248,6 +252,9 @@ impl CalendarStore for Db {
                     write_calendar_error(&tx, account, "provider returned an empty calendar")?;
                     CalendarPageApplied::RejectedEmpty
                 } else {
+                    for cancellation in *cancellations {
+                        apply_calendar_cancellation(&tx, account, cancellation)?;
+                    }
                     let removed = replace_calendar_rows(&tx, account, rows)?;
                     write_calendar_cursor(&tx, account, cursor)?;
                     CalendarPageApplied::Applied {
@@ -366,6 +373,58 @@ fn calendar_account_has_events(conn: &Connection, account: &str) -> Result<bool>
 }
 
 fn upsert_calendar_rows(conn: &Connection, account: &str, rows: &[CalendarRow]) -> Result<()> {
+    for master in rows.iter().filter(|row| row.recurrence_key.is_empty()) {
+        let resource_key = master.href.as_deref().unwrap_or("");
+        let prior_master: Option<Option<i64>> = conn
+            .query_row(
+                "SELECT revision FROM calendar_events \
+                 WHERE account = ?1 AND resource_key = ?2 AND uid = ?3 AND rid = ''",
+                params![account, resource_key, master.uid],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if prior_master
+            .is_some_and(|revision| revision_order(master.revision) < revision_order(revision))
+        {
+            continue;
+        }
+        let master_fence: Option<Option<i64>> = conn
+            .query_row(
+                "SELECT revision FROM calendar_cancellation_fences \
+                 WHERE account = ?1 AND resource_key = ?2 AND uid = ?3 AND rid = ''",
+                params![account, resource_key, master.uid],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if master_fence
+            .is_some_and(|revision| revision_order(master.revision) <= revision_order(revision))
+        {
+            continue;
+        }
+        let mut stmt = conn.prepare(
+            "SELECT rid, revision FROM calendar_events \
+             WHERE account = ?1 AND resource_key = ?2 AND uid = ?3",
+        )?;
+        let existing = stmt
+            .query_map(params![account, resource_key, master.uid], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        for (rid, old_revision) in existing {
+            let included = rows.iter().any(|row| {
+                row.href.as_deref().unwrap_or("") == resource_key
+                    && row.uid == master.uid
+                    && row.recurrence_key == rid
+            });
+            if !included && revision_order(master.revision) >= revision_order(old_revision) {
+                conn.execute(
+                    "DELETE FROM calendar_events WHERE account = ?1 AND resource_key = ?2 AND uid = ?3 AND rid = ?4",
+                    params![account, resource_key, master.uid, rid],
+                )?;
+            }
+        }
+    }
     let now = util::now();
     let mut stmt = conn.prepare_cached(
         r#"INSERT INTO calendar_events
@@ -375,12 +434,11 @@ fn upsert_calendar_rows(conn: &Connection, account: &str, rows: &[CalendarRow]) 
              calendar = excluded.calendar, start_ms = excluded.start_ms, end_ms = excluded.end_ms,
              recurring = excluded.recurring, json = excluded.json, fetched_at = excluded.fetched_at,
              href = excluded.href, revision = excluded.revision
-           WHERE calendar_events.revision IS NULL
-              OR (excluded.revision IS NOT NULL AND excluded.revision >= calendar_events.revision)"#,
+           WHERE COALESCE(calendar_events.revision, 0) <= COALESCE(excluded.revision, 0)"#,
     )?;
     for row in rows {
         let resource_key = row.href.as_deref().unwrap_or("");
-        let fence: Option<i64> = conn
+        let exact_fence: Option<Option<i64>> = conn
             .query_row(
                 "SELECT revision FROM calendar_cancellation_fences \
                  WHERE account = ?1 AND resource_key = ?2 AND uid = ?3 AND rid = ?4",
@@ -388,15 +446,22 @@ fn upsert_calendar_rows(conn: &Connection, account: &str, rows: &[CalendarRow]) 
                 |result| result.get(0),
             )
             .optional()?;
-        if fence.is_some_and(|fence| row.revision.is_none_or(|revision| revision <= fence)) {
+        let series_fence: Option<Option<i64>> = if row.recurrence_key.is_empty() {
+            None
+        } else {
+            conn.query_row(
+                "SELECT revision FROM calendar_cancellation_fences \
+                 WHERE account = ?1 AND resource_key = ?2 AND uid = ?3 AND rid = ''",
+                params![account, resource_key, row.uid],
+                |result| result.get(0),
+            )
+            .optional()?
+        };
+        if exact_fence.is_some_and(|fence| revision_order(row.revision) <= revision_order(fence))
+            || series_fence
+                .is_some_and(|fence| revision_order(row.revision) <= revision_order(fence))
+        {
             continue;
-        }
-        if fence.is_some() {
-            conn.execute(
-                "DELETE FROM calendar_cancellation_fences \
-                 WHERE account = ?1 AND resource_key = ?2 AND uid = ?3 AND rid = ?4",
-                params![account, resource_key, row.uid, row.recurrence_key],
-            )?;
         }
         stmt.execute(params![
             account,
@@ -415,16 +480,51 @@ fn upsert_calendar_rows(conn: &Connection, account: &str, rows: &[CalendarRow]) 
     Ok(())
 }
 
+/// Missing provider sequence sorts as zero, while remaining NULL in storage.
+fn revision_order(revision: Option<i64>) -> i64 {
+    revision.unwrap_or(0)
+}
+
 fn insert_replacement_rows(conn: &Connection, account: &str, rows: &[CalendarRow]) -> Result<()> {
     upsert_calendar_rows(conn, account, rows)
 }
 
 fn replace_calendar_rows(conn: &Connection, account: &str, rows: &[CalendarRow]) -> Result<usize> {
+    let mut stmt = conn.prepare(
+        "SELECT resource_key, uid, rid, calendar, start_ms, end_ms, recurring, json, href, revision \
+         FROM calendar_events WHERE account = ?1",
+    )?;
+    let existing = stmt
+        .query_map(params![account], |row| {
+            Ok(CalendarRow {
+                href: row.get(8)?,
+                uid: row.get(1)?,
+                recurrence_key: row.get(2)?,
+                calendar: row.get(3)?,
+                start_ms: row.get(4)?,
+                end_ms: row.get(5)?,
+                recurring: row.get::<_, i64>(6)? != 0,
+                json: row.get(7)?,
+                revision: row.get(9)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    let mut preserved = Vec::new();
+    for old in &existing {
+        if let Some(incoming) = rows.iter().find(|new| {
+            new.href == old.href && new.uid == old.uid && new.recurrence_key == old.recurrence_key
+        }) && revision_order(incoming.revision) < revision_order(old.revision)
+        {
+            preserved.push(old.clone());
+        }
+    }
     let removed = conn.execute(
         "DELETE FROM calendar_events WHERE account = ?1",
         params![account],
     )?;
     insert_replacement_rows(conn, account, rows)?;
+    insert_replacement_rows(conn, account, &preserved)?;
     Ok(removed)
 }
 
@@ -454,6 +554,15 @@ fn delete_calendar_tombstones(
                 apply_calendar_cancellation(conn, account, cancellation)?;
             }
         }
+        CalendarTombstones::ResourcesAndRevisions {
+            resources,
+            cancellations,
+        } => {
+            delete_calendar_tombstones(conn, account, &CalendarTombstones::Resources(*resources))?;
+            for cancellation in *cancellations {
+                apply_calendar_cancellation(conn, account, cancellation)?;
+            }
+        }
     }
     Ok(())
 }
@@ -464,31 +573,77 @@ fn apply_calendar_cancellation(
     cancellation: &CalendarCancellation,
 ) -> Result<()> {
     let resource_key = cancellation.href.as_deref().unwrap_or("");
-    let existing: Option<Option<i64>> = conn
-        .query_row(
+    let existing = if cancellation.recurrence_key.is_empty() {
+        let mut stmt = conn.prepare(
+            "SELECT revision FROM calendar_events WHERE account = ?1 AND resource_key = ?2 AND uid = ?3",
+        )?;
+        let revisions = stmt
+            .query_map(params![account, resource_key, cancellation.uid], |row| {
+                row.get::<_, Option<i64>>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        revisions
+            .into_iter()
+            .max_by_key(|revision| revision_order(*revision))
+    } else {
+        conn.query_row(
             "SELECT revision FROM calendar_events \
              WHERE account = ?1 AND resource_key = ?2 AND uid = ?3 AND rid = ?4",
-            params![account, resource_key, cancellation.uid, cancellation.recurrence_key],
+            params![
+                account,
+                resource_key,
+                cancellation.uid,
+                cancellation.recurrence_key
+            ],
             |row| row.get(0),
         )
-        .optional()?;
-    if let Some(Some(existing_revision)) = existing
-        && cancellation.revision.is_none_or(|revision| revision < existing_revision)
-    {
+        .optional()?
+    };
+    if existing.is_some_and(|existing_revision| {
+        revision_order(cancellation.revision) < revision_order(existing_revision)
+    }) {
         return Ok(());
     }
-    let fence_revision = cancellation.revision.unwrap_or(-1);
     conn.execute(
         "INSERT INTO calendar_cancellation_fences \
              (account, resource_key, uid, rid, revision) VALUES (?1, ?2, ?3, ?4, ?5) \
-         ON CONFLICT(account, resource_key, uid, rid) DO UPDATE SET revision = MAX(revision, excluded.revision)",
-        params![account, resource_key, cancellation.uid, cancellation.recurrence_key, fence_revision],
+         ON CONFLICT(account, resource_key, uid, rid) DO UPDATE SET revision = \
+           CASE WHEN calendar_cancellation_fences.revision IS NULL THEN excluded.revision \
+                WHEN excluded.revision IS NULL THEN calendar_cancellation_fences.revision \
+                ELSE MAX(calendar_cancellation_fences.revision, excluded.revision) END",
+        params![
+            account,
+            resource_key,
+            cancellation.uid,
+            cancellation.recurrence_key,
+            cancellation.revision
+        ],
     )?;
-    conn.execute(
-        "DELETE FROM calendar_events WHERE account = ?1 AND resource_key = ?2 AND uid = ?3 AND rid = ?4 \
-         AND (revision IS NULL OR revision <= ?5)",
-        params![account, resource_key, cancellation.uid, cancellation.recurrence_key, fence_revision],
-    )?;
+    if cancellation.recurrence_key.is_empty() {
+        let mut stmt = conn.prepare(
+            "SELECT rid, revision FROM calendar_events WHERE account = ?1 AND resource_key = ?2 AND uid = ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![account, resource_key, cancellation.uid], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        for (rid, revision) in rows {
+            if revision_order(revision) <= revision_order(cancellation.revision) {
+                conn.execute(
+                    "DELETE FROM calendar_events WHERE account = ?1 AND resource_key = ?2 AND uid = ?3 AND rid = ?4",
+                    params![account, resource_key, cancellation.uid, rid],
+                )?;
+            }
+        }
+    } else {
+        conn.execute(
+            "DELETE FROM calendar_events WHERE account = ?1 AND resource_key = ?2 AND uid = ?3 AND rid = ?4 \
+             AND COALESCE(revision, 0) <= COALESCE(?5, 0)",
+            params![account, resource_key, cancellation.uid, cancellation.recurrence_key, cancellation.revision],
+        )?;
+    }
     Ok(())
 }
 
@@ -687,6 +842,7 @@ mod tests {
             &CalendarPageWrite::Replace {
                 rows: &replacements,
                 empty: EmptySnapshot::Believe,
+                cancellations: &[],
             },
             &cursor("new-token"),
         );
@@ -719,6 +875,7 @@ mod tests {
             &CalendarPageWrite::Replace {
                 rows: &replacements,
                 empty: EmptySnapshot::Believe,
+                cancellations: &[],
             },
             &cursor("new-token"),
         );
@@ -743,6 +900,7 @@ mod tests {
             &CalendarPageWrite::Replace {
                 rows: &replacements,
                 empty: EmptySnapshot::Believe,
+                cancellations: &[],
             },
             &cursor("new-token"),
         );
@@ -840,12 +998,179 @@ mod tests {
     }
 
     #[test]
+    fn resource_master_update_removes_omitted_components_but_sparse_update_keeps_siblings() {
+        let db = Db::open_memory().unwrap();
+        let initial = [
+            revisioned_row("series", "/calendar", "", 4, "master-old"),
+            revisioned_row("series", "/calendar", "/one", 4, "one"),
+            revisioned_row("series", "/calendar", "/two", 4, "two"),
+        ];
+        db.put_calendar_events("acct", &initial).unwrap();
+        let sparse = [revisioned_row("series", "/calendar", "/one", 5, "one-new")];
+        db.put_calendar_events("acct", &sparse).unwrap();
+        assert_eq!(events(&db, "acct").len(), 3);
+
+        let authoritative = [revisioned_row("series", "/calendar", "", 6, "master-new")];
+        db.put_calendar_events("acct", &authoritative).unwrap();
+        assert_eq!(events(&db, "acct"), vec![authoritative[0].json.clone()]);
+    }
+
+    #[test]
+    fn replacement_cancellation_compares_before_removing_rows_and_rolls_back_with_cursor() {
+        let db = Db::open_memory().unwrap();
+        let current = [revisioned_row("series", "/calendar", "", 7, "current")];
+        db.put_calendar_events("acct", &current).unwrap();
+        let stale = [CalendarCancellation {
+            uid: "series".to_owned(),
+            recurrence_key: String::new(),
+            href: Some("/calendar".to_owned()),
+            revision: Some(6),
+        }];
+        db.apply_calendar_page(
+            "acct",
+            &CalendarPageWrite::Replace {
+                rows: &current,
+                empty: EmptySnapshot::Believe,
+                cancellations: &stale,
+            },
+            &cursor("stale-cancel-snapshot"),
+        )
+        .unwrap();
+        assert_eq!(events(&db, "acct"), vec![current[0].json.clone()]);
+        let current_cancel = [CalendarCancellation {
+            revision: Some(8),
+            ..stale[0].clone()
+        }];
+        let stale_event = [revisioned_row("series", "/calendar", "", 7, "stale")];
+        db.apply_calendar_page(
+            "acct",
+            &CalendarPageWrite::Replace {
+                rows: &stale_event,
+                empty: EmptySnapshot::Believe,
+                cancellations: &current_cancel,
+            },
+            &cursor("current-cancel-snapshot"),
+        )
+        .unwrap();
+        assert!(events(&db, "acct").is_empty());
+
+        let db = Db::open_memory().unwrap();
+        db.put_calendar_events("acct", &current).unwrap();
+        reject_cursor_writes(&db);
+        let newer = [CalendarCancellation {
+            revision: Some(8),
+            ..stale[0].clone()
+        }];
+        let result = db.apply_calendar_page(
+            "acct",
+            &CalendarPageWrite::Replace {
+                rows: &[],
+                empty: EmptySnapshot::Believe,
+                cancellations: &newer,
+            },
+            &cursor("failure"),
+        );
+        assert!(result.is_err());
+        assert_eq!(events(&db, "acct"), vec![current[0].json.clone()]);
+        assert_eq!(token(&db, "acct"), "");
+        let fence_count: i64 = db
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM calendar_cancellation_fences",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(fence_count, 0);
+    }
+
+    #[test]
+    fn mixed_resource_deletion_and_cancellation_share_page_transaction() {
+        let db = seeded();
+        let rows = [
+            revisioned_row("gone", "/deleted-resource", "", 1, "gone"),
+            revisioned_row("cancel", "/live-resource", "", 1, "cancel"),
+        ];
+        db.put_calendar_events("acct", &rows).unwrap();
+        let resources = [("/deleted-resource".to_owned(), "gone".to_owned())];
+        let cancellations = [CalendarCancellation {
+            uid: "cancel".to_owned(),
+            recurrence_key: String::new(),
+            href: Some("/live-resource".to_owned()),
+            revision: Some(2),
+        }];
+        let result = db
+            .apply_calendar_page(
+                "acct",
+                &CalendarPageWrite::Delta {
+                    rows: &[],
+                    tombstones: CalendarTombstones::ResourcesAndRevisions {
+                        resources: &resources,
+                        cancellations: &cancellations,
+                    },
+                },
+                &cursor("mixed"),
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            CalendarPageApplied::Applied {
+                events_changed: true
+            }
+        );
+        assert!(events(&db, "acct").is_empty());
+        assert_eq!(token(&db, "acct"), "mixed");
+    }
+
+    #[test]
+    fn mixed_tombstones_roll_back_when_cursor_write_fails() {
+        let db = seeded();
+        let rows = [
+            revisioned_row("gone", "/deleted-resource", "", 1, "gone"),
+            revisioned_row("cancel", "/live-resource", "", 1, "cancel"),
+        ];
+        db.put_calendar_events("acct", &rows).unwrap();
+        let before = events(&db, "acct");
+        let resources = [("/deleted-resource".to_owned(), "gone".to_owned())];
+        let cancellations = [CalendarCancellation {
+            uid: "cancel".to_owned(),
+            recurrence_key: String::new(),
+            href: Some("/live-resource".to_owned()),
+            revision: Some(2),
+        }];
+        reject_cursor_writes(&db);
+        let result = db.apply_calendar_page(
+            "acct",
+            &CalendarPageWrite::Delta {
+                rows: &[],
+                tombstones: CalendarTombstones::ResourcesAndRevisions {
+                    resources: &resources,
+                    cancellations: &cancellations,
+                },
+            },
+            &cursor("mixed-failure"),
+        );
+        assert!(result.is_err());
+        assert_eq!(events(&db, "acct"), before);
+        assert_eq!(token(&db, "acct"), "old-token");
+        let fence_count: i64 = db
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM calendar_cancellation_fences",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(fence_count, 0);
+    }
+
+    #[test]
     fn stale_revision_cancellation_keeps_newer_row_and_unrelated_scopes() {
         let db = Db::open_memory().unwrap();
         let cached = [
             revisioned_row("same", "/one", "", 7, "newer"),
             revisioned_row("same", "/two", "", 2, "other-resource"),
-            revisioned_row("same", "/one", "", 9, "other-account"),
+            revisioned_row("same", "/one", "", 5, "other-account"),
         ];
         db.put_calendar_events("acct", &cached[..2]).unwrap();
         db.put_calendar_events("other", &cached[2..]).unwrap();
@@ -864,9 +1189,30 @@ mod tests {
             &cursor("after-stale"),
         )
         .unwrap();
-        assert_eq!(events(&db, "acct"), vec![cached[1].json.clone()]);
+        let observed = events(&db, "acct");
+        assert_eq!(observed.len(), 2);
+        assert!(observed.contains(&cached[0].json));
+        assert!(observed.contains(&cached[1].json));
         assert_eq!(events(&db, "other"), vec![cached[2].json.clone()]);
         assert_eq!(token(&db, "acct"), "after-stale");
+
+        let successful = [CalendarCancellation {
+            uid: "same".to_owned(),
+            recurrence_key: String::new(),
+            href: Some("/one".to_owned()),
+            revision: Some(8),
+        }];
+        db.apply_calendar_page(
+            "acct",
+            &CalendarPageWrite::Delta {
+                rows: &[],
+                tombstones: CalendarTombstones::Revisions(&successful),
+            },
+            &cursor("after-current"),
+        )
+        .unwrap();
+        assert_eq!(events(&db, "acct"), vec![cached[1].json.clone()]);
+        assert_eq!(events(&db, "other"), vec![cached[2].json.clone()]);
     }
 
     #[test]
@@ -887,7 +1233,13 @@ mod tests {
             &cursor("cancelled"),
         )
         .unwrap();
-        let stale = [revisioned_row("series", "/calendar", "20270102T090000Z", 7, "stale")];
+        let stale = [revisioned_row(
+            "series",
+            "/calendar",
+            "20270102T090000Z",
+            7,
+            "stale",
+        )];
         db.apply_calendar_page(
             "acct",
             &CalendarPageWrite::Delta {
@@ -918,6 +1270,61 @@ mod tests {
     }
 
     #[test]
+    fn stale_account_replacement_preserves_newer_restoration_and_cursor() {
+        let db = Db::open_memory().unwrap();
+        let cancelled = [CalendarCancellation {
+            uid: "series".to_owned(),
+            recurrence_key: "20270102T090000Z".to_owned(),
+            href: Some("/calendar".to_owned()),
+            revision: Some(8),
+        }];
+        db.apply_calendar_page(
+            "acct",
+            &CalendarPageWrite::Delta {
+                rows: &[],
+                tombstones: CalendarTombstones::Revisions(&cancelled),
+            },
+            &cursor("cancel"),
+        )
+        .unwrap();
+        let restored = [revisioned_row(
+            "series",
+            "/calendar",
+            "20270102T090000Z",
+            9,
+            "restored",
+        )];
+        db.apply_calendar_page(
+            "acct",
+            &CalendarPageWrite::Delta {
+                rows: &restored,
+                tombstones: CalendarTombstones::Revisions(&[]),
+            },
+            &cursor("restore"),
+        )
+        .unwrap();
+        let stale = [revisioned_row(
+            "series",
+            "/calendar",
+            "20270102T090000Z",
+            7,
+            "stale",
+        )];
+        db.apply_calendar_page(
+            "acct",
+            &CalendarPageWrite::Replace {
+                rows: &stale,
+                empty: EmptySnapshot::Believe,
+                cancellations: &[],
+            },
+            &cursor("stale-replacement"),
+        )
+        .unwrap();
+        assert_eq!(events(&db, "acct"), vec![restored[0].json.clone()]);
+        assert_eq!(token(&db, "acct"), "stale-replacement");
+    }
+
+    #[test]
     fn revisioned_cancellation_distinguishes_master_from_detached_instance() {
         let db = Db::open_memory().unwrap();
         let rows = [
@@ -944,6 +1351,117 @@ mod tests {
     }
 
     #[test]
+    fn master_cancellation_scopes_series_and_fences_detached_replays() {
+        let db = Db::open_memory().unwrap();
+        let rows = [
+            revisioned_row("series", "/calendar", "", 3, "master"),
+            revisioned_row("series", "/calendar", "20270102T090000Z", 3, "instance"),
+            revisioned_row("other", "/calendar", "20270102T090000Z", 3, "other"),
+        ];
+        db.put_calendar_events("acct", &rows).unwrap();
+        let cancellation = [CalendarCancellation {
+            uid: "series".to_owned(),
+            recurrence_key: String::new(),
+            href: Some("/calendar".to_owned()),
+            revision: Some(4),
+        }];
+        db.apply_calendar_page(
+            "acct",
+            &CalendarPageWrite::Delta {
+                rows: &[],
+                tombstones: CalendarTombstones::Revisions(&cancellation),
+            },
+            &cursor("master-cancelled"),
+        )
+        .unwrap();
+        let replay = [revisioned_row(
+            "series",
+            "/calendar",
+            "20270102T090000Z",
+            3,
+            "replay",
+        )];
+        db.apply_calendar_page(
+            "acct",
+            &CalendarPageWrite::Delta {
+                rows: &replay,
+                tombstones: CalendarTombstones::Revisions(&[]),
+            },
+            &cursor("detached-replay"),
+        )
+        .unwrap();
+        assert_eq!(events(&db, "acct"), vec![rows[2].json.clone()]);
+
+        let db = Db::open_memory().unwrap();
+        let newer_detached = [revisioned_row(
+            "series",
+            "/calendar",
+            "20270102T090000Z",
+            9,
+            "newer",
+        )];
+        db.put_calendar_events("acct", &newer_detached).unwrap();
+        let stale_master_cancel = [CalendarCancellation {
+            uid: "series".to_owned(),
+            recurrence_key: String::new(),
+            href: Some("/calendar".to_owned()),
+            revision: Some(8),
+        }];
+        db.apply_calendar_page(
+            "acct",
+            &CalendarPageWrite::Delta {
+                rows: &[],
+                tombstones: CalendarTombstones::Revisions(&stale_master_cancel),
+            },
+            &cursor("stale-master-cancel"),
+        )
+        .unwrap();
+        assert_eq!(events(&db, "acct"), vec![newer_detached[0].json.clone()]);
+    }
+
+    #[test]
+    fn missing_revision_sorts_with_zero_and_known_revisions() {
+        let db = Db::open_memory().unwrap();
+        let unknown = [CalendarCancellation {
+            uid: "series".to_owned(),
+            recurrence_key: String::new(),
+            href: Some("/calendar".to_owned()),
+            revision: None,
+        }];
+        db.apply_calendar_page(
+            "acct",
+            &CalendarPageWrite::Delta {
+                rows: &[],
+                tombstones: CalendarTombstones::Revisions(&unknown),
+            },
+            &cursor("unknown-cancel"),
+        )
+        .unwrap();
+        let zero = [revisioned_row("series", "/calendar", "", 0, "zero")];
+        db.apply_calendar_page(
+            "acct",
+            &CalendarPageWrite::Delta {
+                rows: &zero,
+                tombstones: CalendarTombstones::Revisions(&[]),
+            },
+            &cursor("zero-replay"),
+        )
+        .unwrap();
+        assert!(events(&db, "acct").is_empty());
+        let newer = [revisioned_row("series", "/calendar", "", 1, "one")];
+        db.apply_calendar_page(
+            "acct",
+            &CalendarPageWrite::Delta {
+                rows: &newer,
+                tombstones: CalendarTombstones::Revisions(&[]),
+            },
+            &cursor("known-newer"),
+        )
+        .unwrap();
+        assert_eq!(events(&db, "acct"), vec![newer[0].json.clone()]);
+    }
+
+    #[test]
     fn revisioned_cancellation_and_fence_roll_back_when_cursor_write_fails() {
         let db = seeded();
         reject_cursor_writes(&db);
@@ -964,11 +1482,14 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(events(&db, "acct"), vec![r#"{"uid":"prior"}"#.to_owned()]);
         assert_eq!(token(&db, "acct"), "old-token");
-        let fence_count: i64 = db.conn().query_row(
-            "SELECT count(*) FROM calendar_cancellation_fences",
-            [],
-            |r| r.get(0),
-        ).unwrap();
+        let fence_count: i64 = db
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM calendar_cancellation_fences",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert_eq!(fence_count, 0);
     }
 
@@ -1004,6 +1525,7 @@ mod tests {
                 &CalendarPageWrite::Replace {
                     rows: &[],
                     empty: EmptySnapshot::KeepCachedEvents,
+                    cancellations: &[],
                 },
                 &cursor("new-token"),
             )
@@ -1029,6 +1551,7 @@ mod tests {
                 &CalendarPageWrite::Replace {
                     rows: &[],
                     empty: EmptySnapshot::KeepCachedEvents,
+                    cancellations: &[],
                 },
                 &cursor("empty-token"),
             )
@@ -1054,6 +1577,7 @@ mod tests {
                 &CalendarPageWrite::Replace {
                     rows: &[],
                     empty: EmptySnapshot::Believe,
+                    cancellations: &[],
                 },
                 &cursor("new-token"),
             )

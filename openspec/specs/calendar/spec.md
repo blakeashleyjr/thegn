@@ -355,7 +355,15 @@ fences, scoped by source/account, provider resource, UID and optional
 recurrence ID. A cancellation older than its cached row SHALL leave that row
 unchanged. A cancellation fence SHALL prevent replay of an older event from
 restoring the cancelled identity. Legacy cached rows without revisions SHALL
-remain readable with an explicit unknown revision.
+remain readable with an explicit unknown revision. Missing provider sequence
+SHALL remain NULL in stored rows and fences while ordering like sequence zero;
+explicit zero ties with missing sequence, and any positive known sequence sorts
+newer. Full replacements SHALL compare matching identities against cached
+revisions before replacing them. A master cancellation applies to all cached
+recurrence components in its resource and UID scope, and its fence SHALL block
+older detached-instance replays. A store page SHALL be able to carry resource
+tombstones and revisioned cancellations together, and replacement snapshots
+MAY carry cancellations as well.
 
 #### Scenario: A tentative event is displayed
 

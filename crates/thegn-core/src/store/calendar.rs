@@ -115,6 +115,11 @@ pub enum CalendarTombstones<'a> {
     Resources(&'a [(String, String)]),
     /// Revision-ordered cancellations. Older event revisions are ignored.
     Revisions(&'a [CalendarCancellation]),
+    /// Resource deletions and revision-ordered cancellations in one page.
+    ResourcesAndRevisions {
+        resources: &'a [(String, String)],
+        cancellations: &'a [CalendarCancellation],
+    },
 }
 
 impl CalendarTombstones<'_> {
@@ -124,6 +129,10 @@ impl CalendarTombstones<'_> {
             Self::Uids(uids) => uids.is_empty(),
             Self::Resources(resources) => resources.is_empty(),
             Self::Revisions(cancellations) => cancellations.is_empty(),
+            Self::ResourcesAndRevisions {
+                resources,
+                cancellations,
+            } => resources.is_empty() && cancellations.is_empty(),
         }
     }
 }
@@ -140,6 +149,8 @@ pub enum CalendarPageWrite<'a> {
         rows: &'a [CalendarRow],
         /// Whether an empty replacement is suspicious or authoritative.
         empty: EmptySnapshot,
+        /// Cancellation fences carried by this complete provider response.
+        cancellations: &'a [CalendarCancellation],
     },
     /// An incremental set of upserts and deletions.
     Delta {

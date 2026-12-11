@@ -979,10 +979,12 @@ fn apply_page_with_generation(
         PageMode::Snapshot => CalendarPageWrite::Replace {
             rows: &rows,
             empty: EmptySnapshot::KeepCachedEvents,
+            cancellations: &[],
         },
         PageMode::Reset => CalendarPageWrite::Replace {
             rows: &rows,
             empty: EmptySnapshot::Believe,
+            cancellations: &[],
         },
         PageMode::Delta => CalendarPageWrite::Delta {
             rows: &rows,
@@ -1092,7 +1094,7 @@ fn row_of(e: &CalEvent, href: Option<&str>) -> CalendarRow {
         recurring: e.recurrence.as_ref().is_some_and(|r| !r.is_empty()),
         json: serde_json::to_string(e).unwrap_or_else(|_| "{}".into()),
         href: href.map(str::to_string),
-        revision: e.revision,
+        revision: e.sequence.map(i64::from),
     }
 }
 

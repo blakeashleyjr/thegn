@@ -404,7 +404,7 @@ END:VCALENDAR";
     let (events, _) = parse_report(input);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].status, EventStatus::Cancelled);
-    assert_eq!(events[0].revision, Some(2));
+    assert_eq!(events[0].sequence, Some(2));
 }
 
 #[test]
