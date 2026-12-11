@@ -124,8 +124,15 @@ install github:blakeashleyjr/thegn` gives users `.#default`, bridge included,
    `LICENSE-APACHE`, and `README.md`. Third-party notices travel as a separate
    asset until the archive layout contract is extended.
 
-   windows-msvc is still out: that CI job has never executed. Add a target only
-   once its CI job is green. Check the package job's
+   windows-msvc is still out of the release matrix. Run 45091904082 passed the
+   workspace check but failed to compile the service test target before IPC
+   assertions; the Unix-only callers were gated in `7bfff6e660`. Run
+   the later attempt recorded in `677e917975` passed named-pipe and Job-Object
+   tests but timed out during release linking with the former 40-minute
+   producer budget. The current
+   producer budget is 90 minutes. Add a target only after the complete CI
+   producer-and-consumer gate and interactive Windows validation are green.
+   Check the package job's
    summary for its exact outputs and target/checksum mapping. The
    `verify-manifest` job is the completeness proof: it checks the exact asset
    set, then requires every release asset to match the digest output of its
@@ -277,7 +284,7 @@ CHANGELOG entries rather than copying them.
 | --------------------------------------------- | ---------------------------------------------------------------- |
 | Linux x86_64 GNU and musl tarballs; Nix flake | Supported                                                        |
 | aarch64-apple-darwin tarball; Homebrew tap    | Supported (tarball unsigned; see the macOS first-launch command) |
-| Windows                                       | Deferred; no binary is provided                                  |
+| Windows                                       | Deferred; no binary is provided. An opt-in CI candidate artifact is not a release asset. |
 
 ## Install
 
