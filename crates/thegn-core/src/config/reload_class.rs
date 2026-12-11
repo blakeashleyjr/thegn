@@ -149,7 +149,7 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     ("worktree_mode", NextUse, H::None),
     ("name_scheme", NextUse, H::None),
     ("auto_remove_worktree", NextUse, H::None),
-    ("worktree.auto_suspend_secs", NextUse, H::None),
+    ("worktree.*", NextUse, H::None),
     ("confirm_delete", NextUse, H::None),
     ("repo_roots", NextUse, H::None),
     ("repo_scan_depth", NextUse, H::None),
@@ -723,6 +723,8 @@ mod tests {
     fn pattern_grammar() {
         assert!(pattern_matches("env.*", "env"));
         assert!(pattern_matches("env.*", "env.a.b"));
+        assert!(pattern_matches("worktree.*", "worktree"));
+        assert!(pattern_matches("worktree.*", "worktree.auto_suspend_secs"));
         assert!(pattern_matches("env.*.sandbox", "env.a.sandbox.backend"));
         assert!(!pattern_matches("env.*.sandbox", "env.a"));
         assert!(!pattern_matches("env.*.sandbox", "env.a.git"));

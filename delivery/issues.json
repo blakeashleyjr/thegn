@@ -1532,6 +1532,13 @@
       ]
     },
     {
+      "issue": "THE-3074",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [
+        "the-3074-idle-worktree-auto-suspend"
+      ]
+    },
+    {
       "issue": "THE-2874",
       "project": "Thegn hosted execution — pools and recovery",
       "changes": [
