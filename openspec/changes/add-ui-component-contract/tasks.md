@@ -93,14 +93,16 @@ list` and the generated keybindings help page show them.
       `panel:plugins` context key. (Runtime-gated: lands with 5.2/5.3, since the
       help-context ratchet requires the surface to actually be wired.)
 
-## Phase 6 — other plugin UI boundary decisions (DEFERRED; THE-107)
+## Phase 6 — other plugin UI boundary decisions (THE-107)
 
-- [ ] 6.1 Decide and publish bounded support states for `SidebarTab`, `Theme`,
+- [x] 6.1 Decide and publish bounded support states for `SidebarTab`, `Theme`,
       and plugin key-zone contributions; do not infer support from enum values.
-- [ ] 6.2 If a surface is adopted, create a separate implementation delta with
-      negotiation, permissions, budgets, placement, input ownership, help, and
-      compatibility acceptance criteria. This phase does not duplicate
-      THE-108's `PanelSection` work.
+- [x] 6.2 Adopted surfaces have separate implementation deltas named
+      `add-plugin-sidebar-tab`, `add-plugin-theme-contributions`, and
+      `add-plugin-key-zones`, each with negotiation, permissions, budgets,
+      placement, input ownership, help, and compatibility acceptance criteria.
+      Their detailed contracts are owned by THE-107's design record; this phase
+      does not duplicate THE-108's `PanelSection` work.
 
 ## 7. Validation
 

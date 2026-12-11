@@ -67,6 +67,84 @@ versioned wire contracts before negotiation can change.
 | Theme      | Adopt    | User-selected, data-only complete palette contribution         | Reserved; rejected    |
 | Key zones  | Adopt    | Suggested chords for actions in a plugin's own focused surface | No contract; rejected |
 
+The host support matrix in `docs/extending/plugin.md` is the current contract:
+the two enum values remain Reserved and key zones remain absent. `thegn plugin
+check` rejects the reserved points; this adoption records a future boundary and
+does not make them usable in API 0.6.
+
+## Proposed wire shapes and fixed bounds
+
+These proposals belong to three separate implementation changes. They do not
+change API 0.6 or runtime negotiation here. Identifiers are ASCII and
+case-sensitive. Plugin IDs keep the existing 1–64 byte `[A-Za-z0-9._-]`
+grammar, and contribution IDs keep the existing 1–128 byte
+`[A-Za-z0-9._/-]` grammar. New local slugs use
+`[a-z0-9][a-z0-9_-]{0,63}`. Duplicate fully-qualified IDs are rejected; a
+plugin cannot claim native IDs or another plugin's namespace.
+
+- **Sidebar:** a contribution snapshot is
+  `{"schema":1,"rows":[{"id":"<slug>","view":<View>,"badge":"…","action":"<action-slug>"}]}`.
+  `view` uses the existing semantic `View` shape constrained to one effective
+  row; `badge` is optional. Row IDs become
+  `plugin:<plugin-id>:<contribution-id>:<row-id>`; action IDs become
+  `<plugin-id>.<action-id>`, and must be declared by that plugin. A plugin may
+  publish at most 32 rows, a 128-byte UTF-8 label and a 32-byte UTF-8 badge per
+  row; a snapshot is capped at 16 KiB. Rows occupy one line and clip to
+  available cell width. Narrow layouts hide badges before labels; rail mode
+  omits plugin rows. Native navigation stays first. Plugin sections follow
+  manifest order and rows follow snapshot order. A host-owned ordered list of
+  fully-qualified contribution IDs may reorder plugin sections after native
+  navigation; stale entries are ignored with a diagnostic. Plugins cannot
+  persist sidebar mode.
+- **Theme:** a contribution is `{"schema":1,"theme":<UserTheme>}`, using the
+  closed version-1 `UserTheme` shape (`version`, `meta`, `colors`, and `hues`)
+  with unknown fields rejected. The host requires complete token coverage,
+  applies local importer validation and the contrast audit, rejects terminal
+  escape/control data, and caps the serialized contribution at 64 KiB. The
+  host ID is `plugin:<plugin-id>:<slug>`; `meta.name` is the display name and
+  the plugin ID is provenance. Collisions with local or built-in theme names
+  are rejected. Arrival or update never changes the selected theme. If the
+  selected plugin theme disappears or becomes incompatible, selection falls
+  back to the default preset with a status message. Live reload consumes only
+  a newly validated plugin snapshot; the host never writes plugin data into
+  the local theme store.
+- **Key zones:** a declaration is
+  `{"schema":1,"actions":[{"id":"<action-slug>","label":"…","zone":"sidebar:<contribution-id>","chord":"<host-keybind-chord>"}]}`.
+  The zone is limited to the declaring plugin's own sidebar or statusbar
+  contribution. Action IDs resolve as `<plugin-id>.<action-id>`; chords use
+  the existing host keybind parser and formatter. A plugin may declare at
+  most 32 actions and the declaration is capped at 8 KiB. User bindings take
+  precedence, then native bindings, then plugin suggestions. Conflicting
+  suggestions stay unbound. Remaining suggestions sort by plugin ID then
+  action ID. A user override may bind a declared fully-qualified action ID and
+  replaces its suggested chord. Global and pane zones are not valid values.
+
+Each surface requires `surface:sidebar` or `surface:theme`; key zones require a
+new `surface:keyzone` capability. These grants authorize only their declared
+contribution and imply no host-call scope, filesystem, network, or subprocess
+authority. Use the existing process sandbox, execution timeout, message queue,
+and dispatcher rate limits, applying the per-snapshot caps before decoding or
+retaining contribution state. Malformed, over-limit, duplicate, conflicting,
+or incompatible data yields a typed refusal, a plugin-scoped warning, and an
+audit event without preventing other plugins or native UI from rendering.
+
+Initial contributions are validated before display. A resident update atomically
+replaces the prior snapshot; one-shot contributions are initial snapshots only.
+Cache only the latest validated snapshot for the current plugin ID,
+contribution ID, and API version. Config reload revalidates it. Removal, crash
+without a fresh post-restart snapshot, or API version skew drops that plugin's
+rows, palette, or bindings. No persisted contribution cache is replayed across
+host restart. Every supported platform uses the same semantics. THE-51 must
+define host-locale negotiation before these wire contracts ship. Plugin-owned
+labels and theme names are localized by the plugin and sent as plain text with
+a required readable default; the host never treats them as translation keys.
+For accessibility, the host exposes the row label as its accessible name and
+announces a badge as supplementary status; key help and key names remain
+host-localized, while action labels use the same plugin text and default.
+THE-51 owns how a plugin learns the host locale and how a missing translation
+falls back. Until that shared contract exists, implementation must show and
+announce plugin text unchanged and must not claim locale-aware plugin strings.
+
 ### SidebarTab — adopt
 
 - **User value and example:** A project review plugin can show a short,

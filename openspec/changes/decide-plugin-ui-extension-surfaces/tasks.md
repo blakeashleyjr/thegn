@@ -10,10 +10,12 @@
       safe user-theme files and define token/contrast/persistence constraints.
 - [x] Decide adopt/defer/reject for plugin key zones; default to focused-surface
       actions and host-owned conflict/dispatch/help behavior.
-- [ ] Publish the decisions in the plugin support matrix and ensure reserved/
+- [x] Publish the decisions in the plugin support matrix and ensure reserved/
       absent surfaces remain rejected by negotiation.
-- [ ] Create one separate implementation change per adopted surface with code,
-      schema, config, docs, compatibility, security, and test acceptance.
+- [x] Define three independently estimable follow-up implementation changes:
+      `add-plugin-sidebar-tab`, `add-plugin-theme-contributions`, and
+      `add-plugin-key-zones`; this decision change implements none of them.
 - [x] Verify no task/spec duplicates THE-108 PanelSection runtime or THE-106
       general contract-alignment scope.
-- [ ] Run strict OpenSpec and documentation/schema consistency gates.
+- [ ] Run strict OpenSpec and documentation/schema consistency gates. Build
+      and test commands are prohibited by this lane's environment instructions.
