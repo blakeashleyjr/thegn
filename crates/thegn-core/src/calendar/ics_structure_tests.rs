@@ -1,4 +1,5 @@
 use super::*;
+use crate::calendar::AdmissionPool;
 use crate::calendar::validate::EventDefect;
 
 #[test]
@@ -59,6 +60,27 @@ fn parse_report(input: &str) -> (Vec<CalEvent>, IcsReport) {
         input,
         "UTC",
         None,
+        &mut meter,
+        &mut events,
+        || Ok(()),
+        &mut report,
+    )
+    .unwrap();
+    (events, report)
+}
+
+fn parse_report_window(
+    input: &str,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> (Vec<CalEvent>, IcsReport) {
+    let mut meter = AdmissionMeter::isolated(AdmissionBudget::default());
+    let mut events = Vec::new();
+    let mut report = IcsReport::default();
+    parse_ics_window_reported(
+        input,
+        "UTC",
+        Some((from, to)),
         &mut meter,
         &mut events,
         || Ok(()),
@@ -416,6 +438,92 @@ END:VCALENDAR";
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].status, EventStatus::Cancelled);
     assert_eq!(events[0].sequence, Some(2));
+}
+
+#[test]
+fn windowed_moved_override_keeps_newer_bodyless_cancellation() {
+    let input = "BEGIN:VCALENDAR\n\
+BEGIN:VEVENT\nUID:s\nRECURRENCE-ID:20261008T090000Z\nDTSTART:20261012T110000Z\nSEQUENCE:1\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:s\nRECURRENCE-ID:20261008T090000Z\nSTATUS:CANCELLED\nSEQUENCE:2\nEND:VEVENT\n\
+END:VCALENDAR";
+    let (events, report) = parse_report_window(
+        input,
+        NaiveDate::from_ymd_opt(2026, 10, 12).unwrap(),
+        NaiveDate::from_ymd_opt(2026, 10, 12).unwrap(),
+    );
+    assert_eq!(events.len(), 1, "windowed event output keeps its old admission rule");
+    assert_eq!(report.cancellations().len(), 1);
+    assert_eq!(report.cancellations()[0].recurrence_id, events[0].recurrence_id);
+    assert_eq!(report.cancellations()[0].sequence, Some(2));
+}
+
+#[test]
+fn windowed_full_cancellation_uses_recurrence_identity_not_start() {
+    let input = "BEGIN:VCALENDAR\n\
+BEGIN:VEVENT\nUID:s\nRECURRENCE-ID:20261012T090000Z\nDTSTART:20261020T090000Z\nSTATUS:CANCELLED\nSEQUENCE:4\nEND:VEVENT\n\
+END:VCALENDAR";
+    let (events, report) = parse_report_window(
+        input,
+        NaiveDate::from_ymd_opt(2026, 10, 12).unwrap(),
+        NaiveDate::from_ymd_opt(2026, 10, 12).unwrap(),
+    );
+    assert!(events.is_empty());
+    assert_eq!(report.cancellations().len(), 1);
+    assert_eq!(report.cancellations()[0].sequence, Some(4));
+    assert_eq!(
+        report.cancellations()[0]
+            .recurrence_id
+            .as_ref()
+            .map(ics_key)
+            .as_deref(),
+        Some("20261012T090000Z")
+    );
+}
+
+#[test]
+fn full_cancellation_without_source_uid_keeps_fallback_event_but_no_target() {
+    let input = one_event("DTSTART:20261012T090000Z\nSUMMARY:no source uid\nSTATUS:CANCELLED");
+    let (events, report) = parse_report(&input);
+    assert_eq!(events.len(), 1);
+    assert!(!events[0].uid.is_empty());
+    assert!(report.cancellations().is_empty());
+}
+
+#[test]
+fn tied_bodyless_masters_preserve_missing_and_explicit_zero_revisions() {
+    let input = "BEGIN:VCALENDAR\n\
+BEGIN:VEVENT\nUID:s\nSTATUS:CANCELLED\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:s\nSTATUS:CANCELLED\nSEQUENCE:0\nEND:VEVENT\n\
+END:VCALENDAR";
+    let (events, report) = parse_report(input);
+    assert!(events.is_empty());
+    assert_eq!(report.cancelled_uids(), &[String::from("s")]);
+    assert_eq!(report.cancellations().len(), 2);
+    assert_eq!(report.cancellations()[0].sequence, None);
+    assert_eq!(report.cancellations()[1].sequence, Some(0));
+}
+
+#[test]
+fn cancellation_report_bytes_are_reserved_before_records_are_cloned() {
+    let uid = "s";
+    let initial_bytes =
+        2 * std::mem::size_of::<CalEvent>() + uid.len() + ENTRY_OVERHEAD + uid.len();
+    let report_bytes = std::mem::size_of::<IcsCancellation>() + uid.len();
+    let pool = AdmissionPool::new(10, initial_bytes + report_bytes - 1);
+    let mut meter = AdmissionMeter::new(AdmissionBudget::default(), pool.clone());
+    let mut events = Vec::new();
+    let mut report = IcsReport::default();
+    let result = parse_ics_window_reported(
+        "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:s\nSTATUS:CANCELLED\nEND:VEVENT\nEND:VCALENDAR",
+        "UTC",
+        None,
+        &mut meter,
+        &mut events,
+        || Ok(()),
+        &mut report,
+    );
+    assert_eq!(result.unwrap_err().limit, AdmissionLimit::GlobalBytes);
+    assert!(report.cancellations().is_empty());
 }
 
 #[test]

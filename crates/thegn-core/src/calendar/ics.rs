@@ -99,6 +99,19 @@ pub struct IcsCancellation {
     pub sequence: Option<u32>,
 }
 
+struct ComponentRevision {
+    cancellation: IcsCancellation,
+    cancelled: bool,
+    bodyless_master: bool,
+}
+
+fn event_time_owned_bytes(time: &EventTime) -> usize {
+    match time {
+        EventTime::Zoned { zone, .. } => zone.0.len(),
+        EventTime::Date { .. } | EventTime::Instant { .. } => 0,
+    }
+}
+
 pub const MAX_ICS_DIAGNOSTICS: usize = 32;
 
 impl IcsReport {
@@ -654,8 +667,7 @@ pub fn parse_ics_window_reported(
     report.cancelled.clear();
     report.cancellations.clear();
     let first = out.len();
-    let mut sequences = Vec::new();
-    let mut tombstones: Vec<IcsCancellation> = Vec::new();
+    let mut revisions: Vec<ComponentRevision> = Vec::new();
     let timezone_bindings = prescan_timezones(input, &mut check, report)?;
     let mut timezone_matches = BTreeMap::new();
     let mut cur: Option<Builder> = None;
@@ -772,6 +784,21 @@ pub fn parse_ics_window_reported(
                         builder.adopt_cancelled_override();
                         builder
                     });
+                    if let Some(builder) = ended.as_ref()
+                        && !builder.quarantined
+                        && !builder.uid.trim().is_empty()
+                        && (builder.start.is_some() || builder.is_series_tombstone())
+                    {
+                        revisions.push(ComponentRevision {
+                            cancellation: IcsCancellation {
+                                uid: builder.uid.clone(),
+                                recurrence_id: builder.recurrence_id.clone(),
+                                sequence: builder.sequence,
+                            },
+                            cancelled: builder.status == Some(EventStatus::Cancelled),
+                            bodyless_master: builder.is_series_tombstone(),
+                        });
+                    }
                     match ended {
                         Some(b) if b.quarantined => {
                             report.record(IcsDiagnostic::InvalidEvent);
@@ -780,11 +807,6 @@ pub fn parse_ics_window_reported(
                         Some(b) if b.is_series_tombstone() => {
                             meter.charge_event(b.uid.len(), 0)?;
                             meter.admit_event()?;
-                            tombstones.push(IcsCancellation {
-                                uid: b.uid,
-                                recurrence_id: None,
-                                sequence: b.sequence,
-                            });
                         }
                         Some(b) if b.start.is_none() => {
                             report.record(IcsDiagnostic::EventWithoutStart);
@@ -798,11 +820,9 @@ pub fn parse_ics_window_reported(
                                 cal_name.len() + if b.uid.is_empty() { ENTRY_OVERHEAD } else { 0 };
                             meter.charge_event(extra, 0)?;
                             meter.admit_event()?;
-                            let sequence = b.sequence.unwrap_or(0);
                             if let Some(mut e) = b.finish(default_zone, report) {
                                 e.calendar = cal_name.clone();
                                 out.push(e);
-                                sequences.push(sequence);
                             } else {
                                 report.record(IcsDiagnostic::InvalidEvent);
                             }
@@ -885,67 +905,100 @@ pub fn parse_ics_window_reported(
         report.record(IcsDiagnostic::MissingEnvelope);
     }
     let mut newest = BTreeMap::new();
-    for (event, sequence) in out[first..].iter().zip(&sequences) {
+    for event in &out[first..] {
+        let sequence = event.sequence.unwrap_or(0);
         let key = (event.uid.clone(), event.recurrence_key());
         newest
             .entry(key)
-            .and_modify(|current: &mut u32| *current = (*current).max(*sequence))
-            .or_insert(*sequence);
+            .and_modify(|current: &mut u32| *current = (*current).max(sequence))
+            .or_insert(sequence);
     }
-    let mut retained: Vec<(CalEvent, u32)> =
-        out.split_off(first).into_iter().zip(sequences).collect();
-    retained.retain(|(event, sequence)| {
+    let mut retained = out.split_off(first);
+    retained.retain(|event| {
+        let sequence = event.sequence.unwrap_or(0);
         newest
             .get(&(event.uid.clone(), event.recurrence_key()))
-            .is_some_and(|maximum| *sequence >= *maximum)
+            .is_some_and(|maximum| sequence >= *maximum)
     });
-    let mut newest_tombstones = BTreeMap::new();
-    for cancellation in tombstones {
-        let uid = cancellation.uid.clone();
-        let sequence = cancellation.sequence.unwrap_or(0);
-        newest_tombstones
-            .entry(uid)
-            .and_modify(|current: &mut IcsCancellation| {
-                if sequence > current.sequence.unwrap_or(0) {
-                    *current = cancellation.clone();
-                }
-            })
-            .or_insert(cancellation);
+    let mut newest_revision_by_key = BTreeMap::new();
+    let mut newest_event_by_uid = BTreeMap::new();
+    let mut newest_bodyless_master_by_uid = BTreeMap::new();
+    for revision in &revisions {
+        let sequence = revision.cancellation.sequence.unwrap_or(0);
+        let key = (
+            revision.cancellation.uid.clone(),
+            revision
+                .cancellation
+                .recurrence_id
+                .as_ref()
+                .map(ics_key)
+                .unwrap_or_default(),
+        );
+        newest_revision_by_key
+            .entry(key)
+            .and_modify(|current: &mut u32| *current = (*current).max(sequence))
+            .or_insert(sequence);
+        if !revision.bodyless_master {
+            newest_event_by_uid
+                .entry(revision.cancellation.uid.clone())
+                .and_modify(|current: &mut u32| *current = (*current).max(sequence))
+                .or_insert(sequence);
+        } else {
+            newest_bodyless_master_by_uid
+                .entry(revision.cancellation.uid.clone())
+                .and_modify(|current: &mut u32| *current = (*current).max(sequence))
+                .or_insert(sequence);
+        }
     }
-    let mut newest_surviving_by_uid = BTreeMap::new();
-    for (event, sequence) in &retained {
-        newest_surviving_by_uid
-            .entry(event.uid.clone())
-            .and_modify(|current: &mut u32| *current = (*current).max(*sequence))
-            .or_insert(*sequence);
-    }
-    let cancelled: BTreeSet<_> = newest_tombstones
+    let cancelled: BTreeSet<_> = newest_bodyless_master_by_uid
         .iter()
-        .filter_map(|(uid, cancellation)| {
-            newest_surviving_by_uid
-                .get(&uid)
-                .is_none_or(|newest| *newest <= cancellation.sequence.unwrap_or(0))
+        .filter_map(|(uid, sequence)| {
+            newest_event_by_uid
+                .get(uid)
+                .is_none_or(|newest| *newest <= *sequence)
                 .then_some(uid.clone())
         })
         .collect();
     report.cancelled.extend(cancelled.iter().cloned());
-    retained.retain(|(event, _)| !cancelled.contains(&event.uid));
-    report.cancellations.extend(
-        retained
-            .iter()
-            .filter(|(event, _)| event.status == EventStatus::Cancelled)
-            .map(|(event, _)| IcsCancellation {
-                uid: event.uid.clone(),
-                recurrence_id: event.recurrence_id.clone(),
-                sequence: event.sequence,
-            }),
-    );
-    report.cancellations.extend(
-        cancelled
-            .iter()
-            .filter_map(|uid| newest_tombstones.get(uid).cloned()),
-    );
-    out.extend(retained.into_iter().map(|(event, _)| event));
+    retained.retain(|event| !cancelled.contains(&event.uid));
+    let report_cancellations: Vec<&IcsCancellation> = revisions
+        .iter()
+        .filter(|revision| {
+            revision.cancelled
+                && (!revision.bodyless_master
+                    || cancelled.contains(&revision.cancellation.uid))
+                && newest_revision_by_key
+                    .get(&(
+                        revision.cancellation.uid.clone(),
+                        revision
+                            .cancellation
+                            .recurrence_id
+                            .as_ref()
+                            .map(ics_key)
+                            .unwrap_or_default(),
+                    ))
+                    .is_some_and(|newest| {
+                        *newest == revision.cancellation.sequence.unwrap_or(0)
+                    })
+        })
+        .map(|revision| &revision.cancellation)
+        .collect();
+    for cancellation in report_cancellations {
+        let owned_bytes = std::mem::size_of::<IcsCancellation>()
+            + cancellation.uid.len()
+            + cancellation
+                .recurrence_id
+                .as_ref()
+                .map(event_time_owned_bytes)
+                .unwrap_or(0);
+        meter.charge_retained(owned_bytes)?;
+        report.cancellations.push(IcsCancellation {
+            uid: cancellation.uid.clone(),
+            recurrence_id: cancellation.recurrence_id.clone(),
+            sequence: cancellation.sequence,
+        });
+    }
+    out.extend(retained);
     // A document that ends mid-event keeps nothing of it, as before.
     meter.abandon_event();
     Ok(())

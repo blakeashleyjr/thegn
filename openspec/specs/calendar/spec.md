@@ -356,9 +356,10 @@ effective cancellation records with the component UID, optional
 identity. Missing `SEQUENCE` sorts as revision zero, while the retained
 metadata remains absent. For event components with the same UID and recurrence
 identity, lower revisions are discarded and all tied highest revisions remain
-in document order. A master cancellation at a revision equal to the newest
-event revision cancels the series; a lower revision is ignored. Cancellation
-components need no `DTSTART` or `DTEND`.
+in document order. A bodyless master cancellation at a revision equal to the
+newest event revision cancels the series; a lower revision is ignored. A full
+cancelled master retains the existing event precedence and does not trigger
+series-wide removal. Cancellation components need no `DTSTART` or `DTEND`.
 
 #### Scenario: A bodyless cancellation preserves its target and revision
 
@@ -373,6 +374,13 @@ components need no `DTSTART` or `DTEND`.
   highest sequence values
 - **THEN** all tied components remain in document order, and cancellation
   records identify cancelled tied revisions
+
+#### Scenario: Bodyless master cancellations tie
+
+- **WHEN** bodyless master cancellations share a UID and the highest revision,
+  including a missing sequence tied with explicit `SEQUENCE:0`
+- **THEN** each cancellation record remains in document order, and the series
+  is removed once
 
 #### Scenario: A tentative event is displayed
 
