@@ -17447,25 +17447,11 @@ async fn event_loop<T: Terminal>(
             dirty = true;
         }
 
-        // Expire private-forward leases on the shared loop deadline. Lease
-        // ownership and generation are already fenced by the supervisor; this
-        // path only synchronizes preview state and the persisted forward row.
-        for expired in forward_supervisor.expire_due(std::time::Instant::now()) {
-            let preview_changed =
-                preview_supervisor.provider_down(&expired.worktree, expired.remote_port);
-            let worktree = expired.worktree.clone();
-            let remote_port = expired.remote_port;
-            crate::db_task::persist(move |db| {
-                if let Err(error) = db.delete_forward(&worktree, remote_port) {
-                    tracing::debug!(target: "thegn::db", error = %error, "expired forward delete persist failed");
-                }
-            });
+        // Expire private-forward leases on the shared loop deadline. These
+        // leases are not persisted as legacy forward rows and do not own the
+        // worktree/port keyed preview provider state.
+        for _ in forward_supervisor.expire_due(std::time::Instant::now()) {
             model.forwards = current_forward_views(&forward_supervisor, &session);
-            if preview_changed {
-                model.preview = session
-                    .active_group()
-                    .and_then(|group| preview_supervisor.view(&group.path));
-            }
             dirty = true;
         }
 

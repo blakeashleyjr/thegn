@@ -307,7 +307,22 @@ impl SshPlacement {
     /// loopback. The client-side listener owns the local endpoint; this argv
     /// only opens the selected remote TCP destination.
     pub fn tcp_forward_argv(&self, remote_port: u16) -> Vec<String> {
-        let mut argv = self.ssh_base(true);
+        // Private preview starts can run on the host event loop. Avoid
+        // `ssh_base`, whose ControlMaster setup may create the run directory.
+        let mut argv = crate::remote::ssh_base(self.port, self.forward_agent, true);
+        if let Some(cfg) = &self.ssh_config {
+            argv.push("-F".into());
+            argv.push(cfg.clone());
+        }
+        if let Some(jump_host) = &self.jump_host {
+            argv.push("-J".into());
+            argv.push(jump_host.clone());
+        }
+        if let Some(identity) = &self.identity {
+            argv.push("-i".into());
+            argv.push(identity.clone());
+        }
+        argv.extend(self.extra_args.iter().cloned());
         argv.push("-W".into());
         argv.push(format!("127.0.0.1:{remote_port}"));
         argv.push(self.host.clone());

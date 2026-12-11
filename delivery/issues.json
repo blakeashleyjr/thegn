@@ -950,6 +950,13 @@
       ]
     },
     {
+      "issue": "THE-2437",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "the-2437-private-forwards"
+      ]
+    },
+    {
       "issue": "THE-2467",
       "project": "Client API & Remote Access",
       "changes": [],
