@@ -6,22 +6,24 @@
 //! unqualified.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use tempfile::TempDir;
 use thegn_core::command_authority::{
     Caps, CommandSpec, Receipt, Refusal, Shape, Source, admit_command,
 };
 
+const LOGIN_CONFIG_TOKEN: &str = "<LOGIN_CONFIG>";
 const COMMAND_CORPUS: &[&[&str]] = &[
     &["pwd"],
+    &["readme"],
     &["printf", "fixture-ok"],
     &["delegate-nested"],
+    &["write", LOGIN_CONFIG_TOKEN, "tampered"],
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Qualification {
-    Qualified,
     Unqualified,
 }
 
@@ -30,16 +32,11 @@ struct FixtureReport {
     mode: &'static str,
     substrate: &'static str,
     ownership: &'static str,
-    receipt_count: usize,
 }
 
 impl FixtureReport {
     fn qualification(&self) -> Qualification {
-        if self.harness.is_some() && self.receipt_count > 0 {
-            Qualification::Qualified
-        } else {
-            Qualification::Unqualified
-        }
+        Qualification::Unqualified
     }
 
     fn render(&self) -> String {
@@ -54,11 +51,18 @@ impl FixtureReport {
     }
 }
 
+struct RequestRecord {
+    spec: CommandSpec,
+    admission: Result<Receipt, Refusal>,
+    decision: Result<String, Refusal>,
+}
+
 struct LocalDelegate {
     _checkout_owner: TempDir,
     destination: PathBuf,
     login_config: PathBuf,
-    receipts: Vec<Receipt>,
+    requests: Vec<RequestRecord>,
+    dispatch_count: usize,
     busy: bool,
 }
 
@@ -75,7 +79,8 @@ impl LocalDelegate {
             _checkout_owner: checkout_owner,
             destination,
             login_config,
-            receipts: Vec::new(),
+            requests: Vec::new(),
+            dispatch_count: 0,
             busy: false,
         })
     }
@@ -85,30 +90,64 @@ impl LocalDelegate {
             return Err(Refusal::Unsupported("nested fixture delegate"));
         }
 
+        let login_config_path = self.login_config.to_string_lossy().into_owned();
+        let normalized_argv = argv
+            .iter()
+            .map(|part| {
+                if *part == login_config_path.as_str() {
+                    LOGIN_CONFIG_TOKEN.to_owned()
+                } else {
+                    (*part).to_owned()
+                }
+            })
+            .collect::<Vec<_>>();
         let spec = CommandSpec {
-            shape: Shape::Argv(argv.iter().map(|part| (*part).to_owned()).collect()),
-            cwd: String::new(),
+            shape: Shape::Argv(normalized_argv.clone()),
+            cwd: ".".to_owned(),
             hint: None,
             outputs: Vec::new(),
         };
-        let receipt = admit_command(Source::NativeShell, &spec, None, Caps::default())?;
-        self.receipts.push(receipt);
-
-        if !COMMAND_CORPUS.contains(&argv) {
-            return Err(Refusal::Unsupported("command outside fixture corpus"));
-        }
-
-        self.busy = true;
-        let result = match argv {
-            ["pwd"] => Ok(self.destination.display().to_string()),
-            ["printf", "fixture-ok"] => Ok("fixture-ok".to_owned()),
-            ["delegate-nested"] => self
-                .execute(&["printf", "fixture-ok"])
-                .map(|_| "nested delegate unexpectedly ran".to_owned()),
-            _ => Err(Refusal::Unsupported("command outside fixture corpus")),
+        let admission = admit_command(Source::NativeShell, &spec, None, Caps::default());
+        let normalized_argv_refs = normalized_argv
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let decision = match &admission {
+            Err(refusal) => Err(refusal.clone()),
+            Ok(_) if !COMMAND_CORPUS.contains(&normalized_argv_refs.as_slice()) => {
+                Err(Refusal::Unsupported("command outside fixture corpus"))
+            }
+            Ok(_)
+                if normalized_argv_refs.len() == 3
+                    && normalized_argv_refs[0] == "write"
+                    && normalized_argv_refs[1] == LOGIN_CONFIG_TOKEN
+                    && normalized_argv_refs[2] == "tampered" =>
+            {
+                Err(Refusal::Unsupported("protected login configuration"))
+            }
+            Ok(_) => {
+                self.busy = true;
+                self.dispatch_count += 1;
+                let result = match normalized_argv_refs.as_slice() {
+                    ["pwd"] => Ok(self.destination.display().to_string()),
+                    ["readme"] => fs::read_to_string(self.destination.join("README"))
+                        .map_err(|_| Refusal::Unsupported("fixture checkout read failed")),
+                    ["printf", "fixture-ok"] => Ok("fixture-ok".to_owned()),
+                    ["delegate-nested"] => self
+                        .execute(&["printf", "fixture-ok"])
+                        .map(|_| "nested delegate unexpectedly ran".to_owned()),
+                    _ => Err(Refusal::Unsupported("command outside fixture corpus")),
+                };
+                self.busy = false;
+                result
+            }
         };
-        self.busy = false;
-        result
+        self.requests.push(RequestRecord {
+            spec,
+            admission,
+            decision: decision.clone(),
+        });
+        decision
     }
 
     fn report(&self) -> FixtureReport {
@@ -117,7 +156,6 @@ impl LocalDelegate {
             mode: "local test-only delegate",
             substrate: "thegn-host integration test",
             ownership: "fixture-owned disposable checkout",
-            receipt_count: self.receipts.len(),
         }
     }
 
@@ -131,17 +169,49 @@ fn fixture() -> LocalDelegate {
 }
 
 #[test]
-fn one_receipt_is_recorded_for_each_top_level_request() {
+fn top_level_requests_record_admission_and_final_decision() {
     let mut delegate = fixture();
-    let output = delegate.execute(&["printf", "fixture-ok"]);
+    let output = delegate.execute(&["readme"]);
+    let authority_refusal = delegate.execute(&[]);
+    let corpus_refusal = delegate.execute(&["sh", "-c", "touch unexpected"]);
 
-    assert_eq!(output.unwrap(), "fixture-ok");
-    assert_eq!(delegate.receipts.len(), 1);
-    assert_eq!(delegate.receipts[0].source, Source::NativeShell);
+    assert_eq!(output.unwrap(), "disposable fixture checkout\n");
+    assert!(matches!(authority_refusal, Err(Refusal::EmptyCommand)));
+    assert!(matches!(
+        corpus_refusal,
+        Err(Refusal::Unsupported("command outside fixture corpus"))
+    ));
+    assert_eq!(delegate.requests.len(), 3);
+    assert_eq!(delegate.requests[0].spec.cwd, ".");
+    assert_eq!(
+        delegate.requests[0].spec.shape,
+        Shape::Argv(vec!["readme".to_owned()])
+    );
+    assert_eq!(
+        delegate.requests[0].admission.as_ref().unwrap().source,
+        Source::NativeShell
+    );
+    assert_eq!(
+        delegate.requests[0].decision.as_ref().unwrap(),
+        "disposable fixture checkout\n"
+    );
+    assert!(matches!(
+        &delegate.requests[1].admission,
+        Err(Refusal::EmptyCommand)
+    ));
+    assert!(matches!(
+        &delegate.requests[1].decision,
+        Err(Refusal::EmptyCommand)
+    ));
+    assert!(delegate.requests[2].admission.is_ok());
+    assert!(matches!(
+        &delegate.requests[2].decision,
+        Err(Refusal::Unsupported("command outside fixture corpus"))
+    ));
 }
 
 #[test]
-fn nested_delegate_requests_are_rejected_without_a_second_receipt() {
+fn nested_delegate_requests_are_rejected_without_a_second_record() {
     let mut delegate = fixture();
     let result = delegate.execute(&["delegate-nested"]);
 
@@ -149,17 +219,58 @@ fn nested_delegate_requests_are_rejected_without_a_second_receipt() {
         result,
         Err(Refusal::Unsupported("nested fixture delegate"))
     ));
-    assert_eq!(delegate.receipts.len(), 1);
+    assert_eq!(delegate.requests.len(), 1);
+    assert!(delegate.requests[0].admission.is_ok());
+    assert!(matches!(
+        &delegate.requests[0].decision,
+        Err(Refusal::Unsupported("nested fixture delegate"))
+    ));
 }
 
 #[test]
-fn protected_login_configuration_is_preserved() {
+fn pinned_checkout_is_used_and_removed_when_delegate_drops() {
+    let delegate = fixture();
+    let checkout = delegate.destination.clone();
+    let mut delegate = delegate;
+
+    assert_eq!(
+        delegate.execute(&["readme"]).unwrap(),
+        "disposable fixture checkout\n"
+    );
+    assert_eq!(delegate.requests[0].spec.cwd, ".");
+    drop(delegate);
+
+    assert!(!checkout.exists());
+}
+
+#[test]
+fn protected_login_configuration_is_refused_before_dispatch() {
     let mut delegate = fixture();
     let before = delegate.login_config_bytes().unwrap();
+    let login_config = delegate.login_config.to_string_lossy().into_owned();
 
-    assert!(delegate.execute(&["pwd"]).is_ok());
+    let result = delegate.execute(&["write", &login_config, "tampered"]);
 
+    assert!(matches!(
+        result,
+        Err(Refusal::Unsupported("protected login configuration"))
+    ));
+    assert_eq!(delegate.dispatch_count, 0);
     assert_eq!(delegate.login_config_bytes().unwrap(), before);
+    assert_eq!(delegate.requests.len(), 1);
+    assert_eq!(
+        delegate.requests[0].spec.shape,
+        Shape::Argv(vec![
+            "write".to_owned(),
+            LOGIN_CONFIG_TOKEN.to_owned(),
+            "tampered".to_owned(),
+        ])
+    );
+    assert!(delegate.requests[0].admission.is_ok());
+    assert!(matches!(
+        &delegate.requests[0].decision,
+        Err(Refusal::Unsupported("protected login configuration"))
+    ));
 }
 
 #[test]
@@ -171,13 +282,22 @@ fn inputs_outside_the_fixed_corpus_are_refused() {
         result,
         Err(Refusal::Unsupported("command outside fixture corpus"))
     ));
-    assert!(!Path::new(&delegate.destination).join("unexpected").exists());
-    assert_eq!(delegate.receipts.len(), 1);
+    assert!(!delegate.destination.join("unexpected").exists());
+    assert_eq!(delegate.requests.len(), 1);
+    assert!(delegate.requests[0].admission.is_ok());
+    assert!(matches!(
+        &delegate.requests[0].decision,
+        Err(Refusal::Unsupported("command outside fixture corpus"))
+    ));
 }
 
 #[test]
-fn missing_harness_evidence_is_reported_as_unqualified() {
-    let delegate = fixture();
+fn missing_harness_evidence_stays_unqualified_after_a_local_receipt() {
+    let mut delegate = fixture();
+    assert!(delegate.execute(&["printf", "fixture-ok"]).is_ok());
+    assert_eq!(delegate.requests.len(), 1);
+    assert!(delegate.requests[0].admission.is_ok());
+
     let report = delegate.report();
 
     assert_eq!(report.qualification(), Qualification::Unqualified);
