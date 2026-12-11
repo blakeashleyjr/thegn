@@ -54,9 +54,12 @@ The issue backend SHALL expose a one-page listing operation that returns the
 issues from that page and an opaque continuation when another page exists.
 Linear SHALL reapply the configured team and every supported status, project,
 and query filter on each page. A malformed or repeated continuation and a
-provider read stopped by a page or response cap SHALL be reported as partial,
-and unsupported filters SHALL return an explicit unsupported error. Legacy
-list callers SHALL continue to receive their existing bounded list behavior.
+provider read stopped by a page or response cap SHALL be reported as partial
+when at least one fully read issue is usable; when a cap leaves no usable issue,
+the typed underlying failure SHALL be preserved. Unsupported filters SHALL
+return an explicit unsupported error. Legacy list callers SHALL continue to
+receive their existing bounded list behavior, including rows when a shared
+filter contains a repository they cannot apply.
 
 #### Scenario: A caller follows Linear pages beyond the legacy cap
 
