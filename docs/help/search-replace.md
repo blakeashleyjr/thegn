@@ -8,7 +8,8 @@ actions: [search-replace-open]
 # Search & Replace
 
 Project-wide find **and change**. `Ctrl-Shift-H` opens the Search & Replace
-surface — a focusable overlay, not a panel — for the active worktree. It streams
+surface — a focusable overlay, not a panel — for the active worktree. The
+JetBrains keymap preset also opens it with `Ctrl-Shift-F`. It streams
 matches as you type and applies replacements through one guarded, atomic write
 path with a per-match preview.
 

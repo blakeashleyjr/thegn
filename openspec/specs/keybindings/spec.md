@@ -47,7 +47,7 @@ Bindings SHALL layer in order — preset (IDE/vim/emacs) → user `[keybinds]` �
 - **THEN** `Ctrl-p` opens the command palette in file-path mode and `Ctrl-Shift-f` opens it in file-contents mode
 
 - **WHEN** the `jetbrains` keymap preset is active
-- **THEN** `Ctrl-Shift-f` opens the command palette in file-contents mode and `Ctrl-e` opens it showing recent files
+- **THEN** `Ctrl-Shift-f` opens Search & Replace and `Ctrl-e` opens the command palette
 
 #### Scenario: Which-key hint for a pending sequence
 

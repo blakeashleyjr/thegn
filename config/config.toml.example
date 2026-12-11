@@ -1062,7 +1062,8 @@ crash_sink = ""           # RESERVED: external Sentry-protocol forwarding is not
 # Flat entries override chords globally.
 # IDE keymap preset overlaid on the built-in defaults: "default" (none),
 # "vscode", or "jetbrains". Maps familiar chords (Ctrl+P quick-open, Ctrl+Shift+P
-# command palette, Ctrl+B sidebar, …) to existing actions; [keybinds] below still
+# command palette, Ctrl+B sidebar; JetBrains Ctrl+E palette and Ctrl+Shift+F
+# Search & Replace) to existing actions; [keybinds] below still
 # override it. On first launch a one-time picker offers these; setting this key
 # explicitly skips the picker. The vim/emacs MODES are separate — see [profiles].
 # keymap_preset = "vscode"
