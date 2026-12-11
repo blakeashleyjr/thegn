@@ -19,6 +19,97 @@ use alacritty_terminal::vte::ansi::Processor;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// A validated shell-integration mark from OSC 133.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Osc133Mark {
+    PromptStart,
+    PromptEnd,
+    CommandStart,
+    CommandFinished,
+}
+
+/// Incremental OSC 133 scanner. It intentionally accepts only the four
+/// protocol marks and bounds the OSC payload while waiting for a terminator.
+#[derive(Default)]
+pub(crate) struct Osc133Parser {
+    state: u8,
+    payload: Vec<u8>,
+    overflow: bool,
+}
+
+impl Osc133Parser {
+    pub(crate) fn feed(&mut self, bytes: &[u8]) -> Vec<(usize, Osc133Mark)> {
+        let mut marks = Vec::new();
+        for (index, &byte) in bytes.iter().enumerate() {
+            match self.state {
+                0 => {
+                    if byte == 0x1b {
+                        self.state = 1;
+                    }
+                }
+                1 => match byte {
+                    b']' => {
+                        self.state = 2;
+                        self.payload.clear();
+                        self.overflow = false;
+                    }
+                    _ => self.state = if byte == 0x1b { 1 } else { 0 },
+                },
+                2 => match byte {
+                    0x07 => {
+                        if !self.overflow {
+                            if let Some(mark) = parse_osc133(&self.payload) {
+                                marks.push((index + 1, mark));
+                            }
+                        }
+                        self.state = 0;
+                    }
+                    0x1b => self.state = 3,
+                    _ => self.push_payload(byte),
+                },
+                3 => {
+                    if byte == b'\\' {
+                        if !self.overflow {
+                            if let Some(mark) = parse_osc133(&self.payload) {
+                                marks.push((index + 1, mark));
+                            }
+                        }
+                        self.state = 0;
+                    } else {
+                        self.push_payload(0x1b);
+                        self.push_payload(byte);
+                        self.state = 2;
+                    }
+                }
+                _ => self.state = 0,
+            }
+        }
+        marks
+    }
+
+    fn push_payload(&mut self, byte: u8) {
+        if self.payload.len() < 128 {
+            self.payload.push(byte);
+        } else {
+            self.overflow = true;
+        }
+    }
+}
+
+fn parse_osc133(payload: &[u8]) -> Option<Osc133Mark> {
+    let mut fields = payload.split(|byte| *byte == b';');
+    if fields.next()? != b"133" {
+        return None;
+    }
+    match fields.next()? {
+        b"A" => Some(Osc133Mark::PromptStart),
+        b"B" => Some(Osc133Mark::PromptEnd),
+        b"C" => Some(Osc133Mark::CommandStart),
+        b"D" => Some(Osc133Mark::CommandFinished),
+        _ => None,
+    }
+}
+
 /// One styled cell, renderer-agnostic.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GridCell {
@@ -988,6 +1079,24 @@ impl PaneEmulator for AlacrittyEmulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn osc_133_parser_handles_fragmented_and_repeated_marks() {
+        let mut parser = Osc133Parser::default();
+        assert!(parser.feed(b"\x1b]13").is_empty());
+        assert!(parser.feed(b"3;B\x1b").is_empty());
+        assert_eq!(
+            parser.feed(b"\\x\x1b]133;C\x07"),
+            vec![(1, Osc133Mark::PromptEnd), (10, Osc133Mark::CommandStart)]
+        );
+    }
+
+    #[test]
+    fn osc_133_parser_ignores_malformed_and_ordinary_output() {
+        let mut parser = Osc133Parser::default();
+        let marks = parser.feed(b"cargo test\x1b]133;X\x07\x1b]133;BA\x07");
+        assert!(marks.is_empty());
+    }
 
     #[test]
     fn plain_text_lands_in_the_grid() {

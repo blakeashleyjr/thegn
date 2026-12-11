@@ -14,6 +14,7 @@
 
 use anyhow::{Context, Result};
 use portable_pty::{MasterPty, PtySize};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use termwiz::terminal::TerminalWaker;
@@ -22,7 +23,7 @@ use tokio::sync::mpsc as tokio_mpsc;
 use thegn_core::history::{AnsiStripper, HistoryBuffer, UNKNOWN_CAPTURE, feed_bytes_to_history_at};
 use thegn_svc::provider::{ExecControl, ExecFrame, ExecSession};
 
-use crate::emulator::{AlacrittyEmulator, PaneEmulator};
+use crate::emulator::{AlacrittyEmulator, Osc133Mark, Osc133Parser, PaneEmulator};
 use crate::pane_writer::StdinSendError;
 
 /// How long after a daemon reattach fed output still counts as scrollback replay.
@@ -30,6 +31,16 @@ const REPLAY_STAMP_WINDOW: std::time::Duration = std::time::Duration::from_milli
 
 const STREAM_STDIN_CHUNK: usize = 32 << 10;
 const STREAM_STDIN_MAX_CHUNKS: usize = 64;
+const COMMAND_HISTORY_CAPACITY: usize = 1_000;
+const MAX_CAPTURED_COMMAND_BYTES: usize = 4096;
+
+/// One completed command captured between OSC 133 prompt-end and command-start
+/// marks. `history_position` is the absolute line count at B.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandRecord {
+    pub command: String,
+    pub history_position: u64,
+}
 
 #[cfg(test)]
 #[path = "platform/pty_drop_witness.rs"]
@@ -128,6 +139,11 @@ pub struct PtyPane {
     /// Stateful ANSI stripper carried across PTY read chunks so sequences that
     /// arrive split at a chunk boundary are handled correctly.
     history_stripper: AnsiStripper,
+    command_mark_parser: Osc133Parser,
+    command_capture_stripper: AnsiStripper,
+    command_capture: Option<(u64, Vec<u8>)>,
+    command_history: VecDeque<CommandRecord>,
+    command_integration_seen: bool,
     /// The child process id, captured before the child handle moves into the
     /// reader thread. Used to read the live working directory (see
     /// [`crate::platform::proc::cwd_of`]) at persist time so a resurrected pane
@@ -421,6 +437,11 @@ impl PtyPane {
             clipboard: crate::queries::clipboard::Clipboard::default(),
             query_parser: crate::queries::QueryParser::default(),
             history_stripper: AnsiStripper::default(),
+            command_mark_parser: Osc133Parser::default(),
+            command_capture_stripper: AnsiStripper::default(),
+            command_capture: None,
+            command_history: VecDeque::new(),
+            command_integration_seen: false,
             pid: pty.pid,
             child_process: Some(pty.process),
             pending_relaunch: None,
@@ -511,6 +532,11 @@ impl PtyPane {
             clipboard: crate::queries::clipboard::Clipboard::default(),
             query_parser: crate::queries::QueryParser::default(),
             history_stripper: AnsiStripper::default(),
+            command_mark_parser: Osc133Parser::default(),
+            command_capture_stripper: AnsiStripper::default(),
+            command_capture: None,
+            command_history: VecDeque::new(),
+            command_integration_seen: false,
             pid: None,
             child_process: None,
             pending_relaunch: None,
@@ -732,6 +758,33 @@ impl PtyPane {
         self.predictor
             .on_server_output(now, (cursor.0 as usize, cursor.1 as usize), &cell);
         let stamp = self.capture_stamp();
+        let marks = self.command_mark_parser.feed(bytes);
+        let mut start = 0;
+        for (end, mark) in marks {
+            self.feed_history_segment(&bytes[start..end], stamp);
+            self.command_integration_seen = true;
+            self.handle_command_mark(mark);
+            start = end;
+        }
+        self.feed_history_segment(&bytes[start..], stamp);
+        self.prune_command_history();
+        // Time-travel recording tap: a third sink beside the emulator and the
+        // history ring. `None` (replay disabled) ⇒ one null check, zero alloc.
+        if let Some(rec) = &mut self.record {
+            rec.push_bytes(bytes, std::time::Instant::now());
+        }
+    }
+
+    fn feed_history_segment(&mut self, bytes: &[u8], stamp: std::time::SystemTime) {
+        if let Some((_, command)) = &mut self.command_capture {
+            if command.len() < MAX_CAPTURED_COMMAND_BYTES {
+                let mut visible = Vec::new();
+                self.command_capture_stripper
+                    .strip_into(bytes, &mut visible);
+                let remaining = MAX_CAPTURED_COMMAND_BYTES - command.len();
+                command.extend_from_slice(&visible[..visible.len().min(remaining)]);
+            }
+        }
         feed_bytes_to_history_at(
             bytes,
             &mut self.history,
@@ -739,11 +792,55 @@ impl PtyPane {
             &mut self.history_stripper,
             stamp,
         );
-        // Time-travel recording tap: a third sink beside the emulator and the
-        // history ring. `None` (replay disabled) ⇒ one null check, zero alloc.
-        if let Some(rec) = &mut self.record {
-            rec.push_bytes(bytes, std::time::Instant::now());
+    }
+
+    fn handle_command_mark(&mut self, mark: Osc133Mark) {
+        match mark {
+            Osc133Mark::PromptEnd => {
+                self.command_capture = Some((self.history.next_line_position(), Vec::new()));
+                self.command_capture_stripper = AnsiStripper::default();
+            }
+            Osc133Mark::CommandStart => {
+                if let Some((history_position, bytes)) = self.command_capture.take() {
+                    let command = String::from_utf8_lossy(&bytes)
+                        .replace("\r\n", "\n")
+                        .replace('\r', "\n")
+                        .trim()
+                        .to_string();
+                    if !command.is_empty() {
+                        if self.command_history.len() == COMMAND_HISTORY_CAPACITY {
+                            self.command_history.pop_front();
+                        }
+                        self.command_history.push_back(CommandRecord {
+                            command,
+                            history_position,
+                        });
+                    }
+                }
+            }
+            Osc133Mark::PromptStart | Osc133Mark::CommandFinished => {}
         }
+    }
+
+    fn prune_command_history(&mut self) {
+        let oldest_history_position = self.history.oldest_line_position();
+        while self
+            .command_history
+            .front()
+            .is_some_and(|record| record.history_position < oldest_history_position)
+        {
+            self.command_history.pop_front();
+        }
+    }
+
+    /// Whether this pane has received a valid OSC 133 shell-integration mark.
+    pub fn command_capture_available(&self) -> bool {
+        self.command_integration_seen
+    }
+
+    /// Completed command records still covered by the pane's retained history.
+    pub fn command_history(&self) -> &VecDeque<CommandRecord> {
+        &self.command_history
     }
 
     /// Route this pane's grid parsing back onto the event loop (the corner
@@ -1034,6 +1131,11 @@ impl PtyPane {
             clipboard: crate::queries::clipboard::Clipboard::default(),
             query_parser: crate::queries::QueryParser::default(),
             history_stripper: AnsiStripper::default(),
+            command_mark_parser: Osc133Parser::default(),
+            command_capture_stripper: AnsiStripper::default(),
+            command_capture: None,
+            command_history: VecDeque::new(),
+            command_integration_seen: false,
             pid: None,
             child_process: None,
             pending_relaunch: None,
@@ -1993,6 +2095,38 @@ mod tests {
             pane.write_reply(b"third"),
             Err(StdinSendError::Closed)
         ));
+    }
+
+    #[test]
+    fn osc_133_captures_only_completed_command_spans() {
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel(4);
+        let mut pane = PtyPane::test_stream(ctrl_tx, 24, 80);
+        pane.feed(b"cargo test\r\n");
+        assert!(!pane.command_capture_available());
+        pane.feed(
+            b"\x1b]133;A\x07\x1b]133;B\x07cargo test\r\n\x1b]133;C\x07build output cargo test\r\n",
+        );
+        pane.feed(b"\x1b]133;A\x07\x1b]133;B\x07cargo test\r\n\x1b]133;C\x07");
+        assert!(pane.command_capture_available());
+        assert_eq!(pane.command_history().len(), 2);
+        assert!(
+            pane.command_history()
+                .iter()
+                .all(|record| record.command == "cargo test")
+        );
+        assert_eq!(pane.command_history()[0].history_position, 1);
+    }
+
+    #[test]
+    fn osc_133_captures_multiline_commands_and_prunes_evicted_positions() {
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel(4);
+        let mut pane = PtyPane::test_stream(ctrl_tx, 24, 80);
+        pane.history = HistoryBuffer::new(2);
+        pane.feed(b"before\n");
+        pane.feed(b"\x1b]133;B\x07cargo test \\\n--lib\r\n\x1b]133;C\x07");
+        assert_eq!(pane.command_history()[0].command, "cargo test \\\n--lib");
+        pane.feed(b"one\ntwo\nthree\n");
+        assert!(pane.command_history().is_empty());
     }
 
     #[test]

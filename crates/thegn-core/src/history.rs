@@ -320,6 +320,9 @@ pub struct HistoryBuffer {
     /// `Arc<str>` so cloning a buffer (the search snapshot) bumps one refcount
     /// per line instead of copying every line's bytes.
     lines: VecDeque<Arc<str>>,
+    /// Stable append positions for retained lines; replacing a line does not
+    /// allocate a new position.
+    line_positions: VecDeque<u64>,
     /// Capture time of each stored line, parallel to `lines`. Only the search
     /// overlay reads it (relative age in the result rows); nothing derives a
     /// time from line order.
@@ -327,6 +330,7 @@ pub struct HistoryBuffer {
     capacity: usize,
     /// Monotonically increasing count of all lines ever pushed (even after eviction).
     total: u64,
+    next_line_position: u64,
 }
 
 impl HistoryBuffer {
@@ -334,9 +338,11 @@ impl HistoryBuffer {
         let cap = capacity.max(1);
         Self {
             lines: VecDeque::with_capacity(cap.min(4096)),
+            line_positions: VecDeque::with_capacity(cap.min(4096)),
             line_times: VecDeque::with_capacity(cap.min(4096)),
             capacity: cap,
             total: 0,
+            next_line_position: 0,
         }
     }
 
@@ -352,9 +358,12 @@ impl HistoryBuffer {
     pub fn push_line_at(&mut self, line: impl Into<Arc<str>>, captured_at: SystemTime) {
         if self.lines.len() >= self.capacity {
             self.lines.pop_front();
+            self.line_positions.pop_front();
             self.line_times.pop_front();
         }
         self.lines.push_back(line.into());
+        self.line_positions.push_back(self.next_line_position);
+        self.next_line_position += 1;
         self.line_times.push_back(captured_at);
         self.total += 1;
     }
@@ -402,6 +411,21 @@ impl HistoryBuffer {
     /// survives ring eviction.
     pub fn total_pushed(&self) -> u64 {
         self.total
+    }
+
+    /// Absolute position that will be assigned to the next appended line.
+    /// Replacements do not advance this position.
+    pub fn next_line_position(&self) -> u64 {
+        self.next_line_position
+    }
+
+    /// Absolute position of the oldest retained line, or the next position
+    /// when the buffer is empty.
+    pub fn oldest_line_position(&self) -> u64 {
+        self.line_positions
+            .front()
+            .copied()
+            .unwrap_or(self.next_line_position)
     }
 
     /// The `idx`-th stored line (0 = oldest surviving). Returns `None` if out
@@ -612,6 +636,21 @@ mod tests {
         assert!(!buf.replace_from_end(0, "nope"));
         assert!(!buf.replace_from_end(3, "nope"));
         assert_eq!(buf.total_pushed(), total + 1);
+    }
+
+    #[test]
+    fn line_positions_advance_on_append_and_survive_replacement() {
+        let mut buf = HistoryBuffer::new(2);
+        assert_eq!(buf.next_line_position(), 0);
+        buf.push_line("first");
+        buf.push_line("second");
+        assert_eq!(buf.oldest_line_position(), 0);
+        assert_eq!(buf.next_line_position(), 2);
+        assert!(buf.replace_from_end(1, "rewritten"));
+        assert_eq!(buf.next_line_position(), 2);
+        buf.push_line("third");
+        assert_eq!(buf.oldest_line_position(), 1);
+        assert_eq!(buf.next_line_position(), 3);
     }
 
     #[test]

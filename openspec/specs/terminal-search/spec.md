@@ -8,6 +8,31 @@ explains empty or capped result sets.
 
 ## Requirements
 
+### Requirement: Capture command boundaries from OSC 133
+
+The host SHALL recognize fragmented OSC 133 prompt and command marks in pane
+output. A completed command span between prompt-end and command-start marks
+SHALL produce one bounded command record with its pane-history position;
+ordinary output outside that span SHALL NOT produce command records. Command
+capture SHALL be reported unavailable until a valid integration mark is seen,
+and records whose history positions have been evicted SHALL be removed.
+
+#### Scenario: Capture completed commands only
+
+- **WHEN** a pane receives OSC 133 prompt-end and command-start marks around an echoed command
+- **THEN** one record is kept for that command at its starting history position
+- **AND** matching text printed outside the marked span does not create another record
+
+#### Scenario: Capture is unavailable without integration
+
+- **WHEN** a pane has received no valid OSC 133 mark
+- **THEN** command capture reports unavailable
+
+#### Scenario: Evicted history removes its command records
+
+- **WHEN** the bounded pane history evicts the line position associated with a command
+- **THEN** the corresponding command record is removed
+
 ### Requirement: Search daemon session history through operator surfaces
 
 The capability `sessions.search` SHALL search retained terminal output in the
