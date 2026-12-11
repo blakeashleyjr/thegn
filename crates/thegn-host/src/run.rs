@@ -4415,10 +4415,7 @@ fn git_template_ctx(
             subject: c.subject,
             author: c.author,
         }),
-        selected_branch: sel_branch(panel_ui, model).map(|b| BranchVars {
-            name: b.name,
-            upstream: b.upstream,
-        }),
+        selected_branch: selected_local_branch_vars(sel_branch(panel_ui, model)),
         checked_out_branch: Some(BranchVars {
             name: model.panel.branch.clone(),
             upstream: None,
@@ -4437,6 +4434,16 @@ fn git_template_ctx(
         ),
         prompt_responses: prompts,
     }
+}
+
+fn selected_local_branch_vars(
+    row: Option<crate::panel::BranchRow>,
+) -> Option<thegn_core::custom_cmd::BranchVars> {
+    row.filter(|branch| branch.kind == thegn_svc::git::BranchRefKind::Local)
+        .map(|branch| thegn_core::custom_cmd::BranchVars {
+            name: branch.name,
+            upstream: branch.upstream,
+        })
 }
 
 /// Expand + run custom command `idx` with the collected prompt responses.
@@ -5484,17 +5491,17 @@ fn handle_git_msg(
             }
         }
         GitMsg::FastForward => {
-            if let Some(b) = sel_branch(panel_ui, model) {
-                if b.kind == thegn_svc::git::BranchRefKind::Local {
-                    enqueue(
-                        panel_ui,
-                        model,
-                        GitOp::FastForward {
-                            branch: b.name,
-                            current: b.is_head,
-                        },
-                    );
-                }
+            if let Some(b) = sel_branch(panel_ui, model)
+                && b.kind == thegn_svc::git::BranchRefKind::Local
+            {
+                enqueue(
+                    panel_ui,
+                    model,
+                    GitOp::FastForward {
+                        branch: b.name,
+                        current: b.is_head,
+                    },
+                );
             }
         }
         GitMsg::RebaseOntoSel => {
@@ -5514,12 +5521,16 @@ fn handle_git_msg(
                         ),
                         false,
                         GitOp::RebaseOnto {
-                            target: b.name,
+                            target: b.full_ref,
                             marked_base,
                         },
                     );
                 } else {
-                    enqueue(panel_ui, model, GitOp::RebaseBranch { branch: b.name });
+                    enqueue(
+                        panel_ui,
+                        model,
+                        GitOp::RebaseBranch { branch: b.full_ref },
+                    );
                 }
             }
         }

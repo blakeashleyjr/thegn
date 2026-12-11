@@ -79,7 +79,7 @@ pub trait BranchOps: GitBackend {
             if !loc.is_remote() && crate::bridge::for_loc(loc).is_none() {
                 fast_forward_local(loc, remote, branch, super::MUTATION_LOCK_WAIT)
             } else {
-                let spec = format!("{branch}:{branch}");
+                let spec = format!("refs/heads/{branch}:refs/heads/{branch}");
                 run_w(loc, &[], &["fetch", remote, &spec]).map(|_| after_ref_mutation(loc))
             }
         }

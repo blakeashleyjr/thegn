@@ -943,8 +943,8 @@ pub(crate) fn stash_diff_wanted(ui: &PanelUi, data: &PanelData) -> Option<String
         .then_some(sha)
 }
 
-/// The selected branch's name and observed tip (filter-aware) — the loop's
-/// demand-driven branch-log fetch keys on both; mirrors [`branches_region`].
+/// The selected branch's full refname and observed tip (filter-aware); the
+/// loop's demand-driven branch-log fetch keys on both.
 pub(crate) fn selected_branch(ui: &PanelUi, data: &PanelData) -> Option<(String, String)> {
     let ix = list_indices(ui, data, GitView::Branches);
     let cur = ui

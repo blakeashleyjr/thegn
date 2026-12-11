@@ -204,7 +204,7 @@ fn parse_track(track: &str) -> anyhow::Result<(usize, usize, bool)> {
 }
 
 /// Parse `git for-each-ref refs/heads --sort=-committerdate --format=
-/// %(HEAD)%x1f%(refname:short)%x1f%(upstream:short)%x1f%(upstream:track)%x1f%(objectname)%x1f%(committerdate:unix)%x1f%(contents:subject)`
+/// %(HEAD)%x1f%(refname)%x1f%(upstream:short)%x1f%(upstream:track)%x1f%(objectname)%x1f%(committerdate:unix)%x1f%(contents:subject)`
 /// output. `%(HEAD)` is "*" on the current branch (detached HEAD simply emits
 /// no starred row). An empty `%(upstream:short)` means no upstream. Non-empty
 /// output must end with `\n` (git terminates every record); otherwise it is
@@ -238,7 +238,11 @@ fn parse_branches_with_limits(
                 "malformed branch marker on row {}",
                 line_no + 1
             );
-            let name = it.next().ok_or_else(malformed)?.to_string();
+            let name = it.next().ok_or_else(malformed)?;
+            let name = name
+                .strip_prefix("refs/heads/")
+                .ok_or_else(malformed)?
+                .to_string();
             anyhow::ensure!(!name.is_empty(), "empty branch name on row {}", line_no + 1);
             anyhow::ensure!(
                 names.insert(name.clone()),
@@ -687,7 +691,7 @@ mod tests {
     fn branch_row(head: &str, name: &str, upstream: &str, track: &str) -> String {
         [
             head,
-            name,
+            &format!("refs/heads/{name}"),
             upstream,
             track,
             &"d".repeat(40),
@@ -1271,7 +1275,7 @@ mod tests {
             _ => (" ", "origin/gone", "[gone]"),
         };
         format!(
-            "{head}{US}feat/\u{e9}-{n}{US}{upstream}{US}{track}{US}{}{US}{}{US}{LINE_HOSTILE}\n",
+            "{head}{US}refs/heads/feat/\u{e9}-{n}{US}{upstream}{US}{track}{US}{}{US}{}{US}{LINE_HOSTILE}\n",
             oid(n + 1),
             300 + n
         )
@@ -1724,7 +1728,9 @@ mod tests {
 
     #[test]
     fn branches_signed_date_is_rejected_and_extra_separator_fields_are_accepted() {
-        let row = |date: &str| format!("*{US}main{US}{US}{US}{}{US}{date}{US}a{US}b\n", oid(1));
+        let row = |date: &str| {
+            format!("*{US}refs/heads/main{US}{US}{US}{}{US}{date}{US}a{US}b\n", oid(1))
+        };
         let table = [
             ("plus-signed date", row("+5"), "malformed branch row 1"),
             ("minus-signed date", row("-5"), "malformed branch row 1"),

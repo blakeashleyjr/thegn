@@ -36,6 +36,12 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
         rows.push(PanelRow::plain(Line::segs(vec![seg(g(), message)])));
         return rows;
     }
+    if let DocLoad::Failed(error) = &data.branches_load {
+        rows.push(PanelRow::plain(Line::segs(vec![seg(
+            hue(Hue::Amber),
+            format!("branch refs partially unavailable: {}", display_cell(error)),
+        )])));
+    }
     let indices = super::filtered_indices(ui, GitView::Branches, data.branches.len(), |i| {
         format!("{} {}", data.branches[i].kind.label(), data.branches[i].name)
     });
@@ -78,7 +84,9 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
             ));
             r.push(sp(1));
         }
-        r.push(seg(g2(), age(b.date)));
+        if b.date > 0 {
+            r.push(seg(g2(), age(b.date)));
+        }
         rows.push(
             PanelRow::plain(Line::split(l, r)).with_hit(PanelHit::Row(Section::Branches, display)),
         );
@@ -146,18 +154,26 @@ mod tests {
             cols: 60,
             rows: 10,
         };
-        let text = content(&ctx)
+        let rendered: Vec<String> = content(&ctx)
             .iter()
-            .flat_map(|row| match &row.line {
-                crate::seg::Line::Segs(segs) => {
-                    segs.iter().map(|segment| segment.text.as_str()).collect::<Vec<_>>()
-                }
-                _ => Vec::new(),
+            .filter_map(|row| match &row.line {
+                crate::seg::Line::Split { l, .. } => Some(
+                    l.iter()
+                        .map(|segment| segment.text.as_str())
+                        .collect::<String>(),
+                ),
+                _ => None,
             })
-            .collect::<String>();
-        assert!(text.contains("local"), "{text}");
-        assert!(text.contains("remote"), "{text}");
-        assert!(text.contains("tag"), "{text}");
+            .collect();
+        assert_eq!(rendered.len(), 3);
+        for (row, (label, name)) in rendered.iter().zip([
+            ("local", "release"),
+            ("remote", "origin/release"),
+            ("tag", "release"),
+        ]) {
+            assert!(row.contains(label), "{row}");
+            assert!(row.contains(name), "{row}");
+        }
     }
 
     #[test]

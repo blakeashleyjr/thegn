@@ -368,7 +368,7 @@
       "issue": "THE-325",
       "project": "Client API & Remote Access",
       "changes": [],
-      "no_spec_rationale": "The delivered subtask (bounded public-share output and redacted diagnostics) archived as bound-public-share-output. The remaining credential-isolation work \u2014 keeping secrets out of public-share client argv \u2014 is still In Progress and has no proposal yet."
+      "no_spec_rationale": "The delivered subtask (bounded public-share output and redacted diagnostics) archived as bound-public-share-output. The remaining credential-isolation work — keeping secrets out of public-share client argv — is still In Progress and has no proposal yet."
     },
     {
       "issue": "THE-375",
@@ -560,6 +560,13 @@
       "project": "Alpha Reliability & State Compatibility",
       "changes": [],
       "no_spec_rationale": "Phase 1 (classify, approve, plan) archived as add-pipeline-supervisor-policy. Phases 2-4 of the supervisor policy layer are still open and have no proposal yet."
+    },
+    {
+      "issue": "THE-787",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "show-typed-branch-refs"
+      ]
     },
     {
       "issue": "THE-801",
@@ -891,7 +898,7 @@
     },
     {
       "issue": "THE-2332",
-      "project": "Thegn hosted execution \u2014 pools and recovery",
+      "project": "Thegn hosted execution — pools and recovery",
       "changes": [
         "add-sqlite-attempt-recovery"
       ]
@@ -1357,10 +1364,10 @@
       ]
     },
     {
-      "issue": "THE-2945",
-      "project": "Agent & Workflow Platform",
+      "issue": "THE-2874",
+      "project": "Thegn hosted execution — pools and recovery",
       "changes": [
-        "add-job-contract-v0"
+        "add-cloud-workers"
       ]
     },
     {
@@ -1368,6 +1375,13 @@
       "project": "Client API & Remote Access",
       "changes": [
         "mcp-state-output-scope"
+      ]
+    },
+    {
+      "issue": "THE-2945",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-job-contract-v0"
       ]
     },
     {
@@ -1529,13 +1543,6 @@
       "project": "Workspace Product & Observability",
       "changes": [
         "the-3072-tab-strip-overflow"
-      ]
-    },
-    {
-      "issue": "THE-2874",
-      "project": "Thegn hosted execution — pools and recovery",
-      "changes": [
-        "add-cloud-workers"
       ]
     }
   ]

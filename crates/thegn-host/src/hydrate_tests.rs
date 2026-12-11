@@ -3179,6 +3179,18 @@ fn branch_list_load_distinguishes_cache_fetch_failure_backoff_and_pending() {
 }
 
 #[test]
+fn typed_branch_ref_failure_does_not_report_local_list_as_ready() {
+    use crate::hydrate::{branch_list_load, branch_refs_load};
+    use crate::panel::gitui::DocLoad;
+
+    let local_load = branch_list_load(false, None, true, false);
+    let load = branch_refs_load(Some(&"typed refs unavailable".to_string()));
+
+    assert_eq!(local_load, DocLoad::Ready);
+    assert_eq!(load, Some(DocLoad::Failed("typed refs unavailable".into())));
+}
+
+#[test]
 fn glyph_scan_preserves_binary_diff_counts() {
     let (row, clean) = merge_glyph_scan(
         None,

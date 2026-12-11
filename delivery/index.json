@@ -18,7 +18,7 @@
     "Sandbox & Remote 05: macOS",
     "Sandbox & Remote 06: Windows",
     "Host Lifecycle & Reliability",
-    "Thegn hosted execution \u2014 pools and recovery"
+    "Thegn hosted execution — pools and recovery"
   ],
   "entries": [
     {
@@ -676,7 +676,7 @@
       "owners": [
         {
           "issue": "THE-2332",
-          "project": "Thegn hosted execution \u2014 pools and recovery"
+          "project": "Thegn hosted execution — pools and recovery"
         }
       ],
       "summary": "SQLite persists attempt history and acknowledged artifact references; managed pool failover and independent data recovery remain open."
@@ -776,7 +776,7 @@
           "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "First-party worker dictation adds embedded Whisper, rolling previews, pinned models and HTTP. THE-1510 parents THE-1511\u2013THE-1515; THE-148 owns reconciliation. Locked Linux native build, HTTP and synthetic worker evidence is in docs/voice-verification.md; real-platform latency, routing, permissions and release gates remain open."
+      "summary": "First-party worker dictation adds embedded Whisper, rolling previews, pinned models and HTTP. THE-1510 parents THE-1511–THE-1515; THE-148 owns reconciliation. Locked Linux native build, HTTP and synthetic worker evidence is in docs/voice-verification.md; real-platform latency, routing, permissions and release gates remain open."
     },
     {
       "change": "add-vps-providers",
@@ -2896,6 +2896,19 @@
       "owners": [],
       "untracked_rationale": "Public launch of 30 November 2026 (Linear project 'Public launch'); tracked by launch-project issues.",
       "summary": "Make SSH/mosh remote workspaces and client/server mode available on the stable channel; Kubernetes placement and direct iroh stay dev-only."
+    },
+    {
+      "change": "show-typed-branch-refs",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-787",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Show typed local, remote-tracking, and tag refs while preserving canonical identity and safe local actions.",
+      "delivered_at": "2026-12-11"
     },
     {
       "change": "sidebar-finished-pipelines-age-out",
