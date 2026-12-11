@@ -646,7 +646,7 @@ where
                 ));
                 drop(spare_lease);
                 if let Err(error) =
-                    crate::provision_gate::destroy_spare_generation(cfg, env_name, s)
+                    crate::provision_gate::destroy_spare(cfg, env_name, s)
                 {
                     // best-effort: stale-spare cleanup: a failed destroy is retried on the next reconcile
                     thegn_core::msg::warn(&format!(
@@ -732,7 +732,7 @@ where
         if !recycled
             && let Some(spare) = spares.iter().find(|spare| spare.sandbox_name == *name)
             && let Err(error) =
-                crate::provision_gate::destroy_spare_generation(cfg, env_name, spare)
+                crate::provision_gate::destroy_spare(cfg, env_name, spare)
         {
             thegn_core::msg::warn(&format!(
                 "warm pool: spare {name} destroy failed; kept for retry on the next reconcile: {error:#}"
@@ -1778,7 +1778,13 @@ mod live_recycle {
     impl Drop for SpareGuard {
         fn drop(&mut self) {
             if !self.done {
-                let _ = crate::provision_gate::destroy_spare(&self.cfg, "tglive", &self.name); // best-effort: rollback in Drop: failure cannot unwind; the reconcile scan reaps the leak
+                if let Ok(Some(row)) = thegn_core::db::Db::open()
+                    .and_then(|db| db.pool_spare_by_name(&self.name))
+                    && let Err(error) =
+                        crate::provision_gate::destroy_spare(&self.cfg, "tglive", &row)
+                {
+                    tracing::warn!(%error, spare = %self.name, "test cleanup failed");
+                }
             }
         }
     }
@@ -1888,7 +1894,7 @@ mod live_recycle {
             );
         }
 
-        crate::provision_gate::destroy_spare(&cfg, "tglive", &name).expect("destroy");
+        crate::provision_gate::destroy_spare(&cfg, "tglive", &spare_row(&name)).expect("destroy");
         guard.done = true;
         assert_eq!(sprite_names(&tok), before, "zero leaked sprites");
     }
@@ -1946,7 +1952,7 @@ mod live_recycle {
             .expect("re-claim after recycle");
         assert_eq!(again.0, name, "restore→claim→restore round trip");
 
-        crate::provision_gate::destroy_spare(&cfg, "tglive", &name).expect("destroy");
+        crate::provision_gate::destroy_spare(&cfg, "tglive", &spare_row(&name)).expect("destroy");
         guard.done = true;
         assert_eq!(sprite_names(&tok), before, "zero leaked sprites");
     }
@@ -1983,7 +1989,7 @@ mod live_recycle {
             "bad checkpoint must fall back, not fake success"
         );
 
-        crate::provision_gate::destroy_spare(&cfg, "tglive", &name).expect("destroy");
+        crate::provision_gate::destroy_spare(&cfg, "tglive", &spare_row(&name)).expect("destroy");
         guard.done = true;
         assert_eq!(sprite_names(&tok), before, "zero leaked sprites");
     }

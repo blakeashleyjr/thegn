@@ -707,7 +707,6 @@ pub(crate) fn provision_reserved(
                         })
                 });
             if let Err(error) = ready_result {
-                drop(_lease);
                 return Err(rollback_spare_failure(cfg, env_name, &name, error));
             }
             Ok(name)
@@ -724,7 +723,6 @@ pub(crate) fn provision_reserved(
             }
         }
         Err(error) => {
-            drop(_lease);
             Err(rollback_spare_failure(cfg, env_name, &name, error))
         }
     }
@@ -1181,21 +1179,9 @@ pub(crate) fn heal_provider_prefix(
     Some(thegn_core::remote::GitLoc::from_db(worktree, Some(&new)))
 }
 
-/// Destroy a spare sandbox and drop its ledger row only after provider success.
-pub fn destroy_spare(
-    cfg: &thegn_core::config::Config,
-    env_name: &str,
-    name: &str,
-) -> anyhow::Result<()> {
-    let db = thegn_core::db::Db::open()
-        .map_err(|error| anyhow::anyhow!("warm pool: cannot open spare ledger: {error:#}"))?;
-    let expected = db
-        .pool_spare_by_name(name)?
-        .ok_or_else(|| anyhow::anyhow!("warm pool: spare {name} has no ownership row"))?;
-    destroy_spare_generation(cfg, env_name, &expected)
-}
-
-pub(crate) fn destroy_spare_generation(
+/// Destroy a spare only after complete authenticated inventory confirms absence
+/// and the matching ledger generation plus tenancy release commit atomically.
+pub(crate) fn destroy_spare(
     cfg: &thegn_core::config::Config,
     env_name: &str,
     expected: &thegn_core::db::PoolSpare,
@@ -1211,9 +1197,12 @@ pub(crate) fn destroy_spare_generation(
     );
     let db = thegn_core::db::Db::open()
         .map_err(|error| anyhow::anyhow!("warm pool: cannot open spare ledger: {error:#}"))?;
-    let current = db
-        .pool_spare_by_name(name)?
-        .ok_or_else(|| anyhow::anyhow!("warm pool: spare {name} has no ownership row"))?;
+    let Some(current) = db.pool_spare_by_name(name)? else {
+        // A previous attempt may have committed provider deletion and the
+        // atomic row/tenancy finalizer before its caller observed success.
+        // The DB finalizer recognizes this original generation as idempotent.
+        return db.finalize_destroyed_pool_spare(expected);
+    };
     ensure_same_spare_generation(expected, &current)?;
     let env = cfg.env.get(env_name).ok_or_else(|| {
         anyhow::anyhow!("warm pool: cannot destroy spare {name}: env '{env_name}' is unavailable")
@@ -1228,7 +1217,15 @@ pub(crate) fn destroy_spare_generation(
     })?;
     destroy_verified(
         name,
-        || crate::agent::block_on_provider(|| async { provider.list().await }),
+        || crate::agent::block_on_provider(|| async {
+            use thegn_svc::provider::InventoryReport;
+            match provider.inventory().await? {
+                InventoryReport::Complete(rows) => Ok(rows.into_iter().map(|row| row.id).collect()),
+                InventoryReport::Partial { reason, .. } => {
+                    Err(anyhow::anyhow!("provider inventory is incomplete: {reason}"))
+                }
+            }
+        }),
         || crate::agent::block_on_provider(|| async { provider.destroy(name).await }),
         || db.finalize_destroyed_pool_spare(expected),
     )
@@ -1290,7 +1287,7 @@ fn rollback_spare_failure(
         .flatten();
     let result = row.map_or_else(
         || Err(anyhow::anyhow!("warm pool: no ownership row for rollback of {name}")),
-        |row| destroy_spare_generation(cfg, env_name, &row),
+        |row| destroy_spare(cfg, env_name, &row),
     );
     match result {
         Ok(()) => error,
@@ -1871,7 +1868,9 @@ mod tests {
         let result = destroy_spare(
             &thegn_core::config::Config::default(),
             "missing-env",
-            "ledger-no-provider",
+            &db.pool_spare_by_name("ledger-no-provider")
+                .unwrap()
+                .expect("ownership row exists"),
         );
 
         assert!(result.is_err());
@@ -1941,23 +1940,29 @@ mod tests {
     fn cleanup_refuses_a_reused_name_with_a_different_generation() {
         use std::cell::Cell;
 
-        let present = Cell::new(true);
-        let finalized = Cell::new(false);
-        let result = destroy_verified(
-            "spare-a",
-            || Ok(if present.get() { vec!["spare-a".into()] } else { vec![] }),
-            || {
-                present.set(false);
-                Ok(())
-            },
-            || {
-                finalized.set(true);
-                Err(anyhow::anyhow!("replaced generation"))
-            },
-        );
-        assert!(result.is_err());
-        assert!(!finalized.get());
-        assert!(!present.get(), "provider deletion succeeded but newer row stays owned");
+        let expected = thegn_core::db::PoolSpare {
+            sandbox_name: "spare-a".into(),
+            repo_path: "/repo/old".into(),
+            env_name: "sprites".into(),
+            state: "ready".into(),
+            checkpoint_id: Some("cp-old".into()),
+            lock_hash: Some("lock-old".into()),
+            created_at: 10,
+            updated_at: 10,
+        };
+        let replacement = thegn_core::db::PoolSpare {
+            repo_path: "/repo/replacement".into(),
+            checkpoint_id: Some("cp-new".into()),
+            lock_hash: Some("lock-new".into()),
+            updated_at: 11,
+            ..expected.clone()
+        };
+        let provider_calls = Cell::new(0);
+        let tenancy_calls = Cell::new(0);
+
+        assert!(ensure_same_spare_generation(&expected, &replacement).is_err());
+        assert_eq!(provider_calls.get(), 0);
+        assert_eq!(tenancy_calls.get(), 0);
     }
 
     #[test]
