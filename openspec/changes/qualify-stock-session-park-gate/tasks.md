@@ -5,8 +5,8 @@
 - [x] Pin Claude's assigned-ID argument and one-shot print resume command
       shapes in core tests; cover Stop-hook work, drafts, approvals, background
       tools, and disabled persistence as park vetoes.
-- [ ] Add a disposable host-launcher fixture proving assigned-ID args reach the
-      launched process and SessionStart captures the matching native ID.
+- [x] Add a disposable host-launcher fixture proving assigned-ID args reach the
+      launched process and launch-time capture matches the native ID.
 - [x] Add the agent behavior delta.
 - [ ] Wire pinned Claude and Codex adapters to native state and a final
       post-admission recheck; the current pure command builders are not wired

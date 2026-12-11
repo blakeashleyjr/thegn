@@ -576,11 +576,11 @@ pub(crate) fn uuid_v4(mut b: [u8; 16]) -> String {
 ///
 /// - Exact resume (`resume = id`): the run continues that very conversation, so
 ///   the id is carried forward.
-/// - A fresh headless launch of a harness that can be told its session id
+/// - A fresh launch of a harness that can be told its session id
 ///   ([`thegn_core::harness::Harness::assign_session_args`]): a new UUID is
 ///   generated here (any caller-supplied value is discarded — the id must be
 ///   one thegn minted).
-/// - Anything else (fork, continue-latest, interactive, harnesses thegn cannot
+/// - Anything else (fork, continue-latest, harnesses thegn cannot
 ///   assign an id to): `None` — no id is VOUCHED for, so nothing is persisted
 ///   for exact-resume retries. The caller's own `native_session_id` (e.g. a
 ///   codex id the UI learned) is kept on the launch as before, because the fork
@@ -616,10 +616,6 @@ fn vouched_native_session_id(
             return None;
         }
         return Some(id.to_string());
-    }
-    let headless = launch.headless.unwrap_or(!launch.prompt.trim().is_empty());
-    if !headless {
-        return None;
     }
     let id = uuid_v4(random()?);
     harness.assign_session_args(&id)?;
@@ -1681,13 +1677,8 @@ mod tests {
 
     #[test]
     fn launches_that_cannot_vouch_for_an_id_carry_none() {
-        // Non-assignable harness, interactive launch, continue-latest.
+        // Non-assignable harness and continue-latest.
         let mut l = launch("aider", "do it");
-        assert_eq!(
-            assign_native_session_id(&cfg(), &mut l, || Some([1; 16])),
-            None
-        );
-        let mut l = launch("claude", "");
         assert_eq!(
             assign_native_session_id(&cfg(), &mut l, || Some([1; 16])),
             None
@@ -1712,6 +1703,83 @@ mod tests {
         assert_eq!(
             assign_native_session_id(&cfg(), &mut l, || Some([1; 16])).as_deref(),
             Some("sess-9")
+        );
+    }
+
+    #[test]
+    fn disposable_claude_launcher_keeps_distinct_ids_and_resumes_the_selected_one() {
+        let _state = crate::testenv::IsolatedState::new();
+        let worktree = tempfile::tempdir().expect("disposable worktree");
+        let worktree_path = worktree.path().to_string_lossy().into_owned();
+        let db = Db::open_memory().expect("in-memory db");
+        db.put_workspace(&worktree_path, "fixture", "dir")
+            .expect("register fixture workspace");
+        db.put_worktree(
+            "fixture/main",
+            &worktree_path,
+            &worktree_path,
+            "main",
+            None,
+            None,
+        )
+        .expect("register fixture worktree");
+        let mut config = Config {
+            sandbox: thegn_core::config::SandboxConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..cfg()
+        };
+        let mut role = named("claude", "claude");
+        role.permissions = vec!["Read".into()];
+        config.agents.push(role);
+        let spec = OpenSpec {
+            cwd: Some(worktree_path.clone()),
+            worktree: Some(worktree_path.clone()),
+            ..OpenSpec::default()
+        };
+        let mut first = launch("claude", "");
+        first.headless = Some(false);
+        let first_id = assign_native_session_id(&config, &mut first, || Some([7; 16]))
+            .expect("interactive launch gets a native id");
+        let mut second = launch("claude", "");
+        second.headless = Some(false);
+        let second_id = assign_native_session_id(&config, &mut second, || Some([8; 16]))
+            .expect("second interactive launch gets a native id");
+        assert_ne!(first_id, second_id, "same-directory sessions stay distinct");
+
+        for (launch, id) in [(&first, &first_id), (&second, &second_id)] {
+            let resolved = resolve(&config, &db, &spec, launch, None)
+                .expect("disposable Claude launch resolves");
+            let argv = resolved.argv.join(" ");
+            assert!(
+                argv.contains(&format!("--session-id {id}")),
+                "assigned id must reach the launched process: {argv}"
+            );
+        }
+
+        let resume = command_for(
+            &config,
+            "claude",
+            "next input",
+            true,
+            Some(&first_id),
+            false,
+            None,
+        )
+        .expect("one-shot print resume resolves");
+        assert!(resume.contains(&format!("--resume {first_id}")), "{resume}");
+        assert!(resume.contains("--setting-sources user"), "{resume}");
+        assert!(resume.contains("--permission-mode acceptEdits"), "{resume}");
+        assert!(resume.contains("--settings"), "{resume}");
+        assert!(
+            resume.contains("Read"),
+            "the current allow-list is applied: {resume}"
+        );
+        assert!(resume.contains("next input"), "{resume}");
+        assert!(
+            !resume.contains(&second_id),
+            "resume must target only the selected id"
         );
     }
 
