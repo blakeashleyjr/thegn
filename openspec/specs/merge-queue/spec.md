@@ -547,6 +547,13 @@ become an expiry-sweep candidate.
 - **THEN** the expiry sweep does not collect it, because only queue-recorded
   `landed` rows are sweep candidates
 
+#### Scenario: A main-checkout alias creates no landed queue row
+
+- **WHEN** `thegn land` succeeds from the main checkout through a relative,
+  symlinked, or otherwise non-canonical path
+- **THEN** the main checkout remains unregistered, is not filed, and creates no
+  landed queue row
+
 ### Requirement: Push mode lands locally and pushes origin
 
 When `[merge_queue] remote_mode = "push"`, a remote/provider worktree SHALL

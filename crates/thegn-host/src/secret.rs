@@ -544,6 +544,60 @@ pub fn forget_with_report(name: &str) -> ForgetReport {
     forget_in(&dir, name, keyring_del)
 }
 
+/// Remove the backend entry named by a recorded reference, after checking that
+/// it is still owned by `name`. Kaneo logout uses this instead of deleting an
+/// account by name, which could remove a separately managed credential.
+pub(crate) fn forget_reference(reference: &str, name: &str) -> Result<()> {
+    if let Ok(mut memo) = presence_memo().lock() {
+        memo.clear();
+    }
+    match SecretRef::parse(reference, BareAs::Literal) {
+        SecretRef::File { path } => forget_file_reference(&path, name),
+        SecretRef::Keyring { account } if account == name => {
+            let dir = secrets_dir_path()?;
+            let lock = lock_secrets_in(&dir).map_err(anyhow::Error::msg)?;
+            let hold = lock
+                .op_hold()
+                .context("hold the secrets lock for keyring removal")?;
+            match keyring_removal(keyring_del(&account, Some(hold))) {
+                ForgetKeyringOutcome::Removed => Ok(()),
+                ForgetKeyringOutcome::Failed(error) => {
+                    anyhow::bail!("keyring removal failed: {error}")
+                }
+                ForgetKeyringOutcome::OutcomeUnknown => {
+                    anyhow::bail!("keyring removal outcome is unknown")
+                }
+            }
+        }
+        SecretRef::Keyring { .. } => {
+            anyhow::bail!("Kaneo token reference has a different account")
+        }
+        _ => anyhow::bail!(
+            "Kaneo token reference must name a broker file or keyring entry"
+        ),
+    }
+}
+
+fn forget_file_reference(path: &str, account: &str) -> Result<()> {
+    let dir = secrets_dir_path()?;
+    let lock = lock_secrets_in(&dir).map_err(anyhow::Error::msg)?;
+    let private = open_secrets_in(&dir)?;
+    let current = token_name(account)?;
+    let supplied = PathBuf::from(path);
+    let expected_current = private.path().join(&current);
+    if supplied != expected_current {
+        anyhow::bail!("Kaneo token reference does not belong to this broker account");
+    }
+    account_matches_or_missing_with(&private, &current, account)?;
+    private
+        .remove_file(&current)
+        .context("remove broker token file")?;
+    remove_sidecar_with(&private, &current).context("remove broker account sidecar")?;
+    private.sync()?;
+    drop(lock);
+    Ok(())
+}
+
 fn forget_in(
     dir: &std::path::Path,
     name: &str,

@@ -431,7 +431,19 @@ pub(crate) fn find_real_tool(tool: &str, entries: &[PathBuf]) -> Option<PathBuf>
     entries
         .iter()
         .map(|dir| dir.join(tool))
-        .find(|candidate| is_executable(candidate))
+        .find(|candidate| is_executable(candidate) && !is_thegn_wrapper(candidate))
+}
+
+/// A wrapper from an older install can still be on PATH after the current
+/// wrapper hands off. It is not a real tool and would recurse with a stale
+/// `THEGN_JOB_SHIM_DIR`.
+fn is_thegn_wrapper(candidate: &Path) -> bool {
+    use std::io::Read;
+    std::fs::File::open(candidate).is_ok_and(|file| {
+        let mut bytes = Vec::new();
+        file.take(128).read_to_end(&mut bytes).is_ok()
+            && bytes.starts_with(b"#!/bin/sh\n# Written by `thegn job shim-install`")
+    })
 }
 
 /// Run the real tool, looked up on PATH without the shim directory (which is
@@ -483,6 +495,10 @@ pub(crate) fn write_wrappers(dir: &Path) -> Result<PathBuf> {
     let dir = dir
         .canonicalize()
         .with_context(|| format!("cannot resolve {}", dir.display()))?;
+    anyhow::ensure!(
+        dir.to_str().is_some(),
+        "job shim does not support a non-UTF-8 install directory"
+    );
     for tool in SHIM_TOOLS {
         let path = dir.join(tool);
         std::fs::write(&path, wrapper_script(&exe, &dir, tool))

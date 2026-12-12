@@ -264,6 +264,54 @@ fn the_real_tool_is_found_outside_the_shim_directory() {
 }
 
 #[test]
+fn lookup_skips_a_legacy_thegn_wrapper_and_hands_off_to_the_real_tool() {
+    if !crate::platform::JOB_SHIM_SUPPORTED {
+        return;
+    }
+    let dirs = tempfile::tempdir().unwrap();
+    let current = dirs.path().join("current");
+    let legacy = dirs.path().join("legacy");
+    let real = dirs.path().join("real");
+    for dir in [&current, &legacy, &real] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let old_wrapper = legacy.join("cargo");
+    std::fs::write(
+        &old_wrapper,
+        wrapper_script(Path::new("/old/thegn"), &legacy, "cargo"),
+    )
+    .unwrap();
+    crate::platform::make_shim_executable(&old_wrapper).unwrap();
+    let real_tool = real.join("cargo");
+    std::fs::write(&real_tool, "#!/bin/sh\nprintf 'real-tool'\n").unwrap();
+    crate::platform::make_shim_executable(&real_tool).unwrap();
+
+    let entries = vec![current, legacy, real];
+    let found = find_real_tool("cargo", &entries).expect("legacy wrapper is skipped");
+    assert_eq!(found, real_tool);
+    #[expect(clippy::disallowed_methods, reason = "executes a bounded fake tool fixture")]
+    let out = std::process::Command::new(&found).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"real-tool");
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_install_directory_is_rejected_before_writing_wrappers() {
+    use std::os::unix::ffi::OsStringExt;
+    if !crate::platform::JOB_SHIM_SUPPORTED {
+        return;
+    }
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent
+        .path()
+        .join(std::ffi::OsString::from_vec(b"shim-\xff".to_vec()));
+    let error = write_wrappers(&path).unwrap_err();
+    assert!(error.to_string().contains("non-UTF-8 install directory"));
+    assert!(!path.join("cargo").exists());
+}
+
+#[test]
 fn the_wrapper_execs_the_shim_with_a_quoted_binary_path() {
     let script = wrapper_script(Path::new("/opt/it's/thegn"), Path::new("/s"), "cargo");
     assert!(script.starts_with("#!/bin/sh\n"));
