@@ -122,13 +122,19 @@ pub(crate) fn tick_with(
     };
     let started = Instant::now();
     let mut work = 0;
-    for (account, state) in due
+    for (polled, (account, state)) in due
         .iter()
         .cycle()
         .skip(start)
         .take(due.len().min(MAX_ACCOUNTS_PER_TICK))
+        .enumerate()
     {
-        if started.elapsed() + fetch_timeout(account) > TICK_BUDGET {
+        // The first account of a tick always runs: its timeout is capped at
+        // `MAX_TIMEOUT_SECS` (== TICK_BUDGET), so any elapsed time at all
+        // would otherwise refuse a valid 120 s account forever, and with the
+        // rotation cursor never advancing past it, starve every account
+        // after it as well.
+        if polled > 0 && started.elapsed() + fetch_timeout(account) > TICK_BUDGET {
             break;
         }
         work += poll_account(&db, account, state.clone(), ctx.now_ms, backend_for, submit);
@@ -614,6 +620,30 @@ mod tests {
         changed.inbox.accounts[0].command = vec!["other".into()];
         let (_, submitted) = run(&Arc::new(changed), 300_000, Ok(page(5..8)));
         assert!(submitted.is_empty(), "a new source is a baseline");
+    }
+
+    /// `timeout_secs = 120` is the documented maximum. It equals the tick
+    /// budget, so the account (and every account rotated after it) must still
+    /// be polled rather than refused by the budget check on every tick.
+    #[test]
+    fn an_account_at_the_maximum_timeout_is_still_polled() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _state = crate::testenv::IsolatedState::new();
+        *CURSOR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let mut slow = (*cfg(&["a", "b"])).clone();
+        slow.inbox.accounts[0].timeout_secs = thegn_core::config_inbox::MAX_TIMEOUT_SECS;
+        run(&Arc::new(slow), 0, Ok(page(0..1)));
+        let db = Db::open().unwrap();
+        let state = db.inbox_state("a").unwrap();
+        assert!(
+            state.is_some_and(|s| s.baselined),
+            "the 120 s account was never polled"
+        );
+        assert!(db.inbox_state("b").unwrap().is_some());
     }
 
     #[test]

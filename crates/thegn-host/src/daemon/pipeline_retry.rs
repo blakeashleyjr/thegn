@@ -271,9 +271,14 @@ fn reconcile_candidates(
 ) -> anyhow::Result<(Vec<(i64, String)>, bool)> {
     let (rows, truncated) =
         db.list_roster_dispatches_with_status(&[AgentDispatchStatus::Running], limit)?;
+    // Unstamped rows lost their exit entirely. A row still `running` with a
+    // NONZERO (or signal) stamp lost only its classification: the overflow
+    // path stamps before deferring here, and a handled nonzero exit never
+    // leaves its row `running` (it is parked or relaunched). A clean stamp is
+    // the artifact gate's to judge and is left alone.
     let candidates = rows
         .into_iter()
-        .filter(|row| row.exited_at_ms.is_none())
+        .filter(|row| row.exited_at_ms.is_none() || row.exit_code != Some(0))
         .filter_map(|row| {
             row.session_id
                 .filter(|session| !session.is_empty())
@@ -1030,6 +1035,38 @@ mod tests {
         let (candidates, truncated) = reconcile_candidates(&db, 1).unwrap();
         assert_eq!(candidates, vec![(oldest, "old-session".to_string())]);
         assert!(truncated, "the second running row must set truncation");
+    }
+
+    /// The overflow path stamps the exit before deferring classification to
+    /// the reconcile. A stamped-but-unclassified nonzero exit must still be a
+    /// candidate, or the deferred exit is never parked.
+    #[test]
+    fn reconcile_candidates_include_stamped_nonzero_exits_left_running() {
+        let (svc, _profile) = test_service(thegn_core::config::Config::default());
+        let db = svc.db.lock().unwrap();
+        let stamped = |issue: &str, session: &'static str, code: Option<i64>| {
+            let id = db
+                .put_agent_dispatch(NewDispatch {
+                    session_id: Some(session),
+                    ..NewDispatch::new(issue, "/wt/overflow", "aider")
+                })
+                .unwrap();
+            db.update_dispatch_status(id, St::Running).unwrap();
+            let run = db.dispatch_run_ref(id).unwrap().unwrap();
+            db.stamp_dispatch_exit(&run, code).unwrap();
+            id
+        };
+        let failed = stamped("linear:THE-1-failed", "failed-session", Some(1));
+        let signalled = stamped("linear:THE-1-signal", "signal-session", None);
+        let _clean = stamped("linear:THE-1-clean", "clean-session", Some(0));
+        let (candidates, _) = reconcile_candidates(&db, 64).unwrap();
+        assert_eq!(
+            candidates,
+            vec![
+                (failed, "failed-session".to_string()),
+                (signalled, "signal-session".to_string()),
+            ]
+        );
     }
 
     async fn publish_late(svc: &Arc<DaemonService>, row_id: i64, session: &'static str) {
