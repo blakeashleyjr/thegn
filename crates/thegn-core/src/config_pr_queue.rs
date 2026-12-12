@@ -59,6 +59,31 @@ config_enum! {
     } default = Ci;
 }
 
+/// Deserialize `watch`, dropping (with a warning) any entry that is not a
+/// known blocker class. The per-element enum fallback is `ci`, so parsing each
+/// entry leniently would turn a typo into an agent-arming CI watch.
+fn de_watch<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<PrWatchKind>, D::Error> {
+    let raw = Vec::<String>::deserialize(d)?;
+    Ok(raw
+        .iter()
+        .filter_map(|s| match PrWatchKind::from_str_validated(s) {
+            Ok(kind) => Some(kind),
+            Err(e) => {
+                config_warn(&format!("[pr_queue] watch: {e}; entry ignored"));
+                None
+            }
+        })
+        .collect())
+}
+
+/// The overlay's `Option` form of `de_watch`; only called when the key is
+/// present (`#[serde(default)]` covers absence ⇒ `None`).
+fn de_watch_opt<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<PrWatchKind>>, D::Error> {
+    de_watch(d).map(Some)
+}
+
 /// `[pr_queue]` — watch queued pull requests on the forge, optionally fixing
 /// blockers with an agent, and merge them once they are green.
 ///
@@ -78,6 +103,8 @@ pub struct PrQueueConfig {
     pub auto_enqueue: PrAutoEnqueue,
     /// Which blocker classes may wake the agent. A blocker whose kind is absent
     /// here is still tracked and displayed — it just never gets an agent.
+    /// An unknown entry is dropped with a warning (never widened to `ci`).
+    #[serde(deserialize_with = "de_watch")]
     pub watch: Vec<PrWatchKind>,
     /// A configured `[[agents]]`/`[[tools]]` entry to run headlessly. Its
     /// provider supplies the non-interactive flags. `agent_command` overrides
@@ -236,7 +263,10 @@ pub struct PrQueueOverlay {
     pub poll_interval_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_enqueue: Option<PrAutoEnqueue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_watch_opt"
+    )]
     pub watch: Option<Vec<PrWatchKind>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
@@ -590,6 +620,34 @@ mod tests {
         assert_eq!(base.ci_failure, "r-ci");
         assert_eq!(base.conflict, "g-conflict");
         assert_eq!(base.review, "g-review");
+    }
+
+    #[test]
+    fn an_unknown_watch_entry_is_dropped_not_turned_into_ci() {
+        // A typo must not arm the agent for a blocker class nobody listed:
+        // the enum's fallback default is `ci`, so a lenient per-element parse
+        // would silently add CI-failure dispatch to this list.
+        let cfg: PrQueueConfig = toml::from_str("watch = [\"review\", \"conflcit\"]\n").unwrap();
+        assert_eq!(cfg.watch, vec![PrWatchKind::Review]);
+        assert!(!cfg.watches(PrWatchKind::Ci));
+
+        let overlay: PrQueueOverlay = toml::from_str("watch = [\"reviw\"]\n").unwrap();
+        assert_eq!(overlay.watch, Some(vec![]));
+        let absent: PrQueueOverlay = toml::from_str("enabled = true\n").unwrap();
+        assert_eq!(absent.watch, None, "an absent key still inherits");
+
+        // Aliases still parse.
+        let cfg: PrQueueConfig = toml::from_str("watch = [\"checks\", \"base\"]\n").unwrap();
+        assert_eq!(cfg.watch, vec![PrWatchKind::Ci, PrWatchKind::Conflict]);
+
+        // `config validate` still names the typo.
+        let diags = crate::config_validate::validate_diagnostics(
+            "[pr_queue]\nwatch = [\"review\", \"conflcit\"]\n",
+        );
+        assert!(
+            diags.iter().any(|d| d.message.contains("conflcit")),
+            "{diags:?}"
+        );
     }
 
     #[test]
