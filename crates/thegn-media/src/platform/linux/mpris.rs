@@ -39,6 +39,10 @@ fn first_playlist_failure(seen: &std::sync::Mutex<HashSet<String>>, bus: &str) -
     set.insert(bus.to_string())
 }
 
+fn selected_unique_owner(selection: &(String, String)) -> &str {
+    &selection.1
+}
+
 /// A connected MPRIS controller. Holds one session-bus connection; the active
 /// player is re-resolved per call so launching/quitting a player is picked up.
 pub struct MprisZbus {
@@ -179,7 +183,7 @@ impl MprisZbus {
     }
 
     /// Resolve which player to control. Reads each present player's state once,
-    /// then delegates the choice to the pure [`choose_player`] (priority →
+    /// then delegates the choice to the pure `choose_player` function (priority →
     /// sticky-if-active → first-playing → sticky-if-present → first-present) and
     /// records the winner so the next call can stick to it.
     async fn active_player(&self) -> Result<Option<String>, MediaError> {
@@ -390,12 +394,13 @@ impl MediaBackend for MprisZbus {
 
     fn playlist_page(&self) -> BoxFuture<'_, Result<PlaylistPage, MediaError>> {
         Box::pin(async move {
-            let bus = self.active_player().await?.ok_or(MediaError::NoPlayer)?;
+            let selection = self.selected_owner().await?;
+            let owner = selected_unique_owner(&selection);
             // GetPlaylists(index, max, order, reverse) -> a(oss)
             let reply = self
                 .conn
                 .call_method(
-                    Some(bus.as_str()),
+                    Some(owner),
                     MPRIS_PATH,
                     Some(PLAYLISTS_IFACE),
                     "GetPlaylists",
@@ -412,7 +417,7 @@ impl MediaBackend for MprisZbus {
                 .body()
                 .deserialize()
                 .map_err(|e| MediaError::Backend(e.to_string()))?;
-            let reported = match self.props_proxy(&bus).await {
+            let reported = match self.props_proxy(owner).await {
                 Ok(proxy) => match InterfaceName::try_from(PLAYLISTS_IFACE) {
                     Ok(iface) => match proxy.get(iface, "PlaylistCount").await {
                         Ok(value) => match u32::try_from(value) {
@@ -1139,6 +1144,15 @@ fn caps_from_props(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playlist_destination_uses_selected_unique_owner() {
+        let selection = (
+            "org.mpris.MediaPlayer2.example".to_string(),
+            ":1.42".to_string(),
+        );
+        assert_eq!(selected_unique_owner(&selection), ":1.42");
+    }
 
     #[test]
     fn playlist_unavailable_logs_once_per_bus() {

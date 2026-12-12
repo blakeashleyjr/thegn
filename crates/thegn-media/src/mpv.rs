@@ -269,6 +269,7 @@ impl MpvIpc {
             ))),
         }
     }
+
 }
 
 impl MediaBackend for MpvIpc {
@@ -390,6 +391,9 @@ impl MediaBackend for MpvIpc {
                 .await?;
             self.command(json!(["set_property", "loop-playlist", playlist]))
                 .await
+                .map_err(|error| {
+                    MediaError::Backend(format!("mpv loop mode partially applied: {error}"))
+                })
         })
     }
     fn volume_step(&self, delta: f64) -> BoxFuture<'_, Result<(), MediaError>> {
@@ -888,17 +892,52 @@ pub(super) mod socket_tests {
 
     #[tokio::test]
     async fn set_loop_writes_both_properties() {
-        let (_d, mpv, seen) = serve(|_| Some(vec![ok_nodata()]));
+        let (_d, mpv, seen) = serve(|cmd| match cmd[0].as_str() {
+            Some("get_property") => Some(vec![ok(json!("no"))]),
+            Some("set_property") => Some(vec![ok_nodata()]),
+            _ => Some(vec![err("unsupported command")]),
+        });
         mpv.set_loop(LoopMode::Track).await.unwrap();
         mpv.set_loop(LoopMode::Playlist).await.unwrap();
         mpv.set_loop(LoopMode::None).await.unwrap();
-        let s = seen.lock().unwrap().clone();
+        let s = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|cmd| cmd[0] == "set_property")
+            .cloned()
+            .collect::<Vec<_>>();
         assert_eq!(s[0], json!(["set_property", "loop-file", "inf"]));
         assert_eq!(s[1], json!(["set_property", "loop-playlist", "no"]));
         assert_eq!(s[2], json!(["set_property", "loop-file", "no"]));
         assert_eq!(s[3], json!(["set_property", "loop-playlist", "inf"]));
         assert_eq!(s[4], json!(["set_property", "loop-file", "no"]));
         assert_eq!(s[5], json!(["set_property", "loop-playlist", "no"]));
+    }
+
+    #[tokio::test]
+    async fn set_loop_reports_partial_failure_when_second_write_fails() {
+        let (_d, mpv, seen) = serve(|cmd| {
+            if cmd[1] == "loop-playlist" {
+                Some(vec![err("write failed")])
+            } else {
+                Some(vec![ok_nodata()])
+            }
+        });
+
+        assert!(matches!(
+            mpv.set_loop(LoopMode::Track).await,
+            Err(MediaError::Backend(message))
+                if message.contains("partially applied") && message.contains("write failed")
+        ));
+        let commands = seen.lock().unwrap().clone();
+        assert_eq!(
+            commands,
+            vec![
+                json!(["set_property", "loop-file", "inf"]),
+                json!(["set_property", "loop-playlist", "no"]),
+            ]
+        );
     }
 
     #[tokio::test]
