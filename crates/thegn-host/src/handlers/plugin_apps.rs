@@ -124,12 +124,11 @@ pub(crate) fn sync(
     let active_id = app_host.active_id().unwrap_or("work");
     plugins.update_app_context(active_id, modal);
     keymap.sync_app_context(mode, active_id, modal);
-    let changed = app_host.sync_plugins(
-        plugins.loading,
-        plugins.app_tabs(),
-        plugins.take_focus_request(),
-        cfg,
-    );
+    // The ticket was checked at drain time against the previous turn's modal
+    // flag; an overlay that opened since still denies it. The request is
+    // consumed either way: a refused focus is never deferred.
+    let focus_request = plugins.take_focus_request().filter(|_| !modal);
+    let changed = app_host.sync_plugins(plugins.loading, plugins.app_tabs(), focus_request, cfg);
     let active_id = app_host.active_id().unwrap_or("work");
     plugins.update_app_context(active_id, modal);
     keymap.sync_app_context(mode, active_id, modal);
@@ -357,6 +356,80 @@ mod tests {
             thegn_svc::plugin::SessionEvent::Message(message)
                 if message.params["app"]["status"] == "shown latest view"
         ));
+        drop(_channel_guard);
+    }
+
+    // A focus ticket is checked when the plugin's update is drained, against
+    // the modal flag of the previous turn. A host overlay that opened since
+    // (e.g. a menu raised by an async result) must still deny the focus, and
+    // the refused request must not be deferred until the overlay closes.
+    #[test]
+    fn focus_request_is_refused_while_a_host_modal_owns_input() {
+        let _channel_guard =
+            crate::handlers::plugins::app_tests::channel_guard(thegn_core::channel::Channel::Dev);
+        let cfg = thegn_core::config::Config::default();
+        let mut plugins =
+            crate::handlers::plugins::app_tests::test_state_with_app("focus", "app", "focus/app");
+        plugins.loading = false;
+        let shared = plugins.plugins["focus"].apps["app"].clone();
+        let mut app_host = crate::apps::AppHost::from_config(&cfg);
+        let mut keymap = crate::keymap::default_keymap();
+        shared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .focus_requested = true;
+
+        sync(
+            &mut app_host,
+            &mut plugins,
+            &mut keymap,
+            Mode::Normal,
+            true,
+            &cfg,
+        );
+        assert_eq!(
+            app_host.active_id(),
+            Some("work"),
+            "a host modal denies the plugin focus request"
+        );
+        assert!(
+            !shared
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .focus_requested,
+            "the refused request is consumed"
+        );
+        sync(
+            &mut app_host,
+            &mut plugins,
+            &mut keymap,
+            Mode::Normal,
+            false,
+            &cfg,
+        );
+        assert_eq!(
+            app_host.active_id(),
+            Some("work"),
+            "a refused focus request is never deferred"
+        );
+
+        shared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .focus_requested = true;
+        sync(
+            &mut app_host,
+            &mut plugins,
+            &mut keymap,
+            Mode::Normal,
+            false,
+            &cfg,
+        );
+        assert_eq!(
+            app_host.active_id(),
+            Some("plugin:focus:app"),
+            "without a modal the focus request is applied"
+        );
         drop(_channel_guard);
     }
 
