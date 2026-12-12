@@ -28,6 +28,8 @@ pub struct CiDetailPayload {
     /// Cache metadata for each displayed failed-job excerpt.  The text is
     /// already bounded and redacted by the producer.
     pub log_entries: Vec<thegn_core::ci_log::CiLogEntry>,
+    /// Job IDs whose excerpts came from this drill's provider fetch.
+    pub fresh_log_jobs: Vec<String>,
 }
 
 /// The CI drill fetch in flight: which run, and the worktree it is fetched
@@ -197,6 +199,7 @@ impl DetailOverlay {
         discarded_jobs: usize,
         log_tail: Vec<String>,
         log_entries: Vec<thegn_core::ci_log::CiLogEntry>,
+        fresh_log_jobs: Vec<String>,
         incomplete: Option<&str>,
         detail_error: Option<&str>,
     ) {
@@ -253,6 +256,11 @@ impl DetailOverlay {
             }
         }
         if !log_tail.is_empty() || !log_entries.is_empty() {
+            let partial_logs = log_tail.iter().any(|line| line.contains("log fetch stopped after"));
+            let mut metadata = log_metadata(&log_entries, &fresh_log_jobs);
+            if partial_logs {
+                metadata.push_str(" · partial");
+            }
             secs.push(Section::Heading {
                 label: "log tail".into(),
                 note: Some(
@@ -260,14 +268,14 @@ impl DetailOverlay {
                         !entry.text.trim().is_empty() && !entry.head_sha.trim().is_empty()
                     }) && incomplete.is_none()
                     {
-                        format!("{} · f authorize fix", log_metadata(&log_entries))
+                        format!("{metadata} · f authorize fix")
                     } else {
-                        log_metadata(&log_entries)
+                        metadata
                     },
                 ),
             });
             let lines: Vec<String> = if log_entries.is_empty() {
-                log_tail
+                log_tail.into_iter().map(glyph_decorated_log_line).collect()
             } else {
                 let mut lines: Vec<String> = log_entries
                     .iter()
@@ -284,7 +292,12 @@ impl DetailOverlay {
                 // as an entry — the "log fetch stopped after N of M failed
                 // jobs" cut line. Keep that trailer, or a time-limited fetch
                 // reads as if every failed job's log were shown.
-                lines.extend(log_tail.into_iter().skip(lines.len()));
+                lines.extend(
+                    log_tail
+                        .into_iter()
+                        .skip(lines.len())
+                        .map(glyph_decorated_log_line),
+                );
                 lines
             };
             let rows: Vec<Vec<Cell>> = lines
@@ -346,15 +359,37 @@ impl DetailOverlay {
     }
 }
 
-fn log_metadata(entries: &[thegn_core::ci_log::CiLogEntry]) -> String {
+fn glyph_decorated_log_line(line: String) -> String {
+    if line.contains("──") {
+        let hline = crate::caps::active_glyphs().box_h;
+        line.replace("──", &format!("{hline}{hline}"))
+    } else {
+        line
+    }
+}
+
+fn log_metadata(entries: &[thegn_core::ci_log::CiLogEntry], fresh_jobs: &[String]) -> String {
     let truncated = entries.iter().filter(|e| e.truncated).count();
     let redacted = entries.iter().filter(|e| e.redacted).count();
-    let source = if entries.is_empty() {
-        "fallback"
+    let mut note = if entries.is_empty() {
+        "fallback".to_string()
     } else {
-        "cached"
+        entries
+            .iter()
+            .map(|entry| {
+                let source = if fresh_jobs.contains(&entry.job_id) {
+                    "fetched"
+                } else {
+                    "cached"
+                };
+                let age = thegn_core::util::now()
+                    .saturating_sub(entry.fetched_at)
+                    .max(0);
+                format!("{source} {} · {} ago", entry.job_name, ci_fmt_secs(age))
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
     };
-    let mut note = source.to_string();
     if truncated > 0 {
         note.push_str(" · tail/truncated");
     }
@@ -362,6 +397,60 @@ fn log_metadata(entries: &[thegn_core::ci_log::CiLogEntry]) -> String {
         note.push_str(" · redacted");
     }
     note
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+
+    fn entry() -> thegn_core::ci_log::CiLogEntry {
+        thegn_core::ci_log::CiLogEntry {
+            worktree: "/wt/repo".into(),
+            run_id: "42".into(),
+            job_id: "j1".into(),
+            job_name: "build".into(),
+            text: "error: boom\n".into(),
+            truncated: false,
+            redacted: true,
+            policy_version: thegn_core::ci_log::REDACTION_POLICY_VERSION,
+            fetched_at: thegn_core::util::now() - 5,
+            head_sha: "abc123".into(),
+            context: String::new(),
+            attempt: None,
+            redaction_changed: Some(false),
+        }
+    }
+
+    #[test]
+    fn log_metadata_distinguishes_cached_and_fresh_and_reports_age() {
+        let entry = entry();
+        let cached = log_metadata(std::slice::from_ref(&entry), &[]);
+        assert!(cached.starts_with("cached build · 5s ago"), "{cached}");
+        let fetched = log_metadata(std::slice::from_ref(&entry), &["j1".into()]);
+        assert!(fetched.starts_with("fetched build · 5s ago"), "{fetched}");
+    }
+
+    #[test]
+    fn cutoff_decoration_uses_ascii_glyphs_and_keeps_job_log_text() {
+        crate::caps::test_override::with_unicode(
+            thegn_core::termcaps::UnicodeLevel::Ascii,
+            || {
+                let lines = [
+                    "── build ──",
+                    "error: boom",
+                    "── log fetch stopped after 1 of 3 failed jobs (time limit) ──",
+                ];
+                let rendered: Vec<String> = lines
+                    .iter()
+                    .map(|line| glyph_decorated_log_line((*line).to_string()))
+                    .collect();
+                assert_eq!(rendered[0], "-- build --");
+                assert_eq!(rendered[1], "error: boom");
+                assert!(rendered[2].starts_with("-- log fetch stopped"), "{}", rendered[2]);
+                assert!(rendered[2].ends_with("--"), "{}", rendered[2]);
+            },
+        );
+    }
 }
 
 /// Build an in-place CI detail overlay for a panel row.  The initial header is
@@ -392,6 +481,7 @@ pub fn apply_ci_detail(slot: &mut Option<DetailOverlay>, payload: CiDetailPayloa
             payload.discarded_jobs,
             payload.log_tail,
             payload.log_entries,
+            payload.fresh_log_jobs,
             payload.incomplete.as_deref(),
             payload.detail_error.as_deref(),
         );
@@ -494,6 +584,7 @@ mod tests {
                 detail_error: None,
                 log_tail: vec![],
                 log_entries: vec![],
+                fresh_log_jobs: vec![],
             },
         );
         assert_eq!(
@@ -543,6 +634,7 @@ mod tests {
                     attempt: None,
                     redaction_changed: Some(false),
                 }],
+                fresh_log_jobs: vec![],
             },
         );
         let mut ov = slot.expect("overlay retained after fill");
@@ -600,7 +692,7 @@ mod tests {
         // While the first fetch is in flight, no repoll piles on.
         assert!(ov.live_ci_repoll().is_none());
         // A fill that's still running arms the live repoll…
-        ov.set_ci_detail(&running, 0, vec![], vec![], None, None);
+        ov.set_ci_detail(&running, 0, vec![], vec![], vec![], None, None);
         ov.scroll = 3;
         let (again, origin) = ov.live_ci_repoll().expect("running run repolls");
         assert_eq!(again.id, "7");
@@ -613,14 +705,14 @@ mod tests {
             "pending re-armed"
         );
         // …a live re-fill of the same run preserves the scroll position…
-        ov.set_ci_detail(&running, 0, vec![], vec![], None, None);
+        ov.set_ci_detail(&running, 0, vec![], vec![], vec![], None, None);
         assert_eq!(ov.scroll, 3);
         // …and a terminal fill stops the polling.
         let done = CiRun {
             state: CiState::Pass,
             ..running
         };
-        ov.set_ci_detail(&done, 0, vec![], vec![], None, None);
+        ov.set_ci_detail(&done, 0, vec![], vec![], vec![], None, None);
         assert!(
             ov.live_ci_repoll().is_none(),
             "terminal run stops repolling"
@@ -644,6 +736,7 @@ mod tests {
             detail_error: None,
             log_tail: Vec::new(),
             log_entries: Vec::new(),
+            fresh_log_jobs: Vec::new(),
         };
 
         assert!(!apply_ci_detail(&mut slot, payload("/wt/a")));
@@ -681,6 +774,7 @@ mod tests {
             detail_error: None,
             log_tail: Vec::new(),
             log_entries: Vec::new(),
+            fresh_log_jobs: Vec::new(),
         };
         assert!(!apply_ci_detail(&mut slot, other_branch));
 
@@ -695,6 +789,7 @@ mod tests {
             detail_error: None,
             log_tail: Vec::new(),
             log_entries: Vec::new(),
+            fresh_log_jobs: Vec::new(),
         };
         assert!(!apply_ci_detail(&mut slot, other_head));
 
@@ -709,6 +804,7 @@ mod tests {
             detail_error: None,
             log_tail: Vec::new(),
             log_entries: Vec::new(),
+            fresh_log_jobs: Vec::new(),
         };
         assert!(!apply_ci_detail(&mut slot, other_attempt));
         assert_eq!(
@@ -732,6 +828,7 @@ mod tests {
             detail_error: None,
             log_tail: Vec::new(),
             log_entries: Vec::new(),
+            fresh_log_jobs: Vec::new(),
         };
         assert!(apply_ci_detail(&mut slot, matching));
     }
@@ -753,6 +850,7 @@ mod tests {
             detail_error: None,
             log_tail: Vec::new(),
             log_entries: Vec::new(),
+            fresh_log_jobs: Vec::new(),
         };
 
         assert!(!apply_ci_detail(&mut slot, payload));
@@ -784,6 +882,7 @@ mod tests {
                 detail_error: None,
                 log_tail: Vec::new(),
                 log_entries: Vec::new(),
+            fresh_log_jobs: Vec::new(),
             }
         ));
         let overlay = slot.as_mut().expect("overlay remains after fill");
@@ -860,6 +959,7 @@ mod tests {
                     attempt: None,
                     redaction_changed: Some(false),
                 }],
+                fresh_log_jobs: Vec::new(),
             }
         ));
         let mut overlay = slot.expect("overlay remains");
@@ -944,6 +1044,7 @@ mod tests {
                     attempt: None,
                     redaction_changed: Some(false),
                 }],
+                fresh_log_jobs: Vec::new(),
             }
         ));
         let mut overlay = slot.expect("overlay remains");
@@ -1006,12 +1107,18 @@ mod tests {
                     attempt: None,
                     redaction_changed: Some(false),
                 }],
+                fresh_log_jobs: Vec::new(),
             }
         ));
         let overlay = slot.expect("overlay remains");
         let DetailContent::Sections(detail) = &overlay.content else {
             panic!("expected sections");
         };
+        assert!(detail.sections.iter().any(|section| matches!(
+            section,
+            Section::Heading { label, note: Some(note) }
+                if label == "log tail" && note.contains("partial")
+        )));
         let Some(Section::Table(log)) = detail.sections.last() else {
             panic!("expected the log table last");
         };

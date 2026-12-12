@@ -840,3 +840,30 @@ fn a_today_chip_dropped_at_narrow_width_is_not_clickable() {
     let roomy = Rect { cols: 44, ..narrow };
     assert_eq!(hit(roomy, 0, &st, 43, 0), Some(layout::CalHit::Today));
 }
+
+#[test]
+fn a_replacement_status_chip_does_not_activate_truncated_header_keycaps() {
+    let mut st = status_state(
+        BTreeMap::new(),
+        false,
+        Some(crate::calendar_docs::CalendarViewError::CacheUnavailable),
+    );
+    st.cursor = CalCursor::new(NaiveDate::from_ymd_opt(2026, 9, 13).unwrap());
+    let inner = Rect { x: 0, y: 0, cols: 30, rows: 40 };
+    let mut surface = Surface::new(40, 40);
+    render::render_calendar(&mut surface, inner, 0, &CalendarDetail { st: st.clone() });
+    let header: String = surface.screen_cells()[0]
+        .iter()
+        .map(|cell| cell.str().to_string())
+        .collect();
+    assert!(header.contains("unavailable"), "{header:?}");
+    assert!(!header.contains(" l "), "the next keycap should be truncated: {header:?}");
+    for x in [20, 25] {
+        let before = st.cursor.clone();
+        if let Some(hit) = hit(inner, 0, &st, x, 0) {
+            keys::handle_calendar_click(&mut st, hit);
+        }
+        assert_eq!(st.cursor.selected(), before.selected(), "header cell {x}");
+        assert_eq!(st.cursor.visible_month(), before.visible_month(), "header cell {x}");
+    }
+}

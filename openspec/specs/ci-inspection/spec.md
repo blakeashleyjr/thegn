@@ -165,6 +165,14 @@ logs per worktree so the table stays bounded.
   have been cached
 - **THEN** the oldest runs' log rows are evicted on write
 
+#### Scenario: The drill reports a partial log batch
+
+- **WHEN** the drill's log-fetch budget is exhausted before all failed-job
+  excerpts are loaded
+- **THEN** the drill identifies the batch as partial and reports how many of
+  the failed jobs were loaded, including when one or more excerpts were loaded
+- **AND** the loaded excerpts and their job log lines remain visible
+
 ### Requirement: CI cache reads require known matching provider context
 
 Run and log cache reads SHALL be treated as current only when the cached

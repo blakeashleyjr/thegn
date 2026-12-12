@@ -361,10 +361,17 @@ pub(crate) fn hit(
                 // not leave an invisible "jump to today" hot zone behind.
                 crate::seg::cells(render::header_chip(g, inner.cols)),
             );
-            if let Some(lay) = lay
-                && let Some(h) = layout::hit_grid(inner, &lay, x, y)
-            {
-                return Some(h);
+            if let Some(lay) = lay {
+                // The status chip is painted by the right side of the split
+                // header, which can truncate the left keycaps at narrow
+                // widths. Its painted rectangle must not activate those
+                // overlapping hit targets.
+                if g.status.is_some() && layout::hit_rect(inner, lay.today, x, y) {
+                    return None;
+                }
+                if let Some(hit) = layout::hit_grid(inner, &lay, x, y) {
+                    return Some(hit);
+                }
             }
         }
         // The agenda is the FIRST table drawn after the grid; the weather and
