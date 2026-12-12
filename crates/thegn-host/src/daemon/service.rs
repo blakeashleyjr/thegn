@@ -2253,8 +2253,14 @@ impl DaemonService {
                                 getrandom::fill(&mut b).ok().map(|()| b)
                             });
                         let recipe = super::fork::agent_recipe(cfg, &launch, &spec2);
-                        let resolved =
-                            super::agent_open::resolve(cfg, db, &spec2, &launch, branch)?;
+                        let resolved = super::agent_open::resolve(
+                            cfg,
+                            db,
+                            &spec2,
+                            &launch,
+                            branch,
+                            assigned.as_deref(),
+                        )?;
                         Ok((recipe, Some(resolved), assigned))
                     })
                     .await

@@ -61,13 +61,16 @@ pub(crate) async fn read_branch(worktree: Option<String>) -> Option<String> {
 
 /// Resolve an agent launch into the same `LaunchSpec` an interactive pane gets.
 /// `branch` is the live branch, read by the caller outside the DB lock
-/// ([`read_branch`]).
+/// ([`read_branch`]). `assigned` is the id [`assign_native_session_id`]
+/// vouched for: only that id is handed to the harness as the fresh session's
+/// identity, never a caller-supplied `native_session_id`.
 pub(crate) fn resolve(
     cfg: &Config,
     db: &Db,
     spec: &OpenSpec,
     launch: &AgentLaunch,
     branch: Option<String>,
+    assigned: Option<&str>,
 ) -> Result<LaunchSpec> {
     // Keep direct callers on the same admission boundary as sessions.open.
     // A tools-only name must not become an agent merely because this resolver
@@ -122,7 +125,7 @@ pub(crate) fn resolve(
         };
         checked.map_err(anyhow::Error::new)?;
     }
-    resolve_inner(cfg, db, spec, launch, None, branch)
+    resolve_inner(cfg, db, spec, launch, None, branch, assigned)
 }
 
 /// Apply one named backend to a cloned role config. The daemon still resolves
@@ -277,7 +280,7 @@ pub(crate) fn resolve_fork(
     // namespace on that route as well.
     ensure_configured_agent(cfg, launch.agent.trim())?;
     validate_fork_harness(cfg, &launch.agent, launch.stage.as_deref(), source_harness)?;
-    resolve_inner(cfg, db, spec, launch, Some(source_command), branch)
+    resolve_inner(cfg, db, spec, launch, Some(source_command), branch, None)
 }
 
 fn validate_fork_harness(
@@ -304,6 +307,7 @@ fn resolve_inner(
     launch: &AgentLaunch,
     fork_command: Option<&str>,
     branch: Option<String>,
+    assigned: Option<&str>,
 ) -> Result<LaunchSpec> {
     // NOTE: `cfg` already carries the per-request agent/tool/pipeline registry:
     // `service.rs` re-loads the recorded config source, narrowly overlays those
@@ -399,10 +403,11 @@ fn resolve_inner(
     };
 
     // A fresh launch whose native session id the daemon assigned
-    // ([`assign_native_session_id`]) carries the harness's flag for it.
-    let cmd = match launch
-        .native_session_id
-        .as_deref()
+    // ([`assign_native_session_id`]) carries the harness's flag for it. The
+    // caller's own `launch.native_session_id` is untrusted (it may be kept on
+    // the launch for the fork recipe) and must never become the harness's
+    // session identity.
+    let cmd = match assigned
         .filter(|id| fresh && thegn_core::harness::session_id_ok(id))
         .and_then(|id| harness_for_agent_stage(cfg, agent, stage)?.assign_session_args(id))
     {
@@ -1011,7 +1016,7 @@ mod tests {
             fork: false,
             native_session_id: None,
         };
-        let err = resolve(&c, &db, &OpenSpec::default(), &launch, None)
+        let err = resolve(&c, &db, &OpenSpec::default(), &launch, None, None)
             .expect_err("tool names are not native agents");
         assert!(err.to_string().contains("unknown configured agent"));
         launch.agent = "claude".into();
@@ -1412,7 +1417,7 @@ mod tests {
             native_session_id: None,
         };
         let db = Db::open_memory().expect("in-memory db");
-        let err = resolve(&cfg(), &db, &spec, &launch, None).expect_err("should refuse");
+        let err = resolve(&cfg(), &db, &spec, &launch, None, None).expect_err("should refuse");
         assert!(err.to_string().contains("worktree"), "got {err}");
     }
 
@@ -1774,7 +1779,7 @@ mod tests {
             fork: false,
             native_session_id: None,
         };
-        let err = resolve(&config, &db, &spec, &headless, None).expect_err("must refuse");
+        let err = resolve(&config, &db, &spec, &headless, None, None).expect_err("must refuse");
         assert!(err.to_string().contains("local parity"), "got {err}");
 
         let interactive = AgentLaunch {
@@ -1783,7 +1788,7 @@ mod tests {
             ..headless
         };
         config.sandbox.enabled = false;
-        let interactive_error = match resolve(&config, &db, &spec, &interactive, None) {
+        let interactive_error = match resolve(&config, &db, &spec, &interactive, None, None) {
             Ok(_) => None,
             Err(error) => Some(error.to_string()),
         };
@@ -1825,7 +1830,7 @@ mod tests {
             stage: Some("review".into()),
             ..launch("worker", "rendered prompt")
         };
-        let error = resolve(&current, &db, &spec, &launch, None).expect_err("drift refuses");
+        let error = resolve(&current, &db, &spec, &launch, None, None).expect_err("drift refuses");
         assert!(
             error
                 .to_string()
@@ -1860,7 +1865,8 @@ mod tests {
                 "rendered prompt",
             )
         };
-        let error = resolve(&config, &db, &spec, &launch, None).expect_err("unknown agent refuses");
+        let error =
+            resolve(&config, &db, &spec, &launch, None, None).expect_err("unknown agent refuses");
         assert_eq!(
             error.to_string(),
             "unknown configured agent `pipeline-smoke-agent-that-is-not-configured` (if it was \
@@ -1895,7 +1901,7 @@ mod tests {
             stage: Some("review".into()),
             ..launch("worker", "rendered prompt")
         };
-        if let Err(error) = resolve(&config, &db, &spec, &launch, None) {
+        if let Err(error) = resolve(&config, &db, &spec, &launch, None, None) {
             assert!(
                 !error
                     .to_string()
@@ -1933,7 +1939,8 @@ mod tests {
             stage: Some("review".into()),
             ..launch("worker", "rendered prompt")
         };
-        let error = resolve(&config, &db, &spec, &launch, None).expect_err("digest is required");
+        let error =
+            resolve(&config, &db, &spec, &launch, None, None).expect_err("digest is required");
         assert!(
             error.to_string().contains("no stage configuration digest"),
             "got {error}"
@@ -1964,7 +1971,7 @@ mod tests {
             worktree: Some(worktree.path().to_string_lossy().into_owned()),
             ..OpenSpec::default()
         };
-        if let Err(error) = resolve(&config, &db, &spec, &launch, None) {
+        if let Err(error) = resolve(&config, &db, &spec, &launch, None, None) {
             assert!(
                 !error.to_string().contains("no stage configuration digest")
                     && !error
@@ -2019,7 +2026,7 @@ mod tests {
             native_session_id: None,
         };
 
-        let error = match resolve(&config, &db, &spec, &launch, None) {
+        let error = match resolve(&config, &db, &spec, &launch, None, None) {
             Ok(_) => panic!("oversized launch command must be refused"),
             Err(error) => error,
         };
@@ -2119,7 +2126,8 @@ mod tests {
             native_session_id: None,
         };
 
-        let resolved = resolve(&config, &db, &spec, &launch, None).expect("small prompt resolves");
+        let resolved =
+            resolve(&config, &db, &spec, &launch, None, None).expect("small prompt resolves");
         assert!(
             resolved
                 .env
@@ -2133,6 +2141,83 @@ mod tests {
                 .as_deref(),
             Some("claude"),
             "the small prompt still binds the selected agent"
+        );
+    }
+
+    /// Regression: a caller-supplied `native_session_id` on a launch the
+    /// daemon did not vouch for (interactive, or no entropy) was appended as
+    /// `--session-id <caller value>`, so claude was handed an id thegn never
+    /// minted (and refuses to start on a non-UUID one). Only the assigned id
+    /// may become the harness's session identity.
+    #[test]
+    fn only_the_assigned_native_id_reaches_the_harness() {
+        let worktree = tempfile::tempdir().expect("isolated worktree");
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().expect("in-memory db");
+        let worktree_path = worktree.path().to_string_lossy().into_owned();
+        db.put_workspace(&worktree_path, "test", "dir")
+            .expect("register workspace");
+        db.put_worktree(
+            "test/main",
+            &worktree_path,
+            &worktree_path,
+            "main",
+            None,
+            None,
+        )
+        .expect("register worktree");
+        let config = Config {
+            sandbox: thegn_core::config::SandboxConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..cfg()
+        };
+        let spec = OpenSpec {
+            cwd: Some(worktree_path.clone()),
+            worktree: Some(worktree_path.clone()),
+            ..OpenSpec::default()
+        };
+        let joined = |resolved: &LaunchSpec| resolved.argv.join(" ");
+
+        // Interactive: nothing is vouched, the caller's value stays on the
+        // launch (fork recipe) but must not reach the command.
+        let mut interactive = launch("claude", "");
+        let assigned = assign_native_session_id(&config, &mut interactive, || Some([7; 16]));
+        assert_eq!(assigned, None);
+        assert_eq!(
+            interactive.native_session_id.as_deref(),
+            Some("caller-supplied")
+        );
+        let resolved = resolve(&config, &db, &spec, &interactive, None, assigned.as_deref())
+            .expect("interactive resolves");
+        assert!(
+            !joined(&resolved).contains("--session-id"),
+            "{:?}",
+            resolved.argv
+        );
+
+        // Headless without entropy: still nothing vouched, still no flag.
+        let mut headless = launch("claude", "do it");
+        let assigned = assign_native_session_id(&config, &mut headless, || None);
+        let resolved = resolve(&config, &db, &spec, &headless, None, assigned.as_deref())
+            .expect("headless resolves");
+        assert!(
+            !joined(&resolved).contains("caller-supplied"),
+            "{:?}",
+            resolved.argv
+        );
+
+        // Headless with entropy: the minted id is the session identity.
+        let mut headless = launch("claude", "do it");
+        let assigned =
+            assign_native_session_id(&config, &mut headless, || Some([7; 16])).expect("minted");
+        let resolved = resolve(&config, &db, &spec, &headless, None, Some(&assigned))
+            .expect("headless resolves");
+        assert!(
+            joined(&resolved).contains(&format!("--session-id {assigned}")),
+            "{:?}",
+            resolved.argv
         );
     }
 
@@ -2235,7 +2320,7 @@ mod tests {
         let prompt = "SECRET-PROMPT-THE-1986".to_string();
         let (db, config, spec, launch) = prompt_file_fixture(worktree.path(), prompt.clone());
 
-        let result = resolve(&config, &db, &spec, &launch, None);
+        let result = resolve(&config, &db, &spec, &launch, None, None);
         if crate::agent_run::headless_unsupported().is_some() {
             let message = format!("{:#}", result.expect_err("no prompt file off unix"));
             assert!(message.contains("{prompt_file}"), "got {message}");
@@ -2279,7 +2364,7 @@ mod tests {
         let prompt = "x".repeat(2 * 1024 * 1024);
         let (db, config, spec, launch) = prompt_file_fixture(worktree.path(), prompt);
 
-        let message = match resolve(&config, &db, &spec, &launch, None) {
+        let message = match resolve(&config, &db, &spec, &launch, None, None) {
             Ok(_) => panic!("a 2 MiB payload must be refused"),
             Err(error) => format!("{error:#}"),
         };
