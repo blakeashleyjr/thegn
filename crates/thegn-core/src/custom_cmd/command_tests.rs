@@ -340,3 +340,39 @@ fn changed_commands_are_rejected_before_write_and_unrelated_repairs_remain_possi
     assert_eq!(cfg.sandbox.network, crate::config::Network::None);
     assert!(compile(&cfg.git_commands[0], &context("secret")).is_err());
 }
+
+#[test]
+fn carriage_return_and_form_feed_do_not_separate_shell_words() {
+    // `sh` keeps CR and FF inside a word, so these would glue the quoted
+    // value onto the command name or the previous argument.
+    for script in [
+        "printf\r{{.SelectedFile}}",
+        "printf\x0c{{.SelectedFile}}",
+        "printf '%s' x\r{{.SelectedFile}}",
+        "printf '%s' {{.SelectedFile}}\rx",
+    ] {
+        assert!(
+            compile(&config(script), &context("value")).is_err(),
+            "{script:?}"
+        );
+    }
+    let ok = compile(&config("printf '%s'\t{{.SelectedFile}}"), &context("v")).unwrap();
+    assert_eq!(ok.shell_script(), "printf '%s'\tv");
+}
+
+#[test]
+fn write_admission_checks_only_added_or_edited_definitions() {
+    let a = "[[git_commands]]\nkey='a'\ncommand='echo {{.SelectedFile}}'\n";
+    let b = "[[git_commands]]\nkey='b'\ncommand='echo {{.SelectedBranch.Name}}'\n";
+    let safe = "[[git_commands]]\nkey='s'\nargv=['printf', '%s', '{{.SelectedFile}}']\n";
+    // Deleting one unmigrated legacy command keeps the other unchanged.
+    assert!(validate_write(&format!("{a}{b}"), a).is_ok());
+    // Adding a valid command beside an unchanged legacy one.
+    assert!(validate_write(a, &format!("{a}{safe}")).is_ok());
+    // A new or edited invalid definition is still refused, by its index.
+    let error = validate_write(a, &format!("{a}{b}")).unwrap_err();
+    assert!(error.starts_with("git_commands[1]:"), "{error}");
+    assert!(!error.contains("git_commands[0]"), "{error}");
+    let edited = "[[git_commands]]\nkey='a'\ncommand='echo x {{.SelectedFile}}'\n";
+    assert!(validate_write(a, edited).is_err());
+}
