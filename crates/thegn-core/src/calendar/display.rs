@@ -46,39 +46,49 @@ pub struct DisplayText(String);
 impl DisplayText {
     pub fn new(raw: &str, field: Field) -> Self {
         let (scalar_limit, cell_limit) = field.budget();
-        let mut out = String::new();
+        let mut candidate = String::new();
         let mut scalars = 0;
         let mut space = false;
         for c in raw.chars().take(4096) {
             if separator(c) {
-                space = !out.is_empty();
+                space = !candidate.is_empty();
                 continue;
             }
             // A leading combining character must not attach to an adjacent
             // field's last terminal cell. Keep marks after our own base text.
-            if out.is_empty() && UnicodeWidthChar::width(c).unwrap_or(0) == 0 {
+            if candidate.is_empty() && UnicodeWidthChar::width(c).unwrap_or(0) == 0 {
                 continue;
             }
             let padding = usize::from(space);
             if scalars + padding + 1 > scalar_limit {
                 break;
             }
-            let restore = out.len();
             if space {
-                out.push(' ');
+                candidate.push(' ');
             }
-            out.push(c);
-            // Measure the string, not the sum of its chars: a sequence such as
-            // `❤` + VS16 is wider than its parts, and `cells()` (like the
-            // host) measures the whole string.
-            if UnicodeWidthStr::width(out.as_str()) > cell_limit {
-                out.truncate(restore);
-                break;
-            }
+            candidate.push(c);
             scalars += padding + 1;
             space = false;
         }
-        Self(out)
+        // Measure the completed scalar-bounded candidate first. Appending a
+        // variation selector can change the width of the preceding character,
+        // so truncating at the first over-budget prefix can discard a sequence
+        // that fits as a whole. The common fitting path takes one linear scan.
+        if UnicodeWidthStr::width(candidate.as_str()) <= cell_limit {
+            return Self(candidate);
+        }
+
+        // Only over-budget candidates need a prefix search. Keep the longest
+        // scalar prefix that fits, measuring whole strings so completed
+        // Unicode sequences use the same width model as the host.
+        let mut last_fitting_end = 0;
+        for (end, _) in candidate.char_indices().skip(1) {
+            if UnicodeWidthStr::width(&candidate[..end]) <= cell_limit {
+                last_fitting_end = end;
+            }
+        }
+        candidate.truncate(last_fitting_end);
+        Self(candidate)
     }
 
     pub fn as_str(&self) -> &str {
@@ -117,6 +127,14 @@ mod tests {
             DisplayText::new("\u{301}\u{200d}safe", Field::Title).as_str(),
             "safe"
         );
+    }
+
+    #[test]
+    fn completed_variation_selector_sequence_is_measured_before_truncation() {
+        let raw = format!("{}a❤\u{fe0f}⌚\u{fe0e}", "界".repeat(126));
+        let text = DisplayText::new(&raw, Field::Title);
+        assert_eq!(text.as_str(), raw);
+        assert_eq!(text.cells(), 256);
     }
 
     #[test]
