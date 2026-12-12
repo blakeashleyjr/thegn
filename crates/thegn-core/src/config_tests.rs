@@ -3894,43 +3894,74 @@ fn clamp_to_channel_drops_k8s_and_provider_envs_in_stable() {
 }
 
 #[test]
-fn cloud_workers_keep_agent_only_envs_on_stable_and_dev() {
+fn cloud_workers_clamp_agent_only_envs_on_stable_and_keep_them_on_dev() {
     use crate::channel::Channel;
     use crate::config::{EnvConfig, PlacementMode};
 
     let mut stable = Config {
-        env: BTreeMap::from([(
-            "cloud-dev".into(),
-            EnvConfig {
-                placement: PlacementMode::AgentOnly,
-                provider: EnvProviderConfig {
-                    provider: "claude-cloud".into(),
+        env: BTreeMap::from([
+            (
+                "cloud-dev".into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        provider: "claude-cloud".into(),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
-                ..Default::default()
-            },
-        )]),
+            ),
+            (
+                "other-worker".into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        provider: "claude-managed".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+        ]),
         ..Default::default()
     };
-    assert!(stable.clamp_to_channel(Channel::Stable).is_empty());
-    assert!(stable.env.contains_key("cloud-dev"));
+    assert_eq!(
+        stable.clamp_to_channel(Channel::Stable),
+        [crate::channel::Feature::CloudWorkers]
+    );
+    assert!(!stable.env.contains_key("cloud-dev"));
+    assert!(!stable.env.contains_key("other-worker"));
 
     let mut dev = Config {
-        env: BTreeMap::from([(
-            "cloud-dev".into(),
-            EnvConfig {
-                placement: PlacementMode::AgentOnly,
-                provider: EnvProviderConfig {
-                    provider: "claude-cloud".into(),
+        env: BTreeMap::from([
+            (
+                "cloud-dev".into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        provider: "claude-cloud".into(),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
-                ..Default::default()
-            },
-        )]),
+            ),
+            (
+                "other-worker".into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        provider: "claude-managed".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+        ]),
         ..Default::default()
     };
     assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
     assert!(dev.env.contains_key("cloud-dev"));
+    assert!(dev.env.contains_key("other-worker"));
 }
 
 #[test]

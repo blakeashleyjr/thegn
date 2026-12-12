@@ -28,8 +28,9 @@ channel, including `thegn fleet list`, `cost` and `inspect` for them and the
 Remote worktrees below), as are Kubernetes placement, `[host.*]` and
 `[placement]` (see [[release-channels]]); other managed sandbox providers are
 offered by the wizard and `thegn fleet` on the dev channel only. Claude Cloud
-worker environments are configured as `placement = "agent-only"` and do not
-appear in the environment fleet. On stable, `thegn fleet` shows Sprites and
+worker environments are configured as `placement = "agent-only"`, remain
+experimental pending live release proof, and do not appear in the environment
+fleet. On stable, `thegn fleet` shows Sprites and
 Vercel environments only (an ssh env is not a provider env and is not listed),
 and the wizard offers only `local`,
 `ssh`, `sprites` and `vercel`. Where this page

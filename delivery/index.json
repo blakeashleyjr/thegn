@@ -175,9 +175,13 @@
         {
           "issue": "THE-2874",
           "project": "Thegn hosted execution — pools and recovery"
+        },
+        {
+          "issue": "THE-2868",
+          "project": "Thegn hosted execution — pools and recovery"
         }
       ],
-      "summary": "Substrate-free agent-only worker model, routing limits, and transport refusal contract."
+      "summary": "Core worker contract and transport refusal are present; Claude Cloud adapter, live proof, and stable graduation remain pending."
     },
     {
       "change": "add-command-authority",

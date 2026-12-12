@@ -18,9 +18,10 @@ run them on the host.
   every shell, PTY, SSH, and port operation.
 - Add worker routing and spend/headroom limits under `[workers]`; metered
   routing is disabled by default.
-- Gate cloud workers behind `Feature::CloudWorkers`, experimental until a
-  provider graduates. Stable builds hide agent-only kinds using the standard
-  channel message.
+- Keep cloud workers behind the experimental `Feature::CloudWorkers` gate
+  until the Claude Cloud adapter is integrated and two live runs on different
+  days pass on the owner's account. Stable builds hide agent-only kinds using
+  the standard channel message until that proof is recorded.
 - Specify provider routing, worker lifecycle, diagnostics, and capability
   behavior. Provider integrations and provider kind additions remain separate
   issues.

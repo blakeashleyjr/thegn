@@ -8,8 +8,9 @@
 - [x] 3. Add `[workers]` defaults and semantic validation, example, help, and
   reload classification. Dedicated Home Manager options are intentionally
   omitted; its explicit option subset does not expose this table.
-- [x] 4. Clamp agent-only envs on stable and keep them on dev. Provider-kind
-  registration remains in THE-2849 and THE-2852.
+- [x] 4. Keep agent-only envs behind the experimental cloud-worker gate on
+  stable and available on dev. Provider-kind registration and live graduation
+  proof remain pending in THE-2868 until the adapter is integrated.
 - [x] 5. Specify provider capabilities, async contract, transitions, routing,
   results, and safe diagnostics. THE-2873 itself was inaccessible, so the
   contract details use the supplied review requirements and remain unverified
