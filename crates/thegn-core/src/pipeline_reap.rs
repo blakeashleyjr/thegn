@@ -150,7 +150,7 @@ pub fn spawning_is_stale(changed_at_ms: i64, now_ms: i64, stale_ms: i64) -> bool
 /// Order matters: a terminal row is never reaped, a live or unknown worker is
 /// never touched, and only a positively exited worker reaches artifact
 /// classification. `artifact_exists`
-/// without `artifact_tracked` counts as *no handoff* — an uncommitted file is
+/// without `artifact_tracked` (on an observed worktree) counts as *no handoff* — an uncommitted file is
 /// exactly the state a worker leaves behind when it dies mid-stage, and it is
 /// also what a worker leaves when its sandbox forbade the commit (THE-91), so
 /// it must never read as success.
@@ -217,6 +217,12 @@ pub fn classify(row: &AgentDispatch, facts: &ReapFacts) -> ReapVerdict {
             why: "worker is gone and its artifact IS committed, but its report is missing or \
                   claims PASS without a successful gate citation — read the artifact and close \
                   it yourself; auto-closing would mean forcing the gate or inventing evidence",
+        },
+        // `artifact_tracked` is a git observation. With the worktree probe
+        // failed or the snapshot moved, "not tracked" is unknown, not proof of
+        // an uncommitted handoff; the caller applies MarkFailed unattended.
+        (false, _, _) if facts.artifact_exists && facts.worktree_unknown => ReapVerdict::Unknown {
+            why: "worker is gone and its artifact exists, but its worktree status could not be observed (git status failed or changed mid-read), so whether it is committed is unknown; retry the reap, or reconcile this row by hand",
         },
         (false, _, _) if facts.artifact_exists => ReapVerdict::MarkFailed {
             why: "worker is gone and its artifact exists but is NOT committed and clean in \
@@ -446,6 +452,40 @@ mod tests {
         assert!(matches!(
             classify(&row(1, S::Running), &facts),
             ReapVerdict::MarkFailed { why } if why.contains("never written")
+        ));
+    }
+
+    #[test]
+    fn unknown_worktree_status_never_marks_an_existing_artifact_failed() {
+        // `artifact_tracked` comes from git reads. When the clean-worktree
+        // probe failed or the snapshot moved (a human committing the artifact
+        // while the reaper ran), "not tracked" is unobserved, not evidence.
+        // The reaper applies MarkFailed directly, so it must stay unknown.
+        let facts = ReapFacts {
+            worker: WorkerLiveness::Exited,
+            artifact_exists: true,
+            artifact_tracked: false,
+            report_present: true,
+            report_verdict: crate::pipeline_report::Verdict::Pass,
+            report_gate_valid: true,
+            worktree_unknown: true,
+            trusted_gate_ok: false,
+            artifact_ok: true,
+        };
+        let verdict = classify(&row(1, S::Running), &facts);
+        assert!(
+            matches!(&verdict, ReapVerdict::Unknown { why } if why.contains("retry the reap")),
+            "{verdict:?}"
+        );
+        assert!(!verdict.is_actionable());
+        // With an observed worktree the same facts are still a failure.
+        let observed = ReapFacts {
+            worktree_unknown: false,
+            ..facts
+        };
+        assert!(matches!(
+            classify(&row(1, S::Running), &observed),
+            ReapVerdict::MarkFailed { why } if why.contains("THE-91")
         ));
     }
 
