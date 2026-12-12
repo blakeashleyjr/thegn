@@ -165,6 +165,27 @@ type, and `config set` MUST retain its atomic rollback behavior.
 - **THEN** the error names `sandbox.enabled` and the config file path, and the
   invalid value is not written
 
+### Requirement: In-app config edits preserve inline table content
+
+The in-app config writer SHALL edit inline tables in place when applying
+dotted updates, preserving untouched sibling settings and comments. Removing a
+dotted key SHALL leave valid TOML, including when it removes the final dotted
+entry from an inline table with a trailing comma. This removal is provided by
+the in-app writer; `thegn config` has no `unset` action.
+
+#### Scenario: Dotted update preserves inline siblings and comments
+
+- **WHEN** the writer updates `env.dev.placement` in
+  `env = { dev = { placement = "provider", provider = "fly" }, selected = "other" } # keep local for offline work`
+- **THEN** the new placement is written while `provider`, `selected`, and the
+  trailing comment remain
+
+#### Scenario: Removing the final dotted inline key leaves valid TOML
+
+- **WHEN** the in-app writer removes `sandbox.vpn.provider` from
+  `sandbox = { vpn.provider = "tailscale", }`
+- **THEN** the setting is removed and the resulting file parses as valid TOML
+
 ### Requirement: One configuration format per trust tier
 
 The trusted layers (main file, profile overlay) SHALL be TOML only. The
