@@ -904,32 +904,21 @@ pub async fn main(
     crate::db_maintain::install_notice(refresh_tx.clone(), waker.clone());
     crate::mem_watch::install_notice(refresh_tx.clone(), waker.clone());
     crate::mise_provider::install_refresh(refresh_tx.clone(), waker.clone());
-    // Defensive self-heal: strip any stray `core.worktree` that leaked into a
-    // main checkout's shared `.git/config` (which silently retargets every git
-    // read — diff panel included — at another worktree) and fast-forward a main
-    // checkout left stale by a ref move, over the launch dir, each worktree
-    // group's path and the shared `.git`'s canonical checkout. OFF-LOOP
-    // (THE-78): this used to run synchronously here — blocking I/O before the
-    // first frame — and now runs on its own Background thread behind
-    // `heal_gate`, which the first git-reading consumer (the initial model
-    // hydration below) awaits bounded; a healed checkout pulses a Model
-    // refresh.
+    // Defer defensive self-heal until after the first successful frame. The
+    // initial model may therefore read the checkout before healing; the
+    // background worker sends a Model refresh if it changes anything.
     let heal_gate = crate::startup_heal::HealGate::new();
-    crate::startup_heal::spawn(
-        cwd.clone(),
-        session
-            .worktrees
-            .iter()
-            .map(|g| std::path::PathBuf::from(&g.path))
-            .collect(),
-        start,
-        waker.clone(),
-        refresh_tx.clone(),
-        std::sync::Arc::clone(&heal_gate),
-        Some(std::path::PathBuf::from(thegn_core::util::expand_tilde(
-            &cfg.workspaces_dir,
-        ))),
-    );
+    let startup_heal_groups = session
+        .worktrees
+        .iter()
+        .map(|g| std::path::PathBuf::from(&g.path))
+        .collect();
+    let startup_heal_workspaces_dir = Some(std::path::PathBuf::from(
+        thegn_core::util::expand_tilde(&cfg.workspaces_dir),
+    ));
+    // The hydration worker still accepts the gate, but it must not wait for a
+    // heal that intentionally starts after the first frame.
+    heal_gate.complete();
     tracing::info!(
         target: "thegn::startup",
         since_start_ms = start.elapsed().as_millis() as u64,
@@ -1474,6 +1463,10 @@ pub async fn main(
         waker,
         theme_store,
         theme_users,
+        cwd,
+        startup_heal_groups,
+        startup_heal_workspaces_dir,
+        heal_gate,
         start,
         shutdown,
         event_bus,
@@ -7394,6 +7387,10 @@ async fn event_loop<T: Terminal>(
     waker: TerminalWaker,
     mut theme_store: crate::theme_store::ThemeStore,
     mut theme_users: Vec<thegn_core::theme_user::UserTheme>,
+    cwd: std::path::PathBuf,
+    startup_heal_groups: Vec<std::path::PathBuf>,
+    startup_heal_workspaces_dir: Option<std::path::PathBuf>,
+    heal_gate: std::sync::Arc<crate::startup_heal::HealGate>,
     start: std::time::Instant,
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     event_bus: thegn_core::event_bus::EventBus,
@@ -10161,6 +10158,15 @@ async fn event_loop<T: Terminal>(
             if std::env::var_os("THEGN_BENCH_FIRST_FRAME_EXIT").is_some() {
                 bench_first_frame_exit();
             }
+            crate::startup_heal::spawn(
+                cwd.clone(),
+                startup_heal_groups.clone(),
+                start,
+                waker.clone(),
+                refresh_tx.clone(),
+                std::sync::Arc::clone(&heal_gate),
+                startup_heal_workspaces_dir.clone(),
+            );
             // Deferred startup work is armed only after the writer confirms a
             // successful composed-frame write, not when bytes enter its queue.
             crate::db_maintain::arm_after_first_frame();
@@ -32814,6 +32820,7 @@ mod startup_deferred_work_tests {
         let gated = &source[open..=close];
 
         for work in [
+            "crate::startup_heal::spawn(",
             "crate::db_maintain::arm_after_first_frame()",
             "tokio::task::spawn_blocking(thegn_core::diff_highlight::warm)",
             "crate::plugins::spawn_plugins_host(",
@@ -32824,6 +32831,19 @@ mod startup_deferred_work_tests {
                 "startup work escaped successful write gate: {work}"
             );
         }
+    }
+
+    #[test]
+    fn startup_heal_gate_is_opened_before_first_hydration() {
+        let source = include_str!("run.rs");
+        let complete = source
+            .find("heal_gate.complete();")
+            .expect("startup heal gate completion");
+        let hydration = source[complete..]
+            .find("spawn_model_hydration(")
+            .map(|offset| complete + offset)
+            .expect("initial model hydration");
+        assert!(complete < hydration);
     }
 }
 

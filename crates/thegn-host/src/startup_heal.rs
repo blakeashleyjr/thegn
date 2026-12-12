@@ -10,25 +10,22 @@
 //! at 14-22 ms on the daily path with a pathological tail (a resync walk over a
 //! large checkout) that could hold the first frame for seconds.
 //!
-//! Now the same sequence runs on its own Background thread (mirrors `crash-scan`)
-//! and signals completion through [`HealGate`]. The first git-reading consumer —
-//! the initial model hydration — awaits the gate **bounded**
-//! ([`BARRIER_TIMEOUT_MS`]): on the daily path the wait returns instantly (the
-//! heal is spawned before hydration is), past the timeout the consumer proceeds
-//! anyway and the heal's own Model-refresh fixup corrects the pass when it
-//! lands. That fixup (send `RefreshKind::Model` + pulse the waker — the
-//! `git_watch::spawn_main_checkout_heal` pattern) also repaints when the heal
-//! repairs something the first frame already rendered.
+//! The sequence starts only after the first successful terminal frame, on its
+//! own Background thread (mirrors `crash-scan`). Its Model-refresh fixup (send
+//! `RefreshKind::Model` + pulse the waker, following
+//! `git_watch::spawn_main_checkout_heal`) repaints when the heal repairs
+//! something the first frame already rendered.
 //!
-//! Spawn failure is fail-safe in the same direction as the cpu-cap wrap: the
-//! gate stays uncompleted, waiters fall out at the timeout, launch proceeds.
+//! Spawn failure is fail-safe: launch already has its first frame and proceeds
+//! without waiting for the optional repair.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use termwiz::terminal::TerminalWaker;
 
-/// Bound on how long the first git-reading consumer waits for the heal.
+/// Bound on the startup hydration gate wait. Startup opens the gate before
+/// hydration because the heal itself is deferred until after the first frame.
 pub(crate) const BARRIER_TIMEOUT_MS: u64 = 250;
 
 /// Completion signal for the startup heal: a flag + `Condvar`.
@@ -63,7 +60,7 @@ impl HealGate {
         true
     }
 
-    fn complete(&self) {
+    pub(crate) fn complete(&self) {
         *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
         self.cv.notify_all();
     }

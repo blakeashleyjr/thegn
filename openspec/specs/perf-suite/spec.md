@@ -10,6 +10,18 @@ as pure unit tests that CI does run.
 
 ## Requirements
 
+### Requirement: Startup Git healing does not delay the first frame
+
+The interactive host SHALL start its startup Git heal only after the first
+terminal frame has been written successfully. The heal SHALL request a model
+refresh if it changes repository state after that frame.
+
+#### Scenario: Startup checkout needs healing
+
+- **WHEN** the launch checkout needs the defensive Git heal
+- **THEN** the first terminal frame is written before the heal starts
+- **AND** the repaired model is refreshed after the heal completes
+
 ### Requirement: Daemon idle resources are bounded and recovered after sessions
 
 The default Linux daemon SHALL document its idle process thread bound, including

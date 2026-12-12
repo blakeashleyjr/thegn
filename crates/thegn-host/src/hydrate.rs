@@ -4709,10 +4709,9 @@ fn classify_db_open_error(error: &anyhow::Error) -> StateDbAvailability {
 /// `gen` tags the result so the event loop can drop models that were spawned
 /// before a workspace/worktree switch but land after it (spawn_blocking tasks
 /// complete out of order; a stale model would resurrect the old sidebar).
-/// `heal_gate` is `Some` only for the STARTUP hydration — the first
-/// git-reading consumer — which waits (bounded) for the off-loop startup git
-/// heal to complete before its first git read (THE-78); runtime refreshes
-/// pass `None` (the gate has long since resolved by then).
+/// `heal_gate` is `Some` only for STARTUP hydration. Startup opens it before
+/// this worker runs because the startup git heal is deferred until after the
+/// first successful frame; runtime refreshes pass `None`.
 pub(crate) fn spawn_model_hydration(
     tx: tokio_mpsc::UnboundedSender<(u64, FrameModel)>,
     generation: u64,
