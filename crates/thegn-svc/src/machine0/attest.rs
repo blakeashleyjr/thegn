@@ -114,17 +114,14 @@ pub fn remove_in(root: &Path, vm_name: &str) -> std::io::Result<()> {
     let name = crate::vps::registry::checked_name(vm_name).map_err(|error| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
     })?;
-    // Nothing to remove when the attest directory was never created; do not
-    // create it just to unlink from it.
-    match std::fs::symlink_metadata(dir_in(root)) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    }
-    // Walk `machine0/attest` the same pinned, no-follow way `store_in` does,
-    // so a symlinked component cannot redirect the unlink into another
-    // directory (a path-based `remove_file` follows directory symlinks).
-    let dir = thegn_core::fsperm::ensure_private_dir_beneath(root, Path::new("machine0/attest"))?;
+    // Cleanup must not create directories or change their permissions. Walk
+    // only existing components without following links, and keep the unlink
+    // relative to the checked directory.
+    let Some(dir) =
+        thegn_core::fsperm::open_existing_dir_beneath(root, Path::new("machine0/attest"))?
+    else {
+        return Ok(());
+    };
     dir.remove_file(&format!("{name}.json"))?;
     Ok(())
 }
@@ -316,6 +313,25 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         remove_in(root.path(), "dev").unwrap();
         assert!(std::fs::symlink_metadata(root.path().join("machine0")).is_err());
+    }
+
+    #[test]
+    fn remove_does_not_change_existing_attest_directory_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let machine0 = root.path().join("machine0");
+        let dir = machine0.join("attest");
+        std::fs::create_dir(&machine0).unwrap();
+        thegn_core::fsperm::restrict_dir_to_owner(&machine0).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        match thegn_core::fsperm::set_mode_for_test(&dir, 0o755) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => return,
+            Err(error) => panic!("fixture mode: {error}"),
+        }
+
+        remove_in(root.path(), "dev").unwrap();
+
+        assert_eq!(thegn_core::fsperm::mode_bits(&dir).unwrap(), Some(0o755));
     }
 
     #[test]

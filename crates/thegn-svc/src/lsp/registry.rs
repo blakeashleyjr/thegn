@@ -160,16 +160,7 @@ impl Registry {
     /// entry wins on collision, so a bad (colliding) config degrades rather than
     /// failing. Pure.
     pub fn resolve_key(&self, path: &str) -> Option<String> {
-        // The extension is the text after the last `.` of the final path
-        // component; a name with no `.` (or only a leading one, a dotfile)
-        // has none. Splitting the whole path on `.` would treat a bare `go`
-        // or `py` file, or `pkg.d/rs`, as having that extension.
-        let file_name = path.rsplit(['/', '\\']).next()?;
-        let (stem, ext) = file_name.rsplit_once('.')?;
-        if stem.is_empty() {
-            return None;
-        }
-        let ext = normalize_ext(ext);
+        let ext = normalize_ext(Path::new(path).extension()?.to_str()?);
         if ext.is_empty() {
             return None;
         }
@@ -286,6 +277,9 @@ mod tests {
         assert_eq!(reg.resolve_key("tools.v2/ts"), None);
         // A dotfile has no extension either.
         assert_eq!(reg.resolve_key("src/.rs"), None);
+        // Backslash is a filename character on Unix, not a path separator.
+        #[cfg(unix)]
+        assert_eq!(reg.resolve_key(r"src/prefix\.rs").as_deref(), Some("rust"));
         // Trailing dot: empty extension.
         assert_eq!(reg.resolve_key("main."), None);
         // Real extensions still resolve, including under dotted directories.
