@@ -30,7 +30,8 @@ pub(crate) fn decode_metadata(
 ) -> MediaState {
     let player = crate::helper::clip_field(player);
     let kind = match playback_type {
-        Some(3) => MediaKind::Video,
+        // MediaPlaybackType: Unknown=0, Music=1, Video=2, Image=3.
+        Some(2) => MediaKind::Video,
         Some(1) => MediaKind::Audio,
         _ => MediaKind::from_hints(&player, None, None),
     };
@@ -174,8 +175,10 @@ pub(crate) fn timeline(
     end_ticks: Option<i64>,
 ) -> (Option<Duration>, Option<Duration>) {
     let length = end_ticks.and_then(duration_from_ticks);
+    // Position zero is the valid start of a track, unlike a zero length.
     let position = position_ticks
-        .and_then(duration_from_ticks)
+        .filter(|ticks| *ticks >= 0)
+        .map(|ticks| Duration::from_nanos((ticks as u64).saturating_mul(100)))
         .filter(|position| length.is_none_or(|length| *position <= length));
     (position, length)
 }
@@ -743,6 +746,38 @@ mod tests {
             (None, Some(Duration::from_nanos(1_000)))
         );
         assert_eq!(timeline(None, None), (None, None));
+    }
+
+    #[test]
+    fn timeline_keeps_a_zero_position_at_track_start() {
+        assert_eq!(
+            timeline(Some(0), Some(10)),
+            (Some(Duration::ZERO), Some(Duration::from_nanos(1_000)))
+        );
+        assert_eq!(timeline(Some(0), None), (Some(Duration::ZERO), None));
+    }
+
+    #[test]
+    fn playback_type_uses_winrt_media_playback_type_values() {
+        let kind = |playback_type| {
+            decode_metadata(
+                "player",
+                "t",
+                "a",
+                "b",
+                PlaybackState::Playing,
+                None,
+                None,
+                None,
+                None,
+                SessionCaps::default(),
+                playback_type,
+            )
+            .kind
+        };
+        assert_eq!(kind(Some(2)), MediaKind::Video);
+        assert_eq!(kind(Some(1)), MediaKind::Audio);
+        assert_ne!(kind(Some(3)), MediaKind::Video); // Image
     }
 
     #[test]
