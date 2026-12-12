@@ -180,13 +180,19 @@ impl ModelProxyStore for Db {
         // silently clearing a kill-switch set between the two statements. The
         // lapse test mirrors `budget_alert::window_lapsed`: a positive window
         // whose half-open span `[anchor, anchor + len)` no longer holds `now`.
-        let row = self.conn().query_row(
+        let row = self.conn().query_one(
             r#"INSERT INTO model_proxy_budget_state
                (scope, window_start_ms, spent_tokens, spent_cost, killed)
                VALUES (?1, ?2, ?3, ?4, 0)
                ON CONFLICT(scope) DO UPDATE SET
                  spent_tokens = CASE WHEN ?5 > 0 AND excluded.window_start_ms - window_start_ms >= ?5
                                      THEN excluded.spent_tokens
+                                     WHEN excluded.spent_tokens > 0
+                                          AND spent_tokens > 9223372036854775807 - excluded.spent_tokens
+                                     THEN 9223372036854775807
+                                     WHEN excluded.spent_tokens < 0
+                                          AND spent_tokens < (-9223372036854775807 - 1) - excluded.spent_tokens
+                                     THEN (-9223372036854775807 - 1)
                                      ELSE spent_tokens + excluded.spent_tokens END,
                  spent_cost   = CASE WHEN ?5 > 0 AND excluded.window_start_ms - window_start_ms >= ?5
                                      THEN excluded.spent_cost
@@ -368,6 +374,59 @@ mod tests {
         );
         assert_eq!(stored.window_start_ms, 1000);
         assert_eq!(returned, stored, "the returned row is the stored row");
+    }
+
+    #[test]
+    fn token_spend_saturates_at_sqlite_integer_limit_and_keeps_kill_switch_readable() {
+        let db = Db::open_memory().unwrap();
+        db.add_model_proxy_spend("global", i64::MAX, 0.0, 1000, 0)
+            .unwrap();
+        db.set_model_proxy_kill_switch("global", true).unwrap();
+
+        let returned = db
+            .add_model_proxy_spend("global", 1, 0.0, 1001, 0)
+            .unwrap();
+        let stored = db.model_proxy_budget_state("global").unwrap().unwrap();
+
+        assert_eq!(stored.spent_tokens, i64::MAX);
+        assert!(stored.killed);
+        assert_eq!(returned, stored);
+    }
+
+    #[test]
+    fn spend_returns_implicit_commit_failure_and_does_not_change_stored_spend() {
+        use rusqlite::Connection;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("budget.sqlite");
+        let mut db = Db::open_at(&path).unwrap();
+        db.conn()
+            .execute_batch("PRAGMA journal_mode = DELETE;")
+            .unwrap();
+        db.add_model_proxy_spend("global", 10, 0.0, 1000, 0)
+            .unwrap();
+        db.conn_mut().busy_timeout(Duration::ZERO).unwrap();
+
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN;").unwrap();
+        let _: i64 = reader
+            .query_row(
+                "SELECT spent_tokens FROM model_proxy_budget_state WHERE scope = 'global'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        let result = db.add_model_proxy_spend("global", 5, 0.0, 1001, 0);
+        assert!(
+            result.is_err(),
+            "the blocked implicit commit must be reported"
+        );
+
+        reader.execute_batch("COMMIT;").unwrap();
+        let stored = db.model_proxy_budget_state("global").unwrap().unwrap();
+        assert_eq!(stored.spent_tokens, 10);
     }
 
     #[test]
