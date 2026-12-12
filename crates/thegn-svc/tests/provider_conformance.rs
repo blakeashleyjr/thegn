@@ -951,7 +951,7 @@ async fn machine0_failed_readiness_keeps_the_created_vm_visible() {
             _ => unreachable!(),
         };
     let result = provider.create().await;
-    let error = result.err().expect("failed readiness must fail create");
+    let error = result.expect_err("failed readiness must fail create");
     assert!(
         format!("{error:#}").contains("scripted readiness failure"),
         "create must report the injected readiness failure, got: {error:#}"
@@ -967,4 +967,26 @@ async fn machine0_failed_readiness_keeps_the_created_vm_visible() {
         pending.is_file(),
         "ambiguous create must retain its reservation"
     );
+}
+
+#[tokio::test]
+async fn machine0_surfaces_scripted_mcp_errors() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = machine0_fake();
+    fake.script(
+        "vm_create",
+        ScriptedMcpResponse::Error("scripted vm_create failure".into()),
+    );
+    let provider = machine0_provider(&fake, tmp.path().join("id_ed25519"), "tg-machine0-error");
+
+    let error = provider
+        .create()
+        .await
+        .expect_err("scripted MCP error must fail create");
+    assert!(
+        format!("{error:#}").contains("scripted vm_create failure"),
+        "create must report the injected MCP error, got: {error:#}"
+    );
+    assert!(fake.state.lock().unwrap().vms.is_empty());
 }
