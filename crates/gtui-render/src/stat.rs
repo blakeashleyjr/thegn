@@ -15,10 +15,14 @@ impl StatRenderer {
         if !frame.fields.is_empty() {
             let y_field = frame.fields.iter().find(|f| f.ty == FieldType::Float64);
             if let Some(y) = y_field
-                // For MVP, just take the last value.
-                && let Some(val) = y.floats().last()
+                && !y.floats().is_empty()
             {
-                text = format!("{val:.2}");
+                // Show the last finite sample; a trailing NaN/inf gap must not
+                // replace a valid reading with "NaN"/"inf".
+                text = match y.floats().iter().rev().find(|v| v.is_finite()) {
+                    Some(val) => format!("{val:.2}"),
+                    None => "-".to_string(),
+                };
             }
         }
 
@@ -67,5 +71,38 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         StatRenderer::render(&frame, "S", &colors).render(area, &mut buffer);
         assert_eq!(buffer.cell((1, 1)).unwrap().fg, colors.value);
+    }
+
+    fn rendered(frame: &Frame) -> String {
+        let area = Rect::new(0, 0, 20, 3);
+        let mut buffer = Buffer::empty(area);
+        StatRenderer::render(frame, "S", &crate::RenderColors::default()).render(area, &mut buffer);
+        (1..19)
+            .map(|x| buffer.cell((x, 1)).unwrap().symbol())
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    #[test]
+    fn trailing_non_finite_sample_shows_last_finite_value() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let frame = Frame::new(vec![Field::new(
+                "val",
+                FieldType::Float64,
+                vec![1.0, 42.0, bad],
+            )]);
+            assert_eq!(rendered(&frame), "42.00", "trailing {bad}");
+        }
+    }
+
+    #[test]
+    fn all_non_finite_samples_show_placeholder() {
+        let frame = Frame::new(vec![Field::new(
+            "val",
+            FieldType::Float64,
+            vec![f64::NAN, f64::INFINITY],
+        )]);
+        assert_eq!(rendered(&frame), "-");
     }
 }
