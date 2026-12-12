@@ -56,7 +56,10 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
     case!(Command::Theme { .. }, ["theme", "list"]);
     case!(Command::Share { .. }, ["share", "list"]);
     case!(Command::Forward { .. }, ["forward", "list"]);
-    case!(Command::Wt { .. }, ["wt", "list"]);
+    assert_eq!(
+        classify(parse(&["wt", "list"]).command.as_ref()),
+        CommandIntent::StateReadOnly
+    );
     case!(Command::Repo { .. }, ["repo", "list"]);
     case!(
         Command::Open {
@@ -66,7 +69,10 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
         ["open", "fixture", "--no-launch"]
     );
     case!(Command::Diff { .. }, ["diff"]);
-    case!(Command::List { .. }, ["list"]);
+    assert_eq!(
+        classify(parse(&["list"]).command.as_ref()),
+        CommandIntent::StateReadOnly
+    );
     case!(Command::Map { .. }, ["map"]);
     case!(
         Command::Integrate {
@@ -90,7 +96,10 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
     case!(Command::Placement { .. }, ["placement", "list"]);
     case!(Command::Fleet { .. }, ["fleet", "list"]);
     case!(Command::Job { .. }, ["job", "run", "cargo-build"]);
-    case!(Command::Info(..), ["info"]);
+    assert_eq!(
+        classify(parse(&["info"]).command.as_ref()),
+        CommandIntent::StateReadOnly
+    );
     case!(Command::Mcp { .. }, ["mcp", "list"]);
     case!(Command::Agent { .. }, ["agent", "list"]);
     case!(Command::Skills { .. }, ["skills", "list"]);
@@ -117,6 +126,18 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
     case!(Command::Project { .. }, ["project", "list"]);
     assert_eq!(
         classify(parse(&[]).command.as_ref()),
+        CommandIntent::Configured
+    );
+}
+
+#[test]
+fn only_environment_show_uses_read_only_state_intent() {
+    assert_eq!(
+        classify(parse(&["env", "show"]).command.as_ref()),
+        CommandIntent::StateReadOnly
+    );
+    assert_eq!(
+        classify(parse(&["env", "list"]).command.as_ref()),
         CommandIntent::Configured
     );
 }

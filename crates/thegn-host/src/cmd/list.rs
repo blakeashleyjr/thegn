@@ -27,7 +27,10 @@ fn age_label(created_at: i64) -> String {
 /// All thegn-managed worktrees across known repos, with live git status.
 pub fn collect(cfg: &Config) -> Result<Vec<WorktreeView>> {
     let db = Db::open()?;
+    collect_with_db(cfg, &db)
+}
 
+pub(crate) fn collect_with_db(cfg: &Config, db: &Db) -> Result<Vec<WorktreeView>> {
     let registry = db.worktrees()?;
     let meta: HashMap<String, (i64, String)> = registry
         .iter()
@@ -201,9 +204,14 @@ fn dirty_count(path: &Path) -> Result<i64, String> {
 }
 
 pub fn run(cfg: &Config, json: bool) -> Result<()> {
+    let db = Db::open()?;
+    run_with_db(cfg, json, &db)
+}
+
+pub(crate) fn run_with_db(cfg: &Config, json: bool, db: &Db) -> Result<()> {
     use std::io::IsTerminal;
 
-    let rows = collect(cfg)?;
+    let rows = collect_with_db(cfg, db)?;
     if json {
         return super::emit_json(&rows);
     }

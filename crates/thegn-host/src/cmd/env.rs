@@ -343,6 +343,13 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
     }
 }
 
+pub(crate) fn run_with_state(cfg: &Config, action: Action, db: &Db) -> Result<()> {
+    match action {
+        Action::Show { target } => show_with_db(cfg, target.get(), db),
+        action => run(cfg, action),
+    }
+}
+
 /// Args for [`create_env`] (grouped so the dispatch arm stays flat). Also the
 /// payload the TUI "Add environment" wizard builds, so both paths share the write.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -2180,13 +2187,18 @@ fn placement_ssh_target(e: &thegn_core::config::EnvConfig, cfg: &Config) -> Stri
 }
 
 fn show(cfg: &Config, worktree: Option<String>) -> Result<()> {
+    let db = Db::open()?;
+    show_with_db(cfg, worktree, &db)
+}
+
+fn show_with_db(cfg: &Config, worktree: Option<String>, db: &Db) -> Result<()> {
     let wt = super::resolve_worktree(worktree)
         .to_string_lossy()
         .into_owned();
-    let loc = GitLoc::for_worktree_op(Path::new(&wt), "env show").map_err(anyhow::Error::msg)?;
-    let repo_root = repo_root_for(&wt);
-    let read =
-        Db::open().and_then(|db| db.effective_env_checked(&wt, &repo_root.to_string_lossy()));
+    let loc = GitLoc::for_worktree_op_in(db, Path::new(&wt), "env show")
+        .map_err(anyhow::Error::msg)?;
+    let repo_root = repo_root_for_in(db, &wt);
+    let read = db.effective_env_checked(&wt, &repo_root.to_string_lossy());
     let env = resolve_with_selection(cfg, &wt, &repo_root, &loc, read)?;
     outln!("worktree: {wt}");
     outln!("env:      {}", env.name);
@@ -2205,7 +2217,7 @@ fn show(cfg: &Config, worktree: Option<String>) -> Result<()> {
         Some(class) => outln!("isolation: {class} — {}", class.escape_note()),
         None => outln!("isolation: resolved at spawn from backend_chain"),
     }
-    let location = match Db::open().and_then(|db| db.location_for(&wt)) {
+    let location = match db.location_for(&wt) {
         Ok(stored) => location_label(stored.as_deref()),
         Err(e) => format!("unreadable ({e:#})"),
     };
@@ -2703,6 +2715,16 @@ fn repo_root_for(wt: &str) -> PathBuf {
     Db::open()
         .ok()
         .and_then(|db| db.repo_root_for(wt).ok().flatten())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| repo::main_worktree(Path::new(wt)))
+        .unwrap_or_else(|| PathBuf::from(wt))
+}
+
+fn repo_root_for_in(db: &Db, wt: &str) -> PathBuf {
+    db.repo_root_for(wt)
+        .ok()
+        .flatten()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| repo::main_worktree(Path::new(wt)))

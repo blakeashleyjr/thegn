@@ -565,6 +565,27 @@ pub(crate) async fn connect(cfg: &Config) -> Result<ControlClient> {
     crate::daemon::client::verify_local_daemon(ControlClient::new(addr), &scopes).await
 }
 
+/// Discover the local daemon through a caller's state handle. Read-only
+/// commands pass their existing immutable/current DB connection here so
+/// registry discovery cannot open the writable state store.
+pub(crate) async fn connect_in(cfg: &Config, db: &Db) -> Result<ControlClient> {
+    if let Some(addr) = env_control_addr(&|k| std::env::var(k).ok()) {
+        let client = ControlClient::new(addr);
+        if client.health().await.is_err() {
+            anyhow::bail!(
+                "THEGN_CONTROL_ADDR is set but the daemon's Lead listener is unreachable (restart the daemon, then reopen the Lead)"
+            );
+        }
+        return Ok(client);
+    }
+    let scopes = crate::daemon::scope_aliases();
+    let addr = scopes
+        .iter()
+        .find_map(|scope| thegn_svc::control::client::discover(db, scope, now_ms()))
+        .unwrap_or_else(|| ControlAddr::Unix(crate::daemon::socket_path(&cfg.daemon)));
+    crate::daemon::client::verify_local_daemon(ControlClient::new(addr), &scopes).await
+}
+
 /// `THEGN_CONTROL_ADDR` + `THEGN_CONTROL_TOKEN`, both set and non-empty, name a
 /// bearer-token TCP control address that takes precedence over discovery.
 /// Either one alone is ignored (a lone `THEGN_CONTROL_TOKEN` is the sprite

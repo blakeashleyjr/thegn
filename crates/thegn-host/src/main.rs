@@ -1430,7 +1430,11 @@ fn run_main() -> anyhow::Result<()> {
                 | Command::VercelExec { .. }
         )
     );
-    if !is_stdio_bridge {
+    let read_only_state_command = matches!(
+        command_intent::classify(cli.command.as_ref()),
+        command_intent::CommandIntent::StateReadOnly
+    );
+    if !is_stdio_bridge && !read_only_state_command {
         report_migration(&thegn_core::migrate_brand::run_startup_migration());
     }
 
@@ -1472,7 +1476,11 @@ fn run_main() -> anyhow::Result<()> {
             // so it admits as the controller; the interactive launch below
             // then reuses this same published generation.
             let admission_started = std::time::Instant::now();
-            let admitted = admit_configuration(&cli, thegn_core::db::MigrationActor::Controller)?;
+            let admitted = admit_configuration(
+                &cli,
+                thegn_core::db::MigrationActor::Controller,
+                false,
+            )?;
             config_admission_started = Some(admission_started);
             let mut cfg = admitted.config().clone();
             let channel = crate::channel_state::resolve_and_install();
@@ -1567,7 +1575,7 @@ fn run_main() -> anyhow::Result<()> {
     // terminal enters the alternate screen, so a refusal is a plain typed
     // error on the user's terminal and nothing authority-bearing has run.
     let admission_t0 = config_admission_started.unwrap_or_else(std::time::Instant::now);
-    let admitted = admit_configuration(&cli, thegn_core::db::MigrationActor::Controller)?;
+    let admitted = admit_configuration(&cli, thegn_core::db::MigrationActor::Controller, false)?;
     // `[sandbox.git]` protects an explicit merge target (see provider_git).
     crate::provider_git::install_merge_target_lookup(admitted.config());
     let result = rt.block_on(run::main(cli, admitted, admission_t0));
@@ -1623,12 +1631,14 @@ fn background_qos() {
 fn admit_configuration(
     cli: &Cli,
     actor: thegn_core::db::MigrationActor,
+    read_only_state: bool,
 ) -> anyhow::Result<std::sync::Arc<thegn_core::config_admission::AdmittedConfig>> {
     crate::config_startup::admit_process(crate::config_startup::ProcessInputs {
         config: cli.config.as_deref(),
         profile: cli.profile.as_deref(),
         overrides: &cli.overrides,
         actor,
+        read_only_state,
     })
     .map_err(|error| {
         anyhow::anyhow!(
@@ -1737,15 +1747,20 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
     } else {
         thegn_core::db::MigrationActor::Client
     };
-    // Every configured verb runs on one strictly admitted generation (hosts
-    // composed from the migrated store) or refuses before any effect. Only
-    // source-inspection and recovery verbs (`config show/get/validate/explain`,
-    // `config edit/set`, `automations test`) — which must work precisely when
-    // the file is broken — keep the tolerant display projection, which is
-    // never published and grants no authority.
+    // Configured verbs run on one strictly admitted generation (hosts composed
+    // from the store) or refuse before any effect. Source-inspection and
+    // recovery verbs keep the tolerant display projection; explicitly
+    // read-only state commands use strict config admission without a writable
+    // state open.
+    let intent = command_intent::classify(Some(&command));
+    let read_only_state = matches!(
+        &intent,
+        command_intent::CommandIntent::StateReadOnly
+    );
     let authority = matches!(
-        command_intent::classify(Some(&command)),
+        &intent,
         command_intent::CommandIntent::Configured
+            | command_intent::CommandIntent::StateReadOnly
     );
     // These two source-inspection commands intentionally keep the tolerant
     // parser so malformed regular TOML remains diagnosable. Refuse only a
@@ -1768,7 +1783,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         .map_err(|error| anyhow::anyhow!(error))?;
     }
     let mut cfg = if authority {
-        admit_configuration(cli, migration_actor)?.config().clone()
+        admit_configuration(cli, migration_actor, read_only_state)?.config().clone()
     } else {
         let cfg = thegn_core::config::Config::load_layered(
             &thegn_core::config::ProcessEnv,
@@ -1792,6 +1807,25 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
                 _ => unreachable!(),
             },
         );
+    }
+    if read_only_state {
+        let db = match thegn_core::db::Db::open_read_only_current()? {
+            Some(db) => db,
+            None => thegn_core::db::Db::open_memory()?,
+        };
+        let config_path = cli
+            .config
+            .clone()
+            .unwrap_or_else(thegn_core::config::Config::path);
+        return match command {
+            Command::Info(args) => cmd::info::run_with_db(&cfg, args, config_path, &db),
+            Command::Env { action } => cmd::env::run_with_state(&cfg, action, &db),
+            Command::Wt {
+                action: cmd::wt::Action::List(args),
+            }
+            | Command::List { args } => cmd::list::run_with_db(&cfg, args.json, &db),
+            _ => unreachable!("only read-only state commands carry this intent"),
+        };
     }
     // Remember where it came from: a long-lived process (the daemon) re-reads
     // the same source per agent launch instead of serving a startup snapshot.

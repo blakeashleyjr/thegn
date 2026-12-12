@@ -1,10 +1,10 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-
 use thegn_core::config::{SandboxBackend, SandboxProfile};
 use thegn_core::placement::Placement;
 use thegn_core::remote::GitLoc;
@@ -521,6 +521,77 @@ fn find_socket(root: &Path) -> Option<PathBuf> {
     None
 }
 
+fn tree_snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn visit(root: &Path, current: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in fs::read_dir(current).expect("read state directory") {
+            let path = entry.expect("read state entry").path();
+            if path.is_dir() {
+                files.insert(
+                    path.strip_prefix(root).expect("state path is below root").to_path_buf(),
+                    Vec::new(),
+                );
+                visit(root, &path, files);
+            } else {
+                let is_shm = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with("-shm"));
+                let contents = if is_shm {
+                    // SQLite uses shared-memory lock bytes while opening its
+                    // existing WAL index read-only. The file itself must not
+                    // appear or grow, but transient reader locks are expected.
+                    fs::metadata(&path)
+                        .expect("read shared-memory sidecar metadata")
+                        .len()
+                        .to_le_bytes()
+                        .to_vec()
+                } else {
+                    fs::read(&path).expect("read state file")
+                };
+                files.insert(
+                    path.strip_prefix(root).expect("state path is below root").to_path_buf(),
+                    contents,
+                );
+            }
+        }
+    }
+
+    let mut files = BTreeMap::new();
+    if root.exists() {
+        visit(root, root, &mut files);
+    }
+    files
+}
+
+fn run_read_only_bwrap(
+    bwrap: &Path,
+    capture_dir: &Path,
+    label: &str,
+    state_root: &Path,
+    cwd: &Path,
+    args: &[&str],
+) -> Captured {
+    let mut command = Command::new(bwrap);
+    command
+        .args(["--unshare-user", "--die-with-parent", "--ro-bind", "/", "/"])
+        .arg("--ro-bind")
+        .arg(state_root)
+        .arg(state_root)
+        .arg("--chdir")
+        .arg(cwd)
+        .arg("--")
+        .arg(env!("CARGO_BIN_EXE_thegn"))
+        .args(args)
+        .envs(state_env_all(state_root))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("THEGN_LOG")
+        .env_remove("THEGN_DATABASE_MIGRATION_EXECUTABLE")
+        .env_remove("THEGN_DATABASE_MIGRATION_AUTHORITY");
+    run_bounded(&mut command, capture_dir, label, PROCESS_TIMEOUT)
+}
+
 fn wait_exit_code(waited: &Captured) -> i64 {
     let outcome: serde_json::Value =
         serde_json::from_slice(&waited.stdout).unwrap_or_else(|error| {
@@ -579,4 +650,182 @@ fn stage_worker_commit_e2e_denies_writes_outside_the_mounted_worktree() {
         fixture.git_config,
         "git config stayed unchanged (and therefore read-only when the launch pins it)"
     );
+}
+
+#[test]
+fn read_only_state_commands_work_in_pipeline_sandbox_without_mutation() {
+    if !required_prerequisites() {
+        return;
+    }
+    use thegn_core::store::WorkspaceStore;
+
+    let state = IsolatedState::new();
+    let captures = tempfile::tempdir().expect("private command captures");
+    let repo = state.root().join("repo");
+    let worktree = state.root().join("worktrees").join("tg-demo");
+    fs::create_dir_all(&repo).expect("create fixture repository");
+    let init = run_bounded(
+        thegn_core::util::git_cmd(&repo).args(["init", "--quiet", "--initial-branch=main"]),
+        captures.path(),
+        "readonly-git-init",
+        PROCESS_TIMEOUT,
+    );
+    assert_git_success(&init, "git init");
+    fs::write(repo.join("README"), b"fixture\n").expect("write fixture file");
+    let add = run_bounded(
+        thegn_core::util::git_cmd(&repo)
+            .args(["add", "README"]),
+        captures.path(),
+        "readonly-git-add",
+        PROCESS_TIMEOUT,
+    );
+    assert_git_success(&add, "git add");
+    let commit = run_bounded(
+        thegn_core::util::git_cmd(&repo).args([
+            "-c",
+            "user.name=stage-worker-e2e",
+            "-c",
+            "user.email=stage-worker-e2e@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "fixture",
+        ]),
+        captures.path(),
+        "readonly-git-commit",
+        PROCESS_TIMEOUT,
+    );
+    assert_git_success(&commit, "git commit");
+    fs::create_dir_all(worktree.parent().expect("worktree parent"))
+        .expect("create worktree parent");
+    let repo_text = repo.to_str().expect("repo path is UTF-8");
+    let worktree_text = worktree.to_str().expect("worktree path is UTF-8");
+    let worktree_add = run_bounded(
+        thegn_core::util::git_cmd(&repo).args([
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "tg/demo",
+            worktree_text,
+        ]),
+        captures.path(),
+        "readonly-git-worktree-add",
+        PROCESS_TIMEOUT,
+    );
+    assert_git_success(&worktree_add, "git worktree add");
+
+    let config_dir = state.config_home().join("thegn");
+    fs::create_dir_all(&config_dir).expect("create isolated config directory");
+    fs::write(
+        config_dir.join("config.toml"),
+        format!(
+            "worktrees_dir = {:?}\nbranch_prefix = \"tg/\"\n\n[env.saved]\nplacement = \"local\"\n",
+            state.root().join("worktrees")
+        ),
+    )
+    .expect("write isolated config");
+
+    let db = thegn_core::db::Db::open().expect("open isolated state DB");
+    db.put_workspace(repo_text, "fixture-repo", "repo")
+        .expect("seed workspace");
+    db.put_worktree("fixture-repo/demo", repo_text, worktree_text, "tg/demo", None, None)
+        .expect("seed worktree");
+    db.set_worktree_env(worktree_text, "saved")
+        .expect("seed saved environment selection");
+    let db_path = state.state_home().join("thegn/thegn.db");
+    assert!(
+        fs::metadata(db_path.with_file_name("thegn.db-wal"))
+            .expect("current WAL exists for live DB")
+            .len()
+            > 0,
+        "fixture keeps the saved selection in the current WAL"
+    );
+
+    let bwrap = std::env::split_paths(&std::env::var_os("PATH").expect("PATH is set"))
+        .map(|dir| dir.join("bwrap"))
+        .find(|candidate| candidate.is_file())
+        .expect("prerequisite check found bwrap");
+    let state_dir = state.state_home();
+    let before = tree_snapshot(&state_dir);
+    for (label, args) in [
+        ("readonly-info", vec!["info", "--worktree", worktree_text, "--json"]),
+        ("readonly-env", vec!["env", "show", "--worktree", worktree_text]),
+        ("readonly-list", vec!["wt", "list", "--json"]),
+        ("readonly-help", vec!["--help"]),
+    ] {
+        let result = run_read_only_bwrap(
+            &bwrap,
+            captures.path(),
+            label,
+            state.root(),
+            &repo,
+            &args,
+        );
+        assert!(
+            result.status.success(),
+            "{label} failed: stdout: {} stderr: {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let output = String::from_utf8_lossy(&result.stdout);
+        if label == "readonly-info" {
+            assert!(output.contains(worktree_text), "info omitted the seeded worktree");
+            assert!(output.contains("saved"), "info omitted the saved environment");
+        } else if label == "readonly-env" {
+            assert!(output.contains("env:      saved"), "env show omitted the saved selection");
+            assert!(output.contains("location:  local"), "env show omitted the seeded location");
+        } else if label == "readonly-list" {
+            assert!(output.contains("tg/demo"), "wt list omitted the seeded worktree");
+        } else {
+            assert!(output.contains("Usage: thegn"), "help did not render CLI usage");
+        }
+    }
+    assert_eq!(tree_snapshot(&state_dir), before, "read commands changed state");
+    drop(db);
+
+    let absent = tempfile::tempdir().expect("private absent-state root");
+    let absent_captures = tempfile::tempdir().expect("private absent-state captures");
+    for (label, args) in [
+        ("absent-info", vec!["info", "--json"]),
+        ("absent-env", vec!["env", "show"]),
+        ("absent-list", vec!["wt", "list", "--json"]),
+        ("absent-help", vec!["--help"]),
+    ] {
+        let result = run_read_only_bwrap(
+            &bwrap,
+            absent_captures.path(),
+            label,
+            absent.path(),
+            &repo,
+            &args,
+        );
+        assert!(
+            result.status.success(),
+            "{label} failed with absent state: stdout: {} stderr: {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    assert!(
+        !absent.path().join("state/thegn/thegn.db").exists(),
+        "absent-state read created a database"
+    );
+
+    let corrupt_db = absent.path().join("state/thegn/thegn.db");
+    fs::create_dir_all(corrupt_db.parent().expect("database parent"))
+        .expect("create corrupt database parent");
+    fs::write(&corrupt_db, b"existing but unreadable state").expect("write corrupt database");
+    let corrupt_before = fs::read(&corrupt_db).expect("read corrupt database");
+    let corrupt = run_read_only_bwrap(
+        &bwrap,
+        absent_captures.path(),
+        "readonly-corrupt-env",
+        absent.path(),
+        &repo,
+        &["env", "show"],
+    );
+    assert!(!corrupt.status.success(), "unreadable store fell back to local/default");
+    assert_eq!(fs::read(&corrupt_db).expect("read corrupt database after"), corrupt_before);
 }
