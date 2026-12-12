@@ -470,6 +470,9 @@ pub fn parse_host_target(
         let Some((addr, after)) = inner.split_once(']') else {
             return Err(format!("bad ssh target {t:?} (unclosed '[')"));
         };
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!("bad ssh target {t:?} (brackets require an IPv6 address)"));
+        }
         let port = match after {
             "" => 22,
             _ => match after.strip_prefix(':') {
@@ -493,9 +496,19 @@ pub fn parse_host_target(
     if host.is_empty() {
         return Err(format!("bad ssh target {t:?} (want user@host[:port])"));
     }
-    let rest = match user_prefix {
-        Some(u) => format!("{u}@{host}"),
-        None => host.to_string(),
+    // Keep brackets in the persisted spelling. SSH accepts the bracketed
+    // destination, and file-transfer tools need them to separate IPv6 from
+    // their own `:path` syntax. Older persisted definitions used this form.
+    let ssh_host = if host_part.starts_with('[') {
+        match user_prefix {
+            Some(u) => format!("{u}@[{}]", host),
+            None => format!("[{host}]"),
+        }
+    } else {
+        match user_prefix {
+            Some(u) => format!("{u}@{host}"),
+            None => host.to_string(),
+        }
     };
     let hostname = host;
     let name = crate::util::slugify(hostname);
@@ -505,7 +518,7 @@ pub fn parse_host_target(
     let hc = HostConfig {
         reach: HostReach::Ssh,
         ssh: crate::config::EnvSshConfig {
-            host: rest.to_string(),
+            host: ssh_host,
             port,
             ..crate::config::EnvSshConfig::default()
         },
@@ -1100,14 +1113,15 @@ mod tests {
         let (_, hc) = parse_host_target("me@[2001:db8::7]:2222", None).unwrap();
         assert_eq!(
             (hc.ssh.host.as_str(), hc.ssh.port),
-            ("me@2001:db8::7", 2222)
+            ("me@[2001:db8::7]", 2222)
         );
         let (_, hc) = parse_host_target("[2001:db8::7]", None).unwrap();
-        assert_eq!((hc.ssh.host.as_str(), hc.ssh.port), ("2001:db8::7", 22));
+        assert_eq!((hc.ssh.host.as_str(), hc.ssh.port), ("[2001:db8::7]", 22));
 
         assert!(parse_host_target("me@[::1", None).is_err());
         assert!(parse_host_target("me@[::1]x", None).is_err());
         assert!(parse_host_target("me@[]:22", None).is_err());
+        assert!(parse_host_target("me@[-4]", None).is_err());
         // IPv4 / hostname ports are unchanged.
         let (_, hc) = parse_host_target("me@10.0.0.5:2200", None).unwrap();
         assert_eq!((hc.ssh.host.as_str(), hc.ssh.port), ("me@10.0.0.5", 2200));
@@ -1119,6 +1133,19 @@ mod tests {
     fn parse_host_target_rejects_empty_iroh_ticket() {
         assert!(parse_host_target("dumbpipe:", Some("me")).is_err());
         assert!(parse_host_target("dumbpipe:   ", Some("me")).is_err());
+    }
+
+    #[test]
+    fn parse_host_target_reuses_legacy_bracketed_ipv6_authority() {
+        let (derived, parsed) = parse_host_target("me@[2001:db8::7]:2222", None).unwrap();
+        let mut legacy = parsed.clone();
+        legacy.ssh.host = "me@[2001:db8::7]".into();
+
+        assert_eq!(
+            default_host_alias(&derived, &parsed, &[("saved".into(), legacy)], &|_| false)
+                .unwrap(),
+            "saved"
+        );
     }
 
     #[test]

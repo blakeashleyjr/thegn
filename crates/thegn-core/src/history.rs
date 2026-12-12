@@ -237,9 +237,11 @@ impl AnsiStripper {
                     // toward the live bottom line: the rows skipped over are
                     // no longer pending replacement, so later output appends
                     // instead of overwriting older history.
-                    self.rewind = self.rewind.saturating_sub(count);
-                    partial.clear();
-                    self.cr_pending = false;
+                    if self.rewind > 0 {
+                        self.rewind = self.rewind.saturating_sub(count);
+                        partial.clear();
+                        self.cr_pending = false;
+                    }
                 }
                 AnsiEvent::EraseLine => {
                     partial.clear();
@@ -814,6 +816,15 @@ mod tests {
             &mut st,
         );
         assert_eq!(buf.iter().collect::<Vec<_>>(), ["a", "b2", "c2", "d"]);
+    }
+
+    #[test]
+    fn clamped_cursor_down_preserves_live_partial_text() {
+        let mut buf = make_buf(10);
+        let mut partial = Vec::new();
+        let mut st = AnsiStripper::default();
+        feed_str("prefix\x1b[Bsuffix\r\n", &mut buf, &mut partial, &mut st);
+        assert_eq!(buf.iter().collect::<Vec<_>>(), ["prefixsuffix"]);
     }
 
     #[test]

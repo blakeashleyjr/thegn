@@ -536,7 +536,7 @@ fn rsync_ssh_opt(s: &SshPlacement) -> Vec<String> {
 
 /// `host:remote_dir/` (trailing slash → sync directory *contents*).
 fn rsync_remote(s: &SshPlacement, remote_dir: &str) -> String {
-    format!("{}:{}/", s.host, remote_dir.trim_end_matches('/'))
+    format!("{}:{}/", s.file_transfer_host(), remote_dir.trim_end_matches('/'))
 }
 
 /// Local working-copy dir as `path/` (trailing slash, contents).
@@ -817,6 +817,12 @@ mod tests {
     }
 
     #[test]
+    fn rsync_remote_brackets_ipv6_host() {
+        let p = SshPlacement::plain("me@2001:db8::7".into(), 2222, false, TransportKind::Ssh);
+        assert_eq!(rsync_remote(&p, "/srv/work/"), "me@[2001:db8::7]:/srv/work/");
+    }
+
+    #[test]
     fn rsync_ssh_opt_carries_config_and_jump_host() {
         let mut placement = SshPlacement::plain("dev-box".into(), 22, false, TransportKind::Ssh);
         placement.ssh_config = Some("/cfg".into());
@@ -871,6 +877,18 @@ mod tests {
             sshfs_mount_argv_for(&plain, "/srv/work", "/tmp/mount"),
             plain.sshfs_mount_argv("/srv/work", "/tmp/mount")
         );
+    }
+
+    #[test]
+    fn projection_sshfs_operand_brackets_ipv6_host() {
+        let placement = SshPlacement::plain(
+            "me@[2001:db8::7]".into(),
+            2222,
+            false,
+            TransportKind::Ssh,
+        );
+        let argv = sshfs_mount_argv_for(&placement, "/srv/work", "/tmp/mount");
+        assert_eq!(argv[1], "me@[2001:db8::7]:/srv/work");
     }
 
     #[test]

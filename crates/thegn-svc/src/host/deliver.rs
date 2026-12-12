@@ -369,7 +369,7 @@ fn rsync_append(
         .arg("-e")
         .arg(&ssh_cmd)
         .arg(tar)
-        .arg(format!("{}:{}", p.host, remote_rel))
+        .arg(rsync_remote(p, &remote_rel))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -409,6 +409,10 @@ fn rsync_append(
     }
     progress(total, Some(total));
     Ok(())
+}
+
+fn rsync_remote(placement: &thegn_core::placement::SshPlacement, path: &str) -> String {
+    format!("{}:{path}", placement.file_transfer_host())
 }
 
 /// Public seam kept for reuse by future volume-tarball delivery: stream any
@@ -453,6 +457,20 @@ pub fn stream_archive_over_ssh(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rsync_append_remote_operand_brackets_ipv6_host() {
+        let placement = thegn_core::placement::SshPlacement::plain(
+            "me@2001:db8::7".into(),
+            2222,
+            false,
+            thegn_core::placement::TransportKind::Ssh,
+        );
+        assert_eq!(
+            rsync_remote(&placement, ".cache/thegn/image.partial"),
+            "me@[2001:db8::7]:.cache/thegn/image.partial"
+        );
+    }
 
     #[test]
     fn local_cache_dir_is_thegn_scoped() {
