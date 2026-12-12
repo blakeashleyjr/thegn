@@ -131,7 +131,7 @@ impl ContainerEvents for PodmanEvents {
 fn parse_podman_event(json: &str, kind: EventKind) -> Option<RawEvent> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let container = v["Name"].as_str()?.to_string();
-    let ts = v["Time"].as_i64().unwrap_or(0);
+    let ts = event_time(&v).unwrap_or_else(crate::util::now);
     let (kind, detail) = match kind {
         EventKind::Exec => (
             // The exec stream carries both verbs; an unparsed status keeps the
@@ -150,6 +150,29 @@ fn parse_podman_event(json: &str, kind: EventKind) -> Option<RawEvent> {
         detail,
         ts,
     })
+}
+
+/// The event's unix time in seconds. Podman 5 writes the Docker-compatible
+/// lowercase `time` integer (plus `timeNano`); older releases write `Time`,
+/// as an integer or an RFC 3339 string. A row stamped `0` would be deleted by
+/// the next prune pass, so an unreadable time is `None` and the caller stamps
+/// the receive time instead.
+fn event_time(v: &serde_json::Value) -> Option<i64> {
+    let positive = |n: i64| (n > 0).then_some(n);
+    if let Some(n) = v["time"].as_i64().and_then(positive) {
+        return Some(n);
+    }
+    if let Some(n) = v["timeNano"].as_i64().and_then(positive) {
+        return Some(n / 1_000_000_000);
+    }
+    match &v["Time"] {
+        serde_json::Value::Number(n) => n.as_i64().and_then(positive),
+        serde_json::Value::String(s) => chrono::DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|t| t.timestamp())
+            .and_then(positive),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -353,6 +376,35 @@ mod tests {
         assert_eq!(ev.kind, "network");
         assert_eq!(ev.detail.as_deref(), Some("tcp"));
         assert_eq!(ev.ts, 1700000002);
+    }
+
+    #[test]
+    fn parse_reads_every_podman_time_spelling_and_never_stamps_zero() {
+        // Podman 5: Docker-compatible lowercase `time` + `timeNano`.
+        let line = r#"{"Name":"thegn-wt-feat","Status":"exec","time":1700000003,"timeNano":1700000003123456789,"Type":"container"}"#;
+        assert_eq!(
+            parse_podman_event(line, EventKind::Exec).unwrap().ts,
+            1700000003
+        );
+        let line = r#"{"Name":"thegn-wt-feat","Status":"exec","timeNano":1700000004123456789}"#;
+        assert_eq!(
+            parse_podman_event(line, EventKind::Exec).unwrap().ts,
+            1700000004
+        );
+        // Podman 4: `Time` as an RFC 3339 string.
+        let line =
+            r#"{"Name":"thegn-wt-feat","Status":"die","Time":"2023-11-14T22:13:25.5+00:00"}"#;
+        assert_eq!(
+            parse_podman_event(line, EventKind::Exec).unwrap().ts,
+            1700000005
+        );
+        // No readable time: the receive time, never 0 (which the 7-day prune
+        // in `persist` would delete on the next exec event).
+        let before = crate::util::now();
+        let line = r#"{"Name":"thegn-wt-feat","Status":"exec","Time":"garbage"}"#;
+        assert!(parse_podman_event(line, EventKind::Exec).unwrap().ts >= before);
+        let line = r#"{"Name":"thegn-wt-feat","Status":"exec"}"#;
+        assert!(parse_podman_event(line, EventKind::Exec).unwrap().ts >= before);
     }
 
     #[test]

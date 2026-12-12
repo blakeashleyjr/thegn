@@ -341,17 +341,27 @@ pub(crate) fn host_hidden_masks(
 /// The `systemd-run` properties hiding `hidden`: one `InaccessiblePaths=` per
 /// path, skipping a path that contains the worktree or a mount destination
 /// (making it inaccessible would hide them) or that systemd cannot parse.
+/// `hidden` is canonical, so the worktree and each destination are compared
+/// both as given and canonicalized: a `$HOME` reached through a system link
+/// (`/home -> /var/home`) still keeps its explicit mounts visible.
 pub(crate) fn systemd_hidden_props(
     hidden: &[String],
     worktree: &Path,
     mount_dests: &[&Path],
 ) -> Vec<String> {
+    let mut kept: Vec<PathBuf> = Vec::with_capacity(2 * (mount_dests.len() + 1));
+    for path in std::iter::once(worktree).chain(mount_dests.iter().copied()) {
+        kept.push(path.to_path_buf());
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            kept.push(canon);
+        }
+    }
     hidden
         .iter()
         .filter(|path| crate::sandbox_mounts::systemd_path_refusal(path).is_none())
         .filter(|path| {
             let path = Path::new(path.as_str());
-            !worktree.starts_with(path) && !mount_dests.iter().any(|dest| dest.starts_with(path))
+            !kept.iter().any(|kept| kept.starts_with(path))
         })
         .map(|path| format!("InaccessiblePaths=-{path}"))
         .collect()
@@ -750,5 +760,33 @@ mod tests {
             &[Path::new("/home/u/code/other/lib")],
         );
         assert_eq!(props, vec!["InaccessiblePaths=-/home/u/.aws".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn systemd_props_keep_a_mount_reached_through_a_linked_home() {
+        // `/home -> /var/home`: hidden paths are canonical, the worktree and
+        // mount destinations are spelled through the link.
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().canonicalize().unwrap().join("var-home");
+        std::fs::create_dir_all(real.join("code/other/lib")).unwrap();
+        std::fs::create_dir_all(real.join("code/app")).unwrap();
+        std::fs::create_dir_all(real.join(".aws")).unwrap();
+        let link = temp.path().canonicalize().unwrap().join("home");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let hidden = vec![
+            real.join(".aws").to_string_lossy().into_owned(),
+            real.join("code/other").to_string_lossy().into_owned(),
+        ];
+        let dest = link.join("code/other/lib");
+        let props = systemd_hidden_props(&hidden, &link.join("code/app"), &[dest.as_path()]);
+        assert_eq!(
+            props,
+            vec![format!(
+                "InaccessiblePaths=-{}",
+                real.join(".aws").display()
+            )],
+            "an explicit mount under a hidden sibling repo was made inaccessible"
+        );
     }
 }
