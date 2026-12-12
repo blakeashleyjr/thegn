@@ -293,9 +293,13 @@ struct FlakePlan {
 pub struct Machine0Provider {
     mcp: Mcp0Client,
     spec: Machine0Spec,
+    readiness_check: Option<ReadinessCheck>,
     /// Resolved `(public address, ssh user)`, cached per provider instance.
     endpoint: Mutex<Option<(String, String)>>,
 }
+
+type ReadinessCheck =
+    std::sync::Arc<dyn Fn(String, String, String) -> BoxFuture<'static, Result<()>> + Send + Sync>;
 
 impl Machine0Provider {
     pub fn new(spec: Machine0Spec) -> Self {
@@ -303,8 +307,24 @@ impl Machine0Provider {
         Machine0Provider {
             mcp,
             spec,
+            readiness_check: None,
             endpoint: Mutex::new(None),
         }
+    }
+
+    /// Override the SSH readiness probe at the provider boundary.
+    ///
+    /// Production providers leave this unset and use the real SSH check. This
+    /// seam lets local provider fakes exercise lifecycle behavior without an
+    /// SSH daemon or machine0 account.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_readiness_check<F>(mut self, check: F) -> Self
+    where
+        F: Fn(String, String, String) -> BoxFuture<'static, Result<()>> + Send + Sync + 'static,
+    {
+        self.readiness_check = Some(std::sync::Arc::new(check));
+        self
     }
 
     pub fn spec(&self) -> &Machine0Spec {
@@ -683,6 +703,13 @@ impl Machine0Provider {
     /// gate races key provisioning and the first `run_exec` fails with ssh's 255.
     /// Two bounded phases: TCP reachability, then an auth+shell probe (`true`).
     async fn wait_reachable(&self, name: &str, ip: &str, user: &str) -> Result<()> {
+        if let Some(check) = &self.readiness_check {
+            return check(name.to_string(), ip.to_string(), user.to_string()).await;
+        }
+        self.wait_ssh_ready(name, ip, user).await
+    }
+
+    async fn wait_ssh_ready(&self, name: &str, ip: &str, user: &str) -> Result<()> {
         const TCP_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
         let start = std::time::Instant::now();
         loop {
