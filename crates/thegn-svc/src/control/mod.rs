@@ -475,6 +475,9 @@ pub enum AttachKind {
 /// stream (bounded; a lagging subscriber gets a fresh
 /// [`EventFrame::PaneSnapshot`] resync instead of blocking the PTY).
 pub struct AttachReply {
+    /// Identity of this exact subscription, used to avoid a stale reconnect
+    /// stream detaching its replacement.
+    pub attachment_id: u64,
     /// [`EventFrame::PaneSnapshot`] of the current screen — apply first.
     pub snapshot: EventFrame,
     /// Live frames from the snapshot's `seq + 1` on (deltas, resyncs, exit is
@@ -1435,6 +1438,14 @@ pub trait ControlApi: Send + Sync + 'static {
         &'a self,
         client_id: &'a str,
         session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>>;
+
+    /// Detach this exact attachment if it is still current for `client_id`.
+    fn detach_attachment<'a>(
+        &'a self,
+        client_id: &'a str,
+        session: &'a str,
+        attachment_id: u64,
     ) -> BoxFuture<'a, ControlResult<()>>;
 
     fn send_input<'a>(

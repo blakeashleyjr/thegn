@@ -16,6 +16,7 @@
 //! resumes deltas.
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -47,6 +48,7 @@ use super::tombstone::{TOMBSTONE_HISTORY_LINES, Tombstone};
 /// bounds a slow client to ~2 MB of queued output before it degrades to
 /// snapshot-resync.
 const SUB_CHANNEL_CAP: usize = 256;
+static NEXT_ATTACHMENT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// History lines folded into a warm-attach snapshot (scrollback context).
 /// Shared bound for live snapshots and fork handoff context. Tombstones keep
@@ -69,6 +71,10 @@ pub(crate) enum SessionMsg {
     },
     Detach {
         client_id: String,
+    },
+    DetachAttachment {
+        client_id: String,
+        attachment_id: u64,
     },
     Stdin(Vec<u8>),
     Resize {
@@ -198,6 +204,7 @@ pub(crate) struct IdleTransition {
 
 struct Subscriber {
     client_id: String,
+    attachment_id: u64,
     /// Observers are excluded from the interactive busy-count that drives the
     /// lease bookkeeping — an `Observer` never holds the relay lease open.
     kind: AttachKind,
@@ -448,6 +455,9 @@ impl SessionActor {
                         let _ = reply.send(r); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                     }
                     Some(SessionMsg::Detach { client_id }) => self.on_detach(&client_id),
+                    Some(SessionMsg::DetachAttachment { client_id, attachment_id }) => {
+                        self.on_detach_attachment(&client_id, attachment_id)
+                    }
                     // best-effort: Full (child not reading) or Closed (child's
                     // PTY died) drops the input — `StdinTx` warns once per
                     // congestion episode under the daemon's log target.
@@ -805,15 +815,19 @@ impl SessionActor {
         let snapshot = self.snapshot_frame(history);
         let (tx, rx) = mpsc::channel(self.sub_cap);
         // Replace a stale subscription from the same client (reconnect).
+        let attachment_id = NEXT_ATTACHMENT_ID
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.subs.retain(|s| s.client_id != client_id);
         self.subs.push(Subscriber {
             client_id,
+            attachment_id,
             kind,
             tx,
             lagged: false,
         });
         self.after_sub_change();
         Ok(AttachReply {
+            attachment_id,
             snapshot,
             frames: rx,
         })
@@ -822,6 +836,16 @@ impl SessionActor {
     fn on_detach(&mut self, client_id: &str) {
         let before = self.subs.len();
         self.subs.retain(|s| s.client_id != client_id);
+        if self.subs.len() != before {
+            self.after_sub_change();
+        }
+    }
+
+    fn on_detach_attachment(&mut self, client_id: &str, attachment_id: u64) {
+        let before = self.subs.len();
+        self.subs.retain(|s| {
+            s.client_id != client_id || s.attachment_id != attachment_id
+        });
         if self.subs.len() != before {
             self.after_sub_change();
         }
@@ -2120,6 +2144,37 @@ mod tests {
             EventFrame::PaneDelta { seq, .. } => assert_eq!(seq, seq1 + 1),
             other => panic!("expected first delta after snapshot, got {other:?}"),
         }
+    }
+
+    /// A stale producer's identity-checked detach cannot remove a replacement
+    /// that reuses the same client ID.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stale_attachment_detach_preserves_reconnected_subscriber() {
+        let h = spawn_actor("cat", None);
+        let old = attach(&h, "c1", AttachKind::Interactive, 24, 80).await;
+        let mut replacement = attach(&h, "c1", AttachKind::Interactive, 24, 80).await;
+        assert_ne!(old.attachment_id, replacement.attachment_id);
+
+        h.msg_tx
+            .send(SessionMsg::DetachAttachment {
+                client_id: "c1".into(),
+                attachment_id: old.attachment_id,
+            })
+            .await
+            .unwrap();
+        h.msg_tx
+            .send(SessionMsg::Stdin(b"replacement\n".to_vec()))
+            .await
+            .unwrap();
+
+        let frame = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            replacement.frames.recv(),
+        )
+        .await
+        .expect("replacement remains subscribed")
+        .expect("replacement receives live output");
+        assert!(matches!(frame, EventFrame::PaneDelta { .. }));
     }
 
     /// Idle/busy transitions drive the lease bookkeeping: last-out signals

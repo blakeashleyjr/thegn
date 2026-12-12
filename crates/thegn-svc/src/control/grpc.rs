@@ -399,6 +399,7 @@ impl Control for GrpcControl {
             .await
             .map_err(Status::from)?;
         let snapshot = frame_to_proto(&reply.snapshot);
+        let attachment_id = reply.attachment_id;
         let mut frames = reply.frames;
         let api = Arc::clone(&self.api);
         let stream = async_stream(move |tx| async move {
@@ -422,7 +423,9 @@ impl Control for GrpcControl {
             // As the WebSocket adapter does: unregister the client on the way
             // out, or it keeps counting as attached (holding off the relay
             // lease) until the session next prints.
-            let _ = api.detach(&r.client_id, &r.session).await; // best-effort: nothing to report to a closed stream
+            let _ = api
+                .detach_attachment(&r.client_id, &r.session, attachment_id)
+                .await; // best-effort: nothing to report to a closed stream
         });
         Ok(Response::new(stream))
     }

@@ -38,6 +38,10 @@ struct FakeApi {
     sessions: Mutex<Vec<SessionInfo>>,
     /// Every `split` spec, in call order.
     split_specs: Mutex<Vec<OpenSpec>>,
+    next_attachment: std::sync::atomic::AtomicU64,
+    current_attachments: Mutex<std::collections::HashMap<(String, String), u64>>,
+    attachment_senders:
+        Mutex<std::collections::HashMap<u64, tokio::sync::mpsc::Sender<EventFrame>>>,
 }
 
 impl FakeApi {
@@ -184,6 +188,21 @@ impl ControlApi for FakeApi {
             Ok(SessionInfo {
                 id: "s2".into(),
                 ..Default::default()
+            })
+        })
+    }
+    fn wait<'a>(
+        &'a self,
+        _session: &'a str,
+        cond: super::WaitCondition,
+        _timeout_ms: Option<i64>,
+    ) -> BoxFuture<'a, ControlResult<super::WaitOutcome>> {
+        self.record(&format!("wait:{cond:?}"));
+        Box::pin(async {
+            Ok(super::WaitOutcome {
+                matched: true,
+                condition: "exited".into(),
+                exit_code: None,
             })
         })
     }
@@ -430,17 +449,34 @@ impl ControlApi for FakeApi {
     }
     fn attach<'a>(
         &'a self,
-        _client_id: &'a str,
-        _session: &'a str,
+        client_id: &'a str,
+        session: &'a str,
         _kind: AttachKind,
         _rows: u16,
         _cols: u16,
         _history: bool,
     ) -> BoxFuture<'a, ControlResult<AttachReply>> {
         self.record("attach");
-        Box::pin(async {
-            let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let attachment_id = self
+            .next_attachment
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let previous = self
+            .current_attachments
+            .lock()
+            .unwrap()
+            .insert((session.to_string(), client_id.to_string()), attachment_id);
+        if let Some(previous) = previous {
+            self.attachment_senders.lock().unwrap().remove(&previous);
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        self.attachment_senders
+            .lock()
+            .unwrap()
+            .insert(attachment_id, tx);
+        Box::pin(async move {
             Ok(AttachReply {
+                attachment_id,
                 snapshot: EventFrame::PaneSnapshot {
                     session: "s1".into(),
                     seq: 0,
@@ -458,6 +494,21 @@ impl ControlApi for FakeApi {
         _session: &'a str,
     ) -> BoxFuture<'a, ControlResult<()>> {
         self.record("detach");
+        Box::pin(async { Ok(()) })
+    }
+    fn detach_attachment<'a>(
+        &'a self,
+        client_id: &'a str,
+        session: &'a str,
+        attachment_id: u64,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.record(&format!(
+            "detach_attachment:{client_id}:{session}:{attachment_id}"
+        ));
+        let mut current = self.current_attachments.lock().unwrap();
+        if current.get(&(session.to_string(), client_id.to_string())) == Some(&attachment_id) {
+            current.remove(&(session.to_string(), client_id.to_string()));
+        }
         Box::pin(async { Ok(()) })
     }
     fn send_input<'a>(
@@ -3731,6 +3782,14 @@ impl ControlApi for PluginsStatusApi {
     ) -> BoxFuture<'a, ControlResult<()>> {
         panic!("unexpected detach")
     }
+    fn detach_attachment<'a>(
+        &'a self,
+        _client_id: &'a str,
+        _session: &'a str,
+        _attachment_id: u64,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected detach_attachment")
+    }
     fn send_input<'a>(
         &'a self,
         _session: &'a str,
@@ -4538,9 +4597,8 @@ async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
     cond()
 }
 
-/// A gRPC attach must unregister its client when the stream ends, exactly as
-/// the WebSocket adapter does; otherwise the session keeps counting it as
-/// attached (and holds off the relay lease) until it next prints.
+/// A gRPC attach must unregister the expected client and session when an idle
+/// response is dropped; no frame arrival should be needed to notice hangup.
 #[cfg(feature = "control-grpc")]
 #[tokio::test]
 async fn grpc_attach_detaches_its_client_when_the_stream_ends() {
@@ -4564,13 +4622,67 @@ async fn grpc_attach_detaches_its_client_when_the_stream_ends() {
         ))
         .await
         .unwrap();
-    // FakeApi's frame channel is already closed: snapshot, then end.
-    let events: Vec<_> = reply.into_inner().collect().await;
-    assert_eq!(events.len(), 1, "the snapshot frame");
+    // Keep the frame sender alive so only dropping the response detects hangup.
+    let mut stream = reply.into_inner();
+    assert!(stream.next().await.is_some(), "the snapshot frame");
+    drop(stream);
     assert!(
-        eventually(|| r.api.calls().iter().any(|c| c == "detach")).await,
-        "attach stream ended without detaching: {:?}",
+        eventually(|| r.api.calls().iter().any(|c| c == "detach_attachment:c1:s1:1")).await,
+        "idle attach stream did not detach its client and session: {:?}",
         r.api.calls()
+    );
+}
+
+/// Replacing a client's old frame sender wakes its producer, but cleanup must
+/// preserve the replacement subscription that reused the client ID.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_old_attach_cleanup_preserves_replacement_subscription() {
+    use super::grpc::proto;
+    use futures_util::StreamExt as _;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let grpc = grpc_rig(&r);
+    let request = || {
+        grpc_request(
+            &r,
+            "write",
+            proto::AttachRequest {
+                client_id: "c1".into(),
+                session: "s1".into(),
+                ..Default::default()
+            },
+        )
+    };
+    let mut old = grpc.attach(request()).await.unwrap().into_inner();
+    assert!(old.next().await.is_some(), "old snapshot");
+    let mut replacement = grpc.attach(request()).await.unwrap().into_inner();
+    assert!(replacement.next().await.is_some(), "replacement snapshot");
+    assert!(
+        eventually(|| r.api.calls().iter().any(|c| c == "detach_attachment:c1:s1:1")).await
+    );
+
+    let delta = EventFrame::PaneDelta {
+        session: "s1".into(),
+        seq: 1,
+        bytes: b"live".to_vec(),
+    };
+    let replacement_sender = r.api.attachment_senders.lock().unwrap()[&2].clone();
+    replacement_sender
+        .send(delta)
+        .await
+        .unwrap();
+    assert!(
+        replacement.next().await.is_some(),
+        "replacement should receive a delta"
+    );
+    assert_eq!(
+        r.api.current_attachments
+            .lock()
+            .unwrap()
+            .get(&("s1".into(), "c1".into())),
+        Some(&2)
     );
 }
 
@@ -4664,6 +4776,18 @@ async fn grpc_wait_rejects_an_unknown_condition_kind() {
 
     let r = rig(false);
     let grpc = grpc_rig(&r);
+    let default = grpc
+        .wait(grpc_request(
+            &r,
+            "read",
+            proto::WaitRequest {
+                session: "s1".into(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+    assert_eq!(default.into_inner().condition, "exited");
     let error = grpc
         .wait(grpc_request(
             &r,
@@ -4677,9 +4801,10 @@ async fn grpc_wait_rejects_an_unknown_condition_kind() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
-    assert!(
-        !r.api.calls().iter().any(|c| c.starts_with("wait")),
-        "{:?}",
+    assert_eq!(
+        r.api.calls().iter().filter(|c| c.starts_with("wait:")).count(),
+        1,
+        "only the empty default should reach ControlApi::wait: {:?}",
         r.api.calls()
     );
 }
