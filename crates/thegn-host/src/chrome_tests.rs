@@ -2909,6 +2909,34 @@ fn plugin_view_advances_by_the_sanitized_span_width() {
     assert!(text.starts_with("a\u{FFFD}bc"), "{text:?}");
 }
 
+/// Regression: a leading combining grapheme has zero Unicode display width,
+/// but the terminal surface reserves a cell for it; clipping and the next
+/// span's origin must use the same painted-cell measure.
+#[test]
+fn plugin_view_clips_and_advances_by_painted_grapheme_width() {
+    use thegn_core::plugin_api::{Span, StyleRole, View};
+
+    let view = View::line([
+        Span::styled("\u{0301}ab", StyleRole::Default),
+        Span::styled("cd", StyleRole::Default),
+    ]);
+    let mut surface = Surface::new(4, 1);
+    draw_plugin_view(
+        &mut surface,
+        Rect {
+            x: 0,
+            y: 0,
+            cols: 4,
+            rows: 1,
+        },
+        &view,
+        theme::TEAL,
+    );
+    let text = surface.screen_chars_to_string();
+    assert!(text.starts_with("\u{0301}abc"), "{text:?}");
+    assert!(!text.contains('d'), "second span must be clipped: {text:?}");
+}
+
 /// Regression: the worktree leaf was measured raw but painted sanitized, so a
 /// zero-width character in the name made the label one cell wider than its
 /// reservation and the issue badge painted over its last letter.
@@ -2940,6 +2968,49 @@ fn worktree_label_reserves_its_sanitized_width() {
     assert!(
         text.contains("fe\u{FFFD}at \u{25c8}412"),
         "label and badge must both be whole: {text:?}"
+    );
+}
+
+/// Regression: the issue badge itself must be measured after sanitization, or
+/// zero-width characters in its number let the first tab chip overwrite it.
+#[test]
+fn issue_badge_reserves_its_sanitized_width_before_tab_hits() {
+    let model = FrameModel {
+        worktree: "example-host/feature".into(),
+        tabs: vec!["1".into(), "2".into()],
+        panel: crate::panel::PanelData {
+            tracker_links: vec!["linear:ABC-412".into()],
+            tracker_issues: vec![thegn_core::issue::Issue {
+                id: "linear:ABC-412".into(),
+                number: "4\u{200B}\u{200B}\u{200B}12".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 80,
+        rows: 1,
+    };
+    let mut surface = Surface::new(80, 1);
+    draw_center_tabs(&mut surface, strip, &model);
+    let row: Vec<char> = surface.screen_chars_to_string().chars().collect();
+    let badge: Vec<char> = "feature \u{25c8}4\u{FFFD}\u{FFFD}\u{FFFD}12".chars().collect();
+    let badge_start = row
+        .windows(badge.len())
+        .position(|cells| cells == badge.as_slice())
+        .expect("full sanitized issue badge should be painted");
+    let first_tab = strip_chip_spans(&model, strip)
+        .first()
+        .expect("first tab should have a hit span")
+        .0;
+    assert!(
+        first_tab >= badge_start + badge.len(),
+        "first tab hit at {first_tab} overlaps badge ending at {}",
+        badge_start + badge.len()
     );
 }
 

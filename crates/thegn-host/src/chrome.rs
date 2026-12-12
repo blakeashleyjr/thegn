@@ -272,13 +272,14 @@ pub fn draw_plugin_view(
         let fg = plugin_span_color(span, accent_rgb);
         let bg = col(S::Bg1);
         let max_cols = max_x.saturating_sub(x);
-        // Measure the text as painted: `draw_text` replaces zero-width and
-        // bidi controls with a one-cell `�`, so advancing by the raw width
-        // would let the next span overwrite this one's tail.
+        // Measure the text as painted: sanitization replaces zero-width and
+        // bidi controls, and the surface reserves one cell for standalone
+        // zero-width graphemes. Raw display width can let the next span
+        // overwrite this one's tail.
         let safe = crate::chrome_text::chrome_safe_text(&span.text);
-        let clipped = crate::seg::take_cols(&safe, max_cols);
+        let clipped = crate::chrome_text::take_painted_cols(&safe, max_cols);
         draw_text(surface, x, rect.y, clipped, fg, bg, max_cols);
-        x += crate::seg::cells(clipped);
+        x += crate::chrome_text::painted_cells(clipped);
     }
 }
 
