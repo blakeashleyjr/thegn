@@ -707,6 +707,17 @@ impl HostContract {
         &self,
         manifest: &PluginManifest,
     ) -> Result<NegotiatedManifest, PluginApiError> {
+        self.negotiate_in_mode(manifest, None)
+    }
+
+    /// Mode and cadence are checked before the duplicate checks, so a
+    /// contribution refused for its mode or cadence never claims an id,
+    /// surface, or the issue-provider slot from a later valid one.
+    fn negotiate_in_mode(
+        &self,
+        manifest: &PluginManifest,
+        mode: Option<PluginMode>,
+    ) -> Result<NegotiatedManifest, PluginApiError> {
         validate_manifest_bounds(manifest)?;
         if manifest.api.major != self.api_version.major
             || manifest.api.minor > self.api_version.minor
@@ -775,6 +786,10 @@ impl HostContract {
                     "extension point {} requires a surface",
                     contrib.extension_point.wire_name()
                 ))
+            } else if let Some(reason) = mode.and_then(|mode| {
+                support.and_then(|row| mode_or_cadence_rejection(row, contrib, mode))
+            }) {
+                Some(reason)
             } else if accepted_ids.contains(contrib.id.as_str()) {
                 Some(format!("duplicate contribution id {}", contrib.id.as_str()))
             } else if let Some(surface) = &contrib.surface
@@ -817,7 +832,7 @@ impl HostContract {
     /// Negotiate a runnable plugin spec, adding mode and cadence checks that
     /// cannot be decided from a manifest alone.
     pub fn negotiate_spec(&self, spec: &PluginSpec) -> Result<NegotiatedManifest, PluginApiError> {
-        let mut neg = self.negotiate(&spec.manifest)?;
+        let mut neg = self.negotiate_in_mode(&spec.manifest, Some(spec.mode))?;
         // Runtime `register` must match an accepted declaration. Repeating an
         // identical registration is idempotent; registrations cannot add new
         // contributions after startup.
@@ -826,37 +841,6 @@ impl HostContract {
                 row.state == SupportState::Wired && row.modes.contains(&spec.mode)
             })
         });
-        let accepted = std::mem::take(&mut neg.accepted_contributions);
-        for contribution in accepted {
-            let rejection = self.support_for(&contribution.extension_point).and_then(|row| {
-                if !row.modes.contains(&spec.mode) {
-                    Some(format!(
-                        "extension point {} does not support mode {}; supported modes: {}",
-                        contribution.extension_point.wire_name(),
-                        spec.mode.wire_name(),
-                        row.mode_names().join(",")
-                    ))
-                } else if !row.cadences.contains(&contribution.cadence.kind()) {
-                    Some(format!(
-                        "extension point {} does not support cadence {}; supported cadences: {}",
-                        contribution.extension_point.wire_name(),
-                        contribution.cadence.kind().as_str(),
-                        row.cadence_names().join(",")
-                    ))
-                } else {
-                    None
-                }
-            });
-            if let Some(reason) = rejection {
-                neg.unsupported_contributions.push(contribution.clone());
-                neg.rejected_contributions.push(ContributionRejection {
-                    contribution,
-                    reason,
-                });
-            } else {
-                neg.accepted_contributions.push(contribution);
-            }
-        }
         let background = Capability::new("background", "sync");
         if spec.background
             && spec.mode == PluginMode::Resident
@@ -866,6 +850,30 @@ impl HostContract {
             neg.granted.insert(background);
         }
         Ok(neg)
+    }
+}
+
+fn mode_or_cadence_rejection(
+    row: &ExtensionPointSupport,
+    contribution: &Contribution,
+    mode: PluginMode,
+) -> Option<String> {
+    if !row.modes.contains(&mode) {
+        Some(format!(
+            "extension point {} does not support mode {}; supported modes: {}",
+            contribution.extension_point.wire_name(),
+            mode.wire_name(),
+            row.mode_names().join(",")
+        ))
+    } else if !row.cadences.contains(&contribution.cadence.kind()) {
+        Some(format!(
+            "extension point {} does not support cadence {}; supported cadences: {}",
+            contribution.extension_point.wire_name(),
+            contribution.cadence.kind().as_str(),
+            row.cadence_names().join(",")
+        ))
+    } else {
+        None
     }
 }
 
@@ -4288,6 +4296,41 @@ timeout_secs = 5
             background: false,
             trusted_native: false,
         }
+    }
+
+    #[test]
+    fn cadence_rejected_contribution_does_not_claim_the_issue_provider_slot() {
+        // The first IssueProvider asks for an unsupported cadence; the second is
+        // valid. Rejecting the first must not leave the second refused as a
+        // duplicate of a provider that was never accepted.
+        let host = current_host_contract();
+        let mut spec = support_spec(
+            ExtensionPoint::IssueProvider,
+            vec![Capability::new("surface", "provider")],
+            PluginMode::Resident,
+        );
+        spec.manifest.contributions[0].cadence = CadenceHint::Interval { millis: 1000 };
+        let mut valid = spec.manifest.contributions[0].clone();
+        valid.id = ContributionId::new("support-test.valid");
+        valid.surface = Some(SurfaceId::new("support-test.valid-surface"));
+        valid.cadence = CadenceHint::OnDemand;
+        spec.manifest.contributions.push(valid);
+
+        let negotiated = host.negotiate_spec(&spec).unwrap();
+        let accepted: Vec<_> = negotiated
+            .accepted_contributions
+            .iter()
+            .map(|contribution| contribution.id.as_str())
+            .collect();
+        assert_eq!(accepted, ["support-test.valid"]);
+        assert_eq!(negotiated.rejected_contributions.len(), 1);
+        assert!(
+            negotiated.rejected_contributions[0]
+                .reason
+                .contains("does not support cadence interval"),
+            "{:?}",
+            negotiated.rejected_contributions
+        );
     }
 
     #[test]
