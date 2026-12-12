@@ -87,49 +87,66 @@ pub(crate) fn scan_excluding(path: &Path, submodule_paths: &[String]) -> ScanOut
     if !path.is_dir() {
         return ScanOutcome::Unavailable;
     }
-    // Tokei roots its exclude overrides at the process cwd, not at the walked
-    // path, so a relative `**/<sub>` glob matched every same-named directory
-    // at any depth (a submodule at `lib` hid the superproject's `src/lib/`).
-    // Walk the absolute root and anchor each boundary to it instead.
+    // Prune boundary paths using native components before handing the remaining
+    // roots to Tokei. Glob strings cannot represent non-UTF-8 Unix components,
+    // and globset's separator normalization makes native Windows paths brittle.
     let root = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let excludes: Vec<String> = submodule_paths
+    let boundaries: Vec<std::path::PathBuf> = submodule_paths
         .iter()
         .map(|candidate| candidate.trim())
         .filter(|candidate| thegn_core::submodule::validate_submodule_path(candidate).is_ok())
-        .map(|candidate| anchored_exclude(&root, candidate))
+        .map(std::path::PathBuf::from)
         .collect();
-    let exclude_refs: Vec<&str> = excludes.iter().map(String::as_str).collect();
+    let roots = scan_roots_excluding(&root, &boundaries);
     let mut languages = tokei::Languages::new();
     let config = tokei::Config {
         treat_doc_strings_as_comments: Some(true),
         ..Default::default()
     };
     run_in_loc_pool(|| {
-        languages.get_statistics(std::slice::from_ref(&root), &exclude_refs, &config)
+        languages.get_statistics(&roots, &[], &config)
     });
     outcome_from_languages(&languages)
 }
 
-/// A gitignore-style exclude that matches exactly `root/candidate` (and, by
-/// the walker's pruning, everything below it). The walked entries are
-/// absolute, so the glob is the absolute path with glob metacharacters
-/// escaped; the leading `**/` absorbs the root `/` the matcher keeps.
-fn anchored_exclude(root: &Path, candidate: &str) -> String {
-    let full = root.join(candidate);
-    let full = full.to_string_lossy();
-    let mut glob = String::from("**/");
-    for ch in full.trim_start_matches('/').chars() {
-        match ch {
-            '*' | '?' | '[' | ']' | '{' | '}' | ' ' => {
-                glob.push('[');
-                glob.push(ch);
-                glob.push(']');
+/// Return Tokei roots that cannot contain any submodule boundary. Only parents
+/// of boundaries are descended; all other paths retain Tokei's normal ignore
+/// handling. Equality and prefix checks are native path-component operations.
+fn scan_roots_excluding(root: &Path, boundaries: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    fn visit(
+        root: &Path,
+        relative: &Path,
+        boundaries: &[std::path::PathBuf],
+        roots: &mut Vec<std::path::PathBuf>,
+    ) {
+        let directory = root.join(relative);
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let child = relative.join(name);
+            if boundaries.iter().any(|boundary| boundary == &child) {
+                continue;
             }
-            '\\' => glob.push_str("\\\\"),
-            _ => glob.push(ch),
+            if boundaries.iter().any(|boundary| boundary.starts_with(&child)) {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    visit(root, &child, boundaries, roots);
+                } else {
+                    roots.push(entry.path());
+                }
+            } else {
+                roots.push(entry.path());
+            }
         }
     }
-    glob
+
+    if boundaries.is_empty() {
+        return vec![root.to_path_buf()];
+    }
+    let mut roots = Vec::new();
+    visit(root, Path::new(""), boundaries, &mut roots);
+    roots
 }
 
 /// Convert Tokei's aggregate while retaining its completeness marker. A
@@ -248,32 +265,90 @@ mod tests {
     /// submodule at `lib` must not also hide the superproject's `src/lib/`
     /// (nor a `vendor/lib` boundary an unrelated `x/vendor/lib`).
     #[test]
-    fn submodule_boundary_is_anchored_to_the_worktree_root() {
+    fn scan_excludes_only_gitmodules_boundaries_with_native_paths() {
         let dir = tempfile::tempdir().unwrap();
         for (file, body) in [
             ("lib/sub.rs", "fn sub() {}\n"),
-            ("src/lib/own.rs", "fn own() {}\n"),
+            ("src/lib/own.rs", "fn own() {}\nfn own2() {}\n"),
             ("vendor/lib/v.rs", "fn v() {}\n"),
-            ("x/vendor/lib/keep.rs", "fn keep() {}\n"),
-            // A glob metacharacter in a boundary is literal, not a class.
-            ("ext[1]/e.rs", "fn e() {}\n"),
-            ("ext1/keep.rs", "fn keep() {}\n"),
+            ("x/vendor/lib/keep.rs", "fn keep() {}\nfn keep2() {}\nfn keep3() {}\n"),
+            // A glob metacharacter in a boundary is a literal path component.
+            ("ext[1]/e.rs", "fn excluded() {}\n"),
+            (
+                "ext1/keep.rs",
+                "fn keep() {}\nfn keep2() {}\nfn keep3() {}\nfn keep4() {}\nfn keep5() {}\n",
+            ),
         ] {
             let path = dir.path().join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, body).unwrap();
         }
-        let ScanOutcome::Complete(Some(report)) = scan_excluding(
-            dir.path(),
-            &["lib".into(), "vendor/lib".into(), "ext[1]".into()],
-        ) else {
+        // Recreate the walked root's absolute suffix below an unrelated
+        // directory (for example `/tmp/wt/mirror/tmp/wt/lib`).
+        #[cfg(unix)]
+        {
+            let repeated = dir
+                .path()
+                .join("mirror")
+                .join(
+                    dir.path()
+                        .components()
+                        .skip(1)
+                        .collect::<std::path::PathBuf>(),
+                )
+                .join("lib/keep.rs");
+            std::fs::create_dir_all(repeated.parent().unwrap()).unwrap();
+            std::fs::write(
+                repeated,
+                "fn repeated() {}\nfn repeated2() {}\nfn repeated3() {}\nfn repeated4() {}\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            dir.path().join(".gitmodules"),
+            concat!(
+                "[submodule \"root-lib\"]\npath = lib\nurl = example\n",
+                "[submodule \"vendor-lib\"]\npath = vendor/lib\nurl = example\n",
+                "[submodule \"literal-bracket\"]\npath = ext[1]\nurl = example\n",
+            ),
+        )
+        .unwrap();
+        let ScanOutcome::Complete(Some(report)) = scan(dir.path()) else {
             panic!("superproject source is countable");
         };
         assert_eq!(
             report.langs.iter().map(|lang| lang.files).sum::<usize>(),
-            3,
-            "only src/lib/own.rs, x/vendor/lib/keep.rs and ext1/keep.rs are superproject files"
+            4,
+            "only source outside exact .gitmodules boundaries is counted"
         );
+        #[cfg(unix)]
+        assert_eq!(report.total_code, 18, "distinct line totals catch bracket glob errors");
+        #[cfg(windows)]
+        assert_eq!(report.total_code, 14, "distinct line totals catch bracket glob errors");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_excludes_submodule_beneath_non_utf8_root() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join(std::ffi::OsStr::from_bytes(b"wt-\xff"));
+        std::fs::create_dir_all(root.join("vendor/lib")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join(".gitmodules"),
+            "[submodule \"vendor\"]\npath = vendor/lib\nurl = example\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("vendor/lib/sub.rs"), "fn excluded() {}\n").unwrap();
+        std::fs::write(root.join("src/keep.rs"), "fn kept() {}\nfn kept2() {}\n").unwrap();
+
+        let ScanOutcome::Complete(Some(report)) = scan(&root) else {
+            panic!("source outside the submodule is countable");
+        };
+        assert_eq!(report.total_code, 2);
+        assert_eq!(report.langs.iter().map(|lang| lang.files).sum::<usize>(), 1);
     }
 
     #[test]

@@ -11,6 +11,7 @@
 //! color they have already filled. Everything draws in the normal dirty-frame
 //! scratch-surface pass — no timers, no animation.
 
+use finl_unicode::grapheme_clusters::Graphemes;
 use termwiz::color::ColorAttribute;
 use termwiz::surface::Surface;
 use unicode_width::UnicodeWidthStr;
@@ -428,7 +429,7 @@ pub fn draw_splash(surface: &mut Surface, rect: Rect, model: &crate::chrome::Fra
 
     // Center one line made of (text, fg) parts.
     let centered_parts = |surface: &mut Surface, y: usize, parts: &[(&str, ColorAttribute)]| {
-        let w: usize = parts.iter().map(|(t, _)| UnicodeWidthStr::width(*t)).sum();
+        let w: usize = parts.iter().map(|(t, _)| paint_cols(t)).sum();
         let mut x = rect.x + rect.cols.saturating_sub(w) / 2;
         for (t, fg) in parts {
             // Parts wider than the rect run `x` past its right edge; clip the
@@ -438,8 +439,13 @@ pub fn draw_splash(surface: &mut Surface, rect: Rect, model: &crate::chrome::Fra
             if room == 0 {
                 break;
             }
-            chrome::draw_text(surface, x, y, t, *fg, bg, room);
-            x += UnicodeWidthStr::width(*t);
+            // `take_cols` measures a leading zero-width grapheme as zero, but
+            // termwiz reserves one cell to paint it. Budget that cell here.
+            let zero_width = Graphemes::new(t)
+                .filter(|grapheme| UnicodeWidthStr::width(*grapheme) == 0)
+                .count();
+            chrome::draw_text(surface, x, y, t, *fg, bg, room.saturating_sub(zero_width));
+            x += paint_cols(t);
         }
     };
 
@@ -574,6 +580,14 @@ pub fn draw_splash(surface: &mut Surface, rect: Rect, model: &crate::chrome::Fra
         }
         SplashVariant::None => {}
     }
+}
+
+/// Cell width as consumed by the surface painter, which reserves at least one
+/// cell for each grapheme, including a standalone combining mark.
+fn paint_cols(text: &str) -> usize {
+    Graphemes::new(text)
+        .map(|grapheme| UnicodeWidthStr::width(grapheme).max(1))
+        .sum()
 }
 
 /// A line painter: centers `(text, fg)` parts on a row (see `draw_splash`'s
@@ -933,6 +947,27 @@ mod tests {
             let outside: String = line.chars().skip(rect.cols).collect();
             assert_eq!(outside.trim(), "", "drew past the rect: {line:?}");
         }
+    }
+
+    #[test]
+    fn text_splash_combining_label_stays_inside_inset_rect() {
+        use crate::chrome::LoadStep;
+
+        let mut s = Surface::new(52, 3);
+        let rect = Rect {
+            x: 10,
+            y: 0,
+            cols: 32,
+            rows: 3,
+        };
+        let model = crate::chrome::FrameModel {
+            load_steps: vec![LoadStep::active(format!("\u{301}{}", "a".repeat(20)))],
+            ..Default::default()
+        };
+        draw_splash(&mut s, rect, &model);
+        let cells = s.screen_cells();
+        assert_eq!(cells[1][rect.x - 1].str(), " ", "left neighbor");
+        assert_eq!(cells[1][rect.x + rect.cols].str(), " ", "right neighbor");
     }
 
     /// An idle-splash chord longer than the block is clipped at the rect's
