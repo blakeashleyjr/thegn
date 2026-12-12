@@ -54,10 +54,15 @@ impl ZoneStore for Db {
     }
 
     fn rename_zone(&self, zone_id: i64, new_name: &str) -> Result<()> {
-        self.conn().execute(
+        let changed = self.conn().execute(
             "UPDATE zones SET name=?2 WHERE zone_id=?1",
             params![zone_id, new_name],
         )?;
+        // The id was resolved by name in a separate step; a concurrent delete
+        // must surface as an error, not a reported-but-lost rename.
+        if changed == 0 {
+            anyhow::bail!("zone {zone_id} no longer exists");
+        }
         Ok(())
     }
 
@@ -99,11 +104,28 @@ impl ZoneStore for Db {
     }
 
     fn assign_workspace_zone(&self, repo_path: &str, zone: Option<i64>) -> Result<()> {
-        self.conn().execute(
-            "UPDATE workspaces SET zone_id=?2 WHERE repo_path=?1",
-            params![repo_path, zone],
-        )?;
-        Ok(())
+        // Callers resolve a zone name to an id in a separate step, so a
+        // concurrent `delete_zone` can free the id first. Writing it anyway
+        // would leave a dangling `zone_id` (the workspace silently renders
+        // unzoned, and a later `create_zone` may recycle the id) while the
+        // caller reports success. Check and write in one transaction.
+        self.transaction(|db| {
+            if let Some(zone_id) = zone {
+                let exists: bool = db.conn().query_row(
+                    "SELECT EXISTS(SELECT 1 FROM zones WHERE zone_id=?1)",
+                    params![zone_id],
+                    |r| r.get(0),
+                )?;
+                if !exists {
+                    anyhow::bail!("zone {zone_id} no longer exists");
+                }
+            }
+            db.conn().execute(
+                "UPDATE workspaces SET zone_id=?2 WHERE repo_path=?1",
+                params![repo_path, zone],
+            )?;
+            Ok(())
+        })
     }
 
     fn zone_of_workspace(&self, repo_path: &str) -> Result<Option<ZoneRow>> {
@@ -274,6 +296,46 @@ mod tests {
             )
             .unwrap();
         assert_eq!(dangling, 0, "no dangling zone_id survives the delete");
+    }
+
+    #[test]
+    fn assign_to_a_deleted_zone_is_refused_and_leaves_membership_unchanged() {
+        let db = db();
+        let keep = db.create_zone("keep", 1).unwrap();
+        let gone = db.create_zone("gone", 2).unwrap();
+        add_ws(&db, "/r");
+        db.assign_workspace_zone("/r", Some(keep)).unwrap();
+        // The id was resolved by name, then a concurrent `zone rm` freed it.
+        assert_eq!(
+            db.delete_zone(gone, false).unwrap(),
+            ZoneDeleteOutcome::Deleted
+        );
+        let err = db.assign_workspace_zone("/r", Some(gone)).unwrap_err();
+        assert!(err.to_string().contains("no longer exists"), "{err:#}");
+        assert_eq!(db.zone_of_workspace("/r").unwrap().unwrap().name, "keep");
+        let dangling: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM workspaces WHERE zone_id=?1",
+                params![gone],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dangling, 0, "no dangling zone_id is written");
+    }
+
+    #[test]
+    fn rename_of_a_deleted_zone_is_reported() {
+        let db = db();
+        let z = db.create_zone("old", 1).unwrap();
+        db.rename_zone(z, "new").unwrap();
+        assert_eq!(db.list_zones().unwrap()[0].name, "new");
+        assert_eq!(
+            db.delete_zone(z, false).unwrap(),
+            ZoneDeleteOutcome::Deleted
+        );
+        let err = db.rename_zone(z, "newer").unwrap_err();
+        assert!(err.to_string().contains("no longer exists"), "{err:#}");
     }
 
     #[test]

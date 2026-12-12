@@ -239,12 +239,18 @@ impl Db {
         {
             return Err(anyhow::Error::new(PrQueueLeased { key: entry.key }));
         }
+        // A landed row's expired claim is not live: the removal path reaps it
+        // (`reap_expired_landed_claim`) before deleting the row, so it must
+        // not refuse here either (a stopped instance never reaps it itself).
+        let now_ms = crate::util::now_ms();
         for path in paths {
             let claimed = self
                 .conn()
                 .query_row(
-                    "SELECT 1 FROM merge_queue WHERE worktree=?1 AND claim_owner IS NOT NULL",
-                    params![path],
+                    "SELECT 1 FROM merge_queue WHERE worktree=?1 AND claim_owner IS NOT NULL
+                       AND NOT (status='landed' AND claim_lease_until_ms IS NOT NULL
+                                AND claim_lease_until_ms<?2)",
+                    params![path, now_ms],
                     |_| Ok(()),
                 )
                 .optional()?;

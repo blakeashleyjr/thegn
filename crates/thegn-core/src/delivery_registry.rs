@@ -128,11 +128,20 @@ pub fn register(
             (string_field(a, "issue"), string_field(a, "project"))
                 .cmp(&(string_field(b, "issue"), string_field(b, "project")))
         });
-        existing.insert("lifecycle".into(), json!(lifecycle));
-        if promote {
-            // A retry must preserve the ratchet's original seven-day archive window.
-            if existing.get("delivered_at").is_none() {
-                existing.insert("delivered_at".into(), json!(registration.delivered_at));
+        // Lifecycle only moves forward: adding an owner to a delivered or
+        // archived change must not drag it back to `active` (which would also
+        // strand its `delivered_at`/`archive_path`, invalid off that state).
+        let current = existing
+            .get("lifecycle")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if lifecycle_rank(current) < lifecycle_rank(lifecycle) {
+            existing.insert("lifecycle".into(), json!(lifecycle));
+            if promote {
+                // A retry must preserve the ratchet's original seven-day archive window.
+                if existing.get("delivered_at").is_none() {
+                    existing.insert("delivered_at".into(), json!(registration.delivered_at));
+                }
             }
         }
     } else {
@@ -300,6 +309,17 @@ fn array_mut<'a>(value: &'a mut Value, key: &str) -> Result<&'a mut Vec<Value>, 
 
 fn string_field<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// Forward order of the delivery lifecycle; unknown values sort first.
+fn lifecycle_rank(lifecycle: &str) -> u8 {
+    match lifecycle {
+        "proposed" => 1,
+        "active" => 2,
+        "delivered-awaiting-archive" => 3,
+        "archived" => 4,
+        _ => 0,
+    }
 }
 
 fn compare_issue_ids(left: &str, right: &str) -> std::cmp::Ordering {
@@ -770,6 +790,45 @@ mod tests {
             "delivered-awaiting-archive"
         );
         assert_eq!(delivered_index["entries"][0]["delivered_at"], "2026-12-02");
+    }
+
+    #[test]
+    fn registering_another_owner_never_regresses_a_delivered_or_archived_entry() {
+        let issues = r#"{"schema_version":1,"scope":"baseline issue inventory for registry tests","issues":[{"issue":"THE-999999999","project":"Project","changes":["delivered-change","shipped-change"]}]}"#;
+        let index = r#"{"schema_version":1,"projects":["Project"],"entries":[{"change":"delivered-change","lifecycle":"delivered-awaiting-archive","delivered_at":"2026-12-01","disposition":"alpha-delivery","owners":[{"issue":"THE-999999999","project":"Project"}],"summary":"A delivered registry entry."},{"change":"shipped-change","lifecycle":"archived","archive_path":"openspec/changes/archive/2026-11-01-shipped-change/","disposition":"alpha-delivery","owners":[{"issue":"THE-999999999","project":"Project"}],"summary":"An archived registry entry."}]}"#;
+        let files = RegistryFiles {
+            index: index.into(),
+            issues: issues.into(),
+        };
+        for (change, lifecycle) in [
+            ("delivered-change", "delivered-awaiting-archive"),
+            ("shipped-change", "archived"),
+        ] {
+            for deliver in [false, true] {
+                let registration = Registration {
+                    change,
+                    issue: "THE-1000",
+                    project: "Project",
+                    delivered_at: Some("2026-12-05"),
+                    deliver,
+                };
+                let out = register(&files, &registration, deliver).expect("register owner");
+                let out: Value = serde_json::from_str(&out.index).expect("valid index");
+                let entry = out["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["change"] == change)
+                    .unwrap();
+                assert_eq!(entry["lifecycle"], lifecycle, "{change} deliver={deliver}");
+                assert_eq!(entry["owners"].as_array().unwrap().len(), 2);
+                if lifecycle == "archived" {
+                    assert!(entry.get("delivered_at").is_none());
+                } else {
+                    assert_eq!(entry["delivered_at"], "2026-12-01");
+                }
+            }
+        }
     }
 
     #[test]
