@@ -2,21 +2,31 @@
 # macOS process resource readers used by the long-run perf soak.
 
 perf_macos_fd_count() { # $1 = pid -> open numeric descriptors
-  local pid="${1:-}" output
-  [ -n "$pid" ] || return 1
+  local pid="${1:-}" output count
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   output="$(lsof -nP -Ff -p "$pid" 2>/dev/null)" || return 1
-  printf '%s\n' "$output" | awk '/^f[0-9]+$/ { count++ } END { print count + 0 }'
+  count="$(printf '%s\n' "$output" | awk -v pid="$pid" '
+    /^p[0-9]+$/ { target = substr($0, 2) == pid }
+    target && /^f[0-9]+([[:alpha:]]*)?$/ { count++ }
+    END { if (target && count > 0) print count; else exit 1 }
+  ')" || return 1
+  printf '%s' "$count"
 }
 
 perf_macos_thread_count() { # $1 = pid -> live threads, including the main thread
-  local pid="${1:-}" output
-  [ -n "$pid" ] || return 1
+  local pid="${1:-}" output count
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   output="$(ps -M -o pid= -p "$pid" 2>/dev/null)" || return 1
-  [ -n "$output" ] || return 1
-  printf '%s\n' "$output" | awk 'NF { count++ } END { print count + 0 }'
+  count="$(printf '%s\n' "$output" | awk -v pid="$pid" '
+    NF && $1 == pid { count++ }
+    END { if (count > 0) print count; else exit 1 }
+  ')" || return 1
+  printf '%s' "$count"
 }
 
 perf_ceiling_exceeded() { # observed ceiling -> 0 exceeded, 1 within, 2 invalid input
-  [[ "${1:-}" =~ ^-?[0-9]+$ && "${2:-}" =~ ^[0-9]+$ ]] || return 2
-  (( $1 > $2 ))
+  local observed="${1:-}" ceiling="${2:-}"
+  [[ "$observed" =~ ^-?[0-9]+$ && "$ceiling" =~ ^[0-9]+$ ]] || return 2
+  awk -v observed="$observed" -v ceiling="$ceiling" \
+    'BEGIN { exit !(observed + 0 > ceiling + 0) }'
 }

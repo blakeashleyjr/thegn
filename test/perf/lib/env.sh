@@ -246,6 +246,17 @@ perf_watch_process_group() {
 # fixture. Podman overlay layers may be owned by its user namespace, so remove
 # them through `podman unshare` before trying ordinary rm.
 perf_cleanup() {
+  local owned_job
+  if [ -n "${PERF_SAMPLER_JOBS:-}" ]; then
+    for owned_job in $PERF_SAMPLER_JOBS; do
+      kill "$owned_job" 2>/dev/null || true
+      wait "$owned_job" 2>/dev/null || true
+    done
+  fi
+  if [ -n "${PERF_OWNED_DAEMON_PID:-}" ]; then
+    kill "$PERF_OWNED_DAEMON_PID" 2>/dev/null || true
+    wait "$PERF_OWNED_DAEMON_PID" 2>/dev/null || true
+  fi
   local pgid ppid pidfile
   if [ "${#PERF_PROCESS_GROUPS[@]}" -gt 0 ]; then
     for pgid in "${PERF_PROCESS_GROUPS[@]}"; do

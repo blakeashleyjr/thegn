@@ -247,8 +247,12 @@ For a long-run resource soak on the 40-worktree fixture, request a two-hour
 measurement window explicitly:
 
 ```sh
-just bench-soak-daemon --window-ms 7200000 --json
+bash test/perf/cpu-sample.sh --scenario soak-daemon --window-ms 7200000 --json
 ```
+
+Use the prebuilt `target/release/thegn` binary from the reviewed commit. The direct
+harness invocation keeps the JSON result as the only stdout payload; `just`
+prints the release guard's binary banner before invoking the harness.
 
 The Darwin path measures host and daemon RSS, numeric open descriptors, and
 live threads, then enforces descriptor and thread growth ceilings. Linux also

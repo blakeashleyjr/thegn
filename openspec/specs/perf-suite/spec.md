@@ -86,9 +86,14 @@ MUST NOT invent a default ceiling.
 
 The macOS soak SHALL sample numeric open descriptors and live threads for the
 host, and for the pane daemon in `soak-daemon`, at the settled window boundaries.
-It SHALL enforce the configured descriptor-growth and thread-growth ceilings,
-and SHALL fail as a harness error when either counter cannot be read. It SHALL
+It SHALL sample thread high-water and RSS against the same bounded measurement
+window. A row is valid only when the reported PID matches the requested process
+and at least one numeric descriptor or thread row was read. Header-only,
+pseudo-descriptor-only, and failed reads SHALL fail as harness errors. It SHALL
+enforce the configured descriptor-growth and thread-growth ceilings, and SHALL
 not report unavailable child, zombie, or read-syscall counters as measured zeros.
+These Darwin resource probes SHALL run for `soak` and `soak-daemon`, not the
+short `idle` or `steady-workload` scenarios.
 
 #### Scenario: macOS host resources remain bounded
 
