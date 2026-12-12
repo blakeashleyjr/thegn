@@ -274,9 +274,10 @@ environment plus `THEGN_EVENT`, `THEGN_REPO_ROOT`, `THEGN_WORKTREE`,
 environment. Each hook has a timeout (default 120 s, `timeout_secs` per
 entry); on timeout the process group is killed and the hook counts as failed.
 Output MUST be captured to a per-worktree state-dir log and a failure
-notification MUST include its tail. Completion is delivered over the existing
-refresh channel with a `TerminalWaker` pulse — no polling, preserving the
-idle invariant — and hook processes join the shared resource slice so they
+notification MUST include its tail, with credential-shaped output lines
+redacted before the tail is shortened. Completion is delivered over the
+existing refresh channel with a `TerminalWaker` pulse — no polling, preserving
+the idle invariant — and hook processes join the shared resource slice so they
 cannot escape `[sandbox.limits]`.
 
 #### Scenario: A hung hook is bounded
