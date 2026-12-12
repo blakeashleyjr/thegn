@@ -199,7 +199,8 @@ message WorktreeInfo {
 
 message WaitRequest {
   string session = 1;
-  // kind: exited | idle | blocked | done | output_matches
+  // kind: exited | idle | blocked | done | output_matches (empty = exited;
+  // anything else is INVALID_ARGUMENT)
   string condition_kind = 2;
   string regex = 3;           // only for output_matches
   optional int64 timeout_ms = 4;

@@ -34,6 +34,10 @@ struct FakeApi {
     issue_patches: Mutex<Vec<thegn_core::issue::IssuePatch>>,
     fail_issues_list_with_resource_exhausted: std::sync::atomic::AtomicBool,
     events: std::sync::OnceLock<tokio::sync::broadcast::Sender<Arc<EventFrame>>>,
+    /// What `list_sessions` answers (empty by default).
+    sessions: Mutex<Vec<SessionInfo>>,
+    /// Every `split` spec, in call order.
+    split_specs: Mutex<Vec<OpenSpec>>,
 }
 
 impl FakeApi {
@@ -165,7 +169,23 @@ impl ControlApi for FakeApi {
 
     fn list_sessions(&self) -> BoxFuture<'_, ControlResult<Vec<SessionInfo>>> {
         self.record("list_sessions");
-        Box::pin(async { Ok(vec![]) })
+        let sessions = self.sessions.lock().unwrap().clone();
+        Box::pin(async move { Ok(sessions) })
+    }
+    fn split<'a>(
+        &'a self,
+        session: &'a str,
+        _dir: super::SplitDir,
+        spec: OpenSpec,
+    ) -> BoxFuture<'a, ControlResult<SessionInfo>> {
+        self.record(&format!("split:{session}"));
+        self.split_specs.lock().unwrap().push(spec);
+        Box::pin(async {
+            Ok(SessionInfo {
+                id: "s2".into(),
+                ..Default::default()
+            })
+        })
     }
     fn shared_layout<'a>(
         &'a self,
@@ -4480,5 +4500,186 @@ async fn the_default_confined_open_fails_closed() {
     assert!(
         err.to_string()
             .contains(thegn_core::lead_confine::REFUSAL_PREFIX)
+    );
+}
+
+#[cfg(feature = "control-grpc")]
+fn grpc_rig(r: &Rig) -> super::grpc::GrpcControl {
+    use thegn_core::store::ControlStore;
+    super::grpc::GrpcControl {
+        api: r.api.clone(),
+        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        local_admin: false,
+        daemon_euid: None,
+        server_label: "test thegn".into(),
+    }
+}
+
+#[cfg(feature = "control-grpc")]
+fn grpc_request<T>(r: &Rig, scope: &str, message: T) -> tonic::Request<T> {
+    let bearer = token(r, scope);
+    let mut request = tonic::Request::new(message);
+    request
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
+    request
+}
+
+/// Wait (bounded) until `cond` holds; the gRPC stream producers run on
+/// spawned tasks.
+#[cfg(feature = "control-grpc")]
+async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
+    for _ in 0..200 {
+        if cond() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    cond()
+}
+
+/// A gRPC attach must unregister its client when the stream ends, exactly as
+/// the WebSocket adapter does; otherwise the session keeps counting it as
+/// attached (and holds off the relay lease) until it next prints.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_attach_detaches_its_client_when_the_stream_ends() {
+    use super::grpc::proto;
+    use futures_util::StreamExt as _;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let grpc = grpc_rig(&r);
+    let reply = grpc
+        .attach(grpc_request(
+            &r,
+            "write",
+            proto::AttachRequest {
+                client_id: "c1".into(),
+                session: "s1".into(),
+                observer: false,
+                rows: 24,
+                cols: 80,
+            },
+        ))
+        .await
+        .unwrap();
+    // FakeApi's frame channel is already closed: snapshot, then end.
+    let events: Vec<_> = reply.into_inner().collect().await;
+    assert_eq!(events.len(), 1, "the snapshot frame");
+    assert!(
+        eventually(|| r.api.calls().iter().any(|c| c == "detach")).await,
+        "attach stream ended without detaching: {:?}",
+        r.api.calls()
+    );
+}
+
+/// Dropping a gRPC event stream must release the broadcast receiver right
+/// away, not only after the next published event.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_events_release_the_subscription_when_the_client_hangs_up() {
+    use super::grpc::proto;
+    use futures_util::StreamExt as _;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let grpc = grpc_rig(&r);
+    let mut stream = grpc
+        .events(grpc_request(&r, "read", proto::EventsRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(stream.next().await.is_some(), "hello frame");
+    assert_eq!(r.api.event_receivers(), 1);
+    drop(stream);
+    assert!(
+        eventually(|| r.api.event_receivers() == 0).await,
+        "an idle feed kept its subscription after the client hung up"
+    );
+}
+
+/// `SplitRequest` documents "empty cwd / 0 rows,cols = inherit the target's";
+/// the new pane must also land in the target's worktree, and a split of an
+/// unknown or finished session is NOT_FOUND, as on HTTP.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_split_inherits_the_live_targets_worktree_cwd_and_geometry() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    *r.api.sessions.lock().unwrap() = vec![
+        SessionInfo {
+            id: "s1".into(),
+            worktree: Some("/w".into()),
+            cwd: Some("/w/sub".into()),
+            rows: 40,
+            cols: 120,
+            ..Default::default()
+        },
+        SessionInfo {
+            id: "dead".into(),
+            exited_at_ms: Some(1),
+            ..Default::default()
+        },
+    ];
+    let grpc = grpc_rig(&r);
+    let split = |session: &str, dir: &str| proto::SplitRequest {
+        session: session.into(),
+        dir: dir.into(),
+        argv: vec!["sh".into()],
+        ..Default::default()
+    };
+    grpc.split(grpc_request(&r, "write", split("s1", "")))
+        .await
+        .unwrap();
+    let spec = r.api.split_specs.lock().unwrap()[0].clone();
+    assert_eq!(spec.worktree.as_deref(), Some("/w"));
+    assert_eq!(spec.cwd.as_deref(), Some("/w/sub"));
+    assert_eq!((spec.rows, spec.cols), (40, 120));
+
+    for missing in ["nope", "dead"] {
+        let error = grpc
+            .split(grpc_request(&r, "write", split(missing, "down")))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::NotFound, "{missing}");
+    }
+    let error = grpc
+        .split(grpc_request(&r, "write", split("s1", "left")))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(r.api.split_specs.lock().unwrap().len(), 1);
+}
+
+/// An unknown `condition_kind` (a typo such as `idel`) is refused instead of
+/// silently waiting for the PTY to exit.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_wait_rejects_an_unknown_condition_kind() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let grpc = grpc_rig(&r);
+    let error = grpc
+        .wait(grpc_request(
+            &r,
+            "read",
+            proto::WaitRequest {
+                session: "s1".into(),
+                condition_kind: "idel".into(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(
+        !r.api.calls().iter().any(|c| c.starts_with("wait")),
+        "{:?}",
+        r.api.calls()
     );
 }
