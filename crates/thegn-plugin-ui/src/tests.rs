@@ -549,3 +549,112 @@ fn rechoosing_current_choice_emits_no_change_or_version_bump() {
     assert!(!out.intents.iter().any(|e| matches!(e, AppEvent::Change(_))));
     assert_eq!(ui.forms.values().next().unwrap().version, 0);
 }
+
+#[test]
+fn choice_popup_closes_when_form_instance_changes() {
+    let mut first = form("a", "one", "raw-a");
+    if let Widget::Form { fields, .. } = &mut first.root {
+        fields[0].kind = FieldKind::Choice;
+        fields[0].choices = vec![
+            ChoiceOption {
+                id: "a".into(),
+                label: "Alpha".into(),
+                value: "raw-a".into(),
+                disabled: false,
+            },
+            ChoiceOption {
+                id: "b".into(),
+                label: "Beta".into(),
+                value: "raw-b".into(),
+                disabled: false,
+            },
+        ];
+    }
+    let mut ui = ui(first);
+    ui.input(InputEvent::key(Key::Enter));
+    assert!(ui.popup.is_some());
+
+    let mut refreshed = form("a", "two", "raw-b");
+    if let Widget::Form { fields, .. } = &mut refreshed.root {
+        fields[0].kind = FieldKind::Choice;
+        fields[0].choices = vec![
+            ChoiceOption {
+                id: "a".into(),
+                label: "Alpha".into(),
+                value: "raw-a".into(),
+                disabled: false,
+            },
+            ChoiceOption {
+                id: "b".into(),
+                label: "Beta".into(),
+                value: "raw-b".into(),
+                disabled: false,
+            },
+        ];
+    }
+    ui.replace_view(refreshed).unwrap();
+    assert!(ui.popup.is_none());
+    let out = ui.input(InputEvent::key(Key::Enter));
+    assert!(!out.intents.iter().any(|event| matches!(event, AppEvent::Change(_))));
+    assert_eq!(value(&ui, "a", "two"), "raw-b");
+}
+
+#[test]
+fn choice_popup_closes_when_field_becomes_uneditable() {
+    for (disabled, read_only) in [(true, false), (false, true)] {
+        let mut initial = form("a", "one", "raw-a");
+        if let Widget::Form { fields, .. } = &mut initial.root {
+            fields[0].kind = FieldKind::Choice;
+            fields[0].choices = vec![ChoiceOption {
+                id: "b".into(),
+                label: "Beta".into(),
+                value: "raw-b".into(),
+                disabled: false,
+            }];
+        }
+        let mut ui = ui(initial);
+        ui.input(InputEvent::key(Key::Enter));
+        assert!(ui.popup.is_some());
+
+        let mut refreshed = form("a", "one", "raw-a");
+        if let Widget::Form { fields, .. } = &mut refreshed.root {
+            fields[0].kind = FieldKind::Choice;
+            fields[0].disabled = disabled;
+            fields[0].read_only = read_only;
+            fields[0].choices = vec![ChoiceOption {
+                id: "b".into(),
+                label: "Beta".into(),
+                value: "raw-b".into(),
+                disabled: false,
+            }];
+        }
+        ui.replace_view(refreshed).unwrap();
+        assert!(ui.popup.is_none());
+        let out = ui.input(InputEvent::key(Key::Enter));
+        assert!(!out.intents.iter().any(|event| matches!(event, AppEvent::Change(_))));
+        assert_eq!(value(&ui, "a", "one"), "raw-a");
+    }
+}
+
+#[test]
+fn single_line_selection_and_caret_stay_off_scrolled_helper_row() {
+    let mut view = form("a", "1", "draft");
+    if let Widget::Form { fields, .. } = &mut view.root {
+        fields[0].helper = "helper text".into();
+    }
+    let mut ui = UiEngine::new(Theme::prism());
+    ui.replace_view(view).unwrap();
+    ui.prepare(Rect::new(0, 0, 40, 3));
+    assert_eq!(ui.cursor(), None);
+
+    ui.input(ctrl(Key::Char('a')));
+    let mut buffer = Buffer::empty(Rect::new(0, 0, 40, 3));
+    ui.paint(&mut buffer);
+    let rendered = buffer
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(rendered.contains("helper text"));
+    assert!(!rendered.contains("draft"));
+}

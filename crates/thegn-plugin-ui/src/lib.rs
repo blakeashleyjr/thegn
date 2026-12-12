@@ -81,6 +81,7 @@ struct SelectionState {
 #[derive(Debug, Clone)]
 struct ChoicePopup {
     widget: String,
+    instance: String,
     field: String,
     query: Editor,
     index: usize,
@@ -331,7 +332,28 @@ impl UiEngine {
             self.scopes.contains(s) && (s != &scope || widget_ids.contains(id))
         });
         self.scroll.retain(|id, _| widget_ids.contains(id));
-        if self.popup.as_ref().is_some_and(|p|!widgets.iter().any(|w|matches!(w,Widget::Form{id,fields,..}if *id==p.widget&&fields.iter().any(|f|f.id==p.field)))){self.popup=None;}
+        if self.popup.as_ref().is_some_and(|popup| {
+            !widgets.iter().any(|widget| {
+                matches!(
+                    widget,
+                    Widget::Form {
+                        id,
+                        instance,
+                        fields,
+                        ..
+                    } if id == &popup.widget
+                        && instance == &popup.instance
+                        && fields.iter().any(|field| {
+                            field.id == popup.field
+                                && !field.disabled
+                                && !field.read_only
+                                && (!field.choices.is_empty() || field.kind == FieldKind::Choice)
+                        })
+                )
+            })
+        }) {
+            self.popup = None;
+        }
         for w in &widgets {
             if let Widget::Form {
                 id,
@@ -574,6 +596,7 @@ impl UiEngine {
                                             && !f.read_only
                                             && f.choices.is_empty()
                                             && f.kind != FieldKind::Toggle
+                                            && y >= form.scroll
                                             && x < inner.right()
                                             && cy < inner.bottom()
                                         {
@@ -1057,6 +1080,7 @@ impl UiEngine {
         {
             self.popup = Some(ChoicePopup {
                 widget: id.clone(),
+                instance: instance.clone(),
                 field: f.id.clone(),
                 query: Editor::new(String::new()),
                 index: 0,
@@ -1202,7 +1226,15 @@ impl UiEngine {
         else {
             return UiOutcome::consumed(vec![]);
         };
-        let Some(field) = fields.iter().find(|f| f.id == popup.field) else {
+        if id != &popup.widget || instance != &popup.instance {
+            return UiOutcome::consumed(vec![]);
+        }
+        let Some(field) = fields.iter().find(|f| {
+            f.id == popup.field
+                && !f.disabled
+                && !f.read_only
+                && (!f.choices.is_empty() || f.kind == FieldKind::Choice)
+        }) else {
             return UiOutcome::consumed(vec![]);
         };
         let query = popup.query.text().to_lowercase();
