@@ -45,12 +45,19 @@ pub trait BisectOps: GitBackend {
     /// Start a session, optionally seeding bad/good (each mark checks out
     /// the next candidate, so the caller re-hydrates after every step).
     /// Returns the culprit sha if git already narrowed it to one commit.
+    ///
+    /// The seeds are followed by `--`: without it git reads an argument that
+    /// does not resolve to a commit as the start of a pathspec, so a mistyped
+    /// revision would silently start an unseeded, path-limited session.
     fn bisect_start(
         &self,
         loc: &GitLoc,
         bad: Option<&str>,
         good: Option<&str>,
     ) -> Result<Option<String>> {
+        if bad.is_none() && good.is_some() {
+            return Err(anyhow!("bisect start: a good commit needs a bad commit"));
+        }
         let mut args = vec!["bisect", "start"];
         if let Some(b) = bad {
             op::revision(b)?;
@@ -61,6 +68,7 @@ pub trait BisectOps: GitBackend {
             if let Some(g) = good {
                 args.push(g);
             }
+            args.push("--");
         }
         let out = run_w(loc, &[], &args)?;
         Ok(find_culprit(&out))
@@ -166,6 +174,37 @@ mod tests {
 
         assert!(CliGit.bisecting(&loc).is_err());
         assert!(CliGit.bisect_state(&loc).is_err());
+    }
+
+    #[test]
+    fn mistyped_seed_revision_is_refused_not_read_as_a_pathspec() {
+        let repo = TestRepo::new("bi-typo-seed");
+        repo.commit_file("data.txt", "v1\n", "c1");
+        repo.commit_file("data.txt", "v2\n", "c2");
+        let loc = repo.loc();
+        let head = repo.head();
+
+        assert!(
+            CliGit
+                .bisect_start(&loc, Some(&head), Some("no-such-rev"))
+                .is_err(),
+            "an unresolvable good seed must fail the start"
+        );
+        assert!(
+            !CliGit.bisecting(&loc).unwrap(),
+            "no session may be left behind by a refused start"
+        );
+    }
+
+    #[test]
+    fn good_seed_without_bad_seed_is_refused() {
+        let repo = TestRepo::new("bi-good-only");
+        repo.commit_file("data.txt", "v1\n", "c1");
+        let loc = repo.loc();
+        let head = repo.head();
+
+        assert!(CliGit.bisect_start(&loc, None, Some(&head)).is_err());
+        assert!(!CliGit.bisecting(&loc).unwrap());
     }
 
     #[test]

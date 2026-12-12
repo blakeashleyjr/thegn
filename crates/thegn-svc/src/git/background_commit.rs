@@ -355,13 +355,23 @@ fn timeout_error(args: &[&str], timeout: Duration) -> anyhow::Error {
     .into()
 }
 
+/// Drain `reader`, keeping at most `limit` bytes. The flag is set whenever the
+/// capture is incomplete: output beyond the limit, or a read error that ends
+/// the drain early (an interrupted read is retried). Callers fail closed on
+/// the flag rather than trusting a partial stream such as a commit sha.
 fn read_capped(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
     let mut output = Vec::with_capacity(limit.min(8192));
     let mut truncated = false;
     let mut buffer = [0u8; 8192];
     loop {
         match reader.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                tracing::debug!(target: "thegn::git", %error, "background git output read failed");
+                truncated = true;
+                break;
+            }
             Ok(count) => {
                 let room = limit.saturating_sub(output.len());
                 let keep = count.min(room);
@@ -482,6 +492,48 @@ fn kill_process_tree(pid: u32) {
 
 #[cfg(not(unix))]
 fn kill_process_tree(_pid: u32) {}
+
+#[cfg(test)]
+mod read_capped_tests {
+    use super::read_capped;
+    use std::io::{Error, ErrorKind, Read};
+
+    /// Yields each scripted step once, then EOF.
+    struct Scripted(std::collections::VecDeque<Result<&'static [u8], ErrorKind>>);
+    impl Read for Scripted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.pop_front() {
+                None => Ok(0),
+                Some(Ok(bytes)) => {
+                    buf[..bytes.len()].copy_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+                Some(Err(kind)) => Err(Error::from(kind)),
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_read_is_retried_not_taken_as_eof() {
+        let reader = Scripted(
+            [
+                Ok(&b"abc"[..]),
+                Err(ErrorKind::Interrupted),
+                Ok(&b"def\n"[..]),
+            ]
+            .into(),
+        );
+        assert_eq!(read_capped(reader, 1024), (b"abcdef\n".to_vec(), false));
+    }
+
+    #[test]
+    fn failed_read_marks_the_capture_incomplete() {
+        let reader = Scripted([Ok(&b"0123"[..]), Err(ErrorKind::Other), Ok(&b"4567\n"[..])].into());
+        let (output, incomplete) = read_capped(reader, 1024);
+        assert_eq!(output, b"0123");
+        assert!(incomplete, "a partial capture must not read as complete");
+    }
+}
 
 #[cfg(test)]
 mod public_api_tests {

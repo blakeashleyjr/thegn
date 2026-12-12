@@ -191,8 +191,16 @@ pub fn exec_bridge_argv(rt_prefix: &[String], container: &str, port: u16) -> Vec
     v.push(container.to_string());
     v.push("sh".into());
     v.push("-c".into());
-    v.push(format!(
-        "socat -d0 STDIO TCP:127.0.0.1:{port} 2>/dev/null || nc 127.0.0.1 {port}"
-    ));
+    v.push(bridge_script(port));
     v
+}
+
+/// The in-container bridge script. The fallback is chosen by whether `socat`
+/// exists, not by its exit status: socat exits non-zero when a bridged
+/// connection ends with a reset, and an `||` chain would then open a second,
+/// unrequested connection to the same port through `nc`.
+fn bridge_script(port: u16) -> String {
+    format!(
+        "if command -v socat >/dev/null 2>&1; then exec socat -d0 STDIO TCP:127.0.0.1:{port} 2>/dev/null; else exec nc 127.0.0.1 {port}; fi"
+    )
 }

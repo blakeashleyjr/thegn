@@ -301,12 +301,8 @@ impl ForgeSet {
         let mut set = ForgeSet::default();
         for f in &cfg.forges {
             if let Some(forge) = forge_for_kind(f.kind) {
-                let host = if f.host.is_empty() {
-                    "github.com".to_string()
-                } else {
-                    f.host.to_ascii_lowercase()
-                };
-                set.entries.push((host, f.name.clone(), forge));
+                set.entries
+                    .push((config_host_key(&f.host), f.name.clone(), forge));
             }
         }
         set
@@ -358,6 +354,19 @@ pub fn forge_for_kind(kind: ForgeKind) -> Option<Box<dyn Forge>> {
         ForgeKind::Ghe => Some(Box::new(github(true))),
         ForgeKind::Forgejo | ForgeKind::Gitea => None,
     }
+}
+
+/// The routing key for a `[[forges]].host` value. [`remote_host`] keys a
+/// worktree by its bare host (port and IPv6 brackets dropped), so the
+/// configured authority is normalised the same way; otherwise an entry such
+/// as `git.example.com:8443` could never match its own origin. A value that
+/// is not a plain authority is kept lowercased so it still shows in doctor.
+fn config_host_key(host: &str) -> String {
+    let host = host.trim();
+    if host.is_empty() {
+        return "github.com".to_string();
+    }
+    authority_host(host).unwrap_or_else(|| host.to_ascii_lowercase())
 }
 
 /// Host of a git remote URL, lowercased. Only the authority is inspected, so
@@ -833,6 +842,52 @@ mod tests {
         ] {
             assert_eq!(remote_host(url), None, "{url}");
         }
+    }
+
+    #[test]
+    fn configured_host_with_port_routes_its_own_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            thegn_core::util::git_cmd(dir.path())
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            thegn_core::util::git_cmd(dir.path())
+                .args([
+                    "config",
+                    "remote.origin.url",
+                    "https://git.example.com:8443/org/repo.git",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        for configured in [
+            "git.example.com:8443",
+            " Git.Example.com ",
+            "git.example.com",
+        ] {
+            let mut cfg = Config::default();
+            cfg.forges.push(thegn_core::config_forge::ForgeConfig {
+                name: "work".into(),
+                kind: ForgeKind::Ghe,
+                host: configured.into(),
+                ..Default::default()
+            });
+            let set = ForgeSet::from_config(&cfg);
+            assert_eq!(set.entries[0].0, "git.example.com", "{configured:?}");
+            assert_eq!(
+                set.for_loc(&GitLoc::Local(dir.path().into())).id(),
+                "ghe",
+                "{configured:?}"
+            );
+        }
+        assert_eq!(config_host_key(""), "github.com");
+        assert_eq!(config_host_key("[2001:DB8::1]:22"), "2001:db8::1");
     }
 
     #[test]
