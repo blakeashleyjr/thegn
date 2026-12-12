@@ -49,7 +49,6 @@ impl Engine {
         Ok(())
     }
     pub fn load(path: &Path) -> Result<Self> {
-        let path = path.to_str().context("model path must be UTF-8")?;
         let mut params = WhisperContextParameters::default();
         params.use_gpu(cfg!(target_os = "macos"));
         let context = WhisperContext::new_with_params(path, params)
@@ -117,7 +116,7 @@ impl Engine {
             Some(language)
         });
         if let Some(prompt) = prompt {
-            params.set_initial_prompt(&crate::prompt_for_whisper(prompt));
+            params.set_initial_prompt(prompt);
         }
         params.set_translate(false);
         params.set_no_context(true);
@@ -174,6 +173,19 @@ mod audio_context_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn load_passes_non_utf8_model_path_to_whisper() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = Path::new(OsStr::from_bytes(b"/missing-model-\xff.bin"));
+        match Engine::load(path) {
+            Err(error) => assert!(format!("{error:#}").contains("load Whisper model")),
+            Ok(_) => panic!("a missing model unexpectedly loaded"),
+        }
+    }
 
     #[test]
     fn native_abort_context_observes_flag_and_deadline_without_ownership_transfer() {

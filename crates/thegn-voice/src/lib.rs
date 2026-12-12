@@ -37,17 +37,6 @@ pub fn tail_done(
     stop_seen.is_some_and(|seen| now.saturating_duration_since(seen) >= tail)
 }
 
-/// Whisper's initial prompt crosses into C as a NUL-terminated string, and
-/// whisper-rs panics on an interior NUL. A vocabulary term from config can
-/// carry one (`"\u0000"` is valid TOML), so drop them before the FFI call.
-pub fn prompt_for_whisper(prompt: &str) -> std::borrow::Cow<'_, str> {
-    if prompt.contains('\0') {
-        std::borrow::Cow::Owned(prompt.replace('\0', ""))
-    } else {
-        std::borrow::Cow::Borrowed(prompt)
-    }
-}
-
 /// Keep the newest words visible during long utterances. The host applies its
 /// cell-width/control filtering after this UTF-8-safe byte bound.
 pub fn preview_snippet(text: &str) -> &str {
@@ -140,7 +129,7 @@ pub struct RollingTranscript {
 }
 impl RollingTranscript {
     pub fn update(&mut self, start: usize, text: &str) -> String {
-        let text = preview_tail(text);
+        let text = preview_tail(text).trim();
         if start != self.start {
             let old: Vec<_> = self.tail.split_whitespace().collect();
             let new: Vec<_> = text.split_whitespace().collect();
@@ -200,11 +189,6 @@ fn preview_tail(text: &str) -> &str {
 mod tests {
     use super::*;
     #[test]
-    fn whisper_prompt_never_contains_nul() {
-        assert_eq!(prompt_for_whisper("T3 Code, Ottobit"), "T3 Code, Ottobit");
-        assert_eq!(prompt_for_whisper("ab\0c, \0d"), "abc, d");
-    }
-    #[test]
     fn tail_done_waits_for_the_tail_after_stop() {
         let t0 = std::time::Instant::now();
         let tail = STOP_TAIL;
@@ -261,5 +245,13 @@ mod tests {
         assert_eq!(r.update(1, "世界另见"), "你好世界另见");
         let huge = "界".repeat(100_000);
         assert!(r.update(2, &huge).len() <= 64 * 1024 + 1);
+    }
+
+    #[test]
+    fn rolling_transcript_trims_window_edges_for_character_overlap() {
+        let mut r = RollingTranscript::default();
+        assert_eq!(r.update(0, "你好世界"), "你好世界");
+        assert_eq!(r.update(1, "世界再见 "), "你好世界再见");
+        assert_eq!(r.update(2, "再见朋友"), "你好世界再见朋友");
     }
 }
