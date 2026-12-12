@@ -257,6 +257,18 @@ impl InboxConfig {
                     {
                         errs.push(format!("{at}.command: must not contain a NUL byte"));
                     }
+                    // An `=` in a key splits the `KEY=VALUE` pair at the wrong
+                    // place (setting a different variable), and a NUL in either
+                    // half only fails at spawn time. Values are never echoed.
+                    for (key, value) in &account.env {
+                        if key.is_empty() || key.contains('=') || key.contains('\0') {
+                            errs.push(format!(
+                                "{at}.env: {key:?} is not a valid variable name (empty, or contains '=' or NUL)"
+                            ));
+                        } else if value.contains('\0') {
+                            errs.push(format!("{at}.env.{key}: must not contain a NUL byte"));
+                        }
+                    }
                 }
                 InboxKind::Todoist => {
                     if account.token.trim().is_empty() {
@@ -516,6 +528,26 @@ mod tests {
         let mut a = command("c");
         a.command[1] = "a\0b".into();
         assert!(one_error(a).contains("NUL"));
+    }
+
+    #[test]
+    fn command_env_keys_and_values_are_checked() {
+        let with_env = |key: &str, value: &str| InboxAccount {
+            env: BTreeMap::from([(key.to_owned(), value.to_owned())]),
+            ..command("c")
+        };
+        assert!(
+            cfg(vec![with_env("JIRA_TOKEN", "keyring:jira")])
+                .validate()
+                .is_empty()
+        );
+        for bad in ["", "A=B", "A\0B"] {
+            let err = one_error(with_env(bad, "env:X"));
+            assert!(err.contains(".env:"), "{bad:?}: {err}");
+        }
+        let err = one_error(with_env("K", "SECRET\0VALUE"));
+        assert!(err.contains(".env.K: must not contain a NUL"), "{err}");
+        assert!(!err.contains("SECRET"), "never echo the value: {err}");
     }
 
     #[test]

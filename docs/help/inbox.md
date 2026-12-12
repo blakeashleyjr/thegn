@@ -93,6 +93,9 @@ cwd = "/home/me"
 env = { JIRA_TOKEN = "keyring:inbox-jira" }
 ```
 
+An `env` key must be non-empty and contain no `=` or NUL, and a value must
+contain no NUL; `thegn config validate` refuses anything else.
+
 A command's output is a JSON array of objects with `id` and `title`, and
 optionally `url`, `from`, `labels`, `due`, `updated_at` and `priority`. An item
 with a missing or invalid `id` is dropped.
