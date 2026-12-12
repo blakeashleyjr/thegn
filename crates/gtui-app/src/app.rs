@@ -277,34 +277,81 @@ mod tests {
 
     #[tokio::test]
     async fn buffered_update_from_previous_time_range_is_ignored() {
-        let mut app = ObserveApp::new(
-            Handle::current(),
-            builtin_host_dashboard(),
-            HashMap::new(),
-            now_range(),
-            std::time::Duration::from_secs(15),
-            Arc::new(|| {}),
-        );
+        let dashboard = builtin_host_dashboard();
+        let panels = dashboard
+            .panels
+            .iter()
+            .map(|panel| (panel.id, PanelState::Loading))
+            .collect();
+        let (frames_tx, frames_rx) = mpsc::channel(4);
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let gate = WakeGate::new(true);
         let old_window = now_range();
-        let current_epoch = app.time_range_epoch;
-        app.apply_update(PanelUpdate {
-            panel_id: 1,
-            targets: Vec::new(),
-            window: old_window.clone(),
-            time_range_epoch: current_epoch,
-        });
+        let mut app = ObserveApp {
+            dashboard,
+            time_range: old_window.clone(),
+            selected_panel: 0,
+            panels,
+            windows: HashMap::new(),
+            generations: HashMap::new(),
+            generation_counter: 0,
+            time_range_epoch: 0,
+            frames_rx,
+            cmd_tx,
+            gate,
+        };
+        frames_tx
+            .send(PanelUpdate {
+                panel_id: 1,
+                targets: Vec::new(),
+                window: old_window.clone(),
+                time_range_epoch: 0,
+            })
+            .await
+            .expect("receiver is available");
+        assert!(app.tick(), "the current-range result triggers a redraw");
         let generation = app.panel_generation(1);
         assert!(generation > 0, "the current range result was applied");
 
-        app.set_time_range(now_range());
+        let new_window = TimeRange {
+            from: old_window.from - chrono::Duration::minutes(15),
+            to: old_window.to - chrono::Duration::minutes(15),
+        };
+        app.set_time_range(new_window.clone());
 
-        app.apply_update(PanelUpdate {
-            panel_id: 1,
-            targets: Vec::new(),
-            window: old_window.clone(),
-            time_range_epoch: current_epoch,
-        });
+        frames_tx
+            .send(PanelUpdate {
+                panel_id: 1,
+                targets: Vec::new(),
+                window: old_window.clone(),
+                time_range_epoch: 0,
+            })
+            .await
+            .expect("receiver is available");
+        assert!(!app.tick(), "a stale-only drain does not trigger a redraw");
         assert_eq!(app.panel_generation(1), generation);
-        assert_eq!(app.panel_window(1), Some(&old_window));
+        let displayed_window = app.panel_window(1).expect("the accepted result has a window");
+        assert_eq!(
+            (&displayed_window.from, &displayed_window.to),
+            (&old_window.from, &old_window.to)
+        );
+
+        let new_epoch = app.time_range_epoch;
+        frames_tx
+            .send(PanelUpdate {
+                panel_id: 1,
+                targets: Vec::new(),
+                window: new_window.clone(),
+                time_range_epoch: new_epoch,
+            })
+            .await
+            .expect("receiver is available");
+        assert!(app.tick(), "the current-range result triggers a redraw");
+        assert!(app.panel_generation(1) > generation);
+        let displayed_window = app.panel_window(1).expect("the new result has a window");
+        assert_eq!(
+            (&displayed_window.from, &displayed_window.to),
+            (&new_window.from, &new_window.to)
+        );
     }
 }

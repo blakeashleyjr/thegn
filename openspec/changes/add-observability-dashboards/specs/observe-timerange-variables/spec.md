@@ -16,8 +16,8 @@
 
 - **WHEN** a result for the previous time range is already buffered when the
   global time range changes
-- **THEN** Observe ignores that result and keeps the panel state associated
-  with the current time range
+- **THEN** Observe ignores that result so it cannot replace the last displayed
+  panel state, which may still show the previous window while the new query runs
 
 ### Requirement: Keyboard time navigation
 

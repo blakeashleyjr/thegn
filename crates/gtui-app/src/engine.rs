@@ -49,10 +49,10 @@ impl WakeGate {
     }
 
     pub fn set_visible(&self, visible: bool) {
-        self.visible.store(visible, Ordering::Release);
         if visible {
             self.pending.store(false, Ordering::Release);
         }
+        self.visible.store(visible, Ordering::Release);
     }
 
     pub fn is_visible(&self) -> bool {
