@@ -400,7 +400,7 @@ bench-idle: release _perf-guard
 [positional-arguments]
 bench-idle-5m worktrees rss-ceiling: release _perf-guard
     @test -n "$2" || { echo "bench-idle-5m: provide an RSS ceiling in KiB" >&2; exit 1; }
-    @bash test/perf/cpu-sample.sh --bin target/release/thegn --scenario idle --settle-ms 8000 --window-ms 300000 --json --worktrees "$1" --rss-ceiling "$2"
+    @bash test/perf/cpu-sample.sh --bin target/release/thegn --scenario idle --sample-daemon --darwin-resources --settle-ms 8000 --window-ms 300000 --ceiling 0.12 --json --worktrees "$1" --rss-ceiling "$2"
 
 # Worktree-count regression for idle CPU. The same harness and fixed idle
 # ceiling run against a 1,000-linked-worktree fixture.

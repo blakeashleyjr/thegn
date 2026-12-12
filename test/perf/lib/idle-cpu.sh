@@ -55,6 +55,17 @@ perf_check_idle_cpu() { # measured cores and ceiling cores -> exit 2 if exceeded
   fi
 }
 
+perf_idle_result_status() { # scenario, build, cores, ceiling, sample error -> 0/1/2
+  local scenario="$1" build="$2" cores="$3" ceiling="$4" sample_error="$5"
+  if [ -n "$sample_error" ]; then
+    echo "FAIL: required benchmark sample unavailable: $sample_error" >&2
+    return 1
+  fi
+  if [ "$scenario" = idle ] && [ "$build" != debug ] && [ "$cores" != null ]; then
+    perf_check_idle_cpu "$cores" "$ceiling"
+  fi
+}
+
 perf_emit_result() { # one JSON result line, shared with production-path fixtures
   printf '%s\n' "$1"
 }
