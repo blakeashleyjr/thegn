@@ -65,7 +65,10 @@ pub fn classify_spill(status: Option<u16>, error: &str) -> SpillKind {
 fn sniff_status(error: &str) -> Option<u16> {
     let lower = error.to_ascii_lowercase();
     for marker in ["status ", "status: ", "http "] {
-        if let Some(i) = lower.find(marker) {
+        // Every occurrence, not just the first: an error chain often carries
+        // an unrelated earlier `status <n>` (an exit status, say) before the
+        // HTTP one.
+        for (i, _) in lower.match_indices(marker) {
             let rest = &lower[i + marker.len()..];
             let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
             if digits.len() == 3
@@ -168,6 +171,18 @@ mod tests {
             classify_spill(None, "status 40"),
             SpillKind::CreateFailure,
             "2-digit junk"
+        );
+    }
+
+    #[test]
+    fn classification_finds_a_later_status_after_an_unrelated_one() {
+        assert_eq!(
+            classify_spill(None, "create (status 1): control call returned status 429"),
+            SpillKind::Quota
+        );
+        assert_eq!(
+            classify_spill(None, "exit status: 1; billing check: status: 402"),
+            SpillKind::Budget
         );
     }
 
