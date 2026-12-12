@@ -404,7 +404,7 @@ bench-idle-many-worktrees: release _perf-guard
 # environments and a quiet resident plugin. Linux also requires zero process
 # starts during the measured minute and prints wake-source attribution.
 bench-idle-remote: release _perf-guard
-    bash test/perf/cpu-sample.sh --scenario idle-remote --worktrees 40 --dirty 0 --settle-ms 10000 --window-ms 60000 --ceiling 0.12 --wake-ceiling 20
+    bash test/perf/cpu-sample.sh --scenario idle-remote --worktrees 40 --dirty 0 --settle-ms 10000 --window-ms 70000 --ceiling 0.12 --wake-ceiling 20
 
 # Record the current idle reading as this machine's baseline (machine-scoped).
 bench-idle-record: release _perf-guard
@@ -495,6 +495,7 @@ perf: bench bench-idle bench-micro
 perf-selftest:
     bash test/perf/pause-process-scan.sh
     bash test/perf/rss-sample.sh
+    bash test/perf/remote-idle-gate-selftest.sh
 
 # Build thegn with the in-process sampling profiler (release + profiling
 # feature). SIGUSR2 toggles a flamegraph capture written to

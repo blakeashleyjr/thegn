@@ -140,34 +140,92 @@ perf_seed_fixture_registry() {
 }
 
 # Configure remote placements and a silent resident plugin for the remote-idle
-# scenario. The fixture intentionally has no provider credentials and no
-# worktree is assigned to a remote placement, so idle measurement cannot reach
-# a real provider or host.
+# scenario. Every remote target is fixture-controlled, and no worktree is
+# assigned to one, so an unexpected probe cannot reach a real host or account.
 perf_configure_remote_idle() {
-  local plugin="$PERF_TMP/quiet-plugin.sh"
+  local plugin_dir="$XDG_CONFIG_HOME/thegn/perf-plugins/idle-fixture"
+  local plugin="$plugin_dir/quiet-plugin.sh"
+  local ssh_stub="$PERF_TMP/bin/ssh"
+  local ssh_config="$PERF_TMP/ssh_config"
+  local provider_port_file="$PERF_TMP/provider-stub.port"
+  local provider_pid_file="$PERF_TMP/provider-stub.pid"
+  local provider_port
+  mkdir -p "$plugin_dir" "$PERF_TMP/bin"
   cat >"$plugin" <<'SH'
 #!/bin/sh
+printf '%s\n' "$$" >"$THEGN_PLUGIN_STATE_DIR/fixture.pid"
 while IFS= read -r line; do :; done
 SH
   chmod 700 "$plugin"
+  cat >"$ssh_stub" <<'SH'
+#!/bin/sh
+exit 255
+SH
+  chmod 700 "$ssh_stub"
+  cat >"$ssh_config" <<EOF
+Host build-host-1
+  ProxyCommand $ssh_stub
+EOF
+  cat >"$PERF_TMP/provider-stub.py" <<'PY'
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import sys
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_error(404)
+
+    def do_POST(self):
+        self.send_error(404)
+
+    def log_message(self, _format, *_args):
+        pass
+
+server = HTTPServer(("127.0.0.1", 0), Handler)
+with open(sys.argv[1], "w", encoding="ascii") as port_file:
+    port_file.write(str(server.server_address[1]))
+server.serve_forever()
+PY
+  python3 -u "$PERF_TMP/provider-stub.py" "$provider_port_file" >/dev/null 2>&1 &
+  PERF_PROVIDER_PID=$!
+  printf '%s\n' "$PERF_PROVIDER_PID" >"$provider_pid_file"
+  perf_track_process_group "$PERF_PROVIDER_PID" "$provider_pid_file"
+  for _ in $(seq 1 50); do
+    [ -s "$provider_port_file" ] && break
+    sleep 0.1
+  done
+  provider_port="$(cat "$provider_port_file" 2>/dev/null || true)"
+  if ! [[ "$provider_port" =~ ^[0-9]+$ ]]; then
+    echo 'FAIL: loopback provider stand-in did not start' >&2
+    return 1
+  fi
+  PERF_REMOTE_PROVIDER_BASE="http://127.0.0.1:$provider_port"
+  PERF_REMOTE_PATH="$PERF_TMP/bin:$PATH"
+  PERF_REMOTE_TOKENS='TG_PERF_SPRITES_TOKEN=synthetic-idle-token TG_PERF_VERCEL_TOKEN=synthetic-idle-token'
   cat >>"$XDG_CONFIG_HOME/thegn/config.toml" <<TOML
 
 [env.idle-ssh]
 placement = "ssh"
 [env.idle-ssh.ssh]
 host = "build-host-1"
+ssh_config = "$ssh_config"
 
 [env.idle-sprites]
 placement = "provider"
 [env.idle-sprites.provider]
 provider = "sprites"
 id = "fake-idle-sprite"
+api_base = "$PERF_REMOTE_PROVIDER_BASE"
+api_key_env = "TG_PERF_SPRITES_TOKEN"
+lifetime_reap = true
+max_lifetime_secs = 60
 
 [env.idle-vercel]
 placement = "provider"
 [env.idle-vercel.provider]
 provider = "vercel"
 id = "fake-idle-vercel"
+api_base = "$PERF_REMOTE_PROVIDER_BASE"
+api_key_env = "TG_PERF_VERCEL_TOKEN"
 
 [[plugins]]
 id = "idle-fixture"
@@ -175,7 +233,8 @@ name = "Idle fixture"
 version = "0.1.0"
 api = "0.6.0"
 capabilities = []
-command = ["/bin/sh", "$plugin"]
+command = ["/bin/sh", "quiet-plugin.sh"]
+cwd = "$plugin_dir"
 mode = "resident"
 enabled = true
 TOML

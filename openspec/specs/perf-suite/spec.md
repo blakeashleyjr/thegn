@@ -246,19 +246,26 @@ metadata update during the sample window.
 
 ### Requirement: Remote-configured idle work has fixed spawn and wake budgets
 
-The opt-in remote idle bench SHALL configure inert SSH, Sprites, and Vercel
-environments plus a quiet resident plugin over a 40-worktree fixture. On Linux,
-it SHALL fail if any process is spawned during the measured idle window or if
-event-loop wakeups exceed 20 per second. Its output SHALL identify the event-loop
-thread and report wake-source attribution.
+The opt-in remote idle bench SHALL load fixture-controlled SSH, Sprites, and
+Vercel environments plus a launchable resident plugin over a 40-worktree
+fixture. It SHALL fail setup if the resident plugin is skipped or exits before
+the sample ends. It SHALL measure both the client and an isolated daemon, with
+the daemon's first pipeline-reaper deadline inside the measured window. On
+Linux, it SHALL fail if any process is spawned during the measured idle window
+or if client event-loop wakeups exceed 20 per second. Its output SHALL report
+the event-loop rollup, per-thread context-switch-derived rates with thread and
+process attribution, wake sources, and the parent thread and command for any
+counted spawn.
 
 #### Scenario: Remote environments and a plugin remain idle
 
 - **WHEN** `just bench-idle-remote` runs
-- **THEN** the sample uses isolated state and fake remote configuration without
-  real provider credentials
+- **THEN** the sample uses isolated state, a local SSH stub, loopback provider
+  endpoints, and synthetic credentials
+- **AND** it confirms the plugin remains alive and traces the client and daemon
 - **AND** its measured process spawn rate is zero per minute
-- **AND** it enforces the event-loop wake budget and prints wake sources
+- **AND** it enforces the event-loop wake budget and prints per-thread,
+  context-switch-derived rates and wake-source attribution
 
 ### Requirement: Idle event-loop expiry uses the shared deadline
 
