@@ -58,6 +58,26 @@ async fn self_assign_issue(
     }
 }
 
+fn self_assign_worker(
+    router: &thegn_svc::issue::IssueRouter,
+    issue: &thegn_core::issue::Issue,
+    refresh_tx: &tokio_mpsc::UnboundedSender<crate::hydrate::RefreshKind>,
+    waker: &TerminalWaker,
+) -> bool {
+    match thegn_svc::issue::block_on_tracker(self_assign_issue(router, issue)) {
+        Ok(Ok(_)) => true,
+        Ok(Err(error)) | Err(error) => {
+            crate::hydrate_tracker::send_tracker_toast(
+                refresh_tx,
+                waker,
+                format!("Issue assignment failed: {error}"),
+                thegn_core::notification::Priority::Alert,
+            );
+            false
+        }
+    }
+}
+
 /// The loop locals the tracker keys need, borrowed for one keypress.
 pub(crate) struct TrackerCtx<'a> {
     pub model: &'a mut FrameModel,
@@ -852,11 +872,12 @@ pub(crate) fn branch_from_issue(ctx: &mut TrackerCtx) {
         match root_result {
             Ok(root) => {
                 let tail = issue_branch_tail(&number, &title, hint.as_deref());
-                start_issue_branch(
+                crate::run::begin_worktree_preset(
                     root,
-                    tail,
-                    issue_id,
-                    &number,
+                    crate::keymap::NameSpec::Fixed(tail),
+                    None,
+                    None,
+                    None,
                     ctx.cfg,
                     ctx.create_gen,
                     ctx.create_tx,
@@ -864,54 +885,14 @@ pub(crate) fn branch_from_issue(ctx: &mut TrackerCtx) {
                     ctx.inflight,
                     ctx.wizard_ui,
                     ctx.model,
-                    ctx.pending_issue_link,
                 );
+                *ctx.pending_issue_link = Some((*ctx.create_gen, issue_id));
+                ctx.model.status = format!("Branching worktree for {number}…");
             }
             Err(error) => ctx.model.status = error,
         }
     } else if mine {
         ctx.model.status = "b branches from an issue row".into();
-    }
-}
-
-/// Start the headless preset for branch-from-issue and record the pending
-/// link only when the preset actually started a new generation. A refused
-/// preset (an open wizard form) leaves `create_gen` unchanged; recording the
-/// link then would attach the issue to whatever creation owns that older
-/// generation, and the "Branching…" status would hide the refusal.
-#[allow(clippy::too_many_arguments)]
-fn start_issue_branch(
-    root: PathBuf,
-    tail: String,
-    issue_id: String,
-    number: &str,
-    cfg: &thegn_core::config::Config,
-    create_gen: &mut u64,
-    create_tx: &tokio_mpsc::UnboundedSender<crate::wizard::CreateEvent>,
-    waker: &TerminalWaker,
-    inflight: &mut crate::handlers::creating::InFlight,
-    wizard_ui: &mut Option<crate::wizard::NewWorktreeWizard>,
-    model: &mut FrameModel,
-    pending_issue_link: &mut Option<(u64, String)>,
-) {
-    let gen_before = *create_gen;
-    crate::run::begin_worktree_preset(
-        root,
-        crate::keymap::NameSpec::Fixed(tail),
-        None,
-        None,
-        None,
-        cfg,
-        create_gen,
-        create_tx,
-        waker,
-        inflight,
-        wizard_ui,
-        model,
-    );
-    if *create_gen != gen_before {
-        *pending_issue_link = Some((*create_gen, issue_id));
-        model.status = format!("Branching worktree for {number}…");
     }
 }
 
@@ -1024,17 +1005,8 @@ pub(crate) fn issues_key(key: char, ctx: &mut TrackerCtx) -> bool {
                     // optimistic "Assigning…" status was already set on the loop,
                     // so surface the error (matches dispatch_agent's off-thread
                     // reporting) instead of silently claiming success.
-                    match thegn_svc::issue::block_on_tracker(self_assign_issue(&router, &issue)) {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(error)) | Err(error) => {
-                            crate::hydrate_tracker::send_tracker_toast(
-                                &refresh_tx2,
-                                &waker2,
-                                format!("Issue assignment failed: {error}"),
-                                thegn_core::notification::Priority::Alert,
-                            );
-                            return;
-                        }
+                    if !self_assign_worker(&router, &issue, &refresh_tx2, &waker2) {
+                        return;
                     }
                     let wake_on_busy = waker2.clone();
                     let report = crate::hydrate_tracker::RefreshReportTarget {

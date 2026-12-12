@@ -1107,6 +1107,12 @@ of the same name.
 - **THEN** the host is persisted, the wizard re-opens with the new host
   selectable, and provisioning (with the consent flow) starts on selection
 
+#### Scenario: Add-host input rejects extra words
+
+- **WHEN** the user submits add-host input with words beyond `user@host[:port]`
+  or `dumbpipe:<ticket> <user>` in the wizard or Hosts panel
+- **THEN** the UI reports an input error and does not persist a host
+
 #### Scenario: Config shadows a DB-added host
 
 - **WHEN** a `[host.<name>]` exists in config.toml with the same name as a
