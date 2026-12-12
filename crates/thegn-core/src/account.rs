@@ -465,7 +465,14 @@ pub fn infer_provider(command: &str) -> Option<&'static Provider> {
     let prog = command.split_whitespace().next()?;
     // Both separators + `.exe` so `C:\…\codex.exe` infers like `/usr/bin/codex`.
     let base = crate::util::basename(prog);
-    provider(base.strip_suffix(".exe").unwrap_or(base))
+    let stem = match base.len().checked_sub(4) {
+        Some(at) if base.is_char_boundary(at) && base[at..].eq_ignore_ascii_case(".exe") => {
+            // A Windows executable name is case-insensitive.
+            base[..at].to_ascii_lowercase()
+        }
+        _ => base.to_owned(),
+    };
+    provider(&stem)
 }
 
 /// The provider for an agent `choice`: an explicit `provider` field on the
@@ -565,6 +572,11 @@ pub fn account_dir(cfg: &Config, db: &Db, provider_id: &str, name: &str) -> Opti
                 None
             }
         }
+    } else if dir.as_os_str().is_empty() {
+        crate::msg::warn(&format!(
+            "account '{name}' has an empty credential directory; refusing to use it"
+        ));
+        None
     } else {
         Some(dir)
     }
@@ -605,7 +617,7 @@ fn resolved_entries(cfg: &Config, db: &Db, provider_id: &str) -> Vec<(String, Pa
     let mut seen = HashSet::new();
     for account in cfg.accounts.iter().filter(|a| a.provider == provider_id) {
         let dir = match &account.dir {
-            Some(d) => PathBuf::from(util::expand_tilde(d)),
+            Some(d) => PathBuf::from(util::expand_tilde(d.trim())),
             None => managed_dir(provider_id, &account.name),
         };
         seen.insert(account.name.clone());
@@ -702,7 +714,11 @@ pub fn list(cfg: &Config, db: &Db, provider_id: &str) -> Vec<AccountInfo> {
     }
     entries
         .into_iter()
-        .filter(|(name, _, _)| !shared.contains(name) && validate_account_name(name).is_ok())
+        .filter(|(name, dir, _)| {
+            !shared.contains(name)
+                && validate_account_name(name).is_ok()
+                && !dir.as_os_str().is_empty()
+        })
         .map(|(name, dir, managed)| AccountInfo {
             authed: marked_authed(provider_id, &dir),
             managed,
@@ -1127,6 +1143,31 @@ mod tests {
 
         assert_eq!(account_dir(&cfg, &db, "codex", ""), None);
         assert!(list(&cfg, &db, "codex").is_empty());
+    }
+
+    #[test]
+    fn empty_adopted_dir_is_refused_not_injected_as_empty_home() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        for (name, dir) in [("blank", ""), ("spaces", "  ")] {
+            cfg.accounts.push(Account {
+                name: name.into(),
+                provider: "codex".into(),
+                dir: Some(dir.into()),
+            });
+            assert_eq!(account_dir(&cfg, &db, "codex", name), None);
+        }
+        assert!(list(&cfg, &db, "codex").is_empty());
+    }
+
+    #[test]
+    fn infer_provider_accepts_any_case_exe_suffix() {
+        assert_eq!(
+            infer_provider("C:\\Tools\\CODEX.EXE --x").map(|p| p.id),
+            Some("codex")
+        );
+        assert_eq!(infer_provider("claude.Exe").map(|p| p.id), Some("claude"));
     }
 
     #[test]
