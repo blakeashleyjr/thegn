@@ -76,17 +76,23 @@ fn scan_profile(args: &[String], skip: Option<usize>) -> Option<&str> {
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
+        // A command terminator always wins, even when the cursor is on it.
+        // Otherwise skipping that word can expose positional `--profile=…`
+        // values that belong to the command after `--`.
+        if arg == "--" {
+            return None;
+        }
         if Some(i) == skip {
             i += 1;
             continue;
-        }
-        if arg == "--" {
-            return None;
         }
         let value = if let Some(v) = arg.strip_prefix("--profile=") {
             v
         } else if arg == "--profile" {
             i += 1;
+            if args.get(i).is_some_and(|value| value == "--") {
+                return None;
+            }
             if Some(i) == skip {
                 // `--profile <partial>`: the value is not chosen yet.
                 i += 1;
@@ -261,6 +267,16 @@ mod tests {
         assert_eq!(profile_from_completion_argv(&argv, Some(5)), Some("wo"));
         let argv = args(&["thegn", "--", "thegn", "wt", "--profile", "work", "rm"]);
         assert_eq!(profile_from_completion_argv(&argv, Some(1)), Some("work"));
+    }
+
+    #[test]
+    fn profile_scan_honors_terminator_when_cursor_is_on_it() {
+        let argv = args(&["thegn", "--", "thegn", "wt", "rm", "--", "--profile=work"]);
+        assert_eq!(profile_from_completion_argv(&argv, Some(3)), None);
+
+        // A separate option value cannot consume the terminator either.
+        let argv = args(&["thegn", "--", "thegn", "--profile", "--", "work"]);
+        assert_eq!(profile_from_completion_argv(&argv, Some(3)), None);
     }
 
     #[test]

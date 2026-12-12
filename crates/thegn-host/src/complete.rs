@@ -145,7 +145,8 @@ pub fn maybe_complete() {
         // The cursor word is excluded: a half-typed `--profile wo<TAB>` must
         // not create a `wo` profile.
         let argv = lossy_argv();
-        match thegn_core::profile::reroot(profile_from_completion_argv(&argv, completion_index())) {
+        let (argv, current) = profile_completion_input(&argv, &shell, completion_index(&shell));
+        match thegn_core::profile::reroot(profile_from_completion_argv(&argv, current)) {
             Ok(()) => serve(),
             // A completion request must stay an empty successful response on
             // selector refusal; it must never fall through into normal launch.
@@ -159,10 +160,58 @@ pub fn maybe_complete() {
 
 /// The index of the word under the cursor, as `clap_complete`'s bash, zsh and
 /// elvish shims export it. Absent (fish, PowerShell) means the last word.
-fn completion_index() -> Option<usize> {
-    std::env::var("_CLAP_COMPLETE_INDEX")
-        .ok()
+fn completion_index(shell: &OsStr) -> Option<usize> {
+    matches!(shell.to_str(), Some("bash" | "zsh" | "elvish"))
+        .then(|| std::env::var("_CLAP_COMPLETE_INDEX").ok())
+        .flatten()
         .and_then(|raw| raw.trim().parse().ok())
+}
+
+/// Normalize shell-specific argv before the core scans it for a profile.
+/// Bash's pinned adapter forwards `COMP_WORDS`, which represents
+/// `--profile=value` as `--profile`, `=`, `value`; the other adapters pass the
+/// assignment as one word. The cursor index is relative to words after the
+/// command separator, as expected by the core scanner.
+fn profile_completion_input(
+    argv: &[String],
+    shell: &OsStr,
+    current: Option<usize>,
+) -> (Vec<String>, Option<usize>) {
+    let Some(separator) = argv.iter().position(|word| word == "--") else {
+        return (argv.to_vec(), None);
+    };
+    let words = &argv[separator + 1..];
+    let is_bash = shell == OsStr::new("bash");
+    let mut normalized = Vec::with_capacity(words.len());
+    let mut normalized_current = None;
+    let mut i = 0;
+    while i < words.len() {
+        let output_index = normalized.len();
+        if is_bash && words[i] == "--profile" && words.get(i + 1).is_some_and(|word| word == "=") {
+            let value = words.get(i + 2).map(String::as_str).unwrap_or("");
+            normalized.push(format!("--profile={value}"));
+            if current.is_some_and(|index| index == i + 1 || index == i + 2) {
+                normalized_current = Some(output_index);
+            } else if current.is_some_and(|index| index == i) {
+                normalized_current = Some(output_index);
+            }
+            i += if i + 2 < words.len() { 3 } else { 2 };
+        } else {
+            normalized.push(words[i].clone());
+            if current == Some(i) {
+                normalized_current = Some(output_index);
+            }
+            i += 1;
+        }
+    }
+    let mut result = argv[..=separator].to_vec();
+    result.extend(normalized);
+    let current = if matches!(shell.to_str(), Some("bash" | "zsh" | "elvish")) {
+        normalized_current
+    } else {
+        None
+    };
+    (result, current)
 }
 
 /// This process's argv as `String`s, lossily.
@@ -412,6 +461,35 @@ mod tests {
         let name = bin_name();
         assert!(!name.is_empty());
         assert!(!name.contains('/'));
+    }
+
+    #[test]
+    fn bash_profile_assignment_cursor_is_normalized_and_skipped() {
+        let argv = ["thegn", "--", "thegn", "wt", "rm", "--profile", "=", "wo"].map(str::to_string);
+        let (argv, current) = profile_completion_input(&argv, OsStr::new("bash"), Some(5));
+        assert_eq!(current, Some(3));
+        assert_eq!(
+            profile_from_completion_argv(&argv, current),
+            None,
+            "a partial Bash assignment must not reroot to its partial value"
+        );
+    }
+
+    #[test]
+    fn completed_bash_profile_assignment_survives_cursor_remapping() {
+        let argv =
+            ["thegn", "--", "thegn", "--profile", "=", "work", "wt", "rm"].map(str::to_string);
+        let (argv, current) = profile_completion_input(&argv, OsStr::new("bash"), Some(5));
+        assert_eq!(current, Some(3));
+        assert_eq!(profile_from_completion_argv(&argv, current), Some("work"));
+    }
+
+    #[test]
+    fn fish_ignores_an_inherited_clap_cursor_index() {
+        let argv = ["thegn", "--", "thegn", "--profile", "wo"].map(str::to_string);
+        let (argv, current) = profile_completion_input(&argv, OsStr::new("fish"), Some(1));
+        assert_eq!(current, None);
+        assert_eq!(profile_from_completion_argv(&argv, current), None);
     }
 
     // ── the decorated tree ───────────────────────────────────────────────────

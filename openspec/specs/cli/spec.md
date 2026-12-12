@@ -609,8 +609,11 @@ A completion request:
 - MUST evaluate value sources lazily and independently — a request that needs
   only command structure reads neither the database nor the configuration;
 - SHALL be bounded by a deadline (configurable, defaulting to a fraction of a
-  second) checked between sources; on expiry it emits what it has gathered and
-  stops.
+  second) checked between sources and during database query execution and row
+  scanning; on expiry it emits what it has gathered and stops. Database
+  sources SHALL apply the candidate cap after value-prefix filtering,
+  sanitization, alias expansion and de-duplication; descriptions are metadata,
+  not selectable values.
 
 #### Scenario: Completing on a machine that has never run thegn
 
@@ -644,6 +647,12 @@ A completion request:
   `--profile` (for example `thegn --profile wo<TAB>`)
 - **THEN** the partial word is not treated as the selected profile, and no
   profile directory is created for it
+
+#### Scenario: A positional after the command terminator is not a profile
+
+- **WHEN** a completion request has its cursor on `--` and a later positional
+  word looks like `--profile=work`
+- **THEN** the positional word is not treated as a profile selector
 
 ### Requirement: Completion value sources are implemented or reserved
 
