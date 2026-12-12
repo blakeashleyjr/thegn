@@ -52,6 +52,7 @@ enum AnsiEvent {
     Byte(u8),
     Spaces(usize),
     CursorUp(usize),
+    CursorDown(usize),
     EraseLine,
     CarriageReturn,
     Newline,
@@ -166,6 +167,7 @@ impl AnsiStripper {
                     return match b {
                         b'C' => Some(AnsiEvent::Spaces(param.clamp(1, 256) as usize)),
                         b'A' => Some(AnsiEvent::CursorUp(param.max(1) as usize)),
+                        b'B' => Some(AnsiEvent::CursorDown(param.max(1) as usize)),
                         b'K' if param == 2 => Some(AnsiEvent::EraseLine),
                         b'h' if private && matches!(param, 47 | 1047 | 1049) => {
                             Some(AnsiEvent::Alt(true))
@@ -227,6 +229,15 @@ impl AnsiStripper {
                 }
                 AnsiEvent::CursorUp(count) => {
                     self.rewind = self.rewind.saturating_add(count).min(buf.len()).min(64);
+                    partial.clear();
+                    self.cr_pending = false;
+                }
+                AnsiEvent::CursorDown(count) => {
+                    // Moving back down past redrawn rows returns the cursor
+                    // toward the live bottom line: the rows skipped over are
+                    // no longer pending replacement, so later output appends
+                    // instead of overwriting older history.
+                    self.rewind = self.rewind.saturating_sub(count);
                     partial.clear();
                     self.cr_pending = false;
                 }
@@ -773,6 +784,36 @@ mod tests {
             &mut st,
         );
         assert_eq!(buf.iter().collect::<Vec<_>>(), ["a2", "b2"]);
+    }
+
+    /// Regression: a progress renderer (docker pull, multi-bar pip) moves up,
+    /// redraws a row in place without a newline, then moves back down. The
+    /// cursor-down must cancel the pending rewind; before the fix the next
+    /// real line overwrote an older history line instead of appending.
+    #[test]
+    fn cursor_down_cancels_pending_rewind() {
+        let mut buf = make_buf(10);
+        let mut partial = Vec::new();
+        let mut st = AnsiStripper::default();
+        feed_str(
+            "a\nb\n\x1b[2A\r\x1b[2Ka-redrawn\r\x1b[2Bdone\n",
+            &mut buf,
+            &mut partial,
+            &mut st,
+        );
+        assert_eq!(buf.iter().collect::<Vec<_>>(), ["a", "b", "done"]);
+
+        // A partial move back down leaves the remaining rows pending.
+        let mut buf = make_buf(10);
+        let mut partial = Vec::new();
+        let mut st = AnsiStripper::default();
+        feed_str(
+            "a\nb\nc\n\x1b[3A\x1b[1Bb2\nc2\nd\n",
+            &mut buf,
+            &mut partial,
+            &mut st,
+        );
+        assert_eq!(buf.iter().collect::<Vec<_>>(), ["a", "b2", "c2", "d"]);
     }
 
     #[test]

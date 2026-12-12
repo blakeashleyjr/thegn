@@ -1107,6 +1107,13 @@ of the same name.
 - **THEN** the host is persisted, the wizard re-opens with the new host
   selectable, and provisioning (with the consent flow) starts on selection
 
+#### Scenario: IPv6 host targets
+
+- **WHEN** the user adds `user@fe80::1` or `user@[2001:db8::7]:2222`
+- **THEN** an unbracketed IPv6 literal is the whole host on port 22, and a
+  bracketed literal takes the port after `]:`; brackets are not stored in
+  the ssh destination
+
 #### Scenario: Config shadows a DB-added host
 
 - **WHEN** a `[host.<name>]` exists in config.toml with the same name as a

@@ -441,6 +441,9 @@ pub fn parse_host_target(
         return Err("empty host target".into());
     }
     if let Some(ticket) = t.strip_prefix("dumbpipe:") {
+        if ticket.trim().is_empty() {
+            return Err("iroh host needs a ticket after \"dumbpipe:\"".into());
+        }
         let user = iroh_user
             .map(str::trim)
             .filter(|u| !u.is_empty())
@@ -457,17 +460,44 @@ pub fn parse_host_target(
         let name = format!("iroh-{}", &host_authority_digest(&hc)[..32]);
         return Ok((name, hc));
     }
-    // user@host[:port]
-    let (rest, port) = match t.rsplit_once(':') {
-        Some((r, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => {
-            (r, p.parse::<u16>().map_err(|_| format!("bad port {p:?}"))?)
-        }
-        _ => (t, 22),
+    // user@host[:port], user@[v6addr][:port], or user@v6addr (no port: an
+    // unbracketed IPv6 literal's last group is part of the address).
+    let (user_prefix, host_part) = match t.rsplit_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, t),
     };
-    if rest.is_empty() || rest.ends_with('@') {
+    let (host, port) = if let Some(inner) = host_part.strip_prefix('[') {
+        let Some((addr, after)) = inner.split_once(']') else {
+            return Err(format!("bad ssh target {t:?} (unclosed '[')"));
+        };
+        let port = match after {
+            "" => 22,
+            _ => match after.strip_prefix(':') {
+                Some(p) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+                    p.parse::<u16>().map_err(|_| format!("bad port {p:?}"))?
+                }
+                _ => return Err(format!("bad ssh target {t:?} (want [addr]:port)")),
+            },
+        };
+        (addr, port)
+    } else {
+        match host_part.rsplit_once(':') {
+            Some((h, p))
+                if !h.contains(':') && !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) =>
+            {
+                (h, p.parse::<u16>().map_err(|_| format!("bad port {p:?}"))?)
+            }
+            _ => (host_part, 22),
+        }
+    };
+    if host.is_empty() {
         return Err(format!("bad ssh target {t:?} (want user@host[:port])"));
     }
-    let hostname = rest.rsplit_once('@').map(|(_, h)| h).unwrap_or(rest);
+    let rest = match user_prefix {
+        Some(u) => format!("{u}@{host}"),
+        None => host.to_string(),
+    };
+    let hostname = host;
     let name = crate::util::slugify(hostname);
     if name.is_empty() {
         return Err(format!("bad ssh target {t:?}"));
@@ -1051,6 +1081,44 @@ mod tests {
                 == 22,
             "non-numeric suffix is part of the hostname, not a port"
         );
+    }
+
+    /// Regression: an unbracketed IPv6 literal's last group was read as the
+    /// port (`me@fe80::1` ⇒ host `me@fe80:`, port 1).
+    #[test]
+    fn parse_host_target_ipv6_literals() {
+        let (name, hc) = parse_host_target("me@fe80::1", None).unwrap();
+        assert_eq!(hc.ssh.host, "me@fe80::1");
+        assert_eq!(hc.ssh.port, 22);
+        assert_eq!(name, "fe80-1");
+
+        let (_, hc) = parse_host_target("::1", None).unwrap();
+        assert_eq!((hc.ssh.host.as_str(), hc.ssh.port), ("::1", 22));
+
+        // Bracketed form carries an explicit port; brackets are not part of
+        // the ssh destination.
+        let (_, hc) = parse_host_target("me@[2001:db8::7]:2222", None).unwrap();
+        assert_eq!(
+            (hc.ssh.host.as_str(), hc.ssh.port),
+            ("me@2001:db8::7", 2222)
+        );
+        let (_, hc) = parse_host_target("[2001:db8::7]", None).unwrap();
+        assert_eq!((hc.ssh.host.as_str(), hc.ssh.port), ("2001:db8::7", 22));
+
+        assert!(parse_host_target("me@[::1", None).is_err());
+        assert!(parse_host_target("me@[::1]x", None).is_err());
+        assert!(parse_host_target("me@[]:22", None).is_err());
+        // IPv4 / hostname ports are unchanged.
+        let (_, hc) = parse_host_target("me@10.0.0.5:2200", None).unwrap();
+        assert_eq!((hc.ssh.host.as_str(), hc.ssh.port), ("me@10.0.0.5", 2200));
+    }
+
+    /// Regression: `dumbpipe:` with no ticket was accepted and persisted as an
+    /// iroh host that could never bind.
+    #[test]
+    fn parse_host_target_rejects_empty_iroh_ticket() {
+        assert!(parse_host_target("dumbpipe:", Some("me")).is_err());
+        assert!(parse_host_target("dumbpipe:   ", Some("me")).is_err());
     }
 
     #[test]
