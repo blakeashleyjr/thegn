@@ -4961,7 +4961,7 @@
           },
           "allOf": [
             {
-              "$ref": "#/definitions/Section"
+              "$ref": "#/definitions/Section_for_GitStatusView"
             }
           ]
         },
@@ -4971,7 +4971,7 @@
           },
           "allOf": [
             {
-              "$ref": "#/definitions/Section2"
+              "$ref": "#/definitions/Section_for_PrView"
             }
           ]
         },
@@ -4981,7 +4981,7 @@
           },
           "allOf": [
             {
-              "$ref": "#/definitions/Section3"
+              "$ref": "#/definitions/Section_for_CiView"
             }
           ]
         },
@@ -4992,7 +4992,7 @@
       },
       "description": "`panel:<worktree>`: the sections of one worktree's panel."
     },
-    "Section": {
+    "Section_for_GitStatusView": {
       "oneOf": [
         {
           "type": "object",
@@ -5108,7 +5108,7 @@
       },
       "description": "One changed file in a worktree."
     },
-    "Section2": {
+    "Section_for_PrView": {
       "oneOf": [
         {
           "type": "object",
@@ -5220,7 +5220,7 @@
       },
       "description": "A worktree's cached pull request."
     },
-    "Section3": {
+    "Section_for_CiView": {
       "oneOf": [
         {
           "type": "object",

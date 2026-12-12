@@ -157,6 +157,17 @@ schema.LaunchOpenReq.cols
 schema.LaunchOpenReq.id
 schema.LaunchOpenReq.rows
 schema.LaunchOpenReq.worktree
+schema.LayoutBinding.epoch
+schema.LayoutBinding.owner
+schema.LayoutBinding.session_id
+schema.LayoutBinding.workspace
+schema.LayoutSnapshot.binding
+schema.LayoutSnapshot.panes
+schema.LayoutSnapshot.sequence
+schema.LayoutUpdate.expected_epoch
+schema.LayoutUpdate.expected_sequence
+schema.LayoutUpdate.panes
+schema.LayoutUpdate.session_id
 schema.MergeBody.worktree
 schema.NamedBindings.names
 schema.NotifyMarkReadReq.id
@@ -277,6 +288,12 @@ schema.SessionRecord.harness
 schema.SessionRecord.id
 schema.SessionRecord.mtime
 schema.SessionRecord.summary
+schema.SessionSearchHit.line
+schema.SessionSearchHit.pane
+schema.SessionSearchHit.session_id
+schema.SessionSearchQuery.query
+schema.SessionSearchReply.hits
+schema.SessionSearchReply.truncated
 schema.SidebarReorderReq.0.kind
 schema.SidebarReorderReq.0.worktree
 schema.SidebarReorderReq.1.folder
@@ -334,3 +351,6 @@ schema.WorktreeRemoveReply.worktree
 schema.WorktreeRemoveReq.worktree
 schema.WorktreeRenameReq.to
 schema.WorktreeRenameReq.worktree
+schema.ZoneAssignReply.repo
+schema.ZoneAssignReq.repo
+schema.ZoneListReply.zones

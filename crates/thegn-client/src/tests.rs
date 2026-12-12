@@ -784,12 +784,16 @@ fn input_and_resize_ride_the_attach_and_resize_sticks_across_reconnect() {
         s.next().await.unwrap();
     });
     let log = log.lock().unwrap();
+    // Compare the resize frame as JSON: key order depends on whether the
+    // build enables serde_json's `preserve_order` (the root workspace does).
+    assert_eq!(log.sent.len(), 2);
+    assert_eq!(log.sent[0], WsOutgoing::Binary(b"ls\r".to_vec()));
+    let WsOutgoing::Text(resize) = &log.sent[1] else {
+        panic!("resize must be a text frame: {:?}", log.sent[1]);
+    };
     assert_eq!(
-        log.sent,
-        vec![
-            WsOutgoing::Binary(b"ls\r".to_vec()),
-            WsOutgoing::Text(r#"{"cols":132,"rows":50,"type":"resize"}"#.into()),
-        ]
+        serde_json::from_str::<serde_json::Value>(resize).unwrap(),
+        serde_json::json!({"type": "resize", "rows": 50, "cols": 132})
     );
     assert!(log.paths[1].contains("&rows=50&cols=132&"));
 }

@@ -143,10 +143,19 @@ fn mutating_request_types() -> BTreeSet<String> {
 #[test]
 fn open_request_dtos_only_shrink() {
     let sources: Vec<(String, Vec<String>)> =
-        ["crates/thegn-proto/src", "crates/thegn-svc/src/control"]
+        // `shared_layout.rs` holds main's layout request DTOs (THE-3199).
+        [
+            "crates/thegn-proto/src",
+            "crates/thegn-svc/src/control",
+            "crates/thegn-core/src/shared_layout.rs",
+        ]
             .iter()
             .flat_map(|dir| {
-                let mut files: Vec<_> = fs::read_dir(root().join(dir))
+                let path = root().join(dir);
+                if path.is_file() {
+                    return vec![path];
+                }
+                let mut files: Vec<_> = fs::read_dir(path)
                     .expect("read source dir")
                     .filter_map(Result::ok)
                     .map(|entry| entry.path())

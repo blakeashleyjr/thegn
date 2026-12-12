@@ -462,10 +462,9 @@ pub struct PluginSpec {
     pub timeout_secs: u64,
     /// Host-capability scopes this plugin holds for `host.call` — the same
     /// lattice as control-API tokens (`read` / `write` / `git` / `merge_add` /
-    /// `exec` / `admin`), so a plugin is authorised exactly like a paired client.
-    /// Write, Git, and Exec are independent; Admin implies all of them. Plugin
-    /// `merge.add` is currently refused because the daemon cannot bind the
-    /// plugin session to its canonical worktree and branch.
+    /// `exec` / `admin`). Write, Git, and Exec are independent; Admin implies
+    /// all of them. Plugin `merge.add` is currently refused because the daemon
+    /// cannot bind the plugin session to its canonical worktree and branch.
     #[serde(default, deserialize_with = "deserialize_plugin_scopes")]
     pub scopes: Vec<crate::control::Scope>,
     #[serde(default)]

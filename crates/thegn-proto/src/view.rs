@@ -510,6 +510,9 @@ pub struct WorktreesView {
 /// make the whole body malformed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(tag = "state", content = "value", rename_all = "snake_case")]
+// schemars 1 names generic instantiations `Section`, `Section2`, … by
+// encounter order; keep the stable per-payload names of the committed schema.
+#[schemars(rename = "Section_for_{T}")]
 pub enum Section<T> {
     /// The section's data.
     Ready(T),
