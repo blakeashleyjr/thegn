@@ -3,9 +3,12 @@
 Owner decision (2026-12-12): thegn uses iroh's default relays, which number 0 (n0) runs. Self-hosting
 a relay is an optional override. Nobody has to provide a host or a DNS name for the default.
 
-A relay forwards end-to-end encrypted QUIC packets between two iroh endpoints when they cannot reach
-each other directly. Iroh tries a direct path first and uses the relay only as a fallback. A relay
-also helps with address discovery (QUIC address discovery tells an endpoint its public address).
+A relay forwards end-to-end encrypted QUIC packets between two iroh endpoints. An endpoint
+registers with its home relay; peers commonly establish a connection through that relay first, then
+try to establish a direct path. Once direct connectivity succeeds, application traffic no longer
+uses the relay. The relay can still see endpoint registration even when traffic later goes direct.
+A relay can also help with address discovery (QUIC address discovery tells an endpoint its public
+address).
 
 Sources: thegn at the commit that adds this file, `iroh` 1.6.0 and `iroh-relay` 1.6.0 (the versions
 in `Cargo.lock`). Claims marked _unverified_ were not checked against source.
@@ -22,8 +25,11 @@ Points to note:
 
 - Phones do not use an iroh relay today. Phone pairing is bearer-token HTTP, and the iroh direct
   control path refuses relay addresses.
-- The only relayed path is call-home. `crates/thegn-svc/tests/iroh_fly_live.rs` is a live test of it
-  against the real n0 relays.
+- The only relayed path is the opt-in call-home listener. The host must be built with the `iroh`
+  feature and started with `THEGN_IROH=1` (`crates/thegn-host/src/iroh_home.rs`). The end-to-end
+  Fly call-home path also needs a sandbox image containing the `tg-agent` dialer. The current Fly
+  image boots `sshd` and does not include `tg-agent`; the ignored live test requires a suitable image
+  through `FLY_IMAGE` (`crates/thegn-svc/tests/iroh_fly_live.rs`).
 - **There is no relay config key.** No `relay = "n0"` key exists, and the n0 preset is hard-coded at
   `iroh_reach.rs` (`Endpoint::builder(iroh::endpoint::presets::N0)`). A key such as
   `[iroh] relay = "n0" | "disabled" | "<url>"` is planned as a follow-up (see the end of this page).
@@ -51,14 +57,15 @@ Points to note:
 
 When call-home uses n0, n0's servers can see:
 
-- **Relays:** the endpoint ids of both peers, the client IP addresses that connect to the relay, when
-  connections open and close, and how many bytes pass through. They forward only encrypted QUIC
-  packets. The TLS keys are held by the endpoints, so the relay cannot read the content.
+- **Relays:** endpoint ids, registration and connection timing, and byte volume. The source IPs of
+  relay connections are visible to the relay. It forwards encrypted QUIC packets; endpoint keys are
+  held by the peers, so the relay cannot read their content.
 - **Address lookup (`dns.iroh.link`):** the published record for the home endpoint id. By default
   the publisher uses `AddrFilter::relay_only()` (`pkarr.rs`, "only relay addresses are published by
-  default"), so the record holds the endpoint id and its home relay URL, not its IP addresses. Thegn
-  does not change that filter. Lookups also tell n0 which endpoint ids are being looked up, and from
-  which IP address.
+  default"), so the signed record identifies the endpoint and its address fields hold the home
+  relay URL, not direct IP addresses. Thegn does not change that filter. Separately, n0 can see the
+  source IP on HTTPS publish and resolve requests. For conventional recursive DNS lookups, the
+  authoritative server typically sees the resolver's IP address.
 
 **n0's terms of service, privacy policy and data retention were not verified by this programme.**
 Read them before you rely on the default for anything sensitive.
@@ -71,22 +78,32 @@ NAT may fail to start while n0 relays or lookup are unreachable.
 
 ## Optional: a self-hosted relay
 
-Self-hosting removes n0 from the path. It needs the planned relay config key first.
+Changing only the relay map does not remove n0 from address lookup: `presets::N0` configures pkarr
+publication and pkarr/DNS lookup separately from its relay map. n0 can still receive the signed
+record, including a custom relay URL, and serve lookup traffic. Removing those dependencies also
+requires a different lookup or address-distribution path for both peers. The selector override below
+is planned and does not exist yet.
 
 ### Placement
 
-| Aspect                      | (a) VPS with public IP and DNS name                           | (b) Home host, port-forward and dynamic DNS             | (c) Home host behind Tailscale Funnel                             |
-| --------------------------- | ------------------------------------------------------------- | ------------------------------------------------------- | ----------------------------------------------------------------- |
-| TLS certificate             | Let's Encrypt on the VPS (`cert_mode = "LetsEncrypt"`)        | Let's Encrypt on the home host via the DDNS name        | Funnel terminates TLS with its own certificate (_unverified_)     |
-| UDP 7842 for QUIC discovery | Yes                                                           | Yes, if the router forwards UDP                         | No. Funnel carries TCP 443 only (_unverified_).                   |
-| Monthly cost                | About US$4-6 for a small VPS (_approximate, unverified_)      | No extra cost beyond a DDNS name (_unverified_)         | No extra cost on Tailscale's free plan (_unverified_)             |
-| Exposure                    | The VPS IP only. The home IP stays private.                   | The home IP is public in DNS.                           | The home IP stays private. Tailscale sees the traffic metadata.   |
-| What the relay sees         | Endpoint ids, client IPs, timing, byte volume. Never content. | Same                                                    | Same, plus Tailscale sees connection metadata.                    |
-| If it is down               | Relay path fails. Direct paths still work.                    | Relay path fails, including when the home host is down. | Relay path fails, including when the home host or Funnel is down. |
+| Aspect                      | (a) VPS with public IP and DNS name                     | (b) Home host with port-forward and DDNS  | (c) Home host behind Tailscale Funnel                       |
+| --------------------------- | ------------------------------------------------------- | ---------------------------------------- | ----------------------------------------------------------- |
+| TLS certificate             | Let's Encrypt on the VPS (`cert_mode = "LetsEncrypt"`) | Let's Encrypt on the home host via DDNS  | HTTPS terminates on the home node's `tailscaled` using its automatic certificate. Raw TCP passes TLS through; TLS-terminated TCP ends TLS at Funnel. |
+| UDP 7842 for QUIC discovery | Yes                                                     | Yes, if the router forwards UDP          | No. Funnel listens on TCP 443, 8443 or 10000, not UDP.      |
+| Monthly cost                | About US$4-6 for a small VPS (_approximate, unverified_) | No extra cost beyond DDNS (_unverified_) | No extra cost on Tailscale's free plan (_unverified_)       |
+| Exposure                    | The VPS's public relay DNS and listener. Direct connections expose peer addresses. | The home IP is public in DNS. Direct connections expose peer addresses. | Home IP stays private from public relay DNS/listener. Direct connections expose peer addresses; Tailscale sees Funnel metadata. |
+| What the relay sees         | Endpoint ids, client IPs, timing, byte volume. Never content. | Same | Same, plus Tailscale sees connection metadata. |
+| If relay process is down    | Relay path fails. Direct paths still work.              | Relay path fails. Direct paths still work. | Relay path fails. Direct paths still work.                  |
+| If home endpoint is down    | The relay cannot route clients to an offline endpoint.  | The endpoint is unreachable.             | The endpoint or Funnel is unreachable.                      |
+
+Funnel's [requirements and limitations](https://tailscale.com/docs/features/tailscale-funnel#requirements-and-limitations)
+list its public ports. The [Funnel CLI reference](https://tailscale.com/docs/reference/tailscale-cli/funnel)
+covers HTTPS termination, raw TCP forwarding and TLS-terminated TCP forwarding.
 
 **Recommendation: (a), a small VPS.** It is the only option that runs QUIC address discovery and does
-not expose the home IP. A home relay also fails exactly when the home host does, which is when a
-remote client most needs a fallback.
+not publish the home IP in the relay's public DNS or listener. Direct connections can still expose
+the addresses used by peers. A home relay process can remain up while the home endpoint is offline,
+but it cannot route a client to that offline endpoint.
 
 ### Example config
 
@@ -114,8 +131,8 @@ contact = "admin@example.com"
 # https_bind_addr defaults to port 443 and quic_bind_addr to UDP 7842.
 
 [limits]
-accept_conn_limit = 10.0
-accept_conn_burst = 20
+# The client receive limit applies per client connection. Aggregate bandwidth
+# and connection admission rate are not capped by this example.
 
 [limits.client.rx]
 bytes_per_second = 1048576
@@ -138,20 +155,25 @@ Notes on the fields:
 - `metrics_bind_addr` defaults to `http_bind_addr` with port 9090, which is public. Bind it to
   localhost as above.
 - `relay_urls` defaults to `https://` URLs derived from `tls.hostname`.
-- The `[limits]` numbers above are examples, not tuned values.
+- The `[limits.client.rx]` values above are examples, not tuned values. They limit incoming bytes
+  per client connection. Aggregate bandwidth and connection admission rate remain uncapped here;
+  `accept_conn_limit` and `accept_conn_burst` are accepted but unimplemented by iroh-relay 1.6.0.
 
 ### Firewall
 
 | Port | Protocol | Purpose                                               | Open to                    |
 | ---- | -------- | ----------------------------------------------------- | -------------------------- |
-| 80   | TCP      | HTTP: Let's Encrypt challenges and the captive portal | Anyone                     |
-| 443  | TCP      | Relay over HTTPS                                      | Anyone                     |
-| 7842 | UDP      | QUIC address discovery (`DEFAULT_RELAY_QUIC_PORT`)    | Anyone                     |
-| 9090 | TCP      | Metrics                                               | Nobody (bind to localhost) |
+| 80   | TCP      | HTTP captive portal                                      | Anyone                     |
+| 443  | TCP      | Relay over HTTPS and TLS-ALPN-01 certificate validation | Anyone                     |
+| 7842 | UDP      | QUIC address discovery (`DEFAULT_RELAY_QUIC_PORT`)       | Anyone                     |
+| 9090 | TCP      | Metrics                                                  | Nobody (bind to localhost) |
+
+The built-in [ACME integration](https://github.com/n0-computer/tokio-rustls-acme)
+uses TLS-ALPN-01 on the TLS listener. Port 80 serves the captive portal in TLS mode.
 
 ### Access control
 
-**Recommendation: an open relay (`access = "everyone"`) with `[limits]`.** Reasons:
+**Recommendation: an open relay (`access = "everyone"`) with `[limits.client.rx]`.** Reasons:
 
 - The relay only ever sees ciphertext, so an unknown client cannot read thegn traffic.
 - A client's endpoint id is not known until it connects, and the relay runs on another machine.
@@ -161,7 +183,9 @@ Notes on the fields:
 - `access` is read once at startup (`main.rs`, `relay_config.access = cfg.access...`). Changing an
   allowlist needs a relay restart. `cert_mode = "Reloading"` reloads certificates only.
 
-The cost of an open relay is that anyone can use its bandwidth. The rate limits cap that.
+The cost of an open relay is that anyone can use its bandwidth. The per-client receive limit can
+reduce incoming bandwidth per connection, but this example does not cap aggregate bandwidth or
+connection admission rate.
 
 Alternatives, if the relay must be closed:
 
@@ -171,11 +195,17 @@ Alternatives, if the relay must be closed:
 - **HTTP callback:** `access.http = { url = "...", bearer_token = "..." }`. The relay POSTs with an
   `X-Iroh-Endpoint-Id` header and admits the endpoint only on `200` with body `true`. The daemon sits
   behind NAT, so the URL would need its own reachable endpoint.
-- **Shared token:** `access.shared_token = ["..."]` (or the `IROH_RELAY_ACCESS_TOKEN` environment
-  variable). The iroh client can send it: `RelayConfig::with_auth_token` and
+- **Shared token:** set `access.shared_token = ["placeholder"]` (or the equivalent TOML table
+  shown below) to select shared-token mode. `IROH_RELAY_ACCESS_TOKEN` replaces the configured token
+  only inside that mode; setting the variable while `access = "everyone"` remains in force does not
+  enable token access. The iroh client can send it: `RelayConfig::with_auth_token` and
   `RelayMap::with_auth_token` set an `Authorization: Bearer` header
   (`iroh-relay-1.6.0/src/client.rs`, `relay_map.rs`). Thegn would need code to set it, and the token
   would have to reach every sandbox.
+
+  ```toml
+  access.shared_token = ["placeholder"]
+  ```
 
 ### Owner checklist (self-hosting only)
 
@@ -191,14 +221,19 @@ Not needed for the default. If you self-host:
 
 ## Follow-ups
 
-1. Add a relay config key (`[iroh] relay = "n0" | "disabled" | "<url>"`) and use it in
-   `iroh_reach.rs` instead of the hard-coded `presets::N0`. Needs code.
-2. Only if an allowlist is ever wanted: record the redeeming client's iroh endpoint id at pairing,
-   show it in `pair list --json`, and add an allowlist export command. Needs code.
+1. Add a relay selector (`[iroh] relay = "n0" | "disabled" | "<url>"`) and wire it into
+   `iroh_reach.rs`. This follow-up is not filed yet; it must preserve the distinction between the
+   relay map and address lookup, since changing the relay map alone leaves the n0 publisher and
+   resolvers enabled. The selector should affect only the opt-in call-home endpoint. Enroll the
+   daemon and each sandbox endpoint that will actually use the relay; direct-control and phone
+   pairing endpoints do not use it today. Needs code.
+2. Only if an allowlist is ever wanted: record each redeeming call-home client's iroh endpoint id,
+   expose those ids in the appropriate endpoint inventory, and add an allowlist export command.
+   Phone pairing does not currently use iroh. Needs code.
 
 ## Unverified
 
 - n0's terms of service, privacy policy and data retention.
 - VPS, DDNS and Tailscale prices.
-- Tailscale Funnel's protocol limits (TCP 443 only, no UDP) and its TLS handling.
+- Funnel's TLS termination behavior and protocol/port limits (see the linked Tailscale docs).
 - The relay settings of the sandbox-side `thegn-agent` dialer.
