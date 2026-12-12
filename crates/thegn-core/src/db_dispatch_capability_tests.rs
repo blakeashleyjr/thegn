@@ -385,8 +385,55 @@ fn capability_mint_failure_leaves_no_open_transaction() {
     let db = Db::open_memory().unwrap();
     let id = row(&db, "linear:CAP-14", "session-a");
     let secret = [0x48; 32];
-    mint(&db, id, &secret, &REPORT);
-    // Re-minting the same secret violates the digest key: an error, rolled back.
+    db.conn()
+        .execute_batch(
+            "CREATE TRIGGER abort_capability_mint BEFORE INSERT ON dispatch_capabilities
+             BEGIN SELECT RAISE(ROLLBACK, 'injected capability insert rollback'); END;",
+        )
+        .unwrap();
+    let error = db
+        .mint_dispatch_capability(
+            &secret,
+            &CapabilityMint {
+                dispatch_id: id,
+                verbs: &REPORT,
+                ttl_ms: 500,
+                now_ms: 100,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("injected capability insert rollback"),
+        "minting should preserve the insert error, got: {error:#}"
+    );
+    assert!(db.conn().is_autocommit());
+    let count: i64 = db
+        .conn()
+        .query_row("SELECT count(*) FROM dispatch_capabilities", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn capability_mint_commit_failure_rolls_back_insert_and_restores_autocommit() {
+    let db = Db::open_memory().unwrap();
+    let id = row(&db, "linear:CAP-17", "session-a");
+    db.conn()
+        .execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE capability_commit_parent (id INTEGER PRIMARY KEY);
+             CREATE TABLE capability_commit_child (
+               parent_id INTEGER NOT NULL,
+               FOREIGN KEY(parent_id) REFERENCES capability_commit_parent(id)
+                 DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TRIGGER reject_capability_commit AFTER INSERT ON dispatch_capabilities
+               BEGIN INSERT INTO capability_commit_child(parent_id) VALUES (999); END;",
+        )
+        .unwrap();
+    let secret = [0x49; 32];
     assert!(
         db.mint_dispatch_capability(
             &secret,
@@ -400,4 +447,11 @@ fn capability_mint_failure_leaves_no_open_transaction() {
         .is_err()
     );
     assert!(db.conn().is_autocommit());
+    let count: i64 = db
+        .conn()
+        .query_row("SELECT count(*) FROM dispatch_capabilities", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
 }

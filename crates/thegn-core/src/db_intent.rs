@@ -18,34 +18,67 @@ impl IntentStore for Db {
     }
 
     fn take_intents(&self, kind: &str) -> Result<Vec<IntentRow>> {
-        // Claim-and-delete in one write transaction so two consumers can't
-        // both apply the same intent. Only the rows actually returned are
-        // deleted, and a row that fails to decode aborts the take (rolled
-        // back) rather than being dropped unseen.
-        self.transaction_immediate(|db| {
-            let conn = db.conn();
-            let rows: Vec<IntentRow> = {
-                let mut stmt = conn.prepare(
-                    "SELECT id, kind, payload, created_at FROM intents
-                     WHERE kind = ?1 ORDER BY id ASC",
-                )?;
-                let mapped = stmt.query_map(params![kind], |r| {
+        take_intents_after_read(self, kind, || {})
+    }
+}
+
+fn take_intents_after_read(
+    db: &Db,
+    kind: &str,
+    after_read: impl FnOnce(),
+) -> Result<Vec<IntentRow>> {
+    // Claim-and-delete in one write transaction so two consumers can't both
+    // apply the same intent. Undecodable rows are isolated and discarded with
+    // a payload-free diagnostic; SQL and transaction failures still reach caller.
+    db.transaction_immediate(|db| {
+        let conn = db.conn();
+        let ids: Vec<i64> = {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM intents
+                 WHERE kind = ?1 ORDER BY id ASC",
+            )?;
+            let mapped = stmt.query_map(params![kind], |r| r.get::<_, i64>(0))?;
+            mapped.collect::<rusqlite::Result<_>>()?
+        };
+        after_read();
+
+        let mut rows = Vec::with_capacity(ids.len());
+        let mut delete = conn.prepare("DELETE FROM intents WHERE id = ?1")?;
+        for id in ids {
+            let row = conn.query_row(
+                "SELECT id, kind, payload, created_at FROM intents WHERE id = ?1",
+                params![id],
+                |r| {
                     Ok(IntentRow {
                         id: r.get(0)?,
                         kind: r.get(1)?,
                         payload: r.get(2)?,
                         created_at: r.get(3)?,
                     })
-                })?;
-                mapped.collect::<rusqlite::Result<_>>()?
-            };
-            let mut delete = conn.prepare("DELETE FROM intents WHERE id = ?1")?;
-            for row in &rows {
-                delete.execute(params![row.id])?;
+                },
+            );
+            match row {
+                Ok(row) => rows.push(row),
+                Err(error) if is_row_decode_error(&error) => {
+                    tracing::warn!(target: "thegn::db", intent_id = id, kind,
+                        "discarding undecodable intent row");
+                    delete.execute(params![id])?;
+                }
+                Err(error) => return Err(error.into()),
             }
-            Ok(rows)
-        })
-    }
+        }
+        Ok(rows)
+    })
+}
+
+fn is_row_decode_error(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::IntegralValueOutOfRange(..)
+            | rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::Utf8Error(..)
+    )
 }
 
 #[cfg(test)]
@@ -72,19 +105,25 @@ mod tests {
     }
 
     #[test]
-    fn take_keeps_an_undecodable_intent_instead_of_deleting_it() {
+    fn take_delivers_healthy_rows_around_and_discards_an_undecodable_intent() {
         let db = Db::open_memory().unwrap();
         db.put_intent("focus_workspace", r#"{"repo":"/a"}"#)
             .unwrap();
-        // A BLOB payload cannot decode as text: the old take skipped it and
-        // then deleted every row of the kind, losing it silently.
+        // A BLOB payload cannot decode as text. The bad row is reported by id
+        // only, while valid rows on both sides are still delivered in FIFO order.
         db.conn()
             .execute(
                 "INSERT INTO intents(kind, payload, created_at) VALUES('focus_workspace', x'ff00', 1)",
                 [],
             )
             .unwrap();
-        assert!(db.take_intents("focus_workspace").is_err());
+        db.put_intent("focus_workspace", r#"{"repo":"/c"}"#)
+            .unwrap();
+        let delivered = db.take_intents("focus_workspace").unwrap();
+        assert_eq!(delivered.len(), 2);
+        assert_eq!(delivered[0].payload, r#"{"repo":"/a"}"#);
+        assert_eq!(delivered[1].payload, r#"{"repo":"/c"}"#);
+        assert!(delivered[0].id < delivered[1].id);
         let left: i64 = db
             .conn()
             .query_row(
@@ -93,8 +132,67 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(left, 2);
+        assert_eq!(left, 0);
         assert!(db.conn().is_autocommit());
+        assert!(db.take_intents("focus_workspace").unwrap().is_empty());
+    }
+
+    #[test]
+    fn take_avoids_wal_read_to_write_upgrade_under_contention() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("intents.db");
+        let db = Db::open_at(&path).unwrap();
+        let writer = Db::open_at(&path).unwrap();
+        db.put_intent("focus_workspace", "first").unwrap();
+        writer.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer.put_intent("focus_workspace", "committed").unwrap();
+
+        let (read_tx, read_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let take = std::thread::spawn(move || {
+            let result = take_intents_after_read(&db, "focus_workspace", || {
+                read_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            });
+            (result, db)
+        });
+        // Commit soon, whether the transaction begins before or after this
+        // release. The bounded wait turns a stuck test into a clear failure.
+        let (commit_now_tx, commit_now_rx) = mpsc::channel();
+        let (commit_tx, commit_rx) = mpsc::channel();
+        let commit = std::thread::spawn(move || {
+            match commit_now_rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("take contention coordinator stopped before commit")
+                }
+            }
+            writer.conn().execute_batch("COMMIT").unwrap();
+            commit_tx.send(()).unwrap();
+        });
+        match read_rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                commit_now_tx.send(()).unwrap();
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("take exited before the contention writer committed")
+            }
+        }
+        commit_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        release_tx.send(()).unwrap();
+        commit.join().unwrap();
+        let (result, db) = take.join().unwrap();
+        let rows = result.unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.payload.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "committed"]
+        );
+        assert!(db.take_intents("focus_workspace").unwrap().is_empty());
     }
 
     #[test]

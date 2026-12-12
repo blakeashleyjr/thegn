@@ -186,8 +186,8 @@ impl Db {
             return Ok(Err(CapabilityRefusal::InvalidTtl));
         }
         // `transaction_immediate` joins an enclosing transaction instead of
-        // failing a nested `BEGIN`, and rolls back on any error, including a
-        // failed `COMMIT`, so the connection is never left mid-transaction.
+        // failing a nested `BEGIN`; for a transaction it starts, it rolls back
+        // on errors, including a failed `COMMIT`.
         self.transaction_immediate(|db| {
             let conn = db.conn();
             let row = conn
