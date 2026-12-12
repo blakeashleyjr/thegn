@@ -119,7 +119,10 @@ Local daemon IPC (the pane daemon's listener, the control client's requests,
 and the warm-attach WebSocket) SHALL go through `thegn_svc::ipc`: unix-domain
 sockets on unix, named pipes on Windows. The pipe name MUST be derived
 deterministically from the per-state-dir socket path
-(`\\.\pipe\thegn-<hex(sha256(path))[..16]>`) so per-`$XDG_STATE_HOME` daemon
+(`\\.\pipe\thegn-v2-<hex(sha256("thegn/daemon-pipe/v2\0" || identity))[..32]>`,
+where the identity is the path with Windows spelling normalized: `/` and `\`,
+the `\\?\` and `\\.\` prefixes, repeated separators, `.` components and case)
+so every spelling of one path names one pipe and per-`$XDG_STATE_HOME` daemon
 isolation is preserved, and a stored `\\.\pipe\…` endpoint string MUST be
 recognized as-is by classification (discovery round-trips with no schema
 change).
@@ -127,9 +130,18 @@ change).
 #### Scenario: Daemon serves over a named pipe
 
 - **WHEN** `thegn daemon` starts on native Windows
-- **THEN** it binds `\\.\pipe\thegn-…` derived from its state dir, registers
+- **THEN** it binds `\\.\pipe\thegn-v2-…` derived from its state dir, registers
   that name as its `DaemonRow.endpoint`, and control-client verbs and
   daemon-backed pane attaches connect through it
+
+#### Scenario: Spellings of one socket path share one pipe
+
+- **WHEN** two processes spell the same socket path differently (for example
+  `C:\Users\U\thegn\daemon.sock`, `C:/Users//U/./thegn/daemon.sock` and
+  `\\.\C:\Users\U\thegn\daemon.sock`)
+- **THEN** they derive the same pipe name, so the second sees the first
+  daemon as already running instead of starting another one on the same
+  state dir
 
 #### Scenario: Pipe names isolate state dirs
 

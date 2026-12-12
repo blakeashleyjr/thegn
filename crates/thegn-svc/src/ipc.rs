@@ -395,7 +395,9 @@ pub fn pipe_name_for_path(path: &Path) -> String {
 }
 
 /// Lossless identity bytes with Windows path spelling normalized where the
-/// encoded path is valid UTF-8. Raw encoded bytes preserve non-UTF-8 identities.
+/// encoded path is valid UTF-8: separators, the `\\?\` / `\\.\` prefixes,
+/// repeated separators, `.` components and case. Raw encoded bytes preserve
+/// non-UTF-8 identities.
 fn pipe_identity_bytes(path: &Path) -> Vec<u8> {
     let encoded = path.as_os_str().as_encoded_bytes();
     let Ok(path) = std::str::from_utf8(encoded) else {
@@ -403,17 +405,41 @@ fn pipe_identity_bytes(path: &Path) -> Vec<u8> {
     };
 
     let path = path.replace('/', "\\");
-    let path = if let Some(verbatim_path) = path.strip_prefix(r"\\?\") {
-        let bytes = verbatim_path.as_bytes();
+    let device_path = path
+        .strip_prefix(r"\\?\")
+        .or_else(|| path.strip_prefix(r"\\.\"));
+    let path = if let Some(device_path) = device_path {
+        let bytes = device_path.as_bytes();
         if bytes.len() >= 4 && bytes[..3].eq_ignore_ascii_case(b"UNC") && bytes[3] == b'\\' {
-            format!(r"\\{}", &verbatim_path[4..])
+            format!(r"\\{}", &device_path[4..])
         } else {
-            verbatim_path.to_owned()
+            device_path.to_owned()
         }
     } else {
         path
     };
-    path.to_lowercase().into_bytes()
+    // Keep the root shape (`\\` UNC, `\` rooted, or none), then drop empty
+    // and `.` components; a trailing separator stays so `C:\` is not `C:`.
+    let (root, rest) = if let Some(rest) = path.strip_prefix(r"\\") {
+        (r"\\", rest)
+    } else if let Some(rest) = path.strip_prefix('\\') {
+        ("\\", rest)
+    } else {
+        ("", path.as_str())
+    };
+    let parts: Vec<&str> = rest.split('\\').collect();
+    let last = parts.len() - 1;
+    let kept: Vec<&str> = parts
+        .iter()
+        .enumerate()
+        .filter(|&(index, part)| {
+            (!part.is_empty() && *part != ".") || (part.is_empty() && index == last)
+        })
+        .map(|(_, part)| *part)
+        .collect();
+    format!("{root}{}", kept.join("\\"))
+        .to_lowercase()
+        .into_bytes()
 }
 
 /// Where local daemon IPC lives.
@@ -2064,6 +2090,49 @@ mod tests {
         for name in &names {
             assert_eq!(name, expected, "normalized pipe name differs: {name}");
         }
+    }
+
+    /// Win32 resolves repeated separators, `.` components and the `\\.\`
+    /// device prefix to the same file, so they must not mint a second pipe
+    /// (a second daemon) for one state directory.
+    #[test]
+    fn pipe_name_collapses_repeated_separators_dot_components_and_device_prefix() {
+        let expected = pipe_name_for_path(Path::new(r"C:\Users\U\AppData\Local\thegn\daemon.sock"));
+        for spelling in [
+            r"C:\Users\\U\AppData\Local\thegn\daemon.sock",
+            r"C:\Users\U\.\AppData\Local\thegn\daemon.sock",
+            "C:/Users//U/./AppData/Local/thegn//daemon.sock",
+            r"\\.\C:\Users\U\AppData\Local\thegn\daemon.sock",
+            r"\\?\C:\Users\U\AppData\Local\thegn\.\daemon.sock",
+        ] {
+            assert_eq!(
+                pipe_name_for_path(Path::new(spelling)),
+                expected,
+                "{spelling} names the same file"
+            );
+        }
+        let unc = pipe_name_for_path(Path::new(r"\\server\share\thegn\daemon.sock"));
+        assert_eq!(
+            pipe_name_for_path(Path::new(r"\\server\\share\.\thegn\daemon.sock")),
+            unc
+        );
+        assert_eq!(
+            pipe_name_for_path(Path::new(r"\\.\UNC\server\share\thegn\daemon.sock")),
+            unc
+        );
+        // Roots and relative spellings stay distinct.
+        assert_ne!(
+            pipe_name_for_path(Path::new(r"\thegn\daemon.sock")),
+            pipe_name_for_path(Path::new(r"thegn\daemon.sock"))
+        );
+        assert_ne!(
+            pipe_name_for_path(Path::new(r"C:\")),
+            pipe_name_for_path(Path::new("C:"))
+        );
+        assert_ne!(
+            unc,
+            pipe_name_for_path(Path::new(r"\server\share\thegn\daemon.sock"))
+        );
     }
 
     #[test]
