@@ -214,16 +214,27 @@ fn mount_source(mount: &Value) -> Option<PathBuf> {
         return Some(PathBuf::from(source));
     }
     let value = mount.as_str()?;
+    // The engine's `--mount` parser lower-cases keys and trims fields, so
+    // `Source=` / ` src=` name the same host path.
     value.split(',').find_map(|part| {
-        part.strip_prefix("source=")
-            .or_else(|| part.strip_prefix("src="))
-            .map(PathBuf::from)
+        let (key, val) = part.split_once('=')?;
+        matches!(key.trim().to_ascii_lowercase().as_str(), "source" | "src")
+            .then(|| PathBuf::from(val.trim()))
     })
 }
 
+/// Whether a host `source` equals, contains, or lies inside a protected path.
+/// Both sides are resolved (`..`, symlinks) first so `/run/x/../docker.sock` or
+/// a symlinked alias cannot slip past a literal comparison. Relative sources
+/// are volume names, not host paths.
 fn protected_source(source: &std::path::Path, sockets: &[PathBuf]) -> bool {
+    if !source.is_absolute() {
+        return false;
+    }
+    let source = crate::sandbox_runtime_escape::canonical_or_normalized(source);
     sockets.iter().any(|protected| {
-        source == protected || protected.starts_with(source) || source.starts_with(protected)
+        let protected = crate::sandbox_runtime_escape::canonical_or_normalized(protected);
+        source == protected || protected.starts_with(&source) || source.starts_with(&protected)
     })
 }
 
@@ -264,6 +275,33 @@ mod tests {
         assert_eq!(
             compare(&[PrivilegeRequest::EngineSocket(socket)], &[]),
             PrivilegeVerdict::Refused
+        );
+    }
+
+    #[test]
+    fn merged_socket_mount_spellings_are_refused() {
+        let socket = PathBuf::from("/run/docker.sock");
+        for mount in [
+            json!("type=bind,source=/run/thegn-test-missing/../docker.sock,target=/s"),
+            json!("type=bind,Source=/run/docker.sock,target=/s"),
+            json!("type=bind, src=/run/docker.sock,target=/s"),
+            json!({ "source": "/run//docker.sock/", "target": "/s" }),
+        ] {
+            let merged = json!({ "mergedConfiguration": { "mounts": [mount.clone()] } });
+            let requests = requests_from_merged(&merged, std::slice::from_ref(&socket)).unwrap();
+            assert!(
+                requests
+                    .iter()
+                    .any(|(request, _)| matches!(request, PrivilegeRequest::EngineSocket(_))),
+                "{mount}"
+            );
+        }
+        let volume =
+            json!({ "mergedConfiguration": { "mounts": ["type=volume,source=,target=/s"] } });
+        assert!(
+            requests_from_merged(&volume, std::slice::from_ref(&socket))
+                .unwrap()
+                .is_empty()
         );
     }
 

@@ -902,6 +902,14 @@ fn mount_to_sandbox(
         MountKind::Bind => match &m.source {
             Some(src) => {
                 let src = ctx_subst(dc, src, ctx, local_env_allowed, report);
+                // The bind is lowered to a `src:target[:ro]` spec that is split
+                // on `:`; a colon in either half would re-split into a
+                // different host path than the one checked below.
+                if src.contains(':') || target.contains(':') {
+                    return MountOutcome::Unsupported(format!(
+                        "devcontainer: bind mount '{src}' → '{target}' contains ':' (skipped)"
+                    ));
+                }
                 if let Some(request) = engine_socket_request(&src) {
                     return MountOutcome::Privilege(request, RequestOrigin::RepoFile);
                 }
@@ -971,7 +979,13 @@ fn engine_socket_request_with_protected(
     protected: &[PathBuf],
 ) -> Option<PrivilegeRequest> {
     let source = crate::sandbox_runtime_escape::canonical_or_normalized(Path::new(source));
-    crate::sandbox_runtime_escape::reaches_protected_path(&source, protected)
+    // A source inside a protected directory (e.g. a subdirectory of thegn's
+    // runtime dir holding its control socket) reaches it as surely as the
+    // directory itself.
+    let inside_protected = protected.iter().any(|path| {
+        source.starts_with(crate::sandbox_runtime_escape::canonical_or_normalized(path))
+    });
+    (inside_protected || crate::sandbox_runtime_escape::reaches_protected_path(&source, protected))
         .then_some(PrivilegeRequest::EngineSocket(source))
 }
 
@@ -1649,6 +1663,43 @@ mod tests {
             &protected
         ));
         assert!(source_reaches_engine_socket(&runtime, &protected));
+    }
+
+    #[test]
+    fn mount_inside_control_dir_detected() {
+        let runtime = PathBuf::from("/run/user/1234/thegn");
+        let protected = vec![runtime.clone()];
+        assert!(source_reaches_engine_socket(
+            &runtime.join("sockets"),
+            &protected
+        ));
+        assert!(!source_reaches_engine_socket(
+            Path::new("/run/user/1234/thegn-other"),
+            &protected
+        ));
+    }
+
+    #[test]
+    fn colon_in_bind_cannot_smuggle_engine_socket() {
+        // `/run/docker.sock:/sock` + target `ro` would lower to the spec
+        // `/run/docker.sock:/sock:ro`, which the mount parser reads as a bind
+        // of the engine socket — past the check on the unsplit source.
+        let dc = parse(
+            r#"{"mounts":[
+                {"source":"/run/docker.sock:/sock","target":"ro","type":"bind"},
+                {"source":"/workspace/cache","target":"/cache:ro","type":"bind"}
+            ]}"#,
+        )
+        .unwrap();
+        let mut sb = SandboxConfig::default();
+        let before = sb.mounts.clone();
+        let warns = apply_to_sandbox(&dc, &mut sb, &ctx());
+        assert_eq!(sb.mounts, before);
+        assert_eq!(
+            warns.iter().filter(|w| w.contains("contains ':'")).count(),
+            2,
+            "{warns:?}"
+        );
     }
 
     #[test]
