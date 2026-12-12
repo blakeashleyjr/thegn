@@ -130,7 +130,8 @@ check` reports the specific quota reason when an oversized manifest is rejected.
 Command arguments, `cwd`, and `env` keys and values may not contain NUL bytes;
 `env` keys must match `[A-Za-z_][A-Za-z0-9_]*` and be at most 128 bytes, all
 launch fields together are limited to 64 KiB, and plugin ids differing only by
-letter case are duplicates.
+letter case are duplicates. A plugin id is 1 to 64 bytes of `[A-Za-z0-9._-]`
+and may not be `.` or `..`, because it names the plugin's state directory.
 An alert source over 128 B is refused; a message longer than 1 KiB is truncated
 for display.
 A plugin may subscribe to 64 event kinds; a 65th subscription is refused.

@@ -611,13 +611,18 @@ fn check_spec_fields(p: &LoadedPlugin) -> Vec<SpecProblem> {
             problem,
         })
     };
+    // The id names the plugin's private state directory (`plugins/<id>`), so
+    // the dot segments `ensure_plugin_state_dir` refuses at launch are refused
+    // here too rather than passing `plugin check` and never starting.
     if !(MIN_PLUGIN_ID_BYTES..=MAX_PLUGIN_ID_BYTES).contains(&id.len())
         || !id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        || id == "."
+        || id == ".."
     {
         push(format!(
-            "plugin id must be {MIN_PLUGIN_ID_BYTES}..={MAX_PLUGIN_ID_BYTES} ASCII bytes using [A-Za-z0-9._-]"
+            "plugin id must be {MIN_PLUGIN_ID_BYTES}..={MAX_PLUGIN_ID_BYTES} ASCII bytes using [A-Za-z0-9._-], and not \".\" or \"..\""
         ));
     }
     if !(MIN_PLUGIN_TIMEOUT_SECS..=MAX_PLUGIN_TIMEOUT_SECS).contains(&p.spec.timeout_secs) {
@@ -995,6 +1000,8 @@ mod tests {
             "white space",
             "control\u{7}",
             "é",
+            ".",
+            "..",
             overlong.as_str(),
         ] {
             let loaded = LoadedPlugin {

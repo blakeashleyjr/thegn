@@ -5,6 +5,7 @@
 //! secret broker.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -52,17 +53,18 @@ pub(crate) const AMBIENT_ALLOWLIST: &[&str] = &[
     "LLVM_PROFILE_FILE",
 ];
 
-pub(crate) fn ambient_allowlisted() -> Vec<(String, String)> {
+/// Allowlisted ambient values, passed through as raw OS strings: a non-UTF-8
+/// `PATH`, `HOME` or `TMPDIR` must reach the plugin rather than vanish.
+pub(crate) fn ambient_allowlisted() -> Vec<(&'static str, OsString)> {
+    allowlisted_from(|name| std::env::var_os(name))
+}
+
+fn allowlisted_from(
+    mut lookup: impl FnMut(&str) -> Option<OsString>,
+) -> Vec<(&'static str, OsString)> {
     AMBIENT_ALLOWLIST
         .iter()
-        .filter_map(|name| {
-            std::env::var_os(name).and_then(|value| {
-                value
-                    .into_string()
-                    .ok()
-                    .map(|value| ((*name).to_string(), value))
-            })
-        })
+        .filter_map(|name| lookup(name).map(|value| (*name, value)))
         .collect()
 }
 
@@ -333,6 +335,22 @@ mod tests {
             BTreeMap::from([("PLUGIN_SETTING".into(), "configured".into())])
         );
         assert!(!resolved.contains_key("THEGN_B53_PLUGIN_SECRET"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_allowlisted_values_pass_through_and_others_stay_out() {
+        use std::os::unix::ffi::OsStringExt;
+        let home = OsString::from_vec(b"/home/build-host-1/\xff".to_vec());
+        let passed = allowlisted_from(|name| match name {
+            "HOME" => Some(home.clone()),
+            "PATH" => Some(OsString::from("/usr/bin")),
+            _ => None,
+        });
+        assert_eq!(
+            passed,
+            vec![("PATH", OsString::from("/usr/bin")), ("HOME", home)]
+        );
     }
 
     #[test]
