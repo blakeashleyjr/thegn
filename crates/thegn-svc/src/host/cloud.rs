@@ -75,6 +75,15 @@ impl CloudRunner {
         r
     }
 
+    /// The token's SecretRef: the configured `api_key_env`, else the
+    /// provider's documented default (Sprites: `SPRITES_TOKEN`).
+    fn token_ref(&self) -> String {
+        match (self.reach.api_key_env.trim(), self.kind) {
+            ("", ProviderKind::Sprites) => "SPRITES_TOKEN".to_string(),
+            (configured, _) => configured.to_string(),
+        }
+    }
+
     fn token(&self) -> Result<&str, String> {
         self.token
             .as_deref()
@@ -198,16 +207,22 @@ fn post_json(
 impl HostRunner for CloudRunner {
     fn connect(&mut self) -> Result<(), ClassifiedErr> {
         if self.token.is_none() {
-            let var = &self.reach.api_key_env;
-            let tok = std::env::var(var)
-                .ok()
-                .filter(|t| !t.trim().is_empty())
-                .ok_or_else(|| {
-                    ClassifiedErr::permanent(format!(
-                        "cloud host ({}): API token env var {var} is not set",
+            // `api_key_env` is a SecretRef (bare = env-var name, or
+            // `env:`/`file:`/`keyring:`), as documented for provider envs.
+            let var = self.token_ref();
+            let tok = match crate::secret::resolve_outcome(
+                &var,
+                thegn_core::secretref::BareAs::EnvName,
+                "cloud-host",
+            ) {
+                crate::secret::SecretResolution::Resolved(tok) => tok,
+                _ => {
+                    return Err(ClassifiedErr::permanent(format!(
+                        "cloud host ({}): API token {var} is not set",
                         self.reach.provider
-                    ))
-                })?;
+                    )));
+                }
+            };
             self.token = Some(tok);
         }
         let url = self.ping_url();
@@ -334,10 +349,7 @@ impl HostRunner for CloudRunner {
                 let token = self.token()?.to_string();
                 let api_base = self.reach.api_base.clone();
                 let template = self.reach.template.clone();
-                let credential_ref = match self.reach.api_key_env.trim() {
-                    "" => "SPRITES_TOKEN".to_string(),
-                    configured => configured.to_string(),
-                };
+                let credential_ref = self.token_ref();
                 block_on(async {
                     let registered: anyhow::Result<()> = async {
                         let listed =
@@ -534,6 +546,33 @@ mod tests {
                 .contains("THEGN_TEST_CLOUD_TOKEN_DEFINITELY_UNSET_7Q"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn connect_resolves_api_key_env_as_a_secret_ref() {
+        // Docs: `api_key_env` accepts a SecretRef. A `file:` ref must resolve
+        // to the file's token, not be looked up as an env-var name.
+        let dir = std::env::temp_dir().join(format!("tg-cloud-secretref-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token_file = dir.join("token");
+        let _ = std::fs::remove_file(&token_file); // best-effort: stale run
+        // File secrets must be owner-only.
+        thegn_core::fsperm::write_owner_only_new(&token_file, b"filetok\n").unwrap();
+        let mock = mock_http(&[(200, r#"{"sprites":[]}"#)]);
+        let mut re = reach("sprites", &mock.base);
+        re.api_key_env = format!("file:{}", token_file.display());
+        let mut r = CloudRunner::new(re).unwrap();
+        r.connect().unwrap();
+        let req = mock.requests.lock().unwrap()[0].to_ascii_lowercase();
+        assert!(req.contains("authorization: bearer filetok"), "{req}");
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test tmp cleanup
+    }
+
+    #[test]
+    fn sprites_token_ref_defaults_to_sprites_token() {
+        let mut re = reach("sprites", "");
+        re.api_key_env = String::new();
+        assert_eq!(CloudRunner::new(re).unwrap().token_ref(), "SPRITES_TOKEN");
     }
 
     #[test]
