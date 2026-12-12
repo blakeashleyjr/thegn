@@ -2243,16 +2243,30 @@ impl DaemonService {
                             validate_confined_agent_roster(db, &spec2)?;
                         }
                         super::agent_open::ensure_configured_agent(cfg, &launch.agent)?;
+                        let effective_cfg = if let Some(backend) = launch.backend.as_deref() {
+                            super::agent_open::config_with_backend(
+                                cfg,
+                                launch.agent.trim(),
+                                backend,
+                            )?
+                        } else {
+                            cfg.clone()
+                        };
                         // Assign BEFORE the recipe so it records the minted id,
-                        // never the untrusted caller value.
-                        let assigned =
-                            super::agent_open::assign_native_session_id(cfg, &mut launch, || {
+                        // never an untrusted caller value for an assignable
+                        // harness. Resolve against the selected backend too:
+                        // identity must describe the harness that will launch.
+                        let assigned = super::agent_open::assign_native_session_id(
+                            &effective_cfg,
+                            &mut launch,
+                            || {
                                 let mut b = [0u8; 16];
                                 // No entropy means no assigned id: the launch is
                                 // cold-restartable, never given a guessable one.
                                 getrandom::fill(&mut b).ok().map(|()| b)
-                            });
-                        let recipe = super::fork::agent_recipe(cfg, &launch, &spec2);
+                            },
+                        );
+                        let recipe = super::fork::agent_recipe(&effective_cfg, &launch, &spec2);
                         let resolved = super::agent_open::resolve(
                             cfg,
                             db,

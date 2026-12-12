@@ -61,7 +61,7 @@ pub(crate) async fn read_branch(worktree: Option<String>) -> Option<String> {
 
 /// Resolve an agent launch into the same `LaunchSpec` an interactive pane gets.
 /// `branch` is the live branch, read by the caller outside the DB lock
-/// ([`read_branch`]). `assigned` is the id [`assign_native_session_id`]
+/// (`read_branch`). `assigned` is the id `assign_native_session_id`
 /// vouched for: only that id is handed to the harness as the fresh session's
 /// identity, never a caller-supplied `native_session_id`.
 pub(crate) fn resolve(
@@ -130,7 +130,7 @@ pub(crate) fn resolve(
 
 /// Apply one named backend to a cloned role config. The daemon still resolves
 /// all credential and sandbox behavior through the ordinary launch path.
-fn config_with_backend(cfg: &Config, agent: &str, backend_name: &str) -> Result<Config> {
+pub(crate) fn config_with_backend(cfg: &Config, agent: &str, backend_name: &str) -> Result<Config> {
     let mut selected = cfg.clone();
     let entry = selected
         .agents
@@ -172,7 +172,7 @@ fn config_with_backend(cfg: &Config, agent: &str, backend_name: &str) -> Result<
 
 /// Resolve `tools.run` exclusively through a fresh trusted `[[tools]]` entry.
 /// An agent or bare harness with the same name is intentionally invisible.
-/// Takes no `Db`: the branch is read from git by the caller ([`read_branch`]),
+/// Takes no `Db`: the branch is read from git by the caller (`read_branch`),
 /// not the registry.
 pub(crate) fn resolve_tool(
     cfg: &Config,
@@ -582,14 +582,12 @@ pub(crate) fn uuid_v4(mut b: [u8; 16]) -> String {
 /// - Exact resume (`resume = id`): the run continues that very conversation, so
 ///   the id is carried forward.
 /// - A fresh headless launch of a harness that can be told its session id
-///   ([`thegn_core::harness::Harness::assign_session_args`]): a new UUID is
-///   generated here (any caller-supplied value is discarded — the id must be
-///   one thegn minted).
+///   (`Harness::assign_session_args`): a new UUID is generated here (any
+///   caller-supplied value is discarded — the id must be one thegn minted).
 /// - Anything else (fork, continue-latest, interactive, harnesses thegn cannot
-///   assign an id to): `None` — no id is VOUCHED for, so nothing is persisted
-///   for exact-resume retries. The caller's own `native_session_id` (e.g. a
-///   codex id the UI learned) is kept on the launch as before, because the fork
-///   recipe relies on it; it is never returned, so a retry never resumes it.
+///   assign an id to): `None`. If the harness can accept assigned ids but this
+///   launch has no vouched id, the caller's id is discarded; otherwise a valid
+///   caller id is retained for the fork recipe (e.g. Codex).
 pub(crate) fn assign_native_session_id(
     cfg: &Config,
     launch: &mut thegn_svc::control::AgentLaunch,
@@ -603,7 +601,17 @@ pub(crate) fn assign_native_session_id(
         .take()
         .filter(|s| thegn_core::harness::session_id_ok(s));
     let vouched = vouched_native_session_id(cfg, launch, random);
-    launch.native_session_id = vouched.clone().or(caller);
+    let assignable = harness_for_agent_stage(cfg, launch.agent.trim(), launch.stage.as_deref())
+        .is_some_and(|harness| {
+            harness
+                .assign_session_args("00000000-0000-4000-8000-000000000000")
+                .is_some()
+        });
+    launch.native_session_id = if assignable {
+        vouched.clone()
+    } else {
+        vouched.clone().or(caller)
+    };
     vouched
 }
 
@@ -1676,12 +1684,138 @@ mod tests {
         let id = assign_native_session_id(&cfg(), &mut l, || Some([7; 16])).expect("assigned");
         assert_eq!(l.native_session_id.as_deref(), Some(id.as_str()));
         assert_ne!(id, "caller-supplied", "a caller value is never trusted");
-        // No entropy: nothing is vouched for (so nothing persists for a
-        // retry); the caller's own value stays on the launch for the fork
-        // recipe, exactly as before thegn minted ids.
+        // No entropy: no caller value is retained as the identity of a new
+        // Claude conversation.
         let mut l = launch("claude", "do it");
         assert_eq!(assign_native_session_id(&cfg(), &mut l, || None), None);
-        assert_eq!(l.native_session_id.as_deref(), Some("caller-supplied"));
+        assert_eq!(l.native_session_id, None);
+    }
+
+    #[test]
+    fn claude_recipe_keeps_only_the_identity_used_for_the_launch() {
+        let config = cfg();
+        let spec = OpenSpec::default();
+
+        let mut interactive = launch("claude", "");
+        interactive.native_session_id = Some("00000000-0000-4000-8000-000000000001".into());
+        assert_eq!(
+            assign_native_session_id(&config, &mut interactive, || Some([7; 16])),
+            None
+        );
+        let recipe = crate::daemon::fork::agent_recipe(&config, &interactive, &spec)
+            .expect("interactive Claude recipe");
+        assert!(matches!(
+            recipe,
+            thegn_core::session_fork::DaemonRecipe::Agent {
+                native_session_id: None,
+                ..
+            }
+        ));
+
+        let mut headless_without_entropy = launch("claude", "do it");
+        headless_without_entropy.native_session_id =
+            Some("00000000-0000-4000-8000-000000000002".into());
+        assert_eq!(
+            assign_native_session_id(&config, &mut headless_without_entropy, || None),
+            None
+        );
+        let recipe = crate::daemon::fork::agent_recipe(&config, &headless_without_entropy, &spec)
+            .expect("headless Claude recipe");
+        assert!(matches!(
+            recipe,
+            thegn_core::session_fork::DaemonRecipe::Agent {
+                native_session_id: None,
+                ..
+            }
+        ));
+
+        let mut minted = launch("claude", "do it");
+        let assigned = assign_native_session_id(&config, &mut minted, || Some([7; 16]))
+            .expect("minted Claude id");
+        let recipe = crate::daemon::fork::agent_recipe(&config, &minted, &spec)
+            .expect("minted Claude recipe");
+        assert!(matches!(
+            recipe,
+            thegn_core::session_fork::DaemonRecipe::Agent {
+                native_session_id: Some(native_session_id),
+                ..
+            } if native_session_id == assigned
+        ));
+    }
+
+    #[test]
+    fn named_backend_controls_native_identity_and_retained_recipe() {
+        let mut config = cfg();
+        config.agents.push(thegn_core::config::NamedCommand {
+            name: "worker".into(),
+            command: "claude".into(),
+            provider: Some("claude".into()),
+            harness: Some("claude".into()),
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+            resume: false,
+            route_via_proxy: false,
+            drawer_scope: None,
+            drawer_cwd: None,
+            hints: Vec::new(),
+            backends: vec![thegn_core::config::AgentBackend {
+                name: "codex-backend".into(),
+                harness: "codex".into(),
+                model: None,
+                env: Default::default(),
+                account: None,
+            }],
+        });
+        let mut codex_launch = launch("worker", "task");
+        codex_launch.backend = Some("codex-backend".into());
+        codex_launch.native_session_id = Some("native-codex".into());
+        let codex_config = config_with_backend(&config, "worker", "codex-backend")
+            .expect("select Codex backend");
+        assert_eq!(
+            assign_native_session_id(&codex_config, &mut codex_launch, || Some([7; 16])),
+            None
+        );
+        let recipe = crate::daemon::fork::agent_recipe(
+            &codex_config,
+            &codex_launch,
+            &OpenSpec::default(),
+        )
+        .expect("Codex backend recipe");
+        assert!(matches!(
+            recipe,
+            thegn_core::session_fork::DaemonRecipe::Agent {
+                harness,
+                native_session_id: Some(native_session_id),
+                ..
+            } if harness == "codex" && native_session_id == "native-codex"
+        ));
+
+        config.agents[0].command = "codex".into();
+        config.agents[0].provider = Some("codex".into());
+        config.agents[0].harness = Some("codex".into());
+        config.agents[0].backends[0].harness = "claude".into();
+        let mut claude_launch = launch("worker", "task");
+        claude_launch.backend = Some("codex-backend".into());
+        let claude_config = config_with_backend(&config, "worker", "codex-backend")
+            .expect("select Claude backend");
+        let assigned =
+            assign_native_session_id(&claude_config, &mut claude_launch, || Some([7; 16]))
+                .expect("Claude backend gets a minted identity");
+        let recipe = crate::daemon::fork::agent_recipe(
+            &claude_config,
+            &claude_launch,
+            &OpenSpec::default(),
+        )
+        .expect("Claude backend recipe");
+        assert!(matches!(
+            recipe,
+            thegn_core::session_fork::DaemonRecipe::Agent {
+                harness,
+                native_session_id: Some(native_session_id),
+                ..
+            } if harness == "claude" && native_session_id == assigned
+        ));
     }
 
     #[test]
@@ -2180,15 +2314,12 @@ mod tests {
         };
         let joined = |resolved: &LaunchSpec| resolved.argv.join(" ");
 
-        // Interactive: nothing is vouched, the caller's value stays on the
-        // launch (fork recipe) but must not reach the command.
+        // Interactive: nothing is vouched, and the caller's value must not
+        // become either the command identity or the retained fork identity.
         let mut interactive = launch("claude", "");
         let assigned = assign_native_session_id(&config, &mut interactive, || Some([7; 16]));
         assert_eq!(assigned, None);
-        assert_eq!(
-            interactive.native_session_id.as_deref(),
-            Some("caller-supplied")
-        );
+        assert_eq!(interactive.native_session_id, None);
         let resolved = resolve(&config, &db, &spec, &interactive, None, assigned.as_deref())
             .expect("interactive resolves");
         assert!(

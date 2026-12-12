@@ -818,6 +818,32 @@ topic MUST be truncated to a fixed size cap.
 - **THEN** startup surfaces a configuration error naming the missing key, and
   the inbox does not start
 
+### Requirement: Configured-agent opens retain only their effective native identity
+
+For a fresh headless `agent:` open, the daemon SHALL mint a UUID and pass it to
+the selected harness only when that harness supports assigned session ids.
+Caller-supplied `native_session_id` values MUST NOT become the identity of a
+fresh conversation on such a harness. The retained live-session recipe SHALL
+record the id passed to the launched harness; if an assignable harness receives
+no id, the recipe SHALL leave the native id absent. For harnesses the daemon
+cannot assign an id to, a valid caller-supplied native id remains available to
+the recipe. Backend selection SHALL be applied before identity assignment and
+recipe retention, so the recorded harness and native identity describe the
+backend that actually launches.
+
+#### Scenario: Fresh Claude identity is daemon-assigned
+
+- **WHEN** a fresh headless Claude launch includes a caller-supplied native id
+- **THEN** the daemon supplies a newly minted UUID when entropy is available,
+  and the live recipe records that UUID; if entropy is unavailable, the
+  harness receives no assigned id and the recipe records no native id
+
+#### Scenario: Backend selection controls native identity
+
+- **WHEN** an agent role selects a named backend with a different harness
+- **THEN** the daemon assigns identity according to that selected harness and
+  retains that harness in the live recipe
+
 ### Requirement: A live session forks into a new sibling session
 
 The daemon SHALL fork a live session — capability `sessions.fork`
@@ -836,6 +862,9 @@ forked PTY SHALL inherit the source's current rows and columns. When `harness`
 is supplied, `session` is a native id from `agent.sessions`; the selected
 harness's `FORK` operation is authoritative. If an `agent` is supplied, its
 configured provider MUST match that harness, otherwise the request is refused.
+When a live configured-agent recipe has no native session id, a live fork MUST
+fail before spawning with an error that identifies the source harness and says
+its native session id is unavailable.
 
 #### Scenario: Fork re-runs the recipe
 
