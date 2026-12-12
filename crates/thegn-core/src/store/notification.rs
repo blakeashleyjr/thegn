@@ -80,6 +80,12 @@ pub trait NotificationStore {
     /// All unread notifications, newest first.
     fn get_unread_notifications(&self) -> Result<Vec<crate::notification::Notification>>;
 
+    /// Unread notifications, newest first, capped at `limit`.
+    fn get_unread_notifications_limited(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::notification::Notification>>;
+
     /// All notifications (read and unread), newest first, capped at `limit`.
     fn get_all_notifications(&self, limit: usize)
     -> Result<Vec<crate::notification::Notification>>;

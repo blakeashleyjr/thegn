@@ -116,9 +116,7 @@ fn list_rows(
     if all {
         return db.get_all_notifications(limit);
     }
-    let mut unread = db.get_unread_notifications()?;
-    unread.truncate(limit);
-    Ok(unread)
+    db.get_unread_notifications_limited(limit)
 }
 
 /// The `--kind` long help, generated from `NotificationKind::ALL` so the CLI
@@ -151,20 +149,28 @@ mod tests {
     #[test]
     fn unread_list_caps_after_filtering_so_older_unread_rows_still_show() {
         let db = Db::open_memory().unwrap();
-        let unread = db
-            .put_notification("agent_done", "ref:old", "old unread", "/wt")
+        db.put_notification("agent_done", "ref:old", "old unread", "/wt")
             .unwrap();
+        let mut newest_unread = Vec::new();
         for i in 0..3 {
             let id = db
                 .put_notification("agent_done", &format!("ref:{i}"), "newer", "/wt")
                 .unwrap();
-            db.mark_notification_read(id).unwrap();
+            if i == 1 {
+                newest_unread.push(id);
+            } else {
+                db.mark_notification_read(id).unwrap();
+            }
         }
+        let newest = db
+            .put_notification("agent_done", "ref:newest", "newest unread", "/wt")
+            .unwrap();
+        newest_unread.push(newest);
         let rows = list_rows(&db, false, 2).unwrap();
         assert_eq!(
             rows.iter().map(|n| n.id).collect::<Vec<_>>(),
-            vec![unread],
-            "the only unread row must be listed even behind newer read rows"
+            newest_unread.into_iter().rev().collect::<Vec<_>>(),
+            "the newest unread rows must be listed even behind newer read rows"
         );
         assert!(list_rows(&db, false, 0).unwrap().is_empty());
         let all = list_rows(&db, true, 2).unwrap();

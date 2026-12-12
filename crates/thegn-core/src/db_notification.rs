@@ -210,6 +210,18 @@ impl NotificationStore for Db {
         )
     }
 
+    /// Unread notifications, newest first, capped at `limit`.
+    fn get_unread_notifications_limited(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::notification::Notification>> {
+        self.notifications_query(
+            "SELECT id,kind,issue_id,message,created_at_ms,read,worktree_path \
+             FROM notifications WHERE read=0 ORDER BY created_at_ms DESC, id DESC",
+            limit,
+        )
+    }
+
     /// All notifications (read and unread), newest first, capped at `limit`.
     fn get_all_notifications(
         &self,

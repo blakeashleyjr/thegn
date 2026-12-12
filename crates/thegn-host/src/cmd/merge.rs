@@ -1415,13 +1415,7 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
             );
         }
         for verdict in &out.gate_verdicts {
-            outln!(
-                "  {}: {}/{} — {}",
-                verdict.branch,
-                verdict.phase,
-                verdict.class,
-                verdict.reason
-            );
+            outln!("{}", gate_verdict_summary(verdict));
         }
     }
     if let Some(e) = push_err {
@@ -1498,6 +1492,16 @@ fn drain_json(
             "bookkeeping_failed": out.bookkeeping_failed.len(),
         },
     })
+}
+
+fn gate_verdict_summary(verdict: &merge_driver::GateVerdictReport) -> String {
+    format!(
+        "  {}: {}/{} — {}",
+        terminal_row_text(&verdict.branch),
+        terminal_row_text(&verdict.phase),
+        terminal_row_text(&verdict.class),
+        terminal_row_text(&verdict.reason)
+    )
 }
 
 fn gate_result_isolated(
@@ -1914,7 +1918,9 @@ mod progress_tests {
 
 #[cfg(test)]
 mod gate_verdict_tests {
-    use super::{MqStatus, drain_json, gate_result_isolated, integrate, progress_line};
+    use super::{
+        MqStatus, drain_json, gate_result_isolated, gate_verdict_summary, integrate, progress_line,
+    };
     use crate::merge_driver::{DriveOutcome, GateVerdictReport};
 
     #[test]
@@ -1936,6 +1942,30 @@ mod gate_verdict_tests {
         assert_eq!(json["gate_verdicts"][0]["verdict"], "error");
         assert_eq!(json["gate_verdicts"][0]["phase"], "setup");
         assert_eq!(json["gate_verdicts"][0]["class"], "timeout");
+    }
+
+    #[test]
+    fn human_gate_verdict_summary_neutralises_controls_and_json_keeps_original_reason() {
+        let reason = "gate failed\u{1b}]52;c;cHduZWQ=\u{7}";
+        let verdict = GateVerdictReport {
+            branch: "feature".into(),
+            verdict: "failed".into(),
+            phase: "gate".into(),
+            class: "failure".into(),
+            reason: reason.into(),
+        };
+        let summary = gate_verdict_summary(&verdict);
+        assert!(!summary.chars().any(char::is_control), "{summary:?}");
+        assert!(summary.contains("gate failed"));
+
+        let outcome = DriveOutcome {
+            gate_verdicts: vec![verdict],
+            ..Default::default()
+        };
+        assert_eq!(
+            drain_json("main", &outcome, None)["gate_verdicts"][0]["reason"],
+            reason
+        );
     }
 
     #[test]

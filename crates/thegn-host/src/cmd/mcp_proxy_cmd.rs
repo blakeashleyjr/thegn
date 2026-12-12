@@ -416,24 +416,26 @@ fn is_wired(
     env: &dyn Fn(&str) -> Option<String>,
     command: &str,
 ) -> bool {
-    let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_default();
+    let read = |p: &std::path::Path| match std::fs::read_to_string(p) {
+        Ok(body) => Ok(body),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error),
+    };
     // A file thegn cannot wire (unparseable, foreign entry) counts as done: an
     // offer to wire it could only fail.
-    let mcp_ok = match wire::apply_all(
-        a.format,
-        &read(&settings_path(a, home, env)),
-        a.container,
-        command,
-        &[],
-        false,
-    ) {
-        Ok((_, outcomes)) => outcomes.iter().all(|(_, o)| *o == WireOutcome::Unchanged),
+    let mcp_ok = match read(&settings_path(a, home, env)) {
+        Ok(body) => match wire::apply_all(a.format, &body, a.container, command, &[], false) {
+            Ok((_, outcomes)) => outcomes.iter().all(|(_, o)| *o == WireOutcome::Unchanged),
+            Err(_) => true,
+        },
         Err(_) => true,
     };
     // Same rule for the hooks file: `wire_hooks_file` refuses an unparseable
     // one, so treating it as empty here would offer a wire that always fails.
     let hooks_ok = hooks_path(a, home, env).is_none_or(|p| {
-        let body = read(&p);
+        let Ok(body) = read(&p) else {
+            return true;
+        };
         let outcome = match a.kind {
             "claude" => {
                 let parsed = if body.trim().is_empty() {
@@ -958,6 +960,32 @@ mod wire_tests {
         std::fs::write(codex_home.join("config.toml"), "model = [").unwrap();
         let env = |k: &str| (k == "CODEX_HOME").then(|| codex_home.display().to_string());
         assert!(is_wired(codex, tmp.path(), &env, "/bin/thegn"));
+    }
+
+    #[test]
+    fn invalid_utf8_hooks_file_is_not_offered_but_missing_file_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let claude = adapter("claude").unwrap();
+        wire_file(
+            claude,
+            &tmp.path().join(".claude.json"),
+            "/bin/thegn",
+            false,
+        )
+        .unwrap();
+        assert!(
+            !is_wired(claude, tmp.path(), &no_env, "/bin/thegn"),
+            "a missing settings file is eligible for wiring"
+        );
+
+        let hooks = tmp.path().join(".claude/settings.json");
+        std::fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+        std::fs::write(&hooks, b"{\xff\xfe}").unwrap();
+        assert!(wire_hooks_file(claude, &hooks, "/bin/thegn", false).is_err());
+        assert!(
+            is_wired(claude, tmp.path(), &no_env, "/bin/thegn"),
+            "an unreadable settings file must not be offered for wiring"
+        );
     }
 
     #[test]
