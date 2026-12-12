@@ -31,8 +31,15 @@ impl std::error::Error for MergeClaimActive {}
 pub enum MergeRetryOutcome {
     Rearmed,
     NotQueued,
-    NotRetryable { status: String },
+    NotRetryable {
+        status: String,
+    },
     Claimed,
+    /// The panel's saved row no longer matches the current database row.
+    Stale,
+    /// The held row is saved, but its target branch is missing and cannot be
+    /// repaired by waiting for another hydration pass.
+    MissingTarget,
 }
 
 /// Rows kept per worktree in `merge_queue_events`; older rows are pruned in the writing transaction.
@@ -502,6 +509,13 @@ pub trait WorktreeAuxStore {
     /// agent_blocked, or needs_human. Other row states and active claims are
     /// returned as typed refusals.
     fn retry_held_merge_entry(&self, worktree: &str) -> Result<MergeRetryOutcome>;
+
+    /// Retry a held queue row only if it still matches the panel's saved
+    /// snapshot. This never inserts a row or changes its branch/target.
+    fn retry_held_merge_entry_if_matches(
+        &self,
+        expected: &MergeQueueRow,
+    ) -> Result<MergeRetryOutcome>;
 
     /// Drop a worktree's merge-queue row (e.g. after a clean land is recorded
     /// elsewhere, or the worktree is removed). Joins a caller's transaction when

@@ -906,10 +906,20 @@ addressable so per-row actions target the selected entry.
 
 #### Scenario: Retrying a blocked row
 
-- **WHEN** the user presses `r` on a row whose status is `deferred`,
-  `gate_failed`, or `needs_human`
+- **WHEN** the user presses `r` on a saved row with a non-empty target branch
+  and status `deferred`, `gate_failed`, or `needs_human`
 - **THEN** the entry is re-queued (status reset to `queued`, failure details
   cleared) for the next drain
+
+#### Scenario: Retry refuses a projected or incomplete held row
+
+- **WHEN** the displayed held row is only a live projection and has not been
+  saved, or its saved target branch is empty
+- **THEN** the panel does not create or overwrite a queue row
+- **AND** a projected row reports that it is still loading or was removed and
+  asks the user to refresh
+- **AND** a saved row with no target branch explains that its queue record must
+  be repaired or removed before retrying
 
 #### Scenario: Landing a ready row
 
