@@ -43,11 +43,15 @@ agent's inherited default credential home.
 An adopted account `dir` SHALL be injected as an absolute path: a leading `~`
 expands to the home directory, and a path still relative afterwards resolves
 against thegn's config directory, never the agent's working directory. A
+empty `dir` or a relative result whose config base is not absolute SHALL be
+refused visibly and SHALL NOT be mounted. A
 managed account home SHALL use a path component no longer than 255 bytes;
 a name whose canonical slug is longer is hashed like any non-canonical name.
 The provider inferred from an agent command SHALL come from its shell-word
-split program word, past leading `NAME=value` assignments and an `env`
-wrapper.
+split program word, past leading `NAME=value` assignments and an `env` wrapper
+with only non-credential `NAME=value` arguments. Inference SHALL be refused
+when an assignment overrides the provider's credential-home variable, or when
+an `env` option may alter the executable or clear the injected credential home.
 
 #### Scenario: A relative adopted dir is the same in every worktree
 
@@ -55,10 +59,36 @@ wrapper.
 - **THEN** its credential home is `<config dir>/creds` for agents launched
   from any worktree
 
+#### Scenario: An empty adopted dir cannot select the config directory
+
+- **WHEN** an account sets `dir = ""`
+- **THEN** account selection is refused and the thegn config directory is not
+  mounted as the credential home
+
+#### Scenario: A relative config base cannot produce a credential home
+
+- **WHEN** a relative adopted dir is joined to a relative thegn config dir
+- **THEN** account selection is refused because the resulting path is not
+  absolute
+
 #### Scenario: A quoted program path still selects the provider
 
 - **WHEN** an agent command is `"/opt/My Tools/codex"` or `env X=1 codex`
 - **THEN** the codex provider is inferred and account switching applies
+
+#### Scenario: An option-bearing env wrapper does not infer a provider
+
+- **WHEN** an agent command uses `env -S`, `env -i`, or another option-bearing
+  env wrapper
+- **THEN** no provider is inferred because the wrapper may change the
+  executable or discard the selected credential home
+
+#### Scenario: An env assignment cannot replace the selected credential home
+
+- **WHEN** an agent command assigns `CODEX_HOME` or `CLAUDE_CONFIG_DIR` before
+  the provider executable
+- **THEN** no provider is inferred and account switching does not select a
+  conflicting home
 
 #### Scenario: An overlong account name gets a creatable home
 

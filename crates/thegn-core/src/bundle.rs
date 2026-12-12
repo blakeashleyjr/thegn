@@ -1403,6 +1403,48 @@ mod tests {
     }
 
     #[test]
+    fn compose_refuses_an_empty_adopted_account_dir_without_mounting_config_dir() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.agents.push(NamedCommand {
+            backends: Vec::new(),
+            name: "codex".into(),
+            command: "codex".into(),
+            hints: vec![],
+            provider: None,
+            harness: None,
+            resume: false,
+            route_via_proxy: false,
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+            drawer_scope: None,
+            drawer_cwd: None,
+        });
+        cfg.accounts.push(Account {
+            name: "empty".into(),
+            provider: "codex".into(),
+            dir: Some(String::new()),
+        });
+        account::set_active(&db, account::Bind::Global, "/wt", None, "codex", "empty")
+            .unwrap();
+
+        let resolved = compose(&cfg, &db, "/wt", None, Some("codex"));
+        let config_dir = crate::util::thegn_config_dir().to_string_lossy().into_owned();
+
+        assert!(resolved.mounts.iter().all(|mount| mount.host != config_dir));
+        assert!(resolved
+            .overrides
+            .iter()
+            .all(|(key, _)| key != "CODEX_HOME"));
+        assert!(resolved
+            .unreadable
+            .iter()
+            .any(|line| line.contains("codex account selection")));
+    }
+
+    #[test]
     fn compose_never_falls_back_to_default_home_for_a_shared_selected_account() {
         let db = Db::open_memory().unwrap();
         let mut cfg = Config::default();
