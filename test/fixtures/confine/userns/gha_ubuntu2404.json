@@ -1,0 +1,28 @@
+{
+  "case": "gha_ubuntu2404",
+  "distro": "GitHub Actions hosted runner",
+  "capture_state": "unreproducible",
+  "unreproducible_reason": "No matrix host or runner credentials were available from this worktree: the thegn stored-host configuration is unavailable, Docker has no reachable daemon, Podman cannot initialize, and gh is unauthenticated. No probe output was collected.",
+  "kernel": null,
+  "bwrap": {
+    "path": null,
+    "version": null,
+    "setuid": null
+  },
+  "reads": {
+    "max_user_namespaces": null,
+    "unprivileged_userns_clone": null,
+    "apparmor_restrict_unprivileged_userns": null,
+    "apparmor_module_enabled": null,
+    "apparmor_current": null,
+    "etc_bwrap_userns_restrict": null,
+    "extra_profile_available": null
+  },
+  "ping_group_range": null,
+  "systemd_probe": null,
+  "private_devices_pts_observation": null,
+  "runs": [],
+  "status": "Unknown",
+  "status_detail": "unreproducible: classifier gives Unknown, treated unavailable",
+  "version": "ubuntu-24.04"
+}
