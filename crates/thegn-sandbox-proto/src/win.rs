@@ -41,6 +41,7 @@ pub struct WinSandboxRequest {
     pub cwd: String,
     /// Explicit workload environment; Unicode only.
     pub env: Vec<(String, String)>,
+    #[serde(deserialize_with = "deserialize_request_job_limits")]
     pub job: WinJobLimits,
     /// `Some` iff `mode == WinMode::Mxc`.
     pub mxc: Option<WinMxcPolicy>,
@@ -69,7 +70,6 @@ pub enum WinStdio {
 
 /// Job Object limits. `None` means the limit is not set.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct WinJobLimits {
     /// `JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP` in 1/100 percent of ALL logical
     /// CPUs, in `1..=10000`.
@@ -84,7 +84,6 @@ pub struct WinJobLimits {
 
 /// `JOBOBJECT_BASIC_UI_RESTRICTIONS` bits, one field per `JOB_OBJECT_UILIMIT_*`.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct WinUiRestrictions {
     pub read_clipboard: bool,
     pub write_clipboard: bool,
@@ -94,6 +93,51 @@ pub struct WinUiRestrictions {
     pub global_atoms: bool,
     pub system_parameters: bool,
     pub handles: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestWinJobLimits {
+    cpu_rate: Option<u16>,
+    job_commit_bytes: Option<u64>,
+    active_processes: Option<u32>,
+    ui: RequestWinUiRestrictions,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestWinUiRestrictions {
+    read_clipboard: bool,
+    write_clipboard: bool,
+    desktop: bool,
+    display_settings: bool,
+    exit_windows: bool,
+    global_atoms: bool,
+    system_parameters: bool,
+    handles: bool,
+}
+
+fn deserialize_request_job_limits<'de, D>(deserializer: D) -> Result<WinJobLimits, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let limits = RequestWinJobLimits::deserialize(deserializer)?;
+    let ui = limits.ui;
+    Ok(WinJobLimits {
+        cpu_rate: limits.cpu_rate,
+        job_commit_bytes: limits.job_commit_bytes,
+        active_processes: limits.active_processes,
+        ui: WinUiRestrictions {
+            read_clipboard: ui.read_clipboard,
+            write_clipboard: ui.write_clipboard,
+            desktop: ui.desktop,
+            display_settings: ui.display_settings,
+            exit_windows: ui.exit_windows,
+            global_atoms: ui.global_atoms,
+            system_parameters: ui.system_parameters,
+            handles: ui.handles,
+        },
+    })
 }
 
 /// AppContainer/PSEC policy for a `WinMode::Mxc` launch.
@@ -118,8 +162,9 @@ pub struct WinFsPolicy {
 }
 
 /// PSEC network policy, tagged by `kind` so an unknown policy fails closed.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+/// Deserialization checks fields per variant, including unit variants.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum WinNetPolicy {
     /// Egress deny, ingress deny, host loopback deny.
     None,
@@ -137,6 +182,80 @@ pub enum WinNetPolicy {
         proxy_url: String,
         peer: Option<String>,
     },
+}
+
+impl<'de> Deserialize<'de> for WinNetPolicy {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let mut fields = match value {
+            serde_json::Value::Object(fields) => fields,
+            _ => return Err(D::Error::custom("network policy must be an object")),
+        };
+        let kind = fields
+            .remove("kind")
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .ok_or_else(|| D::Error::custom("network policy kind is missing or invalid"))?;
+
+        let allowed = match kind.as_str() {
+            "none" | "open" => &[][..],
+            "outbound" => &["deny", "host_loopback"][..],
+            "proxy-only" => &["proxy_url", "peer"][..],
+            _ => return Err(D::Error::custom("unknown network policy kind")),
+        };
+        if fields.keys().any(|key| !allowed.contains(&key.as_str())) {
+            return Err(D::Error::custom("unknown network policy field"));
+        }
+
+        match kind.as_str() {
+            "none" => Ok(Self::None),
+            "open" => Ok(Self::Open),
+            "outbound" => {
+                let deny = serde_json::from_value(take_network_field(&mut fields, "deny")?)
+                    .map_err(D::Error::custom)?;
+                let host_loopback = serde_json::from_value(take_network_field(
+                    &mut fields,
+                    "host_loopback",
+                )?)
+                .map_err(D::Error::custom)?;
+                Ok(Self::Outbound {
+                    deny,
+                    host_loopback,
+                })
+            }
+            "proxy-only" => {
+                let proxy_url = serde_json::from_value(take_network_field(
+                    &mut fields,
+                    "proxy_url",
+                )?)
+                    .map_err(D::Error::custom)?;
+                let peer = fields
+                    .remove("peer")
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(D::Error::custom)?
+                    .unwrap_or(None);
+                Ok(Self::ProxyOnly { proxy_url, peer })
+            }
+            _ => Err(D::Error::custom("unknown network policy kind")),
+        }
+    }
+}
+
+fn take_network_field<E>(
+    fields: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<serde_json::Value, E>
+where
+    E: serde::de::Error,
+{
+    fields
+        .remove(key)
+        .ok_or_else(|| E::custom(format!("network policy field {key} is missing")))
 }
 
 /// What the helper's capability probe found on this machine.
@@ -597,6 +716,28 @@ mod tests {
     }
 
     #[test]
+    fn request_rejects_unknown_fields_on_none_network_policy() {
+        let mut value = serde_json::to_value(fixture()).unwrap();
+        value["mxc"]["net"] = serde_json::json!({
+            "kind": "none",
+            "deny": ["10.0.0.0/8"],
+        });
+        let mut env = chunk_json(&serde_json::to_string(&value).unwrap());
+        assert_eq!(decode_request_env(&mut env), Err(ProtoError::InvalidJson));
+    }
+
+    #[test]
+    fn request_rejects_unknown_fields_on_open_network_policy() {
+        let mut value = serde_json::to_value(fixture()).unwrap();
+        value["mxc"]["net"] = serde_json::json!({
+            "kind": "open",
+            "deny": ["10.0.0.0/8"],
+        });
+        let mut env = chunk_json(&serde_json::to_string(&value).unwrap());
+        assert_eq!(decode_request_env(&mut env), Err(ProtoError::InvalidJson));
+    }
+
+    #[test]
     fn wire_names_are_lowercase_for_modes_and_stdio() {
         assert_eq!(serde_json::to_string(&WinMode::Mxc).unwrap(), "\"mxc\"");
         assert_eq!(serde_json::to_string(&WinMode::Job).unwrap(), "\"job\"");
@@ -670,6 +811,20 @@ mod tests {
         };
         let json = serde_json::to_string(&status).unwrap();
         assert_eq!(serde_json::from_str::<HelperStatus>(&json).unwrap(), status);
+
+        let mut status_value = serde_json::to_value(&status).unwrap();
+        status_value["applied"]
+            .as_object_mut()
+            .unwrap()
+            .insert("new_limit".to_owned(), true.into());
+        status_value["applied"]["ui"]
+            .as_object_mut()
+            .unwrap()
+            .insert("new_ui_limit".to_owned(), true.into());
+        assert_eq!(
+            serde_json::from_value::<HelperStatus>(status_value).unwrap(),
+            status
+        );
 
         let probe = WinProbeReport {
             version: WIN_PROTO_VERSION,
