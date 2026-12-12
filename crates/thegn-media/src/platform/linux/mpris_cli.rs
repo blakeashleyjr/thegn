@@ -55,7 +55,7 @@ impl MprisCli {
         }
     }
 
-    /// Run `playerctl <args>`, returning trimmed stdout.
+    /// Run `playerctl <args>`, removing only its final record terminator.
     async fn run(&self, args: &[&str]) -> Result<String, MediaError> {
         let mut cmd = Command::new("playerctl");
         if let Some(p) = self.player_arg() {
@@ -66,7 +66,10 @@ impl MprisCli {
             .await
             .map_err(|e| e.into_media("playerctl"))?;
         if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stdout = stdout.strip_suffix('\n').unwrap_or(&stdout);
+            let stdout = stdout.strip_suffix('\r').unwrap_or(stdout);
+            Ok(stdout.to_string())
         } else {
             tracing::debug!(
                 target: "thegn::media",
@@ -280,9 +283,10 @@ fn parse_line(line: &str) -> Result<MediaState, MediaError> {
         .map(|us| Duration::from_micros(us as u64));
 
     let player = get(0).to_string();
-    let art = get(10);
+    let art_raw = f[10].text.as_str();
+    let art = art_raw.trim();
     let url = get(11);
-    let trackid = get(12);
+    let trackid = f[12].text.as_str();
     Ok(MediaState {
         title: helper::clip_field(get(2)),
         artist: helper::clip_field(get(3)),
@@ -299,7 +303,10 @@ fn parse_line(line: &str) -> Result<MediaState, MediaError> {
             .map(|v| (v * 100.0).round().clamp(0.0, 100.0) as u8),
         can_go_next: true,
         can_go_previous: true,
-        art_url: (!art.is_empty() && !f[10].truncated).then(|| art.to_string()),
+        art_url: (!art.is_empty()
+            && !f[10].truncated
+            && !art_raw.chars().any(char::is_control))
+            .then(|| art.to_string()),
         kind: MediaKind::from_hints(&player, None, (!url.is_empty()).then_some(url)),
         // Only tracks with a reported length offer seeking; streams and tracks
         // with unknown length do not.
@@ -866,6 +873,32 @@ mod tests {
             .expect("the control-character id record decodes")
             .admitted();
         assert!(control.track_id.is_none());
+    }
+
+    #[test]
+    fn rejects_edge_control_whitespace_in_artwork_url_and_track_id() {
+        let mut fields = [
+            "spotify",
+            "Playing",
+            "Title",
+            "Artist",
+            "Album",
+            "1",
+            "0",
+            "false",
+            "None",
+            "0.5",
+            "\tart-url",
+            "",
+            "track-id",
+        ];
+        let leading_tab_art = parse_line(&escaped_record(fields)).unwrap();
+        assert!(leading_tab_art.art_url.is_none());
+
+        fields[10] = "art-url";
+        fields[12] = "track-id\t";
+        let trailing_tab_id = parse_line(&escaped_record(fields)).unwrap();
+        assert!(trailing_tab_id.track_id.is_none());
     }
 
     #[test]

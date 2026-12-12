@@ -337,7 +337,9 @@ impl MediaBackend for MpvIpc {
             let count = self.get("playlist-count").await?.and_then(|v| v.as_i64());
             let wraps = loop_playlist.as_ref().and_then(loop_on) == Some(true);
             let (can_go_next, can_go_previous) = match (pos, count) {
-                (Some(p), Some(c)) if p >= 0 && c > 0 => (wraps || p + 1 < c, wraps || p > 0),
+                (Some(p), Some(c)) if p >= 0 && c > 0 && p < c => {
+                    (wraps || p < c - 1, wraps || p > 0)
+                }
                 _ => (false, false),
             };
 
@@ -873,6 +875,24 @@ pub(super) mod socket_tests {
         let s2 = mpv2.snapshot().await.unwrap().unwrap();
         assert_eq!(s2.loop_mode, Some(LoopMode::Playlist));
         assert!(s2.can_go_next, "playlist repeat wraps");
+    }
+
+    #[tokio::test]
+    async fn snapshot_disables_transport_for_out_of_range_playlist_position() {
+        let (_d, mpv, _s) = serve(|cmd| {
+            let prop = cmd[1].as_str().unwrap_or("");
+            Some(vec![match prop {
+                "pause" | "idle-active" => ok(json!(false)),
+                "loop-file" | "loop-playlist" => ok(json!("no")),
+                "playlist-pos" => ok(json!(i64::MAX)),
+                "playlist-count" => ok(json!(2)),
+                _ => err("property unavailable"),
+            }])
+        });
+
+        let state = mpv.snapshot().await.unwrap().unwrap();
+        assert!(!state.can_go_next);
+        assert!(!state.can_go_previous);
     }
 
     #[tokio::test]

@@ -1142,7 +1142,7 @@ mod tests {
 
     #[test]
     fn empty_priority_entry_does_not_pin_a_player() {
-        let candidates = vec![
+        let candidates = [
             (
                 "org.mpris.MediaPlayer2.a".to_string(),
                 PlaybackState::Paused,
@@ -1152,7 +1152,7 @@ mod tests {
                 PlaybackState::Playing,
             ),
         ];
-        let priority = vec![String::new()];
+        let priority = [String::new()];
         assert_eq!(
             choose_player(&candidates, &priority, None).as_deref(),
             Some("org.mpris.MediaPlayer2.b")
