@@ -45,8 +45,8 @@ detail; if the two differ, `KNOWN_ISSUES.md` is newer.
   on hardware yet. On any OS, a control socket path longer than 84 bytes (a
   long `THEGN_DIR` or `user@host`) also turns connection sharing off, with one
   warning; `thegn doctor` shows `multiplexing off` for such a host. So does a
-  `THEGN_DIR` that holds whitespace, a quote, a backslash or `%`, which ssh
-  cannot take in a `ControlPath`.
+  `THEGN_DIR` that holds whitespace, a quote, a backslash, `%`, `~`, `$`, or a
+  repeated slash, which ssh may split or expand in a `ControlPath`.
 - **AUR, `.deb`, `.rpm`, crates.io, and `cargo binstall` are not install
   channels yet.** On macOS use Homebrew
   (`brew install blakeashleyjr/thegn/thegn`); on Linux use a release archive
