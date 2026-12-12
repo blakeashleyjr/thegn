@@ -17,6 +17,7 @@ pub mod activity;
 // two can never drift into disagreeing about what "quiet" means.
 pub mod activity_step;
 pub mod admission;
+pub mod quarantine;
 pub mod agent_error;
 pub mod agent_task;
 pub mod aggregate;
