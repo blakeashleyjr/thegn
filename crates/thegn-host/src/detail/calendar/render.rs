@@ -559,6 +559,22 @@ pub(crate) fn render_calendar(
     }
 }
 
+/// The text drawn in the header's right-hand chip slot at content width `w`.
+///
+/// Below [`layout::TODAY_CHIP_MIN_COLS`] the chip would collide with the month
+/// title; dropping it is better than truncating the title the user navigates
+/// by. A status word takes the slot ahead of the chip: "which month am I
+/// looking at, and is it real" beats "what is today's date", and it is much
+/// shorter. Shared by the painter and the hit test, so a chip that is not drawn
+/// is never clickable.
+pub(crate) fn header_chip(g: &MonthGridSection, w: usize) -> &str {
+    match (&g.status, w >= layout::TODAY_CHIP_MIN_COLS) {
+        (Some(status), _) => status.as_str(),
+        (None, true) => g.today_chip.as_str(),
+        (None, false) => "",
+    }
+}
+
 /// Paint one month-grid block.
 pub(crate) fn draw_month_grid(
     surface: &mut Surface,
@@ -570,15 +586,7 @@ pub(crate) fn draw_month_grid(
 ) {
     let glyphs = crate::caps::active_glyphs();
     let title_w = seg::cells(&g.title);
-    // Below this the chip would collide with the month title; dropping it is
-    // better than truncating the title the user navigates by. A status word
-    // takes the slot ahead of the chip: "which month am I looking at, and is
-    // it real" beats "what is today's date", and it is much shorter.
-    let today_chip = match (&g.status, w >= layout::TODAY_CHIP_MIN_COLS) {
-        (Some(status), _) => status.as_str(),
-        (None, true) => g.today_chip.as_str(),
-        (None, false) => "",
-    };
+    let today_chip = header_chip(g, w);
     let today_w = seg::cells(today_chip);
     let chip_tone = if g.status.is_some() {
         Tok::Slot(S::Accent)

@@ -269,7 +269,7 @@ impl DetailOverlay {
             let lines: Vec<String> = if log_entries.is_empty() {
                 log_tail
             } else {
-                log_entries
+                let mut lines: Vec<String> = log_entries
                     .iter()
                     .flat_map(|entry| {
                         let hline = crate::caps::active_glyphs().box_h;
@@ -278,7 +278,14 @@ impl DetailOverlay {
                             .chain(entry.text.lines().map(str::to_string))
                             .collect::<Vec<_>>()
                     })
-                    .collect()
+                    .collect();
+                // The producer's `log_tail` is these same entries (heading +
+                // text lines each) followed by any trailer it could not express
+                // as an entry — the "log fetch stopped after N of M failed
+                // jobs" cut line. Keep that trailer, or a time-limited fetch
+                // reads as if every failed job's log were shown.
+                lines.extend(log_tail.into_iter().skip(lines.len()));
+                lines
             };
             let rows: Vec<Vec<Cell>> = lines
                 .iter()
@@ -954,6 +961,71 @@ mod tests {
             overlay.handle_key(&KeyCode::Char('f'), Modifiers::NONE),
             DetailOutcome::Refused(crate::detail::DetailRefusal::IncompleteCiJobList)
         );
+    }
+
+    #[test]
+    fn a_time_limited_log_fetch_keeps_its_cut_line() {
+        // `collect_drill_logs` serves one job's log and then hits the wall: the
+        // entries carry the served job, and `log_tail` repeats it followed by
+        // the cut line. Rendering from the entries alone used to drop the cut
+        // line, hiding that the other failed jobs' logs were never fetched.
+        let run = thegn_core::ci::CiRun {
+            id: "42".into(),
+            state: thegn_core::ci::CiState::Fail,
+            ..Default::default()
+        };
+        let mut overlay = overlay_for_run(&run);
+        assert!(overlay.bind_ci_origin("42", Path::new("/wt/repo")));
+        let mut slot = Some(overlay);
+        let cut = "\u{2500}\u{2500} log fetch stopped after 1 of 3 failed jobs (time limit) \u{2500}\u{2500}";
+        assert!(apply_ci_detail(
+            &mut slot,
+            CiDetailPayload {
+                run,
+                origin: "/wt/repo".into(),
+                discarded_jobs: 0,
+                incomplete: None,
+                detail_error: None,
+                log_tail: vec![
+                    "\u{2500}\u{2500} build \u{2500}\u{2500}".into(),
+                    "error: boom".into(),
+                    cut.into(),
+                ],
+                log_entries: vec![thegn_core::ci_log::CiLogEntry {
+                    worktree: "/wt/repo".into(),
+                    run_id: "42".into(),
+                    job_id: "j1".into(),
+                    job_name: "build".into(),
+                    text: "error: boom\n".into(),
+                    truncated: false,
+                    redacted: true,
+                    policy_version: thegn_core::ci_log::REDACTION_POLICY_VERSION,
+                    fetched_at: 7,
+                    head_sha: "abc123".into(),
+                    context: String::new(),
+                    attempt: None,
+                    redaction_changed: Some(false),
+                }],
+            }
+        ));
+        let overlay = slot.expect("overlay remains");
+        let DetailContent::Sections(detail) = &overlay.content else {
+            panic!("expected sections");
+        };
+        let Some(Section::Table(log)) = detail.sections.last() else {
+            panic!("expected the log table last");
+        };
+        let lines: Vec<&str> = log
+            .rows
+            .iter()
+            .filter_map(|row| match row.first() {
+                Some(Cell::Text(text, _)) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[1], "error: boom");
+        assert_eq!(lines[2], cut, "{lines:?}");
     }
 
     #[test]

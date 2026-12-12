@@ -357,7 +357,9 @@ pub(crate) fn hit(
                 &g.week_dates(),
                 g.week_numbers.is_some(),
                 crate::seg::cells(&g.title),
-                crate::seg::cells(g.status.as_ref().unwrap_or(&g.today_chip)),
+                // The chip as painted: a chip dropped at a narrow width must
+                // not leave an invisible "jump to today" hot zone behind.
+                crate::seg::cells(render::header_chip(g, inner.cols)),
             );
             if let Some(lay) = lay
                 && let Some(h) = layout::hit_grid(inner, &lay, x, y)
