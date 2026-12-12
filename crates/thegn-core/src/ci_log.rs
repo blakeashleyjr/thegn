@@ -172,24 +172,25 @@ pub fn bounded_tail(text: &str, max_lines: usize, max_bytes: usize) -> (String, 
 static URL_USERINFO: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)(https?://)[^\s/@:]+(?::[^\s/@]*)?@").unwrap());
 static AUTH_HEADER: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(\b(?:authorization|proxy-authorization)\s*:\s*)[^\s]+(?:\s+[^\s]+)?").unwrap()
+    Regex::new(r"(?i)(\b(?:authorization|proxy-authorization)[ \t]*:[ \t]*)[^\s]+(?:[ \t]+[^\s]+)?")
+        .unwrap()
 });
-static BEARER: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(\bbearer\s+)[^\s]+").unwrap());
+static BEARER: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(\bbearer[ \t]+)[^\s]+").unwrap());
 static DOUBLE_QUOTED_ASSIGNMENT: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r#"(?i)(\b(?:[A-Za-z_][A-Za-z0-9_-]*(?:token|password|passwd|secret|auth|credential)[A-Za-z0-9_-]*|[A-Za-z_][A-Za-z0-9-]*[_-]key(?:[_-]id)?|token|password|passwd|secret|key|api[_-]?key|auth|credential)\s*[=:]\s*)"[^"]*""#,
+        r#"(?i)(\b(?:[A-Za-z_][A-Za-z0-9_-]*(?:token|password|passwd|secret|auth|credential)[A-Za-z0-9_-]*|[A-Za-z_][A-Za-z0-9-]*[_-]key(?:[_-]id)?|token|password|passwd|secret|key|api[_-]?key|auth|credential)[ \t]*[=:][ \t]*)"[^"\n]*""#,
     )
     .unwrap()
 });
 static SINGLE_QUOTED_ASSIGNMENT: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r#"(?i)(\b(?:[A-Za-z_][A-Za-z0-9_-]*(?:token|password|passwd|secret|auth|credential)[A-Za-z0-9_-]*|[A-Za-z_][A-Za-z0-9-]*[_-]key(?:[_-]id)?|token|password|passwd|secret|key|api[_-]?key|auth|credential)\s*[=:]\s*)'[^']*'"#,
+        r#"(?i)(\b(?:[A-Za-z_][A-Za-z0-9_-]*(?:token|password|passwd|secret|auth|credential)[A-Za-z0-9_-]*|[A-Za-z_][A-Za-z0-9-]*[_-]key(?:[_-]id)?|token|password|passwd|secret|key|api[_-]?key|auth|credential)[ \t]*[=:][ \t]*)'[^'\n]*'"#,
     )
     .unwrap()
 });
 static ASSIGNMENT: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r#"(?i)(\b(?:[A-Za-z_][A-Za-z0-9_-]*(?:token|password|passwd|secret|auth|credential)[A-Za-z0-9_-]*|[A-Za-z_][A-Za-z0-9-]*[_-]key(?:[_-]id)?|token|password|passwd|secret|key|api[_-]?key|auth|credential)\s*[=:]\s*)[^\s"'`,;]+"#,
+        r#"(?i)(\b(?:[A-Za-z_][A-Za-z0-9_-]*(?:token|password|passwd|secret|auth|credential)[A-Za-z0-9_-]*|[A-Za-z_][A-Za-z0-9-]*[_-]key(?:[_-]id)?|token|password|passwd|secret|key|api[_-]?key|auth|credential)[ \t]*[=:][ \t]*)[^\s"'`,;]+"#,
     )
     .unwrap()
 });
@@ -1288,6 +1289,36 @@ mod tests {
         assert!(out.contains("ordinary diagnostic"));
         assert!(out.contains("ordinary-diagnostic"));
         assert_eq!(out.lines().count(), text.lines().count());
+    }
+
+    /// A secret key at the end of a line (an interactive `Password:` prompt, a
+    /// bare `Authorization:` header) must not swallow the next log line: the
+    /// whole-text path must agree with the per-line streaming path.
+    #[test]
+    fn redaction_never_crosses_a_line_boundary() {
+        let text = concat!(
+            "Enter password:\n",
+            "error: authentication failed\n",
+            "Authorization:\n",
+            "error: build failed here\n",
+            "bearer\n",
+            "fatal: not a git repository\n",
+            "secret=\"unterminated\n",
+            "error: next line\n",
+            "trailing quote\"\n",
+        );
+        let out = redact(text);
+        assert_eq!(out.lines().count(), text.lines().count(), "{out}");
+        assert!(out.contains("error: authentication failed\n"), "{out}");
+        assert!(out.contains("error: build failed here\n"), "{out}");
+        assert!(out.contains("fatal: not a git repository\n"), "{out}");
+        assert!(out.contains("error: next line\n"), "{out}");
+        let mut in_pem = false;
+        let streamed: String = text
+            .split_inclusive('\n')
+            .map(|line| redact_stream_line(line.as_bytes(), &mut in_pem))
+            .collect();
+        assert_eq!(out, streamed);
     }
 
     #[test]

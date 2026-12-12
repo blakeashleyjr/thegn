@@ -543,7 +543,7 @@ pub fn classify_stderr(stderr: &str) -> CiError {
     let s = stderr.to_ascii_lowercase();
     if s.contains("command not found") || s.contains("no such file") || s.contains("not found: ") {
         CiError::NotInstalled
-    } else if s.contains("401")
+    } else if has_status_code(&s, "401")
         || s.contains("unauthorized")
         || s.contains("authentication")
         || s.contains("not logged")
@@ -564,11 +564,21 @@ pub fn classify_stderr(stderr: &str) -> CiError {
         // Transient network failure — distinct from Other so the UI can show
         // "CI unreachable" and the connectivity holder can flip offline.
         CiError::Offline
-    } else if s.contains("404") || s.contains("not found") {
+    } else if has_status_code(&s, "404") || s.contains("not found") {
         CiError::NotFound
     } else {
         CiError::Other(stderr.trim().to_string())
     }
+}
+
+/// True when `code` appears in `s` as a whole number, not as part of a longer
+/// digit run (a run id such as `14012345` does not carry status `401`).
+fn has_status_code(s: &str, code: &str) -> bool {
+    s.match_indices(code).any(|(i, _)| {
+        let before = s[..i].chars().next_back();
+        let after = s[i + code.len()..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_digit()) && !after.is_some_and(|c| c.is_ascii_digit())
+    })
 }
 
 // --- repo CI-config detection ("how is the repo looking") -----------------
@@ -1139,6 +1149,33 @@ mod tests {
             assert!(!e.message().is_empty());
             assert_eq!(e.to_string(), e.message());
         }
+    }
+
+    /// HTTP status codes are matched as whole numbers: a run id or port that
+    /// merely contains `401`/`404` must not decide the classification.
+    #[test]
+    fn status_codes_inside_longer_numbers_do_not_classify() {
+        assert_eq!(
+            classify_stderr(
+                "failed to get run: HTTP 404: Not Found (https://api.github.com/repos/o/r/actions/runs/14012345)"
+            ),
+            CiError::NotFound
+        );
+        assert_eq!(
+            classify_stderr("job 94017 failed: exit status 2"),
+            CiError::Other("job 94017 failed: exit status 2".into())
+        );
+        assert_eq!(
+            classify_stderr("pipeline 1404 is still running"),
+            CiError::Other("pipeline 1404 is still running".into())
+        );
+        // Whole status codes still classify, at either end or before ':'.
+        assert_eq!(
+            classify_stderr("HTTP 401: Bad credentials"),
+            CiError::NotAuthenticated
+        );
+        assert_eq!(classify_stderr("401"), CiError::NotAuthenticated);
+        assert_eq!(classify_stderr("error: 404"), CiError::NotFound);
     }
 
     #[test]

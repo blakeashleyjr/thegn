@@ -161,14 +161,32 @@ fn validate(spec: &CommandSpec) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// The canonical spelling of a workspace-relative path: `.` components, empty
+/// segments and a trailing `/` are dropped, so `app`, `app/` and `./app` are
+/// one path and `.` is the root (`""`). A path that is not workspace-relative
+/// is kept verbatim so it can never alias a valid one.
+fn normalized_path(p: &str) -> std::borrow::Cow<'_, str> {
+    if !relative_ok(p) {
+        return std::borrow::Cow::Borrowed(p);
+    }
+    let parts: Vec<String> = Path::new(p)
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    std::borrow::Cow::Owned(parts.join("/"))
+}
+
 /// Hash one length-prefixed field, so adjacent fields can never run together.
 fn field(h: &mut Sha256, s: &str) {
     h.update((s.len() as u64).to_le_bytes());
     h.update(s.as_bytes());
 }
 
-/// Stable idempotency key over the normalised spec, admitted lifetime and
-/// service ports. The route hint is a preference, so it is deliberately not
+/// Stable idempotency key over the normalised spec (workspace-relative paths
+/// in canonical form), admitted lifetime and service ports. The route hint is a preference, so it is deliberately not
 /// part of the key.
 #[must_use]
 pub fn receipt_key(spec: &CommandSpec, lifetime: Lifetime, ports: &[u16]) -> String {
@@ -200,10 +218,10 @@ pub fn receipt_key(spec: &CommandSpec, lifetime: Lifetime, ports: &[u16]) -> Str
             field(&mut h, s);
         }
     }
-    field(&mut h, &spec.cwd);
+    field(&mut h, &normalized_path(&spec.cwd));
     h.update((spec.outputs.len() as u64).to_le_bytes());
     for o in &spec.outputs {
-        field(&mut h, o);
+        field(&mut h, &normalized_path(o));
     }
     let mut normalized_ports = ports.to_vec();
     normalized_ports.sort_unstable();
@@ -402,6 +420,39 @@ mod tests {
         assert_ne!(
             receipt_key(&a, lifetime, &[]),
             receipt_key(&b, lifetime, &[])
+        );
+    }
+
+    /// Equivalent spellings of one workspace-relative path are one spec: a
+    /// retry that spells the cwd or an output differently must keep the
+    /// idempotency key, or the same external effect could run twice.
+    #[test]
+    fn key_normalises_equivalent_workspace_paths() {
+        let lifetime = Lifetime::Finite { deadline_secs: 30 };
+        let with = |cwd: &str, outputs: &[&str]| CommandSpec {
+            cwd: cwd.into(),
+            outputs: outputs.iter().map(|o| (*o).to_string()).collect(),
+            ..shell("ls")
+        };
+        let base = receipt_key(&with("app", &["out/bin"]), lifetime, &[]);
+        for (cwd, out) in [
+            ("app/", "out/bin"),
+            ("./app", "./out/bin/"),
+            ("app/.", "out//bin"),
+        ] {
+            assert_eq!(
+                receipt_key(&with(cwd, &[out]), lifetime, &[]),
+                base,
+                "{cwd:?} {out:?}"
+            );
+        }
+        assert_eq!(
+            receipt_key(&with(".", &[]), lifetime, &[]),
+            receipt_key(&with("", &[]), lifetime, &[])
+        );
+        assert_ne!(
+            receipt_key(&with("app/x", &["out/bin"]), lifetime, &[]),
+            base
         );
     }
 
