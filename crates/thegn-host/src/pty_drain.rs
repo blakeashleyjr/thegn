@@ -2166,7 +2166,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn report_pane_connect_failure_opens_the_database_once() {
         let _state = thegn_core::testenv::IsolatedState::new();
         let cfg = thegn_core::config::Config::default();

@@ -32,15 +32,16 @@ fn halt_after_pending_connect_failures(
     failures: &[crate::pty_drain::PendingConnectFailure],
 ) -> Option<crate::agent::SandboxHalt> {
     for failure in failures {
-        if missing.contains(&failure.leaf_id) && failure.worktree == worktree {
-            if let Err(error) = failure.report_done.recv() {
-                tracing::warn!(
-                    target: "thegn::sandbox",
-                    worktree,
-                    %error,
-                    "pane connect-failure report worker ended before completion"
-                );
-            }
+        if missing.contains(&failure.leaf_id)
+            && failure.worktree == worktree
+            && let Err(error) = failure.report_done.recv()
+        {
+            tracing::warn!(
+                target: "thegn::sandbox",
+                worktree,
+                %error,
+                "pane connect-failure report worker ended before completion"
+            );
         }
     }
     crate::agent::env_halt_reason(cfg, worktree)
@@ -478,7 +479,7 @@ mod tests {
         db.set_worktree_env(&worktree, "m0c")
             .expect("select provider env");
 
-        crate::agent::native_exec_report("hetzner", true);
+        crate::agent::native_exec_report("machine0", true);
         let (report_tx, report_rx) = std::sync::mpsc::channel();
         let failure = crate::pty_drain::PendingConnectFailure {
             leaf_id: 41,
@@ -516,7 +517,7 @@ mod tests {
                 .recv_timeout(std::time::Duration::from_millis(50))
                 .is_err()
         );
-        crate::agent::native_exec_report("hetzner", false);
+        crate::agent::native_exec_report("machine0", false);
         report_tx
             .send(std::thread::current().id())
             .expect("release materialize worker");
