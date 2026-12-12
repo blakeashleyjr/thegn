@@ -73,6 +73,9 @@ fn sniff_status(error: &str) -> Option<u16> {
             let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
             if digits.len() == 3
                 && let Ok(v) = digits.parse::<u16>()
+                // Provider wrappers can put a child-process exit status
+                // before the HTTP status in the same error chain.
+                && v > 255
             {
                 return Some(v);
             }
@@ -152,6 +155,11 @@ mod tests {
         assert_eq!(classify_spill(Some(429), "x"), SpillKind::Quota);
         assert_eq!(classify_spill(Some(500), "x"), SpillKind::CreateFailure);
         assert_eq!(
+            classify_spill(Some(429), "runner exited with status 127"),
+            SpillKind::Quota,
+            "explicit HTTP status is authoritative"
+        );
+        assert_eq!(
             classify_spill(None, "request failed: status 402 Payment Required"),
             SpillKind::Budget
         );
@@ -183,6 +191,13 @@ mod tests {
         assert_eq!(
             classify_spill(None, "exit status: 1; billing check: status: 402"),
             SpillKind::Budget
+        );
+        assert_eq!(
+            classify_spill(
+                None,
+                "runner exited with status 127: control call returned status 429"
+            ),
+            SpillKind::Quota
         );
     }
 

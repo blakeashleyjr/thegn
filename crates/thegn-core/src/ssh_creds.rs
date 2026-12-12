@@ -9,9 +9,9 @@
 //!    unprivileged bwrap the whole nix store (where home-manager keeps
 //!    `~/.ssh/config` and its includes) is owned by `nobody` (the
 //!    user-namespace overflow uid), so ssh rejects it with "Bad owner or
-//!    permissions". [`prepare_ssh_config`] flattens the resolved config —
-//!    inlining every include, even agenix-backed ones under `/run/agenix` —
-//!    into a single user-owned `0600` file under the state dir; the caller
+//!    permissions". [`prepare_ssh_config`] flattens top-level includes into
+//!    a single user-owned `0600` file under the state dir, while conditional
+//!    includes remain live so OpenSSH retains their scope; the caller
 //!    points sandboxed git at it via `GIT_SSH_COMMAND='ssh -F <file>'`. (We
 //!    cannot bind it over `~/.ssh/config`: when `$HOME` is rw-bound and that
 //!    path is a symlink, bwrap dereferences the symlink onto the read-only
@@ -298,16 +298,37 @@ fn read_ssh_include(ssh_dir: &Path, home: &str, token: &str) -> Vec<String> {
 /// to. Depth-guarded against include cycles.
 fn flatten_ssh_config(content: &str, read: &dyn Fn(&str) -> Vec<String>, depth: u8) -> String {
     let mut out = String::new();
+    let mut conditional = false;
     for line in content.lines() {
-        let include_args = split_keyword(line.trim_start())
+        let parsed = split_keyword(line.trim_start());
+        if parsed.is_some_and(|(key, _)| {
+            key.eq_ignore_ascii_case("host") || key.eq_ignore_ascii_case("match")
+        }) {
+            conditional = true;
+        }
+        let include_args = parsed
             .filter(|(key, _)| key.eq_ignore_ascii_case("include"))
             .map(|(_, args)| args.trim());
         if let Some(args) = include_args
             && depth < 16
         {
+            // Includes inside Host/Match blocks are parsed in that scope by
+            // OpenSSH. Keep them live rather than flattening Host/Match state
+            // from the included file into subsequent lines.
+            if conditional {
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
+            let Some(tokens) = parse_include_args(args) else {
+                // Preserve syntax we cannot safely tokenize for OpenSSH.
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            };
             writeln!(out, "# thegn: inlined `Include {args}`")
                 .expect("writing to String cannot fail");
-            for token in args.split_whitespace() {
+            for token in tokens {
                 for body in read(token) {
                     out.push_str(&flatten_ssh_config(&body, read, depth + 1));
                     if !out.ends_with('\n') {
@@ -321,6 +342,39 @@ fn flatten_ssh_config(content: &str, read: &dyn Fn(&str) -> Vec<String>, depth: 
         }
     }
     out
+}
+
+/// Parse whitespace-separated ssh_config include arguments, respecting
+/// double-quoted paths (which may contain spaces). Return `None` for malformed
+/// quoting so OpenSSH can parse the original directive itself.
+fn parse_include_args(args: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut token = String::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    for ch in args.chars() {
+        if escaped {
+            token.push(ch);
+            escaped = false;
+        } else if ch == '\\' && quoted {
+            escaped = true;
+        } else if ch == '"' {
+            quoted = !quoted;
+        } else if ch.is_whitespace() && !quoted {
+            if !token.is_empty() {
+                tokens.push(std::mem::take(&mut token));
+            }
+        } else {
+            token.push(ch);
+        }
+    }
+    if quoted || escaped {
+        return None;
+    }
+    if !token.is_empty() {
+        tokens.push(token);
+    }
+    Some(tokens)
 }
 
 /// Minimal shell-style glob matcher supporting `*` and `?` (no char classes).
@@ -457,6 +511,32 @@ mod tests {
                 "{form:?} left a live Include: {out:?}"
             );
         }
+    }
+
+    #[test]
+    fn flatten_ssh_preserves_quoted_include_paths() {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let out = flatten_ssh_config(
+            "Include=\"config.d/team keys.conf\"\n",
+            &|tok| {
+                seen.borrow_mut().push(tok.to_string());
+                vec!["Host team\n  User alice\n".to_string()]
+            },
+            0,
+        );
+        assert_eq!(*seen.borrow(), vec!["config.d/team keys.conf"]);
+        assert!(out.contains("Host team") && out.contains("User alice"));
+    }
+
+    #[test]
+    fn flatten_ssh_keeps_conditional_include_scope_live() {
+        let out = flatten_ssh_config(
+            "Host a\nInclude=extra\nPort 2222\n",
+            &|_| vec!["Host *\nUser included\n".to_string()],
+            0,
+        );
+        assert!(out.contains("Host a\nInclude=extra\nPort 2222\n"));
+        assert!(!out.contains("User included"));
     }
 
     #[test]

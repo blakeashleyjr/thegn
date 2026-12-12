@@ -295,6 +295,10 @@ pattern: a payment failure parks the provider until the ledger clears it
 failure cools down with capped escalation — and every marker fails back
 automatically on expiry, in original preference order. A spilled worktree is
 sticky: fail-back affects new placements only.
+When a provider error includes both a process exit status and an HTTP status,
+health classification SHALL ignore three-digit values in the process exit
+code range (100–255) and use the provider response status; an explicit HTTP
+status supplied by the caller remains authoritative.
 
 #### Scenario: Budget-dead provider is skipped, then fails back
 
@@ -310,6 +314,12 @@ sticky: fail-back affects new placements only.
   spare
 - **THEN** the spare remains claimable (a start, not a create) while new
   creates on that provider wait out the cooldown
+
+#### Scenario: Process exit status does not hide a quota response
+
+- **WHEN** a provider error reports process exit status 127 before HTTP status
+  429 and the caller has no separate HTTP status
+- **THEN** the provider is marked quota-cooled rather than create-failed
 
 ### Requirement: Compute spend is capped by its own ledger with fixed and metered categories
 
