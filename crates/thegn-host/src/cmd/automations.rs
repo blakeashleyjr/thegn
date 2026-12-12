@@ -258,15 +258,18 @@ fn format_runs(rows: &[RunView]) -> Vec<String> {
             .or(row.skip_reason.as_deref())
             .unwrap_or("-")
             .replace(['\n', '\r'], " ");
+        // Action errors carry provider/tool output; make every cell inert
+        // before it reaches the terminal.
+        let cell = |s: &str| thegn_core::terminal_text::display_text(s).into_owned();
         out.push(format!(
             "{:<19}  {:<24} {:<18} {:<16} {:<10} {:<8} {}",
             time,
-            row.rule_id,
-            row.trigger_kind,
-            row.action_cap,
-            row.outcome,
-            row.autonomy.as_deref().unwrap_or("-"),
-            error
+            cell(&row.rule_id),
+            cell(&row.trigger_kind),
+            cell(&row.action_cap),
+            cell(&row.outcome),
+            cell(row.autonomy.as_deref().unwrap_or("-")),
+            cell(&error)
         ));
     }
     out
@@ -650,6 +653,22 @@ mod tests {
         assert!(lines[0].contains("AUTONOMY"));
         assert!(lines[1].contains("r1") && lines[1].contains("review"));
         assert!(lines[1].ends_with("a b"));
+    }
+
+    #[test]
+    fn runs_table_makes_terminal_controls_inert() {
+        let row = RunView {
+            rule_id: "r\u{1b}[2J".into(),
+            outcome: "failed".into(),
+            error: Some("tool said \u{1b}]52;c;SGVsbG8=\u{7} \u{9d}x\u{202e}".into()),
+            ..Default::default()
+        };
+        let lines = format_runs(&[row]);
+        assert!(!lines[1].contains('\u{1b}'), "{:?}", lines[1]);
+        assert!(!lines[1].contains('\u{7}'));
+        assert!(!lines[1].contains('\u{9d}'));
+        assert!(!lines[1].contains('\u{202e}'));
+        assert!(lines[1].contains("tool said"));
     }
 
     #[test]

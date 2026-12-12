@@ -123,12 +123,13 @@ For a support archive, run:
 thegn doctor bundle --out /tmp/thegn-bundle.tar.gz
 ```
 
-The command prints a manifest and writes a local gzip archive containing the
-extended doctor report, `config.redacted.toml`, retained crash reports, and
+The command prints a manifest and writes a local, owner-only (mode 0600) gzip
+archive containing the extended doctor report, `config.redacted.toml`, retained crash reports, and
 bounded tails of existing `thegn.log`, `thegn-daemon.log`,
 `thegn-stderr.log`, and `audit.log` files. Secret scalar values in the
 effective config and log text are redacted, including URL userinfo and PEM
-private-key blocks; each log tail is limited to the most recent 500 lines. The
+private-key blocks; each log tail is limited to the most recent 500 lines
+(read from at most the last 1 MiB, with invalid UTF-8 replaced). The
 archive also includes the WARN+ diagnostics ring from the current bundle
 process.
 

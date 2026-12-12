@@ -23,6 +23,10 @@ use thegn_core::config::Config;
 /// Default lines of each log sink to include.
 const TAIL_LINES: usize = 500;
 
+/// Most bytes read from the end of one log sink; a tail never loads the whole
+/// (possibly unrotated) file.
+const MAX_TAIL_READ_BYTES: u64 = 1024 * 1024;
+
 /// Largest retained crash report the bundle will read; a bigger one is omitted
 /// (never truncated, so redaction patterns are not cut).
 const MAX_RETAINED_REPORT_BYTES: u64 = 1024 * 1024;
@@ -106,7 +110,7 @@ pub fn run(
 
     // gzip the tar and write it out.
     let gz = gzip(&tar.finish()).context("gzip bundle")?;
-    std::fs::write(&out, gz).with_context(|| format!("write {}", out.display()))?;
+    write_private_archive(&out, &gz).with_context(|| format!("write {}", out.display()))?;
 
     // Print the manifest so the user sees exactly what they are about to share.
     print!("{manifest}");
@@ -159,12 +163,33 @@ fn redact_sensitive_toml(v: &mut toml::Value) {
 
 /// Read the last `n` lines of a log file, running each through the text redactor
 /// as a belt-and-braces pass (lines are already redacted at emit time). Missing
-/// file ⇒ empty.
+/// file ⇒ empty. Only the final `MAX_TAIL_READ_BYTES` are read, and invalid
+/// UTF-8 (raw stderr capture can hold any bytes) is replaced rather than
+/// dropping the whole tail.
 fn redacted_tail(path: &std::path::Path, n: usize) -> String {
-    let Ok(content) = std::fs::read_to_string(path) else {
+    use std::io::{Seek as _, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
         return String::new();
     };
-    let lines: Vec<&str> = content.lines().collect();
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(MAX_TAIL_READ_BYTES);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_TAIL_READ_BYTES)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return String::new();
+    }
+    let content = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<&str> = content.lines().collect();
+    if start > 0 && !lines.is_empty() {
+        // The first line was cut mid-way by the byte window.
+        lines.remove(0);
+    }
     let start = lines.len().saturating_sub(n);
     thegn_core::log_redact::redact_text(&lines[start..].join("\n"))
 }
@@ -248,6 +273,26 @@ fn append_retained_report(
         Err(e) => writeln!(manifest, "  crash/{name:<28} omitted: {e}")
             .expect("writing to String cannot fail"),
     }
+}
+
+/// Write the archive owner-only. Its sources (logs, crash reports) are
+/// owner-only, so a umask-mode archive would widen who can read them. The
+/// bytes go to a fresh owner-only sibling first and are renamed over `out`, so
+/// no reader can open a wider-mode file before the content lands.
+fn write_private_archive(out: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = out
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "thegn-bundle".into());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = out.with_file_name(format!(".{name}.{}-{nanos}.tmp", std::process::id()));
+    thegn_core::fsperm::write_owner_only_new(&tmp, bytes)?;
+    thegn_core::fsperm::rename_replace(&tmp, out).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp); // best-effort: the rename error is what the caller reports
+    })
 }
 
 /// gzip `data` with flate2 (pure-Rust miniz_oxide backend).
@@ -348,6 +393,41 @@ mod tests {
         }
         let sum: u32 = hdr.iter().map(|&b| b as u32).sum();
         assert_eq!(stored, sum);
+    }
+
+    #[test]
+    fn log_tail_survives_invalid_utf8_and_reads_only_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn-stderr.log");
+        let mut body = b"early line\n\xff\xfe raw stderr byte\n".to_vec();
+        body.extend_from_slice(b"--token tail-secret last line\n");
+        std::fs::write(&path, &body).unwrap();
+        let tail = redacted_tail(&path, 2);
+        assert!(tail.contains("raw stderr byte"), "{tail:?}");
+        assert!(tail.contains("last line"));
+        assert!(!tail.contains("early line"));
+        assert!(!tail.contains("tail-secret"));
+
+        // A file larger than the read window still yields its newest lines
+        // and drops the partial first line of the window.
+        let big = dir.path().join("thegn.log");
+        let mut body = vec![b'x'; MAX_TAIL_READ_BYTES as usize + 10];
+        body.extend_from_slice(b"\nnewest\n");
+        std::fs::write(&big, &body).unwrap();
+        assert_eq!(redacted_tail(&big, 500), "newest");
+    }
+
+    #[test]
+    fn archive_is_written_owner_only_and_replaces_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("bundle.tar.gz");
+        std::fs::write(&out, b"old").unwrap();
+        write_private_archive(&out, b"new").unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"new");
+        if let Some(mode) = thegn_core::fsperm::mode_bits(&out).unwrap() {
+            assert_eq!(mode & 0o777, 0o600, "bundle must be owner-only");
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

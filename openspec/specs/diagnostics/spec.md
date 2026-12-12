@@ -100,6 +100,14 @@ redaction before they are written.
 - **THEN** persisted logs, crash reports, and support-bundle copies SHALL omit
   each sentinel secret while retaining surrounding safe text
 
+#### Scenario: A support bundle is written
+
+- **WHEN** `thegn doctor bundle` writes its archive
+- **THEN** the archive SHALL be owner-only (mode 0600 on Unix) and SHALL never
+  exist at a wider mode while it holds content
+- **AND** each log tail SHALL read at most the final 1 MiB of its sink and SHALL
+  replace invalid UTF-8 rather than omitting the tail
+
 #### Scenario: A persisted merge diagnostic contains a secret-bearing value
 
 - **WHEN** a merge gate error detail contains a secret-shaped assignment, bearer
