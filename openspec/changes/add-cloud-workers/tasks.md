@@ -18,3 +18,10 @@
   tests. The shell ratchet script was run separately and printed no errors.
 - [ ] 7. Confirm THE-2874's Linear project and reconcile both delivery ledgers;
   the Linear issue page is inaccessible from this environment.
+- [x] 8. THE-2876: add the worker threat model, untrusted input/output envelope,
+  explicit credential scheme checks and same-handle file permission reader,
+  shared egress decision, and approval-surface pins.
+- [ ] 9. Provider integration follow-up: wire MCP/control response envelopes
+  and descriptions, enforce provider egress and doctor warnings, and authorize
+  any registered operator approval route. These routes and adapters are absent
+  from this checkout.

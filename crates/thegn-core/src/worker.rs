@@ -19,6 +19,8 @@ impl WorkerCaps {
     pub const SEND_MESSAGE: Self = Self(1 << 4);
     pub const BUNDLE_INPUT: Self = Self(1 << 5);
     pub const BRANCH_OUTPUT: Self = Self(1 << 6);
+    /// Provider can enforce a worker network egress policy.
+    pub const EGRESS_CONTROL: Self = Self(1 << 7);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -28,6 +30,36 @@ impl WorkerCaps {
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
+}
+
+/// The worker provider's selected egress policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerEgressPolicy {
+    /// Deny outbound network access.
+    Deny,
+    /// Permit unrestricted outbound network access.
+    Unrestricted,
+}
+
+/// Resolve egress config for a provider. Omitted config means deny when the
+/// provider advertises egress control; providers without it have no shared
+/// enforceable policy decision.
+pub const fn resolve_worker_egress(
+    caps: WorkerCaps,
+    configured: Option<WorkerEgressPolicy>,
+) -> Option<WorkerEgressPolicy> {
+    if !caps.contains(WorkerCaps::EGRESS_CONTROL) {
+        return None;
+    }
+    match configured {
+        Some(policy) => Some(policy),
+        None => Some(WorkerEgressPolicy::Deny),
+    }
+}
+
+/// Whether doctor should warn about an explicitly unrestricted worker.
+pub const fn worker_egress_warning(policy: WorkerEgressPolicy) -> bool {
+    matches!(policy, WorkerEgressPolicy::Unrestricted)
 }
 
 /// How a provider bills a worker request.
@@ -266,6 +298,22 @@ mod tests {
         assert!(caps.contains(WorkerCaps::SEND_MESSAGE));
         assert!(caps.contains(WorkerCaps::BUNDLE_INPUT));
         assert!(!caps.contains(WorkerCaps::BRANCH_OUTPUT));
+    }
+
+    #[test]
+    fn egress_control_defaults_to_deny_and_flags_explicit_unrestricted() {
+        let caps = WorkerCaps::EGRESS_CONTROL;
+        assert_eq!(
+            resolve_worker_egress(caps, None),
+            Some(WorkerEgressPolicy::Deny)
+        );
+        assert!(!worker_egress_warning(WorkerEgressPolicy::Deny));
+        assert_eq!(
+            resolve_worker_egress(caps, Some(WorkerEgressPolicy::Unrestricted)),
+            Some(WorkerEgressPolicy::Unrestricted)
+        );
+        assert!(worker_egress_warning(WorkerEgressPolicy::Unrestricted));
+        assert_eq!(resolve_worker_egress(WorkerCaps::default(), None), None);
     }
 
     #[test]
