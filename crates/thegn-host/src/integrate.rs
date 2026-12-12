@@ -76,6 +76,15 @@ fn parse_merge_config(bytes: &[u8]) -> Result<RefusedDrivers> {
         {
             validate_driver_name(name)?;
             out.names.insert(name.to_owned());
+        } else if let Some(name) = key
+            .strip_prefix("merge.")
+            .and_then(|key| key.strip_suffix(".name"))
+        {
+            // Git registers a custom driver when its subsection has metadata,
+            // even if the `driver` command is missing. In particular, this
+            // takes precedence over a built-in named by `merge.default`.
+            validate_driver_name(name)?;
+            out.names.insert(name.to_owned());
         } else if key == "merge.default" {
             validate_driver_name(value)?;
             out.default = Some(value.to_owned());
@@ -1024,7 +1033,7 @@ fn regenerate_merge(
             scratch.verify().ok()?;
             thegn_core::util::note_core_git_spawn_at_site();
             let _ = git_fence::cmd(&tmp) // best-effort: regenerate paths are rewritten below; the unmerged check catches the rest
-                .args(["checkout", "--theirs", "--", p])
+                .args(["--literal-pathspecs", "checkout", "--theirs", "--", p])
                 .output();
         }
         // Resolve only the declared conflict entries to establish the clean
@@ -3470,10 +3479,13 @@ mod tests {
 
     #[test]
     fn parse_merge_config_collects_driver_names_and_default() {
-        let parsed = parse_merge_config(b"merge.foo.driver\ncommand\0merge.dotted.name.driver\nother\0merge.default\nfallback\0").unwrap();
+        let parsed = parse_merge_config(
+            b"merge.foo.driver\ncommand\0merge.dotted.name.driver\nother\0merge.metadata-only.name\nMetadata only\0merge.default\nfallback\0",
+        )
+        .unwrap();
         assert_eq!(
             parsed.names,
-            HashSet::from(["foo".into(), "dotted.name".into()])
+            HashSet::from(["foo".into(), "dotted.name".into(), "metadata-only".into()])
         );
         // `fallback` names no configured driver, so Git falls back to its
         // built-in merge and there is nothing to refuse.
@@ -4730,6 +4742,31 @@ mod tests {
         assert!(report.advanced, "{report:?}");
         assert_eq!(report.landed.len(), 1, "{report:?}");
         assert!(report.deferred.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn metadata_only_custom_driver_with_builtin_default_defers_branch() {
+        let repo = Repo::new("metadata-only-driver-default");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        repo.commit("data.txt", "base\n", "seed");
+        repo.feature("feat", "data.txt", "feature\n");
+        repo.commit("data.txt", "main\n", "main edit");
+        git(&repo.dir, &["config", "merge.default", "text"]);
+        git(&repo.dir, &["config", "merge.text.name", "Text driver"]);
+
+        let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
+        assert!(!report.advanced, "{report:?}");
+        assert!(report.landed.is_empty(), "{report:?}");
+        assert_eq!(report.deferred.len(), 1, "{report:?}");
+        assert!(
+            report.deferred[0]
+                .driver_refusal
+                .as_deref()
+                .is_some_and(|reason| reason.contains("data.txt") && reason.contains("text")),
+            "{report:?}"
+        );
     }
 
     /// An empty attribute value (`merge=`) is a real `-z` field. Dropping it
@@ -6369,6 +6406,53 @@ mod tests {
         assert!(
             !worktrees.contains("tg-foldregen-"),
             "regeneration scratch worktree leaked: {worktrees}"
+        );
+    }
+
+    #[test]
+    fn regeneration_checkout_treats_pathspec_magic_filename_literally() {
+        let repo = Repo::new("regen-literal-pathspec");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        let path = ":(glob)*.lock";
+        std::fs::write(repo.dir.join(path), "base\n").unwrap();
+        git(&repo.dir, &["--literal-pathspecs", "add", "--", path]);
+        git(
+            &repo.dir,
+            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "seed"],
+        );
+        git(&repo.dir, &["checkout", "-q", "-b", "incoming"]);
+        std::fs::write(repo.dir.join(path), "incoming\n").unwrap();
+        git(&repo.dir, &["--literal-pathspecs", "add", "--", path]);
+        git(
+            &repo.dir,
+            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "incoming"],
+        );
+        let theirs = repo.out(&["rev-parse", "HEAD"]);
+        git(&repo.dir, &["checkout", "-q", "main"]);
+        std::fs::write(repo.dir.join(path), "ours\n").unwrap();
+        git(&repo.dir, &["--literal-pathspecs", "add", "--", path]);
+        git(
+            &repo.dir,
+            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "ours"],
+        );
+        let ours = repo.out(&["rev-parse", "HEAD"]);
+
+        let tree = regenerate_merge(
+            &repo.dir,
+            &ours,
+            &theirs,
+            &[path.into()],
+            "test \"$(cat -- ':(glob)*.lock')\" = incoming && printf 'regenerated\\n' > generated.txt",
+            DRIVER_SUBPROCESS_TIMEOUT,
+            &[],
+            Default::default(),
+        );
+        let tree = tree.expect("regeneration should observe the incoming file");
+        assert_eq!(
+            repo.out(&["show", &format!("{tree}:generated.txt")]),
+            "regenerated"
         );
     }
 
