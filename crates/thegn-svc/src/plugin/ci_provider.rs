@@ -221,6 +221,7 @@ fn bounded_log(value: serde_json::Value) -> Result<CiLog, CiError> {
     let mut log: CiLog = serde_json::from_value(value)
         .map_err(|error| CiError::Other(format!("malformed plugin logs reply: {error}")))?;
     let mut in_pem = false;
+    let mut quoted_secret = None;
     let mut seen_begin = false;
     let mut unmatched_end_redacted = false;
     let mut lines = VecDeque::new();
@@ -233,8 +234,13 @@ fn bounded_log(value: serde_json::Value) -> Result<CiLog, CiError> {
         if line.contains("-----BEGIN ") {
             seen_begin = true;
         }
-        let (redacted, marker) =
+        let (tracked, marker) =
             thegn_core::ci_log::redact_stream_line_tracked(line.as_bytes(), &mut in_pem);
+        let redacted = thegn_core::ci_log::redact_stream_line_with_quote_state(
+            tracked.as_bytes(),
+            &mut in_pem,
+            &mut quoted_secret,
+        );
         if marker == Some(true) {
             seen_begin = true;
         } else if marker == Some(false) && !seen_begin && !unmatched_end_redacted {

@@ -58,6 +58,15 @@ different execution lifetimes or expose different ports cannot alias the same re
 - **THEN** the requests receive different receipt keys; equivalent port sets in a different order receive
   the same key
 
+Output paths in the receipt key SHALL preserve directory-only trailing `/` syntax, so a path that may name
+an ordinary file does not alias one that requires a directory. Rejected paths SHALL remain distinct from
+admitted paths after canonicalization.
+
+#### Scenario: File and directory outputs have distinct receipts
+
+- **WHEN** otherwise identical commands declare outputs `artifact` and `artifact/`
+- **THEN** their receipt keys differ
+
 #### Scenario: Unsupported service
 
 - **WHEN** `start_service` is requested and the provider cannot lease a live environment

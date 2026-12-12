@@ -382,7 +382,8 @@ pub fn line_is_failure(line: &str) -> bool {
 }
 
 /// True when `phrase` appears in `haystack` immediately followed by a **nonzero**
-/// integer code — so benign success lines (`exited with code 0`, `Process
+/// integer code (optionally negative) — so benign success lines
+/// (`exited with code 0`, `Process
 /// completed with exit code 0`, common in docker-compose / GitHub Actions logs)
 /// don't count as failures, and `exit code 1` no longer matches `exit code 10`
 /// only by accident. A phrase with no parseable trailing integer is not a match
@@ -390,7 +391,12 @@ pub fn line_is_failure(line: &str) -> bool {
 fn nonzero_exit_after(haystack: &str, phrase: &str) -> bool {
     haystack.match_indices(phrase).any(|(i, _)| {
         let rest = haystack[i + phrase.len()..].trim_start();
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let digits: String = rest
+            .strip_prefix('-')
+            .unwrap_or(rest)
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
         digits.parse::<u64>().is_ok_and(|code| code != 0)
     })
 }
@@ -1080,6 +1086,8 @@ mod tests {
         assert!(line_is_failure("db_1 exited with code 137"));
         assert!(line_is_failure("Process completed with exit code 2"));
         assert!(line_is_failure("step failed with exit code 1"));
+        assert!(line_is_failure("Process completed with exit code -1073741819"));
+        assert!(!line_is_failure("Process completed with exit code -0"));
 
         // "exit code 1" no longer matches "exit code 10" only by accident: both
         // are nonzero and both correctly count.

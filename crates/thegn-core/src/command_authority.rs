@@ -162,9 +162,9 @@ fn validate(spec: &CommandSpec) -> Result<(), Refusal> {
 }
 
 /// The canonical spelling of a workspace-relative path: `.` components, empty
-/// segments and a trailing `/` are dropped, so `app`, `app/` and `./app` are
-/// one path and `.` is the root (`""`). A path that is not workspace-relative
-/// is kept verbatim so it can never alias a valid one.
+/// segments and trailing `/` are dropped, so `.` is the root (`""`). A path
+/// that is not workspace-relative is kept verbatim so it cannot alias an
+/// admitted one.
 fn normalized_path(p: &str) -> std::borrow::Cow<'_, str> {
     if !relative_ok(p) {
         return std::borrow::Cow::Borrowed(p);
@@ -176,7 +176,27 @@ fn normalized_path(p: &str) -> std::borrow::Cow<'_, str> {
             _ => None,
         })
         .collect();
-    std::borrow::Cow::Owned(parts.join("/"))
+    let normalized = parts.join("/");
+    if !relative_ok(&normalized) {
+        return std::borrow::Cow::Borrowed(p);
+    }
+    std::borrow::Cow::Owned(normalized)
+}
+
+/// Output paths retain trailing `/`, which requires a directory and changes
+/// their meaning compared with an output path that may name a regular file.
+fn normalized_output_path(p: &str) -> std::borrow::Cow<'_, str> {
+    let normalized = normalized_path(p);
+    if !relative_ok(p) || !p.ends_with('/') || normalized.is_empty() {
+        return normalized;
+    }
+    let mut output = normalized.into_owned();
+    output.push('/');
+    if relative_ok(&output) {
+        std::borrow::Cow::Owned(output)
+    } else {
+        std::borrow::Cow::Borrowed(p)
+    }
 }
 
 /// Hash one length-prefixed field, so adjacent fields can never run together.
@@ -221,7 +241,7 @@ pub fn receipt_key(spec: &CommandSpec, lifetime: Lifetime, ports: &[u16]) -> Str
     field(&mut h, &normalized_path(&spec.cwd));
     h.update((spec.outputs.len() as u64).to_le_bytes());
     for o in &spec.outputs {
-        field(&mut h, &normalized_path(o));
+        field(&mut h, &normalized_output_path(o));
     }
     let mut normalized_ports = ports.to_vec();
     normalized_ports.sort_unstable();
@@ -437,7 +457,7 @@ mod tests {
         let base = receipt_key(&with("app", &["out/bin"]), lifetime, &[]);
         for (cwd, out) in [
             ("app/", "out/bin"),
-            ("./app", "./out/bin/"),
+            ("./app", "./out/bin"),
             ("app/.", "out//bin"),
         ] {
             assert_eq!(
@@ -453,6 +473,32 @@ mod tests {
         assert_ne!(
             receipt_key(&with("app/x", &["out/bin"]), lifetime, &[]),
             base
+        );
+        assert_ne!(
+            receipt_key(&with("app", &["artifact"]), lifetime, &[]),
+            receipt_key(&with("app", &["artifact/"]), lifetime, &[])
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_relative_normalization_keeps_original_output_key_distinct() {
+        let lifetime = Lifetime::Finite { deadline_secs: 30 };
+        let with_output = |output: &str| CommandSpec {
+            outputs: vec![output.into()],
+            ..shell("build")
+        };
+        assert!(relative_ok("./C:artifact"));
+        assert!(!relative_ok("C:artifact"));
+        assert!(relative_ok("artifact"));
+        assert_eq!(normalized_path("./C:artifact"), "./C:artifact");
+        assert_ne!(
+            receipt_key(&with_output("./C:artifact"), lifetime, &[]),
+            receipt_key(&with_output("C:artifact"), lifetime, &[])
+        );
+        assert_ne!(
+            receipt_key(&with_output("./C:artifact"), lifetime, &[]),
+            receipt_key(&with_output("artifact"), lifetime, &[])
         );
     }
 
