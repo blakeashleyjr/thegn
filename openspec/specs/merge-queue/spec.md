@@ -760,6 +760,13 @@ admission and MUST refuse unknown dirty state or changed local Git identity.
 - **WHEN** a selected worktree changes branch, HEAD, repository or placement
 - **THEN** snapshot admission refuses instead of resolving a new mutation target.
 
+#### Scenario: An operation is in progress in the worktree
+
+- **WHEN** a selected worktree has `MERGE_HEAD`, `CHERRY_PICK_HEAD` or
+  `REVERT_HEAD`, even with every conflict resolved and staged
+- **THEN** the snapshot refuses and leaves HEAD, the index and the in-progress
+  operation untouched rather than committing (and so concluding) it.
+
 ### Requirement: Preserve exact drain outcome metadata
 
 Drain status transitions SHALL distinguish result OIDs, actual conflict paths

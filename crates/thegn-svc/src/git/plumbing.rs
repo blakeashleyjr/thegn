@@ -68,6 +68,10 @@ fn classify_cas_failure(reread: &RefRead, old: &str, stderr: &str) -> CasOutcome
     }
 }
 
+/// Pseudo-refs whose presence means `git commit` would conclude an in-progress
+/// operation rather than record a plain snapshot.
+const SEQUENCER_PSEUDO_REFS: [&str; 3] = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"];
+
 /// Host-automatic fold plumbing never runs repository hooks or fsmonitor;
 /// local only, like the read fence. User-invoked commits keep their hooks.
 fn fenced<'a>(loc: &GitLoc, args: &[&'a str]) -> Vec<&'a str> {
@@ -441,9 +445,19 @@ pub trait PlumbingOps: GitBackend {
         let (base_excl, tip) = (op::revision(base_excl)?, op::revision(tip)?);
         let fmt = "%H%x00%P%x00%an%x00%ae%x00%aI%x00%B";
         let range = format!("{base_excl}..{tip}");
+        // `--no-show-signature`: an ambient `log.showSignature` prints the
+        // signer's verification text on stdout ahead of each signed commit,
+        // which would corrupt the NUL framing below.
         let out = run(
             loc,
-            &["log", "--reverse", "-z", &format!("--format={fmt}"), &range],
+            &[
+                "log",
+                "--no-show-signature",
+                "--reverse",
+                "-z",
+                &format!("--format={fmt}"),
+                &range,
+            ],
         )?;
         parse_commit_metas(&out)
     }
@@ -598,6 +612,25 @@ pub trait PlumbingOps: GitBackend {
         } else {
             None
         };
+        // A resolved-but-uncommitted merge, cherry-pick or revert leaves no
+        // unmerged index entries, so `write-tree` would not refuse it; the
+        // snapshot `git commit` would then silently conclude the user's
+        // operation (a merge commit, or the picked commit's author).
+        for pseudo_ref in SEQUENCER_PSEUDO_REFS {
+            let (code, _, stderr) =
+                run_status(loc, &["rev-parse", "--verify", "--quiet", pseudo_ref])?;
+            match code {
+                0 => anyhow::bail!(
+                    "refusing to snapshot: {pseudo_ref} exists (an operation is in progress); \
+                     finish or abort it first"
+                ),
+                1 => {}
+                _ => anyhow::bail!(
+                    "could not check for {pseudo_ref} before snapshot: {}",
+                    stderr.trim()
+                ),
+            }
+        }
         let index_tree = run_w(loc, &[], &fenced(loc, &["write-tree"])).context(
             "could not capture the index tree before snapshot; refusing to stage changes",
         )?;
@@ -972,6 +1005,59 @@ mod tests {
             commit.message,
             String::from_utf8_lossy(&expected_message.stdout).into_owned()
         );
+    }
+
+    /// Regression: `log.showSignature = true` makes `git log` print the signer's
+    /// verification output on stdout ahead of each signed commit, even with a
+    /// custom `--format`, which corrupted the NUL-framed replay list.
+    #[test]
+    fn commits_ignore_ambient_log_show_signature() {
+        let repo = TestRepo::new("plumb-commits-showsig");
+        ident(&repo.dir);
+        repo.commit_file("base.txt", "base\n", "base");
+        let base = repo.head();
+        let tree = repo.out(&["rev-parse", "HEAD^{tree}"]);
+        let raw = format!(
+            "tree {tree}\nparent {base}\nauthor t <t@e> 1700000000 +0000\n\
+             committer t <t@e> 1700000000 +0000\n\
+             gpgsig -----BEGIN PGP SIGNATURE-----\n \n garbage\n -----END PGP SIGNATURE-----\n\n\
+             signed\n"
+        );
+        let raw_path = repo.dir.join("raw-commit");
+        std::fs::write(&raw_path, raw).unwrap();
+        let signed = repo.out(&[
+            "hash-object",
+            "-t",
+            "commit",
+            "-w",
+            &raw_path.to_string_lossy(),
+        ]);
+        git_in(&repo.dir, &["update-ref", "refs/heads/main", &signed]);
+        let signer = repo.dir.join("fake-gpg.sh");
+        std::fs::write(
+            &signer,
+            "#!/bin/sh\necho 'gpg: injected verification line' >&2\nexit 1\n",
+        )
+        .unwrap();
+        if !Command::new("chmod")
+            .arg("+x")
+            .arg(&signer)
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            return;
+        }
+        git_in(
+            &repo.dir,
+            &["config", "gpg.program", &signer.to_string_lossy()],
+        );
+        git_in(&repo.dir, &["config", "log.showSignature", "true"]);
+
+        let commits = CliGit.commits(&repo.loc(), &base, &signed).unwrap();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].oid, signed);
+        assert_eq!(commits[0].parent, base);
+        assert_eq!(commits[0].message, "signed\n\n");
     }
 
     #[test]
@@ -1415,6 +1501,42 @@ mod tests {
         assert!(!detail.contains("also failed"), "{detail}");
         assert_eq!(repo.out(&["ls-files", "-s"]), before);
         assert_eq!(repo.out(&["rev-parse", "HEAD"]), head);
+    }
+
+    /// Regression: with a merge whose conflicts are resolved but not yet
+    /// committed, `write-tree` succeeds, so the snapshot `git commit` used to
+    /// conclude the user's merge (a two-parent commit, MERGE_HEAD consumed).
+    #[test]
+    fn snapshot_refuses_while_a_merge_is_in_progress() {
+        let repo = TestRepo::new("plumb-snap-mid-merge");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "base\n", "base");
+        git_in(&repo.dir, &["checkout", "-q", "-b", "side"]);
+        repo.commit_file("f.txt", "side\n", "side");
+        git_in(&repo.dir, &["checkout", "-q", "main"]);
+        repo.commit_file("f.txt", "main\n", "main");
+        let head_before = repo.head();
+        let merge = thegn_core::util::git_cmd(&repo.dir)
+            .args(["-c", "commit.gpgsign=false", "merge", "-q", "side"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(!merge.status.success(), "the merge must stop on a conflict");
+        std::fs::write(repo.dir.join("f.txt"), "resolved\n").unwrap();
+        git_in(&repo.dir, &["add", "f.txt"]);
+        assert!(repo.out(&["ls-files", "-u"]).is_empty());
+
+        let error = CliGit
+            .snapshot_worktree(&repo.loc(), "snap mid-merge", false)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("MERGE_HEAD"), "{error:#}");
+        assert_eq!(repo.head(), head_before);
+        assert_eq!(
+            repo.out(&["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]),
+            repo.out(&["rev-parse", "side"])
+        );
+        assert_eq!(repo.out(&["status", "--porcelain"]), "M  f.txt");
     }
 
     #[test]
