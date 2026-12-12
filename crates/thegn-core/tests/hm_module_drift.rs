@@ -114,6 +114,8 @@ const OMITTED: &[(&str, &str)] = &[
     ("autopilot", "autopilot policy is not exposed"),
     ("jobs", "selected job runner is not exposed"),
     ("pipeline", "pipeline definitions are not exposed"),
+    ("workflow", "workflow selection and pause policy are not exposed"),
+    ("workflows", "workflow chart definitions are not exposed"),
     ("skills", "skill configuration is not exposed"),
     ("media.mpd.password", "credentials are not exposed"),
     ("voice", "voice input is not exposed"),

@@ -1989,15 +1989,19 @@ command = "git diff"
 # [workflow]
 # default = "project"
 # paused = false
-# select = [
-#   { labels_any = ["security"], workflow = "security" },
-#   { labels_any = ["urgent"], workflow = "fast-track" },
-# ]
+# [[workflow.select]]
+# labels_any = ["security"]
+# workflow = "security"
+# [[workflow.select]]
+# labels_any = ["urgent"]
+# workflow = "fast-track"
 # [workflows.project]
 # start = "implement"             # omitted = first declared step
+# max_total_step_runs = 20        # optional run-wide execution ceiling
 # [[workflows.project.steps]]
 # name = "implement"
 # kind = "agent"                  # agent | gate | review | finish | lead_decision
+# when = { label = "security" }   # optional step-level run condition
 # agent = "coder"
 # tasks = ["nextest"]             # configured task names for this step
 # inputs = ["artifact"]           # prior artifacts supplied to the step
@@ -2009,8 +2013,10 @@ command = "git diff"
 # model = "model-proxy/fast"       # optional model override
 # max_visits = 2
 # on_exhausted = "finish"
+# # A rule uses `if` for its condition and `goto` for its destination.
+# # Omit `if` for the unconditional fallback, which must be last.
 # next = [
-#   { if = { all = [{ label = "security" }, { tests = "test_failure" }] }, goto = "audit" },
+#   { if = { all = [{ label = "security" }, { tests = "test-failure" }] }, goto = "audit" },
 #   { goto = "review" },           # optional unconditional fallback goes last
 # ]
 # [[workflows.project.steps]]

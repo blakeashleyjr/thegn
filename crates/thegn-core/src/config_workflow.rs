@@ -31,6 +31,8 @@ pub struct WorkflowSelection {
 pub struct Workflow {
     /// First step to plan; omitted means the first declared step.
     pub start: Option<String>,
+    /// Maximum total step executions allowed in one workflow run.
+    pub max_total_step_runs: Option<u32>,
     /// Steps in stable declaration order.
     pub steps: Vec<Step>,
 }
@@ -42,6 +44,8 @@ pub struct Step {
     pub name: String,
     /// `agent`, `gate`, `review`, `finish`, or `lead_decision`.
     pub kind: String,
+    /// Run this step only when the recorded facts satisfy this condition.
+    pub when: Option<Condition>,
     pub agent: Option<String>,
     pub tasks: Vec<String>,
     pub inputs: Vec<String>,
@@ -86,8 +90,10 @@ pub struct Transition {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Condition {
-    pub all: Vec<Condition>,
-    pub any: Vec<Condition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all: Option<Vec<Condition>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub any: Option<Vec<Condition>>,
     pub not: Option<Box<Condition>>,
     pub label: Option<String>,
     pub path: Option<String>,
@@ -133,7 +139,11 @@ pub fn validate_workflows(config: &crate::config::Config) -> Vec<String> {
                 "workflow.select[{index}].labels_any: must contain non-empty labels"
             ));
         }
-        if selection.workflow.trim() != selection.workflow {
+        if selection.workflow.trim().is_empty() {
+            errors.push(format!(
+                "workflow.select[{index}].workflow: must name a workflow"
+            ));
+        } else if selection.workflow.trim() != selection.workflow {
             errors.push(format!(
                 "workflow.select[{index}].workflow: surrounding whitespace is not allowed"
             ));
@@ -158,6 +168,16 @@ pub fn validate_workflows(config: &crate::config::Config) -> Vec<String> {
 
     for (workflow_name, workflow) in &config.workflows {
         let prefix = format!("workflows.{workflow_name}");
+        if workflow_name.trim().is_empty() {
+            errors.push("workflows: chart name must not be empty".to_string());
+        } else if workflow_name.trim() != workflow_name {
+            errors.push(format!(
+                "{prefix}: surrounding whitespace in chart name is not allowed"
+            ));
+        }
+        if workflow.max_total_step_runs == Some(0) {
+            errors.push(format!("{prefix}.max_total_step_runs: must be at least 1"));
+        }
         if workflow.steps.is_empty() {
             errors.push(format!(
                 "{prefix}.steps: a workflow must contain at least one step"
@@ -185,6 +205,14 @@ pub fn validate_workflows(config: &crate::config::Config) -> Vec<String> {
                     "{prefix}.steps[{index}].kind: {:?} is not a supported workflow step kind",
                     step.kind
                 ));
+            }
+            if let Some(condition) = &step.when {
+                validate_condition(
+                    condition,
+                    0,
+                    &format!("{prefix}.steps[{index}].when"),
+                    &mut errors,
+                );
             }
             if step.kind == "lead_decision" && step.choices.is_empty() {
                 errors.push(format!(
@@ -285,17 +313,14 @@ pub fn validate_workflows(config: &crate::config::Config) -> Vec<String> {
                 }
             }
         }
-        let cyclic_steps = cyclic_step_names(workflow);
-        if !cyclic_steps.is_empty()
-            && !cyclic_steps.iter().any(|name| {
-                workflow.steps.iter().any(|step| {
-                    step.name == name.as_str()
-                        && (step.max_visits.is_some() || step.max_step_runs.is_some())
-                })
-            })
-        {
+        if workflow.max_total_step_runs.is_none() && has_unbounded_cycle(workflow) {
             errors.push(format!(
-                "{prefix}.steps: workflow contains a cycle with no max_visits or max_step_runs bound"
+                "{prefix}.steps: workflow contains a cycle with no max_visits, max_step_runs, or max_total_step_runs bound"
+            ));
+        }
+        if workflow.max_total_step_runs.is_none() && has_exhaustion_cycle(workflow) {
+            errors.push(format!(
+                "{prefix}.steps: exhaustion transition can re-enter a cycle after its bound is exhausted"
             ));
         }
     }
@@ -309,8 +334,8 @@ fn validate_condition(condition: &Condition, depth: usize, label: &str, errors: 
         ));
         return;
     }
-    let combinators = usize::from(!condition.all.is_empty())
-        + usize::from(!condition.any.is_empty())
+    let combinators = usize::from(condition.all.is_some())
+        + usize::from(condition.any.is_some())
         + usize::from(condition.not.is_some());
     let atoms = [
         condition.label.as_deref(),
@@ -327,10 +352,10 @@ fn validate_condition(condition: &Condition, depth: usize, label: &str, errors: 
         ));
         return;
     }
-    if !condition.all.is_empty() && condition.all.len() < 2 {
+    if condition.all.as_ref().is_some_and(|all| all.len() < 2) {
         errors.push(format!("{label}.all: requires at least two conditions"));
     }
-    if !condition.any.is_empty() && condition.any.len() < 2 {
+    if condition.any.as_ref().is_some_and(|any| any.len() < 2) {
         errors.push(format!("{label}.any: requires at least two conditions"));
     }
     for (key, value) in [
@@ -348,16 +373,13 @@ fn validate_condition(condition: &Condition, depth: usize, label: &str, errors: 
     {
         errors.push(format!("{label}.verdict: unknown verdict {verdict:?}"));
     }
+    if let Some(path) = condition.path.as_deref()
+        && crate::pipeline_chunk::canonical_repo_relative_path(path).as_deref() != Some(path)
+    {
+        errors.push(format!("{label}.path: expected a repository-relative path glob"));
+    }
     if let Some(tests) = condition.tests.as_deref()
-        && !matches!(
-            tests,
-            "green"
-                | "compile_error"
-                | "test_failure"
-                | "lint_finding"
-                | "inconclusive"
-                | "environment_error"
-        )
+        && !crate::pipeline_validate::VALIDATION_CLASS_TOKENS.contains(&tests)
     {
         errors.push(format!("{label}.tests: unknown test class {tests:?}"));
     }
@@ -373,8 +395,8 @@ fn validate_condition(condition: &Condition, depth: usize, label: &str, errors: 
             ));
         }
     }
-    for (key, children) in [("all", &condition.all), ("any", &condition.any)] {
-        for (index, child) in children.iter().enumerate() {
+    for (key, children) in [("all", condition.all.as_ref()), ("any", condition.any.as_ref())] {
+        for (index, child) in children.into_iter().flatten().enumerate() {
             validate_condition(child, depth + 1, &format!("{label}.{key}[{index}]"), errors);
         }
     }
@@ -399,48 +421,165 @@ fn valid_comparison(value: &str, allow_decimal: bool) -> bool {
     }
 }
 
-fn cyclic_step_names(workflow: &Workflow) -> BTreeSet<String> {
-    let names: BTreeSet<String> = workflow
+/// Detect a cycle that contains no locally bounded step. Removing bounded
+/// vertices turns the question into a linear-time cycle check on the remaining
+/// indexed graph. All possible edges participate, including decisions and
+/// exhaustion transitions.
+fn has_unbounded_cycle(workflow: &Workflow) -> bool {
+    let indices: BTreeMap<&str, usize> = workflow
         .steps
         .iter()
-        .map(|step| step.name.clone())
+        .enumerate()
+        .map(|(index, step)| (step.name.as_str(), index))
         .collect();
-    let mut cyclic = BTreeSet::new();
-    for step in &workflow.steps {
-        let targets: Vec<&str> = match &step.next {
-            None => Vec::new(),
-            Some(Next::Step(target)) => vec![target],
-            Some(Next::Rules(rules)) => rules.iter().map(|rule| rule.goto.as_str()).collect(),
+    let mut edges = vec![Vec::new(); workflow.steps.len()];
+    for (index, step) in workflow.steps.iter().enumerate() {
+        let mut add_target = |target: &str| {
+            if let Some(&target_index) = indices.get(target) {
+                edges[index].push(target_index);
+            }
         };
-        for target in targets {
-            if names.contains(target)
-                && can_reach(workflow, target, &step.name, &mut BTreeSet::new())
-            {
-                cyclic.insert(step.name.clone());
-                cyclic.insert(target.to_string());
+        match &step.next {
+            None => {}
+            Some(Next::Step(target)) => add_target(target),
+            Some(Next::Rules(rules)) => {
+                for rule in rules {
+                    add_target(&rule.goto);
+                }
+            }
+        }
+        for choice in &step.choices {
+            add_target(choice);
+        }
+        if let Some(target) = step.on_exhausted.as_deref() {
+            add_target(target);
+        }
+    }
+
+    let is_bounded: Vec<bool> = workflow
+        .steps
+        .iter()
+        .map(|step| step.max_visits.is_some() || step.max_step_runs.is_some())
+        .collect();
+    let mut indegree = vec![0usize; workflow.steps.len()];
+    for (from, targets) in edges.iter().enumerate() {
+        if !is_bounded[from] {
+            for &to in targets {
+                if !is_bounded[to] {
+                    indegree[to] += 1;
+                }
             }
         }
     }
-    cyclic
+    let mut queue: std::collections::VecDeque<usize> = indegree
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &degree)| (!is_bounded[index] && degree == 0).then_some(index))
+        .collect();
+    let mut removed = 0usize;
+    while let Some(from) = queue.pop_front() {
+        removed += 1;
+        for &to in &edges[from] {
+            if !is_bounded[to] {
+                indegree[to] -= 1;
+                if indegree[to] == 0 {
+                    queue.push_back(to);
+                }
+            }
+        }
+    }
+    removed != is_bounded.iter().filter(|bounded| !**bounded).count()
 }
 
-fn can_reach(workflow: &Workflow, from: &str, goal: &str, seen: &mut BTreeSet<String>) -> bool {
-    if from == goal {
-        return true;
-    }
-    if !seen.insert(from.to_string()) {
-        return false;
-    }
-    let Some(step) = workflow.steps.iter().find(|step| step.name == from) else {
-        return false;
+/// An exhaustion transition runs after its step's local limit is spent. If it
+/// can reach a cycle, that cycle no longer has that local bound available.
+fn has_exhaustion_cycle(workflow: &Workflow) -> bool {
+    let indices: BTreeMap<&str, usize> = workflow
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(index, step)| (step.name.as_str(), index))
+        .collect();
+    let step_count = workflow.steps.len();
+    let is_bounded: Vec<bool> = workflow
+        .steps
+        .iter()
+        .map(|step| step.max_visits.is_some() || step.max_step_runs.is_some())
+        .collect();
+    let state_for = |step_index: usize| {
+        if is_bounded[step_index] {
+            step_index + step_count
+        } else {
+            step_index
+        }
     };
-    match &step.next {
-        None => false,
-        Some(Next::Step(target)) => can_reach(workflow, target, goal, seen),
-        Some(Next::Rules(rules)) => rules
-            .iter()
-            .any(|rule| can_reach(workflow, &rule.goto, goal, seen)),
+    let mut edges = vec![Vec::new(); step_count * 2];
+    let mut starts = Vec::new();
+
+    for (index, step) in workflow.steps.iter().enumerate() {
+        let mut regular_targets = Vec::new();
+        match &step.next {
+            None => {}
+            Some(Next::Step(target)) => regular_targets.push(target.as_str()),
+            Some(Next::Rules(rules)) => {
+                regular_targets.extend(rules.iter().map(|rule| rule.goto.as_str()));
+            }
+        }
+        regular_targets.extend(step.choices.iter().map(String::as_str));
+
+        if !is_bounded[index] {
+            for target in regular_targets {
+                if let Some(&target_index) = indices.get(target) {
+                    edges[index].push(state_for(target_index));
+                }
+            }
+        }
+        if let Some(target) = step.on_exhausted.as_deref()
+            && let Some(&target_index) = indices.get(target)
+        {
+            let expired_state = index + step_count;
+            edges[expired_state].push(state_for(target_index));
+            starts.push(state_for(target_index));
+        }
     }
+
+    let mut reachable = vec![false; edges.len()];
+    let mut stack = starts;
+    while let Some(index) = stack.pop() {
+        if std::mem::replace(&mut reachable[index], true) {
+            continue;
+        }
+        stack.extend(edges[index].iter().copied());
+    }
+    let mut indegree = vec![0usize; edges.len()];
+    for (from, targets) in edges.iter().enumerate() {
+        if reachable[from] {
+            for &to in targets {
+                if reachable[to] {
+                    indegree[to] += 1;
+                }
+            }
+        }
+    }
+    let mut queue: std::collections::VecDeque<usize> = indegree
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &degree)| (reachable[index] && degree == 0).then_some(index))
+        .collect();
+    let mut removed = 0usize;
+    let count = reachable.iter().filter(|value| **value).count();
+    while let Some(from) = queue.pop_front() {
+        removed += 1;
+        for &to in &edges[from] {
+            if reachable[to] {
+                indegree[to] -= 1;
+                if indegree[to] == 0 {
+                    queue.push_back(to);
+                }
+            }
+        }
+    }
+    removed != count
 }
 
 #[cfg(test)]
@@ -625,8 +764,278 @@ mod tests {
                 .iter()
                 .any(|error| error.contains("choices: lead_decision"))
         );
-        assert!(errors.iter().any(|error| error.contains(".choices:")));
         assert!(errors.iter().any(|error| error.contains("on_exhausted")));
+    }
+
+
+    #[test]
+    fn step_when_is_deserialized_and_validated_at_config_boundary() {
+        let valid: crate::config::Config = toml::from_str(
+            r#"
+            [workflows.audit]
+            [[workflows.audit.steps]]
+            name = "audit"
+            kind = "review"
+            when = { label = "security" }
+            [[workflows.audit.steps]]
+            name = "finish"
+            kind = "finish"
+            "#,
+        )
+        .unwrap();
+        assert!(validate_workflows(&valid).is_empty());
+
+        let malformed: crate::config::Config = toml::from_str(
+            r#"
+            [workflows.audit]
+            [[workflows.audit.steps]]
+            name = "audit"
+            kind = "review"
+            when = { label = "security", verdict = "pass" }
+            "#,
+        )
+        .unwrap();
+        assert!(validate_workflows(&malformed)
+            .iter()
+            .any(|error| error.contains("steps[0].when") && error.contains("exactly one atom")));
+        let entry_point_errors = crate::config_validate::validate_str(
+            r#"
+            [workflows.audit]
+            [[workflows.audit.steps]]
+            name = "audit"
+            kind = "review"
+            when = { label = "security", verdict = "pass" }
+            "#,
+        );
+        assert!(entry_point_errors
+            .iter()
+            .any(|error| error.contains("steps[0].when") && error.contains("exactly one atom")));
+    }
+
+    #[test]
+    fn empty_condition_combinators_are_rejected_alone_and_with_atoms() {
+        let config: crate::config::Config = toml::from_str(
+            r#"
+            [workflows.demo]
+            [[workflows.demo.steps]]
+            name = "check"
+            kind = "gate"
+            next = [
+                { if = { all = [] }, goto = "finish" },
+                { if = { any = [] }, goto = "finish" },
+                { if = { all = [], label = "security" }, goto = "finish" },
+                { if = { any = [], label = "security" }, goto = "finish" },
+            ]
+            [[workflows.demo.steps]]
+            name = "finish"
+            kind = "finish"
+            "#,
+        )
+        .unwrap();
+        let errors = validate_workflows(&config);
+        assert!(errors.iter().any(|error| error.contains("next[0].if.all")));
+        assert!(errors.iter().any(|error| error.contains("next[1].if.any")));
+        assert!(errors.iter().any(|error| {
+            error.contains("next[2].if") && error.contains("exactly one atom or combinator")
+        }));
+        assert!(errors.iter().any(|error| {
+            error.contains("next[3].if") && error.contains("exactly one atom or combinator")
+        }));
+    }
+
+    #[test]
+    fn path_globs_and_recorded_validation_classes_use_the_shared_contract() {
+        let valid: crate::config::Config = toml::from_str(
+            r#"
+            [workflows.demo]
+            [[workflows.demo.steps]]
+            name = "check"
+            kind = "gate"
+            when = { path = "src/**/*.rs" }
+            next = [{ if = { tests = "test-failure" }, goto = "finish" }]
+            [[workflows.demo.steps]]
+            name = "finish"
+            kind = "finish"
+            "#,
+        )
+        .unwrap();
+        assert!(validate_workflows(&valid).is_empty());
+
+        let invalid: crate::config::Config = toml::from_str(
+            r#"
+            [workflows.demo]
+            [[workflows.demo.steps]]
+            name = "check"
+            kind = "gate"
+            when = { path = "/src/**" }
+            "#,
+        )
+        .unwrap();
+        assert!(validate_workflows(&invalid)
+            .iter()
+            .any(|error| error.contains(".when.path: expected a repository-relative")));
+    }
+
+    #[test]
+    fn every_cycle_needs_a_bound_and_all_possible_edges_are_checked() {
+        let bounded: crate::config::Config = toml::from_str(
+            r#"
+            [workflows.demo]
+            [[workflows.demo.steps]]
+            name = "loop"
+            kind = "review"
+            max_visits = 2
+            on_exhausted = "finish"
+            next = "loop"
+            [[workflows.demo.steps]]
+            name = "finish"
+            kind = "finish"
+            "#,
+        )
+        .unwrap();
+        assert!(validate_workflows(&bounded).is_empty());
+
+        let bypass: crate::config::Config = toml::from_str(
+            r#"
+            [workflows.demo]
+            [[workflows.demo.steps]]
+            name = "bounded"
+            kind = "review"
+            max_visits = 2
+            on_exhausted = "finish"
+            next = "bounded"
+            [[workflows.demo.steps]]
+            name = "loose-a"
+            kind = "agent"
+            next = "loose-b"
+            [[workflows.demo.steps]]
+            name = "loose-b"
+            kind = "agent"
+            next = "loose-a"
+            [[workflows.demo.steps]]
+            name = "finish"
+            kind = "finish"
+            "#,
+        )
+        .unwrap();
+        assert!(validate_workflows(&bypass)
+            .iter()
+            .any(|error| error.contains("cycle with no max_visits")));
+
+        let choice_cycle: crate::config::Config = toml::from_str(
+            r#"
+            [workflows.demo]
+            [[workflows.demo.steps]]
+            name = "decide"
+            kind = "lead_decision"
+            choices = ["decide"]
+            "#,
+        )
+        .unwrap();
+        assert!(validate_workflows(&choice_cycle)
+            .iter()
+            .any(|error| error.contains("cycle with no max_visits")));
+
+        let exhaustion_cycle: crate::config::Config = toml::from_str(
+            r#"
+            [workflows.demo]
+            [[workflows.demo.steps]]
+            name = "bounded"
+            kind = "review"
+            max_visits = 1
+            on_exhausted = "again"
+            next = "finish"
+            [[workflows.demo.steps]]
+            name = "again"
+            kind = "agent"
+            next = "bounded"
+            [[workflows.demo.steps]]
+            name = "finish"
+            kind = "finish"
+            "#,
+        )
+        .unwrap();
+        assert!(validate_workflows(&exhaustion_cycle)
+            .iter()
+            .any(|error| error.contains("exhaustion transition can re-enter a cycle")));
+    }
+
+    #[test]
+    fn workflow_run_ceiling_must_be_positive() {
+        let config: crate::config::Config = toml::from_str(
+            r#"
+            [workflows.demo]
+            max_total_step_runs = 0
+            [[workflows.demo.steps]]
+            name = "finish"
+            kind = "finish"
+            "#,
+        )
+        .unwrap();
+        assert!(validate_workflows(&config)
+            .iter()
+            .any(|error| error.contains("max_total_step_runs: must be at least 1")));
+    }
+
+    #[test]
+    fn blank_chart_names_and_implicit_selection_targets_are_rejected() {
+        let config: crate::config::Config = toml::from_str(
+            r#"
+            [[workflow.select]]
+            labels_any = ["security"]
+            [workflows.""]
+            [[workflows."".steps]]
+            name = "finish"
+            kind = "finish"
+            "#,
+        )
+        .unwrap();
+        let errors = validate_workflows(&config);
+        assert!(errors
+            .iter()
+            .any(|error| error.contains("chart name must not be empty")));
+        assert!(errors
+            .iter()
+            .any(|error| error.contains("workflow.select[0].workflow: must name")));
+    }
+
+    #[test]
+    fn undefined_transition_targets_are_rejected_for_both_forms() {
+        for transition in [
+            "next = \"missing-string-target\"",
+            "next = [{ goto = \"missing-rule-target\" }]",
+        ] {
+            let source = format!(
+                "[workflows.demo]\n[[workflows.demo.steps]]\nname = \"start\"\nkind = \"agent\"\n{transition}\n"
+            );
+            let errors = crate::config_validate::validate_str(&source);
+            assert!(errors.iter().any(|error| {
+                error.contains("names no step")
+                    && (error.contains("missing-string-target")
+                        || error.contains("missing-rule-target"))
+            }));
+        }
+    }
+
+    #[test]
+    fn workflow_contract_keeps_json_round_trip_coverage() {
+        let workflow: Workflow = toml::from_str(
+            r#"
+            max_total_step_runs = 12
+            [[steps]]
+            name = "check"
+            kind = "gate"
+            when = { all = [{ label = "security" }, { tests = "test-failure" }] }
+            next = [{ if = { verdict = "revise" }, goto = "check" }, { goto = "finish" }]
+            [[steps]]
+            name = "finish"
+            kind = "finish"
+            "#,
+        )
+        .unwrap();
+        let encoded = serde_json::to_string(&workflow).unwrap();
+        let decoded: Workflow = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, workflow);
     }
 
     #[test]

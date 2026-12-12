@@ -10,19 +10,25 @@ TBD - created by archiving change harden-pipeline-slot-accounting. Update Purpos
 
 The configuration SHALL support named `[workflows.<name>]` charts with an
 optional start step, ordered steps, conditional `next` rules, workflow
-selection rules, and a pause switch. Conditions SHALL use exactly one label,
-path, verdict, tests, cost, or visits atom, or one `all`, `any`, or `not`
-combinator. Selection SHALL prefer an explicit choice,
+selection rules, and a pause switch. Each step MAY declare a `when` condition
+using the same expression grammar as transition `if`. A chart MAY declare
+`max_total_step_runs` at `[workflows.<name>]` as a positive run-wide execution
+ceiling; per-step `max_step_runs` remains a separate limit. Ordered `next`
+records SHALL use `{ if = <condition>, goto = <step> }`; omitting `if` makes
+the rule unconditional, and it SHALL be last. Conditions SHALL use exactly one
+label, path, verdict, tests, cost, or visits atom, or one `all`, `any`, or
+`not` combinator. Selection SHALL prefer an explicit choice,
 then the first matching `labels_any` rule, then `[workflow].default`. A
 conditional rule SHALL contain one valid atom or combinator expression, and an
 unconditional transition SHALL be last. Every start, transition, exhaustion,
 dependency, template, verdict, and lead-decision choice target SHALL name a
 configured step. A
-`lead_decision` step SHALL declare at least one choice. Cycles SHALL include a
-positive `max_visits` or `max_step_runs` bound; `max_visits` SHALL name a valid
-`on_exhausted` target. Setting `[workflow].paused` SHALL be accepted as the
-workflow pause policy. Existing `[pipeline]` charts SHALL continue to decode
-with their existing shape.
+`lead_decision` step SHALL declare at least one choice. Every possible cycle,
+including choice and exhaustion edges, SHALL have an effective positive bound;
+a run-wide `max_total_step_runs` ceiling bounds all cycles. A `max_visits`
+setting SHALL name a valid `on_exhausted` target. Setting
+`[workflow].paused` SHALL be accepted as the workflow pause policy. Existing
+`[pipeline]` charts SHALL continue to decode with their existing shape.
 
 #### Scenario: Ordered workflow selection uses first match
 
