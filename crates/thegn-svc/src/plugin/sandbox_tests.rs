@@ -265,7 +265,16 @@ fn fs_targets_parse_read_only_and_rw_absolute_paths() {
             writable: true
         }
     );
-    for bad in ["/", "rw:/", "notes", "rw:notes", "/srv/../etc", "./srv"] {
+    for bad in [
+        "/",
+        "rw:/",
+        "notes",
+        "rw:notes",
+        "/srv/../etc",
+        "/srv/./notes",
+        "rw:/srv/./out",
+        "./srv",
+    ] {
         assert!(parse_fs_target(bad).is_err(), "{bad}");
     }
 }

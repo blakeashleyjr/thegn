@@ -119,8 +119,14 @@ pub fn parse_fs_target(target: &str) -> Result<FsGrant, String> {
         None => (false, target),
     };
     let path = Path::new(raw);
+    // `Path::components()` normalizes away interior `.` components, so inspect
+    // the spelling too. Parent components remain rejected by the check below.
+    let has_dot_component = raw
+        .split(|c| c == '/' || (cfg!(windows) && c == '\\'))
+        .any(|component| component == "." || component == "..");
     let normal = path.is_absolute()
         && path.components().count() > 1
+        && !has_dot_component
         && path
             .components()
             .all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
