@@ -3044,6 +3044,61 @@ pub(crate) fn verify_v124_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v125: cloud worker ledger and its append-only provider event log (THE-2877).
+/// Purely additive new tables.
+pub(crate) fn migrate_v125(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS cloud_workers (
+           id TEXT PRIMARY KEY,
+           env TEXT NOT NULL,
+           provider TEXT NOT NULL,
+           provider_ref TEXT,
+           worktree TEXT NOT NULL DEFAULT '',
+           base_sha TEXT NOT NULL DEFAULT '',
+           state TEXT NOT NULL CHECK(state IN
+             ('queued','starting','running','completed','failed','cancelled')),
+           waiting_approval INTEGER NOT NULL DEFAULT 0,
+           roster_id INTEGER,
+           cost_usd REAL NOT NULL DEFAULT 0,
+           events_cursor TEXT,
+           collected INTEGER NOT NULL DEFAULT 0,
+           archived INTEGER NOT NULL DEFAULT 0,
+           note TEXT,
+           created_ms INTEGER NOT NULL,
+           updated_ms INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_cloud_workers_provider_ref
+           ON cloud_workers(provider, provider_ref);
+         CREATE TABLE IF NOT EXISTS cloud_worker_events (
+           seq INTEGER PRIMARY KEY AUTOINCREMENT,
+           worker_id TEXT NOT NULL REFERENCES cloud_workers(id) ON DELETE CASCADE,
+           provider_event_id TEXT NOT NULL,
+           at_ms INTEGER NOT NULL,
+           kind TEXT NOT NULL,
+           detail TEXT NOT NULL DEFAULT '',
+           UNIQUE(worker_id, provider_event_id)
+         );",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn verify_v125_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT id, env, provider, provider_ref, worktree, base_sha, state,
+                waiting_approval, roster_id, cost_usd, events_cursor, collected,
+                archived, note, created_ms, updated_ms FROM cloud_workers LIMIT 0",
+    )
+    .map_err(|e| anyhow::anyhow!("schema v125 cloud_workers table is unusable ({e})"))?;
+    conn.prepare(
+        "SELECT seq, worker_id, provider_event_id, at_ms, kind, detail
+         FROM cloud_worker_events LIMIT 0",
+    )
+    .map_err(|e| anyhow::anyhow!("schema v125 cloud_worker_events table is unusable ({e})"))?;
+    Ok(())
+}
+
 fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
     let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
     let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
@@ -7676,6 +7731,29 @@ mod tests {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).unwrap();
         assert_eq!(claim, (None, 0, "unclaimed".into()));
+    }
+
+    #[test]
+    fn v125_creates_cloud_worker_tables_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        super::migrate_v125(&conn).unwrap();
+        super::migrate_v125(&conn).unwrap();
+        super::verify_v125_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO cloud_workers (id, env, provider, state, created_ms, updated_ms)
+             VALUES ('w1', 'build-host-1', 'fake-worker', 'queued', 1, 1)",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO cloud_workers (id, env, provider, state, created_ms, updated_ms)
+                 VALUES ('w2', 'e', 'p', 'bogus', 1, 1)",
+                [],
+            )
+            .is_err(),
+            "state is a closed set"
+        );
     }
 
     #[test]
