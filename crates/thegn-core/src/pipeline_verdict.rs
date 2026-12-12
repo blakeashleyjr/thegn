@@ -184,7 +184,7 @@ pub fn effective_verdict<'a>(
         // would let a stated `approve` outrank it and survive the floor.
         let stated_rank = conventional_verdict_rank(&document.verdict);
         let blocking_rank = conventional_verdict_rank(blocking);
-        if blocking_rank != 0 && stated_rank > blocking_rank {
+        if document.verdict == "block" || (blocking_rank != 0 && stated_rank > blocking_rank) {
             return Ok(&document.verdict);
         }
         return Ok(blocking);
@@ -516,6 +516,28 @@ mod tests {
         assert_eq!(
             effective_verdict(&parsed, &verdicts, Some("high"), Some("needs_human")),
             Ok("needs_human")
+        );
+    }
+
+    #[test]
+    fn severity_floor_preserves_explicit_block_with_a_step_specific_verdict() {
+        let verdicts = vec![
+            "approve".to_owned(),
+            "block".to_owned(),
+            "needs_human".to_owned(),
+        ];
+        let parsed = validate(
+            &artifact(
+                "block",
+                r#"[{"severity":"critical","category":"security","title":"issue"}]"#,
+            ),
+            &verdicts,
+            TIP,
+        )
+        .expect("valid verdict");
+        assert_eq!(
+            effective_verdict(&parsed, &verdicts, Some("high"), Some("needs_human")),
+            Ok("block")
         );
     }
 }

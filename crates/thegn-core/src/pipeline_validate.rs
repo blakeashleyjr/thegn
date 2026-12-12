@@ -248,6 +248,10 @@ const LINT_TASK_MARKERS: &[&str] = &[
     "^-- SC",
 ];
 
+/// Environment refusals can contain a linter's generic `error: ` prefix.
+/// Keep these out of code verdicts even when the task is declared as a linter.
+const ENVIRONMENT_DENIAL_MARKERS: &[&str] = &["denied by proxy policy"];
+
 /// Every entry must be unambiguously a LINTER'S output.
 ///
 /// The temptation is to add `warning: `, which any cargo build prints, and
@@ -310,6 +314,12 @@ pub fn classify(
     // 3. Did a test fail?
     if contains_any(output, test_failure_markers(matcher)) {
         return ValidationClass::TestFailure;
+    }
+
+    // A declared linter's `error: ` marker also matches proxy refusals. This
+    // outcome does not establish anything about the code, so leave it unknown.
+    if contains_any(output, ENVIRONMENT_DENIAL_MARKERS) {
+        return ValidationClass::Inconclusive;
     }
 
     // 4. Did a linter object?
@@ -581,6 +591,10 @@ error: recipe `test` failed on line 4 with exit code 1";
             assert_eq!(class, ValidationClass::Inconclusive, "{out:?}");
             assert!(!class.blames_code());
         }
+        let proxy_denial = "error: connect to crates.io: request denied by proxy policy";
+        let class = classify(Some(1), false, Some("clippy"), proxy_denial);
+        assert_eq!(class, ValidationClass::Inconclusive);
+        assert!(!class.blames_code());
     }
 
     #[test]
