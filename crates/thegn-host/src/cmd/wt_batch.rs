@@ -143,8 +143,16 @@ pub(crate) fn run(
 }
 
 fn read_batch(path: &Path) -> Result<String> {
-    let bytes =
-        std::fs::read(path).with_context(|| format!("reading batch file {}", path.display()))?;
+    use std::io::Read as _;
+    // Read at most one byte past the cap: a huge file, `/dev/zero` or a FIFO
+    // that never ends must be refused, not buffered whole.
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| {
+            file.take(MAX_BATCH_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+        })
+        .with_context(|| format!("reading batch file {}", path.display()))?;
     if bytes.len() > MAX_BATCH_BYTES {
         anyhow::bail!(
             "reading batch file {}: file exceeds {} KiB",
@@ -602,6 +610,15 @@ mod tests {
         std::fs::write(&path, vec![b'x'; 64 * 1024 + 1]).unwrap();
         let error = read_batch(&path).unwrap_err().to_string();
         assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(error.contains("64 KiB"), "{error}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_batch_refuses_an_endless_file_without_buffering_it() {
+        // `std::fs::read` used to buffer the whole input before the size
+        // check, so an endless source exhausted memory instead of failing.
+        let error = read_batch(Path::new("/dev/zero")).unwrap_err().to_string();
         assert!(error.contains("64 KiB"), "{error}");
     }
 }

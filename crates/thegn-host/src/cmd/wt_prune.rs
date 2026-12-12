@@ -332,6 +332,17 @@ fn facts_for_classified(
     })
 }
 
+/// Whether a worktree's branch is the prune target. `target_name` is the
+/// branch name as configured or passed (`main`, `refs/heads/main`); the
+/// resolved target OID can never equal a branch name.
+fn is_target_branch(branch: &str, target_name: &str) -> bool {
+    !branch.is_empty()
+        && branch
+            == target_name
+                .strip_prefix("refs/heads/")
+                .unwrap_or(target_name)
+}
+
 /// Gather one registered worktree without letting a damaged checkout abort the
 /// rest of the prune inventory. A path that vanishes during inspection keeps
 /// the stable `missing` reason; other Git fact failures are reported as broken.
@@ -444,6 +455,7 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
                 class,
             )?;
             facts.held_by_session = held_by_session;
+            facts.is_target_branch = is_target_branch(&worktree.branch, &target_name);
             let old_dirty = args.wip
                 && args.stale_days.is_some_and(|days| {
                     worktree.created_at > 0
@@ -1002,23 +1014,21 @@ fn apply_plan_with_options(
                     "add",
                     "-u",
                 ])
-                .and_then(|_| git.git_text(&["ls-files", "--others", "--exclude-standard"]))
-                .and_then(|files| {
-                    for file in files
-                        .lines()
-                        .filter(|file| *file != ".thegn" && !file.starts_with(".thegn/"))
-                    {
-                        git.git_text(&[
-                            "-c",
-                            "core.hooksPath=/dev/null",
-                            "-c",
-                            "core.fsmonitor=false",
-                            "add",
-                            "--",
-                            file,
-                        ])?;
-                    }
-                    Ok(String::new())
+                // One pathspec-driven add instead of re-feeding `ls-files`
+                // lines: those are C-quoted for unusual names and would not
+                // match. Ignored files stay out; `.thegn/` stays out.
+                .and_then(|_| {
+                    git.git_text(&[
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "-c",
+                        "core.fsmonitor=false",
+                        "add",
+                        "-A",
+                        "--",
+                        ".",
+                        ":(exclude).thegn",
+                    ])
                 })
                 .and_then(|_| {
                     git.git_text(&[
@@ -1731,6 +1741,104 @@ mod tests {
             main.path(),
             &["cat-file", "-e", "tg/stale-wip:.thegn/runtime.json"]
         ));
+    }
+
+    #[test]
+    fn stale_wip_preserves_untracked_files_with_quoted_names() {
+        // `git ls-files` C-quotes non-ASCII names by default
+        // (`"caf\303\251"`), so feeding its lines back to `git add` used to
+        // fail and the stale worktree was never preserved or pruned.
+        let _state = crate::testenv::IsolatedState::with_env_unset(
+            &[
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_CONFIG_COUNT", "0"),
+            ],
+            &["GIT_CONFIG_PARAMETERS"],
+        );
+        let main = repo();
+        git(main.path(), &["config", "commit.gpgsign", "false"]);
+        let wt = merged_lane(main.path(), "stale-quoted");
+        std::fs::write(wt.join("café notes"), "preserve me\n").unwrap();
+        std::fs::create_dir_all(wt.join(".thegn")).unwrap();
+        std::fs::write(wt.join(".thegn/runtime.json"), "disposable\n").unwrap();
+        let path = wt.to_string_lossy().into_owned();
+        let branch = "tg/stale-quoted";
+        let tip = branch_tip(&wt, branch).unwrap();
+        let mut facts = facts_for(&path, branch, "main", main.path(), false, false).unwrap();
+        facts.tree_clean = true;
+        let plan = wt_prune::plan(vec![facts]);
+        let tips = HashMap::from([(path.clone(), tip)]);
+        let branch_of = HashMap::from([(path.as_str(), branch)]);
+        let stale_wip = HashMap::from([(path.clone(), true)]);
+        let out = apply_plan_with_options(
+            &plan,
+            &tips,
+            &branch_of,
+            &Config::default(),
+            "main",
+            main.path(),
+            &Db::open_memory().unwrap(),
+            false,
+            false,
+            true,
+            &stale_wip,
+            false,
+            &mut |path, _| {
+                git(main.path(), &["worktree", "remove", "--force", path]);
+                Ok(())
+            },
+        );
+        assert_eq!(
+            out.removed, 1,
+            "skipped: {:?}; failed: {:?}",
+            out.skipped, out.failed
+        );
+        assert_eq!(
+            GitLoc::Local(main.path().to_path_buf())
+                .git_text(&["show", "tg/stale-quoted:café notes"])
+                .unwrap(),
+            "preserve me"
+        );
+        assert!(!util::git_ok(
+            main.path(),
+            &["cat-file", "-e", "tg/stale-quoted:.thegn/runtime.json"]
+        ));
+    }
+
+    #[test]
+    fn linked_worktree_on_the_target_branch_is_kept_even_with_cherry() {
+        // `run` resolves the target to an OID, so comparing the branch name
+        // against it never matched: a clean linked checkout of `main` read as
+        // `empty` and `--cherry --apply` removed it.
+        let main = repo();
+        git(main.path(), &["switch", "-q", "-c", "side"]);
+        let wt = main.path().join("wt-main");
+        git(
+            main.path(),
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "main"],
+        );
+        let target = GitLoc::Local(main.path().to_path_buf())
+            .git_text(&["rev-parse", "main^{commit}"])
+            .unwrap();
+        let mut facts = facts_for(
+            wt.to_str().unwrap(),
+            "main",
+            &target,
+            main.path(),
+            false,
+            true,
+        )
+        .unwrap();
+        facts.live_cwd_pids.clear();
+        facts.is_target_branch = is_target_branch("main", "main");
+        assert_eq!(
+            wt_prune::decide(&facts),
+            PruneDecision::Keep(wt_prune::KeepReason::TargetBranch)
+        );
+        assert!(is_target_branch("main", "refs/heads/main"));
+        assert!(!is_target_branch("tg/main", "main"));
+        assert!(!is_target_branch("", ""));
     }
 
     #[test]

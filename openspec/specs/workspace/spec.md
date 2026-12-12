@@ -149,8 +149,12 @@ and git worktrees untouched.
 A workspace SHALL optionally belong to exactly one zone within its profile,
 recorded as membership in the state database and never inferred from a filesystem
 path. The `thegn zone` command SHALL create, rename, list, delete, and assign
-zones; assigning ensures the workspace is registered, and deleting a zone with
-members is refused unless forced (which unassigns its members first).
+zones; assigning ensures the workspace is registered (keeping an existing
+workspace's name), and deleting a zone with members is refused unless forced
+(which unassigns its members first). Assigning a path outside any git repository
+MUST be refused without registering a workspace, and a zone MUST NOT be created
+or renamed to an empty name or to `none`/`-`, which `zone assign` reads as
+"unassign".
 
 #### Scenario: Assigning a repo records membership
 
