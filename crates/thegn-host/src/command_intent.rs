@@ -116,7 +116,6 @@ fn classify_command(command: &Command) -> CommandIntent<'_> {
         | Command::Repo { .. }
         | Command::Open { .. }
         | Command::Diff { .. }
-        | Command::List { .. }
         | Command::Map { .. }
         | Command::Integrate { .. }
         | Command::Land { .. }
@@ -135,7 +134,6 @@ fn classify_command(command: &Command) -> CommandIntent<'_> {
         | Command::Fleet { .. }
         | Command::Job { .. }
         | Command::Usage(..)
-        | Command::Info(..)
         | Command::Debug { .. }
         | Command::Mcp { .. }
         | Command::Agent { .. }

@@ -1400,13 +1400,6 @@ fn run_main() -> anyhow::Result<()> {
         return command_intent::dispatch_static(intent, cli.config.as_deref());
     }
 
-    if std::env::var_os("THEGN_INSTANCE_SELECTED").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        cmd::instance::refuse_schema_mismatch(
-            thegn_core::db::on_disk_schema_version(),
-            thegn_core::db::SCHEMA_VERSION,
-        )?;
-    }
-
     // One-time superzej → thegn state migration (renames the old state/config/
     // app-home roots). MUST run before profile::reroot (profile roots live
     // under the app home being moved) and before the first Db::open (the WAL
@@ -1445,8 +1438,20 @@ fn run_main() -> anyhow::Result<()> {
     // profile (today's shared paths). Sequencing is load-bearing: a single
     // `Db::open()` before this would touch the wrong (shared) DB. Runs for
     // subcommands too, so `thegn --profile work pr …` uses the work DB.
-    thegn_core::profile::reroot(cli.profile.as_deref())
-        .map_err(|error| anyhow::anyhow!("profile selection refused: {error}"))?;
+    if read_only_state_command {
+        thegn_core::profile::reroot_read_only(cli.profile.as_deref())
+    } else {
+        thegn_core::profile::reroot(cli.profile.as_deref())
+    }
+    .map_err(|error| anyhow::anyhow!("profile selection refused: {error}"))?;
+
+    if std::env::var_os("THEGN_INSTANCE_SELECTED").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        let observed = match thegn_core::db::Db::open_read_only_current()? {
+            Some(db) => Some(db.schema_version()?),
+            None => None,
+        };
+        cmd::instance::refuse_schema_mismatch(observed, thegn_core::db::SCHEMA_VERSION)?;
+    }
 
     // Test-only: a deliberate panic to exercise the crash-report writer end to
     // end (smoke). Gated behind an env var production never sets; placed after
@@ -1476,11 +1481,8 @@ fn run_main() -> anyhow::Result<()> {
             // so it admits as the controller; the interactive launch below
             // then reuses this same published generation.
             let admission_started = std::time::Instant::now();
-            let admitted = admit_configuration(
-                &cli,
-                thegn_core::db::MigrationActor::Controller,
-                false,
-            )?;
+            let admitted =
+                admit_configuration(&cli, thegn_core::db::MigrationActor::Controller, false)?;
             config_admission_started = Some(admission_started);
             let mut cfg = admitted.config().clone();
             let channel = crate::channel_state::resolve_and_install();
@@ -1753,14 +1755,10 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
     // read-only state commands use strict config admission without a writable
     // state open.
     let intent = command_intent::classify(Some(&command));
-    let read_only_state = matches!(
-        &intent,
-        command_intent::CommandIntent::StateReadOnly
-    );
+    let read_only_state = matches!(&intent, command_intent::CommandIntent::StateReadOnly);
     let authority = matches!(
         &intent,
-        command_intent::CommandIntent::Configured
-            | command_intent::CommandIntent::StateReadOnly
+        command_intent::CommandIntent::Configured | command_intent::CommandIntent::StateReadOnly
     );
     // These two source-inspection commands intentionally keep the tolerant
     // parser so malformed regular TOML remains diagnosable. Refuse only a
@@ -1783,7 +1781,9 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         .map_err(|error| anyhow::anyhow!(error))?;
     }
     let mut cfg = if authority {
-        admit_configuration(cli, migration_actor, read_only_state)?.config().clone()
+        admit_configuration(cli, migration_actor, read_only_state)?
+            .config()
+            .clone()
     } else {
         let cfg = thegn_core::config::Config::load_layered(
             &thegn_core::config::ProcessEnv,
@@ -1793,6 +1793,9 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         thegn_core::db::install_migration_policy(&cfg.database, migration_actor)?;
         cfg
     };
+    if read_only_state {
+        let _clamped = crate::channel_state::clamp_and_record(&mut cfg, channel);
+    }
     // The dry-run is store-free by contract: dispatch it before host merging,
     // diagnostics, provider installation, and the automation runtime. Config
     // loading itself reads only the caller-selected files.
@@ -1813,6 +1816,16 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             Some(db) => db,
             None => thegn_core::db::Db::open_memory()?,
         };
+        let observed = db.schema_version()?;
+        let allow_newer = matches!(
+            std::env::var(thegn_core::db::ALLOW_OLD_BUILD_ENV).as_deref(),
+            Ok("1") | Ok("true") | Ok("yes")
+        );
+        if let Some(refusal) =
+            thegn_core::db::schema_refusal(observed, thegn_core::db::SCHEMA_VERSION, allow_newer)
+        {
+            anyhow::bail!("{refusal}");
+        }
         let config_path = cli
             .config
             .clone()

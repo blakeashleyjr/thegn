@@ -2195,8 +2195,8 @@ fn show_with_db(cfg: &Config, worktree: Option<String>, db: &Db) -> Result<()> {
     let wt = super::resolve_worktree(worktree)
         .to_string_lossy()
         .into_owned();
-    let loc = GitLoc::for_worktree_op_in(db, Path::new(&wt), "env show")
-        .map_err(anyhow::Error::msg)?;
+    let loc =
+        GitLoc::for_worktree_op_in(db, Path::new(&wt), "env show").map_err(anyhow::Error::msg)?;
     let repo_root = repo_root_for_in(db, &wt);
     let read = db.effective_env_checked(&wt, &repo_root.to_string_lossy());
     let env = resolve_with_selection(cfg, &wt, &repo_root, &loc, read)?;
@@ -2223,9 +2223,9 @@ fn show_with_db(cfg: &Config, worktree: Option<String>, db: &Db) -> Result<()> {
     };
     // No network call: "provisioned" is this machine's local marker.
     let provisioned = match &env.placement {
-        thegn_core::placement::Placement::Provider(p) if !p.id.trim().is_empty() => {
-            Some(crate::provider_workdir::is_provisioned_locally(&p.id))
-        }
+        thegn_core::placement::Placement::Provider(p) if !p.id.trim().is_empty() => Some(
+            crate::provider_workdir::is_provisioned_locally_read_only(&p.id),
+        ),
         _ => None,
     };
     let labelled: Vec<(String, String)> = env

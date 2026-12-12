@@ -28,12 +28,7 @@ pub fn run(cfg: &Config, args: Args, config_path: PathBuf) -> Result<()> {
     run_with_db(cfg, args, config_path, &db)
 }
 
-pub(crate) fn run_with_db(
-    cfg: &Config,
-    args: Args,
-    config_path: PathBuf,
-    db: &Db,
-) -> Result<()> {
+pub(crate) fn run_with_db(cfg: &Config, args: Args, config_path: PathBuf, db: &Db) -> Result<()> {
     let here = super::resolve_worktree(None);
     let target = thegn_core::info_facts::resolve_target(
         db,
@@ -87,12 +82,12 @@ fn gather_with_db(
     let wt_s = wt.to_string_lossy();
 
     let mut notes = Vec::new();
-    let workspace = thegn_core::info_facts::workspace_identity(cfg, &db, root);
+    let workspace = thegn_core::info_facts::workspace_identity(cfg, db, root);
     let workspace_stats =
-        thegn_core::info_facts::workspace_stats(&db, root, &live, thegn_core::util::now());
+        thegn_core::info_facts::workspace_stats(db, root, &live, thegn_core::util::now());
     let worktree = target.worktree.as_deref().map_or_else(Vec::new, |path| {
         thegn_core::info_facts::worktree_fields(
-            &db,
+            db,
             root,
             Path::new(path),
             &live,
@@ -100,7 +95,7 @@ fn gather_with_db(
         )
     });
 
-    let (environment_result, environment_notes) = resolve_environment(cfg, &db, root, wt);
+    let (environment_result, environment_notes) = resolve_environment(cfg, db, root, wt);
     notes.extend(environment_notes);
     let (environment, environment_error) = match environment_result {
         Ok(environment) => (Some(environment), None),
@@ -112,7 +107,7 @@ fn gather_with_db(
             let (settings, notes) = thegn_core::info_resolve::settings(
                 cfg,
                 config_path,
-                &db,
+                db,
                 root,
                 wt,
                 env,
@@ -205,7 +200,7 @@ fn gather_with_db(
         backends,
         overrides: thegn_core::info_facts::overrides(
             cfg,
-            &db,
+            db,
             root,
             target.worktree.as_deref().map(Path::new),
         ),
@@ -281,9 +276,13 @@ fn daemon_sessions(
     cfg: &Config,
     db: &Db,
 ) -> (Option<Vec<SessionRow>>, Option<Source>, Option<String>) {
-    match crate::agent::block_on_provider(|| async {
+    let (addr, scopes, explicit_control_addr) = super::session::route_in(cfg, db);
+    match crate::agent::block_on_provider(move || async move {
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            super::session::connect_in(cfg, db).await?.sessions().await
+            super::session::connect_routed(addr, scopes, explicit_control_addr)
+                .await?
+                .sessions()
+                .await
         })
         .await
         .map_err(|_| anyhow::anyhow!("daemon did not answer within 2 s"))?

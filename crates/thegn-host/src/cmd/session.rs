@@ -565,12 +565,27 @@ pub(crate) async fn connect(cfg: &Config) -> Result<ControlClient> {
     crate::daemon::client::verify_local_daemon(ControlClient::new(addr), &scopes).await
 }
 
-/// Discover the local daemon through a caller's state handle. Read-only
-/// commands pass their existing immutable/current DB connection here so
-/// registry discovery cannot open the writable state store.
-pub(crate) async fn connect_in(cfg: &Config, db: &Db) -> Result<ControlClient> {
+/// Resolve daemon routing on the caller's thread before dispatching async work.
+/// This keeps the SQLite handle out of `Send` worker closures.
+pub(crate) fn route_in(cfg: &Config, db: &Db) -> (ControlAddr, Vec<String>, bool) {
     if let Some(addr) = env_control_addr(&|k| std::env::var(k).ok()) {
-        let client = ControlClient::new(addr);
+        return (addr, Vec::new(), true);
+    }
+    let scopes = crate::daemon::scope_aliases();
+    let addr = scopes
+        .iter()
+        .find_map(|scope| thegn_svc::control::client::discover(db, scope, now_ms()))
+        .unwrap_or_else(|| ControlAddr::Unix(crate::daemon::socket_path(&cfg.daemon)));
+    (addr, scopes, false)
+}
+
+pub(crate) async fn connect_routed(
+    addr: ControlAddr,
+    scopes: Vec<String>,
+    explicit_control_addr: bool,
+) -> Result<ControlClient> {
+    let client = ControlClient::new(addr);
+    if explicit_control_addr {
         if client.health().await.is_err() {
             anyhow::bail!(
                 "THEGN_CONTROL_ADDR is set but the daemon's Lead listener is unreachable (restart the daemon, then reopen the Lead)"
@@ -578,12 +593,7 @@ pub(crate) async fn connect_in(cfg: &Config, db: &Db) -> Result<ControlClient> {
         }
         return Ok(client);
     }
-    let scopes = crate::daemon::scope_aliases();
-    let addr = scopes
-        .iter()
-        .find_map(|scope| thegn_svc::control::client::discover(db, scope, now_ms()))
-        .unwrap_or_else(|| ControlAddr::Unix(crate::daemon::socket_path(&cfg.daemon)));
-    crate::daemon::client::verify_local_daemon(ControlClient::new(addr), &scopes).await
+    crate::daemon::client::verify_local_daemon(client, &scopes).await
 }
 
 /// `THEGN_CONTROL_ADDR` + `THEGN_CONTROL_TOKEN`, both set and non-empty, name a
