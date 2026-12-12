@@ -1364,6 +1364,13 @@
       ]
     },
     {
+      "issue": "THE-2821",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "the-2821-host-identity-attach"
+      ]
+    },
+    {
       "issue": "THE-2833",
       "project": "Agent & Workflow Platform",
       "changes": [

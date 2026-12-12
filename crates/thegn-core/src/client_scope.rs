@@ -300,7 +300,10 @@ media = "client"
             host_relation(false, Some("host-a"), None),
             HostRelation::Unknown
         );
-        assert_eq!(host_relation(false, None, Some("host-a")), HostRelation::Unknown);
+        assert_eq!(
+            host_relation(false, None, Some("host-a")),
+            HostRelation::Unknown
+        );
         assert_eq!(host_relation(false, None, None), HostRelation::Unknown);
     }
 }

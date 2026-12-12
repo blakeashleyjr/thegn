@@ -3240,6 +3240,18 @@
       "summary": "Local client scope config and pure placement resolver; THE-2819 default verification and integration gates remain pending."
     },
     {
+      "change": "the-2821-host-identity-attach",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2821",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "The host-relation helper is implemented; authenticated host identity, connection integration, and named-host attach remain pending."
+    },
+    {
       "change": "the-2991-remote-launch-persistence",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
