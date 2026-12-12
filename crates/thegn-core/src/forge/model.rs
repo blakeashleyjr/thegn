@@ -749,6 +749,7 @@ pub enum DiffLineKind {
 /// anything it can't classify is skipped rather than panicking.
 pub fn parse_unified_diff(raw: &str) -> PrDiff {
     let mut files: Vec<DiffFile> = Vec::new();
+    let mut mode_info: Vec<bool> = Vec::new();
     let mut old_no = 0u64;
     let mut new_no = 0u64;
     for line in raw.lines() {
@@ -759,6 +760,7 @@ pub fn parse_unified_diff(raw: &str) -> PrDiff {
                 is_submodule: false,
                 hunks: Vec::new(),
             });
+            mode_info.push(false);
             continue;
         }
         let Some(file) = files.last_mut() else {
@@ -768,13 +770,21 @@ pub fn parse_unified_diff(raw: &str) -> PrDiff {
         // hunk. Inside a hunk the same spellings are body lines: deleting a
         // `-- comment` line prints `--- comment`, adding `++x` prints `+++x`.
         let in_header = file.hunks.is_empty();
-        if in_header
-            && line.starts_with("index ")
-            && line
+        if in_header && let Some(index_line) = line.strip_prefix("index ") {
+            if index_line
+                .split_whitespace()
+                .nth(2)
+                .is_some_and(|mode| mode.parse::<u32>().is_ok())
+                && let Some(known) = mode_info.last_mut()
+            {
+                *known = true;
+            }
+            if index_line
                 .split_whitespace()
                 .any(|part| part.eq_ignore_ascii_case("160000"))
-        {
-            file.is_submodule = true;
+            {
+                file.is_submodule = true;
+            }
         }
         if in_header
             && (line.starts_with("new file mode 160000")
@@ -783,6 +793,17 @@ pub fn parse_unified_diff(raw: &str) -> PrDiff {
                 || line.starts_with("new mode 160000"))
         {
             file.is_submodule = true;
+            if let Some(known) = mode_info.last_mut() {
+                *known = true;
+            }
+        } else if in_header
+            && (line.starts_with("new file mode ")
+                || line.starts_with("deleted file mode ")
+                || line.starts_with("old mode ")
+                || line.starts_with("new mode "))
+            && let Some(known) = mode_info.last_mut()
+        {
+            *known = true;
         }
         if in_header && let Some(p) = line.strip_prefix("--- ") {
             file.old_path = strip_ab(p);
@@ -844,9 +865,10 @@ pub fn parse_unified_diff(raw: &str) -> PrDiff {
     // Fallback for a gitlink diff without mode headers: its whole body is
     // `Subproject commit <sha>` lines. One such line inside an ordinary text
     // file's changes is source text, not a gitlink.
-    for file in &mut files {
+    for (index, file) in files.iter_mut().enumerate() {
         let mut body = file.hunks.iter().flat_map(|h| &h.lines).peekable();
-        if !file.is_submodule
+        if !mode_info[index]
+            && !file.is_submodule
             && body.peek().is_some()
             && body.all(|l| l.text.starts_with("Subproject commit "))
         {
@@ -1399,6 +1421,14 @@ mod tests {
         assert!(bare.files[0].is_submodule);
     }
 
+    #[test]
+    fn explicit_regular_file_mode_overrides_subproject_body_heuristic() {
+        let diff = parse_unified_diff(
+            "diff --git a/notes.txt b/notes.txt\nindex aaaaaaa..bbbbbbb 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-Subproject commit aaaaaaa\n+Subproject commit bbbbbbb\n",
+        );
+        assert!(!diff.files[0].is_submodule);
+    }
+
     /// A text file whose change merely mentions `Subproject commit` among other
     /// lines is reviewable source, not a gitlink (the Files tab refuses inline
     /// comments on submodules).
@@ -1432,7 +1462,7 @@ mod tests {
             "@@ -1,3 +1,3 @@",
             " create table t (id int);",
             "--- old comment",
-            "+++counter;",
+            "+++ new comment",
             " select 1;",
         ]
         .join("\n");
@@ -1446,7 +1476,7 @@ mod tests {
         assert_eq!(lines[1].text, "-- old comment");
         assert_eq!(lines[1].old_lineno, Some(2));
         assert_eq!(lines[2].kind, DiffLineKind::Add);
-        assert_eq!(lines[2].text, "++counter;");
+        assert_eq!(lines[2].text, "++ new comment");
         assert_eq!(lines[2].new_lineno, Some(2));
         assert_eq!(lines[3].old_lineno, Some(3));
         assert_eq!(lines[3].new_lineno, Some(3));
