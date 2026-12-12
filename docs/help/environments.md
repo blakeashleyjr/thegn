@@ -34,7 +34,8 @@ is not a provider env and is not listed), and the wizard offers only `local`,
 says "on the dev channel" about provider behaviour, the same behaviour applies
 to Sprites and Vercel environments on the stable channel.
 For a concise setup, readiness, cost, and failure guide, see
-[[remote-offload]].
+[[remote-offload]]. For configuring SSH build hosts and reading their doctor
+status, see [[builders]].
 
 For a Vercel sandbox health probe, name its provider environment explicitly:
 `thegn fleet inspect <sandbox> --env <name> --probe`. Plain `fleet inspect`

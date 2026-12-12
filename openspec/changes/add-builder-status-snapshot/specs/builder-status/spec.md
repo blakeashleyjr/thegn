@@ -53,3 +53,23 @@ rejected rather than read as an empty queue.
 
 - **WHEN** the probe output contains `RUNNING=` but no `QUEUED=`
 - **THEN** the job-count parser returns an error
+
+### Requirement: Doctor reports configured builder host status
+
+`thegn doctor` SHALL report each configured `[host.*]` builder's SSH
+reachability when a probe result is available, its saved heartbeat age and
+headroom sample, and its durable image state. Missing or unprobed values SHALL
+remain unknown rather than being reported as healthy. The JSON report SHALL
+include the same rows in a `builders` array.
+
+#### Scenario: Doctor reports a provisioned builder
+
+- **WHEN** doctor has a saved host row and an SSH reachability result
+- **THEN** the row includes reachability, heartbeat age, headroom and image
+  state
+
+#### Scenario: Doctor reports a host without saved samples
+
+- **WHEN** a configured builder has no saved host row or live reachability
+  result
+- **THEN** the missing facts remain unknown and are not inferred from config

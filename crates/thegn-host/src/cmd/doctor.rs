@@ -3621,6 +3621,7 @@ fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
         "remote_sandbox": remote_sandbox_json(cfg),
         "provider_cache": provider_cache_json(cfg),
         "remote_live": super::doctor_remote::json(cfg),
+        "builders": builder_status_json(cfg, &ssh_persistence),
         "warm_pool": warm_pool_json(cfg),
         "merge_gate_quarantines": crate::integrate::gate_quarantines().iter().map(|(path, reason)| serde_json::json!({
             "path": path.display().to_string(),
@@ -4431,7 +4432,7 @@ pub fn run(
     super::doctor_share::report();
 
     outln!("");
-    hosts_report(cfg);
+    hosts_report(cfg, &ssh_persistence);
 
     outln!("");
     remote_sandbox_report_with_persistence(cfg, &ssh_persistence);
@@ -4837,8 +4838,8 @@ fn strict_result(report: &serde_json::Value) -> Result<()> {
 /// Hosts-as-resources: every [host.*] (config + DB-added), its reach, recorded
 /// provisioning state, probe age, and the local-side delivery abilities the
 /// registry-less transfer depends on. Detection only.
-fn hosts_report(cfg: &Config) {
-    outln!("Hosts ([host.*] + `thegn host add`)");
+fn hosts_report(cfg: &Config, ssh_persistence: &serde_json::Value) {
+    outln!("Builder hosts ([host.*] + `thegn host add`)");
     if cfg.host.is_empty() {
         outln!("  (none — add one with `thegn host add user@box` or [host.<name>])");
         return;
@@ -4858,22 +4859,25 @@ fn hosts_report(cfg: &Config) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| thegn_core::time_policy::saturating_i64(u128::from(d.as_secs())))
         .unwrap_or(0);
-    for (name, hc) in &cfg.host {
-        let state = cfg
-            .host_binding(name)
-            .and_then(|b| db.as_ref().and_then(|db| db.host_get(&b.id).ok().flatten()))
-            .map(|row| {
-                let age = row
-                    .last_probe
-                    .map(|t| format!("probed {}s ago", now.saturating_sub(t)))
-                    .unwrap_or_else(|| "never probed".into());
-                format!(
-                    "{} · {age}",
-                    row.state.durable_tag().unwrap_or("provisioning")
-                )
-            })
-            .unwrap_or_else(|| "unprovisioned".into());
-        outln!("  {name:<16} {:<6} {state}", hc.reach.as_str());
+    for row in builder_status_rows(cfg, db.as_ref(), ssh_persistence, now) {
+        let reachable = match row["reachable"].as_bool() {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "unknown",
+        };
+        outln!(
+            "  {} · reachable {} · heartbeat {} · headroom {} · image {} ({}) · {}",
+            row["name"].as_str().unwrap_or("unknown"),
+            reachable,
+            row["heartbeat"].as_str().unwrap_or("unknown"),
+            row["headroom"].as_str().unwrap_or("unavailable"),
+            row["image"].as_str().unwrap_or("unknown"),
+            row["image_state"].as_str().unwrap_or("unknown"),
+            row["probe_age_secs"]
+                .as_i64()
+                .map(|age| format!("probed {age}s ago"))
+                .unwrap_or_else(|| "never probed".into()),
+        );
     }
     // Local delivery abilities: what the default registry-less transfer can use.
     // `util::have` retains the existing core probe semantics: unlike shell
@@ -4887,6 +4891,74 @@ fn hosts_report(cfg: &Config) {
         yn(has("skopeo")),
         yn(has("rsync")),
     );
+}
+
+fn builder_status_json(cfg: &Config, ssh_persistence: &serde_json::Value) -> serde_json::Value {
+    let db = match doctor_db() {
+        DoctorDb::Ready(db) => Some(db),
+        _ => None,
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| thegn_core::time_policy::saturating_i64(u128::from(d.as_secs())))
+        .unwrap_or(0);
+    serde_json::Value::Array(builder_status_rows(cfg, db.as_ref(), ssh_persistence, now))
+}
+
+fn builder_status_rows(
+    cfg: &Config,
+    db: Option<&Db>,
+    ssh_persistence: &serde_json::Value,
+    now: i64,
+) -> Vec<serde_json::Value> {
+    cfg.host
+        .iter()
+        .map(|(name, host)| {
+            let id = thegn_core::host::HostId::named(name);
+            let saved = db.and_then(|db| db.host_get(&id).ok().flatten());
+            let reachability = ssh_persistence
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|entry| entry["source"] == "host" && entry["name"] == name)
+                .and_then(|entry| entry["reachable"].as_bool());
+            builder_status_row(
+                name,
+                if host.image.trim().is_empty() {
+                    thegn_core::image::ImageRef::default_base().name_tag()
+                } else {
+                    host.image.clone()
+                },
+                reachability,
+                saved.as_ref(),
+                now,
+            )
+        })
+        .collect()
+}
+
+fn builder_status_row(
+    name: &str,
+    image: String,
+    reachable: Option<bool>,
+    saved: Option<&thegn_core::host_db::HostRow>,
+    now: i64,
+) -> serde_json::Value {
+    let age = |at: Option<i64>| at.map(|at| now.saturating_sub(at).max(0));
+    let heartbeat_age = saved.and_then(|row| age(row.heartbeat));
+    let headroom = saved.and_then(|row| row.headroom.as_ref());
+    serde_json::json!({
+        "name": name,
+        "reachable": reachable,
+        "heartbeat_age_secs": heartbeat_age,
+        "heartbeat": heartbeat_age.map(|secs| format!("{secs}s ago")),
+        "state": saved.and_then(|row| row.state.durable_tag()),
+        "probe_age_secs": saved.and_then(|row| age(row.last_probe)),
+        "headroom": headroom.map(crate::host_ui::headroom_line),
+        "headroom_age_secs": saved.and_then(|row| age(row.last_headroom)),
+        "image": image,
+        "image_state": saved.and_then(|row| row.state.durable_tag()),
+    })
 }
 
 fn probe_word(p: RuntimeProbe) -> &'static str {
@@ -8228,6 +8300,90 @@ mod tests {
             lines.join("\n").contains("refusing to start this ssh pane"),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn builder_status_row_reports_reachability_heartbeat_headroom_and_image() {
+        let row = thegn_core::host_db::HostRow {
+            id: thegn_core::host::HostId::named("build-host-1"),
+            name: "build-host-1".into(),
+            reach_kind: "ssh".into(),
+            state: thegn_core::host_machine::HostState::ImageReady,
+            caps: None,
+            arch: None,
+            install_consent: None,
+            heartbeat: Some(90),
+            active_step: None,
+            last_probe: Some(95),
+            last_used: None,
+            updated_at: 95,
+            headroom: Some(thegn_core::host_probe::Headroom {
+                cpus: 8,
+                mem_total_kb: 16 * 1024 * 1024,
+                mem_available_kb: 8 * 1024 * 1024,
+                load1_milli: 1250,
+                load1_available: true,
+                disk_free_bytes: 10 * 1024 * 1024 * 1024,
+                containers_running: 2,
+            }),
+            last_headroom: Some(95),
+        };
+
+        let status = builder_status_row(
+            "build-host-1",
+            "thegn-sandbox:latest".into(),
+            Some(true),
+            Some(&row),
+            100,
+        );
+
+        assert_eq!(status["reachable"], true);
+        assert_eq!(status["heartbeat_age_secs"], 10);
+        assert_eq!(status["heartbeat"], "10s ago");
+        assert_eq!(status["headroom_age_secs"], 5);
+        assert_eq!(status["probe_age_secs"], 5);
+        assert!(status["headroom"].as_str().unwrap().contains("8 cpu"));
+        assert_eq!(status["image"], "thegn-sandbox:latest");
+        assert_eq!(status["image_state"], "image_ready");
+    }
+
+    #[test]
+    fn builder_status_without_probe_or_state_reports_unknowns() {
+        let status = builder_status_row(
+            "build-host-1",
+            "thegn-sandbox:latest".into(),
+            None,
+            None,
+            100,
+        );
+
+        assert!(status["reachable"].is_null());
+        assert!(status["heartbeat"].is_null());
+        assert!(status["headroom"].is_null());
+        assert!(status["image_state"].is_null());
+        assert!(status["probe_age_secs"].is_null());
+    }
+
+    #[test]
+    fn builder_status_rows_join_host_config_with_ssh_reachability() {
+        let cfg: Config = toml::from_str(
+            "[host.build-host-1]\nreach = \"ssh\"\n\
+             [host.build-host-1.ssh]\nhost = \"build@builder.invalid\"\n",
+        )
+        .expect("SSH builder host config parses");
+        let persistence = serde_json::json!([{
+            "source": "host",
+            "name": "build-host-1",
+            "reachable": true,
+        }]);
+
+        let rows = builder_status_rows(&cfg, None, &persistence, 100);
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], "build-host-1");
+        assert_eq!(rows[0]["reachable"], true);
+        assert!(rows[0]["heartbeat"].is_null());
+        assert_eq!(rows[0]["image_state"], serde_json::Value::Null);
     }
 
     #[test]
