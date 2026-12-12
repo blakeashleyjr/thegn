@@ -109,10 +109,13 @@ crates/thegn-host/src/cmd/env_reap.rs
 crates/thegn-host/src/cmd/env_status.rs
 crates/thegn-host/src/cmd/fleet.rs
 crates/thegn-host/src/cmd/fleet_inspect.rs
+crates/thegn-host/src/cmd/fleet_lanes.rs
+crates/thegn-host/src/cmd/fleet_remotes.rs
 crates/thegn-host/src/cmd/forward.rs
 crates/thegn-host/src/cmd/host.rs
 crates/thegn-host/src/cmd/inbox.rs
 crates/thegn-host/src/cmd/info.rs
+crates/thegn-host/src/cmd/instance.rs
 crates/thegn-host/src/cmd/integrate.rs
 crates/thegn-host/src/cmd/issue.rs
 crates/thegn-host/src/cmd/issue_tracker.rs
@@ -153,6 +156,8 @@ crates/thegn-host/src/db_maintain.rs
 crates/thegn-host/src/db_task.rs
 crates/thegn-host/src/detail/fleet.rs
 crates/thegn-host/src/detail/info.rs
+crates/thegn-host/src/detail/placement.rs
+crates/thegn-host/src/detail/usage_dash.rs
 crates/thegn-host/src/devcontainer_probe_cache.rs
 crates/thegn-host/src/devcontainer_provider.rs
 crates/thegn-host/src/diff_watch.rs
@@ -176,6 +181,7 @@ crates/thegn-host/src/handlers/calendar.rs
 crates/thegn-host/src/handlers/creating.rs
 crates/thegn-host/src/handlers/host.rs
 crates/thegn-host/src/handlers/host_heal.rs
+crates/thegn-host/src/handlers/materialize.rs
 crates/thegn-host/src/handlers/merge_queue.rs
 crates/thegn-host/src/handlers/onboarding.rs
 crates/thegn-host/src/handlers/panel_changes.rs
@@ -220,6 +226,7 @@ crates/thegn-host/src/launch_notice.rs
 crates/thegn-host/src/lead/launch.rs
 crates/thegn-host/src/lead/login.rs
 crates/thegn-host/src/lead/mcp.rs
+crates/thegn-host/src/lead/netbridge.rs
 crates/thegn-host/src/lead/setup.rs
 crates/thegn-host/src/lead/status.rs
 crates/thegn-host/src/lead/wake.rs
@@ -284,6 +291,7 @@ crates/thegn-host/src/reaper_policy.rs
 crates/thegn-host/src/remote_enqueue_auth.rs
 crates/thegn-host/src/remote_health_sampler.rs
 crates/thegn-host/src/remote_poll.rs
+crates/thegn-host/src/remote_session_reaper.rs
 crates/thegn-host/src/repo_index.rs
 crates/thegn-host/src/repo_issues.rs
 crates/thegn-host/src/review_handoff_headless.rs
@@ -303,7 +311,9 @@ crates/thegn-host/src/session.rs
 crates/thegn-host/src/share.rs
 crates/thegn-host/src/sidebar.rs
 crates/thegn-host/src/skill_seed.rs
+crates/thegn-host/src/snapshot.rs
 crates/thegn-host/src/sprites_reaper.rs
+crates/thegn-host/src/ssh_probe.rs
 crates/thegn-host/src/ssh_seed.rs
 crates/thegn-host/src/stale_daemon.rs
 crates/thegn-host/src/state_gc.rs
@@ -314,6 +324,7 @@ crates/thegn-host/src/task.rs
 crates/thegn-host/src/terminal_wizard.rs
 crates/thegn-host/src/theme_store.rs
 crates/thegn-host/src/toolchain_ui.rs
+crates/thegn-host/src/update_notice.rs
 crates/thegn-host/src/vercel_bridge.rs
 crates/thegn-host/src/vercel_reaper.rs
 crates/thegn-host/src/vps_reaper.rs

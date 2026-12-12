@@ -60,7 +60,6 @@ crates/thegn-host/src/handlers/worktree_attach.rs
 crates/thegn-host/src/handlers/worktree_launch.rs
 crates/thegn-host/src/hydrate_feed.rs
 crates/thegn-host/src/hydrate_refresh_ticker.rs
-crates/thegn-host/src/hydrate_tracker.rs
 crates/thegn-host/src/lead/launch.rs
 crates/thegn-host/src/lead/mcp.rs
 crates/thegn-host/src/lead/setup.rs

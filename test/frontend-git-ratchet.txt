@@ -16,7 +16,9 @@ crates/thegn-host/src/agent_configs.rs
 crates/thegn-host/src/agent_integrate.rs
 crates/thegn-host/src/agent_teardown.rs
 crates/thegn-host/src/attention_status.rs
+crates/thegn-host/src/automation_issue.rs
 crates/thegn-host/src/automation_pipeline.rs
+crates/thegn-host/src/automation_runtime.rs
 crates/thegn-host/src/autopilot_driver.rs
 crates/thegn-host/src/autoscale.rs
 crates/thegn-host/src/blast_radius.rs
@@ -50,6 +52,7 @@ crates/thegn-host/src/cmd/job.rs
 crates/thegn-host/src/cmd/job_shim.rs
 crates/thegn-host/src/cmd/kaneo.rs
 crates/thegn-host/src/cmd/list.rs
+crates/thegn-host/src/cmd/mcp.rs
 crates/thegn-host/src/cmd/mod.rs
 crates/thegn-host/src/cmd/pr.rs
 crates/thegn-host/src/cmd/release.rs
@@ -141,6 +144,7 @@ crates/thegn-host/src/sidebar.rs
 crates/thegn-host/src/sidebar_detail.rs
 crates/thegn-host/src/sidebar_view.rs
 crates/thegn-host/src/skill_seed.rs
+crates/thegn-host/src/snapshot.rs
 crates/thegn-host/src/sprite_bridge.rs
 crates/thegn-host/src/sprites_reaper.rs
 crates/thegn-host/src/terminal_wizard.rs
