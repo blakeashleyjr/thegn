@@ -45,6 +45,13 @@ of the ledger's own proof, because the route cannot tell what the runner did.
   authorization
 - **THEN** the ledger records the attempt as rejected with no spend committed
 
+#### Scenario: Cancellation during transfer
+
+- **WHEN** the user cancels while snapshot files are being transferred
+- **THEN** no recipe is dispatched, the ledger attempt is rejected, and
+  cleanup stays pending until accepted writes have settled and the checkout
+  has been removed
+
 ### Requirement: The Sprite checkout is the pinned source and nothing more
 
 The runner MUST materialize the snapshot into a unique per-attempt checkout

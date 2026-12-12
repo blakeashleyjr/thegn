@@ -741,11 +741,12 @@ runner and exits with the job's exit code. The runner is `--runner`, else
 `[jobs] runner`: an `[env.<name>]` whose provider is `sprites` (its `id` names
 the one bound Sprite) or `vercel` (its `team_id` and `project_id`). It snapshots
 the current worktree (tracked and non-ignored files, honouring your global
-gitignore, minus key, certificate and credential files; a symlink refuses), pins
-the snapshot's digest, and the runner verifies the files it received against
-that digest before running anything. There is no free-form command and no
-fallback to another runner. The recipe runs with a scrubbed environment and
-`THEGN_SELECTED_JOB=1`; `thegn job run` refuses to start inside such a job.
+gitignore, minus key, certificate and credential files; a symlink or non-UTF-8
+path name refuses), pins the snapshot's digest, and the runner verifies the
+files it received against that digest before running anything. There is no
+free-form command and no fallback to another runner. The recipe runs with a
+scrubbed environment and `THEGN_SELECTED_JOB=1`; `thegn job run` refuses to
+start inside such a job.
 `thegn job route [--json]` prints where this project's recipes run and why
 (the project's `[project.<slug>.jobs] runner`, the global `[jobs] runner`, or
 local when neither is set) without dispatching anything. `--json` prints one

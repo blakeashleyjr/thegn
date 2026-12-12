@@ -79,6 +79,7 @@ struct Mock {
     write_status: Arc<Mutex<Option<u16>>>,
     stale: Arc<Mutex<bool>>,
     write_delay_ms: Arc<Mutex<u64>>,
+    write_started: Arc<Mutex<usize>>,
     missing_parent: Arc<Mutex<Option<String>>>,
     absent: Arc<Mutex<bool>>,
     read_status: Arc<Mutex<Option<u16>>>,
@@ -93,6 +94,7 @@ struct State {
     write_status: Arc<Mutex<Option<u16>>>,
     stale: Arc<Mutex<bool>>,
     write_delay_ms: Arc<Mutex<u64>>,
+    write_started: Arc<Mutex<usize>>,
     missing_parent: Arc<Mutex<Option<String>>>,
     absent: Arc<Mutex<bool>>,
     read_status: Arc<Mutex<Option<u16>>>,
@@ -109,6 +111,7 @@ fn start_mock(scripts: Vec<Script>) -> Mock {
     let write_status = Arc::new(Mutex::new(None));
     let stale = Arc::new(Mutex::new(false));
     let write_delay_ms = Arc::new(Mutex::new(0));
+    let write_started = Arc::new(Mutex::new(0));
     let missing_parent = Arc::new(Mutex::new(None));
     let absent = Arc::new(Mutex::new(false));
     let read_status = Arc::new(Mutex::new(None));
@@ -120,6 +123,7 @@ fn start_mock(scripts: Vec<Script>) -> Mock {
         write_status: Arc::clone(&write_status),
         stale: Arc::clone(&stale),
         write_delay_ms: Arc::clone(&write_delay_ms),
+        write_started: Arc::clone(&write_started),
         missing_parent: Arc::clone(&missing_parent),
         absent: Arc::clone(&absent),
         read_status: Arc::clone(&read_status),
@@ -140,6 +144,7 @@ fn start_mock(scripts: Vec<Script>) -> Mock {
         write_status,
         stale,
         write_delay_ms,
+        write_started,
         missing_parent,
         absent,
         read_status,
@@ -264,6 +269,7 @@ fn serve(mut stream: TcpStream, state: State) {
         return;
     };
     if head.method == "PUT" && head.target.contains("/fs/write?") {
+        *state.write_started.lock().unwrap() += 1;
         let delay = *state.write_delay_ms.lock().unwrap();
         if delay > 0 {
             thread::sleep(Duration::from_millis(delay));
@@ -2133,8 +2139,14 @@ async fn a_cancel_during_the_transfer_stops_it_without_waiting_out_the_budget() 
     let content = content();
     let token = CancelToken::new();
     let canceller = token.clone();
+    let write_started = Arc::clone(&mock.write_started);
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        for _ in 0..100 {
+            if *write_started.lock().unwrap() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         canceller.cancel();
     });
 
@@ -2155,10 +2167,29 @@ async fn a_cancel_during_the_transfer_stops_it_without_waiting_out_the_budget() 
     };
     assert!(why.contains("cancelled before dispatch"), "{why}");
     assert!(mock.execs.lock().unwrap().is_empty());
-    assert_eq!(
-        store.read(1).unwrap().unwrap().state,
-        AttemptState::Rejected
-    );
+    let pending = store.read(1).unwrap().unwrap();
+    assert_eq!(pending.state, AttemptState::Rejected);
+    assert_eq!(pending.cleanup, Cleanup::Pending);
+    assert!(!pending.checkout_removed);
+    let fenced = runner
+        .reconcile_pending_at(thegn_core::util::now_ms())
+        .await
+        .unwrap();
+    assert!(matches!(fenced.as_slice(), [row] if row.outcome == ReconcileOutcome::StillPending));
+
+    // The fixture has accepted the PUT body, but commits it only after the
+    // client cancellation. Wait for it to settle and for the owner fence to
+    // expire before asking reconciliation to delete the checkout.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let reconciled = runner
+        .reconcile_pending_at(thegn_core::util::now_ms().saturating_add(31_000))
+        .await
+        .unwrap();
+    assert!(matches!(reconciled.as_slice(), [row] if row.outcome == ReconcileOutcome::Cleaned));
+    let cleaned = store.read(1).unwrap().unwrap();
+    assert_eq!(cleaned.cleanup, Cleanup::Done);
+    assert!(cleaned.checkout_removed);
+    assert!(!fs_has_under(&mock, &cleaned.checkout));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
