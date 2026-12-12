@@ -496,18 +496,18 @@ pub fn parse_window(s: &str) -> Option<Window> {
         None => (Vec::new(), s),
     };
     let (a, b) = range.split_once('-')?;
-    let start = parse_hhmm(a.trim())?;
-    let end = parse_hhmm(b.trim())?;
+    let start = parse_hhmm(a.trim(), false)?;
+    let end = parse_hhmm(b.trim(), true)?;
     Some(Window { days, start, end })
 }
 
-fn parse_hhmm(s: &str) -> Option<u32> {
+fn parse_hhmm(s: &str, allow_end_of_day: bool) -> Option<u32> {
     let (h, m) = s.split_once(':')?;
     let h: u32 = h.trim().parse().ok()?;
     let m: u32 = m.trim().parse().ok()?;
     // `24:00` is the end-of-day sentinel; any later time (`24:30`) is invalid
     // rather than silently clamped to midnight.
-    if h > 24 || m > 59 || (h == 24 && m > 0) {
+    if h > 24 || m > 59 || (h == 24 && (m > 0 || !allow_end_of_day)) {
         return None;
     }
     Some(h * 60 + m)
@@ -595,12 +595,23 @@ mod tests {
 
     #[test]
     fn glob_many_stars_does_not_backtrack_exponentially() {
-        // The old recursive matcher retried every `*` split: this pattern
-        // against a near-miss text took ~C(40,20) steps and hung routing.
+        // Bound the old recursive matcher: it retried every `*` split and
+        // could take an impractical time on this near-miss input.
         let pattern = format!("{}b", "*a".repeat(20));
         let text = "a".repeat(40);
-        assert!(!glob_match(&pattern, &text));
-        assert!(glob_match(&pattern, &format!("{text}b")));
+        let positive_pattern = pattern.clone();
+        let positive_text = format!("{text}b");
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = glob_match(&pattern, &text);
+            send.send(result).unwrap_or(());
+        });
+        assert_eq!(
+            receive.recv_timeout(std::time::Duration::from_secs(2)),
+            Ok(false),
+            "glob matcher must reject the near-miss within two seconds"
+        );
+        assert!(glob_match(&positive_pattern, &positive_text));
     }
 
     // --- base pass-through ---
@@ -1278,6 +1289,10 @@ mod tests {
         assert_eq!(parse_window("00:00-24:00").map(|w| w.end), Some(1440));
         assert!(parse_window("22:00-24:30").is_none());
         assert!(parse_window("24:15-08:00").is_none());
+        assert!(parse_window("24:00-08:00").is_none());
+        let monday = parse_window("mon 00:00-24:00").unwrap();
+        assert!(window_active(&monday, dt(2026, 12, 7, 23, 59)));
+        assert!(!window_active(&monday, dt(2026, 12, 8, 0, 0)));
     }
 
     #[test]

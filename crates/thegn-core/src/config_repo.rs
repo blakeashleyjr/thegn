@@ -325,7 +325,7 @@ pub fn validate_repo_overlay(body: &str, format: OverlayFormat) -> Vec<RepoOverl
         }
     };
 
-    crate::config_validate::validate_schema_value::<RepoConfigFile>(&value)
+    let mut diagnostics: Vec<_> = crate::config_validate::validate_schema_value::<RepoConfigFile>(&value)
         .into_iter()
         .map(|message| {
             let (path, message) = message
@@ -339,7 +339,31 @@ pub fn validate_repo_overlay(body: &str, format: OverlayFormat) -> Vec<RepoOverl
                 message,
             }
         })
-        .collect()
+        .collect();
+    if let Ok(overlay) = parse_repo_config(body, format) {
+        if let Some(dnd) = overlay.notifications.dnd {
+            diagnostics.extend(
+                crate::config_validate::invalid_dnd_window_warnings(
+                    "notifications.dnd.windows",
+                    &dnd.windows,
+                )
+                .into_iter()
+                .map(|message| {
+                    let (path, message) = message
+                        .split_once(" = ")
+                        .map_or((String::new(), message.clone()), |(path, detail)| {
+                            (path.to_string(), detail.to_string())
+                        });
+                    RepoOverlayDiagnostic {
+                        format,
+                        path,
+                        message,
+                    }
+                }),
+            );
+        }
+    }
+    diagnostics
 }
 
 /// Load the selected repo overlay, preserving the tolerant behavior used by
@@ -504,6 +528,19 @@ mod tests {
                 "{format}: {errors:?}"
             );
         }
+    }
+
+    #[test]
+    fn invalid_dnd_windows_are_reported_for_repo_overlays() {
+        let diagnostics = validate_repo_overlay(
+            "[notifications.dnd]\nenabled = true\nwindows = [\"22:00-24:30\"]\n",
+            OverlayFormat::Toml,
+        );
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.path == "notifications.dnd.windows[0]"
+                && diagnostic.message.contains("is not a window")
+                && diagnostic.message.contains("it is ignored")
+        }), "{diagnostics:?}");
     }
 
     #[test]

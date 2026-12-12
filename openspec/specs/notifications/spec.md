@@ -93,7 +93,9 @@ for notifications below `[notifications.dnd] allow_priority`, while still
 recording them in the inbox. DND MUST be active either during a configured quiet
 window (`[notifications.dnd] windows`, supporting wrap-past-midnight ranges and
 weekday tokens) or when the runtime toggle forces it on; the runtime toggle MUST
-override the schedule.
+override the schedule. Quiet-window times use `HH:MM`; `24:00` is accepted only
+as an end time and denotes the end of that weekday, while starts must be within
+`00:00` through `23:59`.
 
 #### Scenario: Quiet hours hold a normal notification
 
@@ -111,6 +113,12 @@ override the schedule.
 
 - **WHEN** the runtime DND toggle is forced off during a quiet window
 - **THEN** notifications deliver normally regardless of the schedule
+
+#### Scenario: End of day belongs to the configured weekday
+
+- **WHEN** a Monday quiet window ends at `24:00`
+- **THEN** it is active through Monday `23:59`, inactive starting Tuesday
+  `00:00`, and `24:00` is rejected as a start time
 
 ### Requirement: Routing modes and per-profile overlays
 
@@ -285,7 +293,10 @@ The push-provider seam SHALL implement `webhook`, `discord`, and `slack`
 beside `ntfy`. Generic webhook payloads SHALL use the stable versioned fields
 `v`, `kind`, `priority`, `message`, `source`, `worktree`, and `ts`. Discord and
 Slack payloads SHALL obey their text bounds and present effective priority;
-Discord payloads MUST suppress automatic mention parsing. `telegram`,
+Discord payloads MUST suppress automatic mention parsing. Push message text
+rendered for generic webhooks SHALL escape CommonMark raw HTML and entity
+syntax, and Discord text SHALL escape masked-link bracket syntax before the
+provider applies its payload bound. `telegram`,
 `gotify`, and `pushover` SHALL remain reserved until separately implemented.
 
 #### Scenario: A queue alert reaches Slack
@@ -298,6 +309,13 @@ Discord payloads MUST suppress automatic mention parsing. `telegram`,
 
 - **WHEN** routed notification text contains `@everyone`
 - **THEN** the Discord payload disables mention parsing
+
+#### Scenario: Push text cannot inject markup
+
+- **WHEN** generic webhook text contains HTML or an entity, or Discord text
+  contains `[label](url)`
+- **THEN** CommonMark HTML/entity syntax and Discord masked-link syntax remain
+  escaped in the rendered `message`, including at the Discord payload limit
 
 ### Requirement: Webhook endpoints remain secret
 

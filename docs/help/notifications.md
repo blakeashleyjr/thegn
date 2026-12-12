@@ -24,6 +24,10 @@ still-failing process from producing a new failure. An agent failure clears when
 agent run in that worktree finishes cleanly, and a test failure clears when a test runner
 (`pytest`, `nextest`, `jest`, `vitest`, `rspec`) later exits cleanly there.
 
+Do-not-disturb windows use `HH:MM-HH:MM` with optional weekday prefixes. The
+end time may be `24:00`, which ends the window at midnight after that weekday;
+the start time must be between `00:00` and `23:59`.
+
 An "agent needs input" notification clears itself when its cause is gone: the
 agent session ends, the worktree is removed, or the pipeline lane that raised it
 finishes. On startup thegn also clears the ones left behind by sessions that are
@@ -85,7 +89,9 @@ after rules and do-not-disturb have been evaluated.
 Delivery is best-effort and off-loop: queue overflow, provider rate limits, and
 bounded retry failures are dropped or dead-lettered without affecting the
 durable inbox row. Notification text can include branch names, issue titles,
-and log fragments, so route chat sinks with care. `thegn doctor` performs an
+and log fragments, so route chat sinks with care. Generic webhook text escapes
+CommonMark HTML and entity syntax, and Discord text escapes masked-link syntax
+such as `[label](url)`. `thegn doctor` performs an
 offline configuration/request-shape probe and never posts a test message.
 
 ## The notifications overlay

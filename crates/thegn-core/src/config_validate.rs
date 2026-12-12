@@ -1169,10 +1169,15 @@ fn sidebar_detail_warnings(cfg: &Config) -> Vec<String> {
 /// characters in user text are escaped.
 fn list_value_warnings(cfg: &Config) -> Vec<String> {
     let mut warnings = Vec::new();
-    for (i, value) in cfg.notifications.dnd.windows.iter().enumerate() {
-        if crate::notification_route::parse_window(value).is_none() {
-            warnings.push(format!(
-                "notifications.dnd.windows[{i}] = {value:?} is not a window (\"HH:MM-HH:MM\" with optional weekdays); it is ignored"
+    warnings.extend(invalid_dnd_window_warnings(
+        "notifications.dnd.windows",
+        &cfg.notifications.dnd.windows,
+    ));
+    for (profile, profile_cfg) in &cfg.profiles {
+        if let Some(dnd) = &profile_cfg.notifications.dnd {
+            warnings.extend(invalid_dnd_window_warnings(
+                &format!("profiles.{profile}.notifications.dnd.windows"),
+                &dnd.windows,
             ));
         }
     }
@@ -1180,6 +1185,18 @@ fn list_value_warnings(cfg: &Config) -> Vec<String> {
         if id != "antigravity" && crate::account::provider(id).is_none() {
             warnings.push(format!(
                 "usage.providers[{i}] = {id:?} is not a known usage provider; it is ignored"
+            ));
+        }
+    }
+    warnings
+}
+
+pub(crate) fn invalid_dnd_window_warnings(path: &str, windows: &[String]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (i, value) in windows.iter().enumerate() {
+        if crate::notification_route::parse_window(value).is_none() {
+            warnings.push(format!(
+                "{path}[{i}] = {value:?} is not a window (\"HH:MM-HH:MM\" with optional weekdays); it is ignored"
             ));
         }
     }
@@ -2967,6 +2984,19 @@ template = "image:registry.example/dev:1"
                 .all(|d| d.severity != ValidationSeverity::Error),
             "{diagnostics:?}"
         );
+    }
+
+    #[test]
+    fn bad_profile_dnd_window_is_diagnosed() {
+        let diagnostics = validate_diagnostics(
+            "[profiles.work.notifications.dnd]\nenabled = true\nwindows = [\"22:00-24:30\"]\n",
+        );
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == ValidationSeverity::Warning
+                && diagnostic
+                    .message
+                    .contains("profiles.work.notifications.dnd.windows[0]")
+        }), "{diagnostics:?}");
     }
 
     #[test]

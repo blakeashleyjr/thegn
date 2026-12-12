@@ -22,7 +22,7 @@ pub const DISCORD_MESSAGE_LIMIT: usize = 2_000;
 /// by visible Unicode scalar values, including the marker.
 pub fn payload(notification: &RenderedNotification) -> serde_json::Value {
     serde_json::json!({
-        "content": truncate_chars(&notification.message, DISCORD_MESSAGE_LIMIT, "…"),
+        "content": bounded_content(&notification.message),
         // Notification text can originate from issue/forge content. Incoming
         // webhooks parse @everyone/@here and user/role mentions by default;
         // outbound alerts must never turn untrusted text into a broadcast.
@@ -32,6 +32,22 @@ pub fn payload(notification: &RenderedNotification) -> serde_json::Value {
             "color": priority_color(notification.priority),
         }]
     })
+}
+
+fn bounded_content(message: &str) -> String {
+    let truncated = truncate_chars(message, DISCORD_MESSAGE_LIMIT, "…");
+    if message.chars().count() <= DISCORD_MESSAGE_LIMIT {
+        return truncated;
+    }
+    let mut prefix = truncated
+        .strip_suffix('…')
+        .unwrap_or(&truncated)
+        .to_string();
+    let trailing_backslashes = prefix.chars().rev().take_while(|&c| c == '\\').count();
+    if trailing_backslashes % 2 == 1 {
+        prefix.pop();
+    }
+    format!("{prefix}…")
 }
 
 pub fn priority_color(priority: Priority) -> u32 {
@@ -169,6 +185,27 @@ mod tests {
         assert!(content.ends_with('…'));
         assert_eq!(value["allowed_mentions"]["parse"], serde_json::json!([]));
         assert_eq!(priority_color(Priority::Alert), 0xED4245);
+    }
+
+    #[test]
+    fn payload_truncation_keeps_discord_escape_pairs_intact() {
+        use thegn_core::notification_render::render;
+
+        let body = format!("{}[example]", "a".repeat(1_991));
+        let rendered = render(
+            NotificationKind::InboxItem,
+            Priority::Notice,
+            &body,
+            "source",
+            "worktree",
+            7,
+            MarkdownFlavor::Discord,
+        );
+        let value = payload(&rendered);
+        let content = value["content"].as_str().unwrap();
+        assert_eq!(content, format!("Inbox: {}…", "a".repeat(1_991)));
+        assert!(content.chars().count() <= DISCORD_MESSAGE_LIMIT);
+        assert!(!content.ends_with("\\…"));
     }
 
     #[test]
