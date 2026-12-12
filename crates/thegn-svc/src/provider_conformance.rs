@@ -44,6 +44,15 @@ pub type CreateRefusal = Switch;
 /// Arms a create failure after the fake has materialized the resource.
 pub type PartialCreate = Switch;
 
+/// Proves that an armed create fault was observed by the fake.
+pub type FaultProbe = Box<dyn Fn() -> bool + Send + Sync>;
+
+/// Arms a missing-delete response and reports whether the fake served it.
+pub type MissingDelete = Box<dyn Fn(bool) -> bool + Send + Sync>;
+
+/// Arms a two-page list and returns its expected IDs, plus the number of pages fetched.
+pub type PaginatedList = Box<dyn Fn(bool) -> (Vec<String>, usize) + Send + Sync>;
+
 /// Makes the fake refuse the next `n` one-shot runs as "the session stopped"
 /// (refused in the response head: nothing started); `0` disarms.
 pub type RunRefusal = Box<dyn Fn(u32) + Send + Sync>;
@@ -99,12 +108,18 @@ pub struct Fixture {
     pub egress_allows_all: Option<EgressProbe>,
     /// Arms a definite create refusal; `None` skips the case.
     pub create_refusal: Option<CreateRefusal>,
+    /// True only after the fake returned its injected create refusal.
+    pub create_refusal_fired: Option<FaultProbe>,
     /// Arms a partial create; `None` skips the case.
     pub partial_create: Option<PartialCreate>,
+    /// True only after the fake materialized a resource and returned its injected error.
+    pub partial_create_fired: Option<FaultProbe>,
+    /// Whether the fake still has the resource after an injected partial create.
+    pub partial_create_materialized: Option<FaultProbe>,
+    /// Backs an explicit missing-delete response for the configured provider path.
+    pub missing_delete: Option<MissingDelete>,
     /// Arms a paginated fake listing; `None` skips the case.
-    pub paginated_list: Option<Switch>,
-    /// IDs expected across all pages in the paginated listing.
-    pub page_ids: Vec<String>,
+    pub paginated_list: Option<PaginatedList>,
     /// Arms an HTTP 401 from lifecycle calls; `None` skips the typed-error case.
     pub expired_auth: Option<Switch>,
 }
@@ -135,9 +150,14 @@ fn ensure(cond: bool, why: impl FnOnce() -> String) -> Result<(), String> {
     if cond { Ok(()) } else { Err(why()) }
 }
 
-fn inventory_rows(inventory: InventoryReport) -> Vec<crate::provider::SandboxInfo> {
+fn complete_inventory_rows(
+    inventory: InventoryReport,
+) -> Result<Vec<crate::provider::SandboxInfo>, String> {
     match inventory {
-        InventoryReport::Complete(rows) | InventoryReport::Partial { rows, .. } => rows,
+        InventoryReport::Complete(rows) => Ok(rows),
+        InventoryReport::Partial { reason, .. } => {
+            Err(format!("inventory is partial; absence is not established: {reason}"))
+        }
     }
 }
 
@@ -180,13 +200,18 @@ pub async fn suite(p: &Provider, fx: &Fixture) -> Report {
     case(
         &mut report,
         "conformance_delete_missing_is_ok",
-        Some(async {
+        fx.missing_delete.as_ref().map(|arm| async move {
             // Whether a DELETE goes out is the provider's business: a sandbox
             // this host recorded is deleted 404-tolerantly, an unrecorded one
             // is only probed. The contract is that teardown is idempotent.
-            p.destroy(&fx.missing)
-                .await
-                .map_err(|e| format!("destroying a missing sandbox failed: {e:#}"))
+            arm(true);
+            let first = p.destroy(&fx.missing).await;
+            let second = p.destroy(&fx.missing).await;
+            let observed = arm(false);
+            first
+                .map_err(|e| format!("destroying a missing sandbox failed: {e:#}"))?;
+            second.map_err(|e| format!("repeated missing destroy failed: {e:#}"))?;
+            ensure(observed, || "the fake did not serve its missing-delete response".into())
         }),
     )
     .await;
@@ -230,22 +255,35 @@ pub async fn suite(p: &Provider, fx: &Fixture) -> Report {
             p.destroy(&fx.created)
                 .await
                 .map_err(|e| format!("prepare refused create: {e:#}"))?;
-            arm(true);
-            let result = p.create().await;
-            arm(false);
-            ensure(result.is_err(), || "a refused create succeeded".into())?;
-            let inventory = p
-                .inventory()
-                .await
-                .map_err(|e| format!("inventory after refused create failed: {e:#}"))?;
-            let rows = inventory_rows(inventory);
-            ensure(!rows.iter().any(|row| row.id == fx.created), || {
-                format!("refused create left {} in inventory: {rows:?}", fx.created)
-            })?;
-            p.create()
-                .await
-                .map_err(|e| format!("restore fixture after refused create: {e:#}"))?;
-            Ok(())
+            let check = async {
+                arm(true);
+                let result = p.create().await;
+                arm(false);
+                ensure(fx.create_refusal_fired.as_ref().is_some_and(|probe| probe()), || {
+                    "the fake did not fire its create refusal".into()
+                })?;
+                ensure(result.is_err(), || "a refused create succeeded".into())?;
+                let inventory = p
+                    .inventory()
+                    .await
+                    .map_err(|e| format!("inventory after refused create failed: {e:#}"))?;
+                let rows = complete_inventory_rows(inventory)?;
+                ensure(!rows.iter().any(|row| row.id == fx.created), || {
+                    format!("refused create left {} in inventory: {rows:?}", fx.created)
+                })
+            }
+            .await;
+            let restore = async {
+                p.destroy(&fx.created)
+                    .await
+                    .map_err(|e| format!("clear fixture before restore: {e:#}"))?;
+                p.create()
+                    .await
+                    .map_err(|e| format!("restore fixture: {e:#}"))?;
+                Ok(())
+            }
+            .await;
+            check.and(restore)
         }),
     )
     .await;
@@ -254,25 +292,45 @@ pub async fn suite(p: &Provider, fx: &Fixture) -> Report {
         &mut report,
         "conformance_create_partial_leaves_no_inventory",
         fx.partial_create.as_ref().map(|arm| async move {
-            p.destroy(&fx.created)
+            let check = async {
+                p.destroy(&fx.created)
+                    .await
+                    .map_err(|e| format!("prepare partial create: {e:#}"))?;
+                arm(true);
+                let result = p.create().await;
+                arm(false);
+                ensure(fx.partial_create_fired.as_ref().is_some_and(|probe| probe()), || {
+                    "the fake did not fire its partial-create fault".into()
+                })?;
+                ensure(fx.partial_create_materialized.as_ref().is_some_and(|probe| probe()), || {
+                    "the fake did not materialize the resource before failing".into()
+                })?;
+                ensure(result.is_err(), || "a partial create succeeded".into())?;
+                let inventory = p
+                    .inventory()
+                    .await
+                    .map_err(|e| format!("inventory after partial create failed: {e:#}"))?;
+                let rows = complete_inventory_rows(inventory)?;
+                ensure(!rows.iter().any(|row| row.id == fx.created), || {
+                    format!("partial create left {} in inventory: {rows:?}", fx.created)
+                })
+            }
+            .await;
+            let cleanup = p
+                .destroy(&fx.created)
                 .await
-                .map_err(|e| format!("prepare partial create: {e:#}"))?;
-            arm(true);
-            let result = p.create().await;
-            arm(false);
-            ensure(result.is_err(), || "a partial create succeeded".into())?;
-            let inventory = p
-                .inventory()
-                .await
-                .map_err(|e| format!("inventory after partial create failed: {e:#}"))?;
-            let rows = inventory_rows(inventory);
-            ensure(!rows.iter().any(|row| row.id == fx.created), || {
-                format!("partial create left {} in inventory: {rows:?}", fx.created)
-            })?;
-            p.create()
-                .await
-                .map_err(|e| format!("restore fixture after partial create: {e:#}"))?;
-            Ok(())
+                .map_err(|e| format!("cleanup partial create: {e:#}"));
+            let restore = async {
+                p.destroy(&fx.created)
+                    .await
+                    .map_err(|e| format!("clear fixture before restore: {e:#}"))?;
+                p.create()
+                    .await
+                    .map_err(|e| format!("restore fixture: {e:#}"))?;
+                Ok(())
+            }
+            .await;
+            check.and(cleanup).and(restore)
         }),
     )
     .await;
@@ -281,12 +339,18 @@ pub async fn suite(p: &Provider, fx: &Fixture) -> Report {
         &mut report,
         "conformance_list_paginates_all",
         fx.paginated_list.as_ref().map(|arm| async move {
-            arm(true);
+            let (expected, pages_before) = arm(true);
             let result = p.list().await;
-            arm(false);
+            let (_, pages_after) = arm(false);
             let ids = result.map_err(|e| format!("paginated list failed: {e:#}"))?;
-            ensure(fx.page_ids.iter().all(|id| ids.contains(id)), || {
-                format!("paginated list returned {ids:?}, expected {:?}", fx.page_ids)
+            ensure(
+                !expected.is_empty() && expected.iter().all(|id| ids.contains(id)),
+                || format!("paginated list returned {ids:?}, expected {expected:?}"),
+            )?;
+            ensure(pages_after >= pages_before + 2, || {
+                format!(
+                    "paginated listing fetched {pages_after} pages; expected two distinct pages"
+                )
             })
         }),
     )
