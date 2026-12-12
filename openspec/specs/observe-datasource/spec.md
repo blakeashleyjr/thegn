@@ -29,6 +29,11 @@ Data sources are the backend abstraction behind every Observe query. Each implem
 - **WHEN** a source returns 401/403
 - **THEN** the error is classified as auth, not a generic failure
 
+#### Scenario: Whitespace around an endpoint URL is ignored
+
+- **WHEN** a configured Prometheus or Loki base URL has surrounding whitespace
+- **THEN** Observe trims that whitespace before registering the source and constructing requests
+
 ### Requirement: Built-in sources
 
 [M] Observe SHALL ship Prometheus (instant + range, step derived from panel width), Loki (LogQL range + tail), a `host` source backed by `thegn-metrics`, and a synthetic test source; [S] a generic SQL source via `sqlx`; [S] result caching keyed by (source, query, range, step) with TTL and [S] label/metric discovery for autocomplete.

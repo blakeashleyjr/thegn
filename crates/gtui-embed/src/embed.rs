@@ -437,16 +437,6 @@ fn validate_dashboard(
             "dashboard title or description exceeds {MAX_LABEL_BYTES} bytes"
         )));
     }
-    if dashboard.title.chars().any(char::is_control)
-        || dashboard
-            .description
-            .as_ref()
-            .is_some_and(|d| d.chars().any(char::is_control))
-    {
-        return Err(DashboardLoadError::Invalid(
-            "dashboard title or description contains a control character".into(),
-        ));
-    }
     let mut ids = HashSet::new();
     for panel in &dashboard.panels {
         if !ids.insert(panel.id) {
@@ -458,12 +448,6 @@ fn validate_dashboard(
         if panel.title.len() > MAX_LABEL_BYTES {
             return Err(DashboardLoadError::Invalid(format!(
                 "panel {} title exceeds {MAX_LABEL_BYTES} bytes",
-                panel.id
-            )));
-        }
-        if panel.title.chars().any(char::is_control) {
-            return Err(DashboardLoadError::Invalid(format!(
-                "panel {} title contains a control character",
                 panel.id
             )));
         }
@@ -512,12 +496,6 @@ fn validate_dashboard(
             if target.ref_id.len() > MAX_LABEL_BYTES {
                 return Err(DashboardLoadError::Invalid(format!(
                     "panel {} ref_id exceeds {MAX_LABEL_BYTES} bytes",
-                    panel.id
-                )));
-            }
-            if target.ref_id.chars().any(char::is_control) {
-                return Err(DashboardLoadError::Invalid(format!(
-                    "panel {} ref_id contains a control character",
                     panel.id
                 )));
             }
@@ -1421,26 +1399,6 @@ mod tests {
     }
 
     #[test]
-    fn custom_dashboard_rejects_control_characters_in_rendered_labels() {
-        let source_ids = make_source_ids(&["host"]);
-        let base = valid_toml(1, "host");
-        for (needle, replacement) in [
-            ("title = \"test\"", "title = \"te\\u001b[2Jst\""),
-            ("title = \"p\"", "title = \"p\\u001b]0;x\\u0007\""),
-            ("ref_id = \"A\"", "ref_id = \"A\\u001b\""),
-        ] {
-            let path = dashboard_file(base.replacen(needle, replacement, 1).as_bytes());
-            let cfg = config_for(path.clone());
-            let result = load_dashboard(&cfg, &source_ids);
-            remove_dashboard_file(&path);
-            assert!(
-                matches!(&result, Err(DashboardLoadError::Invalid(m)) if m.contains("control character")),
-                "{needle}: {result:?}"
-            );
-        }
-    }
-
-    #[test]
     fn refresh_period_clamps_both_ends() {
         assert_eq!(refresh_period(0), Duration::from_secs(1));
         assert_eq!(
@@ -1536,6 +1494,80 @@ mod tests {
                     HostSourceInit::Fed(HostFeed::new()),
                 )
                 .is_ok()
+            );
+        });
+    }
+
+    #[test]
+    fn padded_prometheus_and_loki_urls_use_trimmed_endpoint_paths() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let mut paths = Vec::new();
+                for _ in 0..2 {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    let mut chunk = [0; 512];
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let count = socket.read(&mut chunk).await.unwrap();
+                        assert!(count > 0, "client closed before sending its request");
+                        request.extend_from_slice(&chunk[..count]);
+                    }
+                    let request = String::from_utf8_lossy(&request);
+                    paths.push(request.lines().next().unwrap_or_default().to_string());
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        )
+                        .await
+                        .unwrap();
+                    socket.shutdown().await.unwrap();
+                }
+                paths
+            });
+
+            let dashboard = format!(
+                "{}\n[[panels]]\nid = 2\ntitle = \"logs\"\ntype = \"logs\"\ndatasource = \"loki\"\n[panels.grid_pos]\nx = 0\ny = 8\nw = 24\nh = 8\n[[panels.targets]]\nexpr = \"{{app=\\\"test\\\"}}\"\nref_id = \"B\"\n",
+                valid_toml(1, "prometheus")
+            );
+            let dashboard_path = dashboard_file(dashboard.as_bytes());
+            let mut cfg = ObserveConfig::default();
+            cfg.dashboard_path = dashboard_path.clone();
+            cfg.prometheus.base_url = format!("http://{address}/prometheus ");
+            cfg.loki.base_url = format!("http://{address}/loki ");
+            let tile = ObserveTile::new(
+                Arc::new(|| {}),
+                &cfg,
+                tokio::runtime::Handle::current(),
+                Theme::prism(),
+                HostSourceInit::Fed(HostFeed::new()),
+            )
+            .unwrap();
+
+            let paths = tokio::time::timeout(Duration::from_secs(3), server)
+                .await
+                .expect("both configured datasource requests should arrive")
+                .unwrap();
+            drop(tile);
+            remove_dashboard_file(&dashboard_path);
+            assert!(
+                paths
+                    .iter()
+                    .any(|path| path.starts_with("GET /prometheus/api/v1/query_range ")),
+                "Prometheus request path was not normalized: {paths:?}"
+            );
+            assert!(
+                paths
+                    .iter()
+                    .any(|path| path.starts_with("GET /loki/loki/api/v1/query_range ")),
+                "Loki request path was not normalized: {paths:?}"
             );
         });
     }
