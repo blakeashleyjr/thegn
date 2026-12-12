@@ -619,14 +619,17 @@ impl IntoResponse for ControlError {
         {
             return rate_limited_response(&message);
         }
-        if matches!(&self, ControlError::Internal(_))
-            && message.to_ascii_lowercase().contains("nothing to commit")
-        {
-            return error_json(
-                StatusCode::PRECONDITION_FAILED,
-                ControlErrorCode::FailedPrecondition,
-                &format!("failed precondition: {message}"),
-            );
+        // `Internal`'s Display is sanitized (it hides the chain), so read the
+        // inner error: a clean tree is the caller's precondition, not a fault.
+        if let ControlError::Internal(inner) = &self {
+            let detail = format!("{inner:#}");
+            if detail.to_ascii_lowercase().contains("nothing to commit") {
+                return error_json(
+                    StatusCode::PRECONDITION_FAILED,
+                    ControlErrorCode::FailedPrecondition,
+                    &format!("failed precondition: {detail}"),
+                );
+            }
         }
         error_json(status, self.code(), &message)
     }

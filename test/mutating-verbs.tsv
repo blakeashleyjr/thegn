@@ -9,6 +9,7 @@
 verb	audited	pokes	precondition	idempotent	confirm	long_running
 ActionsInvoke	yes	none:the target verb pokes its own topics	none:per target; most targets have none	by-key	n/a	no
 AgentDispatch	yes	none:MCP-only, no HTTP route; the roster write happens in the MCP process	none:issue and agent resolve at call time; a retry dispatches again	naturally	no	yes
+AgentRun	yes	none:MCP-only, no HTTP route; the roster write happens in the MCP process	none:the worktree and agent resolve at call time; a retry launches again	naturally	no	yes
 ApprovalsList	no	none:read over POST, no state change	none:read over POST	naturally	no	no
 ApprovalsRedeem	yes	none:answers an approval row; the notifications view is not poked by this verb	none:single-use push nonce; a replay is refused as used	naturally	no	no
 ApprovalsRequest	yes	none:files an unread attention notification row; the notifications view is not poked by this verb yet	none:a retry files a second request row (R8 P1: needs a key)	naturally	no	no
@@ -49,6 +50,7 @@ IssuesUpdate	yes	none:issues are not a view topic	none:the same patch twice is t
 KillSession	yes	sessions	none:session id; a retry answers not_found	naturally	no	no
 LaunchOpen	yes	sessions	none:catalog id; a retry launches a second agent (R8 P1: needs a key)	by-key	no	yes
 LaunchPreset	yes	sessions	none:preset name; CLI-local, a retry launches again	by-key	no	yes
+LayoutWrite	yes	none:the layout snapshot is returned to the writer and fanned out on the session layout stream, not a view topic	the caller must own the session layout and send the next sequence for this daemon epoch; a stale sequence is refused	by-precondition	no	no
 ListPairings	yes	none:read-only under admin scope	none:read	naturally	no	no
 McpProxyProfileEnv	no	none:read over POST, no state change	none:read over POST; answered only for the Lead's own profile or an admin caller	naturally	no	no
 McpProxyReload	yes	none:no view carries the proxy hub	none:reconcile again is harmless	naturally	no	no
@@ -102,3 +104,4 @@ WorktreeRemove	yes	worktrees;sidebar	none:registry row; a retry answers not_foun
 WorktreeRename	yes	worktrees;sidebar	old path must exist (a retry answers not_found)	by-precondition	no	no
 WorktreeSandboxProfileSet	yes	none:no view carries sandbox profiles	none:the same profile twice is the same state	naturally	no	no
 WsTicket	no	none:mints a single-use ticket, no view	none:a retry mints another harmless ticket	by-key	no	no
+ZoneAssign	yes	none:zone membership is read on demand by zones.list; no view topic caches it	the repo must be a git repository and the zone must exist; a change that may widen policy needs confirm_widen	naturally	yes	no

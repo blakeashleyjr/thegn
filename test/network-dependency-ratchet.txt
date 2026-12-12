@@ -1,6 +1,8 @@
 # Reviewed package-name baseline for Cargo.lock. Update only after reviewing new dependency names.
 # 2026-12-09 DEPS-LATEST refresh: newly resolved names from the approved latest
 # releases (tonic-prost split, psm/stacker unwind support, and transitive crates).
+# 2026-12-12 THE-3199 GUI reference merge: the first-party portable crates
+# thegn-proto, thegn-ui-core, thegn-term and thegn-client from the native-client branch.
 addr2line
 adler2
 aead
@@ -673,6 +675,7 @@ termios
 termwiz
 tg-kit
 thegn-cas
+thegn-client
 thegn-core
 thegn-guest-proto
 thegn-host
@@ -684,9 +687,12 @@ thegn-metrics
 thegn-plugin-sdk
 thegn-plugin-ui
 thegn-proc
+thegn-proto
 thegn-proxy
 thegn-sandbox-proto
 thegn-svc
+thegn-term
+thegn-ui-core
 thegn-voice
 thiserror
 thiserror-impl

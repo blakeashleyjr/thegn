@@ -367,7 +367,7 @@ impl DaemonService {
     }
 
     fn layout_admin(ctx: &thegn_svc::control::auth::AuthCtx) -> bool {
-        ctx.pairing_id == "local"
+        ctx.is_local_owner()
             && ctx.label == "local unix-socket peer"
             && ctx.scopes.allows(thegn_core::control::Scope::Admin)
     }

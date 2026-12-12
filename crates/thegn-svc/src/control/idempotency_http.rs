@@ -75,13 +75,33 @@ pub(super) fn request_fingerprint(
 ) -> thegn_core::idempotency::Fingerprint {
     let canonical = serde_json::from_slice::<Value>(body)
         .ok()
-        .and_then(|value| serde_json::to_vec(&value).ok())
+        .and_then(|value| serde_json::to_vec(&sorted_keys(value)).ok())
         .unwrap_or_else(|| body.to_vec());
     fingerprint(
         capability,
         &canonical,
         &[route.method, route.path, path, query],
     )
+}
+
+/// Rebuild every object with its keys in byte order. The workspace enables
+/// serde_json's `preserve_order`, so a parsed `Value` keeps the sender's key
+/// order; the fingerprint must not depend on it.
+fn sorted_keys(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(String, Value)> = map.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k, sorted_keys(v)))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(sorted_keys).collect()),
+        other => other,
+    }
 }
 
 pub(super) async fn middleware(
