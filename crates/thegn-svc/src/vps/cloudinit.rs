@@ -20,7 +20,10 @@ pub fn user_data(pubkey: &str, install_prereqs: bool) -> String {
     doc.push_str("ssh_pwauth: false\n");
     doc.push_str("disable_root: false\n");
     doc.push_str("ssh_authorized_keys:\n");
-    writeln!(doc, "  - {}", pubkey.trim()).expect("writing to String cannot fail");
+    // Double-quoted: an OpenSSH comment is free text, and a plain YAML scalar
+    // would turn `user: laptop` into a mapping or cut ` #tag` off as a comment,
+    // making cloud-init reject the whole document (no prereqs, no pwauth off).
+    writeln!(doc, "  - {}", yaml_quoted(pubkey.trim())).expect("writing to String cannot fail");
     if install_prereqs {
         doc.push_str("runcmd:\n");
         // Nix-installer prerequisites; `|| true` — a transient apt failure must
@@ -38,6 +41,24 @@ pub fn user_data(pubkey: &str, install_prereqs: bool) -> String {
     doc
 }
 
+/// A YAML double-quoted scalar: escapes backslash, `"` and control characters.
+fn yaml_quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            ch if ch.is_control() => {
+                write!(out, "\\u{:04x}", u32::from(ch)).expect("writing to String cannot fail");
+            }
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -47,7 +68,7 @@ mod tests {
         let d = user_data("ssh-ed25519 AAAA thegn", true);
         assert!(d.starts_with("#cloud-config\n"));
         assert!(d.contains("ssh_pwauth: false"), "password auth must be off");
-        assert!(d.contains("  - ssh-ed25519 AAAA thegn\n"));
+        assert!(d.contains("  - \"ssh-ed25519 AAAA thegn\"\n"));
         assert!(d.contains("xz-utils"), "nix installer prereqs");
         assert!(d.contains("get.docker.com"), "docker for backend=docker");
     }
@@ -61,5 +82,17 @@ mod tests {
             "baked image installs nothing at boot"
         );
         assert!(!d.contains("docker"));
+    }
+
+    #[test]
+    fn key_comment_with_yaml_syntax_stays_one_quoted_scalar() {
+        // A comment with `: ` would parse as a mapping and ` #` as a YAML
+        // comment if the key were emitted as a plain scalar.
+        let d = user_data("ssh-ed25519 AAAA Jane \"J\" Doe: laptop #2 C:\\keys", false);
+        assert!(
+            d.contains("  - \"ssh-ed25519 AAAA Jane \\\"J\\\" Doe: laptop #2 C:\\\\keys\"\n"),
+            "{d}"
+        );
+        assert_eq!(yaml_quoted("a\u{7f}b"), "\"a\\u007fb\"");
     }
 }
