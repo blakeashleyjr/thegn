@@ -570,11 +570,7 @@ async fn notify_target(
     target_profile: &str,
     worktree: &str,
 ) -> NotificationAudit {
-    let scope = target_db_path
-        .parent()
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let Some(addr) = thegn_svc::control::client::discover(target_db, &scope, now_ms()) else {
+    let Some(addr) = discover_target_daemon(target_db_path, target_db, now_ms()) else {
         return NotificationAudit {
             status: "unavailable".to_string(),
             warning: Some("target daemon is not registered".to_string()),
@@ -589,6 +585,31 @@ async fn notify_target(
         automation_origin: None,
     };
     notify_with_control(client.as_ref(), note).await
+}
+
+/// Registry scopes a target-profile daemon may be registered under: the
+/// current `v1-<digest>` identity of its state dir first, then the legacy raw
+/// path spelling a pre-upgrade daemon used (UTF-8 paths only), matching
+/// `crate::daemon::scope_aliases` for the active profile.
+fn target_daemon_scopes(target_db_path: &Path) -> Vec<String> {
+    let Some(state_dir) = target_db_path.parent() else {
+        return Vec::new();
+    };
+    let mut scopes = vec![thegn_core::config_daemon::state_scope_identity(state_dir)];
+    if let Some(legacy) = state_dir.to_str() {
+        scopes.push(legacy.to_owned());
+    }
+    scopes
+}
+
+fn discover_target_daemon(
+    target_db_path: &Path,
+    target_db: &dyn ControlStore,
+    now_ms: i64,
+) -> Option<thegn_svc::control::client::ControlAddr> {
+    target_daemon_scopes(target_db_path)
+        .iter()
+        .find_map(|scope| thegn_svc::control::client::discover(target_db, scope, now_ms))
 }
 
 async fn notify_with_control(
@@ -1113,6 +1134,58 @@ mod tests {
         let notification = futures::executor::block_on(notify_with_control(&control, note));
         assert_eq!(notification.status, "unavailable");
         assert!(notification.warning.unwrap().contains("unavailable"));
+    }
+
+    fn target_daemon_row(scope: String, endpoint: &Path) -> DaemonRow {
+        DaemonRow {
+            daemon_id: "target".into(),
+            pid: 1,
+            scope,
+            endpoint: endpoint.to_string_lossy().into_owned(),
+            tcp_addr: None,
+            control_origin: None,
+            hostname: "build-host-1".into(),
+            version: "test".into(),
+            started_at: 1_000,
+            heartbeat_at: 2_000,
+        }
+    }
+
+    #[test]
+    fn target_notification_discovers_a_daemon_under_its_current_scope_identity() {
+        // A current daemon registers under `v1-<digest>` of its state dir, not
+        // the raw path; discovery under only the raw path never found it, so
+        // every move reported "target daemon is not registered".
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state/thegn");
+        let db_path = state_dir.join("thegn.db");
+        let endpoint = dir.path().join("target.sock");
+        let db = Db::open_memory().unwrap();
+        db.put_daemon(&target_daemon_row(
+            thegn_core::config_daemon::state_scope_identity(&state_dir),
+            &endpoint,
+        ))
+        .unwrap();
+
+        assert!(discover_target_daemon(&db_path, &db, 2_001).is_some());
+    }
+
+    #[test]
+    fn target_notification_still_discovers_a_legacy_scope_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state/thegn");
+        let db_path = state_dir.join("thegn.db");
+        let endpoint = dir.path().join("target.sock");
+        let db = Db::open_memory().unwrap();
+        db.put_daemon(&target_daemon_row(
+            state_dir.to_str().unwrap().to_owned(),
+            &endpoint,
+        ))
+        .unwrap();
+
+        assert!(discover_target_daemon(&db_path, &db, 2_001).is_some());
+        let other = dir.path().join("other/state/thegn/thegn.db");
+        assert!(discover_target_daemon(&other, &db, 2_001).is_none());
     }
 
     #[test]

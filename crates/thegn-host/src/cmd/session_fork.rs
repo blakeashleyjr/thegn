@@ -3,7 +3,7 @@
 //! The daemon remains the only spawn owner. This module handles the optional
 //! worktree-create step and formats the resulting control response.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::path::{Component, Path, PathBuf};
 
 use thegn_core::outln;
@@ -29,21 +29,27 @@ pub(crate) async fn run(
 
     if fork_worktree {
         if harness.is_some() {
-            bail!("--fork-worktree applies only to a live daemon session");
+            return Err(crate::public_refusal(
+                "--fork-worktree applies only to a live daemon session",
+            ));
         }
         let sessions = client.sessions().await?;
         let source = sessions
             .iter()
             .find(|info| info.id == session)
-            .context("source session not found")?;
+            .ok_or_else(|| crate::public_refusal("source session not found"))?;
         if source.exited_at_ms.is_some() {
-            bail!("source session has exited; use sessions.open for a cold start");
+            return Err(crate::public_refusal(
+                "source session has exited; use session open for a cold start",
+            ));
         }
         let source_wt = source
             .worktree
             .as_deref()
             .filter(|path| !path.is_empty())
-            .context("source session has no worktree for --fork-worktree")?;
+            .ok_or_else(|| {
+                crate::public_refusal("source session has no worktree for --fork-worktree")
+            })?;
         let branch = format!("fork/{session}");
         let created = client
             .worktree_create(&WorktreeCreateReq {
@@ -78,12 +84,7 @@ pub(crate) async fn run(
         .await
     {
         Ok(info) => info,
-        Err(error) => {
-            if let Some(path) = created_worktree {
-                bail!("{error}; fork worktree survives at {path}");
-            }
-            return Err(error);
-        }
+        Err(error) => return Err(fork_failure(error, created_worktree)),
     };
     if json {
         // Through the chokepoint, which also makes this COMPACT like every
@@ -102,6 +103,19 @@ pub(crate) async fn run(
     Ok(())
 }
 
+/// A failed fork after `--fork-worktree` created a worktree must tell the user
+/// where that worktree is. The note is a public refusal layered as context, so
+/// `main` shows it (an ordinary error is replaced by a generic message) while
+/// the underlying cause stays in the chain for stale-daemon detection and logs.
+fn fork_failure(error: anyhow::Error, created_worktree: Option<String>) -> anyhow::Error {
+    match created_worktree {
+        Some(path) => error.context(crate::PublicRefusal(format!(
+            "session fork failed; fork worktree survives at {path}"
+        ))),
+        None => error,
+    }
+}
+
 fn remap_cwd(old_root: &Path, new_root: &Path, cwd: &Path) -> String {
     cwd.strip_prefix(old_root)
         .ok()
@@ -118,8 +132,49 @@ fn remap_cwd(old_root: &Path, new_root: &Path, cwd: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::remap_cwd;
+    use super::{fork_failure, remap_cwd};
     use std::path::Path;
+
+    #[test]
+    fn fork_failure_publishes_the_surviving_worktree_and_keeps_the_cause() {
+        let error = fork_failure(
+            anyhow::anyhow!("daemon refused the fork"),
+            Some("/wt/fork-s1".into()),
+        );
+        let refusal = error
+            .downcast_ref::<crate::PublicRefusal>()
+            .expect("surviving worktree note is a public refusal");
+        assert!(refusal.to_string().contains("/wt/fork-s1"));
+        assert!(format!("{error:#}").contains("daemon refused the fork"));
+
+        let plain = fork_failure(anyhow::anyhow!("daemon refused the fork"), None);
+        assert!(plain.downcast_ref::<crate::PublicRefusal>().is_none());
+    }
+
+    #[tokio::test]
+    async fn fork_worktree_with_harness_is_a_public_refusal() {
+        let client = thegn_svc::control::client::ControlClient::new(
+            thegn_svc::control::client::ControlAddr::Unix("/nonexistent/thegn.sock".into()),
+        );
+        let error = super::run(
+            &client,
+            "s1".into(),
+            Some("claude".into()),
+            None,
+            None,
+            None,
+            false,
+            true,
+            false,
+            false,
+        )
+        .await
+        .expect_err("--fork-worktree with --harness must be refused");
+        let refusal = error
+            .downcast_ref::<crate::PublicRefusal>()
+            .expect("refusal is shown to the user, not replaced by a generic message");
+        assert!(refusal.to_string().contains("--fork-worktree"));
+    }
 
     #[test]
     fn remaps_a_cwd_inside_the_source_worktree() {
