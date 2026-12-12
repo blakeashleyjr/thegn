@@ -31,13 +31,23 @@ in `thegn-svc` or another adapter crate; the shared contract in
    SSH, and port-forward paths must return the shared transport refusal before
    starting a process or falling back to the host.
 6. **Admission and security**: validate billing, budget, active-worker limits,
-   and provider selection before dispatch. Resolve provider credentials only
-   when calling the adapter; never log or include them in worker requests.
-   Treat worker output and summaries as untrusted data. Do not run hooks while
-   fetching a result.
+   and provider selection before dispatch. Metered dispatch requires both
+   config-owned `workers.allow_metered = true` and a budget on that spawn;
+   enforce `workers.metered_daily_usd` before dispatch. A caller, including
+   MCP or Lead, cannot enable metered work or authorize a budgetless metered
+   spawn. Resolve provider credentials only when calling the adapter; never
+   log or include them in worker requests. When forwarding transcripts,
+   summaries, or PR text to an orchestrator, wrap them in the shared untrusted
+   data envelope with `untrusted: true`. Before any worker result advances a
+   worktree branch, run the shared foreign-ref verification. Do not run hooks
+   while fetching a result.
 7. **Surface integration**: when adding a CLI, control API, or MCP operation,
    follow the [host capability recipe](capability.md). Add a catalog row and
-   represent every deliberately unimplemented surface as a documented gap.
+   represent deferred surfaces as documented gaps with an owning issue. A
+   surface intentionally excluded by policy must be removed from that
+   capability row's surface set; do not record an exclusion as a deferred gap.
+   `workers.approve` is human-only through the CLI, HTTP, and inbox, so its
+   catalog row excludes MCP.
 
 ## Tests and review
 
