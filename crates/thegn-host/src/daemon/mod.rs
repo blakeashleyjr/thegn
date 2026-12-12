@@ -2137,7 +2137,7 @@ async fn run(
     // best-effort: unlink the unix socket file, but only while it is still the
     // one this daemon bound; on Windows `sock` is only the pipe-name seed (no
     // fs entry), so there is nothing to remove.
-    bound_socket.remove_if_unchanged();
+    let _ = tokio::task::spawn_blocking(move || bound_socket.remove_if_unchanged()).await;
     result.context("daemon serve")
 }
 
@@ -2180,14 +2180,10 @@ impl BoundSocketFile {
             let Some(identity) = self.identity else {
                 return false;
             };
-            if Self::identity_of(&self.path) != Some(identity) {
-                tracing::debug!(target: "thegn::daemon", path = %self.path.display(), "control socket was replaced; leaving it for its new owner");
-                return false;
-            }
-            match std::fs::remove_file(&self.path) {
-                Ok(()) => true,
+            match thegn_svc::ipc::remove_bound_unix_socket_if_unchanged(&self.path, identity) {
+                Ok(removed) => removed,
                 Err(error) => {
-                    tracing::debug!(target: "thegn::daemon", path = %self.path.display(), %error, "could not remove control socket");
+                    tracing::debug!(target: "thegn::daemon", path = %self.path.display(), %error, "could not remove control socket under bind lock");
                     false
                 }
             }
@@ -2363,6 +2359,10 @@ async fn heartbeat_loop(db: service::SharedDb, daemon_id: String) {
 /// would outlive its grace until some unrelated session transition.
 const LEASE_RETRY_MS: i64 = 5_000;
 
+fn lease_retry_at(failed_at: i64) -> i64 {
+    failed_at.saturating_add(LEASE_RETRY_MS)
+}
+
 /// One lease-supervision pass: reap the relay leases that are due and return
 /// them with the next wake deadline. A store error is logged and turns into a
 /// bounded retry deadline instead of an empty plan.
@@ -2370,13 +2370,13 @@ fn lease_pass(
     store: &dyn ControlStore,
     daemon_id: &str,
     now: i64,
+    failure_clock: impl Fn() -> i64,
 ) -> (Vec<thegn_core::store::LeaseRow>, Option<i64>) {
-    let retry_at = now.saturating_add(LEASE_RETRY_MS);
     let leases = match store.leases(daemon_id) {
         Ok(leases) => leases,
         Err(error) => {
             tracing::warn!(target: "thegn::daemon", %error, "could not read relay leases; retrying");
-            return (Vec::new(), Some(retry_at));
+            return (Vec::new(), Some(lease_retry_at(failure_clock())));
         }
     };
     let plan = plan_leases(&leases, now);
@@ -2387,6 +2387,7 @@ fn lease_pass(
         Ok(due) => (due, plan.next_wake_at),
         Err(error) => {
             tracing::warn!(target: "thegn::daemon", %error, "could not reap expired relay leases; retrying");
+            let retry_at = lease_retry_at(failure_clock());
             let wake = plan.next_wake_at.map_or(retry_at, |at| at.min(retry_at));
             (Vec::new(), Some(wake))
         }
@@ -2406,9 +2407,19 @@ async fn lease_loop(svc: Arc<DaemonService>, mut idle_rx: mpsc::UnboundedReceive
         svc.tombs.lock().await.sweep(now_ms());
 
         // Decide: reap what's due, then sleep until the next expiry (if any).
-        let (due, next_wake_at) = {
-            let db = svc.db.lock().expect("daemon db lock");
-            lease_pass(&*db, &svc.daemon_id, now_ms())
+        let db = Arc::clone(&svc.db);
+        let daemon_id = svc.daemon_id.clone();
+        let pass = tokio::task::spawn_blocking(move || {
+            let db = db.lock().expect("daemon db lock");
+            lease_pass(&*db, &daemon_id, now_ms(), now_ms)
+        })
+        .await;
+        let (due, next_wake_at) = match pass {
+            Ok(pass) => pass,
+            Err(error) => {
+                tracing::warn!(target: "thegn::daemon", %error, "lease supervision worker failed; retrying");
+                (Vec::new(), Some(lease_retry_at(now_ms())))
+            }
         };
         for lease in due {
             // Reap the PTY: the grace period ended with no client returning.
@@ -2418,8 +2429,15 @@ async fn lease_loop(svc: Arc<DaemonService>, mut idle_rx: mpsc::UnboundedReceive
                 .await
                 .get(&lease.session_id)
                 .map(|e| e.msg_tx.clone());
-            if let Some(tx) = tx {
-                let _ = tx.send(SessionMsg::Kill).await; // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+            let Some(tx) = tx else { continue };
+            let (reply, result) = tokio::sync::oneshot::channel();
+            if tx
+                .send(SessionMsg::ReapExpiredLease { reply })
+                .await
+                .is_err()
+                || !result.await.unwrap_or(false)
+            {
+                continue;
             }
             // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
             let _ = svc.events.send(Arc::new(EventFrame::Lease {
@@ -2658,11 +2676,11 @@ mod tests {
             .execute_batch("DROP TABLE session_leases")
             .unwrap();
 
-        let (due, wake) = lease_pass(&db, "d1", 10_000);
+        let (due, wake) = lease_pass(&db, "d1", 10_000, || 15_000);
         assert!(due.is_empty());
         assert_eq!(
             wake,
-            Some(10_000 + LEASE_RETRY_MS),
+            Some(15_000 + LEASE_RETRY_MS),
             "a failed lease read must schedule a retry, not sleep without a deadline"
         );
     }
@@ -2681,9 +2699,9 @@ mod tests {
             )
             .unwrap();
 
-        let (due, wake) = lease_pass(&db, "d1", 10_000);
+        let (due, wake) = lease_pass(&db, "d1", 10_000, || 15_000);
         assert!(due.is_empty());
-        assert_eq!(wake, Some(10_000 + LEASE_RETRY_MS));
+        assert_eq!(wake, Some(15_000 + LEASE_RETRY_MS));
     }
 
     #[test]
@@ -2695,7 +2713,7 @@ mod tests {
         db.put_lease("s2", "d1", None, "relay", Some(20_000), 1_000)
             .unwrap();
 
-        let (due, wake) = lease_pass(&db, "d1", 10_000);
+        let (due, wake) = lease_pass(&db, "d1", 10_000, || 10_000);
         assert_eq!(
             due.iter()
                 .map(|l| l.session_id.as_str())
@@ -2703,7 +2721,7 @@ mod tests {
             ["s1"]
         );
         assert_eq!(wake, Some(20_000));
-        let (due, wake) = lease_pass(&db, "d1", 10_000);
+        let (due, wake) = lease_pass(&db, "d1", 10_000, || 10_000);
         assert!(due.is_empty());
         assert_eq!(wake, Some(20_000));
     }
