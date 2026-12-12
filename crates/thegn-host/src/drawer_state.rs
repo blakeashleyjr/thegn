@@ -959,7 +959,9 @@ impl DrawerRuntime {
             Ok(launch) => launch,
             Err(error) => {
                 thegn_core::msg::warn(&format!("drawer {}: {error}", request.occupant_id));
-                set_desired_key(&request.scope_key, None);
+                // Only close the slot when it still wants this occupant: a
+                // failed files prewarm must not clobber another selection.
+                clear_desired_if(&request.scope_key, &request.occupant_id);
                 if self
                     .visible
                     .as_ref()
@@ -1611,6 +1613,46 @@ mod tests {
         // A current request is processed, not dropped: its prewarm marker is
         // consumed (the stale-result test above shows a dropped one keeps it).
         assert!(!runtime.prewarming.contains(&key));
+    }
+
+    #[test]
+    fn failed_files_prewarm_keeps_a_different_desired_occupant() {
+        let p = Path::new("/tmp/drawer-prewarm-fail-other");
+        let scope_key = drawer_scope_key(DrawerScope::Worktree, p);
+        // The user selected a configured tool for this worktree; its cold
+        // launch is still in flight when an unrelated files prewarm fails.
+        flags()
+            .lock()
+            .unwrap()
+            .set_key(&scope_key, Some("tool:local".into()));
+        let request = DrawerRequest::new(
+            DrawerScope::Worktree,
+            scope_key.clone(),
+            FILES_OCCUPANT_ID,
+            p,
+        );
+        let (mut panes, mut runtime) = forget_fixture();
+        runtime
+            .prewarming
+            .insert(DrawerPoolKey::worktree(p, FILES_OCCUPANT_ID));
+        runtime.apply_result(
+            &thegn_core::config::Config::default(),
+            request,
+            Err("boom".into()),
+            p,
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+        );
+        assert_eq!(
+            desired_occupant(DrawerScope::Worktree, p),
+            Some("tool:local".into()),
+            "a failed files prewarm must not close the selected tool"
+        );
     }
 
     #[test]
