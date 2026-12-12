@@ -142,6 +142,14 @@ Chrome geometry SHALL be recomputed (`layout::compute`) only on startup, sidebar
 - **WHEN** the sidebar or panel is toggled, or the terminal is resized
 - **THEN** chrome geometry is recomputed
 
+#### Scenario: Hidden Full panel restores an eligible sidebar
+
+- **WHEN** a Full-width panel is hidden by toggle or auto-hidden after a resize
+  below its visibility threshold, while the sidebar otherwise meets its
+  visibility threshold
+- **THEN** the sidebar is shown and the panel's remembered Full width is
+  retained for when the panel is shown again
+
 ### Requirement: Tabbar background and label regions are separated
 
 The tabbar SHALL fill its full width as background while drawing labels only within the center content rectangle (`tabbar_content()`, aligned to the center pane), so labels never flash in the sidebar-owned far-left columns.

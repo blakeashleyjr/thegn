@@ -1481,7 +1481,7 @@ impl Panes {
     /// Release per-pane bookkeeping when an explicit close or process exit
     /// removes the pane from the live table.
     pub(crate) fn forget_pane_metadata(&mut self, id: u32) {
-        self.spawn_times.remove(&id);
+        self.forget_spawn_time(id);
         self.editor_files.remove(&id);
         self.dispatch_panes.remove(&id);
         self.spawn_progress.remove(&id);
@@ -2336,6 +2336,24 @@ mod tests {
         assert!(panes.pane_age(7).is_none());
         panes.note_editor_file(8, "/repo/src/other.rs".into());
         assert!(panes.editor_files.is_empty());
+    }
+
+    #[test]
+    fn forgetting_pane_before_first_output_clears_launch_timestamp() {
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
+        let mut panes = Panes::new(tx);
+        panes.insert_test_pane(7);
+        panes
+            .launch_started_at
+            .insert(7, std::time::Instant::now());
+
+        panes.table.remove(&7);
+        panes.forget_pane_metadata(7);
+
+        assert!(
+            !panes.launch_started_at.contains_key(&7),
+            "reaping a pane before its first output must clear its timing entry"
+        );
     }
 
     #[test]

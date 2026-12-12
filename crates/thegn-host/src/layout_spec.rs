@@ -450,15 +450,21 @@ mod tests {
     #[test]
     fn import_config_home_ignores_relative_values() {
         use std::ffi::OsString;
-        use std::path::PathBuf;
+        let home = std::env::current_dir()
+            .expect("current directory is absolute")
+            .join("home-u");
+        let xdg = home.join("xdg");
         let abs = |s: &str| Some(OsString::from(s));
         assert_eq!(
-            import_config_home(abs("/xdg"), abs("/home/u")),
-            Some(PathBuf::from("/xdg"))
+            import_config_home(
+                Some(xdg.clone().into_os_string()),
+                Some(home.clone().into_os_string()),
+            ),
+            Some(xdg)
         );
         assert_eq!(
-            import_config_home(abs("rel"), abs("/home/u")),
-            Some(PathBuf::from("/home/u/.config"))
+            import_config_home(abs("rel"), Some(home.clone().into_os_string())),
+            Some(home.join(".config"))
         );
         // An empty or relative HOME must not resolve against the cwd.
         assert_eq!(import_config_home(None, abs("")), None);
