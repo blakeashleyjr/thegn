@@ -139,10 +139,14 @@ impl DiffView {
             }
             self.structural = Some(structural);
         }
+        // The worktree fetch carries no review facts (`review` and
+        // `review_status` both `None`); it must not erase the review status
+        // seeded from the panel when the view opened.
         if let Some(review) = data.review {
-            self.set_review(Some(review), data.review_status.clone());
+            self.set_review(Some(review), data.review_status);
+        } else if data.review_status.is_some() {
+            self.review_status = data.review_status;
         }
-        self.review_status = data.review_status;
         let n = self.row_count();
         if self.sel >= n {
             self.sel = n.saturating_sub(1);
@@ -164,6 +168,19 @@ impl DiffView {
         }
         self.review = review;
         self.review_status = status;
+        if self.source == DiffSource::PrReview {
+            // A refreshed snapshot can drop or reorder files: never leave the
+            // cursor on a file index or row the new projection lacks.
+            if self
+                .open_file
+                .is_some_and(|i| self.active_diff().is_none_or(|d| i >= d.files.len()))
+            {
+                self.open_file = None;
+                self.sel = 0;
+                self.scroll.set(0);
+            }
+            self.sel = self.sel.min(self.row_count().saturating_sub(1));
+        }
         changed
     }
 
@@ -619,8 +636,11 @@ impl DiffView {
             let text = if m.is_empty() {
                 format!("/{} no match", search.query)
             } else {
-                let pos = m.iter().position(|&i| i >= self.sel).unwrap_or(0);
-                format!("/{} {}/{}", search.query, pos + 1, m.len())
+                // Only claim a position when the cursor is on a match.
+                match m.iter().position(|&i| i == self.sel) {
+                    Some(pos) => format!("/{} {}/{}", search.query, pos + 1, m.len()),
+                    None => format!("/{} {} matches", search.query, m.len()),
+                }
             };
             return Line::segs(vec![seg(Tok::Slot(S::Dim), text)]);
         }
@@ -1713,6 +1733,90 @@ mod tests {
         assert!(footer_text(&v).starts_with("/rs 1/2"));
         v.handle_key(&KeyCode::Char('n'), Modifiers::NONE);
         assert!(footer_text(&v).starts_with("/rs 2/2"));
+    }
+
+    #[test]
+    fn search_footer_does_not_claim_a_match_position_off_match() {
+        let mut v = loaded();
+        v.handle_key(&KeyCode::Enter, Modifiers::NONE);
+        v.handle_key(&KeyCode::Char('/'), Modifiers::NONE);
+        type_str(&mut v, "ctx");
+        v.handle_key(&KeyCode::Enter, Modifiers::NONE);
+        assert!(footer_text(&v).starts_with("/ctx 1/1"));
+        // Moving onto "+new" leaves the only match behind.
+        v.handle_key(&KeyCode::Char('j'), Modifiers::NONE);
+        assert_eq!(v.sel, 1);
+        let footer = footer_text(&v);
+        assert!(!footer.contains("1/1"), "footer claimed a match: {footer}");
+        assert!(footer.starts_with("/ctx 1 matches"));
+    }
+
+    #[test]
+    fn worktree_delivery_keeps_the_review_status_seeded_at_open() {
+        let mut v = DiffView::with_structural("t".into(), 1, false);
+        // `open_diff_view` seeds the panel's review facts before the fetch.
+        v.set_review(
+            Some(thegn_core::review::PrReviewSnapshot {
+                diff: sample(),
+                ..Default::default()
+            }),
+            Some("stale PR review snapshot".into()),
+        );
+        // `spawn_diff_view_fetch` never carries review facts.
+        v.apply_data(DiffViewData {
+            generation: 1,
+            diff: Some(sample()),
+            structural: None,
+            review: None,
+            review_status: None,
+        });
+        assert_eq!(v.review_status.as_deref(), Some("stale PR review snapshot"));
+        assert!(footer_text(&v).contains("stale PR review snapshot"));
+    }
+
+    #[test]
+    fn refreshed_review_with_fewer_files_does_not_strand_the_open_file() {
+        let mut v = DiffView::with_structural("t".into(), 1, false);
+        v.set_review(
+            Some(thegn_core::review::PrReviewSnapshot {
+                diff: sample(),
+                ..Default::default()
+            }),
+            None,
+        );
+        v.handle_key(&KeyCode::Tab, Modifiers::NONE);
+        v.handle_key(&KeyCode::Char('j'), Modifiers::NONE);
+        v.handle_key(&KeyCode::Enter, Modifiers::NONE);
+        assert_eq!(v.open_file, Some(1));
+        let mut shorter = sample();
+        shorter.files.truncate(1);
+        assert!(v.set_review(
+            Some(thegn_core::review::PrReviewSnapshot {
+                diff: shorter.clone(),
+                ..Default::default()
+            }),
+            None,
+        ));
+        assert_eq!(v.open_file, None, "file 1 no longer exists");
+        assert!(v.sel < v.row_count());
+        // A shrinking expanded file clamps the cursor onto a real row.
+        v.handle_key(&KeyCode::Enter, Modifiers::NONE);
+        v.handle_key(&KeyCode::Char('G'), Modifiers::NONE);
+        assert_eq!(v.sel, v.row_count() - 1, "cursor on the last diff line");
+        shorter.files[0].hunks[0].lines.truncate(1);
+        v.set_review(
+            Some(thegn_core::review::PrReviewSnapshot {
+                diff: shorter,
+                ..Default::default()
+            }),
+            None,
+        );
+        assert_eq!(v.open_file, Some(0));
+        assert_eq!(v.sel, v.row_count() - 1, "clamped onto the surviving line");
+        assert!(matches!(
+            v.handle_key(&KeyCode::Char('e'), Modifiers::NONE),
+            DiffViewOutcome::OpenInIde { line: Some(1), .. }
+        ));
     }
 
     #[test]
