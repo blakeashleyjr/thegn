@@ -1,7 +1,7 @@
 //! Periodic aggregate reader for the thegn.slice cgroup.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::cgroup::{DeviceFilter, HeldFiles, cgroup2_root, read_group_held};
 use crate::collect::env::{self, Env};
@@ -60,7 +60,15 @@ pub fn discover_slice(root: &Path, self_cgroup_bytes: &[u8]) -> Option<PathBuf> 
 
 fn path_from_membership(root: &Path, relative: &[u8]) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
-    Some(root.join(std::ffi::OsStr::from_bytes(relative)))
+    let relative_path = Path::new(std::ffi::OsStr::from_bytes(relative));
+    if relative_path.is_absolute()
+        || relative_path
+            .components()
+            .any(|component| component == Component::ParentDir)
+    {
+        return None;
+    }
+    Some(root.join(relative_path))
 }
 
 #[derive(Default)]
@@ -256,9 +264,28 @@ mod tests {
     fn own_membership_with_parent_dir_is_not_walked() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
-        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(root.join("user.slice/thegn.slice")).unwrap();
+        let membership = b"0::/user.slice/thegn.slice/../outside\n";
+        let slice_path = discover_slice(&root, membership).unwrap();
         let mut collector = CgroupSliceCollector::default();
-        collector.configure(root.clone(), b"0::/../outside\n", root.join("a"));
+        collector.configure(root, membership, slice_path);
+        assert!(collector.own_leaf.is_none());
+        assert!(collector.own_chain.is_empty());
+    }
+
+    #[test]
+    fn repeated_leading_slashes_cannot_escape_the_cgroup_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let membership = b"0:://user.slice/user-1000.slice/user@1000.service/thegn.slice/run.scope\n";
+        assert!(discover_slice(&root, membership).is_none());
+
+        let mut collector = CgroupSliceCollector::default();
+        collector.configure(
+            root,
+            membership,
+            temp.path().join("user.slice/user-1000.slice/user@1000.service/thegn.slice"),
+        );
         assert!(collector.own_leaf.is_none());
         assert!(collector.own_chain.is_empty());
     }
