@@ -1150,7 +1150,23 @@ fn csi_reply<'a>(s: &'a str, prefix: &str, final_byte: char) -> Option<&'a str> 
 /// ends the read on the *version* reply and leaves the DA bytes in the tty for
 /// the input reader to decode as stray keystrokes. See THE-70.
 pub fn has_primary_da(bytes: &[u8]) -> bool {
-    csi_reply(&String::from_utf8_lossy(bytes), "\u{1b}[?", 'c').is_some()
+    csi_reply(&String::from_utf8_lossy(bytes), "\u{1b}[?", 'c')
+        .is_some_and(|params| params.bytes().any(|byte| byte.is_ascii_digit()))
+}
+
+fn xtversion_reply(s: &str) -> Option<&str> {
+    let introducer = "\u{1b}P>|";
+    let start = s.find(introducer)? + introducer.len();
+    let rest = &s[start..];
+    for (end, ch) in rest.char_indices() {
+        if ch == '\u{07}' {
+            return Some(&rest[..end]);
+        }
+        if ch == '\u{1b}' && rest[end..].starts_with("\u{1b}\\") {
+            return Some(&rest[..end]);
+        }
+    }
+    None
 }
 
 /// Interpret the raw bytes of a terminal's reply to [`KEYBOARD_QUERIES`] +
@@ -1168,18 +1184,16 @@ pub fn interpret_probe(bytes: &[u8]) -> ProbeResult {
     // Primary DA reply: `ESC [ ? <digits and ';'> c` — the same strict match
     // as [`has_primary_da`], so a truncated `ESC [ ?` followed by any stray `c`
     // (a typed key, an XTVERSION name like `contour`) is not a DA reply.
-    if csi_reply(&s, "\u{1b}[?", 'c').is_some() {
+    if csi_reply(&s, "\u{1b}[?", 'c')
+        .is_some_and(|params| params.bytes().any(|byte| byte.is_ascii_digit()))
+    {
         r.responded = true;
     }
 
     // XTVERSION reply: `ESC P > | <name> ESC \` (ST) — also accept a BEL
     // terminator. Capture the name between `>|` and the terminator.
-    if let Some(i) = s.find(">|") {
-        let rest = &s[i + 2..];
-        // Whichever terminator comes FIRST ends the name: a BEL-terminated
-        // reply followed by the DA reply must not swallow the BEL.
-        let end = rest.find(['\u{1b}', '\u{07}']).unwrap_or(rest.len());
-        let name = rest[..end].trim().to_string();
+    if let Some(name) = xtversion_reply(&s) {
+        let name = crate::terminal_text::display_text(name.trim()).into_owned();
         if !name.is_empty() {
             r.responded = true;
             r.modern = contains_any(&name, MODERN_TERMS);
@@ -1854,6 +1868,17 @@ mod tests {
     }
 
     #[test]
+    fn primary_da_requires_a_numeric_device_type_in_both_matchers() {
+        let parameterless = b"\x1b[?c";
+        assert!(!has_primary_da(parameterless));
+        assert!(!interpret_probe(parameterless).responded);
+
+        let numeric = b"\x1b[?62;22c";
+        assert!(has_primary_da(numeric));
+        assert!(interpret_probe(numeric).responded);
+    }
+
+    #[test]
     fn interpret_probe_unknown_terminal_not_modern() {
         let r = interpret_probe(b"\x1bP>|someterm 0.1\x07");
         assert!(r.responded);
@@ -1868,6 +1893,27 @@ mod tests {
         let r = interpret_probe(b"\x1bP>|someterm 0.1\x07\x1b[?62;22c");
         assert_eq!(r.terminal_name.as_deref(), Some("someterm 0.1"));
         assert!(r.responded);
+    }
+
+    #[test]
+    fn interpret_probe_requires_framed_xtversion_and_sanitizes_its_name() {
+        let unintroduced = interpret_probe(b">|ghostty");
+        assert!(!unintroduced.responded);
+        assert!(!unintroduced.modern);
+        assert!(unintroduced.terminal_name.is_none());
+
+        let truncated = interpret_probe(b"\x1bP>|ghostty 1.0");
+        assert!(!truncated.responded);
+        assert!(!truncated.modern);
+        assert!(truncated.terminal_name.is_none());
+
+        let framed = interpret_probe("\x1bP>|ghostty\n\u{202e} 1.0\x1b\\".as_bytes());
+        assert!(framed.responded);
+        assert!(framed.modern);
+        assert_eq!(
+            framed.terminal_name.as_deref(),
+            Some("ghostty\u{fffd}\u{fffd} 1.0")
+        );
     }
 
     #[test]
