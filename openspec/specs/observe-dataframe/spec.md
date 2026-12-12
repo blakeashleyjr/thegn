@@ -18,8 +18,8 @@ The data frame is Observe's unified in-memory result model: query results from e
 
 #### Scenario: Extreme numeric cells stay narrow
 
-- **WHEN** a numeric cell's magnitude is at least 1e15, or non-zero and below
-  1e-6
+- **WHEN** a finite numeric cell's magnitude is at least 1e15, or non-zero and
+  below 1e-6
 - **THEN** its display string uses scientific notation (for example `1e300`)
   instead of expanding to hundreds of digits
 
