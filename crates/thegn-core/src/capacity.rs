@@ -255,7 +255,7 @@ pub fn utilization_permille(cap: &HostCapacity) -> u32 {
         if ceiling == 0 {
             return 1000;
         }
-        ((used.saturating_mul(1000)) / ceiling).min(1000) as u32
+        ((u128::from(used) * 1000 / u128::from(ceiling)).min(1000)) as u32
     };
     share(cap.reserved.cpu_milli, cpu_ceiling).max(share(cap.reserved.mem_mb, mem_ceiling))
 }
@@ -443,6 +443,10 @@ mod tests {
         assert!(!fits(&full, &req(1, 1)));
         assert!(!fits(&full, &req(u32::MAX, u64::MAX)));
         assert_eq!(utilization_permille(&full), 1000);
+
+        // Exercise memory addition overflow while CPU remains within its ceiling.
+        let mem_overflow = cap(Some((4000, 8192)), 100, 100, (0, u64::MAX, 1));
+        assert!(!fits(&mem_overflow, &req(1, 1)));
     }
 
     #[test]
@@ -454,6 +458,13 @@ mod tests {
         assert_eq!(utilization_permille(&idle), 0);
         let over = cap(Some((1000, 1024)), 100, 100, (5000, 0, 1));
         assert_eq!(utilization_permille(&over), 1000, "clamped");
+    }
+
+    #[test]
+    fn utilization_widens_large_memory_numerator() {
+        let tenant_mem = parse_mem_mb("16000000000t").expect("parses");
+        let cap = cap(Some((4000, tenant_mem)), 100, 400, (0, tenant_mem * 2, 2));
+        assert_eq!(utilization_permille(&cap), 500);
     }
 
     #[test]

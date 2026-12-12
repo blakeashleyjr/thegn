@@ -194,10 +194,15 @@ pub fn independent_effective_ceiling(
     };
     let safety = u64::from(safety_pct.clamp(1, 100));
     let oc = |pct: u32| u64::from(if pct == 0 { 100 } else { pct });
+    let scale = |base: u64, pct: u32| -> u64 {
+        // Preserve the two integer divisions while keeping intermediate products exact.
+        let scaled = u128::from(base) * u128::from(oc(pct)) / 100 * u128::from(safety) / 100;
+        u64::try_from(scaled).unwrap_or(u64::MAX)
+    };
     Some(HostSpec {
-        cpu_milli: (u64::from(base.cpu_milli) * oc(overcommit_cpu_pct) / 100 * safety / 100)
+        cpu_milli: scale(u64::from(base.cpu_milli), overcommit_cpu_pct)
             .min(u64::from(u32::MAX)) as u32,
-        mem_mb: base.mem_mb * oc(overcommit_mem_pct) / 100 * safety / 100,
+        mem_mb: scale(base.mem_mb, overcommit_mem_pct),
     })
 }
 
@@ -319,6 +324,25 @@ mod tests {
         assert_eq!(floor, spec(80, 320));
         let full = independent_effective_ceiling(None, Some(&probed), 100, 100, 500).unwrap();
         assert_eq!(full, spec(8000, 32_000));
+    }
+
+    #[test]
+    fn ceiling_widens_probe_memory_before_overcommit() {
+        let mem_total_kb = 18_000_000_000_000_000_000;
+        let probed = Headroom {
+            cpus: 1,
+            mem_total_kb,
+            mem_available_kb: mem_total_kb,
+            load1_milli: 0,
+            load1_available: false,
+            disk_free_bytes: 0,
+            containers_running: 0,
+        };
+        let base_mem_mb = mem_total_kb / 1024;
+        let expected = (u128::from(base_mem_mb) * 1600 / 100 * 85 / 100) as u64;
+        let ceiling = independent_effective_ceiling(None, Some(&probed), 100, 1600, 85)
+            .expect("probe supplies capacity");
+        assert_eq!(ceiling.mem_mb, expected);
     }
 
     #[test]
