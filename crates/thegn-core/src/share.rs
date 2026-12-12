@@ -50,15 +50,20 @@ pub enum ShareParams {
     Iroh(IrohShareConfig),
 }
 
-/// Longest DNS label (RFC 1035), the bound the share planners enforce.
-const MAX_LABEL_BYTES: usize = 63;
+/// Leave room for `-65535` when the default FRP web subdomain is generated.
+const MAX_GENERATED_LABEL_BYTES: usize = 63 - 6;
+
+/// Space reserved for the stable identity suffix on repaired labels.
+const IDENTITY_SUFFIX_BYTES: usize = 8;
 
 /// Label used when a worktree name has no ASCII alphanumerics to keep.
 const FALLBACK_LABEL: &str = "worktree";
 
 /// Sanitize a worktree path/name into a DNS/filesystem-safe label: lowercase
-/// ASCII alphanumerics and inner `-`, at most 63 bytes, never empty. A
-/// trailing path separator is ignored.
+/// ASCII alphanumerics and inner `-`, at most 57 bytes (leaving room for the
+/// generated FRP port suffix), never empty. A trailing path separator is
+/// ignored. Repaired labels carry a stable suffix from the full worktree path
+/// so fallback and truncated names remain distinct.
 pub fn label_for(worktree: &str) -> String {
     let base = crate::util::basename(worktree.trim_end_matches(['/', '\\']));
     let s: String = base
@@ -72,13 +77,22 @@ pub fn label_for(worktree: &str) -> String {
         })
         .collect();
     let s = s.trim_matches('-');
-    // Every char is ASCII here, so byte slicing is on a char boundary.
-    let s = s[..s.len().min(MAX_LABEL_BYTES)].trim_end_matches('-');
     if s.is_empty() {
-        FALLBACK_LABEL.to_string()
-    } else {
-        s.to_string()
+        return format!(
+            "{FALLBACK_LABEL}-{}",
+            crate::util::short_hash(worktree, IDENTITY_SUFFIX_BYTES)
+        );
     }
+    if s.len() <= MAX_GENERATED_LABEL_BYTES {
+        return s.to_string();
+    }
+    // Every sanitized char is ASCII, so byte slicing is on a char boundary.
+    let prefix_bytes = MAX_GENERATED_LABEL_BYTES - IDENTITY_SUFFIX_BYTES - 1;
+    let prefix = s[..prefix_bytes].trim_end_matches('-');
+    format!(
+        "{prefix}-{}",
+        crate::util::short_hash(worktree, IDENTITY_SUFFIX_BYTES)
+    )
 }
 
 /// Resolve a `[share]` config block into a [`ShareSpec`] for `local_port` on the
@@ -677,7 +691,7 @@ mod tests {
         fn is_dns_label(label: &str) -> bool {
             let bytes = label.as_bytes();
             !bytes.is_empty()
-                && bytes.len() <= 63
+                && bytes.len() <= MAX_GENERATED_LABEL_BYTES
                 && bytes[0].is_ascii_alphanumeric()
                 && bytes[bytes.len() - 1].is_ascii_alphanumeric()
                 && bytes
@@ -698,8 +712,22 @@ mod tests {
             assert!(is_dns_label(&label), "{worktree:?} -> {label:?}");
         }
         assert_eq!(label_for("/wt/app/feat/"), "feat");
-        assert_eq!(label_for("/wt/日本語"), "worktree");
+        assert!(label_for("/wt/日本語").starts_with("worktree-"));
         assert!(label_for(&long).starts_with("feature-feature"));
+    }
+
+    #[test]
+    fn repaired_worktree_labels_keep_distinct_identities() {
+        let japanese = label_for("/wt/日本語");
+        let chinese = label_for("/wt/中文");
+        assert_ne!(japanese, chinese);
+
+        let prefix = "feature-".repeat(12);
+        let first = label_for(&format!("/wt/{prefix}one"));
+        let second = label_for(&format!("/wt/{prefix}two"));
+        assert_ne!(first, second);
+        assert!(first.len() <= MAX_GENERATED_LABEL_BYTES);
+        assert!(second.len() <= MAX_GENERATED_LABEL_BYTES);
     }
 
     #[test]

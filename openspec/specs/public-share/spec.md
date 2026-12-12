@@ -102,6 +102,15 @@ The existing FRP share planner SHALL validate server address, worktree label, lo
 - **WHEN** the local port is zero, a TCP/UDP remote port is zero, or raw extra fields are supplied
 - **THEN** planning returns an explicit validation error and produces no launch plan
 
+#### Scenario: Generated worktree labels fit web subdomains and stay distinct
+
+- **WHEN** a worktree name needs fallback or truncation to form a generated
+  label for an FRP web share
+- **THEN** the label includes a stable suffix derived from the full worktree
+  identity and leaves room for the `-65535` port suffix in a DNS label
+- **AND** different fallback or truncated worktree identities produce
+  different generated labels
+
 ### Requirement: Serialize a strict typed FRP document
 
 The planner SHALL serialize server, optional token authentication and one proxy through typed TOML serialization, reparse into the same unknown-field-rejecting types and compare all protected fields before returning the plan. Generated configuration contents SHALL be redacted from plan debug output.

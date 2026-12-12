@@ -49,9 +49,10 @@ saying so.
 - **THEN** the spawn argv is `[pwsh.exe, -NoProfile, -Command, <command>]`
   (no `-lc`, no `exec` prefix)
 
-#### Scenario: A pin command on unix is unchanged
+#### Scenario: A simple external pin command on unix uses exec
 
-- **WHEN** the same pin launches on a unix host
+- **WHEN** a pin's bare `command` is a single simple external command eligible
+  for `exec` and launches on a unix host
 - **THEN** the argv is `[$SHELL, -lc, exec <command>]` exactly as before
 
 #### Scenario: A compound pin command on unix is not exec'd
@@ -60,7 +61,7 @@ saying so.
   a list or pipeline operator such as `&&`, `;` or `|`, a grouping, a leading
   `VAR=value` assignment, or starts with a shell builtin such as `cd`)
 - **THEN** the argv is `[$SHELL, -lc, <command>]` without the `exec` prefix, so
-  every part of the command runs
+  the shell preserves the command's control flow, including short-circuiting
 
 ### Requirement: Unix-substrate features stub with explicit errors on Windows
 

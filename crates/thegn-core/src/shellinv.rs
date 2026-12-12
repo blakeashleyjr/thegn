@@ -113,11 +113,78 @@ pub fn direct_argv(command: &str) -> Option<Vec<String>> {
 /// Builtins and reserved words that cannot follow `exec` (or that a direct
 /// spawn could not find on `PATH`).
 const SHELL_WORDS: &[&str] = &[
-    "exit", "cd", ".", "source", "export", "unset", "set", "eval", "exec", "command", "builtin",
-    "alias", "unalias", "trap", "return", "shift", "read", "wait", "ulimit", "umask", "type",
-    "hash", "local", "readonly", "declare", "typeset", "times", "break", "continue", "if", "then",
-    "else", "elif", "fi", "case", "esac", "for", "while", "until", "do", "done", "function",
-    "select", "time", "coproc", "in", "[[", "]]",
+    ":",
+    "exit",
+    "cd",
+    ".",
+    "source",
+    "export",
+    "unset",
+    "set",
+    "eval",
+    "exec",
+    "command",
+    "builtin",
+    "alias",
+    "unalias",
+    "trap",
+    "return",
+    "shift",
+    "read",
+    "wait",
+    "ulimit",
+    "umask",
+    "type",
+    "hash",
+    "local",
+    "readonly",
+    "declare",
+    "typeset",
+    "times",
+    "break",
+    "continue",
+    "if",
+    "then",
+    "else",
+    "elif",
+    "fi",
+    "case",
+    "esac",
+    "for",
+    "while",
+    "until",
+    "do",
+    "done",
+    "function",
+    "select",
+    "time",
+    "coproc",
+    "in",
+    "[[",
+    "]]",
+    "bg",
+    "fg",
+    "fc",
+    "getopts",
+    "jobs",
+    "kill",
+    "dirs",
+    "pushd",
+    "popd",
+    "shopt",
+    "help",
+    "enable",
+    "mapfile",
+    "readarray",
+    "caller",
+    "disown",
+    "suspend",
+    "echo",
+    "printf",
+    "pwd",
+    "test",
+    "true",
+    "false",
 ];
 
 /// Whether prefixing `cmd` with `exec` keeps its meaning. `exec` applies to a
@@ -134,6 +201,16 @@ fn exec_preserves_meaning(cmd: &str) -> bool {
     let Some(first) = cmd.split_ascii_whitespace().next() else {
         return true;
     };
+    // The first whitespace-delimited word is only a command name when it has
+    // no shell syntax attached. For example, `cd>/dev/null .` starts with a
+    // builtin followed by a redirection, not an external command named
+    // `cd>/dev/null`.
+    if !first
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
+    {
+        return false;
+    }
     let assignment = first.split_once('=').is_some_and(|(name, _)| {
         name.chars()
             .next()
@@ -209,7 +286,6 @@ mod tests {
     #[test]
     fn exec_argv_keeps_exec_for_simple_commands_with_expansions() {
         for cmd in [
-            "${EDITOR:-vi} .",
             "nvim \"my file\"",
             "yazi $HOME",
             "prog > log",
@@ -220,6 +296,12 @@ mod tests {
                 "command {cmd:?}"
             );
         }
+    }
+
+    #[test]
+    fn exec_argv_avoids_exec_for_unclassified_command_words() {
+        let cmd = "${EDITOR:-vi} .";
+        assert_eq!(exec_argv("/bin/sh", cmd), ["/bin/sh", "-lc", cmd]);
     }
 
     #[test]
@@ -235,6 +317,8 @@ mod tests {
             "RUST_LOG=debug cargo run",
             "cd sub && npm start",
             "cd sub",
+            "cd>/dev/null .",
+            ":",
             "(cd sub; make)",
             "{ make; }",
             "if true; then yazi; fi",
@@ -248,9 +332,15 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn exec_argv_runs_every_part_of_a_compound_command() {
+        let shell = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .output();
+        if shell.is_err() {
+            return;
+        }
         let out = std::process::Command::new("/bin/sh")
             .args(&exec_argv("/bin/sh", "true && echo second")[1..])
             .output()
@@ -267,6 +357,14 @@ mod tests {
         assert_eq!(
             String::from_utf8_lossy(&out.stdout).lines().last(),
             Some("ok")
+        );
+    }
+
+    #[test]
+    fn exec_argv_keeps_exec_for_classified_external_commands() {
+        assert_eq!(
+            exec_argv("/bin/sh", "yazi --cwd ."),
+            ["/bin/sh", "-lc", "exec yazi --cwd ."]
         );
     }
 
