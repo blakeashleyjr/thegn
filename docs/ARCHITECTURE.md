@@ -120,11 +120,11 @@ the main-checkout heal (`startup_heal::spawn`, over the launch dir, each
 session worktree group and the canonical checkout) and the merge-sweep's repo
 root resolve — run off the loop: the heal on its own named `Background`-QoS
 thread, the sweep's resolve inside its existing `spawn_blocking` task. The
-heal's completion is
-a bounded barrier (`startup_heal::HealGate`, `BARRIER_TIMEOUT_MS`) that the
-first git-reading consumer (the initial model hydration) awaits, so a stray
-`core.worktree` can never poison a hydration pass; a healed checkout pulses
-one `RefreshKind::Model` + waker. The remaining sanctioned on-loop subprocess
+first successful composed-frame write admits the heal and startup scans. The
+initial model hydration waits off-loop on `startup_heal::HealGate` until
+healing completes, so a stray `core.worktree` cannot poison a hydration pass.
+A heal that changes repository state sends one `RefreshKind::Model` + waker so
+the UI converges on repaired state. The remaining sanctioned on-loop subprocess
 sites are interactive and post-frame (`git init` on explicit user confirm,
 documented at the site) or not the loop at all (`src/cmd/` CLI verbs, work
 already inside `spawn_blocking`/threads) — the host `clippy.toml`

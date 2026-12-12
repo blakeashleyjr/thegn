@@ -92,16 +92,17 @@ Blocking I/O — git, DB, or subprocess calls — SHALL NOT run on the event loo
 - **THEN** it is performed on a background thread and the result is delivered to
   the loop over a channel, never blocking the loop
 
-#### Scenario: Startup heal runs off-loop behind a bounded barrier
+#### Scenario: Startup discovery waits for a successful first write and heal
 
-- **WHEN** thegn launches, the startup git heal (stray `core.worktree` strip +
-  stale main-checkout resync over the launch dir, session worktree groups and
-  the canonical checkout) runs on a `Background`-QoS thread while the loop
-  proceeds to the first frame
-- **THEN** the first git-reading consumer (the initial model hydration) awaits
-  the heal's completion bounded by `startup_heal::BARRIER_TIMEOUT_MS`, and a
-  heal that changed anything delivers one `RefreshKind::Model` + TerminalWaker
-  pulse so the UI converges without ever blocking the loop
+- **WHEN** thegn launches and the first composed frame has not yet been
+  successfully written
+- **THEN** startup Git healing, registered-worktree discovery, and the merge,
+  rename, orphan-container, preview, and crash-report scans have not started
+- **WHEN** the frame writer confirms the first successful write
+- **THEN** the startup Git heal starts on a `Background`-QoS thread, and initial
+  model hydration waits off-loop for that heal before reading Git
+- **AND** a heal that changed repository state sends one `RefreshKind::Model`
+  and pulses the `TerminalWaker` so the UI refreshes repaired state
 
 #### Scenario: Fast provider failure reports health before respawn halt evaluation
 
