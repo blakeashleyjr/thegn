@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use thegn_core::config::{Config, RemoteTransport};
-use thegn_svc::vps::ssh_shim;
+use thegn_svc::vps::{registry, ssh_shim};
 
 /// Cached `(ip, user)` for a machine0 sandbox — avoids a `vm_get` per chrome
 /// git-tick. Written on every resolve; cleared on suspend/destroy (see [`clear`]).
@@ -90,6 +90,15 @@ fn note_down(name: &str, reason: &str) {
     let _ = std::fs::write(down_path(name), reason);
 }
 
+/// Record a failed provider resolve: prime the down-marker AND drop the cached
+/// endpoint. Control reads consult the cache before the marker, so a surviving
+/// cache entry would keep sending every poll to the dead VM's old address and
+/// the backoff would never apply.
+fn note_resolve_failure(name: &str, reason: &str) {
+    note_down(name, reason);
+    let _ = std::fs::remove_file(cache_path(name)); // best-effort: cleanup: the entry may already be gone; a failed removal never fails the caller
+}
+
 /// Path of the "mosh doesn't work on this VM's network" marker (sibling of the
 /// down-marker). Written when a mosh attach fails to establish, cleared on a
 /// successful mosh session or on [`clear`] (suspend/destroy).
@@ -124,7 +133,12 @@ fn clear_nomosh(name: &str) {
 /// Drop a machine0 sandbox's cached endpoint (call on suspend/destroy so a parked
 /// or gone VM's stale IP is never served to a control read). Also wipes the
 /// `nomosh` marker so a recreated VM at the same name re-probes mosh.
+/// An invalid name (e.g. `../x`) is ignored: it could never have produced a
+/// cache file, and joining it would reach outside the cache directory.
 pub fn clear(name: &str) {
+    if registry::checked_name(name).is_err() {
+        return;
+    }
     let _ = std::fs::remove_file(down_path(name)); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     let _ = std::fs::remove_file(nomosh_path(name)); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     let _ = std::fs::remove_file(cache_path(name)); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
@@ -184,7 +198,7 @@ fn resolve(cfg: &Config, name: &str, wake: bool) -> Result<(String, String, Remo
             // interactive attach is the same dead VM the next poll would hit).
             Err(e) => {
                 let msg = format!("{e:#}");
-                note_down(name, &msg);
+                note_resolve_failure(name, &msg);
                 last_err = Some(msg);
             }
         }
@@ -292,6 +306,9 @@ fn reset_terminal() {
 /// live pane instead of leaving a dead pane; a sticky `nomosh` marker then makes
 /// the next open skip mosh outright.
 pub fn run(cfg: &Config, name: &str, cmd: &[String]) -> Result<()> {
+    // Validate before the name reaches any cache/marker path or the provider:
+    // `../x` would otherwise read, write and delete files outside the cache dir.
+    let name = registry::checked_name(name).context("machine0-ssh: invalid VM name")?;
     let interactive = std::io::stdin().is_terminal();
     let (ip, user, transport) = resolve(cfg, name, interactive)?;
     let key = thegn_core::managed_ssh::read_unique_instance("machine0", name)?
@@ -447,6 +464,53 @@ mod tests {
         let argv = mosh_argv(&shim, &["/bin/sh".into(), "-lc".into(), "echo hi".into()]).unwrap();
         let dd = argv.iter().position(|a| a == "--").expect("-- present");
         assert_eq!(&argv[dd + 1..], &["/bin/sh", "-lc", "echo hi"]);
+    }
+
+    #[test]
+    fn clear_ignores_a_name_that_escapes_the_cache_dir() {
+        let state = thegn_core::testenv::IsolatedState::new();
+        std::fs::create_dir_all(cache_dir()).unwrap();
+        // cache_dir() is <thegn_dir>/machine0, so "../victim" names
+        // <thegn_dir>/victim.json — a file the bridge does not own.
+        let victim = state.thegn_dir().join("victim.json");
+        std::fs::write(&victim, b"{}").unwrap();
+        clear("../victim");
+        assert!(
+            victim.exists(),
+            "clear must not delete outside the cache dir"
+        );
+        // A valid name is still cleared.
+        write_cache("m0-dev", "203.0.113.9", "root");
+        assert!(cache_path("m0-dev").exists());
+        clear("m0-dev");
+        assert!(!cache_path("m0-dev").exists());
+    }
+
+    #[test]
+    fn run_refuses_an_invalid_name_before_touching_the_cache() {
+        let state = thegn_core::testenv::IsolatedState::new();
+        std::fs::create_dir_all(cache_dir()).unwrap();
+        let planted = state.thegn_dir().join("planted.json");
+        std::fs::write(&planted, br#"{"ip":"203.0.113.9","user":"root"}"#).unwrap();
+        let err = run(&Config::default(), "../planted", &[]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("invalid VM name"),
+            "refused up front: {err:#}"
+        );
+    }
+
+    #[test]
+    fn a_failed_resolve_makes_control_reads_back_off_instead_of_using_the_cache() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        // An earlier successful resolve cached the endpoint…
+        write_cache("m0-dev", "203.0.113.9", "root");
+        // …then an interactive attach failed to bring the VM up.
+        note_resolve_failure("m0-dev", "VM not RUNNING");
+        let err = resolve(&Config::default(), "m0-dev", false).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("backing off"),
+            "control read must honour the down-marker, not the stale cache: {err:#}"
+        );
     }
 
     #[test]

@@ -370,10 +370,9 @@ async fn drive(h: &Handles, issue: &str) {
         let open_db = Arc::clone(&h.open_db);
         let clock = Arc::clone(&h.clock);
         let want = issue.to_owned();
-        let planned = tokio::task::spawn_blocking(
-            move || planning_input(&open_db, &clock, &cfg, &want),
-        )
-        .await;
+        let planned =
+            tokio::task::spawn_blocking(move || planning_input(&open_db, &clock, &cfg, &want))
+                .await;
         let planned = match planned {
             Ok(Ok(Some(planned))) => planned,
             Ok(Ok(None)) => {
@@ -484,15 +483,7 @@ async fn act(h: &Handles, lane: &Lane, action: &SuperviseAction) -> Step {
                 Some(ctx) => ctx,
                 None => return Step::Unchanged,
             };
-            match super::stage_land::on_escalate(
-                &h.svc,
-                &h.cfg,
-                &h.open_db,
-                &ctx,
-                why,
-            )
-            .await
-            {
+            match super::stage_land::on_escalate(&h.svc, &h.cfg, &h.open_db, &ctx, why).await {
                 Ok(()) => log_action(issue, row, why.token(), "escalated"),
                 Err(error) => {
                     tracing::warn!(target: "thegn::supervise", issue, row, error = %format!("{error:#}"), "stage executor escalation failed");
@@ -718,13 +709,7 @@ fn paused_now(open_db: &DbOpener) -> bool {
     }
 }
 
-async fn validate(
-    h: &Handles,
-    lane: &Lane,
-    row: i64,
-    tasks: &[String],
-    commit_sha: &str,
-) -> Step {
+async fn validate(h: &Handles, lane: &Lane, row: i64, tasks: &[String], commit_sha: &str) -> Step {
     let issue = lane.facts.issue_id.as_str();
     let Ok(_permit) = Arc::clone(&h.permits).acquire_owned().await else {
         return Step::Stop;
@@ -1188,16 +1173,7 @@ async fn terminal(h: &Handles, lane: &Lane, action: &SuperviseAction) -> Step {
     let Some(ctx) = lane_ctx(&h.open_db, lane).await else {
         return Step::Unchanged;
     };
-    match super::stage_land::on_terminal(
-        &h.svc,
-        &h.cfg,
-        &h.open_db,
-        &h.clock,
-        &ctx,
-        action,
-    )
-    .await
-    {
+    match super::stage_land::on_terminal(&h.svc, &h.cfg, &h.open_db, &h.clock, &ctx, action).await {
         Ok(TerminalOutcome::Landed { drain_started }) => log_action(
             issue,
             row,
