@@ -416,7 +416,13 @@ fn excluded(path: &Path, policy: &CapturePolicy) -> bool {
         (pair[0] == ".config" && matches!(pair[1].as_str(), "gh" | "gcloud" | "containers"))
             || (pair[0] == ".gnupg" && pair[1] == "private-keys-v1.d")
     }) || policy.excluded.iter().any(|excluded| {
-        excluded == Path::new(".") || path == excluded || path.starts_with(excluded)
+        // `validate_policy` accepts `.` components, but `Path::starts_with`
+        // keeps a leading one, so `./secret` would never match `secret/x`.
+        let excluded = excluded
+            .components()
+            .filter(|component| !matches!(component, Component::CurDir))
+            .collect::<PathBuf>();
+        excluded.as_os_str().is_empty() || path.starts_with(&excluded)
     })
 }
 
@@ -546,9 +552,10 @@ fn executable(metadata: &fs::Metadata) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::CapturedRoot;
+    use super::{CapturePolicy, CapturedRoot};
     use crate::{Digest, Entry, ObjectStore, encode_directory};
     use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn store_into_persists_root_and_file_objects() {
@@ -577,5 +584,27 @@ mod tests {
 
         assert_eq!(store.read(&file_digest).unwrap(), file_bytes);
         assert_eq!(store.read(&root).unwrap(), root_bytes);
+    }
+
+    #[test]
+    fn exclusions_with_leading_curdir_still_match() {
+        assert!(super::excluded(
+            Path::new("secret/key.txt"),
+            &CapturePolicy {
+                excluded: vec![PathBuf::from("./secret")]
+            }
+        ));
+        assert!(super::excluded(
+            Path::new("anything"),
+            &CapturePolicy {
+                excluded: vec![PathBuf::from("./")]
+            }
+        ));
+        assert!(!super::excluded(
+            Path::new("public/a"),
+            &CapturePolicy {
+                excluded: vec![PathBuf::from("./secret")]
+            }
+        ));
     }
 }
