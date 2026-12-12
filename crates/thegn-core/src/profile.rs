@@ -444,7 +444,10 @@ pub fn reroot(cli_profile: Option<&str>) -> Result<(), RerootError> {
     // `profiles/<name>/profiles/<name>` and register a different state scope,
     // so recognise the inherited root and recover the original base instead.
     let current_dir = util::thegn_dir();
-    let inherited = inherited_base(&current_dir, &selector.name);
+    let inherited = inherited_reroot_base(&current_dir, &selector.name, env_profile.as_deref());
+    // The rerooted root this process inherited (same or another profile), so
+    // its pinned SSH command can be recognised and dropped below.
+    let inherited_root = inherited.as_ref().map(|_| current_dir.clone());
     let default_state_home = match (&inherited, std::env::var_os(DEFAULT_STATE_HOME_ENV)) {
         (Some(_), Some(prior)) if !prior.is_empty() => PathBuf::from(prior),
         _ => util::xdg_state_home(),
@@ -468,6 +471,18 @@ pub fn reroot(cli_profile: Option<&str>) -> Result<(), RerootError> {
                 // admits `THEGN_*`).
                 std::env::set_var("THEGN_PROFILE", &name);
                 std::env::set_var(DEFAULT_STATE_HOME_ENV, &default_state_home);
+            }
+            // `credential_env` only pins GIT_SSH_COMMAND when this profile has
+            // a key, so without one the inherited profile's pinned command
+            // (its key, IdentitiesOnly) would survive into this profile.
+            if ssh_key.is_none()
+                && let Some(prior) = inherited_root.as_deref()
+                && std::env::var("GIT_SSH_COMMAND")
+                    .is_ok_and(|value| is_profile_pinned_ssh_command(prior, &value))
+            {
+                unsafe {
+                    std::env::remove_var("GIT_SSH_COMMAND");
+                }
             }
             apply_credential_env(&root, ssh_key.as_deref());
             ProfilePaths { name, root }
@@ -500,6 +515,33 @@ fn inherited_base(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
         return None;
     }
     profiles.parent().map(PathBuf::from)
+}
+
+/// The un-rerooted base for [`reroot`], recognising an inherited root both for
+/// the requested profile and — for a *different* named profile — for the one
+/// advertised by the inherited `THEGN_PROFILE` marker that [`reroot`] set
+/// alongside `THEGN_DIR`. Without the second case `thegn --profile personal`
+/// run from a `work` pane nests `profiles/work/profiles/personal`, an empty
+/// world instead of the real `personal` profile.
+fn inherited_reroot_base(
+    dir: &std::path::Path,
+    requested: &str,
+    env_marker: Option<&str>,
+) -> Option<PathBuf> {
+    inherited_base(dir, requested).or_else(|| {
+        if requested == "default" {
+            return None;
+        }
+        inherited_base(dir, env_marker?)
+    })
+}
+
+/// Whether `value` is exactly the `GIT_SSH_COMMAND` [`reroot`] pins for a
+/// profile rooted at `root` (see [`credential_env`]).
+fn is_profile_pinned_ssh_command(root: &std::path::Path, value: &str) -> bool {
+    credential_env(root, Some(&root.join("ssh/id")))
+        .into_iter()
+        .any(|(var, pinned)| var == "GIT_SSH_COMMAND" && pinned.as_deref() == Some(value))
 }
 
 /// The profile-scoped credential environment for a named profile's `root`:
@@ -1263,6 +1305,67 @@ mod tests {
         assert_eq!(inherited_base(base, "work"), None);
         assert_eq!(inherited_base(&root, "other"), None);
         assert_eq!(inherited_base(&root, "default"), None);
+    }
+
+    #[test]
+    fn switching_profile_from_an_inherited_root_recovers_the_shared_base() {
+        // Regression: `thegn --profile personal` from a `work` pane (which
+        // inherits THEGN_DIR=<base>/profiles/work and THEGN_PROFILE=work)
+        // used the work root as the base, nesting a fresh empty profile at
+        // <base>/profiles/work/profiles/personal.
+        let base = std::path::Path::new("/home/x/.thegn");
+        let work = profile_root(base, "work").unwrap();
+        let recovered = inherited_reroot_base(&work, "personal", Some("work"));
+        assert_eq!(recovered.as_deref(), Some(base));
+        assert_eq!(
+            profile_root(recovered.as_deref().unwrap(), "personal").unwrap(),
+            base.join("profiles/personal")
+        );
+        // A capped on-disk name advertised by the marker is recognised too.
+        let capped = cap_name("client-acme-frontend-migration-squad-two", 32);
+        let capped_root = profile_root(base, &capped).unwrap();
+        assert_eq!(
+            inherited_reroot_base(
+                &capped_root,
+                "client-acme-frontend-migration-squad-two",
+                Some(&capped)
+            )
+            .as_deref(),
+            Some(base)
+        );
+        // Same-profile inheritance is unchanged; an unrelated THEGN_DIR whose
+        // last components do not match the marker is never stripped.
+        assert_eq!(
+            inherited_reroot_base(&work, "work", None).as_deref(),
+            Some(base)
+        );
+        assert_eq!(
+            inherited_reroot_base(&work, "personal", Some("other")),
+            None
+        );
+        assert_eq!(inherited_reroot_base(&work, "personal", None), None);
+        assert_eq!(inherited_reroot_base(base, "personal", Some("work")), None);
+        // The default target keeps its existing (non-reroot) path.
+        assert_eq!(inherited_reroot_base(&work, "default", Some("work")), None);
+    }
+
+    #[test]
+    fn inherited_profile_ssh_command_is_recognised_for_removal() {
+        // Regression: a profile without `ssh/id` kept the GIT_SSH_COMMAND the
+        // inherited profile pinned at its own key, so git in `personal` would
+        // authenticate with `work`'s key.
+        let base = std::path::Path::new("/home/x/.thegn");
+        let work = profile_root(base, "work").unwrap();
+        let pinned = credential_env(&work, Some(&work.join("ssh/id")))
+            .into_iter()
+            .find_map(|(var, value)| (var == "GIT_SSH_COMMAND").then_some(value))
+            .flatten()
+            .unwrap();
+        assert!(is_profile_pinned_ssh_command(&work, &pinned));
+        // A user's own command, or another profile's, is left alone.
+        assert!(!is_profile_pinned_ssh_command(&work, "ssh -F ~/.ssh/cfg"));
+        let personal = profile_root(base, "personal").unwrap();
+        assert!(!is_profile_pinned_ssh_command(&personal, &pinned));
     }
 
     #[test]
