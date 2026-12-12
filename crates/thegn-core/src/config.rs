@@ -145,7 +145,10 @@ pub fn strftime_seconds_directive(fmt: &str) -> Option<&'static str> {
     let (Some(base), Some(later)) = (at(0, 0), at(30, 500_000_000)) else {
         return None;
     };
-    (base.format(fmt).to_string() != later.format(fmt).to_string()).then_some("%f")
+    // Use a timezone-aware value so otherwise minute-safe directives such as
+    // `%z` can be rendered during this behavioral probe.
+    (base.and_utc().format(fmt).to_string() != later.and_utc().format(fmt).to_string())
+        .then_some("%f")
 }
 
 /// Maximum bytes read from a file-backed SecretRef by the config resolvers.

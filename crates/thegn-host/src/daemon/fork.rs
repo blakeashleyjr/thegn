@@ -119,7 +119,6 @@ pub(crate) async fn spawn_session(
     let mut sessions = service.sessions.lock().await;
     if !service.accepting.load(std::sync::atomic::Ordering::Acquire) {
         drop(sessions);
-        cleanup_handoff(refused_handoff.as_deref());
         if process_owner
             .terminate_and_reap_off_runtime()
             .await
@@ -127,6 +126,9 @@ pub(crate) async fn spawn_session(
         {
             tracing::warn!(session_id = %request.id, "refused PTY child was not reaped");
         }
+        // Keep the shutdown snapshot behind the reap barrier, but never behind
+        // a potentially stalled state-directory unlink.
+        cleanup_handoff_after_registration(actor_tasks, refused_handoff, cleanup_handoff).await;
         super::pty_diagnostics::record(
             &service.daemon_id,
             &request.id,
@@ -475,6 +477,17 @@ pub(crate) fn cleanup_handoff(path: Option<&std::path::Path>) {
     }
 }
 
+async fn cleanup_handoff_after_registration(
+    actor_tasks: tokio::sync::MutexGuard<'_, Vec<tokio::task::JoinHandle<()>>>,
+    path: Option<PathBuf>,
+    cleanup: impl FnOnce(Option<&std::path::Path>) + Send + 'static,
+) {
+    drop(actor_tasks);
+    if let Err(error) = tokio::task::spawn_blocking(move || cleanup(path.as_deref())).await {
+        tracing::warn!(target: "thegn::daemon", "fork handoff cleanup worker failed: {error}");
+    }
+}
+
 /// Return the harness recipe for a normal configured-agent open.
 pub(crate) fn agent_recipe(
     cfg: &thegn_core::config::Config,
@@ -519,6 +532,36 @@ mod tests {
         std::fs::write(&path, "context").expect("write handoff");
         cleanup_handoff(Some(&path));
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn delayed_handoff_cleanup_does_not_hold_the_actor_snapshot_lock() {
+        let actor_tasks = std::sync::Arc::new(tokio::sync::Mutex::new(
+            Vec::<tokio::task::JoinHandle<()>>::new(),
+        ));
+        let registration = actor_tasks.lock().await;
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cleanup_finished = finished.clone();
+        let cleanup = cleanup_handoff_after_registration(
+            registration,
+            None,
+            move |_| {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                cleanup_finished.store(true, std::sync::atomic::Ordering::Release);
+            },
+        );
+        let snapshot = async {
+            let snapshot = tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                actor_tasks.lock(),
+            )
+            .await
+            .expect("actor snapshot is not held up by blocking cleanup");
+            assert!(snapshot.is_empty());
+            assert!(!finished.load(std::sync::atomic::Ordering::Acquire));
+        };
+        tokio::join!(cleanup, snapshot);
+        assert!(finished.load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[test]

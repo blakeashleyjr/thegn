@@ -165,7 +165,7 @@ pub(crate) fn clocks_json(cfg: &CalendarConfig, now: DateTime<Utc>) -> Value {
                         )
                     }
                     ClockFormat::H24 => format!("{:02}:{:02}", r.local.hour(), r.local.minute()),
-                    ClockFormat::Custom(fmt) => r.local.format(fmt).to_string(),
+                    ClockFormat::Custom(fmt) => now.with_timezone(&r.zone).format(fmt).to_string(),
                 };
                 json!({
                     "label": r.label,
@@ -314,5 +314,21 @@ mod tests {
         assert_eq!(rows[0]["format"], "h12");
         assert_eq!(rows[0]["time"], "12:00pm");
         assert_eq!(rows[0]["show_date"], false);
+    }
+
+    #[test]
+    fn custom_world_clock_format_renders_its_zone_offset() {
+        let cfg = CalendarConfig {
+            home_zone: "UTC".into(),
+            clocks: vec![thegn_core::config_calendar::WorldClock {
+                zone: "Europe/Rome".into(),
+                format: "%H:%M %z".into(),
+                ..Default::default()
+            }],
+            ..CalendarConfig::default()
+        };
+        let now: DateTime<Utc> = "2026-07-10T12:00:00Z".parse().unwrap();
+        let rows = clocks_json(&cfg, now);
+        assert_eq!(rows[1]["time"], "14:00 +0200");
     }
 }
