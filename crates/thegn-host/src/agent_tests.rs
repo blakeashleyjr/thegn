@@ -3403,6 +3403,9 @@ fn permissioned_launch_is_command_scoped_and_never_touches_the_repository() {
             vec![
                 "-p".to_string(),
                 "do it".into(),
+                "--output-format".into(),
+                "stream-json".into(),
+                "--verbose".into(),
                 "--permission-mode".into(),
                 "acceptEdits".into(),
                 "--setting-sources".into(),

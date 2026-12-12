@@ -244,7 +244,7 @@ pub trait Harness: Send + Sync {
     /// token is at a fixed path).
     fn home(&self) -> Option<HomeSpec>;
     /// The headless (non-interactive) command template with a `{prompt}`
-    /// placeholder (`"claude -p {prompt} --permission-mode acceptEdits --setting-sources user"`), or
+    /// placeholder (`"claude -p {prompt} --output-format stream-json --verbose ..."`), or
     /// `None` when the harness has no headless form thegn knows.
     fn headless_template(&self) -> Option<&'static str>;
     /// How this CLI selects a model: a template with a `{model}` placeholder
@@ -406,7 +406,7 @@ impl Harness for Codex {
         })
     }
     fn headless_template(&self) -> Option<&'static str> {
-        Some("codex exec {prompt}")
+        Some("codex exec --json {prompt}")
     }
     fn model_flag(&self) -> Option<&'static str> {
         Some("-m {model}")
@@ -473,7 +473,7 @@ impl Harness for Claude {
         })
     }
     fn headless_template(&self) -> Option<&'static str> {
-        Some("claude -p {prompt} --permission-mode acceptEdits --setting-sources user")
+        Some("claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user")
     }
     fn model_flag(&self) -> Option<&'static str> {
         Some("--model {model}")
@@ -630,7 +630,7 @@ impl Harness for Pi {
         None
     }
     fn headless_template(&self) -> Option<&'static str> {
-        Some("pi -p {prompt}")
+        Some("pi --mode json -p {prompt}")
     }
     fn model_flag(&self) -> Option<&'static str> {
         Some("--model {model}")
@@ -1195,11 +1195,11 @@ mod tests {
     fn headless_templates_match_the_pre_seam_match_arms() {
         assert_eq!(
             harness("claude").unwrap().headless_template(),
-            Some("claude -p {prompt} --permission-mode acceptEdits --setting-sources user")
+            Some("claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user")
         );
         assert_eq!(
             harness("codex").unwrap().headless_template(),
-            Some("codex exec {prompt}")
+            Some("codex exec --json {prompt}")
         );
         assert_eq!(
             harness("aider").unwrap().headless_template(),
@@ -1254,7 +1254,7 @@ mod tests {
         }
         assert_eq!(
             harness("pi").unwrap().headless_template(),
-            Some("pi -p {prompt}")
+            Some("pi --mode json -p {prompt}")
         );
         assert_eq!(harness("codex").unwrap().model_flag(), Some("-m {model}"));
     }
