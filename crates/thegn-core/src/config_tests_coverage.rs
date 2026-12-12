@@ -1533,6 +1533,21 @@ fn get_dotted_theme_preset_padding_undercurl_and_hues() {
     // Unset hue → empty string; unknown hue → None.
     assert_eq!(c.get_dotted("theme.hues.red").as_deref(), Some(""));
     assert_eq!(c.get_dotted("theme.hues.bogus"), None);
+    // Every `[theme.colors]` field is a known key — including the activity
+    // dots, which the hand-written arm used to reject as unknown.
+    c.theme.colors.activity_waiting = Some("#0a0b0c".into());
+    assert_eq!(
+        c.get_dotted("theme.colors.activity_waiting").as_deref(),
+        Some("#0a0b0c")
+    );
+    for key in ["activity_active", "activity_done", "panel_alt", "chip_fg"] {
+        assert_eq!(
+            c.get_dotted(&format!("theme.colors.{key}")).as_deref(),
+            Some(""),
+            "{key}"
+        );
+    }
+    assert_eq!(c.get_dotted("theme.colors.bogus"), None);
     // confirm_delete + remote sub-keys.
     assert_eq!(c.get_dotted("confirm_delete").as_deref(), Some("true"));
     assert_eq!(

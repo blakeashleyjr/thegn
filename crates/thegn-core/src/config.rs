@@ -7945,6 +7945,9 @@ impl Config {
                     "shadow_bg" => &c.shadow_bg,
                     "shadow_fg" => &c.shadow_fg,
                     "chip_fg" => &c.chip_fg,
+                    "activity_active" => &c.activity_active,
+                    "activity_waiting" => &c.activity_waiting,
+                    "activity_done" => &c.activity_done,
                     _ => return None,
                 };
                 slot.clone().unwrap_or_default()
