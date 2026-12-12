@@ -48,7 +48,8 @@ impl HookRunResult {
             HookRunState::Succeeded => "hook succeeded".to_string(),
             HookRunState::Failed => format!("hook failed (exit {:?})", self.code),
             HookRunState::TimedOut => {
-                "hook timed out waiting for the hook process to exit".to_string()
+                "hook timed out waiting for the hook process to exit (child wait deadline reached)"
+                    .to_string()
             }
         };
         match &self.log_error {
@@ -128,6 +129,11 @@ fn run_with_log_root(
             Ok(Some(status)) => break Some(status),
             Ok(None) if started.elapsed() >= timeout => {
                 timed_out = true;
+                eprintln!(
+                    "thegn: hook child wait timed out after {}s (pid {}; spawn completed; pipe drain not started)",
+                    spec.timeout_secs,
+                    child.id()
+                );
                 group.kill();
                 // Reap the direct child after the group termination request.
                 break child.wait().ok();
@@ -1425,7 +1431,32 @@ mod tests {
         assert_eq!(result.state, HookRunState::TimedOut);
         assert_eq!(
             result.summary(),
-            "hook timed out waiting for the hook process to exit"
+            "hook timed out waiting for the hook process to exit (child wait deadline reached)"
+        );
+    }
+
+    #[test]
+    fn pre_create_timeout_reports_child_wait_after_quick_hook_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut context = context();
+        context.event = HookEvent::PreCreate;
+        let mut hook = spec("printf body-complete; sleep 2 & wait", 1);
+        hook.on_failure = HookFailure::Block;
+
+        let results = run_all_with_log_root(
+            &[hook],
+            &context,
+            dir.path(),
+            thegn_core::hooks::HookExecutionMode::User,
+            dir.path(),
+        );
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].state, HookRunState::TimedOut);
+        assert!(results[0].stdout.contains("body-complete"));
+        assert_eq!(
+            results[0].summary(),
+            "hook timed out waiting for the hook process to exit (child wait deadline reached)"
         );
     }
 

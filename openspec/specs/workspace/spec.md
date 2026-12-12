@@ -289,7 +289,8 @@ cannot escape `[sandbox.limits]`.
 
 - **WHEN** the hook process does not exit before its configured timeout
 - **THEN** the failure message says the runner was waiting for the hook process
-  to exit
+  to exit, and the host diagnostic records that spawn completed before the
+  child-wait deadline and pipe draining had not started
 
 #### Scenario: Hooks do not inherit the user's shell secrets
 
