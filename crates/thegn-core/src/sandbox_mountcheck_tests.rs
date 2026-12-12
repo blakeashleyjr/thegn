@@ -544,6 +544,37 @@ fn an_already_shared_root_gets_a_different_remedy() {
 }
 
 #[test]
+fn a_path_under_var_folders_is_already_shared_by_podman() {
+    // `/var/folders` is one of podman machine's default shares, but it is two
+    // components deep: comparing only the first component (`/var`) never
+    // matched it, so a failure there told the user to recreate the machine
+    // with `-v /var:/var` for a directory the VM already shares.
+    let m = mount_failure(
+        &probe(
+            HostOs::MacOs,
+            Backend::Podman,
+            "/var/folders/xy/T/repo",
+            "/var/folders/xy/T/repo/.git",
+        ),
+        &|_| false,
+    );
+    assert!(m.remedy.contains("already shared"), "{}", m.remedy);
+    assert!(m.remedy.contains("/var/folders"), "{}", m.remedy);
+    assert!(!m.remedy.contains("machine init"), "{}", m.remedy);
+    // The rest of `/var` is not shared, and `/varx` is not under `/var/folders`.
+    for (wt, missing) in [
+        ("/var/lib/repo", "/var/lib/repo/.git"),
+        ("/var/foldersx/repo", "/var/foldersx/repo/.git"),
+    ] {
+        let m = mount_failure(&probe(HostOs::MacOs, Backend::Podman, wt, missing), &|_| {
+            false
+        });
+        assert!(!m.remedy.contains("already shared"), "{}", m.remedy);
+        assert!(m.remedy.contains("machine init"), "{}", m.remedy);
+    }
+}
+
+#[test]
 fn apple_and_windows_get_their_own_remedy() {
     // Apple's `container` has NO fixed share set — measured on macOS 26, it binds
     // an arbitrary host path and only refuses one that is genuinely absent. So
@@ -678,6 +709,27 @@ fn parse_unshared_bind_reads_the_runtimes_own_words() {
     assert_eq!(
         parse_unshared_bind("Error: path '/Volumes/My Disk/repo' does not exist"),
         Some("/Volumes/My Disk/repo")
+    );
+    // A path that itself contains `: ` or a quote is reported whole: only the
+    // podman form carries a trailing `: <errno>` to cut.
+    assert_eq!(
+        parse_unshared_bind("Error: path '/Volumes/a: b/repo' does not exist"),
+        Some("/Volumes/a: b/repo")
+    );
+    assert_eq!(
+        parse_unshared_bind("Error: path '/Users/me/Bob's repo' does not exist"),
+        Some("/Users/me/Bob's repo")
+    );
+    assert_eq!(
+        parse_unshared_bind(
+            "docker: Error response from daemon: invalid mount config for type \"bind\": \
+             bind source path does not exist: /Volumes/a: b/repo"
+        ),
+        Some("/Volumes/a: b/repo")
+    );
+    assert_eq!(
+        parse_unshared_bind("Error: statfs /Volumes/a: b/repo: no such file or directory"),
+        Some("/Volumes/a: b/repo")
     );
     // Relative paths are not bind sources; never build a remedy from one.
     assert_eq!(parse_unshared_bind("Error: statfs foo: no such file"), None);

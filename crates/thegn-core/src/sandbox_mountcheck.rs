@@ -264,25 +264,29 @@ pub fn parse_missing_sentinel(stderr: &str) -> Option<&str> {
 pub fn parse_unshared_bind(stderr: &str) -> Option<&str> {
     stderr.lines().find_map(|line| {
         let l = line.trim();
-        // podman / crun: `Error: statfs /opt/x: no such file or directory`
-        let after = l
+        // podman / crun: `Error: statfs /opt/x: no such file or directory`.
+        // Only this form carries a trailing `: <errno text>`; the errno text
+        // never contains `: `, so cut at the LAST one and keep a path that
+        // itself contains `: ` whole.
+        let podman = l
             .strip_prefix("Error: statfs ")
             .or_else(|| l.strip_prefix("statfs "))
-            // docker: `... bind source path does not exist: /opt/x`
+            .map(|after| after.rsplit_once(": ").map_or(after, |(p, _)| p));
+        let path = podman
+            // docker: `... bind source path does not exist: /opt/x` — the path
+            // runs to the end of the line, so it is never trimmed further.
             .or_else(|| {
-                l.rsplit_once("bind source path does not exist: ")
+                l.split_once("bind source path does not exist: ")
                     .map(|(_, p)| p)
             })
             // Apple `container`: `Error: path '/opt/x' does not exist` (exit 1,
-            // no container created — verified on macOS 26).
+            // no container created — verified on macOS 26). Delimited by the
+            // closing quote.
             .or_else(|| {
                 l.strip_prefix("Error: path '")
-                    .and_then(|r| r.split_once('\'').map(|(p, _)| p))
-            })?;
-        // The podman form carries a trailing `: <errno text>`; the docker and
-        // Apple forms do not. Cut at the first `: ` so all three yield the bare
-        // path. (Apple's is already delimited by the closing quote.)
-        let path = after.split_once(": ").map_or(after, |(p, _)| p).trim();
+                    .and_then(|r| r.rsplit_once("' does not exist").map(|(p, _)| p))
+            })?
+            .trim();
         path.starts_with('/').then_some(path)
     })
 }
@@ -345,10 +349,19 @@ pub fn mount_failure(p: &MountProbe<'_>, have: &dyn Fn(&str) -> bool) -> MountFa
     // worktree's root would send the user to share a directory that is already
     // working. For the in-container probe the two coincide, since every sentinel
     // is derived from a mount.
-    let root = share_root(p.missing)
-        .or_else(|| share_root(p.worktree))
-        .unwrap_or("/");
-    let already_shared = PODMAN_DEFAULT_SHARES.contains(&root);
+    let anchor = if share_root(p.missing).is_some() {
+        p.missing
+    } else {
+        p.worktree
+    };
+    let root = share_root(anchor).unwrap_or("/");
+    // A share is a path prefix, not a first component: `/var/folders` is shared
+    // while the rest of `/var` is not, so compare whole components of the path.
+    let shared_by = PODMAN_DEFAULT_SHARES.iter().copied().find(|share| {
+        anchor
+            .strip_prefix(share)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    });
 
     let remedy = match (p.os, p.backend) {
         // Reserved: never selected or created, so no runtime remedy applies.
@@ -361,7 +374,7 @@ pub fn mount_failure(p: &MountProbe<'_>, have: &dyn Fn(&str) -> bool) -> MountFa
              root, not your Mac's. Use `[sandbox] file_access = \"worktree\"`."
                 .to_string()
         }
-        (HostOs::MacOs, Backend::Podman) if !already_shared => format!(
+        (HostOs::MacOs, Backend::Podman) if shared_by.is_none() => format!(
             "podman runs Linux containers in a VM that only shares {}. `podman machine set` \
              has no --volume, so widening it means recreating the machine: `podman machine rm` \
              then `podman machine init -v {root}:{root}`. Or move the worktree under /Users.",
@@ -370,8 +383,9 @@ pub fn mount_failure(p: &MountProbe<'_>, have: &dyn Fn(&str) -> bool) -> MountFa
         // Already inside the share set ⇒ a different cause. Do NOT tell someone
         // to re-add a directory the VM already shares.
         (HostOs::MacOs, Backend::Podman) => format!(
-            "{root} is already shared by podman's VM, so the share is not the problem — check \
+            "{} is already shared by podman's VM, so the share is not the problem — check \
              the VM itself with `podman machine ssh ls {}`.",
+            shared_by.unwrap_or(root),
             p.worktree
         ),
         (HostOs::MacOs, Backend::Docker) if have("colima") => format!(

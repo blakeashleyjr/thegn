@@ -301,6 +301,32 @@ fn size_parse_and_format() {
     assert_eq!(human_bytes(1_200_000_000), "1.2 GB");
 }
 
+#[test]
+fn human_bytes_steps_up_when_rounding_reaches_the_next_unit() {
+    // 999_999 B is 999.999 kB, which one decimal rounds to "1000.0 kB".
+    assert_eq!(human_bytes(999_999), "1.0 MB");
+    assert_eq!(human_bytes(999_999_999), "1.0 GB");
+    assert_eq!(human_bytes(999_900), "999.9 kB");
+    assert_eq!(human_bytes(1_000), "1.0 kB");
+}
+
+#[test]
+fn footprint_total_saturates_on_absurd_engine_sizes() {
+    // `parse_size_bytes` saturates a huge engine string to u64::MAX; summing
+    // that with any other row must not overflow (panic in debug, wrap in release).
+    let huge = parse_size_bytes("99999999999999999999TB").expect("parses");
+    assert_eq!(huge, u64::MAX);
+    let fp = ContainerFootprint {
+        disk: DiskUsage {
+            images: (1, huge),
+            containers: (1, 5),
+            volumes: (1, 7),
+        },
+        ..ContainerFootprint::default()
+    };
+    assert_eq!(fp.total_bytes(), u64::MAX);
+}
+
 // --- system df parsing ------------------------------------------------------
 
 #[test]
