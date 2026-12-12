@@ -133,7 +133,8 @@ pub fn display_fit(s: &str, cells: usize) -> String {
     }
     let clipped = display_clip_meta(s, cells);
     let mut output = clipped.text;
-    output.push_str(&" ".repeat(cells.saturating_sub(clipped.shown_cells)));
+    let shown_cells = UnicodeWidthStr::width(output.as_str());
+    output.push_str(&" ".repeat(cells.saturating_sub(shown_cells)));
     output
 }
 
@@ -464,25 +465,34 @@ fn meaningful_gate_citation(cited: &str) -> bool {
     // not evidence: there is no command/result boundary to audit. The result
     // follows the LAST separator of either spelling, so a command that itself
     // contains ` -- ` (passing runner args) still splits at its result.
-    let split = [" -- ", " — "]
-        .into_iter()
-        .filter_map(|sep| {
-            lower
-                .rfind(sep)
-                .map(|at| (at, &lower[..at], &lower[at + sep.len()..]))
-        })
-        .max_by_key(|(at, _, _)| *at);
-    let Some((_, command, result)) = split else {
+    let separators = [" -- ", " — "];
+    let mut split = Vec::new();
+    for sep in separators {
+        for (at, _) in lower.match_indices(sep) {
+            split.push((at, sep.len()));
+        }
+    }
+    split.sort_unstable_by_key(|(at, _)| *at);
+    let Some(&(last_separator, last_separator_len)) = split.last() else {
         return false;
     };
+    // A later successful-looking suffix cannot erase a failure explicitly
+    // recorded after an earlier command/result boundary.
+    if split.iter().enumerate().any(|(i, (at, separator_len))| {
+        let Some((next_at, _)) = split.get(i + 1) else {
+            return false;
+        };
+        is_explicit_gate_failure(&lower[*at + *separator_len..*next_at])
+    }) {
+        return false;
+    }
+    let command = &lower[..last_separator];
+    let result = &lower[last_separator + last_separator_len..];
     if command.trim().is_empty() {
         return false;
     }
     let result = result.trim();
-    if ["not run", "did not run", "failed", "failure", " red"]
-        .iter()
-        .any(|bad| result.contains(bad))
-    {
+    if is_explicit_gate_failure(result) {
         return false;
     }
     let command_words: Vec<_> = command
@@ -532,6 +542,12 @@ fn meaningful_gate_citation(cited: &str) -> bool {
             .and_then(|n| n.trim().parse::<u64>().ok())
             .is_some()
     })
+}
+
+fn is_explicit_gate_failure(result: &str) -> bool {
+    ["not run", "did not run", "failed", "failure", " red"]
+        .iter()
+        .any(|bad| result.contains(bad))
 }
 
 /// A report claiming PASS while citing no gate result.
@@ -781,6 +797,13 @@ mod tests {
     fn display_fit_pads_short_text_and_leaves_exact_fit_unmarked() {
         assert_eq!(display_fit("cat", 5), "cat  ");
         assert_eq!(display_fit("four", 4), "four");
+    }
+
+    #[test]
+    fn display_fit_pads_based_on_the_whole_rendered_width() {
+        let shown = display_fit("لا", 6);
+        assert_eq!(UnicodeWidthStr::width(shown.as_str()), 6);
+        assert!(shown.starts_with("لا"));
     }
 
     #[test]
@@ -1145,6 +1168,11 @@ mod tests {
         // A failure after the last separator is still a failure.
         assert!(pass_without_gate_evidence(
             "PASS\ngate: cargo test -- 5 passed — failed\n"
+        ));
+        // Regression: an explicit failure after a runner-argument separator
+        // remains a failure even when a later separator introduces a success.
+        assert!(pass_without_gate_evidence(
+            "PASS\ngate: just ci -- exit 1 (gate failed) — 12 passed\n"
         ));
     }
 

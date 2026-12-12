@@ -322,12 +322,14 @@ fn sanitize(s: &str) -> String {
 }
 
 /// Consume a CSI body: parameter and intermediate bytes (`0x20`–`0x3F`)
-/// through the final byte (`@`–`~`). Any other character ends the sequence
-/// unconsumed, so a malformed CSI cannot swallow following text (a newline or
-/// a run of non-ASCII prose has no ASCII final byte to stop at).
+/// through the final byte (`@`–`~`). Controls that sanitization drops are
+/// consumed within the sequence; other unexpected characters end it
+/// unconsumed, so a newline or non-ASCII prose cannot be swallowed.
 fn consume_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     while let Some(&n) = chars.peek() {
         if ('\u{20}'..='\u{3f}').contains(&n) {
+            chars.next();
+        } else if n.is_control() && n != '\n' && n != '\t' {
             chars.next();
         } else {
             if ('\u{40}'..='\u{7e}').contains(&n) {
@@ -909,7 +911,7 @@ citing the successful validation command. Do not change this row's status; the s
 
     #[test]
     fn a_malformed_csi_does_not_swallow_following_text() {
-        // Regression: a CSI consumed every character until an ASCII letter,
+        // Regression: a CSI consumed every character until a final byte,
         // so a newline and a run of non-Latin prose after a bare `ESC [`
         // vanished from the task.
         assert_eq!(sanitize("a\x1b[\n日本語のタスク"), "a\n日本語のタスク");
@@ -917,6 +919,7 @@ citing the successful validation command. Do not change this row's status; the s
         assert_eq!(sanitize("a\x1b[1;31m日本"), "a日本");
         assert_eq!(sanitize("a\x1b[?25lb"), "ab");
         assert_eq!(sanitize("a\x1b[ qb"), "ab");
+        assert_eq!(sanitize("a\x1b[3\u{0007}1mb"), "ab");
     }
 
     #[test]
