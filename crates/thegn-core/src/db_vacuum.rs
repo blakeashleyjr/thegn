@@ -166,6 +166,10 @@ impl Db {
         let mut issue_links = 0;
         for key in removed {
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let registered = registered_roots(&tx)?;
+            if !is_removed_root(&registered, &key) {
+                continue;
+            }
             notifications += tx.execute(
                 "DELETE FROM notifications WHERE worktree_path=?1 AND read=1",
                 params![key],
@@ -204,6 +208,10 @@ impl Db {
         let mut pruned = 0;
         for key in removed {
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let registered = registered_roots(&tx)?;
+            if !is_removed_root(&registered, &key) {
+                continue;
+            }
             pruned += tx.execute(
                 "DELETE FROM merge_queue_events WHERE worktree=?1 \
                  AND NOT EXISTS (SELECT 1 FROM merge_queue WHERE worktree=?1)",
@@ -292,6 +300,18 @@ impl Db {
             )?;
             tx.execute("DELETE FROM agent_dispatches WHERE id=?1", params![id])?;
         }
+        // Older builds and session-migration cleanup can leave capabilities
+        // whose dispatch no longer exists. Reclaim a bounded number per pass.
+        tx.execute(
+            "DELETE FROM dispatch_capabilities WHERE rowid IN (
+                 SELECT c.rowid FROM dispatch_capabilities c
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM agent_dispatches d WHERE d.id=c.dispatch_id
+                 )
+                 ORDER BY c.rowid LIMIT ?1
+             )",
+            params![ORPHAN_CACHE_SWEEP_MAX_KEYS as i64],
+        )?;
         tx.commit()?;
         Ok(ids.len())
     }
@@ -398,7 +418,8 @@ impl Db {
         let failure_cutoff = now_secs.saturating_sub(crate::attention::FAILURE_ATTENTION_TTL_SECS);
         let count = self.conn().query_row(
             "SELECT count(*) FROM notifications WHERE created_at_ms < ?1 AND (read=1 \
-               OR (kind IN ('process_failed','agent_failed','test_failed') AND created_at_ms < ?2))",
+               OR (read=0 AND kind IN ('process_failed','agent_failed','test_failed') \
+                   AND created_at_ms < ?2))",
             params![cutoff, failure_cutoff],
             |row| row.get::<_, i64>(0),
         )?;
@@ -1023,7 +1044,12 @@ mod tests {
         let (_dir, db) = temp_db();
         let now = crate::util::now();
         let old = now - NOTIFICATION_READ_RETENTION_SECS - 3600;
-        for (kind, read) in [("old", 1), ("process_failed", 0), ("unread", 0)] {
+        for (kind, read) in [
+            ("old", 1),
+            ("process_failed", 0),
+            ("unread", 0),
+            ("agent_failed", 2),
+        ] {
             db.conn().execute("INSERT INTO notifications(kind,issue_id,message,created_at_ms,read,worktree_path) VALUES(?1,'1','m',?2,?3,'')", params![kind, old, read]).unwrap();
         }
         let counted = db.expired_read_notification_count(now).unwrap();
@@ -1033,6 +1059,15 @@ mod tests {
             .unwrap();
         assert_eq!(pruned, 2);
         assert_eq!(counted, pruned);
+        let unread_invalid_read: i64 = db
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM notifications WHERE kind='agent_failed' AND read=2",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unread_invalid_read, 1);
     }
 
     fn notification(db: &Db, issue: &str, worktree: &str, read: i64, created: i64) {
@@ -1381,6 +1416,7 @@ mod tests {
         for id in [expired, retained] {
             db.conn().execute("INSERT INTO dispatch_capabilities(token_sha256,dispatch_id,session_id,run_gen,verbs,created_at_ms,expires_at_ms) VALUES(?1,?2,'s',0,'report',1,2)", params![format!("token-{id}"), id]).unwrap();
         }
+        db.conn().execute("INSERT INTO dispatch_capabilities(token_sha256,dispatch_id,session_id,run_gen,verbs,created_at_ms,expires_at_ms) VALUES('orphan-capability',999999,'s',0,'report',1,2)", []).unwrap();
         assert_eq!(db.prune_terminal_dispatches(now).unwrap(), 1);
         let rows: Vec<i64> = db
             .conn()
@@ -1391,6 +1427,17 @@ mod tests {
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
         assert_eq!(rows, vec![retained]);
+        db.conn().execute("INSERT INTO dispatch_capabilities(token_sha256,dispatch_id,session_id,run_gen,verbs,created_at_ms,expires_at_ms) VALUES('second-orphan-capability',999998,'s',0,'report',1,2)", []).unwrap();
+        assert_eq!(db.prune_terminal_dispatches(now).unwrap(), 0);
+        let orphan_count: i64 = db
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM dispatch_capabilities WHERE dispatch_id=999998",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphan_count, 0);
     }
 
     #[test]

@@ -574,10 +574,12 @@ The inbox. In row mode, `x` marks the row read and `d` **deletes** it. **/** sea
 every unread row; a committed filter stays visible. The header counts alert,
 unread, low-priority, and shown rows. The inbox retains every unread row and
 the newest 50 read rows. Read rows older than 30 days are deleted from the
-state database; unread rows are never pruned. At Half width the highlighted
-row shows its whole message; Full width puts it in the detail column.
+state database. Unread `process_failed`, `agent_failed`, and `test_failed`
+rows older than seven days are marked read, then deleted after 30 days; other
+unread rows are retained. At Half width the highlighted row shows its whole
+message; Full width puts it in the detail column.
 At the next background maintenance round, read rows for a removed worktree
-are deleted regardless of age; unread rows are never pruned.
+are deleted regardless of age; unread rows for other notification kinds are retained.
 
 {{keys:notifications}}
 
