@@ -1585,6 +1585,13 @@
       "changes": [
         "the-3072-tab-strip-overflow"
       ]
+    },
+    {
+      "issue": "THE-3283",
+      "project": "Plugin UI Platform",
+      "changes": [
+        "fix-tg-kit-input-followups"
+      ]
     }
   ]
 }

@@ -100,6 +100,15 @@ impl InputRouter {
         self.sink = None;
     }
 
+    fn detach_and_recover(&mut self, rx: &mpsc::Receiver<Wake>) {
+        self.sink = None;
+        for wake in rx.try_iter() {
+            if let Wake::Event(event) = wake {
+                self.park(event);
+            }
+        }
+    }
+
     fn route(&mut self, event: Event) -> Route {
         if let Some(sink) = &self.sink {
             if let Err(mpsc::SendError(Wake::Event(event))) = sink.send(Wake::Event(event)) {
@@ -209,6 +218,7 @@ pub fn run(
     let mut input = INPUT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    input.detach_and_recover(&rx);
     input.reader_spawn_finished(spawn_reader, spawned);
     result
 }
@@ -746,6 +756,34 @@ mod tests {
         assert_eq!(input.pending, [key_a()]);
         assert!(input.sink.is_none());
         assert!(!input.reader_alive);
+    }
+
+    #[test]
+    fn detach_recovers_replay_events_when_run_exits_before_consuming_them() {
+        let mut input = InputRouter::default();
+        input.pending.push_back(key_a());
+        let (tx, rx) = mpsc::channel();
+        let attached = input.attach(tx.clone()).unwrap();
+        for event in attached.replay {
+            tx.send(Wake::Event(event)).unwrap();
+        }
+
+        input.detach_and_recover(&rx);
+
+        assert_eq!(input.pending, [key_a()]);
+        assert!(input.sink.is_none());
+    }
+
+    #[test]
+    fn detached_router_parks_events_arriving_after_recovery() {
+        let mut input = InputRouter::default();
+        let (tx, rx) = mpsc::channel();
+        input.attach(tx).unwrap();
+
+        input.detach_and_recover(&rx);
+        assert_eq!(input.route(key_a()), Route::Exit);
+
+        assert_eq!(input.pending, [key_a()]);
     }
 
     #[test]
