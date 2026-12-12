@@ -69,6 +69,7 @@ pub enum WinStdio {
 
 /// Job Object limits. `None` means the limit is not set.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct WinJobLimits {
     /// `JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP` in 1/100 percent of ALL logical
     /// CPUs, in `1..=10000`.
@@ -83,6 +84,7 @@ pub struct WinJobLimits {
 
 /// `JOBOBJECT_BASIC_UI_RESTRICTIONS` bits, one field per `JOB_OBJECT_UILIMIT_*`.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct WinUiRestrictions {
     pub read_clipboard: bool,
     pub write_clipboard: bool,
@@ -96,6 +98,7 @@ pub struct WinUiRestrictions {
 
 /// AppContainer/PSEC policy for a `WinMode::Mxc` launch.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct WinMxcPolicy {
     pub fs: WinFsPolicy,
     pub net: WinNetPolicy,
@@ -105,6 +108,7 @@ pub struct WinMxcPolicy {
 
 /// PSEC filesystem policy. Paths are absolute Windows paths.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct WinFsPolicy {
     pub read_write: Vec<String>,
     pub read_only: Vec<String>,
@@ -115,7 +119,7 @@ pub struct WinFsPolicy {
 
 /// PSEC network policy, tagged by `kind` so an unknown policy fails closed.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum WinNetPolicy {
     /// Egress deny, ingress deny, host loopback deny.
     None,
@@ -309,6 +313,10 @@ pub fn decode_request_env(
 
     let mut numbered = Vec::with_capacity(chunks.len());
     for (suffix, value) in chunks {
+        // `usize::from_str` accepts a leading `+`; a chunk key is digits only.
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ProtoError::InvalidChunkKey);
+        }
         let index = suffix
             .parse::<usize>()
             .map_err(|_| ProtoError::InvalidChunkKey)?;
@@ -490,6 +498,44 @@ mod tests {
         );
         assert_eq!(env, [("KEEP".to_owned(), "value".to_owned())]);
         assert!(!ProtoError::InvalidChunkKey.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn request_env_rejects_signed_chunk_index() {
+        let mut env = encode_request_env(&fixture()).unwrap();
+        assert_eq!(env.len(), 1);
+        env[0].0 = format!("{REQ_ENV_PREFIX}+0");
+        assert_eq!(
+            decode_request_env(&mut env),
+            Err(ProtoError::InvalidChunkKey)
+        );
+        assert!(env.is_empty());
+    }
+
+    #[test]
+    fn nested_unknown_fields_fail_closed() {
+        for path in [
+            &["job"][..],
+            &["job", "ui"],
+            &["mxc"],
+            &["mxc", "fs"],
+            &["mxc", "net"],
+        ] {
+            let mut value = serde_json::to_value(fixture()).unwrap();
+            let mut node = &mut value;
+            for key in path {
+                node = node.get_mut(*key).unwrap();
+            }
+            node.as_object_mut()
+                .unwrap()
+                .insert("added_later".to_owned(), true.into());
+            let mut env = chunk_json(&serde_json::to_string(&value).unwrap());
+            assert_eq!(
+                decode_request_env(&mut env),
+                Err(ProtoError::InvalidJson),
+                "unknown field under {path:?} must be refused"
+            );
+        }
     }
 
     #[test]
