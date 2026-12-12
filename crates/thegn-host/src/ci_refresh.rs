@@ -2031,7 +2031,7 @@ mod tests {
     /// A remote/provider worktree on a detached HEAD has no branch: `rev-parse
     /// --abbrev-ref HEAD` prints `HEAD`, which must not become the provider
     /// branch filter or the repo/branch cache and backoff key (the local path,
-    /// the daemon and the panel all treat it as "no branch").
+    /// and daemon cache key/write treat it as "no branch").
     #[test]
     #[expect(
         clippy::disallowed_methods,
@@ -2057,8 +2057,13 @@ mod tests {
         git(&["init", "-q", "-b", "feature"]);
         git(&["commit", "-q", "--allow-empty", "-m", "one"]);
         let path = temp.path().to_string_lossy().into_owned();
-        // `env` as the control prefix runs the provider shell locally.
-        let loc = thegn_core::remote::GitLoc::provider(vec!["env".into()], path);
+        // Strip inherited repo-targeting variables before the provider shell
+        // runs its plain `git -C` command, as a real provider does.
+        let mut control_prefix = vec!["env".to_string()];
+        for var in thegn_core::util::GIT_ENV_VARS {
+            control_prefix.extend(["-u".to_string(), var.to_string()]);
+        }
+        let loc = thegn_core::remote::GitLoc::provider(control_prefix, path);
         assert!(loc.is_remote());
         let budget = CallBudget::per_refresh();
         let cancel = std::sync::atomic::AtomicBool::new(false);
