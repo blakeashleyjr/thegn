@@ -165,7 +165,7 @@ fn pane_refusal(status: WaitStatus, tail: &str) -> Option<String> {
 }
 
 /// The `--wait` outcome to report, and the refusal line when the pane refused
-/// ([`pane_refusal`]). A refused pane is a failed exit: a non-zero code the
+/// (`pane_refusal`). A refused pane is a failed exit: a non-zero code the
 /// transport did carry is kept, and a lost (`None`) or clean (`0`) one becomes
 /// the launch script's refusal code.
 pub(crate) fn pane_refused_outcome(status: WaitStatus, tail: &str) -> (WaitStatus, Option<String>) {

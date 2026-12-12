@@ -86,7 +86,8 @@ pub fn dtach_missing_warning() -> &'static str {
     concat!(
         "thegn: refusing to start this ssh pane: no usable dtach on this host. ",
         "Install dtach (brew install dtach / apt install dtach), or install mosh-server ",
-        "and use mosh transport to keep it alive."
+        "and use mosh transport to keep it alive. ",
+        "Ensure dtach is on the non-interactive SSH PATH."
     )
 }
 
@@ -1203,6 +1204,7 @@ mod tests {
         assert!(w.contains("brew install dtach"));
         assert!(w.contains("apt install dtach"));
         assert!(w.contains("install mosh-server and use mosh transport"));
+        assert!(w.contains("dtach is on the non-interactive SSH PATH"));
         assert!(!w.contains('\''), "must stay safe inside single quotes");
     }
 
