@@ -697,11 +697,12 @@ pub fn plan_migration(
     // import and must be resolved by the operator before migration can proceed.
     let fingerprint = imported.fingerprint();
     let resumed = target_subset.fingerprint() == fingerprint && has_prior_rows(&target_subset);
-    if !resumed
-        && (!target_subset.dispatches.is_empty()
-            || !target_subset.ui_state.is_empty()
-            || target_subset.pin_state.is_some())
-    {
+    // Sidebar rows and running-pin state that reach this point are identical
+    // to the source (a differing value already returned a conflict above), and
+    // the import writes them idempotently, so they are not evidence of a
+    // different prior import. Target dispatches for the path are: importing
+    // would duplicate them.
+    if !resumed && !target_subset.dispatches.is_empty() {
         return Err(MigrationConflict::PriorImport);
     }
     Ok(MigrationPlan {
@@ -1354,6 +1355,18 @@ mod tests {
             plan_migration(source, target, HistoryPolicy::Include),
             Err(MigrationConflict::UiState("pin:api".into()))
         );
+    }
+
+    #[test]
+    fn identical_sidebar_and_pin_rows_alone_are_not_a_prior_import() {
+        let source = bundle();
+        let target = MigrationTarget {
+            ui_state: source.ui_state.clone(),
+            pin_state: source.pin_state.clone(),
+            ..Default::default()
+        };
+        let plan = plan_migration(source, target, HistoryPolicy::Include).unwrap();
+        assert!(!plan.resumed);
     }
 
     #[test]
