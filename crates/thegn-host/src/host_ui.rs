@@ -61,6 +61,8 @@ pub struct HostSnapshot {
     pub inventory: Vec<String>,
     /// Recent event lines (newest first, capped at 5): "step — detail".
     pub events: Vec<String>,
+    /// The event history read failed; other host snapshot data remains usable.
+    pub events_unavailable: bool,
     /// Live (loop-merged) provisioning flag — see [`merge_live`].
     pub provisioning: bool,
     /// Live one-line status while provisioning; `""` otherwise.
@@ -285,18 +287,21 @@ pub fn host_snapshots(cfg: &Config, db: &Db) -> Vec<HostSnapshot> {
                     )
                 })
                 .collect();
-            snap.events = db
-                .host_events_recent(&id, 5)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(_, step, detail)| {
-                    if detail.is_empty() {
-                        step
-                    } else {
-                        format!("{step} — {detail}")
-                    }
-                })
-                .collect();
+            match db.host_events_recent(&id, 5) {
+                Ok(events) => {
+                    snap.events = events
+                        .into_iter()
+                        .map(|(_, step, detail)| {
+                            if detail.is_empty() {
+                                step
+                            } else {
+                                format!("{step} — {detail}")
+                            }
+                        })
+                        .collect();
+                }
+                Err(_) => snap.events_unavailable = true,
+            }
             snap
         })
         .collect()
