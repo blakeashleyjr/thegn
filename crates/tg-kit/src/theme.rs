@@ -625,6 +625,10 @@ fn config_path_from(
 /// trimmed, and a leading `#` required). `None` if malformed.
 fn parse_hex(s: &str) -> Option<Rgb> {
     let h = s.trim().strip_prefix('#')?;
+    // `from_str_radix` tolerates a leading `+`, so `#+12345` would parse.
+    if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     match h.len() {
         3 if h.is_ascii() => {
             let mut chars = h.chars();
@@ -732,6 +736,13 @@ mod tests {
             ))
         );
         assert_eq!(config_path_from(&|_: &str| None), None);
+    }
+
+    #[test]
+    fn parse_hex_rejects_signed_digits() {
+        assert_eq!(parse_hex("#+12345"), None);
+        assert_eq!(parse_hex("#12345+"), None);
+        assert_eq!(parse_hex("#+ab"), None);
     }
 
     #[test]
