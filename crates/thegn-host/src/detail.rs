@@ -161,6 +161,9 @@ pub enum DetailAction {
         month: u32,
         from: chrono::NaiveDate,
         to: chrono::NaiveDate,
+        /// The popup's `r` key: bypass the `[calendar] ttl_secs` freshness
+        /// guard so the accounts are really re-fetched, not just re-read.
+        force: bool,
     },
     /// Drill the notification overlay into the log viewer *in place*, carrying a
     /// snapshot of the log tail so no model re-borrow / loop round-trip is needed

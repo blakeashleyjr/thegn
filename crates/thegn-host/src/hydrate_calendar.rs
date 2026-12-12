@@ -191,15 +191,21 @@ struct MonthCoverage {
 /// Fetch one month's events for the open popup.
 ///
 /// Reads the cache first and answers immediately from it when the month is
-/// already covered; otherwise it syncs. Nothing here is on a latency path — the
+/// already covered; otherwise it syncs. `force` (the popup's `r` key) bypasses
+/// the `ttl_secs` freshness guard so the accounts are re-fetched. Nothing here is on a latency path — the
 /// grid is already painted, only the markers and agenda are waiting — so it
 /// takes the slow lane and posts no status message.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call site: the popup's month request, field for field"
+)]
 pub(crate) fn spawn_month_fetch(
     cfg: CalendarConfig,
     year: i32,
     month: u32,
     from: NaiveDate,
     to: NaiveDate,
+    force: bool,
     tx: tokio_mpsc::UnboundedSender<RefreshKind>,
     waker: TerminalWaker,
 ) -> crate::sched::Admission {
@@ -216,6 +222,7 @@ pub(crate) fn spawn_month_fetch(
             cfg,
             coverage,
             request,
+            force,
             worker_tx,
             Some(worker_waker),
             || Db::open().ok(),
@@ -239,6 +246,7 @@ fn run_month_fetch(
     cfg: CalendarConfig,
     coverage: MonthCoverage,
     request: u64,
+    force: bool,
     tx: tokio_mpsc::UnboundedSender<RefreshKind>,
     waker: Option<TerminalWaker>,
     open_db: impl FnOnce() -> Option<Db>,
@@ -260,7 +268,8 @@ fn run_month_fetch(
 
     // Sync first when anything is stale, so the popup shows current data
     // rather than yesterday's; `sync_accounts` no-ops when everything is
-    // fresh within `ttl_secs`.
+    // fresh within `ttl_secs`, unless `force` (the `r` key) asks for a real
+    // re-fetch.
     //
     // The sync spans the whole configured HORIZON, not the month being shown.
     // The narrow window is for READING the cache, never for fetching into it.
@@ -269,7 +278,7 @@ fn run_month_fetch(
         match horizon(&cfg, today) {
             Ok((h_from, h_to)) => {
                 let outcome =
-                    sync_accounts_with_generation(db, &cfg, h_from, h_to, false, None, &mut |m| {
+                    sync_accounts_with_generation(db, &cfg, h_from, h_to, force, None, &mut |m| {
                         if let Some(waker) = waker.as_ref() {
                             toast(&tx, waker, m, None);
                         }

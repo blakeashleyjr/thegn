@@ -810,3 +810,21 @@ fn agenda_pane_home_end_and_paging_page_the_grid_not_the_list() {
     assert_eq!(st.cursor.selected(), day);
     assert_eq!(st.agenda_sel, 2);
 }
+
+#[test]
+fn refresh_key_forces_a_real_refetch_but_navigation_does_not() {
+    // The help promises `r` re-fetches the visible month. Without `force` the
+    // sync behind it stops at the `ttl_secs` freshness guard and only re-reads
+    // the cache, so a just-added meeting stayed invisible for up to 15 minutes.
+    use crate::detail::{DetailAction, DetailOutcome};
+    use termwiz::input::{KeyCode, Modifiers};
+    let mut st = busy_day(1, 3);
+    match keys::handle_calendar_key(&mut st, &KeyCode::Char('r'), Modifiers::NONE) {
+        DetailOutcome::Act(DetailAction::FetchCalendar { force, .. }) => assert!(force),
+        _ => panic!("`r` must request the visible month"),
+    }
+    match keys::handle_calendar_key(&mut st, &KeyCode::Char(']'), Modifiers::NONE) {
+        DetailOutcome::Act(DetailAction::FetchCalendar { force, .. }) => assert!(!force),
+        _ => panic!("paging to an unloaded month must request it"),
+    }
+}

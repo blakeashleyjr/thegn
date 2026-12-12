@@ -59,6 +59,7 @@ fn a_superseded_month_fetch_delivers_nothing_and_never_opens_db() {
             covered: widen(from, to),
         },
         request,
+        false,
         tx,
         None,
         || {
@@ -2337,4 +2338,86 @@ fn coalescing_forced_sync_runs_even_while_another_pass_holds_the_account() {
     assert!(sync_accounts(&t.db, &cfg, from, to, true, &mut |_| {},));
     assert!(t.db.get_calendar_sync(account).unwrap().is_some());
     assert!(t.db.has_calendar_events(account).unwrap());
+}
+
+/// One `.ics` VEVENT starting at 09:00 UTC on `date`.
+fn refetch_vevent(uid: &str, date: NaiveDate) -> String {
+    let day = date.format("%Y%m%d");
+    format!(
+        "BEGIN:VEVENT\r\nUID:{uid}@example.test\r\nDTSTAMP:{day}T000000Z\r\nDTSTART:{day}T090000Z\r\nDTEND:{day}T100000Z\r\nSUMMARY:{uid}\r\nEND:VEVENT\r\n"
+    )
+}
+
+fn write_refetch_ics(path: &std::path::Path, events: &[String]) {
+    let mut body = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//thegn//test//EN\r\n");
+    for event in events {
+        body.push_str(event);
+    }
+    body.push_str("END:VCALENDAR\r\n");
+    std::fs::write(path, body).unwrap();
+}
+
+#[test]
+fn forced_month_fetch_refetches_an_account_inside_its_ttl() {
+    if !crate::platform::sound_process::test_support::UNIX {
+        return;
+    }
+    let account = "refetch-r-ics";
+    let fixture = tempfile::tempdir_in("/tmp").unwrap();
+    let ics = fixture.path().join("calendar.ics");
+    // The month fetch syncs the configured horizon around the real today.
+    let today = chrono::Utc::now().date_naive();
+    write_refetch_ics(&ics, &[refetch_vevent("first", today)]);
+    let cfg = CalendarConfig {
+        accounts: vec![thegn_core::config_calendar::CalendarAccount {
+            name: account.into(),
+            provider: thegn_core::config_calendar::CalendarProviderKind::Ics,
+            path: ics.display().to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let t = TmpDb::new(account);
+    let db_path = t.dir.join("thegn.db");
+    let (from, to) = thegn_core::calendar::month_bounds(today.year(), today.month()).unwrap();
+    let fetch = |force: bool| {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let request = register_month_request((today.year(), today.month()));
+        run_month_fetch(
+            cfg.clone(),
+            MonthCoverage {
+                year: today.year(),
+                month: today.month(),
+                covered: widen(from, to),
+            },
+            request,
+            force,
+            tx,
+            None,
+            || Db::open_at(&db_path).ok(),
+        );
+    };
+    let cached = || {
+        t.db.get_calendar_events(i64::MIN / 2, i64::MAX / 2, &[])
+            .unwrap()
+            .len()
+    };
+
+    fetch(false);
+    assert_eq!(cached(), 1, "the first fetch fills the cache");
+
+    // A meeting is added upstream while the account is still fresh.
+    write_refetch_ics(
+        &ics,
+        &[
+            refetch_vevent("first", today),
+            refetch_vevent("second", today),
+        ],
+    );
+    fetch(false);
+    assert_eq!(cached(), 1, "a plain month change honours ttl_secs");
+
+    // The `r` key: the fresh account is fetched again.
+    fetch(true);
+    assert_eq!(cached(), 2, "`r` must re-fetch, not just re-read the cache");
 }

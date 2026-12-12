@@ -2424,6 +2424,7 @@ impl CiActionCtx<'_> {
         month: u32,
         from: chrono::NaiveDate,
         to: chrono::NaiveDate,
+        force: bool,
     ) {
         crate::sched::report_required_result(crate::hydrate_calendar::spawn_month_fetch(
             self.cfg.calendar.clone(),
@@ -2431,6 +2432,7 @@ impl CiActionCtx<'_> {
             month,
             from,
             to,
+            force,
             self.refresh_tx.clone(),
             self.waker.clone(),
         ));
@@ -2497,7 +2499,8 @@ impl CiActionCtx<'_> {
                 month,
                 from,
                 to,
-            } => self.spawn_calendar_fetch(year, month, from, to),
+                force,
+            } => self.spawn_calendar_fetch(year, month, from, to, force),
             DetailAction::FocusWorktree(path) => self.focus_worktree(&path),
             // Intercepted by the loop's Act arm (it owns the workspace-pool /
             // drawer locals this ctx lacks); unreachable here.
