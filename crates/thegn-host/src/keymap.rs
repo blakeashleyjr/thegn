@@ -555,18 +555,29 @@ pub fn chord_hint_for_mode(
         .and_then(|s| s.default_chords.first().copied())
         .map(str::to_string)
         .or_else(|| summon_default_chord(canonical));
+    // `apply_override` resolves each `[keybinds]` id through `Action::from_key`,
+    // so every alias spelling (`diff` for `show-diff`, `pin-3` for
+    // `summon-pin-3`, …) rebinds the action. Match the same way; within one
+    // table the last matching entry in iteration order wins, as it does there.
+    let target = Action::from_key(canonical);
+    let rebinds = |id: &str| match &target {
+        Some(target) => Action::from_key(id).as_ref() == Some(target),
+        None => {
+            id == canonical
+                || legacy_action_id(canonical) == Some(id)
+                || legacy_summon.as_deref() == Some(id)
+        }
+    };
+    let last_override = |table: &std::collections::BTreeMap<String, String>| {
+        table
+            .iter()
+            .filter(|(id, _)| rebinds(id))
+            .last()
+            .map(|(_, c)| c.clone())
+    };
     for layer in cfg.effective_keybinds(None, None) {
-        if let Some(override_chord) = layer
-            .normal
-            .get(canonical)
-            .or_else(|| legacy_action_id(canonical).and_then(|legacy| layer.normal.get(legacy)))
-            .or_else(|| {
-                legacy_summon
-                    .as_deref()
-                    .and_then(|legacy| layer.normal.get(legacy))
-            })
-        {
-            chord = Some(override_chord.clone());
+        if let Some(override_chord) = last_override(&layer.normal) {
+            chord = Some(override_chord);
         }
         let mode_table = match mode {
             Mode::Normal => None,
@@ -574,12 +585,8 @@ pub fn chord_hint_for_mode(
             Mode::VimInsert => Some(&layer.vim_insert),
             Mode::Emacs => Some(&layer.emacs),
         };
-        if let Some(override_chord) = mode_table.and_then(|t| {
-            t.get(canonical)
-                .or_else(|| legacy_action_id(canonical).and_then(|legacy| t.get(legacy)))
-                .or_else(|| legacy_summon.as_deref().and_then(|legacy| t.get(legacy)))
-        }) {
-            chord = Some(override_chord.clone());
+        if let Some(override_chord) = mode_table.and_then(last_override) {
+            chord = Some(override_chord);
         }
     }
     chord.map(|c| c.replace(' ', "-"))
@@ -1276,7 +1283,7 @@ impl KeyMap {
 
     pub fn dispatch(&mut self, mode: Mode, key: Key) -> MatchResult {
         if let Some(matcher) = self.modes.get_mut(&mode) {
-            matcher.feed(key)
+            feed_restarting(matcher, key)
         } else {
             MatchResult::None
         }
@@ -1370,10 +1377,12 @@ impl KeyMap {
             }
             self.app_modes.insert(mode, matcher);
         }
-        self.app_modes
-            .get_mut(&mode)
-            .expect("app matcher initialized")
-            .feed(key)
+        feed_restarting(
+            self.app_modes
+                .get_mut(&mode)
+                .expect("app matcher initialized"),
+            key,
+        )
     }
 
     /// Next-key candidates for the pending prefix in `mode` (drives which-key).
@@ -1416,6 +1425,17 @@ impl KeyMap {
 
 const ALL_MODES: [Mode; 4] = [Mode::Normal, Mode::VimNormal, Mode::VimInsert, Mode::Emacs];
 
+/// Feed `key`, and when it breaks a pending prefix (`Alt m` then `Ctrl q`),
+/// match it again on its own: the prefix is abandoned, but a key that is
+/// itself bound must still fire rather than leak to the focused pane.
+fn feed_restarting(matcher: &mut SequenceMatcher, key: Key) -> MatchResult {
+    let was_pending = !matcher.pending_continuations().is_empty();
+    match matcher.feed(key.clone()) {
+        MatchResult::None if was_pending => matcher.feed(key),
+        result => result,
+    }
+}
+
 /// Parse a chord spelling (`"Ctrl Alt x"`, `"Alt Shift S"`, `"g g"`) into the
 /// key sequence the matcher stores.
 ///
@@ -1432,16 +1452,26 @@ const ALL_MODES: [Mode; 4] = [Mode::Normal, Mode::VimNormal, Mode::VimInsert, Mo
 /// onto one chord each, so the case rule stays — pick the spelling you mean.
 pub(crate) fn parse_chord(s: &str) -> Result<Vec<Key>, String> {
     let mut out = Vec::new();
-    // `-` doubles as a separator ("Ctrl-Alt-x") — but only BETWEEN word
-    // characters, so a literal `-` KEY ("Ctrl Alt -") stays a key instead of
-    // dissolving into a dangling modifier.
+    // `-` doubles as a separator ("Ctrl-Alt-x") — BETWEEN word characters, or
+    // right after a modifier name when a key follows ("Ctrl-Alt-/",
+    // "Ctrl-Alt--", the display form `chord_hint_for` produces). A `-` that
+    // starts a token ("Ctrl Alt -") stays a literal key instead of dissolving
+    // into a dangling modifier.
     let chars: Vec<char> = s.chars().collect();
     let mut normalized = String::with_capacity(s.len());
+    let mut word = String::new();
     for (i, c) in chars.iter().enumerate() {
+        let next = chars.get(i + 1);
         let separator = *c == '-'
             && i > 0
-            && chars[i - 1].is_ascii_alphanumeric()
-            && chars.get(i + 1).is_some_and(|n| n.is_ascii_alphanumeric());
+            && ((chars[i - 1].is_ascii_alphanumeric()
+                && next.is_some_and(|n| n.is_ascii_alphanumeric()))
+                || (is_modifier_name(&word) && next.is_some_and(|n| !n.is_whitespace())));
+        if separator || c.is_whitespace() {
+            word.clear();
+        } else {
+            word.push(*c);
+        }
         normalized.push(if separator { ' ' } else { *c });
     }
     let toks: Vec<&str> = normalized.split_whitespace().collect();
@@ -1497,6 +1527,14 @@ pub(crate) fn parse_chord(s: &str) -> Result<Vec<Key>, String> {
     }
 
     Ok(out)
+}
+
+/// Whether `word` is a modifier token `parse_chord` accepts (case-insensitive).
+fn is_modifier_name(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "ctrl" | "control" | "alt" | "opt" | "option" | "super" | "cmd" | "mod" | "win" | "shift"
+    )
 }
 
 /// The default keymap follows a four-rule modifier grammar so every chord is
@@ -2142,6 +2180,108 @@ mod tests {
                 Modifiers::CTRL | Modifiers::ALT
             )]
         );
+    }
+
+    #[test]
+    fn dash_separated_chords_with_punctuation_keys_parse() {
+        // The dashed display form (`chord_hint_for`, the help pages'
+        // `Ctrl-Alt-/`) must parse back to the same chord as the spaced form.
+        for (dashed, spaced) in [
+            ("Ctrl-Alt-/", "Ctrl Alt /"),
+            ("Ctrl-/", "Ctrl /"),
+            ("Alt-`", "Alt `"),
+            ("Alt-.", "Alt ."),
+            ("Ctrl-Alt--", "Ctrl Alt -"),
+            ("Ctrl--", "Ctrl -"),
+            ("Alt-m-.", "Alt m ."),
+            ("Ctrl-Alt-s", "Ctrl Alt s"),
+        ] {
+            assert_eq!(
+                parse_chord(dashed),
+                parse_chord(spaced),
+                "{dashed:?} should parse like {spaced:?}"
+            );
+        }
+        // Every default chord survives the display round trip.
+        for spec in ACTION_SPECS {
+            for chord in spec.default_chords {
+                let dashed = chord.replace(' ', "-");
+                assert_eq!(
+                    parse_chord(&dashed),
+                    parse_chord(chord),
+                    "display form {dashed:?} of {chord:?} must parse back"
+                );
+            }
+        }
+        // A token-initial `-` is still the literal key, and a trailing
+        // modifier is still rejected.
+        assert!(parse_chord("Ctrl-").is_err());
+    }
+
+    #[test]
+    fn bound_chord_after_an_abandoned_prefix_still_fires() {
+        // `Alt m` is the media leader; pressing a global chord instead of a
+        // media key must run that chord, not forward it to the pane.
+        let mut map = default_keymap();
+        let alt_m = Key::modified(KeyCode::Char('m'), Modifiers::ALT);
+        assert_eq!(map.dispatch(Mode::Normal, alt_m.clone()), MatchResult::Pending);
+        assert_eq!(
+            map.dispatch(Mode::Normal, Key::ctrl('q')),
+            MatchResult::Matched(Action::Quit)
+        );
+        // An unbound key after a prefix still falls through, and the matcher
+        // is left clean.
+        assert_eq!(map.dispatch(Mode::Normal, alt_m.clone()), MatchResult::Pending);
+        assert_eq!(map.dispatch(Mode::Normal, Key::char('z')), MatchResult::None);
+        assert_eq!(
+            map.dispatch(Mode::Normal, Key::modified(KeyCode::Char('w'), Modifiers::ALT)),
+            MatchResult::Matched(Action::NewWorktree)
+        );
+        // A key that starts another sequence re-arms as that prefix.
+        assert_eq!(map.dispatch(Mode::Normal, alt_m.clone()), MatchResult::Pending);
+        assert_eq!(map.dispatch(Mode::Normal, alt_m), MatchResult::Pending);
+        // Emacs: `Ctrl x` then the global palette chord.
+        assert_eq!(map.dispatch(Mode::Emacs, Key::ctrl('x')), MatchResult::Pending);
+        assert_eq!(
+            map.dispatch(Mode::Emacs, Key::modified(KeyCode::Char(' '), Modifiers::CTRL)),
+            MatchResult::Matched(Action::OpenPalette)
+        );
+        // The plugin-app matcher restarts the same way.
+        assert_eq!(map.dispatch_app(Mode::Emacs, Key::ctrl('x')), MatchResult::Pending);
+        assert_eq!(
+            map.dispatch_app(Mode::Emacs, Key::from_code(KeyCode::Function(2))),
+            MatchResult::Matched(Action::PluginAppDrafts)
+        );
+    }
+
+    #[test]
+    fn chord_hint_honours_alias_keybind_ids() {
+        // `apply_override` accepts any `from_key` alias; the hint must follow.
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.keybinds.insert("diff".into(), "Alt D".into());
+        cfg.keybinds.insert("pin-3".into(), "F5".into());
+        cfg.keybinds.insert("fullscreen".into(), "Alt Z".into());
+        let mut map = default_keymap_for(&cfg, None, None);
+        assert_eq!(
+            map.dispatch(
+                Mode::Normal,
+                Key::modified(KeyCode::Char('D'), Modifiers::ALT)
+            ),
+            MatchResult::Matched(Action::Diff)
+        );
+        assert_eq!(chord_hint_for(&cfg, "show-diff").as_deref(), Some("Alt-D"));
+        assert_eq!(chord_hint_for(&cfg, "summon-pin-3").as_deref(), Some("F5"));
+        assert_eq!(chord_hint_for(&cfg, "zoom").as_deref(), Some("Alt-Z"));
+        // Mode tables match aliases too.
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.keybinds
+            .emacs
+            .insert("tool-diff".into(), "Ctrl x d".into());
+        assert_eq!(
+            chord_hint_for_mode(&cfg, "show-diff", Mode::Emacs).as_deref(),
+            Some("Ctrl-x-d")
+        );
+        assert_eq!(chord_hint_for(&cfg, "show-diff").as_deref(), Some("Alt-/"));
     }
 
     #[test]
