@@ -23,6 +23,7 @@ pub(crate) async fn profile_env(
     let request: ProfileEnvRequest = decode(req)?;
     let profile = request.profile;
     validate_profile_name(&profile)?;
+    let audit_profile = audit_profile_name(&profile);
     let kind = authorize(&svc.config, &caller, &profile)?;
     let cfg = std::sync::Arc::clone(&svc.config);
     let name = profile.clone();
@@ -32,7 +33,7 @@ pub(crate) async fn profile_env(
             .map_err(|error| ControlError::Internal(error.into()))?
             .map_err(|error| ControlError::NotFound(error.to_string()))?;
     tracing::info!(
-        profile = %profile,
+        profile = %audit_profile,
         caller = kind,
         servers = reply.servers.len(),
         "mcp_proxy.profile_env served"
@@ -40,19 +41,26 @@ pub(crate) async fn profile_env(
     encode(&reply)
 }
 
-/// Refuse a profile name that is empty, longer than 128 bytes, or carries a
-/// control or format character (line separators, bidi overrides, zero-width
-/// marks): it reaches the served and refused log lines verbatim.
+/// Refuse an empty profile name or one longer than 128 bytes.
 fn validate_profile_name(profile: &str) -> Result<(), ControlError> {
-    if profile.is_empty()
-        || profile.len() > 128
-        || profile
-            .chars()
-            .any(thegn_core::terminal_text::is_terminal_sensitive)
-    {
+    if profile.is_empty() || profile.len() > 128 {
         return Err(ControlError::InvalidArgument("invalid profile name".into()));
     }
     Ok(())
+}
+
+/// Escape terminal-sensitive scalars before including a profile name in an
+/// audit event. The original name remains available for authorization/lookup.
+fn audit_profile_name(profile: &str) -> String {
+    let mut safe = String::with_capacity(profile.len());
+    for ch in profile.chars() {
+        if thegn_core::terminal_text::is_terminal_sensitive(ch) {
+            safe.push_str(&format!("\\u{{{:x}}}", ch as u32));
+        } else {
+            safe.push(ch);
+        }
+    }
+    safe
 }
 
 /// Who may read `profile`'s env: an admin caller (any profile), or a
@@ -75,8 +83,9 @@ fn authorize(
     if is_lead && lead_profile == Some(profile) {
         return Ok("lead");
     }
+    let audit_profile = audit_profile_name(profile);
     tracing::info!(
-        profile = %profile,
+        profile = %audit_profile,
         lead = is_lead,
         "mcp_proxy.profile_env refused: the profile is bound to the Lead"
     );
@@ -85,7 +94,7 @@ fn authorize(
 
 #[cfg(test)]
 mod tests {
-    use super::{authorize, validate_profile_name};
+    use super::{audit_profile_name, authorize, validate_profile_name};
     use thegn_core::config::Config;
     use thegn_svc::control::{ControlError, ProfileEnvCaller};
 
@@ -155,9 +164,9 @@ mod tests {
     }
 
     #[test]
-    fn profile_env_rejects_invalid_profile_names() {
+    fn profile_env_rejects_empty_and_oversized_profile_names() {
         assert!(validate_profile_name("lead").is_ok());
-        for bad in ["", "lead\nforged line", &"x".repeat(129)] {
+        for bad in ["", &"x".repeat(129)] {
             assert!(matches!(
                 validate_profile_name(bad),
                 Err(ControlError::InvalidArgument(_))
@@ -165,28 +174,27 @@ mod tests {
         }
     }
 
-    /// A Read-scoped caller's refused request logs the name verbatim, so a
-    /// line separator or bidi override must be refused like a C0 control:
-    /// either can forge or visually reorder the daemon's audit line.
     #[test]
-    fn profile_env_rejects_line_separators_and_bidi_controls() {
-        for bad in [
-            "lead\u{2028}forged line",
-            "lead\u{2029}forged",
-            "lead\u{202e}dael",
-            "lead\u{2066}x\u{2069}",
-            "lead\u{200b}",
-            "\u{feff}lead",
-        ] {
-            assert!(
-                matches!(
-                    validate_profile_name(bad),
-                    Err(ControlError::InvalidArgument(_))
-                ),
-                "{bad:?} must be refused"
-            );
-        }
-        // Ordinary non-ASCII names stay valid.
-        assert!(validate_profile_name("équipe").is_ok());
+    fn profile_env_escapes_audit_name_and_preserves_admin_profile_lookup() {
+        let profile = "lead\u{00ad}";
+        assert_eq!(audit_profile_name(profile), r"lead\u{ad}");
+        assert!(validate_profile_name(profile).is_ok());
+        assert_eq!(
+            authorize(&Config::default(), &caller(None, true), profile).unwrap(),
+            "admin"
+        );
+
+        let server: thegn_core::mcp::config::McpServerConfig =
+            serde_json::from_value(serde_json::json!({
+                "command": ["true"],
+                "env": { "K": "literal" },
+                "proxy": { "tools": ["*"] },
+            }))
+            .unwrap();
+        let mut cfg = Config::default();
+        cfg.mcp_servers.insert("todoist".into(), server);
+        cfg.mcp_proxy.profiles.insert(profile.into(), vec!["todoist".into()]);
+        let reply = crate::mcp_proxy::resolve_profile_env(&cfg, profile).unwrap();
+        assert_eq!(reply.env_for("todoist").unwrap()["K"], "literal");
     }
 }
