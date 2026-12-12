@@ -6,6 +6,49 @@ TBD - created by archiving change harden-pipeline-slot-accounting. Update Purpos
 
 ## Requirements
 
+### Requirement: Named workflow contracts are validated before use
+
+The configuration SHALL support named `[workflows.<name>]` charts with an
+optional start step, ordered steps, conditional `next` rules, workflow
+selection rules, and a pause switch. Conditions SHALL use exactly one label,
+path, verdict, tests, cost, or visits atom, or one `all`, `any`, or `not`
+combinator. Selection SHALL prefer an explicit choice,
+then the first matching `labels_any` rule, then `[workflow].default`. A
+conditional rule SHALL contain one valid atom or combinator expression, and an
+unconditional transition SHALL be last. Every start, transition, exhaustion,
+dependency, template, verdict, and lead-decision choice target SHALL name a
+configured step. A
+`lead_decision` step SHALL declare at least one choice. Cycles SHALL include a
+positive `max_visits` or `max_step_runs` bound; `max_visits` SHALL name a valid
+`on_exhausted` target. Setting `[workflow].paused` SHALL be accepted as the
+workflow pause policy. Existing `[pipeline]` charts SHALL continue to decode
+with their existing shape.
+
+#### Scenario: Ordered workflow selection uses first match
+
+- **WHEN** multiple selection entries match an issue's labels
+- **THEN** the first configured matching workflow is selected after any
+  explicit workflow choice, and `[workflow].default` is used only when no rule
+  matches
+
+#### Scenario: Invalid workflow conditions and targets are refused
+
+- **WHEN** a workflow contains a malformed condition or references an
+  undefined start, transition, exhaustion, or choice target
+- **THEN** config validation reports the invalid expression or target
+
+#### Scenario: Unbounded loops and undecided lead steps are refused
+
+- **WHEN** a workflow cycle has no visit or run bound, or a `lead_decision`
+  step has no choices
+- **THEN** config validation reports the missing bound or choices
+
+#### Scenario: Legacy pipeline charts still decode
+
+- **WHEN** a configuration contains the existing `[pipeline]` and
+  `[[pipeline.stages]]` shape without named workflows
+- **THEN** the pipeline stages and their `next` links decode unchanged
+
 ### Requirement: MCP can launch and durably track one configured agent
 
 thegn SHALL expose a write-scoped `agent.dispatch` MCP action that accepts a
