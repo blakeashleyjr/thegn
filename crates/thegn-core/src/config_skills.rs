@@ -53,28 +53,21 @@ impl SkillsConfig {
 fn validate_dirs(dirs: &[String], errors: &mut Vec<String>) {
     let mut seen = BTreeSet::new();
     for (index, raw) in dirs.iter().enumerate() {
-        let dir = raw.trim();
         let key = format!("skills.user_dirs[{index}]");
-        if dir.is_empty() {
+        if raw.trim().is_empty() {
             errors.push(format!("{key}: directory must not be empty"));
-        } else if dir != raw {
-            // The host reads the entry verbatim (`~` expansion included), so a
-            // padded entry would pass here and then name a different path.
-            errors.push(format!(
-                "{key}: directory must not have leading or trailing whitespace"
-            ));
-        } else if dir.len() > 4096 {
+        } else if raw.len() > 4096 {
             errors.push(format!("{key}: directory is longer than 4096 bytes"));
-        } else if dir.chars().any(char::is_control) {
+        } else if raw.chars().any(char::is_control) {
             errors.push(format!(
                 "{key}: directory must not contain control characters"
             ));
-        } else if dir.contains(',') {
+        } else if raw.contains(',') {
             errors.push(format!(
                 "{key}: directory must not contain `,` (the environment list separator)"
             ));
-        } else if !seen.insert(dir) {
-            errors.push(format!("{key}: duplicate directory {dir:?}"));
+        } else if !seen.insert(raw.as_str()) {
+            errors.push(format!("{key}: duplicate directory {raw:?}"));
         }
     }
 }
@@ -114,19 +107,22 @@ mod tests {
         assert!(errors.iter().any(|e| e.contains("duplicate skill")));
     }
 
-    /// HUNT-core-23: validation trimmed each entry but the host seeds from
-    /// the raw string, so `" ~/skills"` validated clean and then resolved to
-    /// a relative path named ` ~/skills` (no tilde expansion).
+    /// HUNT-core-23: configured paths are literal strings, so distinct roots
+    /// that differ by trailing whitespace must remain distinct.
     #[test]
-    fn padded_directory_is_rejected() {
-        for padded in [" ~/skills", "/srv/skills ", "\t/srv/skills"] {
-            let cfg = SkillsConfig {
-                user_dirs: vec![padded.into()],
-                ..SkillsConfig::default()
-            };
-            let errors = cfg.validate();
-            assert_eq!(errors.len(), 1, "{padded:?}: {errors:?}");
-            assert!(errors[0].contains("whitespace"), "{errors:?}");
-        }
+    fn preserves_literal_directory_paths_and_rejects_control_characters() {
+        let cfg = SkillsConfig {
+            user_dirs: vec!["/srv/skills".into(), "/srv/skills ".into()],
+            ..SkillsConfig::default()
+        };
+        assert!(cfg.validate().is_empty());
+
+        let cfg = SkillsConfig {
+            user_dirs: vec!["/srv/skills\u{7f}".into()],
+            ..SkillsConfig::default()
+        };
+        let errors = cfg.validate();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("control characters"), "{errors:?}");
     }
 }

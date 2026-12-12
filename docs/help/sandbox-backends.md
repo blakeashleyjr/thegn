@@ -279,8 +279,10 @@ object store, the worktree's own metadata and the lane branch's ref directory
 such as `refs/heads/tg/`, with `main`, tags, hooks and config kept
 read-only), `push-lane` or `full`. `push_refs` and `deny_refs` take ref globs
 with a trailing `/*` (one level) or `/**` (any depth); the rest of a glob
-must be a valid git ref name (no spaces, `~^:?[\`, `@{`, or `.`-leading or
-`.lock` components), otherwise `config validate` reports it. The merge target
+must be a valid git ref prefix (no spaces, `~^:?[\`, `@{`, or `.`-leading or
+`.lock` components). A ref pattern without a wildcard also cannot end in `.`;
+a wildcard may follow a component ending in `.`, as in
+`refs/heads/release./*`. Otherwise `config validate` reports the glob. The merge target
 and default branches are always denied. Only `refs/heads/` branches are
 accepted back from a sandbox. Set it globally or per `[env.<name>.sandbox.git]`; a
 repository's `.thegn.toml` cannot set it. `mode = "full"` still lets a sandbox

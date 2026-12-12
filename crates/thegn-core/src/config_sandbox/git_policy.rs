@@ -69,7 +69,7 @@ pub fn ref_glob_error(pattern: &str) -> Option<String> {
     // so the glob would silently match nothing (a `deny_refs` entry with a
     // stray space protects no branch).
     if stem.contains("@{")
-        || stem.ends_with('.')
+        || pattern.ends_with('.')
         || stem
             .chars()
             .any(|c| c.is_ascii_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '[' | '\\'))
@@ -593,10 +593,21 @@ mod tests {
         for good in [
             "refs/heads/tg/a.b@c",
             "refs/heads/release-1.2/*",
+            "refs/heads/release./*",
+            "refs/heads/release./**",
             "refs/tags/**",
         ] {
             assert_eq!(ref_glob_error(good), None, "{good:?}");
         }
+        assert!(ref_glob_matches(
+            "refs/heads/release./*",
+            "refs/heads/release./candidate"
+        ));
+        assert!(ref_glob_matches(
+            "refs/heads/release./**",
+            "refs/heads/release./candidate/next"
+        ));
+        assert!(ref_glob_error("refs/heads/release.").is_some());
         let warns = validate(&SandboxGitConfig {
             deny_refs: vec!["refs/heads/main ".into()],
             ..SandboxGitConfig::default()
