@@ -924,9 +924,24 @@ impl DaemonSource {
             .await?;
         // A just-opened session has no history yet; claim the cell so a later
         // reconnect on this pane counts as a re-attach.
-        let session = self
+        let session = match self
             .attach_session(&info.id, spec.cols, spec.rows, true)
-            .await?;
+            .await
+        {
+            Ok(session) => session,
+            Err(error) => {
+                // The pane fails with no session id to resume, so nothing
+                // would ever reattach or reap the shell just opened.
+                if let Err(kill_error) = self.client.kill(&info.id).await {
+                    tracing::warn!(
+                        target: "thegn::daemon",
+                        session = %info.id,
+                        "attach after open failed and the orphaned session could not be killed: {kill_error:#}"
+                    );
+                }
+                return Err(error);
+            }
+        };
         self.attached_once
             .store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(session)
@@ -2428,6 +2443,62 @@ mod tests {
             last_client: Default::default(),
         };
         assert!(source.session_absent("live").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_attach_after_open_kills_the_orphaned_session() {
+        use axum::{
+            Router,
+            routing::{delete, post},
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let killed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = killed.clone();
+        // No attach route: the websocket handshake is refused after the open.
+        let app = Router::new()
+            .route(
+                "/v1/sessions",
+                post(|| async {
+                    axum::Json(SessionInfo {
+                        id: "opened".into(),
+                        ..Default::default()
+                    })
+                }),
+            )
+            .route(
+                "/v1/sessions/{id}",
+                delete(
+                    move |axum::extract::Path(id): axum::extract::Path<String>| {
+                        let seen = seen.clone();
+                        async move {
+                            seen.lock().unwrap().push(id);
+                            axum::Json(serde_json::json!({"ok": true}))
+                        }
+                    },
+                ),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let source = DaemonSource {
+            client: ControlClient::new(ControlAddr::Tcp {
+                addr: address.to_string(),
+                token: "fixture".into(),
+            }),
+            worktree: None,
+            attached_once: Default::default(),
+            gap_tracker: gap_tracker(Duration::ZERO),
+        };
+        let spec = ExecSpec {
+            argv: vec!["sh".into()],
+            tty: true,
+            rows: 24,
+            cols: 80,
+            env: Vec::new(),
+            cwd: None,
+        };
+        assert!(source.open_and_attach(&spec).await.is_err());
+        assert_eq!(*killed.lock().unwrap(), vec!["opened".to_string()]);
+        server.abort();
     }
 
     #[tokio::test]

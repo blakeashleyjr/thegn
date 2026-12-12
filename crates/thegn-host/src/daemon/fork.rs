@@ -89,6 +89,9 @@ pub(crate) async fn spawn_session(
         ..Default::default()
     }));
     let (msg_tx, msg_rx) = mpsc::channel(64);
+    // The actor owns the handoff and removes it at teardown, but a refused
+    // registration below drops the actor without ever running it.
+    let refused_handoff = request.handoff.clone();
     let actor = SessionActor::new(
         meta.clone(),
         live.clone(),
@@ -116,6 +119,7 @@ pub(crate) async fn spawn_session(
     let mut sessions = service.sessions.lock().await;
     if !service.accepting.load(std::sync::atomic::Ordering::Acquire) {
         drop(sessions);
+        cleanup_handoff(refused_handoff.as_deref());
         if process_owner
             .terminate_and_reap_off_runtime()
             .await
