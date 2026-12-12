@@ -105,7 +105,7 @@ fn bridge_git_argv(loc: &GitLoc, args: &[&str]) -> Vec<String> {
 /// commits yet), else `None`. The id depends on the repository's object format.
 fn unborn_head_empty_tree(loc: &GitLoc) -> Result<Option<String>> {
     let (exit, _) = run_status(loc, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
-    if exit == 0 {
+    if classify_presence_exit(exit, "HEAD")? {
         return Ok(None);
     }
     let (exit, format) = run_status(loc, &["rev-parse", "--show-object-format"])?;
@@ -577,32 +577,40 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
         path: &str,
         max_lines: usize,
     ) -> Result<Vec<Hunk>> {
-        // An unborn HEAD has nothing to diff against; use the empty tree, as
-        // `CliGit::diff_files` does, so the preview matches the Changes list.
-        let unborn_base;
-        let base = if base == "HEAD"
-            && let Some(empty) = unborn_head_empty_tree(loc)?
-        {
-            unborn_base = empty;
-            unborn_base.as_str()
-        } else {
-            base
-        };
         // External diff and textconv drivers are repo-configurable helpers that
         // emit output the parser cannot use and must not execute during reads.
-        let out = run(
-            loc,
-            &[
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "-U3",
-                base,
-                "--",
-                path,
-            ],
-        )?;
+        let args = [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "-U3",
+            base,
+            "--",
+            path,
+        ];
+        let out = match run(loc, &args) {
+            Ok(out) => return Ok(parse_unified_hunks(&out, max_lines)),
+            Err(diff_error) if base == "HEAD" => {
+                // Only probe for an unborn HEAD after the ordinary diff fails;
+                // valid HEAD previews stay on their original single Git call.
+                let Some(empty_tree) = unborn_head_empty_tree(loc)? else {
+                    return Err(diff_error);
+                };
+                let unborn_args = [
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "-U3",
+                    empty_tree.as_str(),
+                    "--",
+                    path,
+                ];
+                run(loc, &unborn_args)?
+            }
+            Err(diff_error) => return Err(diff_error),
+        };
         Ok(parse_unified_hunks(&out, max_lines))
     }
 
@@ -2969,13 +2977,13 @@ impl GitBackend for CliGit {
     }
 
     fn current_branch(&self, loc: &GitLoc) -> Result<String> {
-        // `symbolic-ref` names an unborn branch too (`rev-parse --abbrev-ref
-        // HEAD` exits 128 before the first commit) and, like gix, never
-        // disambiguates to `heads/<name>`. Exit 1 is a detached HEAD.
-        let (exit, out) = run_status(loc, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+        // The full ref avoids Git's short-name disambiguation when a tag has
+        // the same name as the checked-out branch. It names unborn branches
+        // too; exit 1 is a detached HEAD.
+        let (exit, out) = run_status(loc, &["symbolic-ref", "--quiet", "HEAD"])?;
         match exit {
             0 => {
-                let name = out.trim();
+                let name = out.trim().strip_prefix("refs/heads/").unwrap_or(out.trim());
                 anyhow::ensure!(!name.is_empty(), "git symbolic-ref HEAD returned no name");
                 Ok(name.to_string())
             }
@@ -4398,6 +4406,9 @@ mod tests {
         assert!(classify_presence_exit(0, "probe").unwrap());
         assert!(!classify_presence_exit(1, "probe").unwrap());
         assert!(classify_presence_exit(128, "probe").is_err());
+        // A remote transport failure is not an unborn branch, even if a later
+        // object-format command might succeed after the connection recovers.
+        assert!(classify_presence_exit(255, "HEAD").is_err());
     }
 
     #[test]
@@ -4598,6 +4609,9 @@ mod tests {
         assert_eq!(GixGit::new().current_branch(&loc).unwrap(), "main");
 
         repo.commit_file("a.txt", "a\n", "first");
+        // A same-named tag makes `symbolic-ref --short HEAD` ambiguous and
+        // can produce `heads/main` instead of the checked-out branch name.
+        testutil::git_in(&repo.dir, &["tag", "main"]);
         assert_eq!(CliGit.current_branch(&loc).unwrap(), "main");
         let head = repo.head();
         testutil::git_in(&repo.dir, &["checkout", "-q", "--detach", &head]);
@@ -4691,7 +4705,9 @@ mod tests {
         let out = thegn_core::util::git_cmd(&repo.dir)
             .args(GIT_FIXTURE_OVERRIDES)
             .args(["rebase", "-i", "HEAD~1"])
-            .env("GIT_SEQUENCE_EDITOR", format!("sh {}", editor.display()))
+            .env("GIT_SEQUENCE_EDITOR", "sh .git/seq-editor.sh")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .env("GIT_AUTHOR_NAME", "t")
             .env("GIT_AUTHOR_EMAIL", "t@e")
             .env("GIT_COMMITTER_NAME", "t")
@@ -4724,6 +4740,33 @@ mod tests {
             empty_tree_oid("sha256"),
             "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_head_probe_does_not_fall_back_to_object_format() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_git = dir.path().join("fake-git");
+        std::fs::write(
+            &fake_git,
+            "#!/bin/sh\ncase \"$3\" in\n  *'rev-parse --verify'*) exit 255 ;;\n  *'--show-object-format'*) echo sha1; exit 0 ;;\nesac\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let loc = GitLoc::provider(
+            vec![
+                "sh".into(),
+                "-c".into(),
+                "exec \"$0\" \"$@\"".into(),
+                fake_git.to_string_lossy().into_owned(),
+            ],
+            "/remote/repo",
+        );
+
+        let error = unborn_head_empty_tree(&loc).unwrap_err();
+        assert!(error.to_string().contains("HEAD probe failed with exit 255"));
     }
 
     #[test]
