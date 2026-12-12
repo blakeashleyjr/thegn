@@ -1244,7 +1244,7 @@ pub(crate) fn run_outcome_cancellable(
     }
     if task.credential_free {
         cmd.env_clear();
-        for (key, value) in credential_free_env(std::env::vars()) {
+        for (key, value) in credential_free_env(utf8_env_vars(std::env::vars_os())) {
             cmd.env(key, value);
         }
         for (key, value) in AGENT_GIT_CONFIG {
@@ -2133,6 +2133,18 @@ where
         .into_iter()
         .filter(|(key, _)| credential_free_key(key))
         .collect()
+}
+
+/// Keep only the environment entries that are valid UTF-8. `std::env::vars()`
+/// panics on the first non-Unicode name or value, and an inherited variable the
+/// agent does not need must not take down the queue worker; such an entry could
+/// not pass the credential-free allowlist anyway.
+fn utf8_env_vars<I>(vars: I) -> impl Iterator<Item = (String, String)>
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    vars.into_iter()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
 }
 
 fn credential_free_sandbox(
@@ -3543,6 +3555,20 @@ mod tests {
             .expect("bounded rendered prompt should fit the command transport");
         assert!(command.len() <= MAX_RENDERED_COMMAND_BYTES);
         const { assert!(MAX_RENDERED_COMMAND_BYTES < 128 * 1024) };
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_inherited_env_entries_are_skipped_not_fatal() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let vars = vec![
+            (OsString::from("PATH"), OsString::from("/usr/bin")),
+            (OsString::from("LANG"), OsString::from_vec(vec![0xff, 0xfe])),
+            (OsString::from_vec(vec![b'B', 0xff]), OsString::from("x")),
+        ];
+        let kept = credential_free_env(utf8_env_vars(vars));
+        assert_eq!(kept, vec![("PATH".to_string(), "/usr/bin".to_string())]);
     }
 
     #[test]
