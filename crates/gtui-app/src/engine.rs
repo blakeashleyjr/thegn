@@ -159,6 +159,8 @@ pub struct QueryEngine {
     gate: Arc<WakeGate>,
 }
 
+/// Floor for the refresh period; `tokio::time::interval` rejects zero.
+const MIN_REFRESH: Duration = Duration::from_millis(1);
 /// Bound dashboard fan-out independently of dashboard size.
 const MAX_CONCURRENT_PANELS: usize = 4;
 /// Bound completed panel results waiting for the UI to drain them.
@@ -253,7 +255,9 @@ impl QueryEngine {
     }
 
     async fn run(mut self, mut cmd_rx: mpsc::UnboundedReceiver<EngineCmd>) {
-        let mut ticker = interval(self.refresh);
+        // `interval` panics on a zero period, which would silently kill this
+        // detached task and leave every panel `Loading` forever.
+        let mut ticker = interval(self.refresh.max(MIN_REFRESH));
         // `interval` fires immediately on the first tick (initial load), then on
         // the cadence; skip catch-up bursts if the machine was asleep.
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -708,6 +712,13 @@ mod tests {
                 Ok(Vec::new())
             })
         }
+    }
+
+    #[tokio::test]
+    async fn zero_refresh_period_does_not_kill_the_engine() {
+        let (cmd, mut updates, _, _, _) = spawn_counting(1, Duration::ZERO);
+        receive_updates(&mut updates, 1).await;
+        drop(cmd);
     }
 
     #[tokio::test]
