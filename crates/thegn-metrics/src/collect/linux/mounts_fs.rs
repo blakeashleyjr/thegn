@@ -82,9 +82,10 @@ impl FilesystemIo for RealFilesystemIo {
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "mountinfo is not open"))?;
         file.seek(SeekFrom::Start(0))?;
-        let mut text = String::new();
-        file.read_to_string(&mut text)?;
-        Ok(text)
+        // Mount points may hold raw non-UTF-8 bytes; do not drop the whole table.
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
     fn statvfs(&mut self, mount: &Path) -> io::Result<StatvfsData> {
         let stats = nix::sys::statvfs::statvfs(mount).map_err(io::Error::from)?;

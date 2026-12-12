@@ -390,3 +390,18 @@ fn truncates_after_sixty_four_unique_superblocks_and_backstop_rereads() {
     let _frame = sample(&mut collector, 30_001);
     assert_eq!(collector.io.reads, 2);
 }
+
+#[test]
+fn non_utf8_mountinfo_bytes_do_not_make_the_collector_absent() {
+    use crate::collect::health::Absent;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mountinfo");
+    let mut bytes = b"1 1 8:1 / / rw - ext4 /dev/sda1 rw\n".to_vec();
+    bytes.extend_from_slice(b"2 1 8:2 / /mnt/caf\xe9 rw - ext4 /dev/sda2 rw\n");
+    std::fs::write(&path, bytes).unwrap();
+    let mut collector = FilesystemsCollector::at(&path, dir.path().join("btrfs"));
+    let health = collector.discover(&Env::default());
+    assert_ne!(health, Health::Absent(Absent::NoHardware));
+    let frame = sample(&mut collector, 0);
+    assert_eq!(frame.parts.filesystems.rows.len(), 2);
+}
