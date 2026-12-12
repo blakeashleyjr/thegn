@@ -28,6 +28,7 @@ IMAGES=(
   "debian:12 $GNU_TARGET gnu"
   "fedora:41 $GNU_TARGET gnu"
   "ubuntu:20.04 $MUSL_TARGET musl"
+  "alpine:3.21 $MUSL_TARGET musl"
 )
 
 # Runs inside each container as root with the release directory mounted at
@@ -46,6 +47,8 @@ if command -v apt-get >/dev/null 2>&1; then
   apt-get install -y -qq git tar ca-certificates >/dev/null
 elif command -v dnf >/dev/null 2>&1; then
   dnf install -y -q git tar >/dev/null
+elif command -v apk >/dev/null 2>&1; then
+  apk add --no-cache git tar >/dev/null
 fi
 stage="$(mktemp -d)"
 tar -xzf "/dl/$TARBALL" -C "$stage"

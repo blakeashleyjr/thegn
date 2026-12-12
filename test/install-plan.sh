@@ -19,6 +19,41 @@ cp -R "$repo/packaging/macos/." "$install_repo/packaging/macos/"
 printf '#!/usr/bin/env sh\nexit 0\n' >"$install_repo/target/release/thegn"
 chmod 0755 "$install_repo/target/release/thegn"
 
+# The published tarball instructions must stop at a failed checksum before
+# extraction or installation can replace an existing binary. Keep the README
+# snippets fail-fast and in checksum-before-extract/install order.
+for readme in "$repo/README.md"; do
+  mapfile -t install_blocks < <(awk '
+    /^```sh$/ { in_shell=1; block=""; next }
+    in_shell && /^```$/ {
+      if (block ~ /TAG=vREPLACE_WITH_RELEASE_TAG/) print block
+      in_shell=0
+      next
+    }
+    in_shell { block=block $0 "\n" }
+  ' "$readme")
+  [[ ${#install_blocks[@]} -ge 2 ]] || {
+    echo "README is missing the Linux and macOS tarball install examples" >&2
+    exit 1
+  }
+  for block in "${install_blocks[@]}"; do
+    [[ $block == $'set -e\n'* ]] || {
+      echo "tarball install example must stop on checksum failure before installation" >&2
+      exit 1
+    }
+    checksum_line="$(grep -nE '^[[:space:]]*(sha256sum|shasum -a 256) -c' <<<"$block" | head -n 1 | cut -d: -f1)"
+    attestation_line="$(grep -n '^# gh attestation verify ' <<<"$block" | head -n 1 | cut -d: -f1)"
+    extract_line="$(grep -n '^tar -xzf ' <<<"$block" | head -n 1 | cut -d: -f1)"
+    install_line="$(grep -n '^install -m 755 ' <<<"$block" | head -n 1 | cut -d: -f1)"
+    [[ -n $checksum_line && -n $extract_line && -n $install_line &&
+      -n $attestation_line && $checksum_line -lt $attestation_line &&
+      $attestation_line -lt $extract_line && $attestation_line -lt $install_line ]] || {
+      echo "tarball install example must verify checksum and provenance before extraction and installation" >&2
+      exit 1
+    }
+  done
+done
+
 # Launcher integration is per-platform, because the registry is: a freedesktop
 # `.desktop` entry on Linux/BSD, a generated `thegn.app` bundle on macOS, and
 # nothing on Windows. Mirror install.sh's predicates EXACTLY (keep these in

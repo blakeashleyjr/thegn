@@ -59,13 +59,21 @@ For a no-build Linux x86_64 install, use the published release tarball (the same
 distributions, and put `$HOME/.local/bin` on `PATH`:
 
 ```sh
+set -e
 TAG=vREPLACE_WITH_RELEASE_TAG
 TARGET=x86_64-unknown-linux-gnu
 ARCHIVE="thegn-${TAG}-${TARGET}.tar.gz"
 CHECKSUM="thegn-${TAG}-${TARGET}.sha256"
 curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${ARCHIVE}"
 curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${CHECKSUM}"
-sha256sum -c "$CHECKSUM"
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256sum -c "$CHECKSUM" || exit 1
+else
+  shasum -a 256 -c "$CHECKSUM" || exit 1
+fi
+# Optional provenance check before installing (requires authenticated GitHub CLI).
+# Uncomment this line when GitHub CLI is installed and authenticated:
+# gh attestation verify "$ARCHIVE" --repo blakeashleyjr/thegn
 tar -xzf "$ARCHIVE" thegn thegn-musl
 mkdir -p "$HOME/.local/bin"
 install -m 755 thegn "$HOME/.local/bin/thegn"
@@ -73,9 +81,8 @@ install -m 755 thegn-musl "$HOME/.local/bin/thegn-musl"
 ```
 
 Replace `vREPLACE_WITH_RELEASE_TAG` with the tag shown on the [releases
-page][releases]. The optional `gh attestation verify "$ARCHIVE" --repo
-blakeashleyjr/thegn` command checks build provenance and requires GitHub CLI
-authentication.
+page][releases]. Uncomment the optional `gh attestation verify` line when you
+have the authenticated GitHub CLI installed.
 
 With Nix, you can also run it straight from the flake. There is no public binary
 cache yet, so this compiles the workspace from source (expect a long first run):
@@ -405,13 +412,21 @@ page][releases]; the following downloads the GNU archive and its checksum
 without GitHub CLI:
 
 ```sh
+set -e
 TAG=vREPLACE_WITH_RELEASE_TAG
 TARGET=x86_64-unknown-linux-gnu
 ARCHIVE="thegn-${TAG}-${TARGET}.tar.gz"
 CHECKSUM="thegn-${TAG}-${TARGET}.sha256"
 curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${ARCHIVE}"
 curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${CHECKSUM}"
-sha256sum -c "$CHECKSUM"
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256sum -c "$CHECKSUM" || exit 1
+else
+  shasum -a 256 -c "$CHECKSUM" || exit 1
+fi
+# Optional provenance check before installing (requires authenticated GitHub CLI).
+# Uncomment this line when GitHub CLI is installed and authenticated:
+# gh attestation verify "$ARCHIVE" --repo blakeashleyjr/thegn
 tar -xzf "$ARCHIVE" thegn thegn-musl
 mkdir -p "$HOME/.local/bin"
 install -m 755 thegn "$HOME/.local/bin/thegn"
@@ -424,10 +439,9 @@ anything older, use the musl archive. The archive contains `thegn`,
 `thegn-musl`, `README.md` and licence files at its root. Keep `thegn-musl`
 beside `thegn`: the host looks for that sibling executable when starting the
 remote bridge used by Sprites and Vercel environments. The `.sha256` sidecar
-checks the archive digest. Optionally, run
-`gh attestation verify "$ARCHIVE" --repo blakeashleyjr/thegn` to check its
-build provenance; this extra check requires GitHub CLI authentication. Put
-`$HOME/.local/bin` on `PATH` if it is not already there.
+checks the archive digest. Uncomment the optional `gh attestation verify` line
+when you have the authenticated GitHub CLI installed. Put `$HOME/.local/bin` on
+`PATH` if it is not already there.
 `git` is required at runtime. `fzf` or `gum`, `yazi`, `gdu`, `lazygit` and
 `gh` are optional for their related pickers, files drawer, worktree-size
 inspector, Git UI and GitHub PR/CI fallback; `delta` is not needed because diff

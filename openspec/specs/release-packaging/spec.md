@@ -17,3 +17,16 @@ without it.
 
 - **WHEN** a unix release archive lacks `thegn-musl`
 - **THEN** release validation fails with a missing-root-file error
+
+### Requirement: Tarball install instructions verify before installation
+
+Documented tarball install commands SHALL stop when checksum verification fails,
+before archive extraction or replacement of an installed binary. Optional
+provenance verification SHALL be shown before extraction and installation.
+
+#### Scenario: checksum rejects a corrupt archive
+
+- **WHEN** a user follows the documented tarball install commands with an
+  archive whose checksum does not match
+- **THEN** the commands stop before extraction and leave the existing install
+  untouched
