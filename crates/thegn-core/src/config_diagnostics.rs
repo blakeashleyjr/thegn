@@ -101,12 +101,26 @@ fn safe_warning(message: &str) -> String {
     // Environment and CLI parsers historically included the supplied value in
     // "ignoring" warnings.  Those values are not needed for remediation and
     // may be credentials, so retain only the key and the typed failure class.
+    // Only a key-shaped prefix (an env var or dotted config key) qualifies:
+    // prose and file-path prefixes such as repo-overlay shadowing or parse
+    // warnings carry their own remediation and must not be rewritten.
     if (redacted.contains("ignoring") || redacted.contains("override ignored"))
         && let Some((key, _)) = redacted.split_once(':')
+        && is_supplied_value_key(key)
     {
         return format!("{key}: invalid supplied value (ignored)");
     }
     redacted
+}
+
+/// An environment variable (`THEGN_PR_TTL`) or dotted config key
+/// (`environment.pr_ttl_secs`). Two characters minimum so a Windows drive
+/// letter (`C:\…`) is never mistaken for a key.
+fn is_supplied_value_key(key: &str) -> bool {
+    key.len() > 1
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
 }
 
 /// Record a parser-classified supplied-value failure without encoding the
@@ -304,5 +318,25 @@ mod tests {
             "THEGN_ISSUES_LINEAR_API_KEY: invalid supplied value (ignored)"
         );
         assert!(!warning.contains("supersecret"));
+        assert_eq!(
+            safe_warning(
+                "environment.pr_ttl_secs: duration exceeds supported range (got 99); override ignored"
+            ),
+            "environment.pr_ttl_secs: invalid supplied value (ignored)"
+        );
+    }
+
+    #[test]
+    fn prose_and_path_warnings_that_mention_ignoring_keep_their_text() {
+        for message in [
+            "using repo overlay /r/.thegn.toml; ignoring shadowed candidate(s): /r/.thegn.yaml",
+            "ignoring automations in /r/.thegn.toml: automation rules are global/profile config only",
+            "ignoring metrics target 'm': command collectors are global config only",
+            "/r/.thegn.toml: parse error: expected `=`; ignoring",
+            r"C:\r\.thegn.toml: parse error: expected `=`; ignoring",
+            "[[agents]] \"a\": drawer metadata is only valid on [[tools]]; ignoring it",
+        ] {
+            assert_eq!(safe_warning(message), message);
+        }
     }
 }
