@@ -645,7 +645,9 @@ pub fn validate_calendar(cfg: &CalendarConfig) -> Vec<String> {
             _ => {}
         }
         for c in &a.capabilities {
-            if !c.contains(':') {
+            // The same parser the command backend uses: a grant it rejects is
+            // dropped there without a word, so it must be reported here.
+            if crate::plugin_api::Capability::parse(c).is_none() {
                 out.push(format!(
                     "calendar.accounts[{i}].capabilities: {c:?} must be \"kind:target\", e.g. \"run:khal\""
                 ));

@@ -130,8 +130,14 @@ fn note_array_value(containers: &mut [Container], nodes: &mut usize) -> Result<(
 fn check_physical_bounds(bytes: &[u8]) -> Result<(), BudgetError> {
     let mut line_bytes = 0usize;
     let mut lines = 1usize;
-    for &byte in bytes {
+    for (index, &byte) in bytes.iter().enumerate() {
         if byte == b'\n' {
+            // A newline terminates the current line; it starts another only
+            // when more bytes follow. A file of exactly `MAX_LINES` newline-
+            // terminated lines is within the limit.
+            if index + 1 == bytes.len() {
+                break;
+            }
             lines = lines.checked_add(1).ok_or(BudgetError::Lines)?;
             if lines > MAX_LINES {
                 return Err(BudgetError::Lines);
@@ -583,4 +589,31 @@ pub fn check_toml_value(value: &toml::Value) -> Result<(), BudgetError> {
     let mut nodes = 0;
     let mut tables = 0;
     walk(value, 0, &mut nodes, &mut tables)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_limit_counts_newline_terminated_lines_exactly() {
+        // `MAX_LINES` newline-terminated lines are exactly at the limit.
+        let at_limit = String::from("a = 1\n") + &"\n".repeat(MAX_LINES - 1);
+        assert_eq!(check_physical_bounds(at_limit.as_bytes()), Ok(()));
+        assert_eq!(scan(at_limit.as_bytes()), Ok(()));
+        // The same without the final newline is also `MAX_LINES` lines.
+        let unterminated = &at_limit[..at_limit.len() - 1];
+        assert_eq!(check_physical_bounds(unterminated.as_bytes()), Ok(()));
+        // One more line, terminated or not, is over.
+        let over = format!("{at_limit}x");
+        assert_eq!(
+            check_physical_bounds(over.as_bytes()),
+            Err(BudgetError::Lines)
+        );
+        let over_terminated = format!("{at_limit}\n");
+        assert_eq!(
+            check_physical_bounds(over_terminated.as_bytes()),
+            Err(BudgetError::Lines)
+        );
+    }
 }

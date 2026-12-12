@@ -455,12 +455,12 @@ fn validate_rule(rule: &AutomationRuleConfig, key: &str, errors: &mut Vec<String
     }) && matches!(
         rule.then.cap.trim(),
         "pipeline.start" | "sessions.open" | "lead.wake"
-    ) && rule
-        .then
-        .params()
-        .values()
-        .any(|value| value.contains("{message}"))
-    {
+    ) && rule.then.params().values().any(|value| {
+        // Ask the renderer's own parser: it trims placeholder names, so a
+        // `{ message }` spelling renders the message too.
+        crate::agent_task::template_vars(value)
+            .is_ok_and(|vars| vars.iter().any(|var| var == "message"))
+    }) {
         errors.push(format!(
             "{key}.then: inbox_item rules may not put {{message}} into a spawn"
         ));
@@ -1224,6 +1224,27 @@ stage = "code"
         );
         assert!(
             rule_with("inbox_item", open("triage {inbox_account}"))
+                .validate()
+                .is_empty()
+        );
+        // The renderer trims placeholder names, so padded spellings render
+        // the message as well and must be refused the same way.
+        for padded in [
+            "triage { message }",
+            "triage {message }",
+            "triage {\tmessage}",
+        ] {
+            let errors = rule_with("inbox_item", open(padded)).validate();
+            assert!(
+                errors
+                    .join("\n")
+                    .contains("inbox_item rules may not put {message} into a spawn"),
+                "{padded:?}: {errors:?}"
+            );
+        }
+        // An escaped `{{message}}` is literal text, not a placeholder.
+        assert!(
+            rule_with("inbox_item", open("triage {{message}}"))
                 .validate()
                 .is_empty()
         );
