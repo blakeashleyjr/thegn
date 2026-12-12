@@ -23,7 +23,7 @@ use thegn_core::store::{ControlStore, IntentStore, LeaseRow, NotificationStore};
 use thegn_svc::control::{
     AttachKind, AttachReply, ControlApi, ControlError, ControlResult, DispatchPage, ForkSpec,
     GitFileStatus, IssueListGap, IssueListing, LeadCaller, OpenSpec, PreviewFetchReply,
-    PreviewFetchRequest, RecordSpec, RecordStatus, SessionActivityEvent, SessionInfo,
+    PreviewFetchRequest, RecordSpec, RecordStatus, SessionActivityEvent, SessionFacts, SessionInfo,
     SessionSearchHit, SessionSearchReply, TombstoneMatchLocator, TombstoneReplayTail,
     TombstoneSearchHit, TombstoneSearchReply, ToolRunRequest, WaitCondition, WaitOutcome,
     check_pty_size,
@@ -3222,6 +3222,42 @@ impl ControlApi for DaemonService {
             tx.send(SessionMsg::Resize { rows, cols })
                 .await
                 .map_err(|_| Self::not_found(session))
+        })
+    }
+
+    fn session_facts<'a>(
+        &'a self,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<SessionFacts>> {
+        Box::pin(async move {
+            // During teardown an id may briefly exist in both maps; the live
+            // entry is the fresher answer.
+            let live = self
+                .sessions
+                .lock()
+                .await
+                .get(session)
+                .map(|entry| (entry.meta.worktree.clone(), entry.meta.program.clone()));
+            let (worktree, program, live) = match live {
+                Some((worktree, program)) => (worktree, program, true),
+                None => {
+                    let tombs = self.tombs.lock().await;
+                    match tombs.get(session, now_ms()) {
+                        Some(tomb) => (
+                            tomb.meta.worktree.clone(),
+                            tomb.meta.program.clone(),
+                            false,
+                        ),
+                        None => return Err(Self::not_found(session)),
+                    }
+                }
+            };
+            let is_agent_pane = super::session::is_agent_program(&program, &self.config);
+            Ok(SessionFacts {
+                worktree,
+                is_agent_pane,
+                live,
+            })
         })
     }
 
@@ -9621,6 +9657,63 @@ mod tests {
             .unwrap();
         assert_eq!(miss.condition, "exited");
         assert_eq!(miss.exit_code, Some(0));
+    }
+
+    #[tokio::test]
+    async fn session_facts_reports_worktree_and_agent_for_live_agent_session() {
+        let (svc, _rx) = service(0);
+        let (msg_tx, _msg_rx) = mpsc::channel(4);
+        let mut entry = shutdown_test_entry(msg_tx);
+        entry.meta.worktree = Some("/wt/a".into());
+        entry.meta.program = "claude".into();
+        svc.sessions.lock().await.insert("s1".into(), entry);
+
+        let facts = svc.session_facts("s1").await.unwrap();
+        assert_eq!(
+            facts,
+            SessionFacts {
+                worktree: Some("/wt/a".into()),
+                is_agent_pane: true,
+                live: true,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn session_facts_reports_non_agent_for_shell() {
+        let (svc, _rx) = service(0);
+        let (msg_tx, _msg_rx) = mpsc::channel(4);
+        let mut entry = shutdown_test_entry(msg_tx);
+        entry.meta.worktree = Some("/wt/shell".into());
+        entry.meta.program = "bash".into();
+        svc.sessions.lock().await.insert("s1".into(), entry);
+
+        let facts = svc.session_facts("s1").await.unwrap();
+        assert_eq!(facts.worktree.as_deref(), Some("/wt/shell"));
+        assert!(!facts.is_agent_pane);
+        assert!(facts.live);
+    }
+
+    #[tokio::test]
+    async fn session_facts_reads_tombstone_after_exit() {
+        let (svc, _rx) = service(0);
+        let mut tomb = super::super::tombstone::tests::tomb("t1", Some(0));
+        tomb.exited_at_ms = now_ms();
+        svc.tombs.lock().await.insert("t1".into(), tomb, now_ms());
+
+        let facts = svc.session_facts("t1").await.unwrap();
+        assert_eq!(facts.worktree.as_deref(), Some("/wt/a"));
+        assert!(facts.is_agent_pane);
+        assert!(!facts.live);
+    }
+
+    #[tokio::test]
+    async fn session_facts_unknown_session_is_not_found() {
+        let (svc, _rx) = service(0);
+        let facts_error = svc.session_facts("nope").await.unwrap_err();
+        let snapshot_error = svc.snapshot("nope").await.unwrap_err();
+        assert!(matches!(&facts_error, ControlError::NotFound(_)));
+        assert_eq!(facts_error.to_string(), snapshot_error.to_string());
     }
 
     /// `snapshot` on a corpse serves its final screen rather than 404ing — the

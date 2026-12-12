@@ -178,6 +178,17 @@ pub struct SessionInfo {
     pub honoured: Vec<String>,
 }
 
+/// What the daemon knows about one session's worktree and agent-pane status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionFacts {
+    /// Worktree hint (path) the session was opened for, if any.
+    pub worktree: Option<String>,
+    /// Whether the launched program is an agent by the sidebar's rule.
+    pub is_agent_pane: bool,
+    /// `false` when the facts come from a recently finished session's tombstone.
+    pub live: bool,
+}
+
 /// One bounded terminal-history search hit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SessionSearchHit {
@@ -1259,6 +1270,20 @@ pub struct CalendarEventsReply {
 /// through its mpsc + `TerminalWaker` path.
 pub trait ControlApi: Send + Sync + 'static {
     fn list_sessions(&self) -> BoxFuture<'_, ControlResult<Vec<SessionInfo>>>;
+
+    /// Read the worktree and agent-pane status of one live or recently
+    /// finished session. Unknown ids are `NotFound`, as they are for `snapshot`.
+    /// The default refuses so implementations that omit this lookup fail closed.
+    fn session_facts<'a>(
+        &'a self,
+        _session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<SessionFacts>> {
+        Box::pin(async {
+            Err(ControlError::FailedPrecondition(
+                "session facts unavailable".into(),
+            ))
+        })
+    }
 
     /// Admit an authenticated attach client to the session's shared layout.
     /// The daemon records the pairing identity; client ids are not identities.
