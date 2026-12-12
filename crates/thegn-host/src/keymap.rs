@@ -571,8 +571,8 @@ pub fn chord_hint_for_mode(
     let last_override = |table: &std::collections::BTreeMap<String, String>| {
         table
             .iter()
-            .filter(|(id, _)| rebinds(id))
-            .last()
+            .rev()
+            .find(|(id, chord)| rebinds(id) && parse_chord(chord).is_ok())
             .map(|(_, c)| c.clone())
     };
     for layer in cfg.effective_keybinds(None, None) {
@@ -1464,8 +1464,7 @@ pub(crate) fn parse_chord(s: &str) -> Result<Vec<Key>, String> {
         let next = chars.get(i + 1);
         let separator = *c == '-'
             && i > 0
-            && ((chars[i - 1].is_ascii_alphanumeric()
-                && next.is_some_and(|n| n.is_ascii_alphanumeric()))
+            && ((chars[i - 1].is_ascii_alphanumeric() && next.is_some_and(|n| !n.is_whitespace()))
                 || (is_modifier_name(&word) && next.is_some_and(|n| !n.is_whitespace())));
         if separator || c.is_whitespace() {
             word.clear();
@@ -2224,30 +2223,54 @@ mod tests {
         // media key must run that chord, not forward it to the pane.
         let mut map = default_keymap();
         let alt_m = Key::modified(KeyCode::Char('m'), Modifiers::ALT);
-        assert_eq!(map.dispatch(Mode::Normal, alt_m.clone()), MatchResult::Pending);
+        assert_eq!(
+            map.dispatch(Mode::Normal, alt_m.clone()),
+            MatchResult::Pending
+        );
         assert_eq!(
             map.dispatch(Mode::Normal, Key::ctrl('q')),
             MatchResult::Matched(Action::Quit)
         );
         // An unbound key after a prefix still falls through, and the matcher
         // is left clean.
-        assert_eq!(map.dispatch(Mode::Normal, alt_m.clone()), MatchResult::Pending);
-        assert_eq!(map.dispatch(Mode::Normal, Key::char('z')), MatchResult::None);
         assert_eq!(
-            map.dispatch(Mode::Normal, Key::modified(KeyCode::Char('w'), Modifiers::ALT)),
+            map.dispatch(Mode::Normal, alt_m.clone()),
+            MatchResult::Pending
+        );
+        assert_eq!(
+            map.dispatch(Mode::Normal, Key::char('z')),
+            MatchResult::None
+        );
+        assert_eq!(
+            map.dispatch(
+                Mode::Normal,
+                Key::modified(KeyCode::Char('w'), Modifiers::ALT)
+            ),
             MatchResult::Matched(Action::NewWorktree)
         );
         // A key that starts another sequence re-arms as that prefix.
-        assert_eq!(map.dispatch(Mode::Normal, alt_m.clone()), MatchResult::Pending);
+        assert_eq!(
+            map.dispatch(Mode::Normal, alt_m.clone()),
+            MatchResult::Pending
+        );
         assert_eq!(map.dispatch(Mode::Normal, alt_m), MatchResult::Pending);
         // Emacs: `Ctrl x` then the global palette chord.
-        assert_eq!(map.dispatch(Mode::Emacs, Key::ctrl('x')), MatchResult::Pending);
         assert_eq!(
-            map.dispatch(Mode::Emacs, Key::modified(KeyCode::Char(' '), Modifiers::CTRL)),
+            map.dispatch(Mode::Emacs, Key::ctrl('x')),
+            MatchResult::Pending
+        );
+        assert_eq!(
+            map.dispatch(
+                Mode::Emacs,
+                Key::modified(KeyCode::Char(' '), Modifiers::CTRL)
+            ),
             MatchResult::Matched(Action::OpenPalette)
         );
         // The plugin-app matcher restarts the same way.
-        assert_eq!(map.dispatch_app(Mode::Emacs, Key::ctrl('x')), MatchResult::Pending);
+        assert_eq!(
+            map.dispatch_app(Mode::Emacs, Key::ctrl('x')),
+            MatchResult::Pending
+        );
         assert_eq!(
             map.dispatch_app(Mode::Emacs, Key::from_code(KeyCode::Function(2))),
             MatchResult::Matched(Action::PluginAppDrafts)
@@ -2261,6 +2284,8 @@ mod tests {
         cfg.keybinds.insert("diff".into(), "Alt D".into());
         cfg.keybinds.insert("pin-3".into(), "F5".into());
         cfg.keybinds.insert("fullscreen".into(), "Alt Z".into());
+        cfg.keybinds.insert("show-diff".into(), "Alt D".into());
+        cfg.keybinds.insert("tool-diff".into(), "Ctrl Shift".into());
         let mut map = default_keymap_for(&cfg, None, None);
         assert_eq!(
             map.dispatch(
@@ -2270,6 +2295,13 @@ mod tests {
             MatchResult::Matched(Action::Diff)
         );
         assert_eq!(chord_hint_for(&cfg, "show-diff").as_deref(), Some("Alt-D"));
+        assert_eq!(
+            map.dispatch(
+                Mode::Normal,
+                Key::modified(KeyCode::Char('D'), Modifiers::ALT)
+            ),
+            MatchResult::Matched(Action::Diff)
+        );
         assert_eq!(chord_hint_for(&cfg, "summon-pin-3").as_deref(), Some("F5"));
         assert_eq!(chord_hint_for(&cfg, "zoom").as_deref(), Some("Alt-Z"));
         // Mode tables match aliases too.
