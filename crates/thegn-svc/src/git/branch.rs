@@ -47,7 +47,10 @@ pub trait BranchOps: GitBackend {
 
     fn delete_remote_branch(&self, loc: &GitLoc, remote: &str, name: &str) -> Result<()> {
         let (remote, name) = (op::remote_name(remote)?, op::branch_name(name)?);
-        run_w_network(loc, &[], &["push", remote, "--delete", name]).map(|_| ())
+        // Fully qualified: a bare name is ambiguous when the remote also has a
+        // same-named tag ("dst refspec matches more than one").
+        let refspec = format!("refs/heads/{name}");
+        run_w_network(loc, &[], &["push", remote, "--delete", &refspec]).map(|_| ())
     }
 
     /// Merge `branch` into the current branch (`--no-edit`); a conflict
@@ -118,7 +121,10 @@ pub trait BranchOps: GitBackend {
 
     fn push_set_upstream(&self, loc: &GitLoc, remote: &str, branch: &str) -> Result<()> {
         let (remote, branch) = (op::remote_name(remote)?, op::branch_name(branch)?);
-        run_w_network(loc, &[], &["push", "-u", remote, branch]).map(|_| ())
+        // Fully qualified: a bare name is ambiguous when a same-named tag
+        // exists ("src refspec matches more than one").
+        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+        run_w_network(loc, &[], &["push", "-u", remote, &refspec]).map(|_| ())
     }
 
     fn pull(&self, loc: &GitLoc) -> Result<()> {
@@ -704,6 +710,46 @@ mod tests {
                 .is_empty(),
             "explicit branch push must not set an upstream"
         );
+    }
+
+    /// A tag and a branch sharing one name made the bare-name refspecs
+    /// ambiguous: git refused with "refspec ... matches more than one".
+    #[test]
+    fn push_ops_are_unambiguous_when_a_tag_and_branch_share_a_name() {
+        use super::super::CommitOps as _;
+        let repo = TestRepo::new("br-push-ambiguous");
+        repo.commit_file("f.txt", "one\n", "c0");
+        let clone = with_remote(&repo);
+        let remote = repo.dir.join("remote.git");
+        let loc = GitLoc::for_worktree(&clone);
+        let refs = || {
+            out_in(
+                &remote,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    "refs/heads/v1",
+                    "refs/tags/v1",
+                ],
+            )
+        };
+
+        git_in(&clone, &["branch", "v1", "main"]);
+        git_in(&clone, &["tag", "v1", "main"]);
+
+        CliGit.push_set_upstream(&loc, "origin", "v1").unwrap();
+        assert_eq!(refs(), "refs/heads/v1");
+        assert_eq!(
+            out_in(&clone, &["rev-parse", "--abbrev-ref", "v1@{upstream}"]),
+            "origin/v1",
+            "upstream still recorded"
+        );
+
+        CliGit.push_tag(&loc, "origin", "v1").unwrap();
+        assert_eq!(refs(), "refs/heads/v1\nrefs/tags/v1");
+
+        CliGit.delete_remote_branch(&loc, "origin", "v1").unwrap();
+        assert_eq!(refs(), "refs/tags/v1", "only the branch was deleted");
     }
 
     #[test]

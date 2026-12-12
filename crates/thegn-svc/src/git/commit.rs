@@ -111,7 +111,10 @@ pub trait CommitOps: GitBackend {
 
     fn push_tag(&self, loc: &GitLoc, remote: &str, name: &str) -> Result<()> {
         let (remote, name) = (op::remote_name(remote)?, op::tag_name(name)?);
-        run_w_network(loc, &[], &["push", remote, name]).map(|_| ())
+        // Fully qualified: a bare name is ambiguous when a same-named branch
+        // exists ("src refspec matches more than one").
+        let refspec = format!("refs/tags/{name}:refs/tags/{name}");
+        run_w_network(loc, &[], &["push", remote, &refspec]).map(|_| ())
     }
 
     /// `git reset --soft|--mixed|--hard <sha>`. Hard is destructive —
