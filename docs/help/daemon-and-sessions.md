@@ -362,6 +362,11 @@ thegn agent run --agent codex --worktree ~/wt/fix-login \
   verdict is never overwritten; if a newer verdict owns the row, the output
   says so, and `--json` adds a `row_close` object (`status`, plus a `note`
   whenever the row was not closed).
+- If an SSH pane refused to start (for example, the remote host has no
+  usable dtach), the agent never ran, so the run counts as failed even when
+  the transport reported exit 0: `exit_code` is 125, the command exits 1, a
+  tracked row closes `failed`, and `--json` adds `"error": "pane_refused"`
+  with the refusal text in `message`.
 
 ### Reading a run you did not wait for
 
