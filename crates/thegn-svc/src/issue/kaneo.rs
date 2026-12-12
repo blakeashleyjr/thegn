@@ -317,6 +317,17 @@ fn map_column_status(slug: &str, name: &str, is_final: bool) -> IssueStatus {
     }
 }
 
+/// Status of the board column whose slug is `slug`, honouring that column's
+/// name and `isFinal` flag; falls back to the slug-only heuristic when the
+/// column is not on the board.
+fn column_status_for_slug(columns: &[BoardColumn], slug: &str) -> IssueStatus {
+    columns
+        .iter()
+        .find(|c| c.slug == slug)
+        .map(|c| map_column_status(&c.slug, &c.name, c.is_final))
+        .unwrap_or_else(|| map_column_status(slug, slug, false))
+}
+
 fn parse_ms(s: Option<&str>) -> i64 {
     s.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .map(|dt| dt.timestamp_millis())
@@ -756,7 +767,8 @@ impl IssueBackend for KaneoBackend {
                 &body,
             )
             .await?;
-            let status = map_column_status(&created.status, &created.status, false);
+            // Map through the board column (name + `isFinal`), as listings do.
+            let status = column_status_for_slug(&board.data.columns, &created.status);
             task_to_domain(
                 created,
                 status,
@@ -941,7 +953,13 @@ impl IssueBackend for KaneoBackend {
                     IssueError::Api("Kaneo did not apply the requested fields".into()),
                 ));
             }
-            let status = map_column_status(&task.status, &task.status, false);
+            // A verified status write landed on the column resolved for the
+            // requested status (by name and `isFinal`), so report that status
+            // rather than re-guessing it from the bare slug.
+            let status = match (patch.status, &status_slug) {
+                (Some(requested), Some(_)) => requested,
+                _ => map_column_status(&task.status, &task.status, false),
+            };
             task_to_domain(task, status, &self.base_url, self.workspace_id.as_deref())
         })
     }
@@ -1428,6 +1446,82 @@ mod tests {
                 "GET /api/task/t1",
             ]
         );
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn status_update_to_a_final_column_reports_done() {
+        // The project's only done column is `isFinal` with a slug the name
+        // heuristic does not know; the listing calls it Done, so must update.
+        let task = json!({ "id": "t1", "status": "deployed", "projectId": "p1" });
+        let (backend, server, _) = kaneo_fixture(
+            vec![
+                ("/api/task/t1".into(), StatusCode::OK, task.to_string()),
+                (
+                    "/api/task/tasks/p1".into(),
+                    StatusCode::OK,
+                    json!({
+                        "data": {"columns": [
+                            {"slug": "queue", "name": "Queue", "isFinal": false},
+                            {"slug": "deployed", "name": "Deployed", "isFinal": true}
+                        ]}
+                    })
+                    .to_string(),
+                ),
+                ("/api/task/status/t1".into(), StatusCode::OK, "{}".into()),
+            ],
+            Some("p1".into()),
+        )
+        .await;
+        let issue = backend
+            .update_issue(
+                "t1",
+                &IssuePatch {
+                    status: Some(IssueStatus::Done),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(issue.status, IssueStatus::Done);
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn created_task_status_uses_its_board_column_name() {
+        // First column slug is opaque; its name says "To Do".
+        let (backend, server, _) = kaneo_fixture(
+            vec![
+                (
+                    "GET /api/task/tasks/p1?limit=1".into(),
+                    StatusCode::OK,
+                    json!({
+                        "data": {"columns": [{"slug": "col-1", "name": "To Do", "isFinal": false}]}
+                    })
+                    .to_string(),
+                ),
+                (
+                    "POST /api/task/p1".into(),
+                    StatusCode::OK,
+                    json!({ "id": "t9", "status": "col-1", "projectId": "p1", "title": "New" })
+                        .to_string(),
+                ),
+            ],
+            Some("p1".into()),
+        )
+        .await;
+        let issue = backend
+            .create_issue(&IssueDraft {
+                title: "New".into(),
+                body: None,
+                priority: IssuePriority::None,
+                project_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(issue.status, IssueStatus::Todo);
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
     }
