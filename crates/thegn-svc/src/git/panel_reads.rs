@@ -421,6 +421,31 @@ mod tests {
     fn panel_hunks_preserve_timeout_and_cancellation_outcomes() {
         let dir = tempfile::tempdir().unwrap();
         init_repo(dir.path());
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/a.rs"), "before\n").unwrap();
+        assert!(
+            thegn_core::util::git_cmd(dir.path())
+                .args(["add", "src/a.rs"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            thegn_core::util::git_cmd(dir.path())
+                .args([
+                    "-c",
+                    "user.name=Panel fixture",
+                    "-c",
+                    "user.email=panel@example.invalid",
+                    "commit",
+                    "-qm",
+                    "fixture",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(dir.path().join("src/a.rs"), "after\n").unwrap();
         let loc = GitLoc::Local(dir.path().to_path_buf());
         let cancel = AtomicBool::new(false);
         let timeout = GitPolicy {
