@@ -274,6 +274,17 @@ fn classify_steps(entries: &[ReflogEntry], marks: &OurMarks) -> Vec<Step> {
         steps[i] = match &entries[i].action {
             ReflogAction::Other => Step::Noise,
             ReflogAction::Checkout { from, to } if from == to => Step::Noise,
+            // Branch switches remain meaningful even when both refs resolve
+            // to the same object ID.
+            ReflogAction::Checkout { .. } => Step::User,
+            // Check movement before persisted mark polarity: older versions
+            // could mark a reset to the current tip, which must stay noise.
+            _ if entries
+                .get(i + 1)
+                .is_some_and(|prev| sha_matches(&prev.sha, &entries[i].sha)) =>
+            {
+                Step::Noise
+            }
             ReflogAction::Reset { to } if marks.contains(to) => {
                 if matches!(open.last(), Some(Some(pre)) if sha_matches(to, pre)) {
                     open.pop();
@@ -283,17 +294,8 @@ fn classify_steps(entries: &[ReflogEntry], marks: &OurMarks) -> Vec<Step> {
                     Step::UndoMark
                 }
             }
-            // A checkout changes the branch even when the sha stays, so it
-            // keeps its own rule above. Any other entry that left HEAD where
-            // it was (`rebase (finish)`, `reset: moving to HEAD`) has nothing
-            // to invert: undoing it would be a no-op hard reset.
-            ReflogAction::Checkout { .. } => Step::User,
-            _ if entries
-                .get(i + 1)
-                .is_some_and(|prev| sha_matches(&prev.sha, &entries[i].sha)) =>
-            {
-                Step::Noise
-            }
+            // Any other entry that left HEAD where it was (`rebase (finish)`,
+            // `reset: moving to HEAD`) has nothing to invert.
             _ => Step::User,
         };
     }
@@ -761,6 +763,26 @@ mod tests {
                 undoing: "checkout: moving from main to feat".into(),
             }
         );
+    }
+
+    #[test]
+    fn legacy_marked_noop_reset_does_not_hide_rebase_pick_or_offer_redo() {
+        // Older builds could mark a reset to C after rebase finish had
+        // already left HEAD at C. That reset is transparent despite its mark.
+        let entries = vec![
+            reset_to("ccc3"),
+            entry("ccc3", "rebase (finish): returning to refs/heads/main"),
+            entry("ccc3", "rebase (pick): three"),
+            entry("bbb2", "rebase (pick): two"),
+            entry("aaa1", "rebase (start): checkout HEAD~2"),
+        ];
+        let persisted = marks(&["ccc3"]);
+
+        assert_eq!(
+            plan_undo(&entries, &persisted),
+            hard_reset("bbb2", "rebase (pick): three")
+        );
+        assert_eq!(plan_redo(&entries, &persisted), UndoPlan::Nothing);
     }
 
     // ── combined narrative ──────────────────────────────────────────────

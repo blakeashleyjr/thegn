@@ -336,24 +336,37 @@ pub fn bump_cargo_lock(text: &str, plan: &BumpPlan) -> Result<String> {
     Ok(out)
 }
 
-/// Replace the first `` (`<old>`) `` status marker with `` (`<new>`) ``.
-/// Refuses when a `` (`<new>`) `` marker is already present, so a second run
-/// never rewrites a later, unrelated mention of the old version.
+/// Replace the version marker on the README status line.
+/// Refuses when that line already has `` (`<new>`) ``, without treating
+/// mentions elsewhere in the README as release status.
 pub fn bump_readme(text: &str, plan: &BumpPlan) -> Result<String> {
     let new_marker = format!("(`{}`)", plan.new);
-    if text.contains(&new_marker) {
-        return Err(ReleaseError::AlreadyBumped {
-            file: "README.md",
-            version: plan.new.to_string(),
-        });
-    }
     let marker = format!("(`{}`)", plan.old);
-    let Some(at) = text.find(&marker) else {
+    let mut offset = 0;
+    let status = text.split_inclusive('\n').find_map(|line| {
+        let start = offset;
+        offset += line.len();
+        line.starts_with("> **Status:").then_some((start, line))
+    });
+    let Some((start, line)) = status else {
         return Err(ReleaseError::MissingMarker {
             file: "README.md",
             marker,
         });
     };
+    if line.contains(&new_marker) {
+        return Err(ReleaseError::AlreadyBumped {
+            file: "README.md",
+            version: plan.new.to_string(),
+        });
+    }
+    let Some(at) = line.find(&marker) else {
+        return Err(ReleaseError::MissingMarker {
+            file: "README.md",
+            marker,
+        });
+    };
+    let at = start + at;
     Ok(format!(
         "{}(`{}`){}",
         &text[..at],
@@ -668,10 +681,16 @@ mod tests {
 
     #[test]
     fn readme_bumps_first_marker_only() {
-        let text = "> **Status** (`0.1.0-alpha.62`). more\n\nlater (`0.1.0-alpha.62`)\n";
+        let text = "> **Status: public alpha** (`0.1.0-alpha.62`). more\n\n"
+            .to_owned()
+            + "A previous release was 0.1.0-alpha.63.\n"
+            + "later (`0.1.0-alpha.62`)\n";
         assert_eq!(
-            bump_readme(text, &plan()).unwrap(),
-            "> **Status** (`0.1.0-alpha.63`). more\n\nlater (`0.1.0-alpha.62`)\n"
+            bump_readme(&text, &plan()).unwrap(),
+            "> **Status: public alpha** (`0.1.0-alpha.63`). more\n\n"
+                .to_owned()
+                + "A previous release was 0.1.0-alpha.63.\n"
+                + "later (`0.1.0-alpha.62`)\n"
         );
     }
 
@@ -700,8 +719,11 @@ mod tests {
 
     #[test]
     fn readme_second_run_refuses_instead_of_bumping_a_later_marker() {
-        let text = "> **Status** (`0.1.0-alpha.62`). more\n\nlater (`0.1.0-alpha.62`)\n";
-        let once = bump_readme(text, &plan()).unwrap();
+        let text = "> **Status: public alpha** (`0.1.0-alpha.62`). more\n\n"
+            .to_owned()
+            + "Previous release: 0.1.0-alpha.62.\n"
+            + "later (`0.1.0-alpha.62`)\n";
+        let once = bump_readme(&text, &plan()).unwrap();
         assert_eq!(
             bump_readme(&once, &plan()),
             Err(ReleaseError::AlreadyBumped {
@@ -717,7 +739,8 @@ mod tests {
             bump_readme("no status here\n", &plan()),
             Err(ReleaseError::MissingMarker { .. })
         ));
-        let once = bump_readme("(`0.1.0-alpha.62`)", &plan()).unwrap();
+        let once = bump_readme("> **Status: public alpha** (`0.1.0-alpha.62`)\n", &plan())
+            .unwrap();
         assert!(bump_readme(&once, &plan()).is_err());
     }
 
