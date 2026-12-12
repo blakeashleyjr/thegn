@@ -34,6 +34,7 @@ enum Wake {
     Event(Event),
     Pump,
     Deadline,
+    ReaderStopped,
 }
 
 /// At most one change-hook pulse is queued even when a producer floods updates.
@@ -231,10 +232,19 @@ fn input_reader() {
                 let mut input = INPUT
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                input.reader_stopped();
+                notify_reader_stopped(&mut input);
                 return;
             }
         }
+    }
+}
+
+fn notify_reader_stopped(input: &mut InputRouter) {
+    input.reader_stopped();
+    if let Some(sink) = &input.sink
+        && let Err(_error) = sink.send(Wake::ReaderStopped)
+    {
+        // The run receiver may already be gone while the reader exits.
     }
 }
 
@@ -296,6 +306,7 @@ fn event_loop(
             Wake::Deadline => {
                 dirty |= tile.pump();
             }
+            Wake::ReaderStopped => return Ok(()),
             Wake::Event(ev) => match from_crossterm_event(ev) {
                 Some(InputEvent::Resize(cols, rows)) => {
                     tile.on_resize(cols, rows);
@@ -770,6 +781,18 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let second = input.attach(tx).unwrap();
         assert!(second.spawn_reader);
+    }
+
+    #[test]
+    fn reader_stop_notifies_the_attached_run() {
+        let mut input = InputRouter::default();
+        let (tx, rx) = mpsc::channel();
+        input.attach(tx).unwrap();
+
+        notify_reader_stopped(&mut input);
+
+        assert!(!input.reader_alive);
+        assert!(matches!(rx.recv(), Ok(Wake::ReaderStopped)));
     }
 }
 

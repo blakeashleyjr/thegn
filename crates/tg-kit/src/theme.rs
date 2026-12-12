@@ -630,7 +630,7 @@ fn parse_hex(s: &str) -> Option<Rgb> {
         return None;
     }
     match h.len() {
-        3 if h.is_ascii() => {
+        3 => {
             let mut chars = h.chars();
             let channel = |c: char| Result::ok(u8::from_str_radix(&format!("{c}{c}"), 16));
             Some((
@@ -639,7 +639,7 @@ fn parse_hex(s: &str) -> Option<Rgb> {
                 channel(chars.next()?)?,
             ))
         }
-        6 if h.is_ascii() => Some((
+        6 => Some((
             u8::from_str_radix(&h[0..2], 16).ok()?,
             u8::from_str_radix(&h[2..4], 16).ok()?,
             u8::from_str_radix(&h[4..6], 16).ok()?,
@@ -854,6 +854,22 @@ mod tests {
             }]
         );
         assert!(!l.is_faithful());
+    }
+
+    #[cfg(feature = "host-presets")]
+    #[test]
+    fn invalid_signed_hex_keeps_host_preset_color() {
+        let l = Theme::from_config_str(
+            "[theme]\npreset = \"light\"\n[theme.colors]\nbg0 = \"#+12345\"\n",
+        );
+        assert_eq!(l.theme.bg0, (245, 246, 250));
+        assert_eq!(
+            l.issues,
+            vec![ThemeIssue::InvalidColor {
+                field: "colors.bg0",
+                value: "#+12345".into(),
+            }]
+        );
     }
 
     #[test]
