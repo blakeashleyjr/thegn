@@ -704,7 +704,7 @@ fn tree_to_worktree(repo: &gix::Repository, rev: &str) -> Result<Vec<DiffEntry>>
         (Some(status_repo), status_route)
     };
     let status_source = status_repo.as_ref().map_or(repo, |status_repo| status_repo);
-    let iter = super::read_budget::budgeted_status(status_source)
+    let iter = status_with_index(status_source, index.clone())
         .context("gix status")?
         // Like `tree_to_tree`: `git diff --numstat --no-renames` reports a
         // rename as delete + add, so HEAD-vs-index must not pair them.
@@ -905,6 +905,13 @@ fn tree_to_worktree(repo: &gix::Repository, rev: &str) -> Result<Vec<DiffEntry>>
         cache.platform_mut().clear_resource_cache_keep_allocation();
     }
     Ok(out)
+}
+
+fn status_with_index<'repo>(
+    repo: &'repo gix::Repository,
+    index: gix::worktree::IndexPersistedOrInMemory,
+) -> Result<gix::status::Platform<'repo, gix::progress::Discard>> {
+    Ok(super::read_budget::budgeted_status(repo)?.index(index))
 }
 
 fn hex_path(path: &[u8]) -> String {
@@ -1597,6 +1604,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn worktree_status_and_membership_share_the_captured_index() {
+        let repo = TestRepo::new("nd-status-index-snapshot");
+        repo.commit_file("same.txt", "one\ntwo\n", "same");
+        let gr = gix::discover(&repo.dir).unwrap();
+        let index = gr.index_or_empty().unwrap();
+        assert!(index
+            .entry_index_by_path(gix::bstr::BStr::new(b"same.txt"))
+            .is_ok());
+
+        // Replace the on-disk index after capture, as `git rm --cached` does.
+        // Status and the later membership check must still see the same snapshot.
+        repo.out(&["rm", "-q", "--cached", "same.txt"]);
+
+        let mut captured_status = status_with_index(&gr, index.clone())
+            .unwrap()
+            .tree_index_track_renames(gix::status::tree_index::TrackRenames::Disabled)
+            .untracked_files(gix::status::UntrackedFiles::None)
+            .into_iter(None)
+            .unwrap();
+        assert!(captured_status.next().is_none());
+        assert!(index
+            .entry_index_by_path(gix::bstr::BStr::new(b"same.txt"))
+            .is_ok());
+
+        let mut current_status = super::super::read_budget::budgeted_status(&gr)
+            .unwrap()
+            .tree_index_track_renames(gix::status::tree_index::TrackRenames::Disabled)
+            .untracked_files(gix::status::UntrackedFiles::None)
+            .into_iter(None)
+            .unwrap();
+        assert!(current_status.next().unwrap().is_ok());
+    }
+
     /// `git rm --cached` leaves the file on disk but out of the index, and
     /// `git diff HEAD` reports it deleted: the worktree is read only through
     /// index entries.
@@ -1605,11 +1646,15 @@ mod tests {
         let repo = TestRepo::new("nd-rm-cached");
         repo.commit_file("same.txt", "one\ntwo\n", "same");
         repo.commit_file("edited.txt", "one\ntwo\n", "edited");
-        backdate(&repo.dir.join("same.txt"), 10);
-        // Memoize the tracked row first: index membership is not in the memo
-        // key, so the untracked read must bypass it.
-        assert!(diff_entries(&repo.dir, "HEAD").unwrap().is_empty());
         std::fs::write(repo.dir.join("edited.txt"), "three\n").unwrap();
+        backdate(&repo.dir.join("edited.txt"), 10);
+        // Warm the memo with a real emitted edit. The unchanged retained file
+        // covers the clean deletion case, while edited.txt proves membership
+        // removal bypasses a cached worktree row.
+        assert_eq!(
+            sorted_rows(diff_entries(&repo.dir, "HEAD").unwrap()),
+            vec![("edited.txt".to_owned(), 1, 2, false)]
+        );
         repo.out(&["rm", "-q", "--cached", "same.txt", "edited.txt"]);
 
         assert_eq!(
