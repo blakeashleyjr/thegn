@@ -213,12 +213,12 @@ fn bugstalker_report(
         Availability::Degraded(format!(
             "managed BugStalker {BS_PIN} not installed; run `thegn debug setup`"
         ))
-    } else if let Some(Resolution::Override { path, .. } | Resolution::OnPath { path }) = resolution
+    } else if let Some(
+        Resolution::Override { path, .. } | Resolution::OnPath { path },
+    ) = resolution
         && !is_resolved_file(path)
     {
-        Availability::Unavailable(format!(
-            "BugStalker executable was not found as a file: {path}"
-        ))
+        Availability::Unavailable(format!("BugStalker executable was not found as a file: {path}"))
     } else {
         Availability::Ready
     };
@@ -250,11 +250,7 @@ pub fn select_adapter(id: Option<&str>) -> Result<DebugAdapterKind, String> {
     let Some(id) = id else {
         return Ok(DebugAdapterKind::BugStalker);
     };
-    let Some(kind) = DebugAdapterKind::ALL
-        .iter()
-        .copied()
-        .find(|kind| kind.as_str() == id)
-    else {
+    let Some(kind) = DebugAdapterKind::ALL.iter().copied().find(|kind| kind.as_str() == id) else {
         return Err(format!(
             "unknown debug adapter '{id}'; available: {}",
             DebugAdapterKind::implemented()
@@ -443,16 +439,8 @@ mod tests {
             select_adapter(Some("bugstalker")),
             Ok(DebugAdapterKind::BugStalker)
         );
-        assert!(
-            select_adapter(Some("dap"))
-                .unwrap_err()
-                .contains("reserved")
-        );
-        assert!(
-            select_adapter(Some("custom"))
-                .unwrap_err()
-                .contains("unknown")
-        );
+        assert!(select_adapter(Some("dap")).unwrap_err().contains("reserved"));
+        assert!(select_adapter(Some("custom")).unwrap_err().contains("unknown"));
     }
 
     #[test]

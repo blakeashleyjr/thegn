@@ -327,9 +327,8 @@ impl AutomationEvent {
             .set("inbox_kind", inbox_field(|facts| facts.kind.as_str()))
     }
 
-    /// Typed PR fixtures must carry the fact their event kind promises. This
-    /// keeps the dry-run surface from advertising matches no live producer can
-    /// construct.
+    /// Typed event fixtures and live intake must carry the facts their event
+    /// kind promises, including tracker identity for `issue_matched` events.
     pub fn validate_required_facts(&self) -> Result<(), &'static str> {
         match self.kind {
             AutomationEventKind::PrChecks if self.pr_checks_passed.is_none() => {
@@ -679,7 +678,7 @@ fn evaluate_one(
     if rule.once_per_key && current.once_keys.contains(&event.key) {
         return skip(SkipReason::OncePerKey);
     }
-    if current.last_fired_at.is_some_and(|last| {
+    if rule.debounce_secs > 0 && current.last_fired_at.is_some_and(|last| {
         now_secs.saturating_sub(last) < i64::try_from(rule.debounce_secs).unwrap_or(i64::MAX)
     }) {
         return skip(SkipReason::Debounced);
@@ -946,6 +945,23 @@ mod tests {
     }
 
     #[test]
+    fn disabled_debounce_does_not_skip_after_clock_rollback() {
+        let mut r = rule("a");
+        r.debounce_secs = 0;
+        let state = BTreeMap::from([(
+            "a".into(),
+            RuleState {
+                last_fired_at: Some(1_000),
+                ..RuleState::default()
+            },
+        )]);
+        assert!(matches!(
+            evaluate(&[r], &event(), &state, 999)[0],
+            EvaluationDecision::Planned(_)
+        ));
+    }
+
+    #[test]
     fn once_per_key_is_stable() {
         let mut r = rule("a");
         r.once_per_key = true;
@@ -1048,6 +1064,25 @@ mod tests {
         let facts = crate::automation_issue::facts_from_issue(&hostile, "acct", false);
         let ok = crate::automation_issue::issue_event(facts, "thegn", 1);
         assert_eq!(ok.validate_required_facts(), Ok(()));
+
+        // Both components fit the service's GitHub identity contract even
+        // though the complete scoped ID is longer than the old 128-byte cap.
+        hostile.provider = "github".into();
+        hostile.number = "1".into();
+        hostile.id = format!("github:{}/{}#1", "o".repeat(32), "r".repeat(96));
+        let facts = crate::automation_issue::facts_from_issue(&hostile, "acct", false);
+        assert_eq!(facts.issue_id, hostile.id);
+        let mut projected = crate::automation_issue::issue_event(facts, "thegn", 1);
+        projected.kind = AutomationEventKind::IssueMatched;
+        assert_eq!(projected.validate_required_facts(), Ok(()));
+
+        let mut title_rule = rule("title-only");
+        title_rule.event = AutomationEventKind::IssueMatched;
+        title_rule.action.params = BTreeMap::from([("title".into(), "{message}".into())]);
+        assert!(matches!(
+            evaluate(&[title_rule], &projected, &EvaluationState::new(), 1)[0],
+            EvaluationDecision::Planned(_)
+        ));
     }
 
     #[test]

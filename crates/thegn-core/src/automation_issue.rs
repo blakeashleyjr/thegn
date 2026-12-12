@@ -22,8 +22,10 @@ pub const MAX_ISSUE_EVENTS_PER_REFRESH: usize = 50;
 const MAX_TITLE: usize = MAX_ISSUE_TITLE_CHARS;
 /// Max labels / assignees carried per issue.
 const MAX_LIST: usize = 32;
-/// Max bytes per label / assignee / id.
+/// Max bytes per label / assignee.
 const MAX_ITEM_BYTES: usize = 128;
+/// Tracker identities are bounded by the service's 512-byte control envelope.
+const MAX_TRACKER_ID_BYTES: usize = 512;
 
 /// Structural facts that make a changed issue "newly matching".
 fn structure(issue: &Issue) -> (&'static str, BTreeSet<&str>, BTreeSet<&str>, BTreeSet<&str>) {
@@ -95,7 +97,7 @@ fn bound_list(items: &[String]) -> Vec<String> {
 /// Same shape gate the tracker identity check applies, without the svc crate:
 /// bounded, `provider:key` with a conservative charset.
 fn id_shape_ok(id: &str) -> bool {
-    id.len() <= MAX_ITEM_BYTES
+    id.len() <= MAX_TRACKER_ID_BYTES
         && id
             .split_once(':')
             .is_some_and(|(p, k)| !p.is_empty() && !k.is_empty())
