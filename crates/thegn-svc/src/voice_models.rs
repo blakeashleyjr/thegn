@@ -363,15 +363,17 @@ mod tests {
     }
     #[test]
     fn store_ignores_empty_and_relative_xdg_data_home() {
-        let home = Path::new("/home/fixture");
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().join("home");
+        let data = fixture.path().join("data");
         let fallback = home.join(".local/share/thegn/voice/models");
         for invalid in ["", "relative/data"] {
-            assert_eq!(store_dir_from(Some(invalid.into()), home), fallback);
+            assert_eq!(store_dir_from(Some(invalid.into()), &home), fallback);
         }
-        assert_eq!(store_dir_from(None, home), fallback);
+        assert_eq!(store_dir_from(None, &home), fallback);
         assert_eq!(
-            store_dir_from(Some("/data".into()), home),
-            Path::new("/data/thegn/voice/models")
+            store_dir_from(Some(data.clone().into_os_string()), &home),
+            data.join("thegn/voice/models")
         );
     }
     #[test]

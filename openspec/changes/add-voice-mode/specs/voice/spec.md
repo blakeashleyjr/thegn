@@ -43,7 +43,8 @@ while retaining the default temperature fallback and full audio context.
 
 Setup SHALL ask language/model and show size before acquiring a missing model.
 Artifacts SHALL use immutable URLs, pinned SHA-256, bounded downloads, and atomic
-installation in the user data directory. Capture SHALL wait until acquisition
+installation in the user data directory. An empty or relative `XDG_DATA_HOME`
+SHALL fall back to `$HOME/.local/share`. Capture SHALL wait until acquisition
 completes. A local path SHALL be supported. CLI SHALL expose setup, status and
 model list/pull/rm.
 

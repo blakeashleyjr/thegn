@@ -492,7 +492,10 @@ A worktree MAY attach to its own overlay network through a per-worktree sidecar 
 #### Scenario: Sidecar torn down with the worktree
 
 - **WHEN** the worktree closes
-- **THEN** the `-tgvpn` sidecar is removed and the ephemeral node de-registers
+- **THEN** a configured custom teardown hook runs best-effort with its template
+  variables expanded before removal, or the ephemeral node de-registers
+- **AND** teardown targets the recorded runtime and immutable sidecar identity
+- **AND** the `-tgvpn` sidecar is removed
 
 ### Requirement: SealedTunnel profile has no direct host egress
 

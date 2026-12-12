@@ -801,6 +801,59 @@ fn custom_down_expands_templates_and_ignores_ephemeral() {
     assert!(deregister_argv(&spec(c), "the-sidecar").is_none());
 }
 
+/// Teardown invokes a custom hook once through the runtime recorded for the
+/// owned sidecar, and never contacts a different runtime with the same name.
+#[cfg(unix)]
+#[test]
+fn custom_down_targets_only_the_recorded_sidecar_runtime() {
+    use thegn_core::testenv::IsolatedState;
+
+    let _state = IsolatedState::new();
+    let dir = tempfile::tempdir().unwrap();
+    let owned_log = dir.path().join("owned.log");
+    let other_log = dir.path().join("other.log");
+    let id = "d".repeat(64);
+    let owned_script = dir.path().join("owned.sh");
+    let other_script = dir.path().join("other.sh");
+    std::fs::write(
+        &owned_script,
+        format!(
+            "if [ \"$1\" = inspect ]; then printf '%s\\n' '{id}'; fi\nif [ \"$1\" = exec ]; then printf 'hook\\n' >> '{}'; fi\n",
+            owned_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &other_script,
+        format!(
+            "if [ \"$1\" = inspect ]; then printf '%s\\n' '{id}'; fi\nif [ \"$1\" = exec ]; then printf 'hook\\n' >> '{}'; fi\n",
+            other_log.display()
+        ),
+    )
+    .unwrap();
+    let owned = OciRuntime::new(vec!["sh".into(), owned_script.display().to_string()]);
+    let other = OciRuntime::new(vec!["sh".into(), other_script.display().to_string()]);
+    record_sidecar(&owned, "thegn-repo-feat-tgvpn").unwrap();
+    let config = CustomVpnConfig {
+        image: "docker.io/me/tunnel".into(),
+        down: "echo down {name}".into(),
+        ..CustomVpnConfig::default()
+    };
+    let mut vpn_config = VpnConfig {
+        provider: VpnProviderKind::Custom,
+        custom: config,
+        ..VpnConfig::default()
+    };
+    vpn_config.ephemeral = false;
+    let provider = for_provider(&spec(vpn_config));
+
+    provider.down(&other, "thegn-repo-feat-tgvpn").unwrap();
+    provider.down(&owned, "thegn-repo-feat-tgvpn").unwrap();
+
+    assert_eq!(std::fs::read_to_string(owned_log).unwrap(), "hook\n");
+    assert!(!other_log.exists(), "same-named unrelated runtime was contacted");
+}
+
 /// Ephemeral de-registration of a managed provider stays gated on `ephemeral`.
 #[test]
 fn managed_deregister_is_gated_on_ephemeral() {
@@ -814,6 +867,7 @@ fn managed_deregister_is_gated_on_ephemeral() {
 /// mount source; podman/docker read an unexpanded `~/x` as a volume name.
 #[test]
 fn config_path_mount_sources_expand_tilde() {
+    let state = thegn_core::testenv::IsolatedState::new();
     let mut wg = VpnConfig {
         provider: VpnProviderKind::Wireguard,
         ..VpnConfig::default()
@@ -829,11 +883,36 @@ fn config_path_mount_sources_expand_tilde() {
         let (host, _) = &plan.mounts[0];
         assert_eq!(
             Path::new(host),
-            thegn_core::util::home().join("vpn").join(file),
+            state.root().join("vpn").join(file),
             "{host}"
         );
         assert!(!host.starts_with('~'), "{host}");
     }
+}
+
+#[test]
+fn config_path_expansion_keeps_repeated_separator_under_home() {
+    let state = thegn_core::testenv::IsolatedState::new();
+    let cfg = VpnConfig {
+        provider: VpnProviderKind::Wireguard,
+        wireguard: WireguardConfig {
+            config_path: "~//vpn/dev.conf".into(),
+            ..WireguardConfig::default()
+        },
+        ..VpnConfig::default()
+    };
+    let plan = for_provider(&spec(cfg)).sidecar_plan("c-tgvpn").unwrap();
+    assert_eq!(Path::new(&plan.mounts[0].0), state.root().join("vpn/dev.conf"));
+}
+
+#[cfg(unix)]
+#[test]
+fn config_path_expansion_rejects_non_utf8_home() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let home = PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/home-\xff".to_vec()));
+    let error = host_config_path("~/vpn/dev.conf", &home).unwrap_err();
+    assert!(error.to_string().contains("non-UTF-8"));
 }
 
 #[test]
@@ -1130,6 +1209,25 @@ fn run_output_timed_kills_hung_child() {
         elapsed < Duration::from_secs(5),
         "must return near the timeout, not wait for the child ({elapsed:?})"
     );
+}
+
+/// A successful exec that runs past the readiness budget cannot make the VPN
+/// ready after the caller's deadline.
+#[cfg(unix)]
+#[test]
+fn readiness_deadline_bounds_a_successful_exec_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("slow-runtime.sh");
+    std::fs::write(&script, "sleep 2\nexit 0\n").unwrap();
+    let runtime = OciRuntime::new(vec!["sh".into(), script.display().to_string()]);
+    let probe = ReadyProbe {
+        argv: vec!["probe".into()],
+        when: ReadyWhen::ExitZero,
+    };
+    let start = std::time::Instant::now();
+
+    assert!(poll_ready(&runtime, "c-tgvpn", &probe, Duration::from_millis(100)).is_err());
+    assert!(start.elapsed() < Duration::from_secs(1));
 }
 
 /// A fast command still returns its output normally under the timeout.

@@ -1907,8 +1907,9 @@ fn run_with_vpn_rollback_using<T, P: VpnProvider>(
     result
 }
 
-/// Best-effort: de-register a worktree's ephemeral VPN node before its sidecar
-/// container is removed (e.g. `tailscale logout`). Called from the worktree-close
+/// Best-effort: run a configured custom teardown hook or de-register a
+/// worktree's ephemeral VPN node before its sidecar container is removed
+/// (e.g. `tailscale logout`). Called from the worktree-close
 /// teardown thread, which only has the path — so we re-resolve the effective
 /// config. A no-op when no VPN is configured. Ephemeral keys also auto-reap
 /// server-side once the sidecar dies, so this is an optimization, not required.
@@ -1927,16 +1928,25 @@ pub(crate) fn deregister_vpn(path: &str) {
     };
     let sidecar = sandbox::vpn_sidecar_name(&name);
     let provider = thegn_svc::vpn::for_provider(&vpn);
-    // We don't track which OCI runtime started the sidecar; try the likely ones.
-    // `down` execs the de-register inside the sidecar, so a wrong runtime simply
-    // fails to find the container and is ignored.
-    for prefix in [
-        vec!["podman".to_string()],
-        vec!["docker".to_string()],
-        vec!["sudo".to_string(), "-n".to_string(), "podman".to_string()],
-    ] {
-        let rt = thegn_svc::vpn::OciRuntime::new(prefix);
-        let _ = provider.down(&rt, &sidecar); // best-effort: teardown pass: the next runtime attempt reports the real failure
+    match thegn_svc::vpn::recorded_sidecar(&sidecar) {
+        Ok(recorded) => {
+            if let Err(error) = provider.down(&recorded.runtime, &sidecar) {
+                tracing::debug!(
+                    target: "thegn::vpn",
+                    %error,
+                    sidecar,
+                    "VPN sidecar teardown hook failed"
+                );
+            }
+        }
+        Err(error) => {
+            tracing::debug!(
+                target: "thegn::vpn",
+                %error,
+                sidecar,
+                "VPN sidecar runtime record unavailable during teardown"
+            );
+        }
     }
 }
 
