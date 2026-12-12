@@ -8377,6 +8377,59 @@ fn hidden_paths_systemd_are_inaccessible_unless_they_hold_the_worktree() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn systemd_hidden_paths_exempt_only_emitted_binds() {
+    let (_temp, home, mut ignored) = hidden_paths_fixture(Backend::Systemd);
+    ignored.read_only_root = true;
+    let private_tmp_target = _temp.path().join("private-tmp-remap");
+    std::os::unix::fs::symlink(home.join(".aws"), &private_tmp_target).unwrap();
+    ignored.mounts.push(Mount {
+        host: home.join(".aws").display().to_string(),
+        dest: private_tmp_target.display().to_string(),
+        ro: true,
+        cache: false,
+    });
+    let argv = backend_enter_argv_with_env(&ignored, "true", SandboxArgvEnv::default()).unwrap();
+    let aws_mask = format!("InaccessiblePaths=-{}", home.join(".aws").display());
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["-p", aws_mask.as_str()]),
+        "an ignored read-only /tmp remap must not remove the credential mask: {argv:?}"
+    );
+    assert!(argv.iter().any(|arg| arg == "PrivateTmp=yes"), "{argv:?}");
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let real_home = temp.path().join("var-home");
+    std::fs::create_dir_all(real_home.join(".aws/bound")).unwrap();
+    let linked_home = temp.path().join("home");
+    std::os::unix::fs::symlink(&real_home, &linked_home).unwrap();
+    let mut effective = spec(Backend::Systemd);
+    effective.read_only_root = true;
+    effective.seal_home = Some(linked_home.display().to_string());
+    effective.hidden_paths = vec![real_home.join(".aws").display().to_string()];
+    let bind_source = real_home.join(".aws/bound");
+    let bind_dest = linked_home.join(".aws/bound");
+    effective.mounts.push(Mount {
+        host: bind_source.display().to_string(),
+        dest: bind_dest.display().to_string(),
+        ro: true,
+        cache: false,
+    });
+    let argv = backend_enter_argv_with_env(&effective, "true", SandboxArgvEnv::default()).unwrap();
+    let effective_aws_mask = format!("InaccessiblePaths=-{}", real_home.join(".aws").display());
+    assert!(
+        !argv.iter().any(|arg| arg == &effective_aws_mask),
+        "a real bind reached through linked home stays visible: {argv:?}"
+    );
+    let bind = format!(
+        "BindReadOnlyPaths={}:{}",
+        bind_source.display(),
+        bind_dest.display()
+    );
+    assert!(argv.windows(2).any(|pair| pair == ["-p", bind.as_str()]), "{argv:?}");
+}
+
 /// The seven control pins of `fx` as a linked worktree, in every backend argv.
 fn seven_pins(fx: &GitFixture) -> Vec<std::path::PathBuf> {
     vec![

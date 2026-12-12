@@ -34,8 +34,8 @@ pub fn transport(backend: Backend) -> Box<dyn ContainerEvents> {
     })
 }
 
-/// The `podman events` argv for `kind` — verbatim from the pre-seam host
-/// module (`sandbox_events.rs:76-85, 146-156`).
+/// The `podman events` argv for `kind`. Network events omit container labels,
+/// so their ownership is checked after parsing by `persist`.
 fn events_argv(kind: EventKind) -> &'static [&'static str] {
     match kind {
         EventKind::Exec => &[
@@ -54,9 +54,11 @@ fn events_argv(kind: EventKind) -> &'static [&'static str] {
             "--format",
             "json",
             "--filter",
-            crate::sandbox_manage::OWNED_LABEL_FILTER,
+            "type=network",
             "--filter",
-            "event=network",
+            "event=connect",
+            "--filter",
+            "event=disconnect",
         ],
     }
 }
@@ -125,9 +127,9 @@ impl ContainerEvents for PodmanEvents {
 }
 
 /// Parse a single JSON line from `podman events` into a vendor-agnostic
-/// [`RawEvent`] — the `Name`/`Status`/`Attributes`/`Time` mapping, moved from
-/// the host's `process_exec_event`/`process_network_event`. Garbage lines →
-/// `None`; the thegn-owned name filter lives in `persist`.
+/// [`RawEvent`] — the Podman `Name`, `Status`, `Attributes`, `network`, and
+/// time-field mapping. Garbage lines → `None`; the thegn-owned name filter
+/// lives in `persist`.
 fn parse_podman_event(json: &str, kind: EventKind) -> Option<RawEvent> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let container = v["Name"].as_str()?.to_string();
@@ -141,7 +143,7 @@ fn parse_podman_event(json: &str, kind: EventKind) -> Option<RawEvent> {
         ),
         EventKind::Network => (
             "network".to_string(),
-            v["Attributes"]["network"].as_str().map(|s| s.to_string()),
+            v["network"].as_str().map(|s| s.to_string()),
         ),
     };
     Some(RawEvent {
@@ -162,8 +164,12 @@ fn event_time(v: &serde_json::Value) -> Option<i64> {
     if let Some(n) = v["time"].as_i64().and_then(positive) {
         return Some(n);
     }
-    if let Some(n) = v["timeNano"].as_i64().and_then(positive) {
-        return Some(n / 1_000_000_000);
+    if let Some(seconds) = v["timeNano"]
+        .as_i64()
+        .map(|n| n / 1_000_000_000)
+        .and_then(positive)
+    {
+        return Some(seconds);
     }
     match &v["Time"] {
         serde_json::Value::Number(n) => n.as_i64().and_then(positive),
@@ -371,11 +377,39 @@ mod tests {
 
     #[test]
     fn parse_network_event() {
-        let line = r#"{"Name":"thegn-wt-feat","Status":"network","Attributes":{"network":"tcp"},"Time":1700000002}"#;
+        let line = r#"{
+            "Name":"thegn-wt-feat",
+            "Status":"connect",
+            "network":"tcp",
+            "Type":"network",
+            "Time":1700000002
+        }"#;
         let ev = parse_podman_event(line, EventKind::Network).unwrap();
         assert_eq!(ev.kind, "network");
         assert_eq!(ev.detail.as_deref(), Some("tcp"));
         assert_eq!(ev.ts, 1700000002);
+    }
+
+    #[test]
+    fn subsecond_time_nano_falls_back_to_legacy_time_or_receive_time() {
+        let line = r#"{
+            "Name":"thegn-wt-feat",
+            "Status":"connect",
+            "timeNano":999999999,
+            "Time":"2023-11-14T22:13:26Z"
+        }"#;
+        assert_eq!(
+            parse_podman_event(line, EventKind::Network).unwrap().ts,
+            1700000006
+        );
+
+        let before = crate::util::now();
+        let line = r#"{
+            "Name":"thegn-wt-feat",
+            "Status":"connect",
+            "timeNano":999999999
+        }"#;
+        assert!(parse_podman_event(line, EventKind::Network).unwrap().ts >= before);
     }
 
     #[test]
@@ -439,9 +473,11 @@ mod tests {
                 "--format",
                 "json",
                 "--filter",
-                crate::sandbox_manage::OWNED_LABEL_FILTER,
+                "type=network",
                 "--filter",
-                "event=network",
+                "event=connect",
+                "--filter",
+                "event=disconnect",
             ]
         );
     }
@@ -454,7 +490,8 @@ mod tests {
         );
         assert!(events_argv(EventKind::Exec).contains(&crate::sandbox_manage::OWNED_LABEL_FILTER));
         assert!(
-            events_argv(EventKind::Network).contains(&crate::sandbox_manage::OWNED_LABEL_FILTER)
+            !events_argv(EventKind::Network).contains(&crate::sandbox_manage::OWNED_LABEL_FILTER)
         );
+        assert!(events_argv(EventKind::Network).contains(&"type=network"));
     }
 }

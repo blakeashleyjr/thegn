@@ -416,6 +416,19 @@ mod tests {
             ),
             0
         );
+        assert_eq!(
+            persist(
+                &db,
+                &RawEvent {
+                    container: "nginx".into(),
+                    kind: "network".into(),
+                    detail: Some("tcp".into()),
+                    ts: 1,
+                }
+            ),
+            0,
+            "network events without a Podman label filter still require thegn ownership"
+        );
         assert!(db.container_events("/wt/feat", 10).unwrap().is_empty());
     }
 

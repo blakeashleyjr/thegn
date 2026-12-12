@@ -4625,6 +4625,23 @@ fn systemd_unsafe_mount_path(spec: &SandboxSpec) -> Option<String> {
     })
 }
 
+/// Destinations backed by bind properties in the validated systemd mount
+/// plan. Ordinary read-only remaps have no property and cannot keep a hidden
+/// path accessible.
+fn systemd_bind_destinations(properties: &[String]) -> Vec<std::path::PathBuf> {
+    properties
+        .iter()
+        .filter_map(|property| {
+            let (kind, pair) = property.split_once('=')?;
+            if !matches!(kind, "BindPaths" | "BindReadOnlyPaths") {
+                return None;
+            }
+            let (_, dest) = pair.split_once(':')?;
+            Some(std::path::PathBuf::from(dest))
+        })
+        .collect()
+}
+
 fn sealed_home_offending_path(spec: &SandboxSpec) -> Option<String> {
     let home = std::path::Path::new(spec.seal_home.as_deref()?);
     spec.mounts
@@ -5311,6 +5328,14 @@ fn backend_enter_argv_guarded_with_env(
             // read-write paths — worktree, git dir, build caches, and the narrow
             // $HOME carve-outs — are carved back from the non-ro `spec.mounts`;
             // PrivateTmp=yes already gives a writable /tmp.
+            let mount_props = systemd_mount_props(spec).map_err(|message| {
+                refusal(
+                    spec,
+                    RefusalClass::SystemdMountPath,
+                    systemd_unsafe_mount_path(spec),
+                    message,
+                )
+            })?;
             if spec.read_only_root {
                 v.extend(["-p".into(), "ProtectSystem=yes".into()]);
                 let sealed_home = spec.seal_home.is_some();
@@ -5415,12 +5440,11 @@ fn backend_enter_argv_guarded_with_env(
                     ]);
                 }
                 // THE-2695: `standard` hides credentials and sibling
-                // repositories; a path holding the worktree or a mount stays.
-                let mount_dests: Vec<&std::path::Path> = spec
-                    .mounts
-                    .iter()
-                    .map(|mount| std::path::Path::new(&mount.dest))
-                    .collect();
+                // repositories; only a path backed by a bind in this unit
+                // plan can keep a hidden path accessible.
+                let mount_dests = systemd_bind_destinations(&mount_props);
+                let mount_dests: Vec<&std::path::Path> =
+                    mount_dests.iter().map(std::path::PathBuf::as_path).collect();
                 for property in crate::sandbox_hidden::systemd_hidden_props(
                     &spec.hidden_paths,
                     &spec.worktree,
@@ -5429,14 +5453,7 @@ fn backend_enter_argv_guarded_with_env(
                     v.extend(["-p".into(), property]);
                 }
             }
-            for property in systemd_mount_props(spec).map_err(|message| {
-                refusal(
-                    spec,
-                    RefusalClass::SystemdMountPath,
-                    systemd_unsafe_mount_path(spec),
-                    message,
-                )
-            })? {
+            for property in mount_props {
                 v.extend(["-p".into(), property]);
             }
             if spec.no_new_privileges {
