@@ -166,6 +166,12 @@ pub fn verify(store: &dyn ControlStore, token: &str, now_ms: i64) -> Option<Auth
     if !ct_eq(&row.token_hash, &hash_secret(&parts.secret)) {
         return None;
     }
+    // Reject reserved labels on rows redeemed from a pairing code, including
+    // rows minted before redemption began enforcing this rule. Host-minted
+    // Lead and route-to-host tokens have no parent and remain valid.
+    if row.parent_id.is_some() && is_reserved_label(&row.label) {
+        return None;
+    }
     Some(AuthCtx {
         lead_confined: thegn_core::lead_confine::is_lead_label(&row.label),
         pairing_id: row.pairing_id,
@@ -537,6 +543,46 @@ mod tests {
         let ctx = verify(&db, &minted.token, 3_000).unwrap();
         assert!(!ctx.lead_confined);
         assert_eq!(ctx.label, "phone");
+    }
+
+    /// Persisted redeemed tokens can predate reserved-label enforcement, so
+    /// verification must reject those rows while retaining host-minted ones.
+    #[test]
+    fn verify_rejects_legacy_redeemed_reserved_labels_but_allows_host_mints() {
+        let db = Db::open_memory().unwrap();
+        let parent_id = "legacy-pairing-code";
+        for (i, label) in ["lead", "route-to-host:{\"worktree\":\"w\"}"]
+            .into_iter()
+            .enumerate()
+        {
+            let redeemed = mint(
+                TokenKind::Control,
+                ScopeSet::parse("read,merge_add"),
+                label,
+                Some(parent_id),
+                None,
+                1_000 + i as i64,
+            );
+            db.put_pairing(&redeemed.row).unwrap();
+            assert!(
+                verify(&db, &redeemed.token, 2_000).is_none(),
+                "legacy redeemed token with {label:?} must be rejected"
+            );
+
+            let host_minted = mint(
+                TokenKind::Control,
+                ScopeSet::parse("read,merge_add"),
+                label,
+                None,
+                None,
+                1_000 + i as i64,
+            );
+            db.put_pairing(&host_minted.row).unwrap();
+            assert!(
+                verify(&db, &host_minted.token, 2_000).is_some(),
+                "host-minted token with {label:?} must verify"
+            );
+        }
     }
 
     #[test]

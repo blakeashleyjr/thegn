@@ -279,11 +279,12 @@ mod tests {
     /// analogue of `seam::kind_coverage`.
     #[test]
     fn account_factories_cover_every_kind() {
+        let isolated_state = thegn_core::testenv::IsolatedState::new();
         for k in IssueProviderKind::ALL {
             let a = IssueAccount {
                 provider: *k,
-                // Hermetic: an empty Kaneo token falls back to the legacy
-                // stored token, which opens the live state DB.
+                // Avoid Kaneo's legacy-token fallback, then assert it did not
+                // open the state DB anyway in this isolated test environment.
                 token: "offline-conformance-token".into(),
                 ..Default::default()
             };
@@ -299,6 +300,13 @@ mod tests {
                 "issue kind {k:?}"
             );
         }
+        assert!(
+            !isolated_state
+                .state_home()
+                .join("thegn/thegn.db")
+                .exists(),
+            "account factory loop opened the isolated state DB"
+        );
         for k in CalendarProviderKind::ALL {
             let a = CalendarAccount {
                 provider: *k,
