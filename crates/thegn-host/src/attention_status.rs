@@ -90,13 +90,30 @@ fn attention_edges(
     edges
 }
 
-fn observe_attention_edges(rows: Option<&[thegn_core::osc_attention::SessionAttention]>) {
-    let edges = attention_edges(
-        &mut attention_edge_memo()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()),
-        rows,
-    );
+fn read_attention_snapshot(
+    db: &thegn_core::db::Db,
+    state: &mut AttentionEdgeState,
+) -> (
+    Vec<thegn_core::osc_attention::SessionAttention>,
+    Vec<thegn_core::osc_attention::SessionAttention>,
+) {
+    match db.list_session_attention() {
+        Ok(rows) => {
+            let edges = attention_edges(state, Some(&rows));
+            (rows, edges)
+        }
+        Err(error) => {
+            tracing::debug!(
+                target: "thegn::attention",
+                %error,
+                "raised-hand lookup failed; edge baseline kept"
+            );
+            (Vec::new(), attention_edges(state, None))
+        }
+    }
+}
+
+fn route_attention_edges(edges: Vec<thegn_core::osc_attention::SessionAttention>) {
     let Some(notify) = crate::notify::global() else {
         return;
     };
@@ -465,21 +482,13 @@ fn collect_attention_inner(
     // query's order: two sessions raising a hand in ONE worktree must report the
     // longest wait, which is what the tier's longest-waiting-first tie-break
     // then sorts on.
-    let attention_rows = match db.list_session_attention() {
-        Ok(rows) => {
-            observe_attention_edges(Some(&rows));
-            rows
-        }
-        Err(error) => {
-            tracing::debug!(
-                target: "thegn::attention",
-                %error,
-                "raised-hand lookup failed; edge baseline kept"
-            );
-            observe_attention_edges(None);
-            Vec::new()
-        }
-    };
+    let (attention_rows, attention_edges) = read_attention_snapshot(
+        db,
+        &mut attention_edge_memo()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()),
+    );
+    route_attention_edges(attention_edges);
     let mut raised: BTreeMap<String, i64> = BTreeMap::new();
     for a in attention_rows {
         raised
@@ -1034,20 +1043,63 @@ mod tests {
     /// startup.
     #[test]
     fn attention_edges_failed_read_keeps_the_baseline() {
-        let mut state = AttentionEdgeState::default();
-        assert!(attention_edges(&mut state, Some(&[hand("s1", 10)])).is_empty());
-        assert!(attention_edges(&mut state, None).is_empty());
-        assert!(
-            attention_edges(&mut state, Some(&[hand("s1", 10)])).is_empty(),
-            "an unchanged hand must not re-notify after a failed read"
-        );
+        fn break_read(path: &std::path::Path) {
+            rusqlite::Connection::open(path)
+                .unwrap()
+                .execute_batch("DROP TABLE session_attention")
+                .unwrap();
+        }
 
+        fn restore_read(path: &std::path::Path) {
+            rusqlite::Connection::open(path)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TABLE session_attention (
+                        session TEXT PRIMARY KEY,
+                        worktree_path TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        body TEXT NOT NULL,
+                        since INTEGER NOT NULL
+                    )",
+                )
+                .unwrap();
+        }
+
+        // A failed first read leaves the memo unseeded; the first real
+        // snapshot establishes a quiet baseline.
+        let cold_dir = tempfile::tempdir().unwrap();
+        let cold_path = cold_dir.path().join("attention.sqlite");
+        let cold_db = thegn_core::db::Db::open_at(&cold_path).unwrap();
+        break_read(&cold_path);
         let mut cold = AttentionEdgeState::default();
-        assert!(attention_edges(&mut cold, None).is_empty());
-        assert!(
-            attention_edges(&mut cold, Some(&[hand("s1", 10)])).is_empty(),
-            "a failed first read must not seed an empty baseline"
-        );
+        let (rows, edges) = read_attention_snapshot(&cold_db, &mut cold);
+        assert!(rows.is_empty());
+        assert!(edges.is_empty());
+        restore_read(&cold_path);
+        cold_db.put_session_attention(&hand("s1", 10)).unwrap();
+        let (rows, edges) = read_attention_snapshot(&cold_db, &mut cold);
+        assert_eq!(rows.len(), 1);
+        assert!(edges.is_empty(), "the first successful snapshot is a baseline");
+
+        // A failed read between identical snapshots must preserve the memo
+        // and avoid routing a duplicate edge after recovery.
+        let warm_dir = tempfile::tempdir().unwrap();
+        let warm_path = warm_dir.path().join("attention.sqlite");
+        let warm_db = thegn_core::db::Db::open_at(&warm_path).unwrap();
+        warm_db.put_session_attention(&hand("s1", 10)).unwrap();
+        let mut warm = AttentionEdgeState::default();
+        let (rows, edges) = read_attention_snapshot(&warm_db, &mut warm);
+        assert_eq!(rows.len(), 1);
+        assert!(edges.is_empty());
+        break_read(&warm_path);
+        let (rows, edges) = read_attention_snapshot(&warm_db, &mut warm);
+        assert!(rows.is_empty());
+        assert!(edges.is_empty());
+        restore_read(&warm_path);
+        warm_db.put_session_attention(&hand("s1", 10)).unwrap();
+        let (rows, edges) = read_attention_snapshot(&warm_db, &mut warm);
+        assert_eq!(rows.len(), 1);
+        assert!(edges.is_empty(), "an unchanged hand must not re-notify");
     }
 
     fn session_with(paths: &[(&str, &str)]) -> Session {

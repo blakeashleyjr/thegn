@@ -360,6 +360,7 @@ pub(crate) struct PluginTile {
     area: Rect,
     recovery_open: bool,
     recovery_selected: usize,
+    recovery_displayed: Option<(crate::plugins::SessionGen, u64)>,
     recovery_scroll: u16,
     notified_unknown: BTreeSet<(crate::plugins::SessionGen, u64)>,
 }
@@ -384,6 +385,7 @@ impl PluginTile {
             area: Rect::default(),
             recovery_open: false,
             recovery_selected: 0,
+            recovery_displayed: None,
             recovery_scroll: 0,
             notified_unknown: BTreeSet::new(),
         }
@@ -583,21 +585,12 @@ impl PluginTile {
                         .requests
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
-                    let key = ledger
-                        .pending
-                        .iter()
-                        .filter(|(_, pending)| pending.unknown)
-                        .nth(
-                            self.recovery_selected.min(
-                                ledger
-                                    .pending
-                                    .values()
-                                    .filter(|pending| pending.unknown)
-                                    .count()
-                                    .saturating_sub(1),
-                            ),
-                        )
-                        .map(|(key, _)| *key);
+                    let key = self.recovery_displayed.filter(|key| {
+                        ledger
+                            .pending
+                            .get(key)
+                            .is_some_and(|pending| pending.unknown)
+                    });
                     if let Some(key) = key {
                         ledger.pending.remove(&key);
                         self.notified_unknown.remove(&key);
@@ -853,6 +846,7 @@ impl AppTile for PluginTile {
         match command {
             PLUGIN_APP_REQUESTS => {
                 self.recovery_open = !self.recovery_open;
+                self.recovery_displayed = None;
                 self.dirty = true;
                 true
             }
@@ -896,8 +890,10 @@ impl AppTile for PluginTile {
                 .pending
                 .iter()
                 .filter(|(_, pending)| pending.unknown)
+                .map(|(key, pending)| (*key, pending))
                 .collect();
             let selected = self.recovery_selected.min(records.len().saturating_sub(1));
+            self.recovery_displayed = records.get(selected).map(|(key, _)| *key);
             let text = records.get(selected).map_or_else(
                 || "No requests have an unknown outcome.".to_owned(),
                 |((session, id), pending)| {
@@ -1339,6 +1335,75 @@ mod tests {
             vec![(1, 2)],
             "Up after overshooting Down selects the first record"
         );
+    }
+
+    #[test]
+    fn recovery_discards_only_the_record_last_displayed() {
+        let mut state = AppState::new(false);
+        state.session = Some(1);
+        state.visible = true;
+        state.pending.extend([(1, 1), (1, 2)]);
+        {
+            let mut ledger = state
+                .requests
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            for id in [1, 2] {
+                ledger.pending.insert(
+                    (1, id),
+                    Pending {
+                        event: request(),
+                        deadline: Instant::now(),
+                        session: 1,
+                        unknown: false,
+                        bytes: 64,
+                    },
+                );
+            }
+        }
+        let mut tile = tile(state);
+        tile.pump();
+        tile.command(PLUGIN_APP_REQUESTS);
+        tile.on_resize(80, 24);
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buffer = Buffer::empty(area);
+        tile.render(area, &mut buffer);
+        assert_eq!(tile.recovery_displayed, Some((1, 1)));
+
+        // A late acknowledgment is pumped before the terminal's delayed
+        // redraw, removing the displayed record from the live ledger.
+        {
+            let mut state = tile
+                .shared
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            assert!(state.push_response(
+                1,
+                RpcResponse::ok(
+                    1,
+                    serde_json::to_value(AppEventResult::default()).unwrap()
+                )
+            ));
+        }
+        tile.pump();
+        tile.handle_input(InputEvent::Key {
+            key: Key::Delete,
+            modifiers: tg_kit::Modifiers {
+                ctrl: true,
+                ..tg_kit::Modifiers::NONE
+            },
+        });
+
+        let state = tile
+            .shared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let ledger = state
+            .requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        assert!(ledger.pending.contains_key(&(1, 2)));
+        assert_eq!(ledger.pending.len(), 1);
     }
     #[test]
     fn malformed_acknowledgment_preserves_unknown_snapshot() {

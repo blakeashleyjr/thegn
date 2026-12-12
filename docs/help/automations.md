@@ -57,10 +57,13 @@ These rules are deliberately weaker than config rules:
 - The id is always `lead:<name>`, where the name is 1 to 48 characters of
   `a-z`, `0-9`, `_` and `-`. A name that matches a config rule is refused.
 - The rule may only use `notify.push`, `sessions.open` and `lead.wake`, plus
-  `pipeline.start` at autonomy `propose` (which raises an approval). A rule that
-  uses `merge.add`, `merge.drain`, `tools.run`, `merge` autonomy or any other
-  action is refused when it is written. It is also skipped every time rules are
-  evaluated, so a row written straight into the database cannot escalate.
+  `pipeline.start`. A start rule requesting `review` or `merge` is stored
+  disarmed and raises an owner approval request bound to its stored body; it
+  cannot run until that approval is granted. A rule that uses `merge.add`,
+  `merge.drain`, `tools.run` or any other action is refused when it is written.
+  It is also skipped every time rules are evaluated unless its current body has
+  a matching owner approval, so a row written straight into the database
+  cannot escalate.
 - `max_per_hour` and `max_action_per_hour` are capped at the config defaults.
 - Removing a rule and writing it again keeps its throttle state and audit
   history.
@@ -92,11 +95,12 @@ automations test` and `thegn automations list` read config only.
   time, rule, trigger, action, outcome, autonomy and error.
 - `thegn automations pause` and `resume`: see Pause and resume below.
 
-CLI-added rules are Lead-class: they use the restricted action list, can never
-be `merge`, and may use `pipeline.start` only at `propose`. Trusted unattended
-rules (`pipeline.start` at `review` or `merge`, `merge.add`, `merge.drain`,
-`tools.run`) belong in `[[automations.rules]]` in config.toml. Letting an
-operator store trusted rules through an Admin put is planned.
+CLI-added rules are Lead-class: they use the restricted action list and may
+request `pipeline.start` at `review` or `merge`, but a new or edited request is
+stored disarmed until an owner approves the exact stored body. Editing the
+body revokes the approval. Trusted unattended rules (`merge.add`,
+`merge.drain`, `tools.run`) belong in `[[automations.rules]]` in config.toml.
+Letting an operator store those trusted actions through an Admin put is planned.
 
 ## Schedules
 
@@ -227,11 +231,12 @@ Two safety rules apply now:
 
 1. `merge` requires a structural-only `if`. The only free-text predicate is
    `message_regex` (for `issue_matched` the message is the issue title). A
-   config rule with free text is capped at `review` with a warning; a Lead rule
-   asking for `merge` is refused.
-2. A rule authored by the Lead (origin `lead`) is never `merge`. It may use only
-   `notify.push`, `sessions.open` and `lead.wake`, plus `pipeline.start` at
-   `propose`. This is refused when written and capped again when loaded.
+   config rule with free text is capped at `review` with a warning; a Lead
+   `pipeline.start` request for `merge` stays disarmed until owner approval.
+2. A rule authored by the Lead may use only `notify.push`, `sessions.open` and
+   `lead.wake`, plus `pipeline.start`. A `pipeline.start` request at `review`
+   or `merge` is disarmed until an owner approves its exact stored body; other
+   Lead actions cannot request `merge`.
 
 Untrusted text (issue titles and bodies, notification text) never becomes a
 command, path, branch name, scope, rule or autonomy level.
