@@ -68,7 +68,7 @@ every shipped config key.
 | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `Alt-x`              | Close the focused pane in a split, otherwise close the tab                                                                                          |
 | `Alt-X`              | Remove the worktree (see Destructive actions)                                                                                                       |
-| `Ctrl-q`             | Ask to quit (`[ui] confirm_quit`); press `Ctrl-q` again to confirm, any other key cancels. Daemon-backed panes survive and can reattach on relaunch |
+| `Ctrl-q`             | Ask to quit (`[ui] confirm_quit`); press `Ctrl-q` again (or `y`/`Enter`) to confirm, `n`/`q`/`Esc` cancels. Daemon-backed panes survive and can reattach on relaunch |
 | Palette: `detach`    | Detach while keeping everything running                                                                                                             |
 | Palette: `quit-kill` | End the sessions instead of detaching                                                                                                               |
 

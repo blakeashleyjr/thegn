@@ -163,6 +163,30 @@ mod tests {
     }
 
     #[test]
+    fn detach_prompt_keys_match_the_documented_contract() {
+        // docs/help/configuration.md and quick-reference.md: `y`/Enter
+        // confirm, `n`/`q`/Esc cancel, other keys are ignored. The docs used
+        // to claim "any other key cancels", which the menu never did.
+        use crate::menu::MenuOutcome;
+        use termwiz::input::{KeyCode, Modifiers};
+        let confirm = MenuChoice::Confirm {
+            tag: TAG,
+            arg: "detach".into(),
+        };
+        let outcome = |key: KeyCode| menu(QuitKind::Detach, 1, 0).handle_key(&key, Modifiers::NONE);
+        assert!(matches!(outcome(KeyCode::Enter), MenuOutcome::Pick(c) if c == confirm));
+        assert!(matches!(outcome(KeyCode::Char('y')), MenuOutcome::Pick(c) if c == confirm));
+        assert!(matches!(
+            outcome(KeyCode::Char('n')),
+            MenuOutcome::Pick(MenuChoice::Dismiss)
+        ));
+        assert!(matches!(outcome(KeyCode::Char('q')), MenuOutcome::Cancel));
+        assert!(matches!(outcome(KeyCode::Escape), MenuOutcome::Cancel));
+        assert!(matches!(outcome(KeyCode::Char('x')), MenuOutcome::Pending));
+        assert!(matches!(outcome(KeyCode::Char(' ')), MenuOutcome::Pending));
+    }
+
+    #[test]
     fn second_press_table() {
         let d = Some(QuitKind::Detach);
         assert_eq!(second_press(d, Some(&Action::Quit)), Some(QuitKind::Detach));

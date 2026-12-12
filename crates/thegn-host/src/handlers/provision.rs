@@ -518,6 +518,17 @@ fn ssh_no_runtime_halt_body(halt: &crate::agent::SandboxHalt) -> String {
     )
 }
 
+/// Modal body for a local halt whose runtime is installed but stopped.
+fn dormant_halt_body(halt: &crate::agent::SandboxHalt) -> String {
+    format!(
+        "{} — thegn will not silently run this pane on the host with no kernel \
+         boundary. Start it, or choose [h] to run on the host anyway (the pane \
+         will say so). Set `on_dormant = \"host\"` under [sandbox] to skip this \
+         prompt, or `\"start\"` to start it automatically.",
+        halt.reason
+    )
+}
+
 pub(crate) fn sandbox_halt_overlay(halt: &crate::agent::SandboxHalt) -> MenuOverlay {
     if halt.sealed_home {
         let title = format!("⚠ {} unavailable", halt.placement);
@@ -527,11 +538,12 @@ pub(crate) fn sandbox_halt_overlay(halt: &crate::agent::SandboxHalt) -> MenuOver
     // command we can run, not an env to repair, so "retry" is the wrong verb.
     if let Some(rt) = &halt.dormant {
         let title = format!("⚠ {} is not running", rt.name);
-        let body = format!(
-            "{} — thegn will not silently run this pane on the host with no kernel              boundary. Start it, or choose [h] to run on the host anyway (the pane              will say so). Set `on_dormant = \"host\"` under [sandbox] to skip this              prompt, or `\"start\"` to start it automatically.",
-            halt.reason
+        return menu::sandbox_dormant_menu(
+            title,
+            dormant_halt_body(halt),
+            &rt.name,
+            rt.start_display().as_deref(),
         );
-        return menu::sandbox_dormant_menu(title, body, &rt.name, rt.start_display().as_deref());
     }
     // THE-2644: no backend is ready on this host (a clean Mac). The reason
     // already names the backends and their install fix; offer the one-key host
@@ -659,32 +671,43 @@ pub(crate) fn kick_eager(
                 // provisioning (before the first step), so switching here can
                 // never catch a half-ready shell — the splash wins while
                 // `loading_state` is non-empty.
-                let _ = ptx.send((gname.clone(), ti, vec![LoadStep::active("provisioning")])); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                let mut last_steps = vec![LoadStep::active("provisioning")];
+                let _ = ptx.send((gname.clone(), ti, last_steps.clone())); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                 let _ = wk.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
                 let prov = crate::host_flow::provision_worktree(
                     &cfg,
                     &wt,
                     crate::host_flow::ConsentPolicy::BackgroundSkip,
                     |views| {
+                        last_steps = crate::loading::provision_load_steps(views);
                         // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
-                        let _ = ptx.send((
-                            gname.clone(),
-                            ti,
-                            crate::loading::provision_load_steps(views),
-                        ));
+                        let _ = ptx.send((gname.clone(), ti, last_steps.clone()));
                         let _ = wk.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
                     },
                     Some(&hui),
                 );
                 // On success, clear the lock so a now-ready worktree shows no
                 // stale splash (materialize takes over on open). On failure,
-                // leave the failed steps visible.
+                // leave the failed steps visible — and when the error came
+                // before any step reported failure, mark the running step
+                // failed so the lock never stays a live spinner.
                 let deferred = match prov {
                     Ok(outcome) => {
                         let _ = ptx.send((gname.clone(), ti, Vec::new())); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                         outcome.deferred
                     }
-                    Err(_) => None,
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "thegn::agent",
+                            worktree = %wt,
+                            "eager provisioning failed: {error:#}"
+                        );
+                        if let Some(steps) = eager_failure_steps(&last_steps, &format!("{error:#}"))
+                        {
+                            let _ = ptx.send((gname.clone(), ti, steps)); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                        }
+                        None
+                    }
                 };
                 let _ = wk.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
                 if let Some(handoff) = deferred {
@@ -693,6 +716,31 @@ pub(crate) fn kick_eager(
             }
         });
     }
+}
+
+/// The splash steps to publish when eager provisioning returned `Err` after
+/// last publishing `last`. `None` when `last` already shows a failed step (the
+/// pipeline reported its own failure). Otherwise the running step (or the
+/// first pending one, or the last) turns failed with `err` as its sub-line, so
+/// the "provisioning" lock never stays a live spinner that blocks pre-warm and
+/// the materialize seed for the rest of the session.
+fn eager_failure_steps(last: &[LoadStep], err: &str) -> Option<Vec<LoadStep>> {
+    use crate::chrome::StepState;
+    if last.iter().any(|s| s.state == StepState::Failed) {
+        return None;
+    }
+    if last.is_empty() {
+        return Some(vec![LoadStep::failed("provisioning").with_detail(err)]);
+    }
+    let at = last
+        .iter()
+        .position(|s| s.state == StepState::Active)
+        .or_else(|| last.iter().position(|s| s.state == StepState::Pending))
+        .unwrap_or(last.len() - 1);
+    let mut steps = last.to_vec();
+    steps[at].state = StepState::Failed;
+    steps[at] = steps[at].clone().with_detail(err);
+    Some(steps)
 }
 
 /// Whether the eager provisioner may front-run `provider`'s sandbox. The
@@ -3144,6 +3192,65 @@ mod tests {
             1,
             "the sealed hint appears once"
         );
+    }
+
+    #[test]
+    fn dormant_halt_body_has_no_embedded_indentation_runs() {
+        // The body used to be one string literal whose line breaks had lost
+        // their `\` continuations, so the modal showed runs of 14 spaces
+        // mid-sentence ("no kernel              boundary").
+        let halt = crate::agent::SandboxHalt {
+            env_name: "local".into(),
+            placement: "local".into(),
+            reason: "podman-rootless is installed but not running".into(),
+            ask: false,
+            dormant: None,
+            sealed_home: false,
+        };
+        let body = dormant_halt_body(&halt);
+        assert!(!body.contains("  "), "{body:?}");
+        assert!(body.contains("no kernel boundary. Start it"), "{body}");
+        assert!(body.contains("(the pane will say so)"), "{body}");
+        assert!(body.contains("skip this prompt, or"), "{body}");
+    }
+
+    #[test]
+    fn eager_failure_before_any_failed_step_turns_the_lock_terminal() {
+        use crate::chrome::StepState;
+        let key = ("wt".to_string(), 0usize);
+        // An early error (state DB, ssh seed, binding) leaves only the lock.
+        let lock = vec![LoadStep::active("provisioning")];
+        let mut stuck = std::collections::HashMap::new();
+        stuck.insert(key.clone(), lock.clone());
+        // Before the fix this entry stayed forever: a live spinner that the
+        // first shell output may never clear.
+        assert!(!crate::loading::should_clear_splash_on_output(&stuck, &key));
+
+        let steps = eager_failure_steps(&lock, "state db: locked").expect("lock is not failed");
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].state, StepState::Failed);
+        assert_eq!(steps[0].detail.as_deref(), Some("state db: locked"));
+        let mut failed = std::collections::HashMap::new();
+        failed.insert(key.clone(), steps);
+        assert!(crate::loading::should_clear_splash_on_output(&failed, &key));
+
+        // A pipeline that already reported its own failure is left alone.
+        let reported = vec![
+            ls("clone", StepState::Done),
+            ls("nix", StepState::Failed),
+            ls("setup", StepState::Pending),
+        ];
+        assert!(eager_failure_steps(&reported, "boom").is_none());
+        // Mid-plan error: the running step fails, earlier rows are kept.
+        let running = vec![ls("clone", StepState::Done), ls("nix", StepState::Active)];
+        let out = eager_failure_steps(&running, "boom").unwrap();
+        assert_eq!(out[0].state, StepState::Done);
+        assert_eq!(out[1].state, StepState::Failed);
+        assert_eq!(out[1].detail.as_deref(), Some("boom"));
+        // No active row: the first pending one carries the failure.
+        let pending = vec![ls("clone", StepState::Done), ls("nix", StepState::Pending)];
+        let out = eager_failure_steps(&pending, "boom").unwrap();
+        assert_eq!(out[1].state, StepState::Failed);
     }
 
     #[test]

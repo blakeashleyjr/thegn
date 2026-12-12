@@ -76,7 +76,7 @@ The Sprites lifetime reaper and `env reap` SHALL skip sandboxes bound to registe
 
 ### Requirement: Quit confirmation
 
-With `[ui] confirm_quit = true` the UI SHALL ask before quitting on `Ctrl-q`; a second `Ctrl-q` confirms and any other key cancels. Daemon panes survive either way.
+With `[ui] confirm_quit = true` the UI SHALL ask before quitting on `Ctrl-q`; a second `Ctrl-q` (or `y`/`Enter`) confirms, `n`/`q`/`Esc` cancels, and other keys are ignored. Daemon panes survive either way.
 
 #### Scenario: Quit confirmation
 
