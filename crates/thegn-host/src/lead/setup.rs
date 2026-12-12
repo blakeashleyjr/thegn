@@ -96,9 +96,16 @@ pub(crate) struct Plan {
 
 impl Plan {
     /// The plan a fresh run starts from: what the config file already says.
+    /// A file agent holding the row-arg separator `;` could never round-trip
+    /// through a row (every row would read as unreadable), so the flow asks
+    /// for the agent again instead; such a name is not supported anyway.
     pub(crate) fn from_facts(f: &Facts) -> Self {
         Plan {
-            agent: f.file_agent.clone().unwrap_or_default(),
+            agent: f
+                .file_agent
+                .clone()
+                .filter(|agent| !agent.contains(';'))
+                .unwrap_or_default(),
             restarted: false,
         }
     }
@@ -902,6 +909,30 @@ mod tests {
         };
         assert_eq!(Plan::decode(&p.encode()), Some(p));
         assert_eq!(Plan::decode("nopipes"), None);
+    }
+
+    #[test]
+    fn a_file_agent_with_the_arg_separator_still_yields_readable_rows() {
+        let mut f = ready();
+        f.file_agent = Some("my;claude".into());
+        let mut host = Fake {
+            facts: f,
+            ..Fake::default()
+        };
+        let menu = begin(&host);
+        for arg in args(&menu).into_iter().flatten() {
+            let applied = apply(&mut host, &arg);
+            assert!(
+                !applied
+                    .status
+                    .as_deref()
+                    .is_some_and(|s| s.contains("unreadable")),
+                "{arg:?} must decode"
+            );
+        }
+        // The flow asks for a supported agent instead of looping forever.
+        let pick = first_arg(&begin(&host));
+        assert!(pick.starts_with("pick;"), "{pick}");
     }
 
     #[test]
