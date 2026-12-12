@@ -540,6 +540,12 @@ fn push_section(out: &mut String, label: &str, items: &[String], budget: usize) 
     if hidden > 0 {
         if shown == 0 {
             write!(section, "{hidden} keys").expect("writing to String cannot fail");
+            // The collapsed count is the last resort; when even that does not
+            // fit after the earlier sections, drop the section rather than
+            // overrun the bound the status line promises.
+            if out.chars().count() + section.chars().count() > budget {
+                return;
+            }
         } else {
             write!(section, " +{hidden} more").expect("writing to String cannot fail");
         }
@@ -900,5 +906,25 @@ mod tests {
         };
         let text = summary(&plan).unwrap();
         assert!(text.ends_with("next use: 2 keys"), "{text}");
+    }
+
+    #[test]
+    fn summary_stays_within_bound_when_a_later_section_collapses() {
+        // Restart keys fill the line to within a few columns of the cap; the
+        // next-use section then cannot fit one item, and its collapsed
+        // `N keys` form used to be appended without a budget check.
+        let restart: Vec<String> = (0..40).map(|i| format!("daemon.key_{i:02}")).collect();
+        let plan = ReloadPlan {
+            restart,
+            next_use: vec!["x".repeat(200), "y".repeat(200), "z".repeat(200)],
+            ..ReloadPlan::default()
+        };
+        let text = summary(&plan).unwrap();
+        assert!(
+            text.chars().count() <= SUMMARY_COLS,
+            "{} cols: {text}",
+            text.chars().count()
+        );
+        assert!(text.contains("restart required: daemon.key_00"), "{text}");
     }
 }
