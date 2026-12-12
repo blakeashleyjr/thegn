@@ -2274,6 +2274,36 @@ fn coalescing_claim_is_released_when_the_holder_panics() {
     assert!(coalesced.is_empty());
 }
 
+#[test]
+fn forced_claim_waits_for_active_sync_then_claims_a_fresh_fetch() {
+    let from = d(2026, 10, 1);
+    let to = d(2026, 10, 31);
+    let account = "force-order-regression";
+    let (older_claim, older_names, older_coalesced) =
+        claim_accounts(vec![account.into()], from, to, false);
+    assert_eq!(older_names, vec![account]);
+    assert!(older_coalesced.is_empty());
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (claimed_tx, claimed_rx) = std::sync::mpsc::channel();
+    let manual = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        let (_manual_claim, names, coalesced) =
+            claim_accounts(vec![account.into()], from, to, true);
+        claimed_tx.send((names, coalesced)).unwrap();
+    });
+    started_rx.recv().unwrap();
+    assert!(claimed_rx.try_recv().is_err(), "manual sync must wait for old result");
+
+    // The periodic result finishes first. Only then may the forced sync claim
+    // the account and fetch a fresh result instead of racing the older snapshot.
+    drop(older_claim);
+    let (names, coalesced) = claimed_rx.recv().unwrap();
+    assert_eq!(names, vec![account]);
+    assert!(coalesced.is_empty());
+    manual.join().unwrap();
+}
+
 fn coalescing_ics_fixture(account_name: &str) -> (TmpDb, CalendarConfig, tempfile::TempDir) {
     let fixture = tempfile::tempdir_in("/tmp").unwrap();
     let ics = fixture.path().join("calendar.ics");
@@ -2323,7 +2353,7 @@ fn coalescing_non_forced_sync_skips_an_account_being_fetched() {
 }
 
 #[test]
-fn coalescing_forced_sync_runs_even_while_another_pass_holds_the_account() {
+fn forced_sync_runs_after_an_active_claim_is_released() {
     if !crate::platform::sound_process::test_support::UNIX {
         return;
     }
@@ -2331,10 +2361,11 @@ fn coalescing_forced_sync_runs_even_while_another_pass_holds_the_account() {
     let (t, cfg, _fixture) = coalescing_ics_fixture(account);
     let from = d(2026, 10, 1);
     let to = d(2026, 10, 31);
-    let (_claim, names, coalesced) = claim_accounts(vec![account.into()], from, to, false);
+    let (claim, names, coalesced) = claim_accounts(vec![account.into()], from, to, false);
     assert_eq!(names, vec![account]);
     assert!(coalesced.is_empty());
 
+    drop(claim);
     assert!(sync_accounts(&t.db, &cfg, from, to, true, &mut |_| {},));
     assert!(t.db.get_calendar_sync(account).unwrap().is_some());
     assert!(t.db.has_calendar_events(account).unwrap());

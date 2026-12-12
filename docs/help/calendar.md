@@ -197,8 +197,10 @@ unauthenticated.
 Subscribed URLs are re-fetched conditionally, so an unchanged calendar costs one
 `304` and no parsing. CalDAV goes further and asks only for what changed since
 last time, which is how a deletion on the server becomes a deletion here rather
-than an event that lingers until the next full refetch. Syncs are floored at one
-minute apart no matter what `refresh_interval_secs` says.
+than an event that lingers until the next full refetch. Automatic syncs are
+floored at one minute apart no matter what `refresh_interval_secs` says. Press
+`r` in the calendar popup to bypass cache freshness and refetch accounts within
+the configured sync horizon.
 
 CalDAV replies are read strictly. A malformed, truncated or unauthorised reply
 fails the sync and keeps the cache instead of appearing as an empty calendar.

@@ -148,8 +148,10 @@ overwrite, or delay another account's events — and every event MUST carry the
 identity of the account it came from, so events with the same provider-side
 identifier from different accounts do not collide.
 
-A refresh interval MUST be floored at a minimum regardless of configuration, so
-a misconfigured value cannot poll a provider in a tight loop.
+Automatic polling intervals MUST be floored at a minimum regardless of
+configuration, so a misconfigured value cannot poll a provider in a tight loop.
+The calendar popup's `r` manual refresh MUST bypass cache freshness and refetch
+accounts within the configured sync horizon.
 
 #### Scenario: A directory of iCalendar files
 

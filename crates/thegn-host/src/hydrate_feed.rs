@@ -80,7 +80,7 @@ pub(crate) fn maybe_emit_log_error(
         return;
     }
     if surface
-        && let Some(last) = last_notified_error_count(db, notifs)
+        && let Some(last) = last_notified_error_count(db)
         && Some(error_count) > last
     {
         let msg = format!(
@@ -92,21 +92,18 @@ pub(crate) fn maybe_emit_log_error(
     }
 }
 
-/// The count last notified, looked up past the inbox cap when needed.
-///
-/// `notifs` is the panel's list, which keeps only the newest
-/// `INBOX_READ_ROWS` read rows: once 50 newer rows are read the read
-/// `log:thegn` row drops out of it, and judging growth from that list alone
-/// re-emitted the same count as a fresh unread notification. Without it in the
-/// list, the store is asked directly. The outer `None` means the lookup failed,
-/// so growth cannot be proven and nothing is emitted.
-fn last_notified_error_count(db: &Db, notifs: &[Notification]) -> Option<Option<usize>> {
-    if notifs.iter().any(|n| n.source_ref == "log:thegn") {
-        return Some(last_logged_error_count(notifs));
-    }
-    db.get_all_notifications(FETCH_CAP)
+/// The count last notified, queried by source without an inbox/history limit.
+/// The outer `None` means the lookup failed, so growth cannot be proven and
+/// nothing is emitted.
+fn last_notified_error_count(db: &Db) -> Option<Option<usize>> {
+    db.get_latest_notification_by_source("log:thegn")
         .ok()
-        .map(|all| last_logged_error_count(&all))
+        .map(|latest| {
+            latest
+                .as_ref()
+                .and_then(|n| n.message.split_whitespace().next())
+                .and_then(|token| token.parse::<usize>().ok())
+        })
 }
 
 /// The `log:thegn` notification ids to mark read when the live log carries no
@@ -396,6 +393,47 @@ mod tests {
         // Genuine growth still notifies.
         maybe_emit_log_error(&db, &panel.notifications, 4, true);
         assert_eq!(log_rows(&db), 2);
+    }
+
+    #[test]
+    fn latest_log_count_wins_over_an_older_unread_count() {
+        let db = Db::open_memory().unwrap();
+        db.put_notification("log_error", "log:thegn", "2 errors in thegn.log", "")
+            .unwrap();
+        let latest = db
+            .put_notification("log_error", "log:thegn", "3 errors in thegn.log", "")
+            .unwrap();
+        db.mark_notification_read(latest).unwrap();
+        // The latest source row is also beyond the inbox's 50 read-row window.
+        for index in 0..55 {
+            let id = db
+                .put_notification("assigned", &format!("newer-{index}"), "read", "")
+                .unwrap();
+            db.mark_notification_read(id).unwrap();
+        }
+
+        let mut panel = crate::panel::PanelData::default();
+        let config = thegn_core::config::Config::default();
+        populate_notifications(&db, std::path::Path::new("/repo"), &config, &mut panel);
+        assert!(panel.notifications.iter().any(|n| {
+            n.source_ref == "log:thegn" && n.message.starts_with("2 errors") && !n.read
+        }));
+        maybe_emit_log_error(&db, &panel.notifications, 3, true);
+        assert_eq!(log_rows(&db), 2, "the newer 3-error row is authoritative");
+    }
+
+    #[test]
+    fn latest_log_count_lookup_is_not_limited_by_newer_notifications() {
+        let db = Db::open_memory().unwrap();
+        db.put_notification("log_error", "log:thegn", "3 errors in thegn.log", "")
+            .unwrap();
+        for index in 0..2_005 {
+            db.put_notification("assigned", &format!("newer-{index}"), "read", "")
+                .unwrap();
+        }
+
+        maybe_emit_log_error(&db, &[], 3, true);
+        assert_eq!(log_rows(&db), 1, "an unchanged count stays suppressed past 2,000 rows");
     }
 
     #[test]
