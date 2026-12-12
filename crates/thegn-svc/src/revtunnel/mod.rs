@@ -20,7 +20,7 @@ use std::io;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use thegn_core::revtunnel::{
@@ -625,18 +625,26 @@ async fn pump_conn_with_deadlines(
     if let Some(reason) = reason {
         report_global_rejection("connection", reason);
     }
-    if !close_sent.load(Ordering::Acquire) && sink_stalled.load(Ordering::Acquire) {
-        // The shared sink already failed to take a frame within the stall
-        // limit (and that stall was counted): queue the Close only if there
-        // is room now, rather than waiting and counting a second stall.
-        if let Err(error) = sink.try_send(encode(&Frame::Close(id))) {
-            tracing::debug!(target: "thegn::revtunnel", %error, "connection close frame dropped after sink stall");
-        }
-    } else if !close_sent.load(Ordering::Acquire) {
-        match tokio::time::timeout(deadlines.write_stall, sink.send(encode(&Frame::Close(id))))
-            .await
-        {
-            Err(_) => report_global_rejection("connection", RejectionReason::WriteStall),
+    let stalled = sink_stalled.load(Ordering::Acquire);
+    if stalled && reason != Some(RejectionReason::WriteStall) {
+        // The directions can complete in the same poll as the send timeout,
+        // winning the select before the notification is observed.
+        report_global_rejection("connection", RejectionReason::WriteStall);
+    }
+    if !close_sent.load(Ordering::Acquire) {
+        // Keep Close behind queued frames, but give a stalled queue only a
+        // short recovery grace so it cannot retain the connection for another
+        // full write-stall interval.
+        let close_wait = if stalled {
+            deadlines.write_stall.min(Duration::from_millis(250))
+        } else {
+            deadlines.write_stall
+        };
+        match tokio::time::timeout(close_wait, sink.send(encode(&Frame::Close(id)))).await {
+            Err(_) if !stalled => {
+                report_global_rejection("connection", RejectionReason::WriteStall)
+            }
+            Err(_) => {}
             Ok(Err(error)) => {
                 tracing::debug!(target: "thegn::revtunnel", %error, "connection close frame dropped")
             }
@@ -665,17 +673,13 @@ struct Route {
 
 type Conns = Arc<Mutex<HashMap<u32, Route>>>;
 
-/// Next sandbox connection id that no live route holds. The counter wraps at
-/// `u32::MAX`; reusing a live id would replace that connection's route (and
-/// drop its inbound sender), so ids still in use are skipped. Live routes are
-/// bounded by the connection permits, so the search always ends.
-fn allocate_route_id(next: &AtomicU32, routes: &HashMap<u32, Route>) -> u32 {
-    loop {
-        let id = next.fetch_add(1, Ordering::Relaxed);
-        if !routes.contains_key(&id) {
-            return id;
-        }
-    }
+/// Allocate a sandbox connection id without reusing any id on this transport.
+/// Exhaustion rejects new accepts rather than allowing stale frames to alias a
+/// later connection after a half-close removed the old route.
+fn allocate_route_id(next: &AtomicU64) -> Option<u32> {
+    next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .ok()
+        .and_then(|id| u32::try_from(id).ok())
 }
 
 /// Render a bounded byte preview for logs: printable ASCII verbatim, everything
@@ -1022,10 +1026,32 @@ where
 
 async fn run_sandbox_with_admission<S>(
     stream: S,
+    listener: impl TunnelListener,
+    max_connections: usize,
+    global_permits: Arc<Semaphore>,
+    deadlines: TunnelDeadlines,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    run_sandbox_with_admission_and_ids(
+        stream,
+        listener,
+        max_connections,
+        global_permits,
+        deadlines,
+        Arc::new(AtomicU64::new(1)),
+    )
+    .await
+}
+
+async fn run_sandbox_with_admission_and_ids<S>(
+    stream: S,
     mut listener: impl TunnelListener,
     max_connections: usize,
     global_permits: Arc<Semaphore>,
     deadlines: TunnelDeadlines,
+    next_id: Arc<AtomicU64>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1037,7 +1063,6 @@ where
     // runtime banner/MOTD/shell echo) and lock onto the framing. See `SYNC_MAGIC`.
     let _ = sink.send(SYNC_MAGIC.to_vec()).await; // best-effort: remote may have vanished before the sync bytes
     let conns: Conns = Arc::new(Mutex::new(HashMap::new()));
-    let next_id = Arc::new(AtomicU32::new(1));
     let permits = Arc::new(Semaphore::new(max_connections));
     let rejections = Arc::new(AtomicUsize::new(0));
     let tasks: ConnectionTasks = Arc::new(Mutex::new(JoinSet::new()));
@@ -1095,7 +1120,13 @@ where
             let mine = identity.clone();
             let id = {
                 let mut routes = acc_conns.lock().await;
-                let id = allocate_route_id(&acc_ids, &routes);
+                let Some(id) = allocate_route_id(&acc_ids) else {
+                    tracing::warn!(target: "thegn::revtunnel", "reverse-tunnel connection ids exhausted");
+                    drop(sock);
+                    drop(permit);
+                    drop(global_permit);
+                    continue;
+                };
                 routes.insert(
                     id,
                     Route {
@@ -2831,7 +2862,7 @@ mod tests {
     /// deadlines used to reach the pump raw, so every connection hit an
     /// immediate idle/lifetime close instead of carrying data.
     #[tokio::test]
-    async fn host_limits_apply_documented_zero_deadline_rules() {
+    async fn host_and_sandbox_apply_documented_zero_deadline_rules() {
         let zero = TunnelDeadlines {
             write_stall: Duration::ZERO,
             idle: Some(Duration::ZERO),
@@ -2874,52 +2905,151 @@ mod tests {
             next_frame(&mut peer, &mut decoder).await,
             Frame::Data(7, b"pong".to_vec())
         );
+
+        let (sandbox, mut sandbox_peer) = tokio::io::duplex(64 * 1024);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let sandbox_task = tokio::spawn(run_sandbox_with_deadlines(sandbox, listener, zero));
+        let mut sync = vec![0u8; SYNC_MAGIC.len()];
+        sandbox_peer.read_exact(&mut sync).await.unwrap();
+        assert_eq!(sync, SYNC_MAGIC);
+        let mut decoder = FrameDecoder::new();
+        let mut local = tokio::net::TcpStream::connect(address).await.unwrap();
+        let open_id = match next_frame(&mut sandbox_peer, &mut decoder).await {
+            Frame::Open(id) => id,
+            frame => panic!("expected Open, got {frame:?}"),
+        };
+        local.write_all(b"ping").await.unwrap();
+        assert_eq!(
+            next_frame(&mut sandbox_peer, &mut decoder).await,
+            Frame::Data(open_id, b"ping".to_vec())
+        );
+        sandbox_peer
+            .write_all(&encode(&Frame::Data(open_id, b"pong".to_vec())))
+            .await
+            .unwrap();
+        let mut received = [0u8; 4];
+        local.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"pong");
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        local.write_all(b"late").await.unwrap();
+        assert_eq!(
+            next_frame(&mut sandbox_peer, &mut decoder).await,
+            Frame::Data(open_id, b"late".to_vec())
+        );
+        sandbox_peer
+            .write_all(&encode(&Frame::Data(open_id, b"again".to_vec())))
+            .await
+            .unwrap();
+        let mut received = [0u8; 5];
+        local.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"again");
+        drop(sandbox_peer);
+        sandbox_task.await.unwrap().unwrap();
     }
 
-    /// A shared-sink stall is detected (and counted) once; the connection then
-    /// ends without a second full write-stall wait for its Close frame.
+    /// A shared-sink stall is counted once, then a recovered queue delivers the
+    /// ordered Close frame before the connection worker releases its resources.
     #[tokio::test(start_paused = true)]
     async fn sink_stall_closes_connection_after_one_write_stall() {
         let _guard = WRITE_STALL_TEST_LOCK.lock().await;
         let (local, mut client) = tokio::io::duplex(1024);
         client.write_all(b"x").await.unwrap();
-        let (sink, _sink_rx) = channel(1);
-        sink.send(vec![0]).await.unwrap(); // full and never drained
-        let (_in_tx, in_rx) = channel(CHANNEL_DEPTH);
+        let (sink_stream, mut peer) = tokio::io::duplex(1024);
+        let (sink, sink_task) = spawn_sink_with_timeout(sink_stream, Duration::from_secs(30));
+        sink.send(vec![0xAA; 2048]).await.unwrap();
+        tokio::task::yield_now().await;
+        for _ in 0..CHANNEL_DEPTH {
+            sink.send(vec![0xBB]).await.unwrap();
+        }
+        let (in_tx, in_rx) = channel(CHANNEL_DEPTH);
+        drop(in_tx);
+        let permits = Arc::new(Semaphore::new(1));
+        let permit = permits.clone().acquire_owned().await.unwrap();
         let before = rejection_counts().write_stall;
-        let task = tokio::spawn(pump_conn_with_deadlines(
-            94,
-            Box::new(local),
-            in_rx,
-            sink,
-            ConnectionDeadlines {
-                write_stall: Duration::from_secs(2),
-                idle: None,
-                lifetime: None,
-            },
-        ));
+        let task = tokio::spawn(async move {
+            let _permit = permit;
+            pump_conn_with_deadlines(
+                94,
+                Box::new(local),
+                in_rx,
+                sink,
+                ConnectionDeadlines {
+                    write_stall: Duration::from_secs(2),
+                    idle: None,
+                    lifetime: None,
+                },
+            )
+            .await;
+        });
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(2) + Duration::from_millis(10)).await;
+        let mut initial = vec![0u8; 2048];
+        peer.read_exact(&mut initial).await.unwrap();
+        assert_eq!(initial, vec![0xAA; 2048]);
+        let mut queued = vec![0u8; CHANNEL_DEPTH];
+        peer.read_exact(&mut queued).await.unwrap();
+        assert_eq!(queued, vec![0xBB; CHANNEL_DEPTH]);
+        assert_eq!(
+            next_frame(&mut peer, &mut FrameDecoder::new()).await,
+            Frame::Close(94),
+            "recovered sink queue must deliver the connection Close to its peer"
+        );
         tokio::time::timeout(Duration::from_millis(500), task)
             .await
             .expect("pump waited a second write-stall for its Close frame")
             .unwrap();
+        assert_eq!(permits.available_permits(), 1);
+        let mut byte = [0u8; 1];
+        assert_eq!(client.read(&mut byte).await.unwrap(), 0);
         assert!(rejection_counts().write_stall > before);
+        stop_sink(sink_task).await.unwrap();
     }
 
-    /// The sandbox id counter wraps at `u32::MAX`; a wrapped id that a live
-    /// connection still holds must be skipped, not overwrite its route.
-    #[test]
-    fn route_id_allocation_skips_live_ids_across_wrap() {
-        let route = || Route {
-            inbound: channel(1).0,
-            identity: Arc::new(()),
-        };
-        let routes: HashMap<u32, Route> = [(u32::MAX, route()), (0, route()), (1, route())]
-            .into_iter()
-            .collect();
-        let next = AtomicU32::new(u32::MAX);
-        assert_eq!(allocate_route_id(&next, &routes), 2);
-        assert_eq!(allocate_route_id(&next, &routes), 3);
+    /// IDs remain unique for a transport even after a peer half-close removes
+    /// the route, so queued frames cannot alias a new connection after wrap.
+    #[tokio::test]
+    async fn sandbox_accept_does_not_reuse_id_after_half_close_at_wrap() {
+        let (sandbox, mut peer) = tokio::io::duplex(4096);
+        let (accept_tx, accept_rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run_sandbox_with_admission_and_ids(
+            sandbox,
+            DuplexListener { accepted: accept_rx },
+            4,
+            Arc::new(Semaphore::new(4)),
+            TunnelDeadlines::default(),
+            Arc::new(AtomicU64::new(u64::from(u32::MAX))),
+        ));
+        let mut sync = vec![0u8; SYNC_MAGIC.len()];
+        peer.read_exact(&mut sync).await.unwrap();
+        assert_eq!(sync, SYNC_MAGIC);
+
+        let (first, _first_client) = tokio::io::duplex(1024);
+        accept_tx.send(first).unwrap();
+        let mut decoder = FrameDecoder::new();
+        assert_eq!(next_frame(&mut peer, &mut decoder).await, Frame::Open(u32::MAX));
+        peer.write_all(&encode(&Frame::Close(u32::MAX))).await.unwrap();
+        tokio::task::yield_now().await;
+
+        let (second, mut second_client) = tokio::io::duplex(1024);
+        accept_tx.send(second).unwrap();
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), second_client.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0,
+            "accept after ID exhaustion should close the socket"
+        );
+        assert!(tokio::time::timeout(Duration::from_millis(20), async {
+            next_frame(&mut peer, &mut decoder).await
+        })
+        .await
+        .is_err());
+        drop(accept_tx);
+        drop(peer);
+        task.await.unwrap().unwrap();
     }
 }
