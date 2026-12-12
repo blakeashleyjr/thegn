@@ -183,9 +183,26 @@ fn current_exe() -> Option<PathBuf> {
 /// no tab, so the close path's "this index and above" revoke would cut off
 /// every running tab above it.
 fn revoke_mcp_token(_cfg: &Config, caller: &str) {
-    if let Err(error) = crate::lead::mcp::revoke_launch_token(caller) {
+    let result = (|| {
+        let db = thegn_core::db::Db::open()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| thegn_core::time_policy::saturating_i64(d.as_millis()))
+            .unwrap_or(0);
+        revoke_mcp_token_in(&db, &thegn_core::util::xdg_state_home(), now, caller)
+    })();
+    if let Err(error) = result {
         tracing::debug!(%caller, %error, "could not revoke Lead token after launch preflight failed");
     }
+}
+
+fn revoke_mcp_token_in(
+    store: &dyn thegn_core::store::ControlStore,
+    state_home: &Path,
+    now: i64,
+    caller: &str,
+) -> anyhow::Result<usize> {
+    crate::lead::mcp::revoke_launch_token_in(store, state_home, now, caller)
 }
 
 #[cfg(test)]
@@ -1496,6 +1513,98 @@ mod tests {
 
     fn headless(fx: &Fixture, prompt: &str, bwrap: bool) -> anyhow::Result<LeadLaunch> {
         run_mode(fx, LeadMode::Headless { prompt }, bwrap, vec![], vec![])
+    }
+
+    #[test]
+    fn launch_cleanup_callback_revokes_failed_tab_and_preserves_higher_running_tab() {
+        use thegn_core::store::ControlStore;
+
+        let mut fx = fixture();
+        isolated(&mut fx);
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let state_home = fx.root.join("state");
+        let ro = thegn_core::control::ScopeSet::of(&[thegn_core::control::Scope::Read]);
+        for label in ["lead:lead/0", "lead:lead/1", "lead:lead/2"] {
+            let token = crate::lead::mcp::mint_lead_token(&db, ro, 1, label, 0).unwrap();
+            assert!(!token.is_empty());
+        }
+        let ctl = crate::lead::mcp::control_dir_in(&state_home).unwrap();
+        for label in ["lead:lead/0", "lead:lead/2"] {
+            ctl.write_owner_only_atomic(&crate::lead::mcp::mcp_file_name(label), b"{}")
+                .unwrap();
+        }
+
+        let mcp = |_: &Config, _: &Path, caller: &str| {
+            let token = crate::lead::mcp::mint_lead_token(&db, ro, 2, caller, 0)?;
+            assert!(!token.is_empty());
+            ctl.write_owner_only_atomic(&crate::lead::mcp::mcp_file_name(caller), b"{}")?;
+            Ok(crate::lead::mcp::LeadMcpPlan {
+                // The invalid address fails after the token has been minted
+                // and the launch cleanup guard has been armed.
+                control_addr: Some("0.0.0.0:4242".parse().unwrap()),
+                ..Default::default()
+            })
+        };
+        let revoke = |_: &Config, caller: &str| {
+            let revoked = revoke_mcp_token_in(&db, &state_home, 3, caller).unwrap();
+            assert_eq!(revoked, 1);
+        };
+        let backend = || Ok(SandboxBackend::Bwrap);
+        let roots = || Ok(Vec::new());
+        let control_dirs = |_: &Config| Vec::new();
+        let program = fx.program.clone();
+        let agent_program = move |_: &str| program.clone();
+        let exe = fx.exe.clone();
+        let current_exe = move || exe.clone();
+        let result = launch_spec_with(
+            &fx.cfg,
+            LeadMode::Interactive {
+                group: "lead",
+                tab: 1,
+            },
+            &LeadHost {
+                sandbox_backend: &backend,
+                repo_roots: &roots,
+                control_dirs: &control_dirs,
+                mcp: &mcp,
+                revoke_mcp: &revoke,
+                daemon_owned: true,
+                state_home: state_home.clone(),
+                data_home: fx.root.join("data"),
+                cache_home: fx.root.join("cache"),
+                home: Some(fx.root.join("home")),
+                thegn_dir: fx.root.join("thegn-home"),
+                config_path: fx.root.join("config/thegn/config.toml"),
+                agent_program: &agent_program,
+                current_exe: &current_exe,
+            },
+        );
+        assert!(result.is_err(), "the injected non-loopback listener must fail");
+
+        let mut live: Vec<String> = db
+            .pairings()
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.revoked_at.is_none())
+            .map(|row| row.label)
+            .collect();
+        live.sort();
+        assert_eq!(live, ["lead:lead/0", "lead:lead/2"]);
+        assert!(
+            ctl.path()
+                .join(crate::lead::mcp::mcp_file_name("lead:lead/0"))
+                .exists()
+        );
+        assert!(
+            !ctl.path()
+                .join(crate::lead::mcp::mcp_file_name("lead:lead/1"))
+                .exists()
+        );
+        assert!(
+            ctl.path()
+                .join(crate::lead::mcp::mcp_file_name("lead:lead/2"))
+                .exists()
+        );
     }
 
     fn set_agent(fx: &mut Fixture, toml_entry: &str) {

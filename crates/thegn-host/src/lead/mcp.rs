@@ -291,17 +291,9 @@ fn revoke_tab_token_in(
     Ok(revoked)
 }
 
-/// Revoke only `caller`'s own token and remove only its `mcp-<caller>.json`:
-/// the cleanup of a Lead launch that failed after `prepare` minted. Unlike a
-/// close (`revoke_tab_token`), a failed launch shifts no tab index, so the
-/// tabs above it keep their live tokens. Blocking DB + disk I/O (the launch
-/// runs off the loop). Returns how many tokens were revoked.
-pub(crate) fn revoke_launch_token(caller: &str) -> Result<usize> {
-    let db = thegn_core::db::Db::open()?;
-    revoke_launch_token_in(&db, &thegn_core::util::xdg_state_home(), now_ms(), caller)
-}
-
-fn revoke_launch_token_in(
+/// Revoke only `caller`'s token and file after a launch fails post-mint.
+/// Unlike a close, this does not shift tab indices or revoke higher tabs.
+pub(super) fn revoke_launch_token_in(
     store: &dyn ControlStore,
     state_home: &Path,
     now: i64,
@@ -365,7 +357,7 @@ pub(crate) fn mcp_file_name(caller: &str) -> String {
 /// The token expires `ttl_secs` after mint (`[lead] token_ttl_secs`, b155);
 /// active use slides it forward (`auth::slide_lead_expiry`), capped at
 /// mint + 7 days. `0` (only reachable from tests) mints without an expiry.
-fn mint_lead_token(
+pub(super) fn mint_lead_token(
     store: &dyn ControlStore,
     scopes: ScopeSet,
     now: i64,
@@ -542,7 +534,7 @@ pub(crate) fn wire_cli(cfg: &Config, remove: bool) -> Result<()> {
             .join(mcp_file_name(PAIRING_LABEL))
             .display()
     );
-    thegn_core::outln!("(older Lead tokens were revoked: a running Lead must be reopened)");
+    thegn_core::outln!("(only the bare `lead` pairing was rotated; running tab Leads keep working)");
     Ok(())
 }
 
