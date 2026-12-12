@@ -248,8 +248,10 @@ fn detect_color(env: &TermEnv) -> ColorDepth {
     }
     let term = env.term.as_deref().unwrap_or("");
     let term_l = term.to_ascii_lowercase();
-    // A dumb / unset terminal can't be assumed to handle any SGR color.
-    if term_l.is_empty() || term_l == "dumb" {
+    // A dumb / unset terminal can't be assumed to handle any SGR color —
+    // except Windows Terminal, which sets no `$TERM` on a native Windows host
+    // yet renders truecolor (`WT_SESSION` is the evidence).
+    if term_l == "dumb" || (term_l.is_empty() && env.wt_session.is_none()) {
         return ColorDepth::None;
     }
     // Explicit truecolor advertisement, Windows Terminal, or a known-modern
@@ -301,7 +303,8 @@ fn detect_unicode(env: &TermEnv) -> UnicodeLevel {
 /// applies any config overrides.
 pub fn detect(env: &TermEnv) -> TermCaps {
     let term_l = env.term.as_deref().unwrap_or("").to_ascii_lowercase();
-    let dumb = term_l.is_empty() || term_l == "dumb";
+    // Windows Terminal leaves `$TERM` unset natively; that is not "dumb".
+    let dumb = term_l == "dumb" || (term_l.is_empty() && env.wt_session.is_none());
     TermCaps {
         color: detect_color(env),
         unicode: detect_unicode(env),
@@ -1162,10 +1165,10 @@ pub fn interpret_probe(bytes: &[u8]) -> ProbeResult {
     let s = String::from_utf8_lossy(bytes);
     let mut r = ProbeResult::default();
 
-    // Primary DA reply: `ESC [ ? … c`. Treat any `ESC [ ? … c` as "responded".
-    if let Some(start) = s.find("\u{1b}[?")
-        && s[start..].contains('c')
-    {
+    // Primary DA reply: `ESC [ ? <digits and ';'> c` — the same strict match
+    // as [`has_primary_da`], so a truncated `ESC [ ?` followed by any stray `c`
+    // (a typed key, an XTVERSION name like `contour`) is not a DA reply.
+    if csi_reply(&s, "\u{1b}[?", 'c').is_some() {
         r.responded = true;
     }
 
@@ -1173,10 +1176,9 @@ pub fn interpret_probe(bytes: &[u8]) -> ProbeResult {
     // terminator. Capture the name between `>|` and the terminator.
     if let Some(i) = s.find(">|") {
         let rest = &s[i + 2..];
-        let end = rest
-            .find('\u{1b}')
-            .or_else(|| rest.find('\u{07}'))
-            .unwrap_or(rest.len());
+        // Whichever terminator comes FIRST ends the name: a BEL-terminated
+        // reply followed by the DA reply must not swallow the BEL.
+        let end = rest.find(['\u{1b}', '\u{07}']).unwrap_or(rest.len());
         let name = rest[..end].trim().to_string();
         if !name.is_empty() {
             r.responded = true;
@@ -1857,6 +1859,45 @@ mod tests {
         assert!(r.responded);
         assert!(!r.modern);
         assert_eq!(r.terminal_name.as_deref(), Some("someterm 0.1"));
+    }
+
+    #[test]
+    fn interpret_probe_bel_terminated_name_stops_at_the_bel() {
+        // BEL-terminated XTVERSION followed by the DA reply: the name ends at
+        // the BEL, not at the DA reply's ESC.
+        let r = interpret_probe(b"\x1bP>|someterm 0.1\x07\x1b[?62;22c");
+        assert_eq!(r.terminal_name.as_deref(), Some("someterm 0.1"));
+        assert!(r.responded);
+    }
+
+    #[test]
+    fn interpret_probe_truncated_da_plus_stray_c_is_not_a_response() {
+        // A DA reply cut short, then a stray `c` (a keystroke typed during the
+        // probe): no complete reply arrived, so the terminal did not answer.
+        let r = interpret_probe(b"\x1b[?62;22 c");
+        assert!(!r.responded);
+        assert!(!has_primary_da(b"\x1b[?62;22 c"));
+    }
+
+    #[test]
+    fn windows_terminal_without_term_gets_truecolor_and_mouse() {
+        // Native Windows Terminal sets WT_SESSION but no $TERM or locale; the
+        // platform-windows spec promises truecolor there, not mono.
+        let e = TermEnv {
+            wt_session: Some("abc-123".into()),
+            ..Default::default()
+        };
+        let caps = detect(&e);
+        assert_eq!(caps.color, ColorDepth::Truecolor);
+        assert!(caps.mouse);
+        // An explicit TERM=dumb still wins.
+        let dumb = TermEnv {
+            term: Some("dumb".into()),
+            wt_session: Some("abc-123".into()),
+            ..Default::default()
+        };
+        assert_eq!(detect(&dumb).color, ColorDepth::None);
+        assert!(!detect(&dumb).mouse);
     }
 
     #[test]
