@@ -14,7 +14,10 @@ use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, Weak, atomic::{AtomicU64, Ordering}},
+    sync::{
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
@@ -71,9 +74,15 @@ impl ObjectStore {
         sync_directory(&path)?;
         // Sync each ancestor edge, including ancestors created by an earlier
         // failed initialization. Canonicalization resolves symlinked parents.
+        // An ancestor can be traversable but unreadable (mode 0711), so opening
+        // it to sync fails with EACCES; such edges are outside our control.
         let mut boundary = path.as_path();
         while let Some(parent) = boundary.parent() {
-            sync_directory(parent)?;
+            if let Err(error) = sync_directory(parent)
+                && !is_permission_denied(&error)
+            {
+                return Err(error);
+            }
             boundary = parent;
             if parent.parent().is_none() {
                 break;
@@ -86,8 +95,10 @@ impl ObjectStore {
     }
 
     /// Adds an object, deduplicating an existing object with the same digest.
+    /// An existing object that fails verification is atomically replaced.
     /// Failed writes attempt to remove their private staging file; a failed
-    /// cleanup may leave a staging entry, which collection ignores.
+    /// cleanup may leave a staging entry, which collection removes once its
+    /// writing process has exited.
     pub fn put(&self, bytes: &[u8]) -> Result<Digest> {
         let _guard = self
             .lock
@@ -103,23 +114,44 @@ impl ObjectStore {
     ) -> Result<Digest> {
         let digest = Digest::of(bytes);
         let destination = self.root.join(digest.hash());
-        match fs::symlink_metadata(&destination) {
-            Ok(_) => {
-                let existing = self.read(&digest)?;
-                ensure!(existing == bytes, "existing object differs from its digest");
-                // A prior put can publish the name and then fail to sync its
-                // parent. A retry acknowledges it only after syncing again.
-                sync_directory(&self.root)?;
-                return Ok(digest);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        let replace = match fs::symlink_metadata(&destination) {
+            Ok(_) => match self.read(&digest) {
+                Ok(existing) if existing == bytes => {
+                    // A prior put can publish the name and then fail to sync
+                    // its parent. A retry acknowledges it only after syncing.
+                    sync_directory(&self.root)?;
+                    return Ok(digest);
+                }
+                // A truncated or corrupt object is replaced with fresh bytes.
+                _ => true,
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(error.into()),
-        }
+        };
+        let temporary = self.stage(bytes, write)?;
+        let published = self.publish(&temporary, &destination, replace, || {
+            self.read(&digest).is_ok_and(|existing| existing == bytes)
+        });
+        let cleanup = remove_staging(&temporary);
+        published?;
+        cleanup?;
+        // The file contents were synced before publication. Persist the name
+        // and staging-file removal before acknowledging the put.
+        sync_directory(&self.root)?;
+        Ok(digest)
+    }
+
+    /// Writes `bytes` to a private, synced staging file in the store root.
+    fn stage(
+        &self,
+        bytes: &[u8],
+        write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    ) -> Result<PathBuf> {
         let (temporary, mut file) = loop {
             let serial = NEXT_TEMP_FILE.fetch_add(1, Ordering::Relaxed);
             let path = self
                 .root
-                .join(format!(".tmp-{}-{serial}", std::process::id()));
+                .join(format!("{STAGING_PREFIX}{}-{serial}", std::process::id()));
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -138,25 +170,32 @@ impl ObjectStore {
             drop(fs::remove_file(&temporary));
             return Err(error.into());
         }
-        drop(file);
+        Ok(temporary)
+    }
 
-        let linked = match fs::hard_link(&temporary, &destination) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                self.read(&digest).and_then(|existing| {
-                    ensure!(existing == bytes, "existing object differs from its digest");
-                    Ok(())
-                })
+    /// Publishes a synced staging file at `destination`. A new name is linked
+    /// so a concurrent valid publication wins; an existing name that fails
+    /// `existing_valid` is atomically replaced.
+    fn publish(
+        &self,
+        temporary: &Path,
+        destination: &Path,
+        replace: bool,
+        existing_valid: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        if !replace {
+            match fs::hard_link(temporary, destination) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if existing_valid() {
+                        return Ok(());
+                    }
+                }
+                Err(error) => return Err(error.into()),
             }
-            Err(error) => Err(error.into()),
-        };
-        let cleanup = fs::remove_file(temporary);
-        linked?;
-        cleanup?;
-        // The file contents were synced before publication. Persist the name
-        // and staging-file removal before acknowledging the put.
-        sync_directory(&self.root)?;
-        Ok(digest)
+        }
+        fs::rename(temporary, destination)?;
+        Ok(())
     }
 
     /// Reads an object and rejects content that no longer matches its digest.
@@ -219,7 +258,10 @@ impl ObjectStore {
         if pins_dir.exists() {
             for entry in fs::read_dir(&pins_dir)? {
                 let bytes = fs::read(entry?.path())?;
-                for line in bytes.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
+                for line in bytes
+                    .split(|byte| *byte == b'\n')
+                    .filter(|line| !line.is_empty())
+                {
                     let line = std::str::from_utf8(line)?;
                     let hash = line.split_once(' ').map(|(hash, _)| hash).unwrap_or("");
                     ensure!(is_digest_hash(hash), "invalid pin manifest");
@@ -234,6 +276,12 @@ impl ObjectStore {
             let Some(hash) = name.to_str() else {
                 continue;
             };
+            // Every writer stages under the store lock, so a staging file left
+            // by this process, or by one that has exited, is orphaned.
+            if is_orphaned_staging_name(hash) && entry.file_type()?.is_file() {
+                remove_staging(&entry.path())?;
+                continue;
+            }
             if !is_digest_hash(hash)
                 || referenced.contains(hash)
                 || pinned.contains(hash)
@@ -250,6 +298,15 @@ impl ObjectStore {
     /// Verifies and durably pins the complete reachable directory closure.
     /// `closure` must contain each root, directory, and file digest exactly once.
     pub fn pin(&self, root: &Digest, closure: &[Digest]) -> Result<()> {
+        self.pin_with_writer(root, closure, |file, bytes| file.write_all(bytes))
+    }
+
+    fn pin_with_writer(
+        &self,
+        root: &Digest,
+        closure: &[Digest],
+        write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    ) -> Result<()> {
         let _guard = self
             .lock
             .lock()
@@ -259,8 +316,14 @@ impl ObjectStore {
             .iter()
             .map(|digest| (digest.hash.clone(), digest.size_bytes))
             .collect::<BTreeSet<_>>();
-        ensure!(supplied.len() == closure.len(), "duplicate digest in pin closure");
-        ensure!(supplied == verified, "pin closure does not match reachable objects");
+        ensure!(
+            supplied.len() == closure.len(),
+            "duplicate digest in pin closure"
+        );
+        ensure!(
+            supplied == verified,
+            "pin closure does not match reachable objects"
+        );
         sync_directory(&self.root)?;
         let pins = self.root.join("pins");
         fs::create_dir_all(&pins)?;
@@ -270,17 +333,27 @@ impl ObjectStore {
             .iter()
             .map(|(hash, size)| format!("{hash} {size}\n"))
             .collect::<String>();
-        if pin.exists() {
-            ensure!(fs::read(&pin)? == manifest.as_bytes(), "existing pin manifest is invalid");
-            sync_directory(&pins)?;
-            return Ok(());
-        }
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        let mut file = options.open(&pin)?;
-        file.write_all(manifest.as_bytes())?;
-        file.sync_all()?;
+        let replace = match fs::read(&pin) {
+            Ok(existing) if existing == manifest.as_bytes() => {
+                sync_directory(&pins)?;
+                return Ok(());
+            }
+            // A manifest truncated by an earlier non-atomic writer is replaced
+            // with the closure verified above.
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        // Stage outside `pins/` so collection never parses a partial manifest.
+        let temporary = self.stage(manifest.as_bytes(), write)?;
+        let published = self.publish(&temporary, &pin, replace, || {
+            fs::read(&pin).is_ok_and(|existing| existing == manifest.as_bytes())
+        });
+        let cleanup = remove_staging(&temporary);
+        published?;
+        cleanup?;
         sync_directory(&pins)?;
+        sync_directory(&self.root)?;
         Ok(())
     }
 
@@ -288,17 +361,26 @@ impl ObjectStore {
         let mut pending = vec![(root.clone(), true)];
         let mut seen = BTreeSet::new();
         while let Some((digest, is_directory)) = pending.pop() {
-            if !seen.insert((digest.hash.clone(), digest.size_bytes)) {
+            // A digest reached both as a file and as a directory must still
+            // be decoded as a directory so its subtree is verified.
+            if !seen.insert((digest.hash.clone(), digest.size_bytes, is_directory)) {
                 continue;
             }
             let bytes = self.read(&digest)?;
             if is_directory {
                 let directory = Directory::decode(bytes.as_slice())?;
-                for file in directory.files { pending.push((file.digest.try_into()?, false)); }
-                for directory in directory.directories { pending.push((directory.digest.try_into()?, true)); }
+                for file in directory.files {
+                    pending.push((file.digest.try_into()?, false));
+                }
+                for directory in directory.directories {
+                    pending.push((directory.digest.try_into()?, true));
+                }
             }
         }
-        Ok(seen)
+        Ok(seen
+            .into_iter()
+            .map(|(hash, size, _)| (hash, size))
+            .collect())
     }
 }
 
@@ -319,7 +401,7 @@ fn store_lock(path: &Path) -> Result<Arc<Mutex<()>>> {
 mod tests {
     use super::{Digest, ObjectStore};
     #[cfg(unix)]
-    use super::inject_directory_sync_failure;
+    use super::{inject_directory_sync_failure, inject_directory_sync_permission_denied};
     use std::{fs, io::Write, sync::mpsc, thread};
 
     #[test]
@@ -427,28 +509,34 @@ mod tests {
         let root = store.put(&root_bytes).unwrap();
         let closure = vec![root.clone(), nested.clone(), file.clone()];
 
-        assert!(store
-            .pin(
-                &root,
-                &[root.clone(), nested.clone(), file.clone(), file.clone()]
-            )
-            .is_err());
+        assert!(
+            store
+                .pin(
+                    &root,
+                    &[root.clone(), nested.clone(), file.clone(), file.clone()]
+                )
+                .is_err()
+        );
         assert!(store.pin(&root, &[root.clone(), nested.clone()]).is_err());
         let assert_extra = Digest::of(b"extra");
-        assert!(store
-            .pin(
-                &root,
-                &[root.clone(), nested.clone(), file.clone(), assert_extra]
-            )
-            .is_err());
+        assert!(
+            store
+                .pin(
+                    &root,
+                    &[root.clone(), nested.clone(), file.clone(), assert_extra]
+                )
+                .is_err()
+        );
         let false_size = Digest::try_from(super::WireDigest {
             hash: file.hash().to_owned(),
             size_bytes: file.size_bytes() + 1,
         })
         .unwrap();
-        assert!(store
-            .pin(&root, &[root.clone(), nested.clone(), false_size])
-            .is_err());
+        assert!(
+            store
+                .pin(&root, &[root.clone(), nested.clone(), false_size])
+                .is_err()
+        );
         store.pin(&root, &closure).unwrap();
         let extra = store.put(b"collect me").unwrap();
         assert_eq!(store.collect_garbage(&[]).unwrap(), 1);
@@ -470,6 +558,130 @@ mod tests {
         inject_directory_sync_failure(&parent.path().join("pins"), 1);
         assert!(store.pin(&root, std::slice::from_ref(&root)).is_err());
         assert!(store.pin(&root, std::slice::from_ref(&root)).is_ok());
+    }
+
+    #[test]
+    fn pin_write_failure_leaves_no_partial_manifest() {
+        let parent = tempfile::tempdir().unwrap();
+        let store = ObjectStore::open(parent.path()).unwrap();
+        let file = store.put(b"pinned file").unwrap();
+        let root_bytes = super::encode_directory(vec![(
+            "file".into(),
+            super::Entry::File {
+                digest: file.clone(),
+                executable: false,
+            },
+        )])
+        .unwrap();
+        let root = store.put(&root_bytes).unwrap();
+        let closure = [root.clone(), file.clone()];
+
+        let crashed = store.pin_with_writer(&root, &closure, |file, bytes| {
+            file.write_all(&bytes[..bytes.len() / 2])?;
+            Err(std::io::Error::other("simulated crash mid-write"))
+        });
+        assert!(crashed.is_err());
+        assert!(!parent.path().join("pins").join(root.hash()).exists());
+
+        assert_eq!(store.collect_garbage(&closure).unwrap(), 0);
+        store.pin(&root, &closure).unwrap();
+        assert_eq!(store.collect_garbage(&[]).unwrap(), 0);
+        assert!(store.read(&file).is_ok());
+    }
+
+    #[test]
+    fn pin_repairs_truncated_manifest() {
+        let parent = tempfile::tempdir().unwrap();
+        let store = ObjectStore::open(parent.path()).unwrap();
+        let file = store.put(b"pinned file").unwrap();
+        let root_bytes = super::encode_directory(vec![(
+            "file".into(),
+            super::Entry::File {
+                digest: file.clone(),
+                executable: false,
+            },
+        )])
+        .unwrap();
+        let root = store.put(&root_bytes).unwrap();
+        let pins = parent.path().join("pins");
+        fs::create_dir_all(&pins).unwrap();
+        // A manifest left truncated by a crashed non-atomic writer.
+        fs::write(pins.join(root.hash()), &file.hash()[..10]).unwrap();
+        assert!(store.collect_garbage(&[]).is_err());
+
+        store.pin(&root, &[root.clone(), file.clone()]).unwrap();
+        assert_eq!(store.collect_garbage(&[]).unwrap(), 0);
+        assert!(store.read(&file).is_ok());
+        assert!(store.read(&root).is_ok());
+    }
+
+    #[test]
+    fn pin_verifies_digest_reached_as_file_and_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        let store = ObjectStore::open(parent.path()).unwrap();
+        let missing = Digest::of(b"never stored");
+        // `dual` is valid as file bytes and also decodes as a directory whose
+        // child is absent from the store.
+        let dual_bytes = super::encode_directory(vec![(
+            "missing".into(),
+            super::Entry::File {
+                digest: missing.clone(),
+                executable: false,
+            },
+        )])
+        .unwrap();
+        let dual = store.put(&dual_bytes).unwrap();
+        let holder_bytes = super::encode_directory(vec![(
+            "dual".into(),
+            super::Entry::File {
+                digest: dual.clone(),
+                executable: false,
+            },
+        )])
+        .unwrap();
+        let holder = store.put(&holder_bytes).unwrap();
+        // Traversal pops `b` first, so `dual` is first reached as a file and
+        // only afterwards as the directory `a`.
+        let root_bytes = super::encode_directory(vec![
+            ("a".into(), super::Entry::Directory(dual.clone())),
+            ("b".into(), super::Entry::Directory(holder.clone())),
+        ])
+        .unwrap();
+        let root = store.put(&root_bytes).unwrap();
+
+        assert!(
+            store
+                .pin(&root, &[root.clone(), holder.clone(), dual.clone()])
+                .is_err()
+        );
+        assert!(!parent.path().join("pins").join(root.hash()).exists());
+
+        store.put(b"never stored").unwrap();
+        store
+            .pin(&root, &[root.clone(), holder, dual, missing])
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_tolerates_unreadable_ancestor_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        let ancestor = parent.path().join("traverse-only");
+        let root = ancestor.join("store");
+        fs::create_dir_all(&root).unwrap();
+        // Models a 0711 ancestor: traversable but O_RDONLY fails with EACCES.
+        inject_directory_sync_permission_denied(&ancestor);
+        assert!(ObjectStore::open(&root).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_still_rejects_unreadable_store_root() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("store");
+        fs::create_dir_all(&root).unwrap();
+        inject_directory_sync_permission_denied(&root);
+        assert!(ObjectStore::open(&root).is_err());
     }
 
     #[cfg(not(unix))]
@@ -541,6 +753,59 @@ mod tests {
     }
 }
 
+const STAGING_PREFIX: &str = ".tmp-";
+
+fn remove_staging(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn is_permission_denied(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// Whether `name` is a `.tmp-<pid>-<serial>` staging file whose writer is
+/// this process or has exited. Callers must hold the store lock.
+fn is_orphaned_staging_name(name: &str) -> bool {
+    let Some((pid, serial)) = name
+        .strip_prefix(STAGING_PREFIX)
+        .and_then(|rest| rest.split_once('-'))
+    else {
+        return false;
+    };
+    if serial.is_empty() || !serial.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(pid) = pid.parse::<u32>() else {
+        return false;
+    };
+    pid == std::process::id() || !process_alive(pid)
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return true;
+    };
+    if pid <= 0 {
+        return true;
+    }
+    // SAFETY: signal 0 only checks that the process exists; nothing is sent.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(not(unix))]
+fn process_alive(_pid: u32) -> bool {
+    true
+}
+
 fn is_digest_hash(hash: &str) -> bool {
     hash.len() == 64
         && hash
@@ -557,7 +822,10 @@ fn sync_directory(path: &Path) -> Result<()> {
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)?;
-    ensure!(directory.metadata()?.is_dir(), "sync target is not a directory");
+    ensure!(
+        directory.metadata()?.is_dir(),
+        "sync target is not a directory"
+    );
     directory.sync_all()?;
     Ok(())
 }
@@ -567,17 +835,30 @@ fn sync_directory(_path: &Path) -> Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "durable object storage requires directory sync support",
-    ).into())
+    )
+    .into())
 }
 
 #[cfg(all(test, unix))]
 thread_local! {
-    static FAIL_DIRECTORY_SYNC: std::cell::RefCell<Option<(PathBuf, usize)>> = const { std::cell::RefCell::new(None) };
+    static FAIL_DIRECTORY_SYNC: std::cell::RefCell<Option<(PathBuf, usize, Option<std::io::ErrorKind>)>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(all(test, unix))]
 fn inject_directory_sync_failure(path: &Path, occurrence: usize) {
-    FAIL_DIRECTORY_SYNC.with(|fault| *fault.borrow_mut() = Some((path.to_owned(), occurrence)));
+    FAIL_DIRECTORY_SYNC
+        .with(|fault| *fault.borrow_mut() = Some((path.to_owned(), occurrence, None)));
+}
+
+#[cfg(all(test, unix))]
+fn inject_directory_sync_permission_denied(path: &Path) {
+    FAIL_DIRECTORY_SYNC.with(|fault| {
+        *fault.borrow_mut() = Some((
+            path.to_owned(),
+            1,
+            Some(std::io::ErrorKind::PermissionDenied),
+        ));
+    });
 }
 
 #[cfg(all(test, unix))]
@@ -585,7 +866,7 @@ fn injected_sync_failure(path: &Path) -> Result<()> {
     use anyhow::bail;
     FAIL_DIRECTORY_SYNC.with(|fault| {
         let mut fault = fault.borrow_mut();
-        let Some((target, remaining)) = fault.as_mut() else {
+        let Some((target, remaining, kind)) = fault.as_mut() else {
             return Ok(());
         };
         if target != path {
@@ -595,7 +876,11 @@ fn injected_sync_failure(path: &Path) -> Result<()> {
             *remaining -= 1;
             return Ok(());
         }
+        let kind = *kind;
         *fault = None;
+        if let Some(kind) = kind {
+            return Err(std::io::Error::new(kind, "injected directory sync failure").into());
+        }
         bail!("injected directory sync failure: {}", path.display())
     })
 }
