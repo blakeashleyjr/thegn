@@ -82,6 +82,14 @@ pub(crate) fn migrate_v34(conn: &Connection) -> Result<()> {
 /// Live-tenant filter reused by every sum/list ("live" = holds capacity).
 const LIVE: &str = "state != 'released'";
 
+/// A `u64` amount as a SQLite integer, saturating at `i64::MAX`. A plain
+/// `as i64` wraps `u64::MAX` (the "no ceiling" a spec-less dedicated
+/// placement passes) to -1, which refuses every reservation, and wraps a
+/// huge floor negative, which slips it under any ceiling.
+fn sql_amount(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
 fn capacity_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, HostCapacityRow)> {
     let id_raw: String = r.get(0)?;
     let ownership: String = r.get(1)?;
@@ -275,12 +283,12 @@ impl PlacementStore for Db {
                 t.zone,
                 t.mode.as_str(),
                 t.req.cpu_floor_milli as i64,
-                t.req.mem_floor_mb as i64,
+                sql_amount(t.req.mem_floor_mb),
                 t.req.cpu_ceiling_milli.map(|v| v as i64),
-                t.req.mem_ceiling_mb.map(|v| v as i64),
+                t.req.mem_ceiling_mb.map(sql_amount),
                 now,
-                ceilings.0 as i64,
-                ceilings.1 as i64,
+                sql_amount(ceilings.0),
+                sql_amount(ceilings.1),
             ],
         )?;
         if inserted == 1 {
@@ -319,9 +327,9 @@ impl PlacementStore for Db {
                 t.zone,
                 t.mode.as_str(),
                 t.req.cpu_floor_milli as i64,
-                t.req.mem_floor_mb as i64,
+                sql_amount(t.req.mem_floor_mb),
                 t.req.cpu_ceiling_milli.map(|v| v as i64),
-                t.req.mem_ceiling_mb.map(|v| v as i64),
+                t.req.mem_ceiling_mb.map(sql_amount),
                 now,
             ],
         )?;
@@ -676,6 +684,43 @@ mod tests {
             (totals.cpu_milli, totals.mem_mb, totals.tenants),
             (4000, 8192, 2)
         );
+    }
+
+    #[test]
+    fn reserve_dedicated_on_spec_less_host_uses_unbounded_ceiling() {
+        // `placement_flow::try_reserve` passes `(u64::MAX, u64::MAX)` for a
+        // host with no spec (a dedicated placement is still allowed there).
+        // Cast with `as i64` that is -1, and `0 + floor <= -1` refused every
+        // such reservation as NoCapacity.
+        let db = db();
+        let host = HostId::named("spec-less");
+        assert_eq!(
+            db.tenancy_reserve(
+                &ten("d", &host, "", TenancyMode::Dedicated, 2000, 4096),
+                (u64::MAX, u64::MAX),
+                1
+            )
+            .unwrap(),
+            ReserveOutcome::Reserved
+        );
+    }
+
+    #[test]
+    fn reserve_huge_floor_does_not_wrap_past_the_ceiling() {
+        // A floor above i64::MAX must not wrap negative and slip under the
+        // ceiling.
+        let db = db();
+        let host = HostId::named("box");
+        assert_eq!(
+            db.tenancy_reserve(
+                &ten("big", &host, "", TenancyMode::Packed, 100, u64::MAX),
+                (4000, 8192),
+                1
+            )
+            .unwrap(),
+            ReserveOutcome::NoCapacity
+        );
+        assert_eq!(db.reserved_totals(&host).unwrap().tenants, 0);
     }
 
     #[test]
