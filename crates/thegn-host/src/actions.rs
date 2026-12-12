@@ -2345,14 +2345,18 @@ pub(crate) fn apply_diff_view_delivery(view: Option<&mut DiffView>, data: DiffVi
     false
 }
 
-/// Shell command that pages `path` with `$PAGER` (else `less`) scrolled to the
-/// end. The path is single-quoted so `"`, `$`, backticks or `'` in
-/// `XDG_STATE_HOME` cannot be interpreted by the shell.
-fn log_pager_command(path: &std::path::Path) -> String {
-    format!(
-        "${{PAGER:-less}} +G {}",
-        thegn_core::util::sh_quote(&path.to_string_lossy())
-    )
+/// Pager argv for the raw log. Build structured argv so the path remains one
+/// literal argument regardless of the host shell's quoting rules.
+fn log_pager_argv(pager: Option<&str>, path: &std::path::Path) -> Vec<String> {
+    let mut argv: Vec<String> = pager
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("less")
+        .split_ascii_whitespace()
+        .map(str::to_owned)
+        .collect();
+    argv.push("+G".to_owned());
+    argv.push(path.to_string_lossy().into_owned());
+    argv
 }
 
 /// A transient status line for a CI mutation about to be spawned.
@@ -2685,19 +2689,20 @@ impl CiActionCtx<'_> {
     /// Open the raw thegn.log in a pager pane (`$PAGER`, else `less`), scrolled
     /// to the end — fuller scrollback than the modal's bounded tail.
     fn open_log_pager(&mut self) {
-        let path = thegn_core::util::xdg_state_home().join("thegn/logs/thegn.log");
-        let cmd = log_pager_command(&path);
+        let path = thegn_core::log_view::log_file_path(&self.cfg.log);
+        let pager = std::env::var("PAGER").ok();
+        let argv = log_pager_argv(pager.as_deref(), &path);
         let focused = self
             .session
             .active_tab()
             .map(|t| t.focused_pane)
             .unwrap_or(0);
         let cwd = crate::run::active_cwd(self.session);
-        open_command_pane(
+        open_argv_pane(
             self.session,
             self.panes,
             focused,
-            &cmd,
+            &argv,
             cwd.as_deref(),
             self.center,
         );
@@ -2823,12 +2828,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn log_pager_command_quotes_hostile_state_paths() {
-        let path = std::path::Path::new("/tmp/a\"; touch /tmp/pwn; $(id) `id`/it's/thegn.log");
-        let cmd = log_pager_command(path);
-        assert!(cmd.starts_with("${PAGER:-less} +G '"), "{cmd}");
-        assert!(!cmd.contains("G \"/"), "{cmd}");
-        assert!(cmd.contains("it'\\''s"), "{cmd}");
+    fn log_pager_argv_keeps_hostile_path_as_one_literal_argument() {
+        let path = std::path::Path::new("/tmp/log dir;$(touch nope)'s/thegn.log");
+        let argv = log_pager_argv(Some("pager-tool --quiet"), path);
+        assert_eq!(
+            argv.iter().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "pager-tool",
+                "--quiet",
+                "+G",
+                "/tmp/log dir;$(touch nope)'s/thegn.log"
+            ]
+        );
+    }
+
+    #[test]
+    fn log_pager_argv_uses_less_for_unset_or_empty_pager() {
+        let path = std::path::Path::new("/tmp/log dir/thegn.log");
+        for pager in [None, Some(""), Some(" \t ")] {
+            assert_eq!(
+                log_pager_argv(pager, path)
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                ["less", "+G", "/tmp/log dir/thegn.log"]
+            );
+        }
+    }
+
+    #[test]
+    fn log_pager_path_uses_configured_log_directory() {
+        let mut cfg = thegn_core::config::LogConfig::default();
+        cfg.dir = "/tmp/custom logs".to_owned();
+        let path = thegn_core::log_view::log_file_path(&cfg);
+        assert_eq!(
+            path,
+            std::path::PathBuf::from("/tmp/custom logs/thegn.log")
+        );
+        assert_eq!(
+            log_pager_argv(Some("less"), &path)
+                .last()
+                .map(String::as_str),
+            Some("/tmp/custom logs/thegn.log")
+        );
     }
 
     #[test]

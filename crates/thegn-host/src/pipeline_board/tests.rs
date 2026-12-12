@@ -185,11 +185,20 @@ fn stage_rail_golden_frames_separate_long_labels_at_narrow_and_wide_widths() {
         let narrow_flow = narrow_rows[narrow_header_ix + 1];
         let narrow_header_golden = format!(
             "architectural-desi{} 0/2{}implementation-cod{} 0/2{}independent-review 0/2",
-            gl.ellipsis, gl.box_v, gl.ellipsis, gl.box_v,
+            gl.ellipsis,
+            gl.box_v,
+            gl.ellipsis,
+            gl.box_v,
         );
         let narrow_flow_golden = format!(
             "archit{}  → implementat{}{}implem{}  → independent{}{}independent-review-ag{}",
-            gl.ellipsis, gl.ellipsis, gl.box_v, gl.ellipsis, gl.ellipsis, gl.box_v, gl.ellipsis,
+            gl.ellipsis,
+            gl.ellipsis,
+            gl.box_v,
+            gl.ellipsis,
+            gl.ellipsis,
+            gl.box_v,
+            gl.ellipsis,
         );
         assert!(
             narrow_header.contains(&narrow_header_golden),
@@ -222,7 +231,10 @@ fn stage_rail_golden_frames_separate_long_labels_at_narrow_and_wide_widths() {
         );
         let wide_flow_golden = format!(
             "architectural-design-{}  → implementation-coding{}implementation-coding-ag{}  → independent-review{}independent-review-agent  model error",
-            gl.ellipsis, gl.box_v, gl.ellipsis, gl.box_v,
+            gl.ellipsis,
+            gl.box_v,
+            gl.ellipsis,
+            gl.box_v,
         );
         assert!(
             wide_header.contains(&wide_header_golden),
