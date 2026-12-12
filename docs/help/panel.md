@@ -507,10 +507,14 @@ The Problems list also shows a warning for each active-worktree language server
 backing off after a failed start: `LSP server <name> failed to start (N
 failure(s)); retrying in Ns` (`lsp:health`). Rows are bounded by the per-root
 server cap and refresh with the model swap; they clear when backoff ends and
-the server starts. While a server is starting or backing off, one Info row
-also reports `LSP servers: N running, M starting, K backing off` for the active
-worktree root. It is absent when none are starting or backing off; expired
-backoffs and servers without an installed binary are not counted.
+the server starts. While a server is starting, backing off or degraded (running
+again after earlier failed starts or quick crashes), one Info row also reports
+`LSP servers: N running, M starting, K backing off` for the active worktree
+root, followed by `states:` and each server's state (`ready`, `starting`,
+`degraded(N)`, `backoff(Ns)`). While the host runs at least 48 language
+servers, the row also shows the host-wide count. It is absent when every server
+is ready and the host is below that threshold; expired backoffs and servers
+without an installed binary are not counted.
 
 {{keys:problems}}
 
