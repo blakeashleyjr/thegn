@@ -339,3 +339,36 @@ fn degraded_pane_showing_only_a_prompt_is_not_swapped() {
         .close()
         .expect("remove the owned watchdog fixture");
 }
+
+/// The splash-armed candidate set must also treat a prompt-only initial pane
+/// as output, even after the pane age exceeds the watchdog deadline.
+#[test]
+fn shell_wait_splash_prompt_only_pane_survives_watchdog_tick() {
+    let mut h = Harness::new();
+    h.loading_remote.insert(("app/home".into(), 0), false);
+    h.panes.set_spawn_time_for_test(PANE, stamp_ago(9));
+    h.panes
+        .table
+        .get_mut(&PANE)
+        .unwrap()
+        .feed(b"user@build-host-1:~$ ");
+    h.model.load_steps = vec![crate::chrome::LoadStep {
+        label: "shell".into(),
+        state: crate::chrome::StepState::Active,
+        detail: None,
+        kind: crate::chrome::StepKind::Shell,
+        started_at: None,
+        took: None,
+        progress: None,
+    }];
+
+    h.tick();
+
+    assert_eq!(
+        h.session.worktrees[0].tabs[0].center.pane_ids(),
+        [PANE],
+        "a shell prompt survives the splash-armed deadline"
+    );
+    assert!(h.fired.is_empty(), "the splash watchdog did not fire");
+    assert_eq!(h.model.status, "");
+}
