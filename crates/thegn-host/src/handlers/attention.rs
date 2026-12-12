@@ -216,6 +216,33 @@ pub(crate) fn needs_user_for_ack(model: &FrameModel) -> Vec<(String, AttentionSc
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NotificationClearScope {
+    All,
+    Repo(std::path::PathBuf),
+    VisibleRows,
+}
+
+/// Resolve the notification rows `mark_all_read` may clear. A terminal tab
+/// has no active worktree sidebar row, but hydration has already resolved the
+/// current repo into `repo_scope`; if that also failed, clear only the rows
+/// actually shown instead of widening to every repo in the database.
+fn notification_clear_scope(model: &FrameModel, scope_all: bool) -> NotificationClearScope {
+    if scope_all {
+        return NotificationClearScope::All;
+    }
+    if let Some(path) = active_worktree_path(model) {
+        return NotificationClearScope::Repo(std::path::PathBuf::from(path));
+    }
+    model
+        .sidebar_status
+        .repo_scope
+        .as_ref()
+        .and_then(|paths| paths.iter().next())
+        .map(|path| NotificationClearScope::Repo(std::path::PathBuf::from(path.as_str())))
+        .unwrap_or(NotificationClearScope::VisibleRows)
+}
+
 /// Resolve the jump: the next needs-you worktree after the active one, as the
 /// sidebar row target that focuses it (a live tab, or a workspace switch for a
 /// dormant workspace's worktree) plus a status line. `None` when nothing needs
@@ -289,7 +316,7 @@ pub(crate) fn mark_all_read(
     // view. The unscoped clear silently marked other repos' never-seen
     // notifications read. The active repo root is resolved off-loop.
     let scope_all = crate::panel::scope::system_all();
-    let active = active_worktree_path(model).map(std::path::PathBuf::from);
+    let clear_scope = notification_clear_scope(model, scope_all);
     let read_ids: Vec<i64> = model.panel.notifications.iter().map(|row| row.id).collect();
     let epoch = crate::hydrate_feed::issue_notification_write();
     let tx = tx.clone();
@@ -297,8 +324,8 @@ pub(crate) fn mark_all_read(
     tokio::task::spawn_blocking(move || {
         if let Ok(db) = thegn_core::db::Db::open() {
             // best-effort: DB is a cache
-            match (scope_all, &active) {
-                (false, Some(wt)) => {
+            match &clear_scope {
+                NotificationClearScope::Repo(wt) => {
                     let repo_root =
                         thegn_core::repo::main_worktree(wt).unwrap_or_else(|| wt.clone());
                     let paths: Vec<String> = crate::hydrate::repo_worktree_paths(&db, &repo_root)
@@ -331,11 +358,19 @@ pub(crate) fn mark_all_read(
                         let _ = db.clear_session_attention_for_worktree(p); // best-effort: cache write: the ack state drives the next hydration only
                     }
                 }
-                _ => {
+                NotificationClearScope::All => {
                     let _ = db.mark_all_notifications_read(); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
                     // Unscoped clear (the `g` all-worktrees view): every hand
                     // down, for the same reason as above.
                     let _ = db.clear_all_session_attention(); // best-effort: cache write: the ack state drives the next hydration only
+                }
+                NotificationClearScope::VisibleRows => {
+                    // Hydration could not resolve a repo root. The current
+                    // model is the authoritative visible set; never turn that
+                    // uncertainty into a database-wide clear.
+                    for id in &read_ids {
+                        let _ = db.mark_notification_read(*id); // best-effort: cache write: the DB is a cache
+                    }
                 }
             }
             for (p, r, since, episode) in acks {
@@ -763,6 +798,29 @@ mod tests {
         model.sidebar_status.repo_scope = None;
         let (target, _) = next_target(&model, &session).expect("widened target");
         assert_eq!(target, RowTarget::Tab(1, 0));
+    }
+
+    #[test]
+    fn clear_scope_uses_hydrated_repo_on_a_terminal_tab() {
+        let model = two_repo_model();
+        assert_eq!(
+            notification_clear_scope(&model, false),
+            NotificationClearScope::Repo("/wt/mine".into())
+        );
+    }
+
+    #[test]
+    fn unresolved_clear_scope_does_not_widen_to_all_repos() {
+        let mut model = two_repo_model();
+        model.sidebar_status.repo_scope = None;
+        assert_eq!(
+            notification_clear_scope(&model, false),
+            NotificationClearScope::VisibleRows
+        );
+        assert_eq!(
+            notification_clear_scope(&model, true),
+            NotificationClearScope::All
+        );
     }
 
     #[test]
