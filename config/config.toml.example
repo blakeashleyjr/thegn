@@ -5141,7 +5141,7 @@ max_bytes = 268435456
 # are enforced by each surface as its client-side support lands.
 [client]
 host_label = ""                   # optional human-readable local host label
-report_presence = true            # false stops idle/locked presence reports to the server
+report_presence = true            # opt-out takes effect when the presence consumer lands
 
 [client.consent]
 clipboard = "ask"                 # ask | allow | deny

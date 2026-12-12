@@ -1934,9 +1934,22 @@ mod tests {
         assert!(
             errors
                 .iter()
-                .any(|error| error.contains("client.unknown_option") && error.contains("unknown key")),
+                .any(|error| error.contains("client.unknown_option")
+                    && error.contains("unknown key")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn client_scope_typos_are_errors_under_security_relevant_policy() {
+        let diagnostics = validate_diagnostics_with_policy(
+            "[client.scope]\nmedai = \"client\"\n",
+            UnknownKeys::RejectSecurityRelevant,
+        );
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == ValidationSeverity::Error
+                && diagnostic.message.contains("client.scope.medai")
+        }));
     }
 
     #[test]

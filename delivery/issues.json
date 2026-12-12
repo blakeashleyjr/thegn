@@ -1357,6 +1357,13 @@
       ]
     },
     {
+      "issue": "THE-2820",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "the-2820-client-scope-config"
+      ]
+    },
+    {
       "issue": "THE-2945",
       "project": "Agent & Workflow Platform",
       "changes": [

@@ -14,12 +14,17 @@ remote sessions warm across disconnects.
 
 ### Requirement: Client-side surface placement is explicit and pure
 
-The client configuration SHALL declare per-surface placement for performance
+The client configuration SHALL declare an optional `host_label` string,
+defaulting to empty, and `report_presence`, defaulting to `true`. Setting
+`report_presence` to `false` SHALL stop idle and locked presence reports when
+the client presence consumer is implemented; this config-only change does not
+enforce the opt-out. It SHALL declare per-surface placement for performance
 monitoring, media, notifications, clipboard, file opens, appearance, voice and
-presence. Each placement SHALL be `server` or `client`, defaulting to `server`;
-`perf_monitor` MAY additionally be `both`. Consent for clipboard, notifications
-and file opens SHALL be independent `ask`, `allow` or `deny` settings, defaulting
-to `ask`. An empty file-open root list SHALL permit no file opens.
+presence, using the defaults owned by THE-2819. Each placement SHALL be
+`server` or `client`; `perf_monitor` MAY additionally be `both`. Consent for
+clipboard, notifications and file opens SHALL be independent `ask`, `allow` or
+`deny` settings, defaulting to `ask`. An empty file-open root list SHALL permit
+no file opens.
 Before matching an open path against an approved root, the open implementation
 SHALL normalize both paths and resolve symlinks.
 
@@ -28,6 +33,10 @@ client. `Both` SHALL be returned only for `perf_monitor` when the hosts are
 known to differ. A same-host or unknown relation SHALL always produce one
 target. Scope changes SHALL be visible from the newly reloaded configuration
 without restarting the client.
+
+The config contract and config-key ratchet checklist are tracked in
+[OpenSpec change `the-2820-client-scope-config`](../../changes/the-2820-client-scope-config/proposal.md)
+for THE-2820.
 
 #### Scenario: Place a surface on the client
 

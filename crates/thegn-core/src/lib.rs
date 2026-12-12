@@ -49,9 +49,9 @@ pub mod capabilities;
 pub mod capability;
 pub mod capacity;
 pub mod channel;
-pub mod client_scope;
 pub mod ci;
 pub mod ci_log;
+pub mod client_scope;
 // Shared MCP/native-shell command admission and receipt policy (THE-2336).
 pub mod command_authority;
 pub mod commit_msg;

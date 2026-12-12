@@ -60,7 +60,7 @@ pub fn resolve(surface: Surface, scopes: &ClientScopeConfig, relation: HostRelat
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve, HostRelation, Surface, Target};
+    use super::{HostRelation, Surface, Target, resolve};
     use crate::config::{ClientConfig, ClientScopeConfig, Scope};
 
     #[test]
@@ -124,7 +124,11 @@ media = "client"
 
     #[test]
     fn client_and_server_scopes_select_one_target_for_every_relation() {
-        let relations = [HostRelation::Same, HostRelation::Different, HostRelation::Unknown];
+        let relations = [
+            HostRelation::Same,
+            HostRelation::Different,
+            HostRelation::Unknown,
+        ];
         for relation in relations {
             assert_eq!(
                 resolve(
@@ -166,7 +170,11 @@ media = "client"
             ..ClientScopeConfig::default()
         };
         for surface in surfaces {
-            for relation in [HostRelation::Same, HostRelation::Different, HostRelation::Unknown] {
+            for relation in [
+                HostRelation::Same,
+                HostRelation::Different,
+                HostRelation::Unknown,
+            ] {
                 assert_ne!(resolve(surface, &scopes, relation), Target::Both);
             }
         }
@@ -184,7 +192,11 @@ media = "client"
             Surface::Voice,
             Surface::Presence,
         ];
-        let relations = [HostRelation::Same, HostRelation::Different, HostRelation::Unknown];
+        let relations = [
+            HostRelation::Same,
+            HostRelation::Different,
+            HostRelation::Unknown,
+        ];
         for surface in surfaces {
             for scope in [Scope::Client, Scope::Server, Scope::Both] {
                 let scopes = ClientScopeConfig {
@@ -193,7 +205,11 @@ media = "client"
                     } else {
                         Scope::Server
                     },
-                    media: if surface == Surface::Media { scope } else { Scope::Server },
+                    media: if surface == Surface::Media {
+                        scope
+                    } else {
+                        Scope::Server
+                    },
                     notifications: if surface == Surface::Notifications {
                         scope
                     } else {
@@ -204,13 +220,21 @@ media = "client"
                     } else {
                         Scope::Server
                     },
-                    open: if surface == Surface::Open { scope } else { Scope::Server },
+                    open: if surface == Surface::Open {
+                        scope
+                    } else {
+                        Scope::Server
+                    },
                     appearance: if surface == Surface::Appearance {
                         scope
                     } else {
                         Scope::Server
                     },
-                    voice: if surface == Surface::Voice { scope } else { Scope::Server },
+                    voice: if surface == Surface::Voice {
+                        scope
+                    } else {
+                        Scope::Server
+                    },
                     presence: if surface == Surface::Presence {
                         scope
                     } else {
