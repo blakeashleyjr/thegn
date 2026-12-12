@@ -393,18 +393,20 @@ fn reap(
     Ok(report)
 }
 
-/// A terminal-safe table cell: control characters (API text is untrusted)
-/// become `?`, capped at 64 characters.
+/// A terminal-safe table cell, capped at 64 characters.
 fn cell(s: &str) -> String {
-    s.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
+    thegn_core::terminal_text::display_text(s)
+        .chars()
         .take(64)
         .collect()
 }
 
 /// A terminal-safe error or reason line (provider text is untrusted).
 fn safe_text(s: &str) -> String {
-    super::fleet::sanitize_text(s, 512)
+    thegn_core::terminal_text::display_text(s)
+        .chars()
+        .take(512)
+        .collect()
 }
 
 fn usd(value: Option<f64>, decimals: usize) -> String {
@@ -1928,7 +1930,25 @@ mod sprites {
                 provider: KIND,
                 apply: true,
                 complete: true,
-                accounts: Vec::new(),
+            accounts: vec![AccountReport {
+                envs: vec!["sx".into()],
+                listing: "complete".into(),
+                reason: None,
+                max_lifetime_secs: 3600,
+                recorded: 1,
+                entries: vec![Entry {
+                    name: "sx-\u{202e}name".into(),
+                    class: Class::OverLifetime,
+                    status: "warm\u{202e}".into(),
+                    created_ms: Some(1),
+                    age: "1h".into(),
+                    proof: "ledger",
+                    note: Some("listed\u{202e} note".into()),
+                    cpu_hours_30d: None,
+                    gb_hours_30d: None,
+                    usage_error: false,
+                }],
+            }],
                 results: vec![ActionResult {
                     name: "sx-a".into(),
                     class: Class::OverLifetime,
@@ -1936,11 +1956,15 @@ mod sprites {
                     error: Some("sprites: 500 \x1b[2Jboom".into()),
                 }],
                 refused: None,
-                notes: vec!["1 unreadable ledger record(s) left alone: bad\x1b[31m".into()],
+            notes: vec!["1 unreadable ledger record(s) left alone: bad\x1b[31m\u{202e}".into()],
                 unrecorded_only: false,
             };
             let text = render(&report);
             assert!(!text.contains('\x1b'), "{text:?}");
+        assert!(!text.contains('\u{202e}'), "{text:?}");
+        assert!(text.contains("sx-\u{fffd}name"), "{text}");
+        assert!(text.contains("warm\u{fffd}"), "{text}");
+        assert!(text.contains("listed\u{fffd} note"), "{text}");
             assert!(
                 text.contains("failed destroy sprite sx-a: sprites: 500"),
                 "{text}"
@@ -1975,6 +1999,7 @@ mod tests {
         account: String,
         listing: Mutex<Option<Listing>>,
         refuse: BTreeSet<String>,
+        delete_error: Option<String>,
         deletes: Mutex<Vec<String>>,
     }
 
@@ -1984,6 +2009,7 @@ mod tests {
                 account: "acct".into(),
                 listing: Mutex::new(Some(listing)),
                 refuse: BTreeSet::new(),
+                delete_error: None,
                 deletes: Mutex::new(Vec::new()),
             }
         }
@@ -2010,6 +2036,9 @@ mod tests {
         fn delete(&self, name: &str) -> Result<()> {
             self.deletes.lock().unwrap().push(name.to_string());
             if self.refuse.contains(name) {
+                if let Some(error) = &self.delete_error {
+                    bail!("{error}");
+                }
                 bail!(
                     "vercel: refusing to delete {name}: it does not carry this thegn controller's tag"
                 );
@@ -2247,12 +2276,33 @@ mod tests {
         assert!(!text.contains('\x07'), "{text:?}");
         assert!(text.contains("failed tg-a"), "{text}");
 
+        let bidi = "sx-\u{202e}name";
+        assert_eq!(cell(bidi), "sx-\u{fffd}name");
+        assert_eq!(safe_text("provider\u{202e} error"), "provider\u{fffd} error");
+
         let partial = std::sync::Arc::new(FakeReap::new(Listing::Unknown(
             "api said \x1b[31mno".into(),
         )));
         let text = render(&reap(&envs(&partial), DRY, &mut no_tty, 0).unwrap());
         assert!(!text.contains('\x1b'), "{text:?}");
         assert!(text.contains("api said"), "{text}");
+    }
+
+    #[test]
+    fn provider_delete_error_is_called_and_sanitized_in_report() {
+        let _state = crate::testenv::IsolatedState::new();
+        let mut fake = FakeReap::new(Listing::Complete(vec![row("tg-valid")]));
+        fake.refuse.insert("tg-valid".into());
+        fake.delete_error = Some("provider\u{202e} error\x1b[2J".into());
+        let fake = std::sync::Arc::new(fake);
+
+        let report = reap(&envs(&fake), APPLY_YES, &mut no_tty, 0).unwrap();
+        assert_eq!(fake.deletes(), ["tg-valid"]);
+        assert_eq!(report.failed(), 1);
+        let text = render(&report);
+        assert!(text.contains("failed tg-valid: provider\u{fffd} error[2J"), "{text:?}");
+        assert!(!text.contains('\u{202e}'), "{text:?}");
+        assert!(!text.contains('\x1b'), "{text:?}");
     }
 
     #[test]
