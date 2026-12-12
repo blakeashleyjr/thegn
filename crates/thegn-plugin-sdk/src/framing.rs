@@ -62,21 +62,33 @@ impl<R: BufRead> FrameReader<R> {
 
 pub struct FrameWriter<W> {
     inner: W,
+    poisoned: bool,
 }
 impl<W: Write> FrameWriter<W> {
     pub fn new(inner: W) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            poisoned: false,
+        }
     }
     /// Validate the complete encoded message before writing any bytes. JSON
     /// escaping counts against the budget, so a rejected frame cannot corrupt
     /// the next one on the stream.
     pub fn write(&mut self, message: &impl Serialize) -> io::Result<()> {
+        if self.poisoned {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "plugin frame writer is poisoned after an earlier write error",
+            ));
+        }
         let mut frame = BoundedBuffer(Vec::new());
-        serde_json::to_writer(&mut frame, message).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "plugin frame exceeds encoding budget",
-            )
+        serde_json::to_writer(&mut frame, message).map_err(|error| {
+            let message = if error.classify() == serde_json::error::Category::Io {
+                "plugin frame exceeds encoding budget"
+            } else {
+                "plugin message cannot be encoded as JSON"
+            };
+            io::Error::new(io::ErrorKind::InvalidData, message)
         })?;
         super::canonical::decode(
             std::str::from_utf8(&frame.0)
@@ -88,9 +100,12 @@ impl<W: Write> FrameWriter<W> {
                 "invalid canonical plugin RPC frame",
             )
         })?;
-        self.inner.write_all(&frame.0)?;
-        self.inner.write_all(b"\n")?;
-        self.inner.flush()
+        frame.0.push(b'\n');
+        if let Err(error) = self.inner.write_all(&frame.0).and_then(|()| self.inner.flush()) {
+            self.poisoned = true;
+            return Err(error);
+        }
+        Ok(())
     }
     pub fn into_inner(self) -> W {
         self.inner
@@ -119,6 +134,7 @@ impl Write for BoundedBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::Serialize;
     use serde_json::json;
     #[test]
     fn framed_round_trip_and_eof() {
@@ -147,6 +163,44 @@ mod tests {
                 .is_err()
         );
         assert!(out.into_inner().is_empty());
+    }
+    #[test]
+    fn writer_is_poisoned_after_a_partial_frame_write() {
+        struct PartialFailure {
+            bytes: Vec<u8>,
+            calls: usize,
+        }
+        impl Write for PartialFailure {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    self.bytes.extend_from_slice(&bytes[..2]);
+                    Ok(2)
+                } else {
+                    Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut out = FrameWriter::new(PartialFailure {
+            bytes: Vec::new(),
+            calls: 0,
+        });
+        assert!(out.write(&json!({"method":"one"})).is_err());
+        let calls_after_failure = out.inner.calls;
+        assert!(out.write(&json!({"method":"two"})).is_err());
+        assert_eq!(out.inner.calls, calls_after_failure);
+    }
+    #[test]
+    fn serde_data_errors_are_not_reported_as_size_errors() {
+        #[derive(Serialize)]
+        struct NonFinite(f64);
+        let mut out = FrameWriter::new(Vec::new());
+        let error = out.write(&NonFinite(f64::NAN)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "plugin message cannot be encoded as JSON");
     }
 }
 

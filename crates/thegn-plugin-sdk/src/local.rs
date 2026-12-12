@@ -55,6 +55,22 @@ pub trait Browser {
     fn open(&self, url: &url::Url) -> Result<()>;
 }
 pub struct OsBrowser;
+fn report_browser_wait(result: std::io::Result<std::process::ExitStatus>) {
+    if let Err(error) = result {
+        eprintln!("could not reap authorization browser process: {error}");
+    }
+}
+fn start_browser_reaper(
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>,
+) -> std::io::Result<std::sync::mpsc::SyncSender<Option<std::process::Child>>> {
+    let (reaper_tx, reaper_rx) = std::sync::mpsc::sync_channel(1);
+    spawn(Box::new(move || {
+        if let Ok(Some(mut child)) = reaper_rx.recv() {
+            report_browser_wait(child.wait());
+        }
+    }))?;
+    Ok(reaper_tx)
+}
 impl Browser for OsBrowser {
     fn open(&self, url: &url::Url) -> Result<()> {
         if url.scheme() != "https"
@@ -66,25 +82,32 @@ impl Browser for OsBrowser {
         }
         let mut command = crate::platform::opener()
             .ok_or_else(|| anyhow::anyhow!("no browser opener on this platform"))?;
-        let mut child = command
+        let reaper_tx = start_browser_reaper(|task| {
+            drop(thegn_core::thread_name::try_spawn_named(
+                "thegn-sdk-reap",
+                task,
+            )?);
+            Ok(())
+        })
+        .context("cannot start authorization browser reaper")?;
+        let child = command
             .arg(url.as_str())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(|_| anyhow::anyhow!("cannot open authorization browser"))?;
-        // Each open call starts a helper that waits for this opener to exit. A
-        // desktop opener that stays alive with the browser keeps that helper alive
-        // too. It intentionally has no QoS class: qos::set_self is a thegn-host
-        // item, not an SDK API.
-        drop(thegn_core::thread_name::spawn_named(
-            "thegn-sdk-reap",
-            move || {
-                if let Err(error) = child.wait() {
-                    panic!("could not reap authorization browser process: {error}");
+        if let Err(error) = reaper_tx.send(Some(child)) {
+            if let Some(mut child) = error.0 {
+                if let Err(kill_error) = child.kill() {
+                    eprintln!("could not stop opener without a reaper: {kill_error}");
                 }
-            },
-        ));
+                if let Err(wait_error) = child.wait() {
+                    eprintln!("could not reap opener without a reaper: {wait_error}");
+                }
+            }
+            bail!("authorization browser reaper stopped before receiving the opener");
+        }
         Ok(())
     }
 }
@@ -131,6 +154,7 @@ impl PrivateState {
             .trim_end_matches([' ', '.'])
             .to_ascii_uppercase();
         let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || matches!(stem.as_str(), "CONIN$" | "CONOUT$")
             || (stem.starts_with("COM") || stem.starts_with("LPT"))
                 && matches!(
                     &stem[3..],
@@ -144,7 +168,14 @@ impl PrivateState {
             || name == ".."
             || name
                 .chars()
-                .any(|c| c == '/' || c == '\\' || c == ':' || c.is_control())
+                .any(|c| {
+                    c == '/'
+                        || c == '\\'
+                        || c == ':'
+                        || matches!(c, '<' | '>' | '"' | '|' | '?' | '*')
+                        || c.is_control()
+                })
+            || name.starts_with(".secret.tmp-")
         {
             bail!("invalid private-state filename");
         }
@@ -231,8 +262,17 @@ mod tests {
             "nul.txt",
             "COM1",
             "LPT9.log",
+            "CONIN$",
+            "CONOUT$.txt",
             "cache.",
             "cache ",
+            "cache<name",
+            "cache>name",
+            "cache\"name",
+            "cache|name",
+            "cache?name",
+            "cache*name",
+            ".secret.tmp-1-2-3",
         ] {
             assert!(state.read(name, 100).is_err());
             assert!(state.write(name, b"value", 100).is_err());
@@ -322,5 +362,16 @@ mod tests {
         ] {
             assert!(OsBrowser.open(&url::Url::parse(url).unwrap()).is_err());
         }
+    }
+
+    #[test]
+    fn browser_reaper_spawn_failure_is_returned() {
+        let result = start_browser_reaper(|_| Err(std::io::Error::other("thread limit")));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn browser_wait_failure_is_logged_without_panicking() {
+        report_browser_wait(Err(std::io::Error::other("ECHILD")));
     }
 }
