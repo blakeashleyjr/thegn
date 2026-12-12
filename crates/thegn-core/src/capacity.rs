@@ -211,10 +211,16 @@ impl HostCapacity {
     /// unknown.
     pub fn ceilings(&self) -> Option<(u64, u64)> {
         let spec = self.spec?;
-        let pct = |p: u32| if p == 0 { 100 } else { p } as u64;
+        // Widen to u128 so a huge declared spec × overcommit saturates instead
+        // of overflowing (a panic in debug, a wrapped tiny ceiling in release).
+        let scale = |base: u64, p: u32| -> u64 {
+            let pct = if p == 0 { 100 } else { p };
+            let v = u128::from(base) * u128::from(pct) / 100;
+            u64::try_from(v).unwrap_or(u64::MAX)
+        };
         Some((
-            u64::from(spec.cpu_milli) * pct(self.overcommit_cpu_pct) / 100,
-            spec.mem_mb * pct(self.overcommit_mem_pct) / 100,
+            scale(u64::from(spec.cpu_milli), self.overcommit_cpu_pct),
+            scale(spec.mem_mb, self.overcommit_mem_pct),
         ))
     }
 }
@@ -225,8 +231,17 @@ pub fn fits(cap: &HostCapacity, req: &ResourceReq) -> bool {
     let Some((cpu_ceiling, mem_ceiling)) = cap.ceilings() else {
         return false;
     };
-    cap.reserved.cpu_milli + u64::from(req.cpu_floor_milli) <= cpu_ceiling
-        && cap.reserved.mem_mb + req.mem_floor_mb <= mem_ceiling
+    // Checked: an overflowing sum can never fit (a wrap would read as room).
+    let within = |reserved: u64, ask: u64, ceiling: u64| {
+        reserved
+            .checked_add(ask)
+            .is_some_and(|total| total <= ceiling)
+    };
+    within(
+        cap.reserved.cpu_milli,
+        u64::from(req.cpu_floor_milli),
+        cpu_ceiling,
+    ) && within(cap.reserved.mem_mb, req.mem_floor_mb, mem_ceiling)
 }
 
 /// Utilization for deterministic ranking: the more-loaded axis's reserved
@@ -404,6 +419,30 @@ mod tests {
     fn zero_overcommit_pct_reads_as_100() {
         let z = cap(Some((1000, 1024)), 0, 0, (0, 0, 0));
         assert_eq!(z.ceilings(), Some((1000, 1024)));
+    }
+
+    #[test]
+    fn huge_declared_quantities_saturate_instead_of_overflowing() {
+        // `parse_mem_mb` accepts `"16000000000t"` (~1.7e16 MiB). At a 16x
+        // overcommit the intermediate `mem × 1600` overflowed u64 (a panic in
+        // debug, a wrapped tiny ceiling in release) although the real ceiling
+        // (`mem × 16`) is representable.
+        let huge_mem = parse_mem_mb("16000000000t").expect("parses");
+        let big = cap(Some((u32::MAX, huge_mem)), 1600, 1600, (0, 0, 0));
+        let (cpu_ceiling, mem_ceiling) = big.ceilings().unwrap();
+        assert_eq!(cpu_ceiling, u64::from(u32::MAX) * 16);
+        assert_eq!(mem_ceiling, huge_mem * 16, "exact, not wrapped");
+        assert!(fits(&big, &req(1000, 2048)));
+        // A ceiling that is itself unrepresentable saturates.
+        let top = cap(Some((1000, u64::MAX)), 100, 200, (0, 0, 0));
+        assert_eq!(top.ceilings(), Some((1000, u64::MAX)));
+
+        // A reserved total near the top plus a huge floor must not wrap into
+        // a false "fits".
+        let full = cap(Some((4000, 8192)), 100, 100, (u64::MAX, u64::MAX, 1));
+        assert!(!fits(&full, &req(1, 1)));
+        assert!(!fits(&full, &req(u32::MAX, u64::MAX)));
+        assert_eq!(utilization_permille(&full), 1000);
     }
 
     #[test]
