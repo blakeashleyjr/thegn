@@ -67,7 +67,30 @@ darwin_resource_parsers_read_captured_healthy_samples() {
   thread_count="$(perf_darwin_thread_count_from_output 1234 <"$fixtures/darwin-threads-healthy.txt")"
   fd_count="$(perf_darwin_fd_count_from_output 1234 <"$fixtures/darwin-lsof-healthy.txt")"
   peaks="$(perf_darwin_resource_peaks "$fixtures/darwin-resources-window.txt")"
-  [ "$thread_count" = 3 ] && [ "$fd_count" = 3 ] && [ "$peaks" = '5 120' ]
+  [ "$thread_count" = 3 ] && [ "$fd_count" = 1 ] && [ "$peaks" = '3 118 5 119 5 120' ]
+}
+
+darwin_resource_json_uses_captured_window_boundaries() {
+  local host daemon resources result
+  host="$(perf_darwin_resource_peaks "$HERE/lib/fixtures/darwin-resources-window.txt")"
+  daemon="$(perf_darwin_resource_peaks "$HERE/lib/fixtures/darwin-resources-overrun.txt")"
+  read -r ht0 hf0 ht1 hf1 htp hfp <<<"$host"
+  read -r dt0 df0 dt1 df1 dtp dfp <<<"$daemon"
+  host="$(perf_darwin_resource_owner_json "$ht0" "$hf0" "$ht1" "$hf1" "$htp" "$hfp")"
+  daemon="$(perf_darwin_resource_owner_json "$dt0" "$df0" "$dt1" "$df1" "$dtp" "$dfp")"
+  resources="$(perf_darwin_resources_json "$host" "$daemon" 64 8 256)"
+  result="$(perf_result_with_sample_error "{\"darwin_resources\":$resources}" "")"
+  printf '%s\n' "$result" | python3 -c 'import json,sys; lines=sys.stdin.read().splitlines(); assert len(lines)==1; d=json.loads(lines[0])["darwin_resources"]; assert d["host"]["threads"] == {"start":3,"end":5,"peak":5}; assert d["host"]["fds"] == {"start":118,"end":119,"peak":120}; assert d["daemon"]["threads"] == {"start":65,"end":64,"peak":65}; assert d["daemon"]["fds"] == {"start":120,"end":257,"peak":257}; assert d["ceilings"] == {"thread_peak":64,"fd_growth":8,"fd_peak":256}'
+}
+
+idle_result_status_preserves_missingness_and_cpu_gate() {
+  local status=0
+  perf_idle_result_status idle release 0.20 0.12 host_rss_window_sample_missing 2>/dev/null || status=$?
+  [ "$status" = 1 ] || return 1
+  status=0
+  perf_idle_result_status idle release 0.20 0.12 '' 2>/dev/null || status=$?
+  [ "$status" = 2 ] || return 1
+  perf_idle_result_status idle release 0.04 0.12 ''
 }
 
 darwin_resource_parsers_reject_disappearance_and_malformed_data() {
@@ -80,15 +103,43 @@ darwin_resource_parsers_reject_disappearance_and_malformed_data() {
   [ "$status" != 0 ] || return 1
   status=0
   perf_darwin_thread_count_from_output 1234 </dev/null >/dev/null 2>&1 || status=$?
+  [ "$status" != 0 ] || return 1
+  status=0
+  perf_darwin_fd_count_from_output 1234 <"$fixtures/darwin-lsof-malformed.txt" >/dev/null 2>&1 || status=$?
+  [ "$status" != 0 ] || return 1
+  status=0
+  perf_darwin_fd_count_from_output 1234 <"$fixtures/darwin-lsof-incomplete.txt" >/dev/null 2>&1 || status=$?
   [ "$status" != 0 ]
 }
 
 darwin_resource_peak_overrun_exits_2() {
-  local status=0 peaks threads fds
+  local status=0 peaks threads fds owner
   peaks="$(perf_darwin_resource_peaks "$HERE/lib/fixtures/darwin-resources-overrun.txt")"
-  read -r threads fds <<<"$peaks"
-  perf_check_darwin_resource_ceilings host "$threads" 120 129 "$fds" 64 8 256 2>/dev/null || status=$?
-  [ "$status" = 2 ]
+  read -r _ _ _ _ threads fds <<<"$peaks"
+  for owner in host_thread host_fd_growth host_fd_peak; do
+    status=0
+    case "$owner" in
+    host_thread) perf_check_darwin_resource_ceilings host "$threads" 120 120 120 64 8 256 2>/dev/null || status=$? ;;
+    host_fd_growth) perf_check_darwin_resource_ceilings host 5 120 129 129 64 8 256 2>/dev/null || status=$? ;;
+    host_fd_peak) perf_check_darwin_resource_ceilings host 5 120 120 "$fds" 64 8 256 2>/dev/null || status=$? ;;
+    esac
+    [ "$status" = 2 ] || return 1
+  done
+}
+
+darwin_delayed_reader_rejects_post_deadline_sample() {
+  local tmp start deadline status=0 sampler result
+  tmp="$(mktemp -d)"
+  start="$(perf_monotonic_seconds)"
+  deadline="$(awk -v start="$start" 'BEGIN { printf "%.9f", start+0.15 }')"
+  perf_darwin_process_resources() { sleep 0.2; printf '3 10'; }
+  perf_darwin_resource_sample_until 1234 "$deadline" "$tmp/samples" &
+  sampler=$!
+  wait "$sampler" || status=$?
+  [ "$status" != 0 ] && [ ! -s "$tmp/samples" ]
+  result=$?
+  rm -rf "$tmp"
+  return "$result"
 }
 
 linux_cpu_counter_rejects_missing_endpoint() {
@@ -167,34 +218,49 @@ idle_recipe_keeps_release_window_and_stdout() (
   root="$(cd "$HERE/../.." && pwd)"
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
-  mkdir -p "$tmp/test/perf" "$tmp/target/release" "$tmp/crates" "$tmp/apps"
+  mkdir -p "$tmp/test/perf/lib/fixtures" "$tmp/target/release" "$tmp/crates" "$tmp/apps"
   cp "$HERE/lib/idle-cpu.sh" "$tmp/test/perf/idle-cpu.sh"
+  cp "$HERE/lib/darwin-resources.sh" "$tmp/test/perf/darwin-resources.sh"
+  cp "$HERE/lib/fixtures/darwin-resources-window.txt" "$tmp/test/perf/lib/fixtures/host.txt"
+  cp "$HERE/lib/fixtures/darwin-resources-window.txt" "$tmp/test/perf/lib/fixtures/daemon.txt"
   printf '#!/bin/sh\n' >"$tmp/target/release/thegn"
   chmod +x "$tmp/target/release/thegn"
   cat >"$tmp/test/perf/cpu-sample.sh" <<'STUB'
 set -euo pipefail
 source "$(dirname "$0")/idle-cpu.sh"
-[ "$#" = 13 ]
+source "$(dirname "$0")/darwin-resources.sh"
+[ "$#" = 17 ]
 [[ "$1" == --bin && "$2" == target/release/thegn ]]
-[[ "$3" == --scenario && "$4" == soak-daemon ]]
-[[ "$5" == --settle-ms && "$6" == 8000 ]]
-[[ "$7" == --window-ms && "$8" == 300000 ]]
-[ "$9" = --json ]
-[[ "${10}" == --worktrees && "${11}" == 8 ]]
-[[ "${12}" == --rss-ceiling && "${13}" == 131072 ]]
+[[ "$3" == --scenario && "$4" == idle ]]
+[[ "$5" == --sample-daemon ]]
+[[ "$6" == --darwin-resources ]]
+[[ "$7" == --settle-ms && "$8" == 8000 ]]
+[[ "$9" == --window-ms && "${10}" == 300000 ]]
+[[ "${11}" == --ceiling && "${12}" == 0.12 ]]
+[[ "${13}" = --json ]]
+[[ "${14}" == --worktrees && "${15}" == 8 ]]
+[[ "${16}" == --rss-ceiling && "${17}" == 131072 ]]
 cpu="${CPU_RESULT:-0.04}"
-result="{\"worktrees\":8,\"window_ms\":300000,\"cores_total\":$cpu,\"rss_host_kb\":123456,\"rss_daemon_kb\":12345,\"darwin_resources\":{\"host\":{\"threads\":{\"peak\":42},\"fds\":{\"peak\":120}},\"daemon\":{\"threads\":{\"peak\":20},\"fds\":{\"peak\":80}},\"ceilings\":{\"thread_peak\":64,\"fd_growth\":8,\"fd_peak\":256}}}"
+host_values="$(perf_darwin_resource_peaks "$(dirname "$0")/lib/fixtures/host.txt")"
+read -r ht0 hf0 ht1 hf1 htp hfp <<<"$host_values"
+daemon_values="$(perf_darwin_resource_peaks "$(dirname "$0")/lib/fixtures/daemon.txt")"
+read -r dt0 df0 dt1 df1 dtp dfp <<<"$daemon_values"
+host_json="$(perf_darwin_resource_owner_json "$ht0" "$hf0" "$ht1" "$hf1" "$htp" "$hfp")"
+daemon_json="$(perf_darwin_resource_owner_json "$dt0" "$df0" "$dt1" "$df1" "$dtp" "$dfp")"
+resources="$(perf_darwin_resources_json "$host_json" "$daemon_json" 64 8 256)"
+result="{\"worktrees\":8,\"window_ms\":300000,\"cores_total\":$cpu,\"rss_host_kb\":123456,\"rss_daemon_kb\":12345,\"darwin_resources\":$resources}"
 perf_emit_result "$result"
 status=0
-perf_check_idle_cpu "$cpu" 0.12 || status=$?
+perf_idle_result_status idle release "$cpu" 0.12 '' || status=$?
 exit "$status"
 STUB
   json="$(just --justfile "$root/justfile" --working-directory "$tmp" _perf-guard 2>"$tmp/guard.log")"
   [ -z "$json" ]
   grep -q 'profile=release' "$tmp/guard.log"
+  grep -Fq 'perf_idle_result_status "$SCENARIO" "$BUILD" "$CORES_TOTAL" "$CEILING" "$SAMPLE_ERROR"' "$HERE/cpu-sample.sh"
   # Exercise the recipe body with the stub and skip the release build.
   json="$(just --justfile "$root/justfile" --working-directory "$tmp" --no-deps bench-idle-5m 8 131072)"
-  printf '%s\n' "$json" | python3 -c 'import json,sys; lines=sys.stdin.read().splitlines(); assert len(lines)==1; d=json.loads(lines[0]); r=d["darwin_resources"]; assert (d["worktrees"],d["window_ms"],d["cores_total"],d["rss_host_kb"],d["rss_daemon_kb"]) == (8,300000,0.04,123456,12345); assert (r["host"]["threads"]["peak"],r["host"]["fds"]["peak"],r["daemon"]["threads"]["peak"],r["daemon"]["fds"]["peak"],r["ceilings"]["thread_peak"],r["ceilings"]["fd_peak"]) == (42,120,20,80,64,256)'
+  printf '%s\n' "$json" | python3 -c 'import json,sys; lines=sys.stdin.read().splitlines(); assert len(lines)==1; d=json.loads(lines[0]); r=d["darwin_resources"]; assert (d["worktrees"],d["window_ms"],d["cores_total"],d["rss_host_kb"],d["rss_daemon_kb"]) == (8,300000,0.04,123456,12345); assert r["host"]["threads"] == {"start":3,"end":5,"peak":5}; assert r["host"]["fds"] == {"start":118,"end":119,"peak":120}; assert r["daemon"]["threads"] == {"start":3,"end":5,"peak":5}; assert r["daemon"]["fds"] == {"start":118,"end":119,"peak":120}; assert r["ceilings"] == {"thread_peak":64,"fd_growth":8,"fd_peak":256}'
   status=0
   json="$(CPU_RESULT=0.2 just --justfile "$root/justfile" --working-directory "$tmp" \
     --no-deps bench-idle-5m 8 131072 2>"$tmp/ceiling.log")" || status=$?
@@ -229,8 +295,11 @@ idle_fixture_checks_a_live_pane_after_sidebar_adoption
 darwin_top_accepts_pid_suffixes
 darwin_top_rejects_target_missing_from_first_sample
 darwin_resource_parsers_read_captured_healthy_samples
+darwin_resource_json_uses_captured_window_boundaries
+idle_result_status_preserves_missingness_and_cpu_gate
 darwin_resource_parsers_reject_disappearance_and_malformed_data
 darwin_resource_peak_overrun_exits_2
+darwin_delayed_reader_rejects_post_deadline_sample
 linux_cpu_counter_rejects_missing_endpoint
 rss_window_does_not_take_delayed_samples_past_deadline
 darwin_missing_end_sample_reaps_isolated_daemon

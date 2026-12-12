@@ -1,4 +1,6 @@
-COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME
-thegn   1234 example  cwd    DIR    1,4      512    2 /tmp
-thegn   1234 example  txt    REG    1,4   123456    3 /tmp/thegn
-thegn   1234 example    0u   CHR    1,4      0t0  401 /dev/ttys001
+p1234
+cthegn
+u501
+fcwd
+ftxt
+f0u
