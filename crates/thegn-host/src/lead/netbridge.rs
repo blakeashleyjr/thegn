@@ -763,7 +763,7 @@ mod tests {
     }
 
     /// Read a proxy response header byte by byte.
-    fn read_response_header(client: &mut UnixStream) -> Vec<u8> {
+    fn read_response_header(client: &mut impl Read) -> Vec<u8> {
         let mut response = Vec::new();
         let mut byte = [0];
         while !response.ends_with(b"\r\n\r\n") {
@@ -787,6 +787,9 @@ mod tests {
         let (mut client, mut server_side) = UnixStream::pair().unwrap();
         let proxy = thread::spawn(move || serve_proxy_with(&mut server_side, allowed));
         write!(client, "CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         assert!(read_response_header(&mut client).starts_with(b"HTTP/1.1 200"));
         client.write_all(b"ping").unwrap();
         client
@@ -821,6 +824,9 @@ mod tests {
         let (mut client, mut server_side) = UnixStream::pair().unwrap();
         let proxy = thread::spawn(move || serve_proxy_with(&mut server_side, allowed));
         write!(client, "CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         assert!(read_response_header(&mut client).starts_with(b"HTTP/1.1 200"));
         client.write_all(b"upload").unwrap();
         client.shutdown(std::net::Shutdown::Write).unwrap();
@@ -899,6 +905,44 @@ mod tests {
             String::from_utf8_lossy(&response)
         );
         proxy.join().unwrap();
+    }
+
+    fn tcp_proxy_client() -> (TcpStream, thread::JoinHandle<std::io::Result<()>>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let (unix, _peer) = UnixStream::pair().unwrap();
+        let proxy = thread::spawn(move || serve_tcp_proxy(server, unix));
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        (client, proxy)
+    }
+
+    #[test]
+    fn truncated_sandbox_tcp_proxy_header_returns_400() {
+        let (mut client, proxy) = tcp_proxy_client();
+        client.write_all(b"CONNECT 127.0.0.1:").unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        assert!(
+            response.starts_with(b"HTTP/1.1 400"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        proxy.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn oversized_sandbox_tcp_proxy_header_returns_431() {
+        let (mut client, proxy) = tcp_proxy_client();
+        client.write_all(&vec![b'A'; HEADER_LIMIT + 1]).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 431"));
+        proxy.join().unwrap().unwrap();
     }
 
     #[test]

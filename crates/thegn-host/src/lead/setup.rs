@@ -53,7 +53,7 @@ impl AgentOption {
     /// Only claude is supported as the Lead's agent today (login, harness home
     /// and the sandbox bind are claude-specific).
     pub(crate) fn supported(&self) -> bool {
-        self.harness == "claude" && !self.name.contains([';', '|'])
+        self.harness == "claude"
     }
 }
 
@@ -96,28 +96,38 @@ pub(crate) struct Plan {
 
 impl Plan {
     /// The plan a fresh run starts from: what the config file already says.
-    /// A file agent holding the row-arg separator `;` could never round-trip
-    /// through a row (every row would read as unreadable), so the flow asks
-    /// for the agent again instead; such a name is not supported anyway.
     pub(crate) fn from_facts(f: &Facts) -> Self {
         Plan {
-            agent: f
-                .file_agent
-                .clone()
-                .filter(|agent| !agent.contains(';'))
-                .unwrap_or_default(),
+            agent: f.file_agent.clone().unwrap_or_default(),
             restarted: false,
         }
     }
 
     fn encode(&self) -> String {
-        format!("{}|{}", self.agent, u8::from(self.restarted))
+        let agent = self
+            .agent
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        format!("{agent}|{}", u8::from(self.restarted))
     }
 
     fn decode(s: &str) -> Option<Plan> {
-        let (agent, restarted) = s.rsplit_once('|')?;
+        let (agent, restarted) = s.split_once('|')?;
+        if agent.len() % 2 != 0 {
+            return None;
+        }
+        let bytes = agent
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| {
+                let pair = std::str::from_utf8(pair).ok()?;
+                u8::from_str_radix(pair, 16).ok()
+            })
+            .collect::<Option<Vec<_>>>()?;
         Some(Plan {
-            agent: agent.to_string(),
+            agent: String::from_utf8(bytes).ok()?,
             restarted: restarted == "1",
         })
     }
@@ -904,35 +914,60 @@ mod tests {
     #[test]
     fn plan_round_trips_and_rejects_garbage() {
         let p = Plan {
-            agent: "my-claude".into(),
+            agent: "my;claude|custom".into(),
             restarted: true,
         };
         assert_eq!(Plan::decode(&p.encode()), Some(p));
         assert_eq!(Plan::decode("nopipes"), None);
+        assert_eq!(Plan::decode("é|0"), None);
     }
 
     #[test]
-    fn a_file_agent_with_the_arg_separator_still_yields_readable_rows() {
+    fn configured_claude_agent_with_row_delimiters_resumes_setup_and_can_reset() {
+        let name = "my;claude";
+        let option = AgentOption {
+            name: name.into(),
+            harness: "claude".into(),
+            on_path: false,
+        };
         let mut f = ready();
-        f.file_agent = Some("my;claude".into());
+        f.agents = vec![option];
+        f.file_agent = Some(name.into());
+        f.listener_up = false;
         let mut host = Fake {
             facts: f,
             ..Fake::default()
         };
         let menu = begin(&host);
-        for arg in args(&menu).into_iter().flatten() {
-            let applied = apply(&mut host, &arg);
-            assert!(
-                !applied
-                    .status
-                    .as_deref()
-                    .is_some_and(|s| s.contains("unreadable")),
-                "{arg:?} must decode"
-            );
-        }
-        // The flow asks for a supported agent instead of looping forever.
-        let pick = first_arg(&begin(&host));
-        assert!(pick.starts_with("pick;"), "{pick}");
+        assert_eq!(menu.title, "Restart the daemon?");
+        let plan = Plan {
+            agent: name.into(),
+            restarted: false,
+        };
+        let restart_ask = apply(&mut host, &first_arg(&menu));
+        assert_eq!(restart_ask.job, Some(Job::Sessions(plan.clone())));
+        let confirm = async_menu(
+            &host,
+            Async::Sessions {
+                plan: plan.clone(),
+                live: Some(0),
+            },
+        );
+        let confirmed = apply(&mut host, &first_arg(&confirm));
+        assert_eq!(confirmed.job, Some(Job::Restart(plan)));
+
+        host.facts.listener_up = true;
+        host.facts.logged_in = true;
+        let ready_menu = begin(&host);
+        assert_eq!(ready_menu.title, "The Lead is ready");
+        let reset = args(&ready_menu)
+            .into_iter()
+            .flatten()
+            .find(|arg| arg.starts_with("reset;"))
+            .expect("reset row");
+        let reset = apply(&mut host, &reset);
+        assert_eq!(host.resets, 1);
+        assert_eq!(reset.status.as_deref(), Some("Lead config reset"));
     }
 
     #[test]
@@ -1114,7 +1149,7 @@ mod tests {
             harness: "claude".into(),
             on_path: true,
         };
-        assert!(!odd.supported());
+        assert!(odd.supported());
         let f = Facts {
             agents: vec![claude(), codex],
             ..Facts::default()
