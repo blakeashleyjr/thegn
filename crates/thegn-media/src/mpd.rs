@@ -409,13 +409,12 @@ impl MpdConn {
             let consumed = nl.map_or(take, |i| i + 1);
             self.io.consume(consumed);
             if nl.is_some() {
+                // Decode lossily: one badly-encoded tag must not fail the whole
+                // command. The greeting keeps strict decoding in `read_bounded_line`.
                 let parsed = if self.line_too_long {
                     None
                 } else {
-                    Some(
-                        String::from_utf8(std::mem::take(&mut self.line_buffer))
-                            .map_err(|_| "line is not valid UTF-8".to_string())?,
-                    )
+                    Some(String::from_utf8_lossy(&self.line_buffer).into_owned())
                 };
                 let line_bytes = self.line_wire_bytes + 1;
                 self.line_buffer.clear();
@@ -1145,6 +1144,22 @@ mod tests {
         let rows = c.command("currentsong").await.unwrap();
         assert_eq!(mpd_parse::field(&rows, "Title"), Some("visible"));
         assert_eq!(rows.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn non_utf8_reply_line_is_decoded_lossily_and_command_succeeds() {
+        let reply = b"Title: caf\xff\nArtist: visible\nOK\n".to_vec();
+        let ep = fake_server(b"OK MPD 0.23.0\n".to_vec(), reply).await;
+        let mut c = MpdConn::dial(&ep).await.unwrap();
+        let rows = c.command("currentsong").await.unwrap();
+        assert_eq!(mpd_parse::field(&rows, "Title"), Some("caf\u{fffd}"));
+        assert_eq!(mpd_parse::field(&rows, "Artist"), Some("visible"));
+    }
+
+    #[tokio::test]
+    async fn non_utf8_greeting_is_still_rejected() {
+        let ep = fake_server(b"OK MPD 0.23\xff\n".to_vec(), Vec::new()).await;
+        assert!(MpdConn::dial(&ep).await.is_err());
     }
 
     #[tokio::test]
