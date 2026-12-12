@@ -54,6 +54,14 @@ saying so.
 - **WHEN** the same pin launches on a unix host
 - **THEN** the argv is `[$SHELL, -lc, exec <command>]` exactly as before
 
+#### Scenario: A compound pin command on unix is not exec'd
+
+- **WHEN** a pin's bare `command` is not a single simple command (it contains
+  a list or pipeline operator such as `&&`, `;` or `|`, a grouping, a leading
+  `VAR=value` assignment, or starts with a shell builtin such as `cd`)
+- **THEN** the argv is `[$SHELL, -lc, <command>]` without the `exec` prefix, so
+  every part of the command runs
+
 ### Requirement: Unix-substrate features stub with explicit errors on Windows
 
 Features whose substrate is inherently unix — the merge-queue headless agent

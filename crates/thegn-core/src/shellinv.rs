@@ -75,13 +75,6 @@ pub fn direct_argv(command: &str) -> Option<Vec<String>> {
     if first.contains('=') {
         return None;
     }
-    const SHELL_WORDS: &[&str] = &[
-        "exit", "cd", ".", "source", "export", "unset", "set", "eval", "exec", "command",
-        "builtin", "alias", "unalias", "trap", "return", "shift", "read", "wait", "ulimit",
-        "umask", "type", "hash", "local", "readonly", "declare", "typeset", "times", "break",
-        "continue", "if", "then", "else", "elif", "fi", "case", "esac", "for", "while", "until",
-        "do", "done", "function", "select", "time", "coproc", "in", "[[", "]]",
-    ];
     if SHELL_WORDS.contains(&first.as_str()) {
         return None;
     }
@@ -117,13 +110,52 @@ pub fn direct_argv(command: &str) -> Option<Vec<String>> {
     Some(argv)
 }
 
+/// Builtins and reserved words that cannot follow `exec` (or that a direct
+/// spawn could not find on `PATH`).
+const SHELL_WORDS: &[&str] = &[
+    "exit", "cd", ".", "source", "export", "unset", "set", "eval", "exec", "command", "builtin",
+    "alias", "unalias", "trap", "return", "shift", "read", "wait", "ulimit", "umask", "type",
+    "hash", "local", "readonly", "declare", "typeset", "times", "break", "continue", "if", "then",
+    "else", "elif", "fi", "case", "esac", "for", "while", "until", "do", "done", "function",
+    "select", "time", "coproc", "in", "[[", "]]",
+];
+
+/// Whether prefixing `cmd` with `exec` keeps its meaning. `exec` applies to a
+/// single simple command only: in `make && ./app` it replaces the shell with
+/// `make` so `./app` never runs, `exec FOO=1 prog` tries to run a program named
+/// `FOO=1`, and `exec cd dir` fails outright. Conservative: any list/pipeline
+/// operator or grouping character (even quoted), a leading assignment, or a
+/// leading builtin/reserved word drops the `exec`, which only costs the extra
+/// wrapper process.
+fn exec_preserves_meaning(cmd: &str) -> bool {
+    if cmd.contains([';', '&', '|', '\n', '\r', '(', ')']) {
+        return false;
+    }
+    let Some(first) = cmd.split_ascii_whitespace().next() else {
+        return true;
+    };
+    let assignment = first.split_once('=').is_some_and(|(name, _)| {
+        name.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    });
+    !(assignment || matches!(first, "{" | "}" | "!") || SHELL_WORDS.contains(&first))
+}
+
 /// Argv that runs `cmd` through a *login* `shell`, `exec`-replacing the shell
 /// with the program where the platform supports it (so signals reach the
-/// program, not the wrapper). On PowerShell/cmd there is no login mode and no
-/// `exec`; the plain [`run_argv`] shape is the closest equivalent.
+/// program, not the wrapper). `exec` is only added when `cmd` is a single
+/// simple command; a compound command (`a && b`, `a; b`, `a | b`), a leading
+/// `VAR=value` assignment, or a leading builtin runs as plain `-lc <cmd>`. On
+/// PowerShell/cmd there is no login mode and no `exec`; the plain [`run_argv`]
+/// shape is the closest equivalent.
 pub fn exec_argv(shell: &str, cmd: &str) -> Vec<String> {
     match flavor_of(shell) {
-        ShellFlavor::Posix => vec![shell.into(), "-lc".into(), format!("exec {cmd}")],
+        ShellFlavor::Posix if exec_preserves_meaning(cmd) => {
+            vec![shell.into(), "-lc".into(), format!("exec {cmd}")]
+        }
+        ShellFlavor::Posix => vec![shell.into(), "-lc".into(), cmd.into()],
         ShellFlavor::Pwsh | ShellFlavor::Cmd => run_argv(shell, cmd),
     }
 }
@@ -172,6 +204,70 @@ mod tests {
             ["pwsh.exe", "-NoProfile", "-Command", "yazi"]
         );
         assert_eq!(exec_argv("cmd.exe", "yazi"), ["cmd.exe", "/C", "yazi"]);
+    }
+
+    #[test]
+    fn exec_argv_keeps_exec_for_simple_commands_with_expansions() {
+        for cmd in [
+            "${EDITOR:-vi} .",
+            "nvim \"my file\"",
+            "yazi $HOME",
+            "prog > log",
+        ] {
+            assert_eq!(
+                exec_argv("/bin/sh", cmd),
+                ["/bin/sh".to_string(), "-lc".into(), format!("exec {cmd}")],
+                "command {cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exec_argv_does_not_exec_compound_or_assignment_commands() {
+        // `exec make && ./app` replaces the shell with `make`, so `./app`
+        // never runs; `exec FOO=1 prog` looks for a program named `FOO=1`;
+        // `exec cd dir` fails. These must run as a plain `-lc` script.
+        for cmd in [
+            "make && ./app",
+            "npm run build; npm start",
+            "tail -f log | grep err",
+            "server &",
+            "RUST_LOG=debug cargo run",
+            "cd sub && npm start",
+            "cd sub",
+            "(cd sub; make)",
+            "{ make; }",
+            "if true; then yazi; fi",
+            "make\n./app",
+        ] {
+            assert_eq!(
+                exec_argv("/bin/sh", cmd),
+                ["/bin/sh", "-lc", cmd],
+                "command {cmd:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_argv_runs_every_part_of_a_compound_command() {
+        let out = std::process::Command::new("/bin/sh")
+            .args(&exec_argv("/bin/sh", "true && echo second")[1..])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).lines().last(),
+            Some("second")
+        );
+        let out = std::process::Command::new("/bin/sh")
+            .args(&exec_argv("/bin/sh", "TG_PROBE=ok printenv TG_PROBE")[1..])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).lines().last(),
+            Some("ok")
+        );
     }
 
     #[test]
