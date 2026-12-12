@@ -110,6 +110,47 @@ pub fn classify_exec(exit_code: Option<i32>, timed_out: bool, stderr: &str) -> E
     }
 }
 
+/// Longest stderr tail (in chars) carried into a failure message.
+const MAX_TAIL_CHARS: usize = 240;
+
+/// The last non-blank stderr line, made safe for a one-line status message.
+///
+/// Lines split on `\r` as well as `\n`: progress meters (rsync, scp) redraw
+/// with bare carriage returns, so a `\n`-only split hands back every redraw
+/// glued together. ANSI CSI sequences and other control characters are
+/// dropped and the result is bounded, because the bytes come from a remote
+/// host and end up in chrome text.
+fn stderr_tail(stderr: &str) -> String {
+    let line = stderr
+        .split(['\n', '\r'])
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    let mut clean = String::with_capacity(line.len().min(MAX_TAIL_CHARS * 4));
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            // CSI sequence (colour, cursor): drop it through its final byte.
+            chars.next();
+            for f in chars.by_ref() {
+                if ('@'..='~').contains(&f) {
+                    break;
+                }
+            }
+        } else if !c.is_control() {
+            clean.push(c);
+        }
+    }
+    let clean = clean.trim();
+    if clean.chars().count() > MAX_TAIL_CHARS {
+        let mut cut: String = clean.chars().take(MAX_TAIL_CHARS - 1).collect();
+        cut.push('\u{2026}');
+        cut
+    } else {
+        clean.to_string()
+    }
+}
+
 /// One-line human error for a failed exec, naming the real cause. Replaces the
 /// information `err_tail` threw away: exit code, timeout, and transport
 /// classification. `label` is the step ("connect", "probe", "offset query").
@@ -119,12 +160,8 @@ pub fn describe_exec_failure(
     timed_out: bool,
     stderr: &str,
 ) -> String {
-    let tail = stderr
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .map(str::trim)
-        .unwrap_or("");
+    let tail = stderr_tail(stderr);
+    let tail = tail.as_str();
     if timed_out {
         return if tail.is_empty() {
             format!("{label}: ssh timed out — slow or lossy link?")
@@ -303,6 +340,28 @@ mod tests {
         assert_eq!(from.class, ErrorClass::Permanent);
         let from: ClassifiedErr = "static".into();
         assert_eq!(from.class, ErrorClass::Permanent);
+    }
+
+    #[test]
+    fn describe_stays_one_bounded_line_for_hostile_stderr() {
+        // Regression: the tail split on `\n` only and was passed through
+        // verbatim, so an rsync progress meter (`\r` redraws), an ANSI escape
+        // or a megabyte-long remote line all landed in the status message.
+        let s = describe_exec_failure(
+            "rsync",
+            Some(12),
+            false,
+            "  10%  1MB\r  50%  5MB\rrsync error: \x1b[31mprotocol\x1b[0m stream\r",
+        );
+        assert_eq!(
+            s,
+            "rsync: remote command failed (exit 12) — rsync error: protocol stream"
+        );
+        assert!(!s.chars().any(char::is_control), "{s:?}");
+        let long = "x".repeat(100_000);
+        let s = describe_exec_failure("probe", Some(1), false, &long);
+        assert!(s.chars().count() < MAX_TAIL_CHARS + 64, "{}", s.len());
+        assert!(s.ends_with('\u{2026}'), "{s}");
     }
 
     #[test]
