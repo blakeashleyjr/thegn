@@ -283,8 +283,12 @@ fn apply_git_status_policy(dir: &Path, enabled: bool) {
 /// absent) when it isn't already present. Idempotent: a present block is left
 /// untouched so user edits around it survive.
 fn ensure_managed_block(path: &Path, begin: &str, block: &str) {
-    let body = std::fs::read_to_string(path).unwrap_or_default();
-    if body.contains(begin) {
+    let body = match std::fs::read_to_string(path) {
+        Ok(body) => body,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return,
+    };
+    if find_marker_line(&body, begin).is_some() {
         return;
     }
     let next = if body.trim().is_empty() {
@@ -302,18 +306,34 @@ fn remove_managed_block(path: &Path, begin: &str, end: &str) {
     let Ok(body) = std::fs::read_to_string(path) else {
         return;
     };
-    let Some(start) = body.find(begin) else {
+    let Some((start, _)) = find_marker_line(&body, begin) else {
         return;
     };
     // The end marker must follow the begin marker; an earlier stray copy would
     // otherwise splice out the wrong range.
-    let Some(end_rel) = body[start..].find(end) else {
+    let Some((_, end)) = find_marker_line(&body[start..], end).map(|(line_start, line_end)| {
+        (line_start + start, line_end + start)
+    }) else {
         return;
     };
-    let next = splice_out(&body, start, start + end_rel + end.len());
+    let next = splice_out(&body, start, end);
     // best-effort (see `prepare`): the managed block simply stays until the
     // next prepare retries the removal.
     let _ = std::fs::write(path, next);
+}
+
+/// Find a marker at the start of a comment line and return the full line's
+/// byte range, including its line ending when present.
+fn find_marker_line(body: &str, marker: &str) -> Option<(usize, usize)> {
+    let mut offset = 0;
+    for line in body.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\r', '\n']);
+        if content.starts_with(marker) {
+            return Some((offset, offset + line.len()));
+        }
+        offset += line.len();
+    }
+    None
 }
 
 /// Write `name` into `dir` only if it does not already exist.
@@ -337,7 +357,9 @@ fn apply_image_preview_policy(dir: &Path, enabled: bool) {
     };
     let next = if enabled {
         remove_managed_image_policy(&body)
-    } else if body.contains(IMAGE_POLICY_BEGIN) || body.lines().any(|l| l.trim() == "[plugin]") {
+    } else if find_marker_line(&body, IMAGE_POLICY_BEGIN).is_some()
+        || body.lines().any(|l| l.trim() == "[plugin]")
+    {
         body.clone()
     } else {
         format!("{}\n\n{}\n", body.trim_end(), IMAGE_POLICY_BLOCK)
@@ -350,13 +372,14 @@ fn apply_image_preview_policy(dir: &Path, enabled: bool) {
 }
 
 fn remove_managed_image_policy(body: &str) -> String {
-    let Some(start) = body.find(IMAGE_POLICY_BEGIN) else {
+    let Some((start, _)) = find_marker_line(body, IMAGE_POLICY_BEGIN) else {
         return body.to_string();
     };
-    let Some(end_rel) = body[start..].find(IMAGE_POLICY_END) else {
+    let Some((_, end)) = find_marker_line(&body[start..], IMAGE_POLICY_END).map(
+        |(line_start, line_end)| (line_start + start, line_end + start),
+    ) else {
         return body.to_string();
     };
-    let end = start + end_rel + IMAGE_POLICY_END.len();
     let next = splice_out(body, start, end);
     if next.is_empty() {
         "\n".to_string()
@@ -824,6 +847,57 @@ mod tests {
             body.lines().any(|l| l == "require(\"mine\"):setup()"),
             "user statement kept on its own line: {body:?}"
         );
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_status_opt_out_removes_annotated_closing_marker_line() {
+        let dir = tmpdir();
+        let mut cfg = cfg_with("", dir.to_str().unwrap());
+        let init = dir.join("init.lua");
+        std::fs::write(
+            &init,
+            format!(
+                concat!(
+                    "-- user's plugins\n{GIT_INIT_BEGIN}\n",
+                    "require(\"git\"):setup {{ order = 1500 }}\n",
+                    "{GIT_INIT_END} (generated)\nrequire(\"mine\"):setup()\n",
+                )
+            ),
+        )
+        .unwrap();
+
+        cfg.drawer.git_status = false;
+        Yazi::from_cfg(&cfg).prepare().unwrap();
+
+        let body = std::fs::read_to_string(&init).unwrap();
+        assert!(
+            body.lines().any(|line| line == "-- user's plugins"),
+            "{body:?}"
+        );
+        assert!(
+            body.lines()
+                .any(|line| line == "require(\"mine\"):setup()"),
+            "{body:?}"
+        );
+        assert!(!body.contains("(generated)"), "{body:?}");
+        assert!(!body.contains("require(\"git\"):setup"), "{body:?}");
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_preserves_non_utf8_init_lua_when_adding_git_status() {
+        let dir = tmpdir();
+        let cfg = cfg_with("", dir.to_str().unwrap());
+        let init = dir.join("init.lua");
+        let original: &[u8] = b"-- user's plugin config with invalid byte: \xff\n";
+        std::fs::write(&init, original).unwrap();
+
+        Yazi::from_cfg(&cfg).prepare().unwrap();
+
+        assert_eq!(std::fs::read(&init).unwrap().as_slice(), original);
         // best-effort: test cleanup: scratch removal must never fail the test
         let _ = std::fs::remove_dir_all(&dir);
     }
