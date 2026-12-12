@@ -50,14 +50,35 @@ pub enum ShareParams {
     Iroh(IrohShareConfig),
 }
 
-/// Sanitize a worktree path/name into a DNS/filesystem-safe label.
+/// Longest DNS label (RFC 1035), the bound the share planners enforce.
+const MAX_LABEL_BYTES: usize = 63;
+
+/// Label used when a worktree name has no ASCII alphanumerics to keep.
+const FALLBACK_LABEL: &str = "worktree";
+
+/// Sanitize a worktree path/name into a DNS/filesystem-safe label: lowercase
+/// ASCII alphanumerics and inner `-`, at most 63 bytes, never empty. A
+/// trailing path separator is ignored.
 pub fn label_for(worktree: &str) -> String {
-    let base = crate::util::basename(worktree);
+    let base = crate::util::basename(worktree.trim_end_matches(['/', '\\']));
     let s: String = base
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
         .collect();
-    s.trim_matches('-').to_ascii_lowercase()
+    let s = s.trim_matches('-');
+    // Every char is ASCII here, so byte slicing is on a char boundary.
+    let s = s[..s.len().min(MAX_LABEL_BYTES)].trim_end_matches('-');
+    if s.is_empty() {
+        FALLBACK_LABEL.to_string()
+    } else {
+        s.to_string()
+    }
 }
 
 /// Resolve a `[share]` config block into a [`ShareSpec`] for `local_port` on the
@@ -649,6 +670,36 @@ mod tests {
     fn label_for_sanitizes_worktree_path() {
         assert_eq!(label_for("/home/u/code/app/Feat_1"), "feat-1");
         assert_eq!(label_for("plain"), "plain");
+    }
+
+    #[test]
+    fn label_for_is_always_a_valid_dns_label() {
+        fn is_dns_label(label: &str) -> bool {
+            let bytes = label.as_bytes();
+            !bytes.is_empty()
+                && bytes.len() <= 63
+                && bytes[0].is_ascii_alphanumeric()
+                && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+                && bytes
+                    .iter()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        }
+        let long = format!("/wt/{}", "feature-".repeat(12));
+        for worktree in [
+            "/wt/app/feat/",
+            "/wt/日本語",
+            "/wt/___",
+            "/",
+            "",
+            long.as_str(),
+            "/wt/ab_cd",
+        ] {
+            let label = label_for(worktree);
+            assert!(is_dns_label(&label), "{worktree:?} -> {label:?}");
+        }
+        assert_eq!(label_for("/wt/app/feat/"), "feat");
+        assert_eq!(label_for("/wt/日本語"), "worktree");
+        assert!(label_for(&long).starts_with("feature-feature"));
     }
 
     #[test]
