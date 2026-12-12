@@ -30,3 +30,25 @@ ignore records whose tag is not known to the caller.
   describes a Seatbelt denial
 - **THEN** the parser returns the bounded denial fields and associated tag
 - **AND** malformed, oversized, non-denial, and unknown-tag records are ignored
+
+### Requirement: Daemon-owned Seatbelt denial stream
+
+The pane daemon SHALL own at most one unified-log child for all registered
+Seatbelt pane tags. It SHALL start the child when the first tag is registered,
+stop and reap it after the last tag is removed or during daemon shutdown, and
+retain no more than 128 parsed violations. Child output SHALL be parsed against
+the currently registered tags, and log permission failures SHALL expose an
+unavailable state. Child output, child exit, tag changes, and shutdown SHALL be
+handled as events without polling or continuous retry.
+
+#### Scenario: Several Seatbelt panes share one log child
+
+- **WHEN** multiple trusted pane tags are registered
+- **THEN** the daemon owns one log child until every tag is removed
+- **AND** removing the final tag stops and reaps that child
+
+#### Scenario: Unified-log permission is unavailable
+
+- **WHEN** starting the log child fails because access is denied
+- **THEN** the supervisor reports that the denial feed is unavailable
+- **AND** pane registration remains successful

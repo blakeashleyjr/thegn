@@ -30,6 +30,7 @@ pub(crate) mod pty_diagnostics;
 pub(crate) mod record;
 pub(crate) mod service;
 pub(crate) mod session;
+pub(crate) mod seatbelt_log;
 pub(crate) mod stage_executor;
 pub(crate) mod stage_land;
 pub(crate) mod stage_launch;
@@ -1811,6 +1812,7 @@ async fn run(
     let (events, _) = broadcast::channel::<Arc<EventFrame>>(1024);
     let (idle_tx, idle_rx) = mpsc::unbounded_channel::<IdleTransition>();
     let shutdown = tokio_util::sync::CancellationToken::new();
+    let seatbelt_log = seatbelt_log::SeatbeltLogSupervisor::start();
     let svc = Arc::new(DaemonService {
         daemon_id: daemon_id.clone(),
         sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -1833,6 +1835,7 @@ async fn run(
         grace_ms: thegn_core::time_policy::duration_millis(cfg.daemon.lease_grace_secs),
         idle_tx,
         shutdown: shutdown.clone(),
+        seatbelt_log,
         config: std::sync::Arc::new(cfg.clone()),
         profile_root: thegn_core::profile::active().root,
         endpoint: ep.display(),

@@ -943,6 +943,7 @@ mod tests {
             grace_ms: 0,
             idle_tx,
             shutdown: tokio_util::sync::CancellationToken::new(),
+            seatbelt_log: crate::daemon::seatbelt_log::SeatbeltLogSupervisor::inactive(),
             config: Arc::new(config),
             profile_root: profile.path().to_path_buf(),
             endpoint: "/tmp/test.sock".into(),

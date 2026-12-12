@@ -311,6 +311,8 @@ pub(crate) struct DaemonService {
     pub idle_tx: mpsc::UnboundedSender<IdleTransition>,
     /// Signals the daemon run loop to exit gracefully.
     pub shutdown: tokio_util::sync::CancellationToken,
+    /// Owns the daemon's one shared Seatbelt denial stream.
+    pub seatbelt_log: super::seatbelt_log::SeatbeltLogSupervisor,
     /// The daemon's config. The merge verbs resolve `[merge_queue]` PER REPO
     /// from it (a daemon serves many repos, so a single `MergeQueueConfig`
     /// snapshot was already the wrong shape — it could not honor a
@@ -659,6 +661,7 @@ impl DaemonService {
         let _shutdown = self.shutdown_serial.lock().await;
         self.accepting
             .store(false, std::sync::atomic::Ordering::Release);
+        self.seatbelt_log.shutdown().await;
         // Registration holds this lock across session publication and task
         // insertion, so the shutdown snapshot cannot miss an in-flight actor.
         let mut registered_tasks = self.actor_tasks.lock().await;
@@ -8238,6 +8241,7 @@ mod tests {
             grace_ms,
             idle_tx,
             shutdown: tokio_util::sync::CancellationToken::new(),
+            seatbelt_log: crate::daemon::seatbelt_log::SeatbeltLogSupervisor::inactive(),
             config: Arc::new(config),
             profile_root: std::env::temp_dir().join(format!(
                 "tg-daemon-service-{}-{}",
