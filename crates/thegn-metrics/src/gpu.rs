@@ -83,6 +83,7 @@ pub(crate) fn parse_ioaccel(out: &str) -> Option<GpuReading> {
 /// the hottest temperature, and memory and power summed across devices.
 pub(crate) fn parse_nvidia(out: &str) -> Option<GpuReading> {
     let mut reading = GpuReading::default();
+    let mut power_finite = true;
     for line in out.lines() {
         let f: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
         let u8f = |i: usize| f.get(i).and_then(|v| v.parse::<u8>().ok());
@@ -95,11 +96,10 @@ pub(crate) fn parse_nvidia(out: &str) -> Option<GpuReading> {
         // Utilization is the one field every backend must supply; a row without
         // it is not a GPU sample (driver banner, error text) and must not
         // overwrite the last good reading.
-        let Some(util) = u8f(0) else {
-            continue;
-        };
-        let util = util.min(100);
-        reading.util_pct = Some(reading.util_pct.map_or(util, |prior| prior.max(util)));
+        if let Some(util) = u8f(0) {
+            let util = util.min(100);
+            reading.util_pct = Some(reading.util_pct.map_or(util, |prior| prior.max(util)));
+        }
         if let (Some(used), Some(total)) = (u64f(1), u64f(2))
             && total > 0
         {
@@ -109,8 +109,14 @@ pub(crate) fn parse_nvidia(out: &str) -> Option<GpuReading> {
         if let Some(temp) = f32f(3) {
             reading.temp_c = Some(reading.temp_c.map_or(temp, |prior| prior.max(temp)));
         }
-        if let Some(power) = f32f(4) {
-            reading.power_w = Some(reading.power_w.unwrap_or(0.0) + power);
+        if power_finite && let Some(power) = f32f(4) {
+            let sum = reading.power_w.unwrap_or(0.0) + power;
+            if sum.is_finite() {
+                reading.power_w = Some(sum);
+            } else {
+                reading.power_w = None;
+                power_finite = false;
+            }
         }
     }
     reading.util_pct.map(|_| reading)
@@ -231,10 +237,18 @@ mod tests {
         assert_eq!(r.mem_mib, Some((7100, 32768)));
         assert_eq!(r.temp_c, Some(81.0));
         assert_eq!(r.power_w, Some(320.5));
-        // A row without utilization is skipped rather than ending the parse.
-        let r = parse_nvidia("[N/A], 1, 2, 3, 4\n12, 512, 4096, 40, [N/A]\n").unwrap();
+        // Optional fields from a row with unavailable utilization still contribute.
+        let r = parse_nvidia("[N/A], 100, 8192, 70, 20\n12, 512, 4096, 40, [N/A]\n").unwrap();
         assert_eq!(r.util_pct, Some(12));
-        assert_eq!(r.mem_mib, Some((512, 4096)));
+        assert_eq!(r.mem_mib, Some((612, 12288)));
+        assert_eq!(r.temp_c, Some(70.0));
+        assert_eq!(r.power_w, Some(20.0));
+    }
+
+    #[test]
+    fn parse_nvidia_omits_power_when_finite_rows_overflow_the_sum() {
+        let r = parse_nvidia("50, 1, 2, 40, 3e38\n20, 1, 2, 50, 3e38").unwrap();
+        assert_eq!(r.util_pct, Some(50));
         assert_eq!(r.power_w, None);
     }
 

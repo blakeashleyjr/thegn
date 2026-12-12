@@ -208,7 +208,10 @@ shows I/O PSI on a 0–100% scale. `disk.devices` shows device rates and utiliza
 with each trend's peak labeled. `disk.filesystems` shows each mount point,
 filesystem type, used/total space, and a fill gauge; it does not show available
 space as a separate column; `+N` marks further mount points of the same
-superblock folded into that row. `disk.slice` shows thegn.slice I/O totals,
+superblock folded into that row. Capacity uses the shortest accessible mount
+point for that filesystem; if that mount cannot be read, the sampler tries the
+next alias and omits the row only when all aliases are unreadable. `disk.slice`
+shows thegn.slice I/O totals,
 interval rates, and their actual history peaks. Each placed panel requests only
 its own collectors; `disk.worktrees` uses the background `[disk]` scanner cache
 and requests no collector.
@@ -252,7 +255,10 @@ engine counters are AMDGPU-only. The GPU masthead chip expands into the tab. Whe
 several cards are available, it shows the busiest awake card.
 
 On NVIDIA, the masthead uses NVML in process when `libnvidia-ml.so.1` is
-installed; otherwise it reads through `nvidia-smi`.
+installed; otherwise it reads through `nvidia-smi`. The fallback combines rows
+for all GPUs: it shows the maximum utilization and temperature, and sums
+available memory and power. A row with unavailable utilization can still
+contribute its other readings.
 
 ## Power
 

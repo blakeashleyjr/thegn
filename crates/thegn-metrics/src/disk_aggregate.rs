@@ -82,15 +82,17 @@ pub(crate) trait VolumeProbe {
 
 #[cfg(any(target_os = "linux", test))]
 fn probe_mount_groups(
-    groups: Vec<(MountRow, u32)>,
+    groups: Vec<(Vec<MountRow>, u32)>,
     probe: &mut dyn VolumeProbe,
 ) -> Vec<(MountRow, u32, u64, u64)> {
     groups
         .into_iter()
-        .filter_map(|(row, extra)| {
-            probe
-                .statvfs(&row.mount)
-                .map(|(total, avail)| (row, extra, total, avail))
+        .filter_map(|(rows, extra)| {
+            rows.into_iter().find_map(|row| {
+                probe
+                    .statvfs(&row.mount)
+                    .map(|(total, avail)| (row, extra, total, avail))
+            })
         })
         .collect()
 }
@@ -365,15 +367,15 @@ mod tests {
         text.push_str("50 0 259:2 / / rw - ext4 /dev/nvme0n1p2 rw\n44 0 259:1 / /boot rw - vfat /dev/nvme0n1p1 rw\n45 0 8:1 / /mnt/data rw - ext4 /dev/sda1 rw\n46 0 0:99 / /proc rw - proc proc rw\n47 0 0:100 / /sys rw - sysfs sysfs rw\n48 0 0:101 / /run/user rw - tmpfs tmpfs rw\n49 0 0:102 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n");
         let groups = group_mounts(parse_mountinfo(&text));
         assert_eq!(groups.len(), 4);
-        assert_eq!(groups[0].0.major_minor, "0:35");
-        assert_eq!(groups[1].0.major_minor, "259:2");
-        assert_eq!(groups[2].0.major_minor, "259:1");
-        assert_eq!(groups[3].0.major_minor, "8:1");
+        assert_eq!(groups[0].0[0].major_minor, "0:35");
+        assert_eq!(groups[1].0[0].major_minor, "259:2");
+        assert_eq!(groups[2].0[0].major_minor, "259:1");
+        assert_eq!(groups[3].0[0].major_minor, "8:1");
         let btrfs = groups
             .iter()
-            .find(|(row, _)| row.major_minor == "0:35")
+            .find(|(rows, _)| rows[0].major_minor == "0:35")
             .unwrap();
-        assert_eq!(btrfs.0.mount, "/");
+        assert_eq!(btrfs.0[0].mount, "/");
         assert_eq!(btrfs.1, 42);
         let mut probe = CountingProbe(0);
         let measured = probe_mount_groups(groups, &mut probe);
@@ -392,6 +394,44 @@ mod tests {
         // than report the enclosing filesystem's size under its name.
         let missing = root.path().join("gone/mnt");
         assert_eq!(probe.statvfs(&missing.to_string_lossy()), None);
+    }
+
+    #[test]
+    fn mount_group_uses_next_accessible_alias_and_keeps_its_capacity() {
+        struct AliasProbe(Vec<String>);
+        impl VolumeProbe for AliasProbe {
+            fn statvfs(&mut self, mount: &str) -> Option<(u64, u64)> {
+                self.0.push(mount.to_string());
+                (mount == "/mnt/data").then_some((800, 200))
+            }
+            fn block_name(&mut self, _: &str) -> Option<String> {
+                None
+            }
+            fn rotational(&mut self, _: &str) -> Option<bool> {
+                None
+            }
+        }
+
+        let rows = vec![
+            MountRow {
+                major_minor: "8:1".into(),
+                mount: "/p/a".into(),
+                fstype: "ext4".into(),
+                source: "/dev/sda1".into(),
+            },
+            MountRow {
+                major_minor: "8:1".into(),
+                mount: "/mnt/data".into(),
+                fstype: "ext4".into(),
+                source: "/dev/sda1".into(),
+            },
+        ];
+        let mut probe = AliasProbe(Vec::new());
+        let measured = probe_mount_groups(group_mounts(rows), &mut probe);
+        assert_eq!(probe.0, vec!["/p/a".to_string(), "/mnt/data".to_string()]);
+        assert_eq!(measured.len(), 1);
+        assert_eq!(measured[0].0.mount, "/mnt/data");
+        assert_eq!((measured[0].2, measured[0].3), (800, 200));
     }
 
     #[test]
