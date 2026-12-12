@@ -65,13 +65,18 @@ pub enum Action {
 }
 
 /// `--set-limit` parser: a finite, non-negative USD amount. Only an explicit
-/// `0` clears the cap; a negative or NaN value must not silently clear it,
-/// and an infinite one must not pose as a cap.
+/// zero clears the cap; a nonzero amount that underflows to zero must not
+/// silently clear it, and an infinite one must not pose as a cap.
 fn budget_limit(value: &str) -> std::result::Result<f64, String> {
     let limit = value
         .parse::<f64>()
         .map_err(|_| format!("invalid USD amount {value:?}"))?;
-    if !limit.is_finite() || limit < 0.0 {
+    let significand = value.split(['e', 'E']).next().unwrap_or(value);
+    let explicitly_zero = significand
+        .bytes()
+        .filter(|byte| byte.is_ascii_digit())
+        .all(|byte| *byte == b'0');
+    if !limit.is_finite() || limit < 0.0 || (limit == 0.0 && !explicitly_zero) {
         return Err("the cap must be a finite USD amount >= 0 (0 clears it)".into());
     }
     Ok(limit)
@@ -404,13 +409,14 @@ mod tests {
 
     #[test]
     fn budget_set_limit_refuses_negative_and_non_finite_amounts() {
-        for bad in ["-5", "NaN", "inf", "-inf", "abc"] {
+        for bad in ["-5", "NaN", "inf", "-inf", "abc", "1e-400", "-1e-400"] {
             assert!(
                 parse(&[&format!("--set-limit={bad}")]).is_err(),
                 "{bad} must not parse"
             );
         }
         assert_eq!(set_limit(&["--set-limit", "0"]), Some(0.0));
+        assert_eq!(set_limit(&["--set-limit", "-0"]), Some(-0.0));
         assert_eq!(set_limit(&["--set-limit", "12.5"]), Some(12.5));
     }
 }
