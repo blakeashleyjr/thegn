@@ -1416,6 +1416,8 @@ fn cli_overrides_admit_float_and_numeric_looking_string_values() {
     let overrides = vec![
         "metrics.interval_secs=2.5".to_string(),
         "base_branch=2024".to_string(),
+        "default_folder=1.5".to_string(),
+        "limits.test_nice=-5".to_string(),
     ];
     let host_snapshot = hosts();
     let admitted = admit(AdmissionInputs {
@@ -1430,4 +1432,6 @@ fn cli_overrides_admit_float_and_numeric_looking_string_values() {
     .expect("typed overrides are admissible");
     assert_eq!(admitted.config().metrics.interval_secs, 2.5);
     assert_eq!(admitted.config().base_branch, "2024");
+    assert_eq!(admitted.config().default_folder.as_deref(), Some("1.5"));
+    assert_eq!(admitted.config().limits.test_nice, -5);
 }

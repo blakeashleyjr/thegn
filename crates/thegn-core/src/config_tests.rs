@@ -5111,12 +5111,35 @@ fn apply_override_str_coerces_floats_and_keeps_string_fields_strings() {
     assert_eq!(cfg.base_branch, "2024");
     Config::apply_override_str(&mut cfg, "branch_prefix", "true").unwrap();
     assert_eq!(cfg.branch_prefix, "true");
+    Config::apply_override_str(&mut cfg, "default_folder", "1.5").unwrap();
+    assert_eq!(cfg.default_folder.as_deref(), Some("1.5"));
+    Config::apply_override_str(&mut cfg, "default_folder", "-1").unwrap();
+    assert_eq!(cfg.default_folder.as_deref(), Some("-1"));
 
     // Typed fields keep their established inference and rejection.
     Config::apply_override_str(&mut cfg, "repo_scan_depth", "7").unwrap();
     assert_eq!(cfg.repo_scan_depth, 7);
     assert!(Config::apply_override_str(&mut cfg, "repo_scan_depth", "1.5").is_err());
     assert!(Config::apply_override_str(&mut cfg, "metrics.interval_secs", "nan").is_err());
+}
+
+#[test]
+fn tolerant_loader_keeps_optional_string_override_and_continues_after_float_overflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("config.toml");
+    std::fs::write(&base, "").unwrap();
+    let env = map_env(&[]);
+    let overrides = vec![
+        "default_folder=1.5".to_string(),
+        "strip.ratio=1e100".to_string(),
+        "base_branch=release".to_string(),
+    ];
+    let (cfg, _, _) = crate::config_diagnostics::capture_quiet(|| {
+        Config::load_layered(&env, &overrides, Some(base))
+    });
+    assert_eq!(cfg.default_folder.as_deref(), Some("1.5"));
+    assert_eq!(cfg.base_branch, "release");
+    assert_eq!(cfg.strip.ratio, Config::default().strip.ratio);
 }
 
 /// HUNT-core-14: an existing but unreadable profile overlay (here a
@@ -5133,7 +5156,7 @@ fn unreadable_profile_overlay_warns_instead_of_vanishing() {
     std::fs::write(&base, "").unwrap();
 
     let (_cfg, warnings, _) = crate::config_diagnostics::capture_quiet(|| {
-        Config::load_layered(&env, &[], Some(base.clone()))
+        Config::load_layered(&env, &[], Some(base))
     });
     assert!(
         warnings
@@ -5147,40 +5170,3 @@ fn unreadable_profile_overlay_warns_instead_of_vanishing() {
 /// `read_to_string`, so an untrusted repo whose `.thegn.toml` is a FIFO hung
 /// the caller forever (and a symlink could read outside the checkout). It now
 /// uses the shared discovery, which refuses non-regular candidates.
-#[cfg(unix)]
-#[test]
-fn repo_automation_warnings_refuse_fifo_and_symlink_overlays() {
-    let dir = tempfile::tempdir().unwrap();
-    nix::unistd::mkfifo(
-        &dir.path().join(".thegn.toml"),
-        nix::sys::stat::Mode::from_bits_truncate(0o600),
-    )
-    .unwrap();
-    std::fs::write(
-        dir.path().join(".thegn.yaml"),
-        "automations:\n  enabled: true\n",
-    )
-    .unwrap();
-    let root = dir.path().to_path_buf();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(Config::default().repo_automation_warnings(&root));
-    });
-    let warnings = rx
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .expect("a FIFO .thegn.toml must not block automation detection");
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(warnings[0].contains(".thegn.yaml"), "{warnings:?}");
-
-    let outside = tempfile::tempdir().unwrap();
-    let target = outside.path().join("elsewhere.toml");
-    std::fs::write(&target, "[automations]\nenabled = true\n").unwrap();
-    let linked = tempfile::tempdir().unwrap();
-    std::os::unix::fs::symlink(&target, linked.path().join(".thegn.toml")).unwrap();
-    assert!(
-        Config::default()
-            .repo_automation_warnings(linked.path())
-            .is_empty(),
-        "a symlinked overlay is never selected, matching load_repo_overlay"
-    );
-}

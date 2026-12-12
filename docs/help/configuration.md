@@ -666,6 +666,13 @@ the active profile overlay → `THEGN_<SECTION>_<KEY>` environment variables →
 and trust-gated `[hooks]`; a metrics table is recognized for the existing
 refusal diagnostic.
 
+`--set` infers booleans and numbers for fields that accept those types. Text
+fields keep unquoted values such as `1.5`, `-1` or `true` as strings, including
+optional string fields that are currently unset. In the tolerant config view,
+an override that cannot be represented is skipped without preventing later
+valid overrides from applying. An existing profile overlay that cannot be read
+is reported with its path and reason.
+
 Those trusted layers are **admitted** before anything authority-bearing
 starts: a config file that exists but cannot be read, decoded, parsed or
 validated stops the launch with a typed message naming the source and the

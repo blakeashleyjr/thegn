@@ -6895,22 +6895,50 @@ impl Config {
         serde_json::Value::String(val.to_string())
     }
 
-    /// [`Self::coerce_override_value`] guided by the value currently at the
-    /// target key: a string-typed field keeps an unquoted `2024`/`true`/`1.5`
-    /// as the string the user typed instead of turning it into a number or
-    /// bool that the field then rejects as a type error.
+    /// `coerce_override_value` guided by the current config tree: a
+    /// string-typed field keeps an unquoted `2024`/`true`/`1.5` as a string,
+    /// including optional string fields whose current value is `None`.
     pub(crate) fn coerce_override_value_for(
-        existing: Option<&serde_json::Value>,
+        tree: &serde_json::Value,
+        key: &str,
         val: &str,
     ) -> serde_json::Value {
         let value = Self::coerce_override_value(val);
-        match (existing, &value) {
-            (
-                Some(serde_json::Value::String(_)),
-                serde_json::Value::Bool(_) | serde_json::Value::Number(_),
-            ) => serde_json::Value::String(val.to_string()),
-            _ => value,
+        let parts: Vec<&str> = key.split('.').collect();
+        let mut existing = tree;
+        for part in &parts {
+            let Some(next) = existing.get(*part) else {
+                return value;
+            };
+            existing = next;
         }
+        if matches!(existing, serde_json::Value::String(_))
+            && matches!(value, serde_json::Value::Bool(_) | serde_json::Value::Number(_))
+        {
+            return serde_json::Value::String(val.to_string());
+        }
+        if existing.is_null()
+            && matches!(value, serde_json::Value::Bool(_) | serde_json::Value::Number(_))
+        {
+            let mut candidate = tree.clone();
+            let mut current = &mut candidate;
+            for part in &parts[..parts.len().saturating_sub(1)] {
+                let Some(next) = current.get_mut(*part) else {
+                    return value;
+                };
+                current = next;
+            }
+            if let Some(leaf) = parts.last() {
+                current[*leaf] = value.clone();
+            }
+            if !crate::config_validate::validate_config_layer_schema_value(&candidate)
+                .0
+                .is_empty()
+            {
+                return serde_json::Value::String(val.to_string());
+            }
+        }
+        value
     }
 
     pub(crate) fn apply_override_str(cfg: &mut Config, key: &str, val: &str) -> Result<(), String> {
@@ -6934,17 +6962,17 @@ impl Config {
         let mut tree = serde_json::to_value(&cfg).map_err(|e| e.to_string())?;
 
         let parts: Vec<&str> = key.split('.').collect();
+        let value = Self::coerce_override_value_for(&tree, &key, val);
         let mut current = &mut tree;
         for (i, part) in parts.iter().enumerate() {
             if i == parts.len() - 1 {
                 if !current.is_object() {
                     return Err(format!("Invalid path: {}", key));
                 }
-                let value = Self::coerce_override_value_for(current.get(*part), val);
                 if current.get(*part) != Some(&value) {
                     crate::config_duration::validate_override(&key, &value)?;
                 }
-                current[*part] = value;
+                current[*part] = value.clone();
             } else {
                 if !current.is_object() {
                     return Err(format!("Invalid path: {}", key));
@@ -6957,6 +6985,7 @@ impl Config {
             }
         }
 
+        let assigned_tree = tree.clone();
         let new_cfg: Config =
             serde_json::from_value(tree).map_err(|e| format!("Type error on {}: {}", key, e))?;
         // Reject a typo'd LEAF key: serde silently drops an unknown struct field,
@@ -6966,11 +6995,21 @@ impl Config {
         // segments were already validated against the pre-image above.
         let check = serde_json::to_value(&new_cfg).map_err(|e| e.to_string())?;
         let mut cur = &check;
+        let mut assigned = &assigned_tree;
         for part in &parts {
+            assigned = assigned
+                .get(part)
+                .ok_or_else(|| format!("Invalid path: {}", key))?;
             match cur.get(part) {
                 Some(v) => cur = v,
                 None => return Err(format!("Invalid path: {}", key)),
             }
+        }
+        if !assigned.is_null() && cur.is_null() {
+            return Err(format!(
+                "Invalid value for {}: it cannot be represented by the config field",
+                key
+            ));
         }
         *cfg = new_cfg;
         for name in explicit_model_credentials {
