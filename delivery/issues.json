@@ -368,7 +368,7 @@
       "issue": "THE-325",
       "project": "Client API & Remote Access",
       "changes": [],
-      "no_spec_rationale": "The delivered subtask (bounded public-share output and redacted diagnostics) archived as bound-public-share-output. The remaining credential-isolation work — keeping secrets out of public-share client argv — is still In Progress and has no proposal yet."
+      "no_spec_rationale": "The delivered subtask (bounded public-share output and redacted diagnostics) archived as bound-public-share-output. The remaining credential-isolation work \u2014 keeping secrets out of public-share client argv \u2014 is still In Progress and has no proposal yet."
     },
     {
       "issue": "THE-375",
@@ -891,7 +891,7 @@
     },
     {
       "issue": "THE-2332",
-      "project": "Thegn hosted execution — pools and recovery",
+      "project": "Thegn hosted execution \u2014 pools and recovery",
       "changes": [
         "add-sqlite-attempt-recovery"
       ]
@@ -996,10 +996,60 @@
       ]
     },
     {
+      "issue": "THE-2494",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
       "issue": "THE-2507",
       "project": "Client API & Remote Access",
       "changes": [
+        "add-native-client",
         "expose-zone-configuration-control"
+      ]
+    },
+    {
+      "issue": "THE-2509",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-2510",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-2512",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-2513",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-2515",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-2518",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
       ]
     },
     {
@@ -1031,6 +1081,20 @@
       ]
     },
     {
+      "issue": "THE-2543",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-2547",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
       "issue": "THE-2566",
       "project": "Workspace Product & Observability",
       "changes": [
@@ -1046,7 +1110,7 @@
     },
     {
       "issue": "THE-2575",
-      "project": "Thegn hosted execution — pools and recovery",
+      "project": "Thegn hosted execution \u2014 pools and recovery",
       "changes": [
         "add-job-contract-v0"
       ]
@@ -1379,14 +1443,14 @@
     },
     {
       "issue": "THE-2874",
-      "project": "Thegn hosted execution — pools and recovery",
+      "project": "Thegn hosted execution \u2014 pools and recovery",
       "changes": [
         "add-cloud-workers"
       ]
     },
     {
       "issue": "THE-2876",
-      "project": "Thegn hosted execution — pools and recovery",
+      "project": "Thegn hosted execution \u2014 pools and recovery",
       "changes": [
         "add-cloud-workers"
       ]
@@ -1584,6 +1648,412 @@
       "project": "Workspace Product & Observability",
       "changes": [
         "the-3072-tab-strip-overflow"
+      ]
+    },
+    {
+      "issue": "THE-3199",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3200",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3201",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3202",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3203",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3204",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3205",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3206",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3207",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3208",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3209",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3210",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3211",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3212",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3213",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3214",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3215",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3216",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3217",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3218",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3219",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3220",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3221",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3222",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3223",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3224",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3225",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3226",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3227",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3228",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3229",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3230",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3231",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3232",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3233",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3234",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3235",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3236",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3237",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3238",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3239",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3240",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3241",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3242",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3243",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3244",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3245",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3246",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-runtime-session-split"
+      ]
+    },
+    {
+      "issue": "THE-3247",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-runtime-session-split"
+      ]
+    },
+    {
+      "issue": "THE-3248",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-runtime-session-split"
+      ]
+    },
+    {
+      "issue": "THE-3249",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-runtime-session-split"
+      ]
+    },
+    {
+      "issue": "THE-3250",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-runtime-session-split"
+      ]
+    },
+    {
+      "issue": "THE-3251",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-runtime-session-split"
+      ]
+    },
+    {
+      "issue": "THE-3252",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-runtime-session-split"
+      ]
+    },
+    {
+      "issue": "THE-3253",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-runtime-session-split"
+      ]
+    },
+    {
+      "issue": "THE-3254",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3255",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-3256",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-runtime-session-split"
       ]
     }
   ]
