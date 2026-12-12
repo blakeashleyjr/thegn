@@ -61,11 +61,13 @@ impl ObserveTile {
         theme: Theme,
         host: HostSourceInit,
     ) -> Result<Self, ObserveTileError> {
+        let prometheus_url = cfg.prometheus.base_url.trim();
+        let loki_url = cfg.loki.base_url.trim();
         let mut source_ids = HashSet::from(["host".to_string()]);
-        if !cfg.prometheus.base_url.trim().is_empty() {
+        if !prometheus_url.is_empty() {
             source_ids.insert("prometheus".to_string());
         }
-        if !cfg.loki.base_url.trim().is_empty() {
+        if !loki_url.is_empty() {
             source_ids.insert("loki".to_string());
         }
         let dashboard = load_dashboard(cfg, &source_ids)?;
@@ -78,22 +80,19 @@ impl ObserveTile {
             HostSourceInit::Fed(feed) => HostSource::fed(&feed),
         };
         sources.insert("host".to_string(), Arc::new(host_source));
-        if !cfg.prometheus.base_url.trim().is_empty() {
+        if !prometheus_url.is_empty() {
             let token =
                 thegn_core::config::expand_env_ref(&cfg.prometheus.token).unwrap_or_default();
             sources.insert(
                 "prometheus".to_string(),
-                Arc::new(PrometheusSource::new(
-                    cfg.prometheus.base_url.clone(),
-                    token,
-                )),
+                Arc::new(PrometheusSource::new(prometheus_url.to_string(), token)),
             );
         }
-        if !cfg.loki.base_url.trim().is_empty() {
+        if !loki_url.is_empty() {
             let token = thegn_core::config::expand_env_ref(&cfg.loki.token).unwrap_or_default();
             sources.insert(
                 "loki".to_string(),
-                Arc::new(LokiSource::new(cfg.loki.base_url.clone(), token)),
+                Arc::new(LokiSource::new(loki_url.to_string(), token)),
             );
         }
 
@@ -438,6 +437,16 @@ fn validate_dashboard(
             "dashboard title or description exceeds {MAX_LABEL_BYTES} bytes"
         )));
     }
+    if dashboard.title.chars().any(char::is_control)
+        || dashboard
+            .description
+            .as_ref()
+            .is_some_and(|d| d.chars().any(char::is_control))
+    {
+        return Err(DashboardLoadError::Invalid(
+            "dashboard title or description contains a control character".into(),
+        ));
+    }
     let mut ids = HashSet::new();
     for panel in &dashboard.panels {
         if !ids.insert(panel.id) {
@@ -449,6 +458,12 @@ fn validate_dashboard(
         if panel.title.len() > MAX_LABEL_BYTES {
             return Err(DashboardLoadError::Invalid(format!(
                 "panel {} title exceeds {MAX_LABEL_BYTES} bytes",
+                panel.id
+            )));
+        }
+        if panel.title.chars().any(char::is_control) {
+            return Err(DashboardLoadError::Invalid(format!(
+                "panel {} title contains a control character",
                 panel.id
             )));
         }
@@ -497,6 +512,12 @@ fn validate_dashboard(
             if target.ref_id.len() > MAX_LABEL_BYTES {
                 return Err(DashboardLoadError::Invalid(format!(
                     "panel {} ref_id exceeds {MAX_LABEL_BYTES} bytes",
+                    panel.id
+                )));
+            }
+            if target.ref_id.chars().any(char::is_control) {
+                return Err(DashboardLoadError::Invalid(format!(
+                    "panel {} ref_id contains a control character",
                     panel.id
                 )));
             }
@@ -1397,6 +1418,26 @@ mod tests {
         ));
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn custom_dashboard_rejects_control_characters_in_rendered_labels() {
+        let source_ids = make_source_ids(&["host"]);
+        let base = valid_toml(1, "host");
+        for (needle, replacement) in [
+            ("title = \"test\"", "title = \"te\\u001b[2Jst\""),
+            ("title = \"p\"", "title = \"p\\u001b]0;x\\u0007\""),
+            ("ref_id = \"A\"", "ref_id = \"A\\u001b\""),
+        ] {
+            let path = dashboard_file(base.replacen(needle, replacement, 1).as_bytes());
+            let cfg = config_for(path.clone());
+            let result = load_dashboard(&cfg, &source_ids);
+            remove_dashboard_file(&path);
+            assert!(
+                matches!(&result, Err(DashboardLoadError::Invalid(m)) if m.contains("control character")),
+                "{needle}: {result:?}"
+            );
+        }
     }
 
     #[test]
