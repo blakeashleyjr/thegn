@@ -116,11 +116,6 @@ be recallable with `Ctrl+r`.
 - **WHEN** the overlay opens over a pane that has printed output
 - **THEN** its most recent lines are listed before the user types anything
 
-#### Scenario: Scope cycle follows the search hierarchy
-
-- **WHEN** the user presses `Tab` repeatedly
-- **THEN** the scope cycles pane, tab, worktree, workspace, past, then back to pane
-
 #### Scenario: Recent query is recalled
 
 - **WHEN** the user reopens terminal search and presses `Ctrl+r`

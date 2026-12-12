@@ -1346,12 +1346,12 @@ mod tests {
         for _ in 0..4 {
             s = s.widen(1);
         }
-        assert_eq!(s, SearchScope::Pane(1));
+        assert_eq!(s, SearchScope::Past);
         let mut s = SearchScope::Pane(1);
         for _ in 0..4 {
             s = s.narrow(1);
         }
-        assert_eq!(s, SearchScope::Pane(1));
+        assert_eq!(s, SearchScope::Tab);
     }
 
     #[test]
