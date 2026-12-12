@@ -270,7 +270,10 @@ pub fn poll_and_save_at_inputs(
     // then save its stale `waiting` copy over a just-written ack (see WRITE_LOCK).
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mut snap = load(path);
-    if now - snap.polled_at < MIN_SCAN_INTERVAL_SECS {
+    // Only a *forward* gap under the minimum skips the scan: after a backwards
+    // clock step (or a garbage future `polled_at`) the difference is negative
+    // and would otherwise stall polling until the clock caught back up.
+    if (0.0..MIN_SCAN_INTERVAL_SECS).contains(&(now - snap.polled_at)) {
         return;
     }
     poll(&mut snap, managed, inputs, now);
@@ -945,7 +948,11 @@ fn save(path: &Path, snap: &Snapshot) {
     let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.{}.{seq}", std::process::id()));
     if std::fs::write(&tmp, json).is_ok() {
-        let _ = std::fs::rename(&tmp, path); // best-effort: atomic publish: on failure the previous snapshot stays in place
+        // best-effort: atomic publish: on failure the previous snapshot stays in
+        // place, and the tmp file must not accumulate.
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp); // best-effort: cleanup of our own tmp
+        }
     } else {
         // best-effort: drop a failed tmp so it doesn't accumulate.
         let _ = std::fs::remove_file(&tmp);
@@ -1086,6 +1093,39 @@ mod tests {
             },
             now,
         );
+    }
+
+    #[test]
+    fn poll_recovers_after_a_backwards_clock_step() {
+        let path = tmp("clockback");
+        let _ = std::fs::remove_file(&path); // best-effort: test cleanup
+        let wt = vec![ManagedWorktree {
+            worktree: "/wt/clockback".into(),
+            tab: "t".into(),
+        }];
+        poll_and_save_at(&path, &wt, 5000.0);
+        // Clock stepped back an hour: the poll must still run and persist.
+        poll_and_save_at(&path, &wt, 1400.0);
+        assert_eq!(load(&path).polled_at, 1400.0);
+        let _ = std::fs::remove_file(&path); // best-effort: test cleanup
+    }
+
+    #[test]
+    fn failed_rename_does_not_leak_the_tmp_file() {
+        let dir = std::env::temp_dir().join(format!("tg-act-leak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup
+        std::fs::create_dir_all(&dir).unwrap();
+        // A non-empty directory at the target makes rename fail.
+        let target = dir.join("activity.json");
+        std::fs::create_dir_all(target.join("x")).unwrap();
+        save(&target, &Snapshot::default());
+        let leaked: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name() != "activity.json")
+            .collect();
+        assert!(leaked.is_empty(), "tmp leaked: {leaked:?}");
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup
     }
 
     #[test]

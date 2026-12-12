@@ -121,7 +121,11 @@ pub fn step(mut m: Marks, sig: Signals, cfg: &ActivityConfig, now: f64) -> Marks
     // of them, so entering a streak clears the other's start.
     if sig.busy {
         m.busy_since.get_or_insert(now);
-        m.quiet_since = None;
+        // A red dot's `quiet_since` is its honest "waiting since" (the attention
+        // model ranks on it); a blip must not erase it. Resume clears it below.
+        if !matches!(m.state.as_str(), "waiting" | "read") {
+            m.quiet_since = None;
+        }
     } else {
         m.busy_since = None;
     }
@@ -404,6 +408,20 @@ mod tests {
             assert_eq!(m.state, "active");
             assert_eq!(m.quiet_since, None);
             assert_eq!(m.last_active_at, Some(1003.5));
+        }
+    }
+
+    /// A sub-grace busy blip under a red dot must keep the `waiting since` stamp.
+    #[test]
+    fn busy_blip_keeps_waiting_since_on_red() {
+        for state in ["waiting", "read"] {
+            let m = Marks {
+                quiet_since: Some(900.0),
+                ..marks(state)
+            };
+            let m = step(m, sig(true, Agentness::Present), &cfg(), 1000.0);
+            assert_eq!(m.state, state);
+            assert_eq!(m.quiet_since, Some(900.0), "{state}: stamp survives blip");
         }
     }
 
