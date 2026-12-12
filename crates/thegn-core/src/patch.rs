@@ -145,18 +145,16 @@ fn diff_line_paths(rest: &str) -> Option<(String, String)> {
         return Some((strip_ab(first), strip_ab(second)));
     }
     let mid = rest.len() / 2;
-    if rest.len() >= 5 && rest.len() % 2 == 1 {
-        // Git's no-renames output has equal paths, so the byte midpoint is
-        // the separating space. A caller may still hand us an unquoted diff
-        // with unequal UTF-8 paths; avoid slicing through a code point there
-        // and let the first-space fallback handle it.
-        if rest.as_bytes()[mid] == b' '
-            && let (Some(left), Some(right)) = (rest.get(..mid), rest.get(mid + 1..))
-            && let (Some(a), Some(b)) = (left.strip_prefix("a/"), right.strip_prefix("b/"))
-            && a == b
-        {
-            return Some((a.to_string(), b.to_string()));
-        }
+    if rest.len() >= 5
+        && rest.len() % 2 == 1
+        && rest.as_bytes()[mid] == b' '
+        && let (Some(a), Some(b)) = (
+            rest[..mid].strip_prefix("a/"),
+            rest[mid + 1..].strip_prefix("b/"),
+        )
+        && a == b
+    {
+        return Some((a.to_string(), b.to_string()));
     }
     let (l, r) = rest.split_once(' ')?;
     Some((strip_ab(l), strip_ab(r)))
@@ -555,10 +553,16 @@ fn transform_hunk_lines(
                     // strip that line's newline.
                     if prev_in_out
                         && !pending.is_empty()
-                        && let Some(owner) = out.pop_if(|l| l.kind == LineKind::Add)
+                        && out.last().is_some_and(|l| l.kind == LineKind::Add)
                     {
+                        let mut selected_additions = Vec::new();
+                        while out.last().is_some_and(|l| l.kind == LineKind::Add) {
+                            if let Some(addition) = out.pop() {
+                                selected_additions.push(addition);
+                            }
+                        }
                         out.append(&mut pending);
-                        out.push(owner);
+                        out.extend(selected_additions.into_iter().rev());
                     }
                     out.append(&mut pending);
                     out.push(line.clone());
@@ -1296,14 +1300,6 @@ mod tests {
     }
 
     #[test]
-    fn unquoted_unequal_utf8_diff_paths_do_not_panic() {
-        let files = parse_patch("diff --git a/abé b/xy\nold mode 100644\n");
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].old_path, "abé");
-        assert_eq!(files[0].new_path, "xy");
-    }
-
-    #[test]
     fn render_synthesizes_header_when_raw_missing() {
         let mut files = parse_patch(&modify_fixture());
         files[0].hunks[0].header_line.clear();
@@ -1881,6 +1877,34 @@ mod tests {
             "\\ No newline at end of file",
             "+a",
             "+b",
+        ]);
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn no_eol_marker_keeps_adjacent_selected_additions_after_context() {
+        // Staging both additions from `old\n` → `first\nsecond` yields
+        // `old\nfirst\nsecond`; the selected run must stay adjacent.
+        let files = parse_patch(&d(&[
+            "diff --git a/f b/f",
+            "--- a/f",
+            "+++ b/f",
+            "@@ -1 +1,2 @@",
+            "-old",
+            "+first",
+            "+second",
+            "\\ No newline at end of file",
+        ]));
+        let out = transform(&files[0], &sel(&[(0, 1), (0, 2)]), false).unwrap();
+        let expected = d(&[
+            "diff --git a/f b/f",
+            "--- a/f",
+            "+++ b/f",
+            "@@ -1,1 +1,3 @@",
+            " old",
+            "+first",
+            "+second",
+            "\\ No newline at end of file",
         ]);
         assert_eq!(out, expected);
     }

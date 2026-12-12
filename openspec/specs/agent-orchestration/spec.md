@@ -279,7 +279,11 @@ output MUST NOT be replayed into the finisher prompt.
 During chunk admission, a worker-supplied `overlaps:` entry MUST NOT suppress
 file collision checks against an active sibling. A collision can only be
 waived through the separate authorized scope-override path; the frontmatter
-value itself is descriptive metadata and grants no authority.
+value itself is descriptive metadata and grants no authority. Frontmatter
+supports full-line `#` comments and trailing comments after a closed inline
+list (for example, `files: [src/a.rs] # core`). Hash characters remain literal
+in block-list items and scalar values, including paths such as
+`docs/Release #1.md`.
 
 #### Scenario: A worker names an active sibling in `overlaps:`
 

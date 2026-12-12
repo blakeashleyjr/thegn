@@ -66,9 +66,11 @@ impl std::error::Error for ParseError {}
 /// `[a, b]` list on the key line (a bare scalar — `after: chunk-1` — is read
 /// as that one item). Unknown keys are ignored, along with any `- item` lines
 /// they carry (forward compatibility: the architect may annotate chunks with
-/// keys thegn does not know yet). `#` starts a comment, either on its own
-/// line or after whitespace on a value line; comment lines do not end a block
-/// list. A file with no opening `---` parses as an
+/// keys thegn does not know yet). A line whose first non-whitespace character
+/// is `#` is a comment and does not end a block list. A trailing comment is
+/// supported after a closed inline list, such as `files: [src/a.rs] # core`;
+/// `#` remains literal in block items and scalar values. A file with no opening
+/// `---` parses as an
 /// all-empty [`ChunkScope`] — never an error, because the gate is opt-in.
 ///
 /// Errors (each naming the line):
@@ -120,7 +122,7 @@ pub fn parse_frontmatter(md: &str) -> Result<ChunkScope, ParseError> {
         // A list item: `- item` (any indentation). It belongs to the key
         // above it; under an unknown key it is skipped with the key.
         if let Some(rest) = trimmed.strip_prefix('-') {
-            let item = strip_comment(rest);
+            let item = rest.trim();
             if let (Some(key), false) = (current, item.is_empty()) {
                 let list = match key {
                     Key::Files => &mut scope.files,
@@ -149,7 +151,7 @@ pub fn parse_frontmatter(md: &str) -> Result<ChunkScope, ParseError> {
             continue;
         };
         let key = key.trim();
-        let value = strip_comment(value);
+        let value = strip_inline_list_comment(value);
         current = match key {
             "files" => Some(Key::Files),
             "overlaps" => Some(Key::Overlaps),
@@ -236,16 +238,19 @@ pub fn parse_frontmatter(md: &str) -> Result<ChunkScope, ParseError> {
     })
 }
 
-/// Drop a trailing YAML-style comment: a `#` at the start of the value or
-/// preceded by whitespace ends it (`src/a.rs  # owner` → `src/a.rs`). A `#`
-/// inside a word (`issue#12`) is kept. Without this the comment text became
-/// part of a `files:` path that then never matched a sibling's scope.
-fn strip_comment(value: &str) -> &str {
-    let bytes = value.as_bytes();
-    let cut = (0..bytes.len())
-        .find(|&i| bytes[i] == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()))
-        .unwrap_or(bytes.len());
-    value[..cut].trim()
+/// Drop a trailing comment only after the closing bracket of an inline list.
+/// Elsewhere `#` remains literal because valid path and scalar values can
+/// contain it, including after whitespace.
+fn strip_inline_list_comment(value: &str) -> &str {
+    let Some(close) = value.rfind(']') else {
+        return value.trim();
+    };
+    let suffix = value[close + 1..].trim_start();
+    if suffix.starts_with('#') {
+        value[..=close].trim()
+    } else {
+        value.trim()
+    }
 }
 
 const MAX_PATTERNS: usize = 64;
@@ -829,7 +834,7 @@ mod tests {
     fn comments_neither_end_a_block_list_nor_leak_into_paths() {
         // A comment line inside the block used to end it, so the items after
         // it were dropped and the chunk silently opted out of the gate.
-        let md = "---\nfiles:\n  # core\n  - src/a.rs  # owner: alice\n  # note: tests\n  - tests/a.rs\nafter: chunk-1 # first\noverlaps: [chunk-2] # legacy\n---\n";
+        let md = "---\nfiles:\n  # core\n  - src/a.rs\n  # note: tests\n  - tests/a.rs\nafter: [chunk-1] # first\noverlaps: [chunk-2] # legacy\n---\n";
         let scope = parse_frontmatter(md).unwrap();
         assert_eq!(scope.files, s(&["src/a.rs", "tests/a.rs"]));
         assert_eq!(scope.after, s(&["chunk-1"]));
@@ -846,6 +851,22 @@ mod tests {
                 .after,
             s(&["issue#12"])
         );
+    }
+
+    #[test]
+    fn literal_hash_paths_survive_both_frontmatter_list_forms_and_collide() {
+        let block = parse_frontmatter("---\nfiles:\n  - docs/Release #1.md\n---\n").unwrap();
+        let inline = parse_frontmatter("---\nfiles: [docs/Release #1.md]\n---\n").unwrap();
+        assert_eq!(block.files, s(&["docs/Release #1.md"]));
+        assert_eq!(inline.files, s(&["docs/Release #1.md"]));
+        assert!(matches!(
+            verdict(
+                &block,
+                &[active(1, "chunk-9", &["docs/Release #1.md"])],
+                &done(&[])
+            ),
+            ScopeVerdict::Conflict { .. }
+        ));
     }
 
     #[test]
