@@ -349,3 +349,42 @@ fn errors_render_readably() {
             .contains("protocol")
     );
 }
+
+#[test]
+fn a_frame_of_exactly_max_line_bytes_is_accepted_with_its_newline() {
+    // The documented limit is 1 MiB per line; the `\n` terminator is not part
+    // of the line and must not push a maximal frame over it.
+    let prefix = r#"{"method":"ok","params":""#;
+    let suffix = r#""}"#;
+    let pad = MAX_LINE_BYTES - prefix.len() - suffix.len();
+    let script = format!(
+        r#"printf '%s' '{prefix}'; head -c {pad} /dev/zero | tr '\000' a; printf '%s\n' '{suffix}'"#
+    );
+    let out = run(&script).unwrap();
+    assert!(!out.truncated, "a maximal frame is not truncation");
+    assert_eq!(out.messages.len(), 1, "junk: {}", out.junk.len());
+    assert_eq!(out.messages[0].method, "ok");
+
+    // One byte more is still rejected as oversized.
+    let script = format!(
+        r#"printf '%s' '{prefix}'; head -c {} /dev/zero | tr '\000' a; printf '%s\n' '{suffix}'"#,
+        pad + 1
+    );
+    let out = run(&script).unwrap();
+    assert!(out.truncated);
+    assert!(out.messages.is_empty());
+}
+
+#[test]
+fn an_unbounded_timeout_does_not_overflow_the_deadline() {
+    // `Duration::MAX` is the conventional "no limit"; adding it to an
+    // `Instant` used to panic before the plugin was even observed.
+    let out = spawn_ndjson(
+        &sh(r#"echo '{"method":"ok","params":{}}'"#),
+        &BTreeMap::new(),
+        None,
+        Duration::MAX,
+    )
+    .unwrap();
+    assert_eq!(out.messages.len(), 1);
+}

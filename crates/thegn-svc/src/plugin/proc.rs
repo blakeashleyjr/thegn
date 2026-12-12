@@ -36,6 +36,10 @@ pub(crate) const MAX_FRAME_DEPTH: usize = 32;
 const READER_GRACE: Duration = Duration::from_millis(500);
 /// Let the caller receive the result after the reader reaches its cutoff.
 const READER_RECEIVE_MARGIN: Duration = Duration::from_millis(100);
+/// Longest run timeout honoured. Larger values (such as `Duration::MAX` meaning
+/// "no limit") are clamped so deadline arithmetic on `Instant` cannot overflow
+/// and panic; ten years is unbounded for any real plugin run.
+const MAX_RUN_TIMEOUT: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
 
 /// Why a plugin run failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -580,6 +584,7 @@ fn spawn_ndjson_stream_inner<S: NdjsonSink>(
         cmd.env_remove(var);
     }
     set_process_group(&mut cmd);
+    let timeout = timeout.min(MAX_RUN_TIMEOUT);
 
     let mut child = cmd.spawn().map_err(|e| PluginError::Spawn(e.to_string()))?;
     let pid = child.id();
@@ -632,7 +637,9 @@ fn spawn_ndjson_stream_inner<S: NdjsonSink>(
                         let newline = available.get(end.wrapping_sub(1)) == Some(&b'\n');
                         let remaining = MAX_LINE_BYTES.saturating_sub(line.len());
                         if !oversized {
-                            if end <= remaining {
+                            // The terminating newline does not count
+                            // against MAX_LINE_BYTES.
+                            if end - usize::from(newline) <= remaining {
                                 line.extend_from_slice(&available[..end]);
                             } else {
                                 line.clear();
@@ -1270,7 +1277,9 @@ impl<S: NdjsonSink> OutputFramer<S> {
             let newline = bytes[end - 1] == b'\n';
             let remaining = MAX_LINE_BYTES.saturating_sub(self.line.len());
             if !self.oversized {
-                if end <= remaining {
+                // The terminating newline is not part of the line, so it does
+                // not count against MAX_LINE_BYTES.
+                if end - usize::from(newline) <= remaining {
                     self.line.extend_from_slice(&bytes[..end]);
                 } else {
                     self.line.clear();
