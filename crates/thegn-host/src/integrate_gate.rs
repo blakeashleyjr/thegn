@@ -1921,6 +1921,15 @@ fn capture_verdict_inner(
             },
             false,
         ),
+        Capture::CancelledPoisoned { reason, log } => (
+            GateVerdict::Error {
+                reason,
+                log,
+                phase: if setup { GatePhase::Setup } else { GatePhase::Gate },
+                class: GateErrorClass::Cancelled,
+            },
+            true,
+        ),
         Capture::SpawnFailed { reason, log } => (
             GateVerdict::Error {
                 reason,

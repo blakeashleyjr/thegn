@@ -3930,7 +3930,7 @@ mod tests {
             let gate_started = root.join("gate-started");
             std::fs::write(&gate_started, "").unwrap();
             let command = format!(
-                "printf x >> {} ; exec sleep 30",
+                "(sleep 0.1; printf x >> {}; sleep 2 >/dev/null 2>&1) >/dev/null 2>&1 & exit 0",
                 thegn_core::util::sh_quote(&gate_started.to_string_lossy()),
             );
             let mut mq = cfg("", 1);
@@ -3990,6 +3990,7 @@ mod tests {
                 "rows not yet started remain queued"
             );
             assert_eq!(outcome.gate_error, ["feat"]);
+            assert!(outcome.landed.is_empty(), "a cancelled gate must hold its target");
             assert_eq!(outcome.gate_verdicts.len(), 1);
             assert_eq!(outcome.gate_verdicts[0].class, "cancelled");
             assert_eq!(outcome.warnings.len(), 1);
