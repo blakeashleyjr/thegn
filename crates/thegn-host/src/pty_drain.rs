@@ -51,21 +51,38 @@ use crate::run::{
 /// output-based detection would mis-classify them as normal exits.
 pub(crate) const CRASH_THRESHOLD: Duration = Duration::from_secs(2);
 
+/// A fast pane failure whose provider-health report is already running off-loop.
+/// The stable leaf id fences the report to that respawn.
+#[derive(Debug)]
+pub(crate) struct PendingConnectFailure {
+    pub leaf_id: u32,
+    pub worktree: String,
+    pub report_done: std::sync::mpsc::Receiver<std::thread::ThreadId>,
+}
+
 /// On a fast failed exit of an ssh-reached provider's pane (`machine0`/`fly`/vps),
-/// mark that provider unhealthy in the connect-health registry so
-/// [`crate::agent::env_halt_reason`] raises the failover-off "cannot connect to the
-/// remote" halt on the immediate respawn. Cheap resolution mirroring
-/// `env_halt_reason` (DB effective-env; no network); a no-op for local/host panes
-/// and for the WSS-native providers (whose in-process relay reports its own health).
-fn report_pane_connect_failure(cfg: &thegn_core::config::Config, wt: &str, known_local: bool) {
+/// mark that provider unhealthy in the connect-health registry so the respawn
+/// materialize worker's `env_halt_reason` raises the failover-off "cannot
+/// connect to the remote" halt. This opens the DB and must run off the event
+/// loop; local/host panes and WSS-native providers remain no-ops.
+#[cfg(test)]
+fn report_pane_connect_failure(cfg: &thegn_core::config::Config, wt: &str, force_host: bool) {
+    report_pane_connect_failure_at(cfg, wt, force_host, Instant::now());
+}
+
+fn report_pane_connect_failure_at(
+    cfg: &thegn_core::config::Config,
+    wt: &str,
+    force_host: bool,
+    reported_at: Instant,
+) {
     use std::path::{Path, PathBuf};
     use thegn_core::store::WorkspaceStore;
-    if wt.is_empty() || known_local {
+    if wt.is_empty() || force_host {
         return;
     }
-    // One DB handle for every read (each `Db::open` re-runs pragmas). This path
-    // is order-dependent — the health mark below must land before the respawn's
-    // `env_halt_reason` check — so it stays synchronous, but need not open twice.
+    // One DB handle for every read (each `Db::open` re-runs pragmas). This runs
+    // in a blocking worker as soon as the exit is observed.
     let db = thegn_core::db::Db::open().ok(); // best-effort: cache: the git fallback resolves the repo root; the health mark is lost to the DB only
     let loc = thegn_core::remote::GitLoc::from_db(
         wt,
@@ -107,8 +124,27 @@ fn report_pane_connect_failure(cfg: &thegn_core::config::Config, wt: &str, known
             target: "thegn::sandbox", %provider, worktree = %wt,
             "remote pane connect failure; marking provider unhealthy"
         );
-        crate::agent::native_exec_report(provider, false);
+        crate::agent::native_exec_report_at(provider, false, reported_at);
     }
+}
+
+/// Start provider resolution as soon as the fast exit is observed. The
+/// matching materialize worker waits on the returned receiver before checking
+/// whether the provider failure requires a halt.
+pub(crate) fn schedule_pane_connect_failure(
+    cfg: thegn_core::config::Config,
+    wt: String,
+    force_host: bool,
+    reported_at: Instant,
+) -> std::sync::mpsc::Receiver<std::thread::ThreadId> {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    tokio::task::spawn_blocking(move || {
+        report_pane_connect_failure_at(&cfg, &wt, force_host, reported_at);
+        if done_tx.send(std::thread::current().id()).is_err() {
+            tracing::trace!(target: "thegn::sandbox", worktree = %wt, "pane failure handoff was dropped");
+        }
+    });
+    done_rx
 }
 
 /// The env selection a pane connect-failure health mark acts on. `None` when it
@@ -131,13 +167,22 @@ fn connect_failure_selection(
     }
 }
 
-fn fast_fail_placement_known_local(
-    is_active_group: bool,
-    active_placement_kind: Option<&str>,
-    force_host: bool,
-) -> bool {
-    is_active_group
-        && (active_placement_kind.is_none() || active_placement_kind == Some("env?") || force_host)
+fn queue_fast_connect_failure(
+    pending: &mut HashMap<u32, PendingConnectFailure>,
+    leaf_id: u32,
+    worktree: &str,
+    report_done: std::sync::mpsc::Receiver<std::thread::ThreadId>,
+) {
+    if !worktree.is_empty() {
+        pending.insert(
+            leaf_id,
+            PendingConnectFailure {
+                leaf_id,
+                worktree: worktree.to_owned(),
+                report_done,
+            },
+        );
+    }
 }
 
 /// Raw, unparsed PTY chunks awaiting their parse slice, per pane, FIFO within
@@ -421,6 +466,10 @@ pub(crate) struct DrainCtx<'a> {
     pub loading_remote: &'a mut HashMap<(String, usize), bool>,
     pub loading_retired: &'a mut HashSet<(String, usize)>,
     pub respawn_crash_count: &'a mut HashMap<(usize, usize), u32>,
+    /// Fast provider failures waiting for the matching leaf's materialize
+    /// worker. Keyed by stable pane id so a stale failure cannot mark a later
+    /// tab or worktree unhealthy.
+    pub pending_connect_failures: &'a mut HashMap<u32, PendingConnectFailure>,
     /// Degrade moments (`Instant::now()` at the `SessionFallback`) per pane: a
     /// degraded pane's session is FRESH and may never print (cold rc eval / rc
     /// hang), so the degraded-session watchdog sweeps this map (see
@@ -1395,29 +1444,26 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
             };
         // A remote env's interactive pane is a `*-ssh` self-bridge subprocess, so a
         // fast failed exit is a connect/resolve failure the compositor can't observe
-        // any other way. Mark the provider unhealthy so the respawn's off-thread
-        // `env_halt_reason` check (in the materialize worker) halts — surfacing the
-        // "cannot connect" modal via `drain_specs`' Err arm — instead of silently
-        // husking pane after pane. Order-dependent: the mark must land before the
-        // materialize worker reads it, which the mark-here / read-later-off-thread
-        // sequencing guarantees.
+        // any other way. Resolve and report it in a blocking worker now, even for an
+        // inactive tab; a matching materialize worker waits for the report before its
+        // `env_halt_reason` check. The worker receives the exit-time configuration.
+        let mut pending_connect_failure = None;
         if failed && age < CRASH_THRESHOLD {
-            // Resolve with the SAME config the respawn's `env_halt_reason` uses
-            // (`keymap_config`), so the mark and the halt check agree.
             let worktree = &ctx.session.worktrees[gi].path;
-            // This only skips the DB lookup for the ACTIVE group. A background
-            // tab's fast-fail still opens the DB twice on the loop, which is
-            // acceptable for this change. Also, placement is stale until
-            // hydration finishes after a cold switch: after local -> remote,
-            // a pane failing within 2s can skip the provider-health mark for
-            // one cycle, delaying the failover-off halt by one respawn. The
-            // model has no hydrated-worktree identity to guard this case.
-            let known_local = fast_fail_placement_known_local(
-                gi == ctx.session.active,
-                ctx.model.active_placement_kind.as_deref(),
-                crate::agent::force_host_requested(worktree),
-            );
-            report_pane_connect_failure(ctx.keymap_config, worktree, known_local);
+            if !worktree.is_empty() {
+                let observed_at = Instant::now();
+                let report_done = schedule_pane_connect_failure(
+                    ctx.keymap_config.clone(),
+                    worktree.clone(),
+                    crate::agent::force_host_requested(worktree),
+                    observed_at,
+                );
+                pending_connect_failure = Some(PendingConnectFailure {
+                    leaf_id: id,
+                    worktree: worktree.clone(),
+                    report_done,
+                });
+            }
         }
         {
             let wt = ctx.session.worktrees[gi].path.clone();
@@ -1753,6 +1799,7 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                         *ctx.center_dormant = true;
                         ctx.model.status =
                             crate::handlers::crash::keeps_crashing_status(&crash_tail);
+                        ctx.pending_connect_failures.remove(&id);
                     }
                     crate::handlers::crash::RespawnAction::LeaveForMaterialize { .. } => {
                         // The materialize half owns the relaunch offer: it arms
@@ -1782,11 +1829,21 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                             "Pane exited; restarting shell…".into()
                         };
                         left_for_materialize = true;
+                        if let Some(failure) = pending_connect_failure.take() {
+                            queue_fast_connect_failure(
+                                ctx.pending_connect_failures,
+                                id,
+                                &failure.worktree,
+                                failure.report_done,
+                            );
+                        }
                         *ctx.need_relayout = true;
                     }
                 }
             }
         } else if let Some(tab) = ctx.session.tab_mut(gi, ti) {
+            // Split-pane exits do not use the provider materialize respawn
+            // path for ordinary exits; OOM exits keep the leaf for materialize.
             if oom_restart {
                 // A pane in a split lost to an OOM kill: keep its leaf, exactly
                 // like a sole pane, so the materialize pipeline respawns it in
@@ -1804,11 +1861,20 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                     false,
                     respawn_tail,
                 );
+                if let Some(failure) = pending_connect_failure.take() {
+                    queue_fast_connect_failure(
+                        ctx.pending_connect_failures,
+                        id,
+                        &failure.worktree,
+                        failure.report_done,
+                    );
+                }
                 left_for_materialize = is_active_tab;
                 if is_active_tab && let Some(note) = oom_status.as_ref() {
                     ctx.model.status = note.to_string();
                 }
             } else {
+                ctx.pending_connect_failures.remove(&id);
                 tab.remove_pane_and_refocus(id);
                 // An attached agent finishing inside a split still removes its
                 // leaf (a fan-out tab must not accumulate one husk per finished
@@ -2100,25 +2166,6 @@ mod tests {
     }
 
     #[test]
-    fn fast_fail_placement_known_local_only_skips_known_local_active_groups() {
-        let cases = [
-            (true, None, false, true),
-            (true, Some("env?"), false, true),
-            (true, Some("ssh"), false, false),
-            (true, Some("ssh"), true, true),
-            (false, None, false, false),
-        ];
-
-        for (is_active_group, placement_kind, force_host, expected) in cases {
-            assert_eq!(
-                fast_fail_placement_known_local(is_active_group, placement_kind, force_host),
-                expected,
-                "active={is_active_group}, placement={placement_kind:?}, force_host={force_host}"
-            );
-        }
-    }
-
-    #[test]
     fn report_pane_connect_failure_opens_the_database_once() {
         let _state = thegn_core::testenv::IsolatedState::new();
         let cfg = thegn_core::config::Config::default();
@@ -2127,22 +2174,58 @@ mod tests {
         assert_eq!(thegn_core::db_open_stats::total_opens() - before, 1);
     }
 
-    #[test]
-    fn local_fast_exit_respawns_do_not_open_the_database() {
-        let state = thegn_core::testenv::IsolatedState::new();
-        let cfg = thegn_core::config::Config::default();
-        let worktree = state.root().join("local-worktree");
-        let worktree = worktree.to_string_lossy().into_owned();
+    #[tokio::test]
+    async fn scheduled_failure_report_completes_off_loop_and_preserves_newer_recovery() {
+        use thegn_core::store::WorkspaceStore;
 
-        let known_local = fast_fail_placement_known_local(true, None, false);
-        for _ in 0..8 {
-            report_pane_connect_failure(&cfg, &worktree, known_local);
+        let state =
+            thegn_core::testenv::IsolatedState::with_env(&[("TG_TEST_THE_2001_TOKEN", "present")]);
+        let cfg: thegn_core::config::Config = toml::from_str(
+            "[sandbox]\nprofile = \"standard\"\nnetwork = \"nat\"\n\
+             [env.m0c]\nplacement = \"provider\"\n\
+             [env.m0c.provider]\nprovider = \"hetzner\"\n\
+             api_key_env = \"TG_TEST_THE_2001_TOKEN\"\n",
+        )
+        .expect("parse test provider config");
+        let worktree = state.root().join("worktree").to_string_lossy().into_owned();
+        let db = thegn_core::db::Db::open().expect("open isolated database");
+        db.put_worktree(
+            "app/the-2001",
+            "/fixture/repo",
+            &worktree,
+            "tg/the-2001",
+            None,
+            None,
+        )
+        .expect("record test worktree");
+        db.set_worktree_env(&worktree, "m0c")
+            .expect("select provider env");
+
+        let observed_at = Instant::now();
+        let exit_thread = std::thread::current().id();
+        let report_done = schedule_pane_connect_failure(cfg, worktree, false, observed_at);
+        let report_thread = report_done
+            .recv()
+            .expect("blocking worker reports before releasing the respawn");
+        assert_ne!(report_thread, exit_thread);
+        assert!(!crate::agent::native_exec_healthy("hetzner"));
+
+        crate::agent::native_exec_report_at("hetzner", true, observed_at + Duration::from_secs(1));
+        crate::agent::native_exec_report_at("hetzner", false, observed_at);
+        assert!(crate::agent::native_exec_healthy("hetzner"));
+    }
+
+    #[test]
+    fn fast_failure_handoff_is_keyed_by_its_leaf() {
+        let mut pending = HashMap::new();
+
+        for leaf_id in 1..=8 {
+            let (_report_tx, report_rx) = std::sync::mpsc::channel();
+            queue_fast_connect_failure(&mut pending, leaf_id, "/fixture/worktree", report_rx);
         }
 
-        assert!(
-            !state.state_home().join("thegn/thegn.db").exists(),
-            "local fast-fail cycles must skip DB-backed provider resolution"
-        );
+        assert_eq!(pending.len(), 8);
+        assert!(pending.contains_key(&1));
     }
 
     fn running_dispatch(db: &Db) -> (i64, DispatchRunRef) {

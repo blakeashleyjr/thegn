@@ -13,6 +13,7 @@ use crate::agent_configs::with_provision_timeout;
 use crate::remote_sync::ssh_none_guard;
 use anyhow::Context;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use thegn_core::config::Config;
 use thegn_core::db::Db;
 
@@ -2108,17 +2109,17 @@ mod native_health {
 
     const COOLDOWN: Duration = Duration::from_secs(30);
 
-    fn reg() -> &'static Mutex<HashMap<String, Instant>> {
-        static R: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    fn reg() -> &'static Mutex<HashMap<String, (Instant, bool)>> {
+        static R: OnceLock<Mutex<HashMap<String, (Instant, bool)>>> = OnceLock::new();
         R.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
-    pub(super) fn report(provider: &str, ok: bool) {
+    pub(super) fn report(provider: &str, ok: bool, reported_at: Instant) {
         let mut g = reg().lock().unwrap();
-        if ok {
-            g.remove(provider);
-        } else {
-            g.insert(provider.to_string(), Instant::now());
+        if g.get(provider)
+            .is_none_or(|(existing_at, _)| reported_at >= *existing_at)
+        {
+            g.insert(provider.to_string(), (reported_at, ok));
         }
     }
 
@@ -2127,14 +2128,21 @@ mod native_health {
             .lock()
             .unwrap()
             .get(provider)
-            .is_none_or(|t| t.elapsed() >= COOLDOWN)
+            .is_none_or(|(reported_at, ok)| *ok || reported_at.elapsed() >= COOLDOWN)
     }
 }
 
 /// Report a native-exec connect/exec outcome for `provider` (drives the
 /// `exec = "auto"` fallback cooldown). Called from the pane relay + the bridge.
 pub(crate) fn native_exec_report(provider: &str, ok: bool) {
-    native_health::report(provider, ok);
+    native_health::report(provider, ok, Instant::now());
+}
+
+/// Report an outcome at the time it was observed, even when resolving its
+/// provider required off-thread I/O. Older observations cannot replace newer
+/// recovery reports.
+pub(crate) fn native_exec_report_at(provider: &str, ok: bool, reported_at: Instant) {
+    native_health::report(provider, ok, reported_at);
 }
 
 /// Whether `provider`'s native exec is currently considered healthy (no recent
