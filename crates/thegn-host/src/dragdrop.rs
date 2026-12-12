@@ -160,7 +160,22 @@ fn markdown_link(path: &str) -> String {
         .rsplit(['/', '\\'])
         .find(|s| !s.is_empty())
         .unwrap_or(path);
-    format!("[{name}]({path})")
+    let mut label = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if matches!(ch, '\\' | '[' | ']') {
+            label.push('\\');
+        }
+        label.push(ch);
+    }
+    let mut destination = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~') {
+            destination.push(char::from(byte));
+        } else {
+            destination.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    format!("[{label}]({destination})")
 }
 
 #[cfg(test)]
@@ -206,6 +221,14 @@ mod tests {
         assert_eq!(
             drop_payload(DropTarget::Markdown, &f("README")),
             Some("[README](README)".to_string())
+        );
+    }
+
+    #[test]
+    fn markdown_drop_escapes_label_and_encodes_destination() {
+        assert_eq!(
+            drop_payload(DropTarget::Markdown, &f("docs/a [draft](v1).md")),
+            Some("[a \\[draft\\](v1).md](docs/a%20%5Bdraft%5D%28v1%29.md)".to_string())
         );
     }
 

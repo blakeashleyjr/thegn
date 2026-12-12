@@ -25,14 +25,15 @@
 - [x] 2.1 Mouse-seam drag model: press-on-tree-row → drag, release-over-target →
       action (terminal path-insert vs markdown-link insert) — **unit tests** for
       the pure target-resolution + payload-formatting logic. (`src/dragdrop.rs`.)
-- [x] 2.2 Wire the drag model into the existing TUI mouse event handling
-      (in-process panes only; TUI-limited). Shipped b150: `run.rs` mouse loop
-      (`file_drag: Option<dragdrop::FileDrag>`, `dragdrop::pane_at`) with
-      shell-safe insertion via `dragdrop.rs` (`shell_quote`; tests
+- [ ] 2.2 Wire the drag model into the existing TUI mouse event handling
+      (in-process panes only; TUI-limited). Shipped b150 for terminal panes:
+      `run.rs` arms a file-row drag, hit-tests displayed center panes and
+      inserts shell-safe paths through bracketed paste. Editor and preview
+      target resolution, live TUI check and e2e coverage remain open. Pure
+      payload tests include
       `terminal_drop_quotes_paths_with_spaces_and_quotes`,
-      `terminal_drop_refuses_control_characters`) and bracketed paste through
-      `pane_writer::build_paste_bytes`. Live TUI check and e2e coverage remain
-      open (see Validate).
+      `terminal_drop_refuses_control_characters`, and
+      `markdown_drop_escapes_label_and_encodes_destination`.
 
 ## 3. Quick-Open two-pass ranking (M 777)
 

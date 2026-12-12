@@ -740,7 +740,7 @@
           "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "Viewer and ranking foundations shipped; preview fallbacks and drag targets remain."
+      "summary": "Viewer, ranking and preview fallback routes shipped; drag reaches terminal panes only, while editor/preview targets and live TUI/e2e proof remain."
     },
     {
       "change": "add-voice-mode",
@@ -880,7 +880,7 @@
           "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "Search and replace shipped; document, archive, and binary preview routes remain."
+      "summary": "Search and replace plus document, archive and binary preview routes shipped; THE-135 drag target integration and the deferred e2e baseline remain."
     },
     {
       "change": "add-workspace-zones",

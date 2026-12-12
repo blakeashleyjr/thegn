@@ -92,6 +92,45 @@ Puppeteer cache path. Host `PUPPETEER_CACHE_DIR` and
 - **THEN** its cells render in order with code cells highlighted, markdown cells
   shown as text, and image outputs noted for the graphics path
 
+#### Scenario: Word documents fall back to bounded extracted text
+
+- **WHEN** the user previews a `.docx` file
+- **THEN** the preview pane shows extracted document paragraphs within its
+  line and character limits, or a clear unavailable message when extraction
+  cannot proceed
+
+#### Scenario: Archives fall back to a bounded entry listing
+
+- **WHEN** the user previews a zip-based or tar archive
+- **THEN** the preview pane shows a bounded list of sanitized entry names and
+  indicates when the listing is truncated
+
+#### Scenario: Unsupported binary files fall back to hex
+
+- **WHEN** the user previews an unrecognized binary file
+- **THEN** the preview pane shows a hex dump of its bounded prefix instead of
+  reporting that the file is unpreviewable
+
+### Requirement: Dragging a file inserts a context-safe payload
+
+Dragging a file row SHALL insert a shell-quoted repo-relative path into a
+terminal pane. A markdown link SHALL be inserted only when the drop target is a
+markdown-compatible editor or preview surface. Paths containing control
+characters SHALL be refused, and a click without pointer movement SHALL remain
+a row selection.
+
+#### Scenario: Drop a file on a terminal pane
+
+- **WHEN** the user drags a file row onto a terminal pane
+- **THEN** its shell-safe path is pasted without being executed
+
+#### Scenario: Drop a file on a markdown-compatible surface
+
+- **WHEN** the user drags a file row onto an editor or preview that accepts
+  markdown link insertion
+- **THEN** a valid markdown link with an escaped label and encoded path is
+  inserted
+
 ### Requirement: The file manager is a provider seam
 
 The drawer's file manager SHALL be a provider seam (`thegn_core::seam`
