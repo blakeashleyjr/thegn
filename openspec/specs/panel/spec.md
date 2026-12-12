@@ -278,6 +278,11 @@ the existing off-loop `PrReview` runner and sandbox/isolation-floor policy. With
 no target, or on a fail-closed isolation-floor miss, the action SHALL report why
 and do nothing. Remote text entering a PTY SHALL have terminal controls stripped
 and embedded bracketed-paste terminators neutralized.
+Review metadata such as paths SHALL use the shared single-line terminal text
+policy; ordinary line breaks in framed comment and diff bodies SHALL remain
+readable. Feedback SHALL be bounded to 32 KiB of UTF-8 bytes, report both
+aggregate and per-field clipping with a truncation marker, and close any open
+data frames before that marker.
 
 #### Scenario: Selected thread is pasted to a live agent
 
@@ -298,6 +303,19 @@ and embedded bracketed-paste terminators neutralized.
 
 - **WHEN** a comment contains terminal controls or an embedded bracketed-paste terminator
 - **THEN** the controls are stripped and the marker is neutralized before one non-submitting paste is written
+
+#### Scenario: Review feedback is clipped safely
+
+- **WHEN** a comment field or the aggregate handoff exceeds its bound, including
+  with multibyte UTF-8 text
+- **THEN** the handoff stays within 32 KiB, ends with a truncation marker, and
+  keeps every emitted data frame balanced
+
+#### Scenario: Review metadata contains a line break
+
+- **WHEN** a review path contains a newline
+- **THEN** the path remains on its metadata line while ordinary body newlines
+  remain inside their framed body
 
 ### Requirement: The panel separator drag grabs a two-column band
 

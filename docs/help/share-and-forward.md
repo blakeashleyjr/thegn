@@ -145,6 +145,13 @@ limited to one per minute per reason across the process. With `THEGN_PERF=1`,
 the perf rollup also reports per-interval rejection counts when any have
 changed.
 
+Reverse-forward targets use `5432` for the same loopback port inside and
+outside the sandbox, `8080:5432` for a different host loopback port, or
+`8080:db.lan:5432` for an explicit host. Explicit targets accept DNS names,
+IPv4 literals, and bracketed IPv6 literals with nonzero ports. Extra separators
+and malformed address brackets are rejected before a listener starts; parsing
+checks syntax without resolving DNS.
+
 ## Frontend preview discovery (`[preview]`)
 
 When `[preview] enabled = true`, thegn discovers a target from explicit

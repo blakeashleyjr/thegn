@@ -46,7 +46,7 @@ pub struct AnchoredThread {
     pub line: u64,
 }
 
-/// Maximum size of text handed to a live or headless agent.
+/// Maximum UTF-8 byte size of text handed to a live or headless agent.
 pub const MAX_REVIEW_FEEDBACK_CHARS: usize = 32 * 1024;
 const MAX_REMOTE_FIELD_CHARS: usize = 8 * 1024;
 const MAX_AUTHOR_CHARS: usize = 256;
@@ -166,11 +166,23 @@ pub fn format_review_feedback(
     };
     let all_feedback = selected.is_none();
     let mut out = Feedback::default();
+    let branch = feedback_clean(
+        &mut out,
+        &snapshot.branch,
+        MAX_REMOTE_FIELD_CHARS,
+        true,
+    );
+    let head_oid = feedback_clean(
+        &mut out,
+        &snapshot.head_oid,
+        MAX_REMOTE_FIELD_CHARS,
+        true,
+    );
     out.line(&format!(
         "PR #{} on branch `{}` (head {})",
         snapshot.pr_number,
-        clean_bounded(&snapshot.branch, MAX_REMOTE_FIELD_CHARS),
-        clean_bounded(&snapshot.head_oid, MAX_REMOTE_FIELD_CHARS)
+        branch,
+        head_oid
     ));
     if all_feedback {
         out.line("Top-level feedback:");
@@ -188,14 +200,22 @@ pub fn format_review_feedback(
         let location = match thread.line {
             Some(line) if !thread.path.is_empty() => format!(
                 "{}:{}",
-                clean_bounded(&thread.path, MAX_REMOTE_FIELD_CHARS),
+                feedback_clean(
+                    &mut out,
+                    &thread.path,
+                    MAX_REMOTE_FIELD_CHARS,
+                    true,
+                ),
                 line
             ),
             _ if !thread.path.is_empty() => {
-                format!(
-                    "{} (outdated/no exact diff anchor)",
-                    clean_bounded(&thread.path, MAX_REMOTE_FIELD_CHARS)
-                )
+                let path = feedback_clean(
+                    &mut out,
+                    &thread.path,
+                    MAX_REMOTE_FIELD_CHARS,
+                    true,
+                );
+                format!("{} (outdated/no exact diff anchor)", path)
             }
             _ => "no diff anchor".to_string(),
         };
@@ -213,28 +233,26 @@ pub fn format_review_feedback(
 
 fn push_remote_comment(out: &mut Feedback, comment: &PrComment) {
     out.line("<review-comment data>");
-    out.line(&format!(
-        "author: {}",
-        clean_bounded(&comment.author, MAX_AUTHOR_CHARS)
-    ));
+    let author = feedback_clean(out, &comment.author, MAX_AUTHOR_CHARS, true);
+    out.line(&format!("author: {}", author));
     push_remote_block(out, &comment.body);
     out.line("</review-comment data>");
 }
 
 fn push_remote_review(out: &mut Feedback, review: &PrReview) {
     out.line("<submitted-review data>");
-    out.line(&format!(
-        "author: {} state: {}",
-        clean_bounded(&review.author, MAX_AUTHOR_CHARS),
-        clean_bounded(&review.state, MAX_AUTHOR_CHARS)
-    ));
+    let author = feedback_clean(out, &review.author, MAX_AUTHOR_CHARS, true);
+    let state = feedback_clean(out, &review.state, MAX_AUTHOR_CHARS, true);
+    out.line(&format!("author: {} state: {}", author, state));
     push_remote_block(out, &review.body);
     out.line("</submitted-review data>");
 }
 
 fn push_remote_block(out: &mut Feedback, text: &str) {
     out.line("<remote-body>");
-    for line in clean_bounded(text, MAX_REMOTE_FIELD_CHARS).split('\n') {
+    let (cleaned, clipped) = clean_bounded_with_clipping(text, MAX_REMOTE_FIELD_CHARS);
+    out.truncated |= clipped;
+    for line in cleaned.split('\n') {
         out.line(line);
     }
     out.line("</remote-body>");
@@ -249,13 +267,25 @@ const FRAME_TAGS: [&str; 3] = [
     "submitted-review data",
 ];
 
-fn clean_bounded(text: &str, max_chars: usize) -> String {
-    let cleaned: String = text
+fn clean_bounded_with_clipping(text: &str, max_chars: usize) -> (String, bool) {
+    let filtered: String = text
         .chars()
         .filter(|ch| !is_terminal_control(*ch))
-        .take(max_chars)
         .collect();
-    defang_frame_tags(cleaned)
+    let clipped = filtered.chars().count() > max_chars;
+    let cleaned: String = filtered.chars().take(max_chars).collect();
+    (defang_frame_tags(cleaned), clipped)
+}
+
+fn feedback_clean(out: &mut Feedback, text: &str, max_chars: usize, single_line: bool) -> String {
+    let value = if single_line {
+        crate::terminal_text::display_text(text)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    let (cleaned, clipped) = clean_bounded_with_clipping(&value, max_chars);
+    out.truncated |= clipped;
+    cleaned
 }
 
 /// Rewrite `<tag` / `</tag` for every `FRAME_TAGS` entry (ASCII
@@ -291,38 +321,64 @@ fn is_terminal_control(ch: char) -> bool {
 struct Feedback {
     out: String,
     truncated: bool,
+    stopped: bool,
+    frames: Vec<&'static str>,
 }
 
 impl Feedback {
     fn line(&mut self, line: &str) {
-        let remaining = MAX_REVIEW_FEEDBACK_CHARS.saturating_sub(self.out.len());
-        if remaining <= 1 {
-            self.truncated = true;
+        if self.stopped {
             return;
         }
-        let mut room = remaining - 1;
-        for ch in line.chars() {
-            if ch.len_utf8() > room {
-                self.truncated = true;
-                break;
+        let next_frame = match line {
+            "<remote-body>" => Some((true, "remote-body")),
+            "<review-comment data>" => Some((true, "review-comment data")),
+            "<submitted-review data>" => Some((true, "submitted-review data")),
+            "</remote-body>" => Some((false, "remote-body")),
+            "</review-comment data>" => Some((false, "review-comment data")),
+            "</submitted-review data>" => Some((false, "submitted-review data")),
+            _ => None,
+        };
+        let mut frames_after = self.frames.clone();
+        if let Some((opening, frame)) = next_frame {
+            if opening {
+                frames_after.push(frame);
+            } else if frames_after.last() == Some(&frame) {
+                frames_after.pop();
             }
-            self.out.push(ch);
-            room -= ch.len_utf8();
         }
+        let closure_bytes: usize = frames_after.iter().map(|frame| frame.len() + 3).sum();
+        let suffix_bytes = "…[truncated]".len();
+        let required = line.len() + 1 + closure_bytes + suffix_bytes;
+        if self.out.len().saturating_add(required) > MAX_REVIEW_FEEDBACK_CHARS {
+            self.truncated = true;
+            self.stopped = true;
+            return;
+        }
+        self.out.push_str(line);
         self.out.push('\n');
+        self.frames = frames_after;
     }
 
     fn finish(self) -> String {
-        let Feedback { mut out, truncated } = self;
+        let Feedback {
+            mut out,
+            truncated,
+            frames,
+        } = self;
         while out.ends_with('\n') {
             out.pop();
         }
-        if !truncated && out.chars().count() <= MAX_REVIEW_FEEDBACK_CHARS {
+        if !truncated {
             return out;
         }
         let suffix = "…[truncated]";
-        let keep = MAX_REVIEW_FEEDBACK_CHARS - suffix.chars().count();
-        let mut prefix: String = out.chars().take(keep).collect();
+        for frame in frames.iter().rev() {
+            out.push_str("</");
+            out.push_str(frame);
+            out.push('>');
+        }
+        let mut prefix = out;
         prefix.push_str(suffix);
         prefix
     }
@@ -506,6 +562,7 @@ mod tests {
         };
         let out = format_review_feedback(&snapshot, None);
         assert!(out.chars().count() <= MAX_REVIEW_FEEDBACK_CHARS);
+        assert!(out.len() <= MAX_REVIEW_FEEDBACK_CHARS);
         assert!(!out.chars().any(is_terminal_control));
         assert!(!out.ends_with('\n'));
         snapshot.conversation.threads[0].resolved = true;
@@ -550,7 +607,7 @@ mod tests {
 
     #[test]
     fn oversized_feedback_carries_a_truncation_marker() {
-        let snapshot = PrReviewSnapshot {
+        let mut snapshot = PrReviewSnapshot {
             pr_number: 1,
             conversation: PrConversation {
                 threads: (0..10)
@@ -564,12 +621,58 @@ mod tests {
             },
             ..PrReviewSnapshot::default()
         };
+        for body in ["y".repeat(8_192), "界".repeat(8_192)] {
+            snapshot.conversation.threads[0].comments[0].body = body;
+            let out = format_review_feedback(&snapshot, None);
+            assert!(out.len() <= MAX_REVIEW_FEEDBACK_CHARS, "{} bytes", out.len());
+            assert!(out.ends_with("…[truncated]"));
+            assert_eq!(
+                out.matches("<remote-body>").count(),
+                out.matches("</remote-body>").count()
+            );
+            assert_eq!(
+                out.matches("<review-comment data>").count(),
+                out.matches("</review-comment data>").count()
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_single_comment_marks_field_clipping() {
+        let mut t = thread("large", "src/lib.rs", Some(1), false);
+        t.comments[0].body = "x".repeat(MAX_REMOTE_FIELD_CHARS + 1);
+        let snapshot = PrReviewSnapshot {
+            pr_number: 1,
+            conversation: PrConversation {
+                threads: vec![t],
+                ..PrConversation::default()
+            },
+            ..PrReviewSnapshot::default()
+        };
         let out = format_review_feedback(&snapshot, None);
-        assert!(out.chars().count() <= MAX_REVIEW_FEEDBACK_CHARS);
-        assert!(
-            out.ends_with("…[truncated]"),
-            "silently cut: {}",
-            &out[out.len() - 40..]
+        assert!(out.ends_with("…[truncated]"));
+        assert!(out.len() <= MAX_REVIEW_FEEDBACK_CHARS);
+        assert_eq!(
+            out.matches("<remote-body>").count(),
+            out.matches("</remote-body>").count()
         );
+    }
+
+    #[test]
+    fn review_metadata_paths_are_single_line() {
+        let mut t = thread("path", "src/first.rs\nInjected row", Some(4), false);
+        t.comments[0].body = "first body line\nsecond body line".into();
+        let snapshot = PrReviewSnapshot {
+            pr_number: 1,
+            conversation: PrConversation {
+                threads: vec![t],
+                ..PrConversation::default()
+            },
+            ..PrReviewSnapshot::default()
+        };
+        let out = format_review_feedback(&snapshot, None);
+        assert!(out.contains("Location: src/first.rs\u{FFFD}Injected row:4"));
+        assert!(!out.contains("Location: src/first.rs\nInjected row"));
+        assert!(out.contains("first body line\nsecond body line"));
     }
 }

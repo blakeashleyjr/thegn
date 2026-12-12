@@ -353,10 +353,18 @@ impl AlertState {
         let margin = cfg.clear_margin.clamp(0.0, 0.9);
 
         for m in AlertMetric::ALL {
+            let rule = cfg.rule(m);
+            if self.latches[m.index()].fired > AlertLevel::Ok
+                && rule.threshold(self.latches[m.index()].fired).is_none()
+            {
+                // A live reload can disable this metric's fired level while
+                // the host omits the now-unneeded reading. Drop the stale
+                // schedule before absence can preserve it indefinitely.
+                self.latches[m.index()] = Default::default();
+            }
             // Rule 4: an absent reading is not an observation. Leave the latch
             // exactly as it was.
             let Some(v) = r.get(m) else { continue };
-            let rule = cfg.rule(m);
 
             let now_level = if rule.breaches(v, AlertLevel::Critical, m) {
                 AlertLevel::Critical
@@ -795,6 +803,40 @@ mod tests {
         assert_eq!(ev[0].level, AlertLevel::Warn);
         assert_eq!(ev[0].threshold, 48.0);
         assert_eq!(ev[0].message(), "Disk fill ETA 30h (warn 48h)");
+    }
+
+    #[test]
+    fn disabling_disk_eta_without_samples_clears_its_latch_before_reenable() {
+        let mut c = ResolvedAlerts {
+            sustain_secs: 10,
+            repeat_secs: 60,
+            ..Default::default()
+        };
+        c.set(
+            AlertMetric::DiskEta,
+            AlertRule {
+                warn: 48.0,
+                critical: 12.0,
+            },
+        );
+        let eta = |h: f32| AlertReading {
+            disk_eta_hours: Some(h),
+            ..Default::default()
+        };
+        let mut s = AlertState::new();
+        s.observe(&eta(30.0), &c, 0);
+        assert_eq!(s.observe(&eta(30.0), &c, 10 * SEC).len(), 1);
+        c.set(AlertMetric::DiskEta, AlertRule::default());
+        assert!(s.observe(&AlertReading::default(), &c, 11 * SEC).is_empty());
+        c.set(
+            AlertMetric::DiskEta,
+            AlertRule {
+                warn: 48.0,
+                critical: 12.0,
+            },
+        );
+        assert!(s.observe(&eta(30.0), &c, 100 * SEC).is_empty());
+        assert_eq!(s.observe(&eta(30.0), &c, 110 * SEC).len(), 1);
     }
 
     #[test]

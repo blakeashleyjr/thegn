@@ -116,6 +116,7 @@ pub struct FrameDecoder {
 pub enum DecodeError {
     UnknownType(u8),
     PayloadTooLarge(usize),
+    InvalidControlFrameLength(usize),
 }
 
 impl FrameDecoder {
@@ -144,6 +145,9 @@ impl FrameDecoder {
         let len = u32::from_be_bytes([self.buf[5], self.buf[6], self.buf[7], self.buf[8]]) as usize;
         if len > MAX_FRAME_PAYLOAD {
             return Err(DecodeError::PayloadTooLarge(len));
+        }
+        if matches!(t, T_OPEN | T_CLOSE) && len != 0 {
+            return Err(DecodeError::InvalidControlFrameLength(len));
         }
         let total = 9 + len;
         if self.buf.len() < total {
@@ -226,7 +230,9 @@ impl FrameDecoder {
         }
         let known = matches!(self.buf[0], T_OPEN | T_DATA | T_CLOSE);
         let len = u32::from_be_bytes([self.buf[5], self.buf[6], self.buf[7], self.buf[8]]) as usize;
-        known && len <= MAX_FRAME_PAYLOAD
+        known
+            && len <= MAX_FRAME_PAYLOAD
+            && (!matches!(self.buf[0], T_OPEN | T_CLOSE) || len == 0)
     }
 }
 
@@ -236,9 +242,11 @@ impl FrameDecoder {
 /// - `"8080:5432"`       → `(8080, "127.0.0.1:5432")` (host loopback port)
 /// - `"8080:db.lan:5432"`→ `(8080, "db.lan:5432")` (explicit host:port)
 ///
-/// `None` on a malformed/empty spec, including port `0` on either side and an
-/// explicit target whose host is empty or whose port is not a valid `u16`. Used for `[sandbox.home] reverse_forwards`
-/// (host DB/API + host-bound MCP servers reachable from the sandbox).
+/// `None` on a malformed/empty spec, including port `0` on either side, an
+/// invalid explicit host, or a target port that is not a valid `u16`. Explicit
+/// hosts are DNS names, IPv4 literals, or bracketed IPv6 literals; parsing does
+/// not resolve DNS. Used for `[sandbox.home] reverse_forwards` (host DB/API +
+/// host-bound MCP servers reachable from the sandbox).
 pub fn parse_reverse_forward(spec: &str) -> Option<(u16, String)> {
     let s = spec.trim();
     if s.is_empty() {
@@ -256,7 +264,7 @@ pub fn parse_reverse_forward(spec: &str) -> Option<(u16, String)> {
             let host = match rest.rsplit_once(':') {
                 Some((h, hp)) => {
                     let h = h.trim();
-                    if h.is_empty() {
+                    if !valid_target_host(h) {
                         return None;
                     }
                     format!("{h}:{}", port(hp)?)
@@ -266,6 +274,30 @@ pub fn parse_reverse_forward(spec: &str) -> Option<(u16, String)> {
             Some((sandbox_port, host))
         }
     }
+}
+
+fn valid_target_host(host: &str) -> bool {
+    if let Some(ipv6) = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')) {
+        return ipv6.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    if host.is_empty() || host.chars().any(|ch| matches!(ch, '[' | ']' | ':')) {
+        return false;
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    let hostname = host.strip_suffix('.').unwrap_or(host);
+    hostname.len() <= 253
+        && !hostname.is_empty()
+        && hostname.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label.as_bytes()[0].is_ascii_alphanumeric()
+                && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
 }
 
 #[cfg(test)]
@@ -403,6 +435,19 @@ mod tests {
     }
 
     #[test]
+    fn rejects_payload_on_open_and_close_frames() {
+        for tag in [T_OPEN, T_CLOSE] {
+            let mut d = FrameDecoder::new();
+            d.push(&[tag, 0, 0, 0, 1, 0, 0, 0, 1, b'x']);
+            assert_eq!(
+                d.next_frame(),
+                Err(DecodeError::InvalidControlFrameLength(1))
+            );
+            assert!(!d.plausible_header());
+        }
+    }
+
+    #[test]
     fn empty_input_is_none() {
         let mut d = FrameDecoder::new();
         assert_eq!(d.next_frame().unwrap(), None);
@@ -488,6 +533,19 @@ mod tests {
     }
 
     #[test]
+    fn resync_does_not_misread_control_frame_id_as_a_header() {
+        let mut wire = vec![9, 1, 0, 0, 0, 0, 0, 0, 0];
+        wire.extend(encode(&Frame::Open(42)));
+        wire.extend(encode(&Frame::Close(42)));
+        let mut d = FrameDecoder::new();
+        d.push(&wire);
+        assert_eq!(d.next_frame(), Err(DecodeError::UnknownType(9)));
+        let (dropped, _) = d.resync(MAX_RESYNC_SKIP).expect("realigns");
+        assert_eq!(dropped, 9, "rejects the false Open header at byte one");
+        assert_eq!(d.drain().unwrap(), vec![Frame::Open(42), Frame::Close(42)]);
+    }
+
+    #[test]
     fn unknown_type_errors_without_waiting_for_its_payload() {
         // A garbage header claiming a 1000-byte payload must be rejected now,
         // not after the stream delivers 1000 more bytes.
@@ -502,6 +560,11 @@ mod tests {
         assert_eq!(parse_reverse_forward("8080::5432"), None);
         assert_eq!(parse_reverse_forward("8080:db.lan:http"), None);
         assert_eq!(parse_reverse_forward("8080:db.lan:99999"), None);
+        assert_eq!(parse_reverse_forward("8080:db.lan:extra:5432"), None);
+        assert_eq!(parse_reverse_forward("8080:[::1:5432"), None);
+        assert_eq!(parse_reverse_forward("8080:[::gg]:5432"), None);
+        assert_eq!(parse_reverse_forward("8080:::1:5432"), None);
+        assert_eq!(parse_reverse_forward("8080:db..lan:5432"), None);
         assert_eq!(parse_reverse_forward("0"), None);
         assert_eq!(parse_reverse_forward("0:5432"), None);
         assert_eq!(parse_reverse_forward("8080:0"), None);
