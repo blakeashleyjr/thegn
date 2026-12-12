@@ -23,43 +23,71 @@ below passes. This catalogue entry does not add a runtime provider.
 ### Supported use cases from vendor documentation
 
 - **Headless worktree jobs:** a workbench runs tests, builds and one-off
-  commands; `tesser exec` syncs first and streams the remote exit code. A
-  separate `tesser sync` uploads without running a command. To avoid the
-  implicit upload in `exec`, Tesser documents `tesser ssh <box> -- <argv>` for
-  a command in the existing box checkout without syncing first.
+  commands; `tesser exec` syncs first, streams command output and returns the
+  remote exit code. A separate `tesser sync` uploads without running a
+  command. To avoid the implicit upload in `exec`, Tesser documents
+  `tesser ssh <box> -- <argv>` for a command in the existing box checkout
+  without syncing first.
 - **Result retrieval:** `tesser pull <box> <paths...>` copies selected paths
   from `~/workspace` back to the same paths in the local worktree. A locally
   newer file is kept and named; `--force` replaces it. Files outside the
   worktree can be copied with rsync over `tesser ssh`.
 - **Box ownership and lifecycle:** each worktree has separate workbench and
-  service boxes. `tesser status` without an ID reports the current worktree's
-  box; `tesser ls` inventories boxes with worktree and ID; `tesser rm` removes
-  a box and its disk. Sleep is free, and usage is billed while awake.
-- **Code path:** worktree content and Git history travel directly from laptop
-  to box over SSH. The control plane receives box metadata and status, not
-  file contents or diffs. Gitignored paths are skipped unless named through
-  the manifest's environment file mechanisms.
+  service boxes. A headless qualification should capture the explicit ID
+  printed by `tesser make`, then cross-check that ID with `tesser status
+  <box_id>` and `tesser ls --json`, including the listed worktree association.
+  Carry that same ID through `sync`, `ssh`, artifact retrieval and `rm`.
+  A bare `tesser status` describes the current worktree's box association;
+  that association alone does not prove which job owns the box. Likewise,
+  `ssh` with a service name can address the org's shared instance, so the
+  qualification should use the captured ID. Cleanup must confirm that the
+  second worktree's box remains present and unchanged. The documented timer
+  removes a sleeping workbench after 16 hours asleep, so delayed retrieval can
+  lose its disk without an explicit `rm`. Sleep is free, and usage is billed
+  while awake.
+- **Code path:** worktree files and Git history travel directly from laptop to
+  box over SSH. The vendor also documents that the control plane receives
+  committed service manifest text, values supplied with `tesser env set`, and
+  limited dev-server output and status events. `tesser env push` is a separate
+  route that sends ignored env files to a box over SSH. The control-plane data
+  flow therefore includes service configuration and potentially secret values;
+  it is broader than metadata-only. Gitignored paths are skipped by ordinary
+  sync unless named through the manifest's environment file mechanisms.
 
 ### Local edit → remote edit → second sync → retrieval
 
 The documented behavior supports separate upload, execution and retrieval
-commands, but does not establish safe concurrent editing. `exec` and `dev`
-upload before running; Tesser says the next sync overwrites the box copy.
-`pull` is selective and timestamp-based: it keeps a file that is newer on the
-laptop, but it does not describe a three-way merge, conflict marker, or remote
-deletion propagation. Therefore an unpulled remote edit can be overwritten by
-a later sync. A safe manual sequence is to pull the changed path before
-syncing again and resolve any local/remote conflict on the laptop. The docs do
-not prove this sequence preserves both sides under racing edits.
+commands, but does not establish safe concurrent editing. In a disposable
+worktree, make a local edit to one tracked file and upload it with `tesser sync
+<box_id>`. Edit that file remotely through `tesser ssh <box_id>`, then run a
+second `tesser sync <box_id>` while the local edit is still present. Tesser
+says the next sync overwrites the box copy, so the second upload can destroy
+the intervening remote edit. Retrieve with `tesser pull <box_id> <path>` and
+record which version remains. These are documented outcomes; the live
+qualification remains open.
 
-The required qualification should use one tracked file and one generated
-artifact: make a local edit, sync, make a remote edit, make a second local edit,
-pull the tracked path and artifact, then sync again. Record which versions
-survive, how conflicts are reported, whether deleted paths are handled, and
-whether an interrupted pull or sync leaves recoverable data. Until this is
-run, file round-tripping remains **still unverified**. If it fails or cannot
-be made deterministic, qualify Tesser only for headless builds/tests where
-Thegn uploads the source and retrieves command results or explicit artifacts.
+For recovery, before uploading again, copy the remote version over SSH to a
+separate local path, for example:
+
+```sh
+rsync -a -e 'tesser ssh' <box_id>:~/workspace/<path> <recovery-path>
+```
+
+Compare that copy with the local file, then reconcile both versions before the
+next upload. An in-place `tesser pull` is not a safe substitute: it copies to
+the same local path, keeps and names a file that is newer locally, and
+`--force` replaces that newer local file with the box copy. Thus the remote
+edit can be skipped when the local copy is newer, or the local edit can be
+replaced when the remote copy is newer. The CLI also says pull deletes nothing
+locally, so remote deletions do not propagate.
+
+The qualification should use one tracked file and one generated artifact.
+Record both copies after retrieval, the comparison and reconciliation, how
+conflicts are reported, whether deleted paths are handled, and whether an
+interrupted pull or sync leaves recoverable data. Until this is run, file
+round-tripping remains **still unverified**. If it fails or cannot be made
+deterministic, qualify Tesser only for headless builds/tests where Thegn
+uploads the source and retrieves command results or explicit artifacts.
 
 ### Thegn fit and remaining limits
 
