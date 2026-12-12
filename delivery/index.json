@@ -570,15 +570,51 @@
     },
     {
       "change": "add-runtime-session-split",
-      "lifecycle": "proposed",
-      "disposition": "strategic-unstarted",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
       "owners": [
         {
           "issue": "THE-111",
           "project": "Runtime Security & Host Architecture"
+        },
+        {
+          "issue": "THE-3246",
+          "project": "Client API & Remote Access"
+        },
+        {
+          "issue": "THE-3247",
+          "project": "Client API & Remote Access"
+        },
+        {
+          "issue": "THE-3248",
+          "project": "Client API & Remote Access"
+        },
+        {
+          "issue": "THE-3249",
+          "project": "Client API & Remote Access"
+        },
+        {
+          "issue": "THE-3250",
+          "project": "Client API & Remote Access"
+        },
+        {
+          "issue": "THE-3251",
+          "project": "Client API & Remote Access"
+        },
+        {
+          "issue": "THE-3252",
+          "project": "Client API & Remote Access"
+        },
+        {
+          "issue": "THE-3253",
+          "project": "Client API & Remote Access"
+        },
+        {
+          "issue": "THE-3256",
+          "project": "Client API & Remote Access"
         }
       ],
-      "summary": "Daemon-owned semantic session architecture has no implementation yet."
+      "summary": "Daemon-owned session model and session.apply on main's LayoutBinding; TUI split dispatch through SessionOp landed (1.4), D1-D6 open."
     },
     {
       "change": "add-safe-upgrade",

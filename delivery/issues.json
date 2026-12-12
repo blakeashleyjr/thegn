@@ -1537,6 +1537,69 @@
       "changes": [
         "add-cloud-workers"
       ]
+    },
+    {
+      "issue": "THE-3246",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-runtime-session-split"
+      ]
+    },
+    {
+      "issue": "THE-3247",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-runtime-session-split"
+      ]
+    },
+    {
+      "issue": "THE-3248",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-runtime-session-split"
+      ]
+    },
+    {
+      "issue": "THE-3249",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-runtime-session-split"
+      ]
+    },
+    {
+      "issue": "THE-3250",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-runtime-session-split"
+      ]
+    },
+    {
+      "issue": "THE-3251",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-runtime-session-split"
+      ]
+    },
+    {
+      "issue": "THE-3252",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-runtime-session-split"
+      ]
+    },
+    {
+      "issue": "THE-3253",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-runtime-session-split"
+      ]
+    },
+    {
+      "issue": "THE-3256",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-runtime-session-split"
+      ]
     }
   ]
 }

@@ -20,12 +20,14 @@ that each keep the render-decision invariants and the ~0%-idle contract green:
    A `LocalSession` impl wraps today's in-loop `Session` behavior-identically;
    `run.rs`'s ~30 structural-mutation sites route through the handle. No
    semantic change — pure seam.
-2. **Semantic session protocol.** New `EventFrame::SessionModel`/`LayoutDelta`/
-   `FocusChanged` frames (the daemon streams a _model_, not a framebuffer — each
-   client composes chrome at its own geometry) and `ControlApi`
-   `session_model`/`apply_layout`/`subscribe_layout`/`attach_session` verbs.
+2. **Semantic session protocol.** The daemon streams a _model_, not a
+   framebuffer — each client composes chrome at its own geometry — through the
+   `session.model` read verb, the `session/{id}` view topic, the `session.apply`
+   write verb (epoch- and revision-checked, deduped by client op id) and
+   `attach_session`. `sessions.layout` becomes a projection of the model, and
+   `sessions.layout_update` stays for one release.
 3. **`RemoteSession`.** A socket-backed `SessionHandle` whose mutations are
-   `apply_layout` RPCs and whose relay task turns layout deltas into loop wakeups
+   `session.apply` RPCs and whose relay task turns layout deltas into loop wakeups
    (waker pulse + chrome damage → a full frame — the sanctioned repaint path).
    Session persistence becomes daemon-owned (single writer; the DB stays a cache).
 4. **Whole-session attach + headless owner.** `attach_session`/`detach_session`
@@ -37,12 +39,14 @@ that each keep the render-decision invariants and the ~0%-idle contract green:
 
 - Roadmap: `tasks.md` **Group (runtime/client split)** — the keystone joining the
   AI-free shell to the client-agnostic runtime.
-- Spec: `control-plane` — ADDED session-model + layout ops + whole-session attach.
+- Spec: `control-plane` — ADDED session-model + `session.apply` layout ops +
+  whole-session attach.
   `event-loop` — MODIFIED loop-ownership requirement (delegates via `SessionHandle`).
 - Code: new `crates/thegn-host/src/session_handle.rs` (`SessionHandle` +
   `LocalSession`/`RemoteSession`); `control_wire::EventFrame` variants
-  (`SessionModel`/`LayoutDelta`/`FocusChanged`); `ControlApi` verbs (default impls
-  so no adapter churn beyond the daemon); `daemon/service.rs` session-model owner;
+  and the `session.model`/`session.apply` verbs plus the `session/{id}` topic;
+  the daemon model bound to `LayoutBinding` in
+  `crates/thegn-core/src/shared_layout.rs`; `daemon/service.rs` session-model owner;
   `session.rs` single-writer persist; `run.rs` structural-mutation sites routed
   through the handle. `render_plan` invariant tests extended (delta-induced Full,
   attached-quiet Skip).
@@ -65,5 +69,5 @@ change generalizes the daemon's existing PTY persistence to the _whole session_.
   break the render invariants.
 - **A new transport.** Reuses the existing HTTP/WS control plane + unix socket;
   no new IPC.
-- **Multi-client conflict resolution beyond "last interactive writer wins."**
-  Focus is server-authoritative; per-client cursor/selection stays local.
+- **Shared focus.** Focus, zoom and the shown tab stay per client; only the
+  binding's owner applies structural ops, guarded by epoch and revision.

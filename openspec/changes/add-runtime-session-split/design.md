@@ -24,12 +24,39 @@ chrome from one session. Cursor/selection/scroll are local.
 
 Streaming a composed framebuffer would push a whole-screen diff per daemon-side
 pane tick and force one geometry — breaking both the render invariants and
-multi-geometry clients. Instead extend `EventFrame` with `SessionModel { json }`
-(full snapshot; `CenterTree` already `Serialize`), `LayoutDelta { json }` (one
-structural mutation), and `FocusChanged { session, pane }`. Pane bytes keep
-riding the existing per-session `attach` streams. Reuse the existing
-`AttachKind::Observer`/`Interactive` "last interactive writer wins" rule for
-layout authority.
+multi-geometry clients. Instead the daemon publishes a semantic model and
+deltas; pane bytes keep riding the existing per-session `attach` streams.
+
+The protocol is fixed by the GUI catch-up programme (epic THE-3198, slices
+D1-D6; the programme's own change is `add-native-client`):
+
+- **Binding.** The daemon holds one `SessionModel` per session, bound to main's
+  authenticated `LayoutBinding` (owner, epoch) from
+  `crates/thegn-core/src/shared_layout.rs`. `sessions.layout` becomes a read
+  projection of that model (D2a).
+- **Read and stream.** `session.model` returns a snapshot with its revision; the
+  view topic `session/{id}` streams deltas. A daemon-enabled TUI seeds the model
+  and publishes it until the daemon owns it outright (D2b).
+- **Write.** `session.apply` carries `expected_epoch`, `base_rev`, an ordered
+  `SessionOp` list and a client op id, and replies `Ack`, `Delta` or
+  `NeedsSnapshot`. The daemon dedupes by client op id. `Hello.features`
+  advertises `session.ops.v1`; rearrangement ops are additionally gated on
+  `session.ops.rearrange.v1`. A client that cannot decode a delta calls
+  `Replica::resync` and re-reads the snapshot (D3a).
+- **Reducer.** One pure reducer, `thegn_ui_core::session::apply`, runs in the
+  daemon; `SessionOp` and `Reply` are the types from the parity branch's
+  `crates/thegn-ui-core/src/session/op.rs` (which land on main with the shared
+  crates). Main's host-local `SessionOp` (`crates/thegn-host/src/session.rs`,
+  task 1.4) is the seam the TUI routes through until then.
+- **Effects.** Pane spawn and release are daemon-only effects of an applied op,
+  so a lost reply followed by a retry spawns once. Idle client expiry is a
+  deadline in the event loop's shared earliest-deadline calculation, not a
+  detached sleeper (D3b).
+- **Authority.** Only the pairing that owns the binding may apply; observers
+  never mutate. Focus, zoom and the shown tab are per-client presentation state
+  and never cross the wire.
+- **Compatibility.** `sessions.layout_update` stays for one release after
+  `session.apply` lands and is removed in D6.
 
 ## Carving `run.rs` without a rewrite
 
@@ -44,12 +71,13 @@ are redirected.
 ## Risks and mitigations
 
 - **0%-idle across the socket:** the relay task pulses the client waker _only_ on
-  real damage-producing frames (pane bytes, this client's `LayoutDelta`/
-  `FocusChanged`); heartbeat/lease frames are dropped — the discipline
+  real damage-producing frames (pane bytes, `session/{id}` deltas);
+  heartbeat/lease frames are dropped — the discipline
   `daemon/client.rs::adapt` already follows. CI test: attached-but-quiet remote
   session ⇒ Skip on a spurious wake.
-- **Multi-client focus fights:** focus is server-authoritative; `apply_layout`
-  from an interactive client wins and is broadcast; each client re-derives.
+- **Multi-client focus fights:** focus is per client. Only structural ops go
+  through `session.apply`; each client keeps its own focus, zoom and shown tab,
+  so two clients never fight over them.
 - **Read-only main checkout:** unchanged — git already routes through the
   daemon's `GitBackend` seam; moving layout server-side doesn't touch it.
 - **DB double-writer:** persistence becomes single-writer (the daemon persists;
