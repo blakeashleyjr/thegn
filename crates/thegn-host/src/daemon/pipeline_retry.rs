@@ -256,8 +256,14 @@ async fn reconcile_pass(obs: &Arc<Observer>) {
                 "exit reconcile truncated; only the oldest running rows were checked"
             );
         }
-        for (id, session) in candidates {
+        for (id, session, stamped) in candidates {
             if let Some(tomb) = obs.svc.tombstone(&session).await {
+                // An attached exit that is already stamped was handled by the
+                // pane path. Do not feed it back through retry classification.
+                // Unstamped attached exits still need the normal stamp path.
+                if stamped && tomb.attached > 0 {
+                    continue;
+                }
                 tracing::debug!(target: "thegn::daemon", dispatch_id = id, "reconciling missed exit");
                 observe_exit(obs, session, tomb.exit_code);
             }
@@ -268,7 +274,7 @@ async fn reconcile_pass(obs: &Arc<Observer>) {
 fn reconcile_candidates(
     db: &thegn_core::db::Db,
     limit: usize,
-) -> anyhow::Result<(Vec<(i64, String)>, bool)> {
+) -> anyhow::Result<(Vec<(i64, String, bool)>, bool)> {
     let (rows, truncated) =
         db.list_roster_dispatches_with_status(&[AgentDispatchStatus::Running], limit)?;
     // Unstamped rows lost their exit entirely. A row still `running` with a
@@ -282,7 +288,7 @@ fn reconcile_candidates(
         .filter_map(|row| {
             row.session_id
                 .filter(|session| !session.is_empty())
-                .map(|session| (row.id, session))
+                .map(|session| (row.id, session, row.exited_at_ms.is_some()))
         })
         .collect();
     Ok((candidates, truncated))
@@ -1033,7 +1039,7 @@ mod tests {
         db.update_dispatch_status(newer, St::Running).unwrap();
 
         let (candidates, truncated) = reconcile_candidates(&db, 1).unwrap();
-        assert_eq!(candidates, vec![(oldest, "old-session".to_string())]);
+        assert_eq!(candidates, vec![(oldest, "old-session".to_string(), false)]);
         assert!(truncated, "the second running row must set truncation");
     }
 
@@ -1063,9 +1069,91 @@ mod tests {
         assert_eq!(
             candidates,
             vec![
-                (failed, "failed-session".to_string()),
-                (signalled, "signal-session".to_string()),
+                (failed, "failed-session".to_string(), true),
+                (signalled, "signal-session".to_string(), true),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_parks_stamped_headless_exit_and_skips_stamped_attached_exit() {
+        let (svc, _profile) = test_service(thegn_core::config::Config::default());
+        let headless = running_row(&svc, "linear:THE-1-headless", "aider");
+        let attached = running_row(&svc, "linear:THE-1-attached", "aider");
+        let unstamped_attached = running_row(&svc, "linear:THE-1-unstamped-attached", "aider");
+        {
+            let db = svc.db.lock().unwrap();
+            for (id, session) in [
+                (headless, "headless-session"),
+                (attached, "attached-session"),
+                (unstamped_attached, "unstamped-attached-session"),
+            ] {
+                db.bind_dispatch_session(id, session).unwrap();
+            }
+            for id in [headless, attached] {
+                let run = db.dispatch_run_ref(id).unwrap().unwrap();
+                db.stamp_dispatch_exit(&run, Some(1)).unwrap();
+            }
+        }
+        bury(&svc, "headless-session", b"", Some(1)).await;
+        bury(&svc, "attached-session", b"", Some(1)).await;
+        bury(&svc, "unstamped-attached-session", b"", Some(1)).await;
+        for session in ["attached-session", "unstamped-attached-session"] {
+            let mut tomb = svc
+                .tombs
+                .lock()
+                .await
+                .get(session, 0)
+                .unwrap()
+                .clone();
+            tomb.attached = 1;
+            svc.tombs.lock().await.insert(
+                session.into(),
+                tomb,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64,
+            );
+        }
+
+        let obs = Arc::new(Observer {
+            svc: svc.clone(),
+            pending: Mutex::new(HashSet::new()),
+            permits: tokio::sync::Semaphore::new(MAX_CONCURRENT_RETRIES),
+            overflowed: AtomicBool::new(false),
+            reconciling: AtomicBool::new(false),
+        });
+        reconcile_pass(&obs).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if obs.pending.lock().unwrap().is_empty() {
+                    let db = svc.db.lock().unwrap();
+                    let headless_row = db.get_dispatch(headless).unwrap().unwrap();
+                    let unstamped_attached_row =
+                        db.get_dispatch(unstamped_attached).unwrap().unwrap();
+                    if headless_row.status == AgentDispatchStatus::WaitingHuman
+                        && unstamped_attached_row.exit_code == Some(1)
+                    {
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reconciled headless exit should park");
+        assert!(obs.pending.lock().unwrap().is_empty());
+        let db = svc.db.lock().unwrap();
+        assert_eq!(
+            db.get_dispatch(attached).unwrap().unwrap().status,
+            AgentDispatchStatus::Running,
+            "the pane path retains ownership of an already-stamped attached exit"
+        );
+        assert_eq!(
+            db.get_dispatch(unstamped_attached).unwrap().unwrap().status,
+            AgentDispatchStatus::Running,
+            "an unstamped attached exit is stamped but not classified"
         );
     }
 

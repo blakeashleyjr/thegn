@@ -7,7 +7,9 @@
 //! - Accounts are polled when due (`last_poll_ms` + the account's effective
 //!   interval), at most [`MAX_ACCOUNTS_PER_TICK`] per tick, rotating by name
 //!   so none starves, and no account is started once its fetch could run past
-//!   [`TICK_BUDGET`] (the lease is renewed after the tick).
+//!   [`TICK_BUDGET`] (the first due account always starts; the elapsed-time
+//!   check applies to remaining accounts, and the lease is renewed after the
+//!   tick).
 //! - The first successful poll of an account, or the first after its
 //!   `config_digest` changed, is a baseline: at most
 //!   `inbox::FIRST_POLL_SURFACE` rows are written directly, with no routing,
@@ -130,10 +132,8 @@ pub(crate) fn tick_with(
         .enumerate()
     {
         // The first account of a tick always runs: its timeout is capped at
-        // `MAX_TIMEOUT_SECS` (== TICK_BUDGET), so any elapsed time at all
-        // would otherwise refuse a valid 120 s account forever, and with the
-        // rotation cursor never advancing past it, starve every account
-        // after it as well.
+        // `MAX_TIMEOUT_SECS` (== TICK_BUDGET). The elapsed-time check applies
+        // only to remaining accounts.
         if polled > 0 && started.elapsed() + fetch_timeout(account) > TICK_BUDGET {
             break;
         }
