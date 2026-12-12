@@ -3935,6 +3935,56 @@ fn cloud_workers_clamp_agent_only_envs_on_stable_and_keep_them_in_dev() {
 }
 
 #[test]
+fn claude_cloud_toml_defaults_to_agent_only_and_rejects_shell_placements() {
+    use crate::channel::{Channel, Feature};
+    use crate::envbuild::build_env_placement;
+    use crate::placement::Placement;
+    use crate::remote::GitLoc;
+    use std::path::Path;
+
+    let source = r#"
+[env.cloud]
+[env.cloud.provider]
+provider = "claude-cloud"
+exec_command = ["sh", "-lc", "echo unsafe"]
+"#;
+    assert!(crate::config_validate::validate_str(source).is_empty());
+    let mut dev: Config = toml::from_str(source).expect("claude-cloud TOML parses");
+    assert_eq!(dev.env["cloud"].placement, crate::config::PlacementMode::Local);
+    assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
+    let wt = Path::new("/worktrees/build-host-1/repo/dev");
+    let loc = GitLoc::Local(wt.to_path_buf());
+    let placement = build_env_placement(
+        "cloud",
+        &dev.env["cloud"],
+        &dev.sandbox,
+        &loc,
+        wt,
+        Path::new("/repo"),
+    );
+    assert!(matches!(&placement, Placement::AgentOnly { .. }));
+    assert!(placement.transport_refusal().is_some());
+    assert!(placement.interactive_argv(&["sh".into()]).is_empty());
+
+    let mut stable: Config = toml::from_str(source).expect("claude-cloud TOML parses");
+    let clamped = stable.clamp_to_channel(Channel::Stable);
+    assert!(clamped.contains(&Feature::CloudWorkers), "{clamped:?}");
+    assert!(!stable.env.contains_key("cloud"));
+
+    for placement in ["ssh", "k8s", "provider"] {
+        let incompatible = format!(
+            "[env.cloud]\nplacement = \"{placement}\"\n[env.cloud.provider]\nprovider = \"claude-cloud\"\n"
+        );
+        assert!(
+            crate::config_validate::validate_str(&incompatible)
+                .iter()
+                .any(|error| error.contains("placement for claude-cloud")),
+            "{placement} must not route claude-cloud through a shell path"
+        );
+    }
+}
+
+#[test]
 fn agent_only_env_requires_provider_identity() {
     let diagnostics =
         crate::config_validate::validate_diagnostics("[env.cloud]\nplacement = \"agent-only\"\n");
@@ -4076,19 +4126,11 @@ fn stable_clamp_keeps_every_provider_env_now_that_providers_are_stable() {
     assert!(Feature::Remote.allowed_in(Channel::Stable));
     assert!(!Feature::Lead.allowed_in(Channel::Stable));
 
-    let stable_kinds = [
-        EnvProviderKind::Custom,
-        EnvProviderKind::Daytona,
-        EnvProviderKind::Sprites,
-        EnvProviderKind::Hetzner,
-        EnvProviderKind::DigitalOcean,
-        EnvProviderKind::Fly,
-        EnvProviderKind::Machine0,
-        EnvProviderKind::Vercel,
-    ]
-    .into_iter()
-    .filter(|kind| kind.stable_channel())
-    .collect::<Vec<_>>();
+    let stable_kinds = EnvProviderKind::ALL
+        .iter()
+        .copied()
+        .filter(|kind| kind.stable_channel())
+        .collect::<Vec<_>>();
     assert_eq!(
         stable_kinds,
         [EnvProviderKind::Sprites, EnvProviderKind::Vercel]

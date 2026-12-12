@@ -208,6 +208,17 @@ pub(crate) fn build_env_placement(
     worktree: &Path,
     repo_root: &Path,
 ) -> Placement {
+    // Claude Cloud is a worker adapter, never a shell transport. Treat the
+    // default `local` placement as an omitted placement and clamp every
+    // programmatic caller to the shared agent-only refusal as well.
+    if crate::config_env_tables::EnvProviderKind::of(&envc.provider.provider)
+        == crate::config_env_tables::EnvProviderKind::ClaudeCloud
+    {
+        return Placement::AgentOnly {
+            provider: envc.provider.provider.trim().to_string(),
+            environment: environment.to_string(),
+        };
+    }
     let opt = |s: &str| {
         let t = s.trim();
         (!t.is_empty()).then(|| t.to_string())
@@ -512,6 +523,33 @@ mod tests {
                     .into()
             )
         );
+    }
+
+    #[test]
+    fn claude_cloud_default_placement_resolves_to_agent_only() {
+        use crate::config::EnvConfig;
+        let env: EnvConfig = toml::from_str(
+            r#"[provider]
+provider = "claude-cloud"
+exec_command = ["sh", "-lc", "echo unsafe"]
+"#,
+        )
+        .expect("provider table parses");
+        assert_eq!(env.placement, crate::config::PlacementMode::Local);
+        let sb = crate::config::SandboxConfig::default();
+        let wt = Path::new("/worktrees/build-host-1/repo/dev");
+        let loc = GitLoc::Local(wt.to_path_buf());
+        let placement = build_env_placement(
+            "cloud-dev",
+            &env,
+            &sb,
+            &loc,
+            wt,
+            Path::new("/repo"),
+        );
+        assert!(matches!(&placement, Placement::AgentOnly { .. }));
+        assert!(placement.transport_refusal().is_some());
+        assert!(placement.interactive_argv(&["sh".into()]).is_empty());
     }
 
     #[test]

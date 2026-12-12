@@ -37,10 +37,14 @@ fn managed_key_scope() -> thegn_core::config::ManagedKeyScope {
 /// different refs therefore cannot accidentally share a managed private key.
 pub(crate) fn managed_key_account(pc: &thegn_core::config::EnvProviderConfig) -> String {
     use thegn_core::config::EnvProviderKind as K;
-    let raw = if !pc.api_key_env.trim().is_empty() {
+    let kind = K::of(&pc.provider);
+    let raw = if kind == K::ClaudeCloud {
+        // Do not derive sandbox key custody from a worker's dispatch secret.
+        "default"
+    } else if !pc.api_key_env.trim().is_empty() {
         pc.api_key_env.trim()
     } else {
-        match K::of(&pc.provider) {
+        match kind {
             K::Sprites => "SPRITES_TOKEN",
             K::Daytona => "DAYTONA_API_KEY",
             K::Hetzner => "HCLOUD_TOKEN",
@@ -48,6 +52,8 @@ pub(crate) fn managed_key_account(pc: &thegn_core::config::EnvProviderConfig) ->
             K::Fly => "FLY_API_TOKEN",
             K::Machine0 => "MACHINE0_API_KEY",
             K::Vercel => "VERCEL_TOKEN",
+            // Agent-only worker providers do not use managed sandbox keys.
+            K::ClaudeCloud => "default",
             K::Custom => "default",
         }
     };
@@ -288,6 +294,8 @@ pub(crate) fn provider_for_inventory(
             let (key, token) = vercel_token(pc)?;
             vercel_provider_from(pc, "", &key, token).map(Provider::Vercel)
         }
+        // Agent-only workers are not sandbox inventory providers.
+        K::ClaudeCloud => Err("claude-cloud is an agent-only worker provider".to_string()),
         K::Custom => Err("custom provider has no inventory API".to_string()),
     }
 }
@@ -335,6 +343,8 @@ pub(crate) fn provider_for_named_with_key(
         }
         // No ssh: a managed keypair has no meaning for vercel.
         K::Vercel => vercel_provider_for(pc, name).map(Provider::Vercel),
+        // Agent-only workers have no sandbox provider construction path.
+        K::ClaudeCloud => None,
         // exec_command-driven: no lifecycle API to build a provider for.
         K::Custom => None,
     }
@@ -391,6 +401,8 @@ pub(crate) fn token_ref(pc: &thegn_core::config::EnvProviderConfig) -> Option<St
         K::Fly => "FLY_API_TOKEN",
         K::Machine0 => "MACHINE0_API_KEY",
         K::Vercel => "VERCEL_TOKEN",
+        // Worker credentials are resolved by the worker adapter, not sandbox token lookup.
+        K::ClaudeCloud => return None,
         K::Custom => return None,
     };
     Some(
@@ -1029,6 +1041,20 @@ mod tests {
         };
         assert!(provider_for_inventory(&vercel("team_A1", "prj_B2")).is_ok());
         assert!(provider_for_inventory(&vercel("", "")).is_err());
+    }
+
+    #[test]
+    fn claude_cloud_is_excluded_from_sandbox_provider_paths() {
+        let pc = thegn_core::config::EnvProviderConfig {
+            provider: "claude-cloud".into(),
+            api_key_env: "ROUTINE_TOKEN".into(),
+            exec_command: vec!["sh".into(), "-lc".into(), "echo unsafe".into()],
+            ..Default::default()
+        };
+        assert!(provider_for_inventory(&pc).is_err());
+        assert!(provider_for_named(&pc, "worker").is_none());
+        assert_eq!(token_ref(&pc), None);
+        assert_eq!(managed_key_account(&pc), "env:default");
     }
 
     #[test]
