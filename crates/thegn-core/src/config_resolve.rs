@@ -348,9 +348,39 @@ fn parse_bytes(s: &str) -> Option<u64> {
 fn parse_cpu_millis(s: &str) -> Option<u64> {
     let s = s.trim();
     if let Some(m) = s.strip_suffix('m') {
-        return m.trim().parse::<u64>().ok(); // best-effort: optional input: not-millicore syntax falls through to the float parse
+        return m.trim().parse::<u64>().ok();
     }
     parse_plain_decimal(s).map(|v| (v * 1000.0) as u64)
+}
+
+fn normalize_cpu_millis(millis: u64) -> String {
+    let whole = millis / 1000;
+    let fraction = millis % 1000;
+    if fraction == 0 {
+        return whole.to_string();
+    }
+    let fraction = format!("{fraction:03}");
+    format!("{whole}.{}", fraction.trim_end_matches('0'))
+}
+
+fn is_disabled_limit(value: &str, parse: fn(&str) -> Option<u64>) -> bool {
+    let value = value.trim();
+    value.is_empty()
+        || value.eq_ignore_ascii_case("off")
+        || value.eq_ignore_ascii_case("none")
+        || parse(value) == Some(0)
+}
+
+fn granted_under_limit(
+    trusted: Option<&str>,
+    requested: u64,
+    parse: fn(&str) -> Option<u64>,
+) -> bool {
+    match trusted {
+        None => true,
+        Some(trusted) if is_disabled_limit(trusted, parse) => true,
+        Some(trusted) => parse(trusted).is_some_and(|ceiling| requested <= ceiling),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -989,10 +1019,8 @@ fn clamp_limits(
                 json!(mem),
                 "a zero memory limit disables the cap downstream; a repo may not lift the trusted ceiling",
             )),
-            (Some(r), Some(b)) if r <= b => out.memory = Some(mem.clone()),
-            (Some(r), None) => {
-                let _ = r;
-                out.memory = Some(mem.clone());
+            (Some(r), _) if granted_under_limit(base.memory.as_deref(), r, parse_bytes) => {
+                out.memory = Some(r.to_string());
             }
             (Some(_), Some(_)) => events.push(ClampEvent::deny(
                 layer,
@@ -1000,6 +1028,13 @@ fn clamp_limits(
                 RepoFieldRule::CeilingIntersect,
                 json!(mem),
                 "requested memory limit exceeds the trusted ceiling",
+            )),
+            (Some(_), None) => events.push(ClampEvent::deny(
+                layer,
+                "sandbox.limits.memory",
+                RepoFieldRule::CeilingIntersect,
+                json!(mem),
+                "trusted memory ceiling cannot be compared",
             )),
             (None, _) => events.push(ClampEvent::deny(
                 layer,
@@ -1022,14 +1057,22 @@ fn clamp_limits(
                 json!(cpu),
                 "a zero cpu limit disables the cap downstream; a repo may not lift the trusted ceiling",
             )),
-            (Some(r), Some(b)) if r <= b => out.cpu = Some(cpu.clone()),
-            (Some(_), None) => out.cpu = Some(cpu.clone()),
+            (Some(r), _) if granted_under_limit(base.cpu.as_deref(), r, parse_cpu_millis) => {
+                out.cpu = Some(normalize_cpu_millis(r));
+            }
             (Some(_), Some(_)) => events.push(ClampEvent::deny(
                 layer,
                 "sandbox.limits.cpu",
                 RepoFieldRule::CeilingIntersect,
                 json!(cpu),
                 "requested cpu limit exceeds the trusted ceiling",
+            )),
+            (Some(_), None) => events.push(ClampEvent::deny(
+                layer,
+                "sandbox.limits.cpu",
+                RepoFieldRule::CeilingIntersect,
+                json!(cpu),
+                "trusted cpu ceiling cannot be compared",
             )),
             (None, _) => events.push(ClampEvent::deny(
                 layer,
@@ -1795,16 +1838,28 @@ fn limit_is_not_raised(
     base: Option<&String>,
     hinted: Option<&String>,
     parse: fn(&str) -> Option<u64>,
+    zero_disables: bool,
 ) -> bool {
     match (base.map(String::as_str), hinted.map(String::as_str)) {
         (None, None) => true,
-        (None, Some(hinted)) => parse(hinted).is_some(),
+        (None, Some(hinted)) => parse(hinted).is_some_and(|value| !zero_disables || value != 0),
         (Some(_), None) => false,
-        (Some(base), Some(hinted)) if base == hinted => true,
-        (Some(base), Some(hinted)) => match (parse(base), parse(hinted)) {
-            (Some(base), Some(hinted)) => hinted <= base,
-            _ => false,
-        },
+        (Some(base), Some(hinted)) => {
+            let hinted_value = parse(hinted);
+            if zero_disables && hinted_value == Some(0) {
+                return false;
+            }
+            if base == hinted {
+                return true;
+            }
+            let Some(hinted_value) = hinted_value else {
+                return false;
+            };
+            if is_disabled_limit(base, parse) {
+                return true;
+            }
+            parse(base).is_some_and(|base_value| hinted_value <= base_value)
+        }
     }
 }
 
@@ -1936,34 +1991,41 @@ fn repo_hint_weakens(
                     base.limits.cpu.as_ref(),
                     hinted.limits.cpu.as_ref(),
                     parse_cpu_millis,
+                    true,
                 ) || !limit_is_not_raised(
                     base.limits.memory.as_ref(),
                     hinted.limits.memory.as_ref(),
                     parse_bytes,
+                    true,
                 ) || !limit_is_not_raised(
                     base.limits.cpu_total.as_ref(),
                     hinted.limits.cpu_total.as_ref(),
                     parse_cpu_millis,
+                    true,
                 ) || (base.limits.cpu_total.is_none() && hinted.limits.cpu_total.is_some())
                     || !limit_is_not_raised(
                         base.limits.memory_total.as_ref(),
                         hinted.limits.memory_total.as_ref(),
                         parse_bytes,
+                        true,
                     )
                     || !limit_is_not_raised(
                         base.limits.memory_high.as_ref(),
                         hinted.limits.memory_high.as_ref(),
                         parse_bytes,
+                        false,
                     )
                     || !limit_is_not_raised(
                         base.limits.memory_swap.as_ref(),
                         hinted.limits.memory_swap.as_ref(),
                         parse_bytes,
+                        false,
                     )
                     || !limit_is_not_raised(
                         base.limits.memory_swap_total.as_ref(),
                         hinted.limits.memory_swap_total.as_ref(),
                         parse_bytes,
+                        false,
                     )
             }
             HintRule::Opaque => match *field {
@@ -2835,7 +2897,7 @@ mod tests {
             ("sandbox.on_dormant", Floor, "on_dormant = 'host'"),
             ("sandbox.network", Floor, "network = 'host'"),
             ("sandbox.file_access", Floor, "file_access = 'host'"),
-            ("sandbox.ports", Gated, "ports = ['8080:80']"),
+            ("sandbox.ports", AccumulateGated, "ports = ['8080:80']"),
             ("sandbox.gpu", Gated, "gpu = 'all'"),
             ("sandbox.limits", CeilingIntersect, "[limits]\ncpu = '8'"),
             (
@@ -4204,11 +4266,77 @@ mod tests {
     }
 
     #[test]
+    fn repo_limits_keep_unparseable_trusted_ceilings_and_surface_denials() {
+        let trusted = SandboxLimits {
+            cpu: Some("2e0".into()),
+            memory: Some("4gb".into()),
+            ..SandboxLimits::default()
+        };
+        let request = SandboxLimits {
+            cpu: Some("8".into()),
+            memory: Some("8g".into()),
+            ..SandboxLimits::default()
+        };
+        let mut events = Vec::new();
+        let kept = clamp_limits(&request, &trusted, &mut events, TrustLevel::Repo);
+        assert_eq!(kept.cpu.as_deref(), Some("2e0"));
+        assert_eq!(kept.memory.as_deref(), Some("4gb"));
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|event| event.granted.is_null()));
+    }
+
+    #[test]
+    fn repo_limits_can_tighten_explicitly_disabled_trusted_caps() {
+        let trusted = SandboxLimits {
+            cpu: Some("0".into()),
+            memory: Some("off".into()),
+            ..SandboxLimits::default()
+        };
+        let request = SandboxLimits {
+            cpu: Some("1".into()),
+            memory: Some("1g".into()),
+            ..SandboxLimits::default()
+        };
+        let mut events = Vec::new();
+        let tightened = clamp_limits(&request, &trusted, &mut events, TrustLevel::Repo);
+        assert!(events.is_empty());
+        assert_eq!(tightened.cpu.as_deref(), Some("1"));
+        assert_eq!(tightened.memory.as_deref(), Some("1073741824"));
+    }
+
+    #[test]
+    fn granted_repo_cpu_and_memory_limits_emit_systemd_caps() {
+        let trusted = SandboxLimits {
+            cpu: Some("2".into()),
+            memory: Some("4g".into()),
+            ..SandboxLimits::default()
+        };
+        let request = SandboxLimits {
+            cpu: Some("500m".into()),
+            memory: Some("32b".into()),
+            ..SandboxLimits::default()
+        };
+        let mut events = Vec::new();
+        let granted = clamp_limits(&request, &trusted, &mut events, TrustLevel::Repo);
+        assert!(events.is_empty());
+        assert_eq!(granted.cpu.as_deref(), Some("0.5"));
+        assert_eq!(granted.memory.as_deref(), Some("32"));
+
+        let args = crate::sandbox_cpucap::systemd_cap_args(&granted);
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "-p" && pair[1] == "CPUQuota=50%"));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "-p" && pair[1] == "MemoryMax=32"));
+    }
+
+    #[test]
     fn approved_repo_ports_accumulate_onto_trusted_ports() {
         let mut trusted = base();
-        trusted.ports = vec!["9000:9000".into()];
+        trusted.ports = vec!["9000:9000".into(), "9100:9100".into()];
         let mut request = overlay();
-        request.ports = Some(vec!["3000:3000".into(), "9000:9000".into()]);
+        request.ports = Some(vec!["3000:3000".into()]);
         let pending = classify_repo_overlay(request.clone(), &trusted, &Approvals::deny_all());
         assert!(pending.sanctioned.ports.is_none());
         let approvals =
@@ -4218,7 +4346,11 @@ mod tests {
         granted.sanctioned.apply(&mut effective);
         assert_eq!(
             effective.ports,
-            vec!["9000:9000".to_string(), "3000:3000".to_string()]
+            vec![
+                "9000:9000".to_string(),
+                "9100:9100".to_string(),
+                "3000:3000".to_string()
+            ]
         );
     }
 
@@ -4706,6 +4838,41 @@ mod tests {
         assert_eq!(env.name, "hostdev");
         assert_eq!(env.sandbox.profile, crate::config::SandboxProfile::Open);
         assert!(!resolved.events.iter().any(|event| event.key == "env"));
+    }
+
+    #[test]
+    fn repo_hint_with_disabled_cpu_cap_uses_default_and_surfaces_denial() {
+        let (repo, cfg) = repo_env_fixture(
+            r#"
+                [sandbox]
+                default_env = "safe"
+                limits.cpu = "2"
+                [env.safe]
+                [env.weaker.sandbox]
+                limits.cpu = "0"
+                limits.memory_swap = "0g"
+            "#,
+            "weaker",
+        );
+        let (env, resolved) = resolve_fixture(repo.path(), &cfg, None);
+        assert_eq!(env.name, "safe");
+        assert_eq!(env.sandbox.limits.cpu.as_deref(), Some("2"));
+        assert!(resolved.events.iter().any(|event| {
+            event.key == "env" && event.granted.is_null() && event.requested == json!("weaker")
+        }));
+
+        assert!(limit_is_not_raised(
+            Some(&"4g".to_string()),
+            Some(&"0g".to_string()),
+            parse_bytes,
+            false,
+        ));
+        assert!(limit_is_not_raised(
+            Some(&"2e0".to_string()),
+            Some(&"2e0".to_string()),
+            parse_cpu_millis,
+            true,
+        ));
     }
 
     #[test]
