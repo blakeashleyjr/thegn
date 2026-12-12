@@ -416,7 +416,7 @@ async fn gather_unattended(
     let db_open_db = Arc::clone(open_db);
     let leaf = ctx.row;
     let (rule, validations_green, paused, budget_ok, passed) =
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let db = db_open_db()?;
             let rule = rule_id
                 .as_deref()
