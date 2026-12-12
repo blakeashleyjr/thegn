@@ -63,3 +63,35 @@ sessions`, `resume`, and the scoped-serve keys (help ratchet: any new
 - [ ] 5.2 `docs/extending/`: how to add a harness (the seam recipe).
 - [ ] 5.3 Run `just ci` once at the end (includes openspec validate, catalog
       ratchets, control-schema snapshot, coverage).
+
+## THE-2456 qualification evidence
+
+This section records a source and test inventory for the archive qualification.
+Existing tests are named as evidence, not as executed results. The lane did not
+run test/build or `just` commands, and no runtime scenario is marked verified.
+The full review and residuals are in `.lane/report.md`.
+
+| Item | Current evidence | Qualification / residual |
+| --- | --- | --- |
+| 1.1 | `crates/thegn-core/src/harness.rs`; `registry_is_closed_and_ids_unique`, `caps_agree_with_ops` | Present in source; tests not run. |
+| 1.2 | `harness.rs`; `home_facts_match_the_pre_seam_provider_table`, `headless_templates_match_the_pre_seam_match_arms`, usage delegation tests; `crates/thegn-host/src/daemon/agent_open.rs` | Current registry and dispatch present; tests not run. |
+| 1.3 | `harness.rs`; `every_resume_impl_quotes_its_id`, `session_layout_matches_its_own_fixture`, `caps_agree_with_ops`, parser tests | Conformance cases present; 95% gate not run. |
+| 1.4 | `crates/thegn-core/src/agent_task.rs`; headless template tests; `crates/thegn-svc/src/usage.rs` | Delegation is visible in source; existing behavior tests not run. |
+| 2.1 | `crates/thegn-svc/src/sessions.rs`; `discovers_claude_sessions_with_summary_and_unlinked_flag`, `discovers_codex_rollouts_and_ignores_non_rollout_files`, `absent_store_yields_nothing_and_never_errors` | Bounded generic walker present; fixture tests not run. |
+| 2.2 | `crates/thegn-host/src/daemon/agent_open.rs`; `crates/thegn-core/src/harness.rs` | Registry lookup and home facts present; no runtime login-carry exercise. |
+| 2.3 | `crates/thegn-host/src/cmd/doctor.rs` | Harness probe source exists; no doctor invocation performed. |
+| 3.1 | `crates/thegn-core/src/capability.rs`, `crates/thegn-svc/src/control/routes.rs`, `http.rs`, `grpc.rs`, `crates/thegn-host/src/cmd/{agent,mcp}.rs` | Catalog declares `SurfaceSet::ALL`; no `agent.sessions` gap found. Catalog/transport tests not run. |
+| 3.2 | `crates/thegn-host/src/cmd/agent.rs`; `docs/help/cli.md` | CLI command and help listing present; no CLI invocation performed. |
+| 3.3 | `crates/thegn-host/src/daemon/agent_open.rs`; `resume_resolves_to_the_harness_resume_form`, `an_invalid_resume_id_is_refused_and_never_interpolated` | Exact native command and malformed-ID refusal are covered in source tests. Explicit well-formed but nonexistent IDs are not checked against discovery before command construction; THE-2456 must resolve or accept this residual. Tests not run. |
+| 3.4 | `crates/thegn-core/src/config.rs`, `crates/thegn-host/src/handlers/worktree_launch.rs`; `resume_composes_the_harness_resume_form`, `resume_without_a_session_launches_cold` | Opt-in and cold fallback paths are present; fixture tests not run. |
+| 3.5 | `crates/thegn-core/src/agent_task.rs`; `auto_resume_requires_opt_in_capability_and_a_session`, `auto_resume_declines_a_harness_without_resume_support` | Pure decision tests present; tests not run. |
+| 4.1 | `crates/thegn-host/src/cmd/mcp.rs`, `crates/thegn-core/src/control.rs` | Current scopes use config resolution plus final flag intersection; no branch rebase was performed. |
+| 4.2 | `crates/thegn-core/src/control.rs`; `serve_scopes_inner_level_cannot_widen_the_outer`, `serve_scopes_fail_closed_on_unparseable_level`, `serve_scopes_full_ladder_intersects` | Scope-intersection cases present, including the full ladder; tests not run. |
+| 4.3 | `crates/thegn-host/src/cmd/mcp.rs`, `crates/thegn-host/src/cmd/doctor.rs`, `config/config.toml.example` | Startup, doctor output, and configuration comments are present; no command was run. |
+| 5.1 | `docs/help/cli.md`, `docs/help/configuration.md`, `docs/help/ai-usage.md`, `docs/help/agent-integrations.md`, `config/config.toml.example` | CLI command and config example keys are documented. `ai-usage.md` does not appear to explain `agent.sessions` or explicit native resume; review this help-page coverage before archive. |
+| 5.2 | `docs/extending/harness.md` | Harness extension recipe exists and describes current session/resume surfaces; published-doc validation not run. |
+| 5.3 | `just ci` | Not run: prohibited by this lane's no-`just`/no-build/test constraint. Do not archive while this gate remains outstanding. |
+
+THE-2456 owns all unexecuted qualification gates and the explicit-unknown-session
+question. THE-117 remains closed; its delivery index lifecycle has not been
+changed because the archive checks are incomplete.
