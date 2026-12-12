@@ -145,16 +145,18 @@ fn diff_line_paths(rest: &str) -> Option<(String, String)> {
         return Some((strip_ab(first), strip_ab(second)));
     }
     let mid = rest.len() / 2;
-    if rest.len() >= 5
-        && rest.len() % 2 == 1
-        && rest.as_bytes()[mid] == b' '
-        && let (Some(a), Some(b)) = (
-            rest[..mid].strip_prefix("a/"),
-            rest[mid + 1..].strip_prefix("b/"),
-        )
-        && a == b
-    {
-        return Some((a.to_string(), b.to_string()));
+    if rest.len() >= 5 && rest.len() % 2 == 1 {
+        // Git's no-renames output has equal paths, so the byte midpoint is
+        // the separating space. A caller may still hand us an unquoted diff
+        // with unequal UTF-8 paths; avoid slicing through a code point there
+        // and let the first-space fallback handle it.
+        if rest.as_bytes()[mid] == b' '
+            && let (Some(left), Some(right)) = (rest.get(..mid), rest.get(mid + 1..))
+            && let (Some(a), Some(b)) = (left.strip_prefix("a/"), right.strip_prefix("b/"))
+            && a == b
+        {
+            return Some((a.to_string(), b.to_string()));
+        }
     }
     let (l, r) = rest.split_once(' ')?;
     Some((strip_ab(l), strip_ab(r)))
@@ -1291,6 +1293,14 @@ mod tests {
         let files = parse_patch(&d(&["diff --git a/ab b/ab", "old mode 100644"]));
         assert_eq!(files[0].old_path, "ab");
         assert_eq!(files[0].new_path, "ab");
+    }
+
+    #[test]
+    fn unquoted_unequal_utf8_diff_paths_do_not_panic() {
+        let files = parse_patch("diff --git a/abé b/xy\nold mode 100644\n");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].old_path, "abé");
+        assert_eq!(files[0].new_path, "xy");
     }
 
     #[test]
