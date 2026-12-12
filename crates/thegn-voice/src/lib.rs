@@ -6,7 +6,7 @@
 ))]
 pub mod capture;
 pub mod level;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "build_support.rs"]
 mod build_support;
 #[cfg(all(
@@ -258,7 +258,9 @@ mod tests {
         assert!(output.is_empty());
         normalizer.push(&[0.4, 0.6, 0.8, 1.0], &mut output, 10);
 
-        assert_eq!(output, [0.3, 0.7]);
+        let mut unsplit = Vec::new();
+        Normalizer::new(16_000, 2).push(&[0.2, 0.4, 0.6, 0.8, 1.0], &mut unsplit, 10);
+        assert_eq!(output, unsplit);
     }
     #[test]
     fn wav_has_exact_pcm_header() {

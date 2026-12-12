@@ -15,7 +15,7 @@
 use std::path::PathBuf;
 #[path = "src/build_support.rs"]
 mod build_support;
-use build_support::resource_dir_output;
+use build_support::{resource_dir_output, resource_dir_warning};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -28,7 +28,7 @@ fn main() {
     let output = match resource_dir_output(&cc) {
         Ok(output) => output,
         Err(error) => {
-            println!("cargo:warning=thegn-voice: {error}; not linking clang_rt.osx");
+            println!("{}", resource_dir_warning(&error));
             return;
         }
     };
