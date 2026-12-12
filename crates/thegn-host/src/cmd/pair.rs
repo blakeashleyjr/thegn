@@ -1,6 +1,4 @@
-//! `thegn pair …` — pairing-credential management for thin clients. Pure DB
-//! operations (the `pairings` table): they work with or without a running
-//! daemon, so issuing/revoking access is never blocked on one.
+//! `thegn pair …` — pairing-credential management for thin clients.
 
 use anyhow::{Context, Result};
 #[cfg(feature = "iroh")]
@@ -43,7 +41,7 @@ pub enum PairAction {
         #[arg(long)]
         json: bool,
     },
-    /// Revoke a pairing by id — live streams for it drop on the next event.
+    /// Revoke a pairing by id — its live streams close within a few seconds.
     Revoke { id: String },
     /// Approve a parked token (the `[serve] require_approval` flow).
     Approve { id: String },
@@ -243,7 +241,17 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             if row.revoked_at.is_some() {
                 anyhow::bail!("pairing {id} is already revoked");
             }
-            db.revoke_pairing(&id, now_ms())?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            if let Some(client) = runtime
+                .block_on(crate::daemon::client::connect_daemon(&cfg.daemon))
+            {
+                let path = format!("/v1/pairings/{id}");
+                runtime.block_on(client.call_raw("DELETE", &path, None))?;
+            } else {
+                db.revoke_pairing(&id, now_ms())?;
+            }
             outln!("revoked {id}");
         }
         PairAction::Approve { id } => {

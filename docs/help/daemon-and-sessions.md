@@ -426,7 +426,8 @@ machine (or another window) can attach.
 3. The client redeems the URL for a token.
 
 `thegn pair list` shows every pairing and its state; `thegn pair revoke
-<id>` kills one (live streams drop on the next event).
+<id>` revokes one, closes its event and attach streams within about one second,
+and rejects attach input as soon as revocation is observed.
 
 > **The native backend is plaintext.** The control plane carries full PTY I/O
 > and bearer credentials, so direct mode is loopback-only. For remote access,

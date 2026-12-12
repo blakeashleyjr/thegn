@@ -33,6 +33,8 @@ struct FakeApi {
     calls: Mutex<Vec<String>>,
     issue_patches: Mutex<Vec<thegn_core::issue::IssuePatch>>,
     fail_issues_list_with_resource_exhausted: std::sync::atomic::AtomicBool,
+    keep_attach_open: std::sync::atomic::AtomicBool,
+    attach_sender: Mutex<Option<tokio::sync::mpsc::Sender<super::EventFrame>>>,
     events: std::sync::OnceLock<tokio::sync::broadcast::Sender<Arc<EventFrame>>>,
 }
 
@@ -419,7 +421,10 @@ impl ControlApi for FakeApi {
     ) -> BoxFuture<'a, ControlResult<AttachReply>> {
         self.record("attach");
         Box::pin(async {
-            let (_tx, rx) = tokio::sync::mpsc::channel(1);
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            if self.keep_attach_open.load(std::sync::atomic::Ordering::Relaxed) {
+                *self.attach_sender.lock().unwrap() = Some(tx);
+            }
             Ok(AttachReply {
                 snapshot: EventFrame::PaneSnapshot {
                     session: "s1".into(),
@@ -780,6 +785,98 @@ async fn connect_event_stream(
         .headers_mut()
         .insert("authorization", format!("Bearer {token}").parse().unwrap());
     tokio_tungstenite::connect_async(request).await.unwrap().0
+}
+
+#[tokio::test]
+async fn revoking_pairing_closes_event_and_attach_streams_and_refuses_input() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
+    use thegn_core::store::ControlStore as _;
+
+    let r = rig(false);
+    r.api
+        .keep_attach_open
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("admin"),
+        "revocation test",
+        None,
+        None,
+        1_000,
+    );
+    r.db.lock().unwrap().put_pairing(&code.row).unwrap();
+    let pair_request = Request::builder()
+        .method("POST")
+        .uri("/v1/pair")
+        .header("content-type", "application/json")
+        .body(Body::from(format!(
+            r#"{{"code":"{}","label":"test client"}}"#,
+            code.token
+        )))
+        .unwrap();
+    let pair_response = router(r.state.clone())
+        .oneshot(pair_request)
+        .await
+        .unwrap();
+    assert_eq!(pair_response.status(), StatusCode::OK);
+    let pair_body = axum::body::to_bytes(pair_response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let paired: serde_json::Value = serde_json::from_slice(&pair_body).unwrap();
+    let bearer = paired["token"].as_str().unwrap().to_owned();
+    let pairing_id = paired["pairing_id"].as_str().unwrap().to_owned();
+    let (events_url, server) = event_server(&r).await;
+    let attach_url = events_url.replace(
+        "/v1/events",
+        "/v1/sessions/s1/attach?client_id=pair-revocation-test",
+    );
+    let mut events = connect_event_stream(&events_url, &bearer).await;
+    receive_hello(&mut events).await;
+    let mut attach = connect_event_stream(&attach_url, &bearer).await;
+    for _ in 0..2 {
+        tokio::time::timeout(std::time::Duration::from_secs(2), attach.next())
+            .await
+            .expect("attach bootstrap deadline")
+            .expect("attach bootstrap frame")
+            .unwrap();
+    }
+
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/pairings/{pairing_id}"),
+            Some(&bearer),
+        )
+        .await,
+        StatusCode::OK
+    );
+
+    // Even if the client races the server's close frame, the live-row check
+    // refuses input before it reaches ControlApi.
+    if let Err(error) = attach.send(Message::Binary(vec![1, 2, 3].into())).await {
+        tracing::debug!(%error, "attach socket closed before the post-revoke input race");
+    }
+    for stream in [&mut events, &mut attach] {
+        let close = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                match stream.next().await {
+                    Some(Ok(Message::Close(Some(frame)))) => break frame,
+                    Some(_) => {}
+                    None => panic!("revoked stream ended without a policy close frame"),
+                }
+            }
+        })
+        .await
+        .expect("revoked stream close deadline");
+        assert_eq!(close.code, CloseCode::Policy);
+    }
+    assert!(
+        !r.api.calls().iter().any(|call| call == "send_input"),
+        "attach input after revocation must not reach the control API"
+    );
+    server.abort();
 }
 
 async fn receive_hello(
