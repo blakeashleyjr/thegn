@@ -128,6 +128,11 @@ managed by `thegn mcp secret set|rm|list` under a namespaced service id —
 `list` naming entries, never values. On a platform whose keyring probe fails,
 a `keyring:` reference MUST fail that upstream's spawn with a clear message
 rather than hang or fall back to plaintext.
+An environment value configured as a literal SHALL be withheld if placeholder
+expansion turns it into a recognized `env:`, `file:`, or `keyring:` reference.
+The diagnostic SHALL identify the upstream and environment key without
+disclosing the expanded value or reference operand. Explicitly configured
+secret references may still template their operands.
 
 #### Scenario: Wired agent entry is secret-free
 
@@ -169,11 +174,15 @@ is the source of truth for which agents are wired by default.
 
 `[mcp_servers.<name>.proxy] scope = "global"|"workspace"|"worktree"` (default
 `global`) SHALL give an upstream one instance per scope key, with
-`{workspace}`, `{worktree}`, `{repo_root}`, and `{branch}` placeholders
-expanded in that instance's env/args from the connecting shim's worktree
-context (resolved from its cwd). A connection whose context cannot satisfy an
+`{workspace}`, `{worktree}`, `{repo_root}`, `{worktree_root}`, and `{branch}`
+placeholders expanded in that instance's env/args from the connecting shim's
+worktree context (resolved from its cwd). `{worktree_root}` expands to the
+absolute Git toplevel of that worktree, independently of the shim's current
+subdirectory. A connection whose context cannot satisfy an
 upstream's scope MUST have that upstream withheld with an inspectable reason
-rather than being served a shared or misattributed instance.
+rather than being served a shared or misattributed instance. Placeholder
+withholding diagnostics SHALL identify the upstream, field and error category
+without including template or placeholder contents.
 
 #### Scenario: Two workspaces, two memory namespaces
 
@@ -188,6 +197,13 @@ rather than being served a shared or misattributed instance.
 - **THEN** workspace/worktree-scoped upstreams are absent from its tool table
   and `mcp_proxy.status` names the reason, while global upstreams serve
   normally
+
+#### Scenario: Filesystem preset stays at the worktree root
+
+- **WHEN** the filesystem preset is used and its shim starts in a nested
+  worktree directory
+- **THEN** the upstream receives the worktree's absolute Git toplevel as its
+  filesystem root
 
 ### Requirement: Proxy state is inspectable via status and doctor
 

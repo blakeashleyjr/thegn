@@ -82,15 +82,14 @@ scope = "uvx"
     Preset {
         name: "filesystem",
         category: "dev",
-        description: "Sandboxed filesystem access rooted at the agent's working directory \
+        description: "Sandboxed filesystem access rooted at the agent's worktree \
                       (@modelcontextprotocol/server-filesystem). Local, no API key.",
         requires: &[],
-        toml: r#"# Filesystem tools rooted at the agent's working directory (its worktree).
-# `{worktree}` is the worktree's directory *name*, not a path, so the root is
-# "." (the proxy's cwd). Local; no API key.
+        toml: r#"# Filesystem tools rooted at the agent's worktree, even when the proxy starts
+# from a nested directory. Local; no API key.
 # Default-deny keeps writes off unless you list them — start read-only.
 [mcp_servers.filesystem]
-command = ["npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
+command = ["npx", "-y", "@modelcontextprotocol/server-filesystem", "{worktree_root}"]
 
 [mcp_servers.filesystem.proxy]
 tools = ["read_file", "read_multiple_files", "list_directory", "search_files", "directory_tree"]
@@ -197,6 +196,7 @@ mod tests {
             workspace: Some("acme".into()),
             worktree: Some("feature-x".into()),
             repo_root: Some("/repos/acme".into()),
+            worktree_root: Some("/repos/acme/.worktrees/feature-x".into()),
             branch: Some("tg/feature-x".into()),
         };
         for p in PRESETS {
@@ -209,6 +209,13 @@ mod tests {
                         "preset `{}` passes a bare name placeholder as a path argument: {:?}",
                         p.name,
                         spec.argv
+                    );
+                }
+                if p.name == "filesystem" {
+                    assert_eq!(
+                        spec.argv.last().map(String::as_str),
+                        Some("/repos/acme/.worktrees/feature-x"),
+                        "filesystem root must be the worktree root, not the shim's nested cwd"
                     );
                 }
             }

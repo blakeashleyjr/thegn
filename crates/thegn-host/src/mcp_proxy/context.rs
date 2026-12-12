@@ -42,7 +42,8 @@ pub fn resolve(cwd: &Path) -> WorktreeContext {
     WorktreeContext {
         workspace,
         worktree,
-        repo_root: repo_root.or(toplevel),
+        repo_root: repo_root.or_else(|| toplevel.clone()),
+        worktree_root: toplevel,
         branch,
     }
 }
@@ -63,4 +64,26 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if s.is_empty() { None } else { Some(s) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve;
+    use std::fs;
+
+    #[test]
+    fn nested_shim_cwd_resolves_absolute_worktree_root() {
+        let dir = tempfile::tempdir().expect("temporary worktree root");
+        let root = dir.path();
+        let status = thegn_core::util::git_cmd(root)
+            .args(["init", "-q"])
+            .status()
+            .expect("git init starts");
+        assert!(status.success(), "git init succeeds");
+        let nested = root.join("nested").join("shim");
+        fs::create_dir_all(&nested).expect("nested shim directory");
+
+        let context = resolve(&nested);
+        assert_eq!(context.worktree_root.as_deref(), root.to_str());
+    }
 }
