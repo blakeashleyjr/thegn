@@ -124,7 +124,7 @@ impl JobSpec {
                         && !paths.is_empty()
                         && restore_keys
                             .iter()
-                            .all(|k| !k.trim().is_empty() && !k.contains("${")),
+                            .all(|k| !k.is_empty() && !k.contains("${")),
                     "invalid caches[{i}] key, paths or restoreKeys"
                 );
                 check_cache_key(key).with_context(|| format!("caches[{i}].key"))?;

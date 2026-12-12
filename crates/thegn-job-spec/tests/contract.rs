@@ -624,8 +624,8 @@ fn a_runner_that_proves_nothing_was_dispatched_is_a_refusal_not_unproven() {
 
 #[test]
 fn timeout_and_shards_are_capped_by_policy() {
-    // THE-3267: an unbounded deadline or shard count passed validation and
-    // reached `Duration::from_millis` in the selected-runner route.
+    // THE-3267: the selected runner receives the job timeout as a
+    // `Duration::from_millis` conversion, so bound it before deadline arithmetic.
     for invalid in [
         format!("{MINIMAL}timeout: 99999999h"),
         format!("{MINIMAL}timeout: 169h"),
@@ -677,8 +677,10 @@ fn restore_keys_are_literal_prefixes() {
         let invalid = format!("{MINIMAL}caches: [{{key: k, paths: [dir], restoreKeys: [{key}]}}]");
         assert!(JobSpec::parse_yaml(&invalid).is_err(), "{invalid}");
     }
-    JobSpec::parse_yaml(&format!(
-        "{MINIMAL}caches: [{{key: k, paths: [dir], restoreKeys: [pw-, pw-$]}}]"
-    ))
-    .unwrap();
+    for key in ["' '", "' playwright-1'", "pw-", "pw-$"] {
+        let valid = format!(
+            "{MINIMAL}caches: [{{key: k, paths: [dir], restoreKeys: [{key}]}}]"
+        );
+        JobSpec::parse_yaml(&valid).unwrap();
+    }
 }
