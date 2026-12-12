@@ -1,5 +1,7 @@
 # Builder capacity policy
 
+## ADDED Requirements
+
 ### Requirement: SSH builders expose optional resource floors
 
 An `[env.<name>.builder]` table SHALL be accepted only when that environment

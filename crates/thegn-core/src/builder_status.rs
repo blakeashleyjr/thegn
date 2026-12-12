@@ -105,7 +105,9 @@ pub fn evaluate_builder_image_policy(
     policy: BuilderImageDriftPolicy,
 ) -> BuilderImageDriftEvaluation {
     let reason = match state {
-        BuilderImageState::Stale => "desired image is stale; rebuild the desired builder image",
+        BuilderImageState::Stale => {
+            "last baked image does not match the desired key; bake the desired image"
+        }
         BuilderImageState::Baking => {
             "desired image bake is in progress; wait for the matching bake to finish"
         }
