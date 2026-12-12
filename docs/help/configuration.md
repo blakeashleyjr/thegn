@@ -918,6 +918,17 @@ provide request defaults (`default_budget_usd = 0` means no global budget
 override). Worker settings do not add
 provider support or enable a provider by themselves.
 
+The agent-only providers `codex-cloud` and `openai-agents` run worker requests
+without a shell transport and are available on the dev channel only. Codex
+Cloud accepts `codex_env_id`, `codex_home`, `codex_bin`, `remote`,
+`push_prefix`, `attempts` (1–4), `model`, `effort`, `poll_secs`,
+`timeout_secs`, `max_active` and `push_ok`; it uses the signed-in Codex account
+and refuses `api_key_env`. OpenAI Agents accepts `api_key_env` as a SecretRef,
+`api_base`, `container_size`, `network`, `allowed_domains`, `vault_ids` and
+`budget_usd`; it is metered and requires a positive budget. `network = "enabled"`
+requires the explicit `allow_unrestricted_egress = true` opt-in. Domain entries
+must be exact hostnames without wildcards.
+
 The complete key-by-key documentation is the generated
 [[config-reference]] — schema/example coverage and generated-key coverage keep
 it from drifting from the shipped example.

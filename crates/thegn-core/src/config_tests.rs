@@ -3899,39 +3899,49 @@ fn cloud_workers_clamp_agent_only_envs_on_stable_and_keep_them_in_dev() {
     use crate::config::{EnvConfig, PlacementMode};
 
     let mut stable = Config {
-        env: BTreeMap::from([(
-            "cloud-dev".into(),
-            EnvConfig {
-                placement: PlacementMode::AgentOnly,
-                provider: EnvProviderConfig {
-                    provider: "claude-cloud".into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        )]),
+        env: ["codex-cloud", "openai-agents"]
+            .into_iter()
+            .map(|kind| {
+                (
+                    kind.into(),
+                    EnvConfig {
+                        placement: PlacementMode::AgentOnly,
+                        provider: EnvProviderConfig {
+                            provider: kind.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect(),
         ..Default::default()
     };
     let clamped = stable.clamp_to_channel(Channel::Stable);
     assert!(clamped.contains(&Feature::CloudWorkers), "{clamped:?}");
-    assert!(!stable.env.contains_key("cloud-dev"));
+    assert!(stable.env.is_empty());
 
     let mut dev = Config {
-        env: BTreeMap::from([(
-            "cloud-dev".into(),
-            EnvConfig {
-                placement: PlacementMode::AgentOnly,
-                provider: EnvProviderConfig {
-                    provider: "claude-cloud".into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        )]),
+        env: ["codex-cloud", "openai-agents"]
+            .into_iter()
+            .map(|kind| {
+                (
+                    kind.into(),
+                    EnvConfig {
+                        placement: PlacementMode::AgentOnly,
+                        provider: EnvProviderConfig {
+                            provider: kind.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect(),
         ..Default::default()
     };
     assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
-    assert!(dev.env.contains_key("cloud-dev"));
+    assert_eq!(dev.env.len(), 2);
 }
 
 #[test]
@@ -4085,6 +4095,8 @@ fn stable_clamp_keeps_every_provider_env_now_that_providers_are_stable() {
         EnvProviderKind::Fly,
         EnvProviderKind::Machine0,
         EnvProviderKind::Vercel,
+        EnvProviderKind::CodexCloud,
+        EnvProviderKind::OpenaiAgents,
     ]
     .into_iter()
     .filter(|kind| kind.stable_channel())

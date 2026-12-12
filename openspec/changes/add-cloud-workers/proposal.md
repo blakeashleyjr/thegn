@@ -22,8 +22,8 @@ run them on the host.
   provider graduates. Stable builds hide agent-only kinds using the standard
   channel message.
 - Specify provider routing, worker lifecycle, diagnostics, and capability
-  behavior. Provider integrations and provider kind additions remain separate
-  issues.
+  behavior. Codex Cloud and OpenAI Agents are agent-only kinds; provider I/O
+  adapters remain separate issues.
 
 ## Impact
 

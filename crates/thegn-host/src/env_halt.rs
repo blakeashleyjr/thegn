@@ -225,12 +225,13 @@ fn unreadable_selection_halt(worktree: &str, error: &anyhow::Error) -> SandboxHa
 pub(crate) fn remote_features_clamped() -> bool {
     crate::channel_state::clamped(Feature::Remote)
         || crate::channel_state::clamped(Feature::Providers)
+        || crate::channel_state::clamped(Feature::CloudWorkers)
 }
 
 pub(crate) fn unresolved_env_reason(name: &str, channel_clamped: bool) -> String {
     if channel_clamped {
         format!(
-            "env '{name}' is not available on the stable channel: Kubernetes ([env.{name}] placement = \"k8s\") and cloud-provider environments other than Sprites and Vercel are dev-channel only, so thegn dropped it (ssh and mosh environments are stable; to use this one set THEGN_CHANNEL=dev), or [env.{name}] is missing; its selection was dropped"
+            "env '{name}' is not available on the stable channel: Kubernetes ([env.{name}] placement = \"k8s\"), cloud-provider environments other than Sprites and Vercel, and agent-only cloud workers are dev-channel only, so thegn dropped it (ssh and mosh environments are stable; to use this one set THEGN_CHANNEL=dev), or [env.{name}] is missing; its selection was dropped"
         )
     } else {
         format!("env '{name}' is not defined ([env.{name}] missing); its selection was dropped")
@@ -456,7 +457,9 @@ mod tests {
         assert!(stable.contains("stable channel"));
         assert!(stable.contains("THEGN_CHANNEL=dev"));
         assert!(stable.contains("Kubernetes"));
+        assert!(stable.contains("agent-only cloud workers"));
         assert!(stable.contains("dev-channel only"));
+        assert!(!stable.contains("beta"));
         assert_eq!(
             unresolved_env_reason("box", false),
             "env 'box' is not defined ([env.box] missing); its selection was dropped"

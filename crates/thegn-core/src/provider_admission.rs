@@ -475,6 +475,93 @@ pub fn validate_config(cfg: &crate::config::Config) -> Vec<String> {
     let mut errors = Vec::new();
     for (env_name, env) in &cfg.env {
         let provider = env.provider.provider.trim().to_ascii_lowercase();
+        if provider == "codex-cloud" {
+            if !env.provider.api_key_env.is_empty() {
+                errors.push(format!(
+                    "env.{env_name}.provider.api_key_env: codex-cloud uses the user's Codex account and does not accept an API key"
+                ));
+            }
+            if env
+                .provider
+                .attempts
+                .is_some_and(|attempts| !(1..=4).contains(&attempts))
+            {
+                errors.push(format!("env.{env_name}.provider.attempts: must be 1..=4"));
+            }
+            if !env.provider.codex_env_id.is_empty() && env.provider.codex_env_id.len() > 256 {
+                errors.push(format!(
+                    "env.{env_name}.provider.codex_env_id: exceeds its bounded length"
+                ));
+            }
+        }
+        if provider == "openai-agents" {
+            let key = crate::secretref::SecretRef::parse(
+                &env.provider.api_key_env,
+                crate::secretref::BareAs::EnvName,
+            );
+            if !key.is_configured() {
+                errors.push(format!(
+                    "env.{env_name}.provider.api_key_env: openai-agents requires an API key SecretRef"
+                ));
+            }
+            if env.provider.budget_usd <= 0.0 || !env.provider.budget_usd.is_finite() {
+                errors.push(format!(
+                    "env.{env_name}.provider.budget_usd: metered OpenAI Agents workers require a finite positive budget"
+                ));
+            }
+            if env.provider.network == crate::config::OpenAiNetwork::Enabled
+                && !env.provider.allow_unrestricted_egress
+            {
+                errors.push(format!(
+                    "env.{env_name}.provider.allow_unrestricted_egress: network = \"enabled\" requires explicit allow_unrestricted_egress = true"
+                ));
+            }
+            if !env.provider.api_base.is_empty()
+                && let Err(error) = check_endpoint("api_base", &env.provider.api_base)
+            {
+                errors.push(format!(
+                    "env.{env_name}.provider.api_base: {}",
+                    error.reason
+                ));
+            }
+            let domains = &env.provider.allowed_domains;
+            if !domains.is_empty() && !(1..=100).contains(&domains.len()) {
+                errors.push(format!(
+                    "env.{env_name}.provider.allowed_domains: must contain 1..=100 exact hostnames"
+                ));
+            }
+            for domain in domains {
+                if !valid_host(domain) {
+                    errors.push(format!(
+                        "env.{env_name}.provider.allowed_domains: entries must be exact hostnames without wildcards"
+                    ));
+                    break;
+                }
+            }
+            if !env.provider.container_size.is_empty()
+                && let Err(error) = check_slug(
+                    "container_size",
+                    &env.provider.container_size,
+                    MAX_PROVIDER_FIELD_BYTES,
+                    false,
+                )
+            {
+                errors.push(format!(
+                    "env.{env_name}.provider.container_size: {}",
+                    error.reason
+                ));
+            }
+            if env
+                .provider
+                .vault_ids
+                .iter()
+                .any(|id| id.is_empty() || id.len() > 256)
+            {
+                errors.push(format!(
+                    "env.{env_name}.provider.vault_ids: ids must be non-empty and bounded"
+                ));
+            }
+        }
         // Custom and Daytona ids are vendor-opaque. Only thegn-managed kinds
         // use configured ids as local registry and SSH custody identities.
         let managed = matches!(

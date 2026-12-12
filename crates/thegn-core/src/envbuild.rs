@@ -487,7 +487,7 @@ mod tests {
         let env = EnvConfig {
             placement: PlacementMode::AgentOnly,
             provider: EnvProviderConfig {
-                provider: "claude-cloud".into(),
+                provider: "codex-cloud".into(),
                 ..Default::default()
             },
             ..Default::default()

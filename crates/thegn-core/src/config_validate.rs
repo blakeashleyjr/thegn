@@ -879,11 +879,24 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     batch!(cfg.autopilot.validate("autopilot"));
     batch!(cfg.workers.validate());
     for (name, env) in &cfg.env {
+        let provider_kind = crate::config::EnvProviderKind::of(&env.provider.provider);
         if env.placement == crate::config::PlacementMode::AgentOnly
             && env.provider.provider.trim().is_empty()
         {
             errs.push(format!(
                 "env.{name}.provider.provider must name the agent-only provider"
+            ));
+            stop!();
+        }
+        if matches!(
+            provider_kind,
+            crate::config::EnvProviderKind::CodexCloud
+                | crate::config::EnvProviderKind::OpenaiAgents
+        ) && env.placement != crate::config::PlacementMode::AgentOnly
+        {
+            errs.push(format!(
+                "env.{name}.placement must be \"agent-only\" for provider \"{}\"",
+                provider_kind.as_str()
             ));
             stop!();
         }
@@ -2297,9 +2310,11 @@ mod tests {
         // configured paths.
         // 115 → 116: `[panel] plain_terminal` (PlainTerminalPanel) — the local
         // terminal panel default; explicit visibility is persisted per cwd.
+        // 116 → 117 (THE-2887): `[env.<name>.provider] network` (OpenAiNetwork)
+        // — OpenAI Agents worker network mode.
         assert_eq!(
             defs.len(),
-            116,
+            117,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );
@@ -2594,6 +2609,56 @@ size = "shared-cpu-2x"
 template = "image:registry.example/dev:1"
 "#;
         assert!(validate_str(valid).is_empty(), "{:?}", validate_str(valid));
+    }
+
+    #[test]
+    fn openai_cloud_worker_admission_checks_billing_secrets_and_egress() {
+        let valid_codex = "[env.codex]\nplacement = \"agent-only\"\n[env.codex.provider]\nprovider = \"codex-cloud\"\nattempts = 4\n";
+        assert!(validate_str(valid_codex).is_empty(), "{valid_codex}");
+
+        let valid_openai = "[env.openai]\nplacement = \"agent-only\"\n[env.openai.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\nallowed_domains = [\"api.example.test\"]\n";
+        assert!(validate_str(valid_openai).is_empty(), "{valid_openai}");
+
+        for (body, field, reason) in [
+            (
+                "[env.c.provider]\nprovider = \"codex-cloud\"\n",
+                "placement",
+                "must be \"agent-only\"",
+            ),
+            (
+                "[env.c]\nplacement = \"agent-only\"\n[env.c.provider]\nprovider = \"codex-cloud\"\napi_key_env = \"env:TOKEN\"\n",
+                "api_key_env",
+                "does not accept an API key",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\n",
+                "budget_usd",
+                "require a finite positive budget",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\nnetwork = \"enabled\"\n",
+                "allow_unrestricted_egress",
+                "requires explicit",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\nallowed_domains = [\"*.example.test\"]\n",
+                "allowed_domains",
+                "without wildcards",
+            ),
+            (
+                "[env.c]\nplacement = \"agent-only\"\n[env.c.provider]\nprovider = \"codex-cloud\"\nattempts = 5\n",
+                "attempts",
+                "must be 1..=4",
+            ),
+        ] {
+            let errors = validate_str(body);
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains(field) && error.contains(reason)),
+                "{body:?} -> {errors:?}"
+            );
+        }
     }
 
     #[test]

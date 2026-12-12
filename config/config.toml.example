@@ -4367,6 +4367,38 @@ open_on_detect = false # auto-open the browser (via `browser` above) when a new 
 # #                                       #   (a dedicated account) instead of the live
 # #                                       #   host login. Your own config only.
 #
+# ── Agent-only cloud workers (dev channel only) ────────────────────────────
+# These providers accept worker requests and expose no shell/PTY transport.
+# [env.codex-cloud]
+# placement = "agent-only"
+# [env.codex-cloud.provider]
+# provider = "codex-cloud"
+# codex_env_id = "my-environment"
+# codex_home = "~/.codex"
+# codex_bin = "codex"
+# remote = true
+# push_prefix = "codex/"
+# attempts = 1                  # 1..=4
+# model = ""
+# effort = ""
+# poll_secs = 0
+# timeout_secs = 0
+# max_active = 0
+# push_ok = false
+#
+# [env.openai]
+# placement = "agent-only"
+# [env.openai.provider]
+# provider = "openai-agents"
+# api_key_env = "env:OPENAI_API_KEY"  # SecretRef; never put the key itself here
+# api_base = ""                       # empty = provider default
+# container_size = ""
+# network = "disabled"                # enabled requires explicit unrestricted egress consent
+# allowed_domains = ["example.com"]   # exact hostnames, no wildcard
+# vault_ids = []
+# budget_usd = 1.0                    # required positive per-request spend ceiling
+# allow_unrestricted_egress = false
+#
 # ── Sandbox lifecycle: warm/suspend + budget ───────────────────────────────
 # Budget-governed warm policy for managed-provider sandboxes (sprites/ssh/k8s).
 # A provider sandbox only stays *running* while a live exec session into it exists
