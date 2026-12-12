@@ -2224,30 +2224,54 @@ mod tests {
         // media key must run that chord, not forward it to the pane.
         let mut map = default_keymap();
         let alt_m = Key::modified(KeyCode::Char('m'), Modifiers::ALT);
-        assert_eq!(map.dispatch(Mode::Normal, alt_m.clone()), MatchResult::Pending);
+        assert_eq!(
+            map.dispatch(Mode::Normal, alt_m.clone()),
+            MatchResult::Pending
+        );
         assert_eq!(
             map.dispatch(Mode::Normal, Key::ctrl('q')),
             MatchResult::Matched(Action::Quit)
         );
         // An unbound key after a prefix still falls through, and the matcher
         // is left clean.
-        assert_eq!(map.dispatch(Mode::Normal, alt_m.clone()), MatchResult::Pending);
-        assert_eq!(map.dispatch(Mode::Normal, Key::char('z')), MatchResult::None);
         assert_eq!(
-            map.dispatch(Mode::Normal, Key::modified(KeyCode::Char('w'), Modifiers::ALT)),
+            map.dispatch(Mode::Normal, alt_m.clone()),
+            MatchResult::Pending
+        );
+        assert_eq!(
+            map.dispatch(Mode::Normal, Key::char('z')),
+            MatchResult::None
+        );
+        assert_eq!(
+            map.dispatch(
+                Mode::Normal,
+                Key::modified(KeyCode::Char('w'), Modifiers::ALT)
+            ),
             MatchResult::Matched(Action::NewWorktree)
         );
         // A key that starts another sequence re-arms as that prefix.
-        assert_eq!(map.dispatch(Mode::Normal, alt_m.clone()), MatchResult::Pending);
+        assert_eq!(
+            map.dispatch(Mode::Normal, alt_m.clone()),
+            MatchResult::Pending
+        );
         assert_eq!(map.dispatch(Mode::Normal, alt_m), MatchResult::Pending);
         // Emacs: `Ctrl x` then the global palette chord.
-        assert_eq!(map.dispatch(Mode::Emacs, Key::ctrl('x')), MatchResult::Pending);
         assert_eq!(
-            map.dispatch(Mode::Emacs, Key::modified(KeyCode::Char(' '), Modifiers::CTRL)),
+            map.dispatch(Mode::Emacs, Key::ctrl('x')),
+            MatchResult::Pending
+        );
+        assert_eq!(
+            map.dispatch(
+                Mode::Emacs,
+                Key::modified(KeyCode::Char(' '), Modifiers::CTRL)
+            ),
             MatchResult::Matched(Action::OpenPalette)
         );
         // The plugin-app matcher restarts the same way.
-        assert_eq!(map.dispatch_app(Mode::Emacs, Key::ctrl('x')), MatchResult::Pending);
+        assert_eq!(
+            map.dispatch_app(Mode::Emacs, Key::ctrl('x')),
+            MatchResult::Pending
+        );
         assert_eq!(
             map.dispatch_app(Mode::Emacs, Key::from_code(KeyCode::Function(2))),
             MatchResult::Matched(Action::PluginAppDrafts)
