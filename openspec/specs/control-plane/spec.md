@@ -12,6 +12,43 @@ remote sessions warm across disconnects.
 
 ## Requirements
 
+### Requirement: Client-side surface placement is explicit and pure
+
+The client configuration SHALL declare per-surface placement for performance
+monitoring, media, notifications, clipboard, file opens, appearance, voice and
+presence. Each placement SHALL be `server` or `client`, defaulting to `server`;
+`perf_monitor` MAY additionally be `both`. Consent for clipboard, notifications
+and file opens SHALL be independent `ask`, `allow` or `deny` settings, defaulting
+to `ask`. An empty file-open root list SHALL permit no file opens.
+Before matching an open path against an approved root, the open implementation
+SHALL normalize both paths and resolve symlinks.
+
+The pure scope resolver SHALL select `Local`, `Remote` or `Both` relative to the
+client. `Both` SHALL be returned only for `perf_monitor` when the hosts are
+known to differ. A same-host or unknown relation SHALL always produce one
+target. Scope changes SHALL be visible from the newly reloaded configuration
+without restarting the client.
+
+#### Scenario: Place a surface on the client
+
+- **WHEN** a surface is configured with `client` scope
+- **THEN** resolution selects only the local client host
+
+#### Scenario: Run both performance monitors on distinct hosts
+
+- **WHEN** `perf_monitor` uses `both` scope and the host relation is different
+- **THEN** resolution selects both local and remote hosts
+
+#### Scenario: Avoid duplicate work when hosts are the same or unknown
+
+- **WHEN** `perf_monitor` uses `both` scope and the host relation is same or unknown
+- **THEN** resolution selects only the local client host
+
+#### Scenario: Reject both for a non-performance surface
+
+- **WHEN** any other surface is configured with `both`
+- **THEN** config validation reports an error naming `client.scope.<surface>`
+
 ### Requirement: Internal daemon errors have safe client messages
 
 HTTP and gRPC responses for internal daemon failures SHALL use a concise,

@@ -26,6 +26,10 @@ use std::collections::BTreeSet;
 /// families; the partially-rendered families use key paths. `sandbox` remains
 /// one root disposition while THE-419 settles safe defaults.
 const OMITTED: &[(&str, &str)] = &[
+    (
+        "client",
+        "client identity, consent and host placement are local-machine policy",
+    ),
     ("window_margin", "terminal geometry is host-specific"),
     ("default_folder", "worktree filing policy is not exposed"),
     ("profile", "profile selection is host-specific"),

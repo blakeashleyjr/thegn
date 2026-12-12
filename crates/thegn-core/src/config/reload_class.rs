@@ -229,6 +229,9 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     ("log.*", Restart, H::None),
     ("diagnostics.*", Restart, H::None),
     ("database.*", Restart, H::None),
+    // Client policy is read from the newly published Config by the next
+    // client-side operation; there is no client worker to rebuild here.
+    ("client.*", NextUse, H::None),
     // Sandbox policy (including `sandbox.git.*`) is resolved per launch.
     ("sandbox.*", NextUse, H::None),
     ("hooks.*", NextUse, H::None),

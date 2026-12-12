@@ -113,6 +113,8 @@ const SECURITY_RELEVANT_ROOTS: &[&str] = &[
     "bundle",
     "calendar",
     "ci",
+    // Client consent and file-open roots are authority-bearing policy.
+    "client",
     "clipboard",
     "credentials",
     "daemon",
@@ -869,6 +871,22 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     }
     check_templates(cfg, &mut errs);
     stop!();
+    for (key, scope) in [
+        ("media", cfg.client.scope.media),
+        ("notifications", cfg.client.scope.notifications),
+        ("clipboard", cfg.client.scope.clipboard),
+        ("open", cfg.client.scope.open),
+        ("appearance", cfg.client.scope.appearance),
+        ("voice", cfg.client.scope.voice),
+        ("presence", cfg.client.scope.presence),
+    ] {
+        if scope == crate::config::Scope::Both {
+            errs.push(format!(
+                "client.scope.{key}: `both` is only supported for `perf_monitor`"
+            ));
+            stop!();
+        }
+    }
     if let Some(name) = cfg.default_folder.as_deref()
         && name.trim().is_empty()
     {
@@ -1888,6 +1906,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn client_scope_rejects_both_for_every_surface_except_perf_monitor() {
+        assert!(validate_str("[client.scope]\nperf_monitor = \"both\"\n").is_empty());
+        for key in [
+            "media",
+            "notifications",
+            "clipboard",
+            "open",
+            "appearance",
+            "voice",
+            "presence",
+        ] {
+            let errors = validate_str(&format!("[client.scope]\n{key} = \"both\"\n"));
+            let expected_key = format!("client.scope.{key}");
+            assert!(
+                errors.iter().any(|error| {
+                    error.contains(expected_key.as_str()) && error.contains("both")
+                }),
+                "{key}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_client_keys_are_reported_by_config_health_validation() {
+        let errors = validate_str("[client]\nunknown_option = true\n");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("client.unknown_option") && error.contains("unknown key")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
     fn validate_rejects_control_characters_in_path_settings_and_ssh_host() {
         let cases = [
             (
@@ -2297,9 +2349,12 @@ mod tests {
         // configured paths.
         // 115 → 116: `[panel] plain_terminal` (PlainTerminalPanel) — the local
         // terminal panel default; explicit visibility is persisted per cwd.
+        // 116 → 118 (THE-2820): `[client.scope]` Scope and
+        // `[client.consent]` ClientConsent — per-host surface placement and
+        // per-capability consent policy.
         assert_eq!(
             defs.len(),
-            116,
+            118,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );

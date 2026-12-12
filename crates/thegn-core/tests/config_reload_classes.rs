@@ -15,6 +15,8 @@ use std::collections::BTreeSet;
 use thegn_core::config::reload_class::{
     RELOAD_CLASSES, ReloadClass, ReloadHook, class_for, pattern_matches,
 };
+use thegn_core::client_scope::{HostRelation, Surface, Target, resolve};
+use thegn_core::config::Config;
 
 fn schema_walk() -> (Required, BTreeSet<String>) {
     let schema = schemars::schema_for!(thegn_core::config::Config);
@@ -160,5 +162,25 @@ fn watch_pr_interval_is_live_on_the_schedule_hook() {
     assert_eq!(
         class_for("watch"),
         Some((ReloadClass::Restart, ReloadHook::None))
+    );
+}
+
+#[test]
+fn client_scope_change_is_visible_after_config_reload_without_restart() {
+    let before = Config::default();
+    let after: Config = toml::from_str("[client.scope]\nmedia = \"client\"\n")
+        .expect("valid reloaded config");
+    let relation = HostRelation::Different;
+    assert_eq!(
+        resolve(Surface::Media, &before.client.scope, relation),
+        Target::Remote
+    );
+    assert_eq!(
+        resolve(Surface::Media, &after.client.scope, relation),
+        Target::Local
+    );
+    assert_eq!(
+        class_for("client.scope.media"),
+        Some((ReloadClass::NextUse, ReloadHook::None))
     );
 }
