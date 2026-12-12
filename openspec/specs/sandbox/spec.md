@@ -932,9 +932,11 @@ thegn SHALL model each container-capable machine as a host that walks a
 provisioning state machine (connect → probe runtime → ensure base image by
 digest → seed warm volumes → Ready), persisting only durable checkpoints so an
 interrupted provision resumes from the last completed step rather than
-restarting. A worktree sandbox targeting a `Ready` host MUST spawn without
-re-running any host-level step, and a second `ensure_ready` on a Ready host
-with a fresh probe MUST perform zero transfers and zero installs.
+restarting. Host runner commands MUST bound pipe draining after the direct
+child exits and report incomplete output capture as an error. A worktree
+sandbox targeting a `Ready` host MUST spawn without re-running any host-level
+step, and a second `ensure_ready` on a Ready host with a fresh probe MUST
+perform zero transfers and zero installs.
 
 #### Scenario: First sandbox on a host pays host setup once
 
