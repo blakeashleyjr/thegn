@@ -49,6 +49,21 @@ impl Digest {
     }
 }
 
+#[derive(Debug)]
+struct ObjectMismatch(&'static str);
+
+impl std::fmt::Display for ObjectMismatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for ObjectMismatch {}
+
+fn is_object_mismatch(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ObjectMismatch>().is_some()
+}
+
 /// A filesystem-backed store of immutable, SHA-256-addressed objects.
 #[derive(Debug, Clone)]
 pub struct ObjectStore {
@@ -104,6 +119,7 @@ impl ObjectStore {
             .lock
             .lock()
             .map_err(|_| anyhow::anyhow!("object store lock poisoned"))?;
+        let _process_guard = lock_store_processes(&self.root)?;
         self.put_with_writer(bytes, |file, bytes| file.write_all(bytes))
     }
 
@@ -122,15 +138,24 @@ impl ObjectStore {
                     sync_directory(&self.root)?;
                     return Ok(digest);
                 }
-                // A truncated or corrupt object is replaced with fresh bytes.
-                _ => true,
+                Ok(_) => anyhow::bail!("existing object has the same digest but different bytes"),
+                // Only a confirmed size or digest mismatch authorizes repair.
+                Err(error) if is_object_mismatch(&error) => true,
+                Err(error) => return Err(error),
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(error.into()),
         };
         let temporary = self.stage(bytes, write)?;
         let published = self.publish(&temporary, &destination, replace, || {
-            self.read(&digest).is_ok_and(|existing| existing == bytes)
+            match self.read(&digest) {
+                Ok(existing) if existing == bytes => Ok(true),
+                Ok(_) => Err(anyhow::anyhow!(
+                    "existing object has the same digest but different bytes"
+                )),
+                Err(error) if is_object_mismatch(&error) => Ok(false),
+                Err(error) => Err(error),
+            }
         });
         let cleanup = remove_staging(&temporary);
         published?;
@@ -181,13 +206,13 @@ impl ObjectStore {
         temporary: &Path,
         destination: &Path,
         replace: bool,
-        existing_valid: impl FnOnce() -> bool,
+        existing_valid: impl FnOnce() -> Result<bool>,
     ) -> Result<()> {
         if !replace {
             match fs::hard_link(temporary, destination) {
                 Ok(()) => return Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if existing_valid() {
+                    if existing_valid()? {
                         return Ok(());
                     }
                 }
@@ -201,11 +226,10 @@ impl ObjectStore {
     /// Reads an object and rejects content that no longer matches its digest.
     pub fn read(&self, digest: &Digest) -> Result<Vec<u8>> {
         let path = self.root.join(digest.hash());
+        #[cfg(test)]
+        injected_object_read_failure(&path)?;
         let path_metadata = fs::symlink_metadata(&path)?;
-        ensure!(
-            path_metadata.is_file(),
-            "stored object is not a regular file"
-        );
+        ensure!(path_metadata.is_file(), "stored object is not a regular file");
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -230,16 +254,16 @@ impl ObjectStore {
             .ok_or_else(|| anyhow::anyhow!("object size exceeds the supported read bound"))?;
         let mut bytes = Vec::new();
         file.take(max_size).read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() as u64 == u64::try_from(digest.size_bytes())?,
-            "stored object has unexpected size: {}",
-            digest.hash()
-        );
-        ensure!(
-            Digest::of(&bytes) == *digest,
-            "stored object failed digest verification: {}",
-            digest.hash()
-        );
+        if bytes.len() as u64 != u64::try_from(digest.size_bytes())? {
+            return Err(anyhow::Error::new(ObjectMismatch(
+                "stored object has unexpected size",
+            )));
+        }
+        if Digest::of(&bytes) != *digest {
+            return Err(anyhow::Error::new(ObjectMismatch(
+                "stored object failed digest verification",
+            )));
+        }
         Ok(bytes)
     }
 
@@ -252,6 +276,7 @@ impl ObjectStore {
             .lock
             .lock()
             .map_err(|_| anyhow::anyhow!("object store lock poisoned"))?;
+        let _process_guard = lock_store_processes(&self.root)?;
         let referenced = referenced.iter().map(Digest::hash).collect::<BTreeSet<_>>();
         let pins_dir = self.root.join("pins");
         let mut pinned = BTreeSet::new();
@@ -276,9 +301,10 @@ impl ObjectStore {
             let Some(hash) = name.to_str() else {
                 continue;
             };
-            // Every writer stages under the store lock, so a staging file left
-            // by this process, or by one that has exited, is orphaned.
-            if is_orphaned_staging_name(hash) && entry.file_type()?.is_file() {
+            // Publishers and collection share a cross-process lock. Once GC
+            // holds it, no valid staging file has an active publisher, even if
+            // PID numbers are ambiguous across the store's PID namespaces.
+            if is_staging_name(hash) && entry.file_type()?.is_file() {
                 remove_staging(&entry.path())?;
                 continue;
             }
@@ -311,6 +337,7 @@ impl ObjectStore {
             .lock
             .lock()
             .map_err(|_| anyhow::anyhow!("object store lock poisoned"))?;
+        let _process_guard = lock_store_processes(&self.root)?;
         let verified = self.verified_closure(root)?;
         let supplied = closure
             .iter()
@@ -347,7 +374,11 @@ impl ObjectStore {
         // Stage outside `pins/` so collection never parses a partial manifest.
         let temporary = self.stage(manifest.as_bytes(), write)?;
         let published = self.publish(&temporary, &pin, replace, || {
-            fs::read(&pin).is_ok_and(|existing| existing == manifest.as_bytes())
+            match fs::read(&pin) {
+                Ok(existing) => Ok(existing == manifest.as_bytes()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error.into()),
+            }
         });
         let cleanup = remove_staging(&temporary);
         published?;
@@ -397,11 +428,44 @@ fn store_lock(path: &Path) -> Result<Arc<Mutex<()>>> {
     Ok(lock)
 }
 
+/// Serializes publishers and collectors across processes sharing the store.
+/// The lock file is persistent because unlinking a held flock would split the
+/// lock domain between processes that already opened it and later openers.
+#[cfg(unix)]
+fn lock_store_processes(root: &Path) -> Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = root.join(".store.lock");
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).mode(0o600);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let file = options.open(path)?;
+    ensure!(
+        file.metadata()?.file_type().is_file(),
+        "store lock is not a regular file"
+    );
+    // SAFETY: `file` owns a valid descriptor, and flock does not retain the
+    // pointer. The lock is released when the returned file is dropped.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn lock_store_processes(_root: &Path) -> Result<()> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Digest, ObjectStore};
     #[cfg(unix)]
-    use super::{inject_directory_sync_failure, inject_directory_sync_permission_denied};
+    use super::{
+        inject_directory_sync_failure, inject_directory_sync_permission_denied,
+        inject_object_read_failure, lock_store_processes,
+    };
     use std::{fs, io::Write, sync::mpsc, thread};
 
     #[test]
@@ -576,12 +640,14 @@ mod tests {
         let root = store.put(&root_bytes).unwrap();
         let closure = [root.clone(), file.clone()];
 
+        let pin_path = parent.path().join("pins").join(root.hash());
         let crashed = store.pin_with_writer(&root, &closure, |file, bytes| {
             file.write_all(&bytes[..bytes.len() / 2])?;
+            assert!(!pin_path.exists());
             Err(std::io::Error::other("simulated crash mid-write"))
         });
         assert!(crashed.is_err());
-        assert!(!parent.path().join("pins").join(root.hash()).exists());
+        assert!(!pin_path.exists());
 
         assert_eq!(store.collect_garbage(&closure).unwrap(), 0);
         store.pin(&root, &closure).unwrap();
@@ -684,6 +750,74 @@ mod tests {
         assert!(ObjectStore::open(&root).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn gc_waits_for_active_writer_even_when_staging_pid_is_ambiguous() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let parent = tempfile::tempdir().unwrap();
+        let _store = ObjectStore::open(parent.path()).unwrap();
+        let staging = parent
+            .path()
+            .join(format!(".tmp-{}-0", std::process::id()));
+        fs::write(&staging, b"writer still active").unwrap();
+        // Model a writer in another PID namespace whose reported PID happens
+        // to equal this collector's PID. Its shared store lock proves liveness.
+        let writer_lock = lock_store_processes(parent.path()).unwrap();
+        let collector = ObjectStore {
+            root: parent.path().to_path_buf(),
+            lock: Arc::new(Mutex::new(())),
+        };
+        let (started_tx, started_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let removed = collector.collect_garbage(&[]).unwrap();
+            finished_tx.send(removed).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(finished_rx.recv_timeout(Duration::from_millis(25)).is_err());
+        assert!(staging.exists(), "active writer staging file stays linked");
+        drop(writer_lock);
+        assert_eq!(finished_rx.recv().unwrap(), 0);
+        thread.join().unwrap();
+        assert!(!staging.exists(), "staging file is swept after writer exits");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn put_preserves_permission_errors_reading_existing_objects() {
+        let parent = tempfile::tempdir().unwrap();
+        let store = ObjectStore::open(parent.path()).unwrap();
+        let digest = store.put(b"original bytes").unwrap();
+        let path = parent.path().join(digest.hash());
+        fs::write(&path, b"corrupt bytes").unwrap();
+        inject_object_read_failure(&path, std::io::ErrorKind::PermissionDenied);
+
+        assert!(store.put(b"original bytes").is_err());
+        assert_eq!(fs::read(path).unwrap(), b"corrupt bytes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn put_preserves_permission_errors_after_publication_race() {
+        let parent = tempfile::tempdir().unwrap();
+        let store = ObjectStore::open(parent.path()).unwrap();
+        let bytes = b"new object";
+        let digest = Digest::of(bytes);
+        let path = parent.path().join(digest.hash());
+        let result = store.put_with_writer(bytes, |file, bytes| {
+            file.write_all(bytes)?;
+            fs::write(&path, b"corrupt winner")?;
+            inject_object_read_failure(&path, std::io::ErrorKind::PermissionDenied);
+            Ok(())
+        });
+
+        assert!(result.is_err());
+        assert_eq!(fs::read(path).unwrap(), b"corrupt winner");
+    }
+
     #[cfg(not(unix))]
     #[test]
     fn open_reports_unsupported_durability_without_directory_sync() {
@@ -768,9 +902,8 @@ fn is_permission_denied(error: &anyhow::Error) -> bool {
         .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
 }
 
-/// Whether `name` is a `.tmp-<pid>-<serial>` staging file whose writer is
-/// this process or has exited. Callers must hold the store lock.
-fn is_orphaned_staging_name(name: &str) -> bool {
+/// Whether `name` has the `.tmp-<pid>-<serial>` staging-file shape.
+fn is_staging_name(name: &str) -> bool {
     let Some((pid, serial)) = name
         .strip_prefix(STAGING_PREFIX)
         .and_then(|rest| rest.split_once('-'))
@@ -780,30 +913,7 @@ fn is_orphaned_staging_name(name: &str) -> bool {
     if serial.is_empty() || !serial.bytes().all(|byte| byte.is_ascii_digit()) {
         return false;
     }
-    let Ok(pid) = pid.parse::<u32>() else {
-        return false;
-    };
-    pid == std::process::id() || !process_alive(pid)
-}
-
-#[cfg(unix)]
-fn process_alive(pid: u32) -> bool {
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return true;
-    };
-    if pid <= 0 {
-        return true;
-    }
-    // SAFETY: signal 0 only checks that the process exists; nothing is sent.
-    if unsafe { libc::kill(pid, 0) } == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-}
-
-#[cfg(not(unix))]
-fn process_alive(_pid: u32) -> bool {
-    true
+    !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn is_digest_hash(hash: &str) -> bool {
@@ -852,13 +962,37 @@ fn inject_directory_sync_failure(path: &Path, occurrence: usize) {
 
 #[cfg(all(test, unix))]
 fn inject_directory_sync_permission_denied(path: &Path) {
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     FAIL_DIRECTORY_SYNC.with(|fault| {
         *fault.borrow_mut() = Some((
-            path.to_owned(),
+            path,
             1,
             Some(std::io::ErrorKind::PermissionDenied),
         ));
     });
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_OBJECT_READ: std::cell::RefCell<Option<(PathBuf, std::io::ErrorKind)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn inject_object_read_failure(path: &Path, kind: std::io::ErrorKind) {
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    FAIL_OBJECT_READ.with(|fault| *fault.borrow_mut() = Some((path, kind)));
+}
+
+#[cfg(test)]
+fn injected_object_read_failure(path: &Path) -> Result<()> {
+    FAIL_OBJECT_READ.with(|fault| {
+        let mut fault = fault.borrow_mut();
+        if fault.as_ref().is_some_and(|(target, _)| target == path) {
+            let (_, kind) = fault.take().expect("matched test fault remains present");
+            return Err(std::io::Error::new(kind, "injected object read failure").into());
+        }
+        Ok(())
+    })
 }
 
 #[cfg(all(test, unix))]

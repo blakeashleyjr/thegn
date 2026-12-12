@@ -20,7 +20,7 @@ fn cas_dedupes_identical() {
 
     assert_eq!(first, second);
     assert_eq!(store.read(&first).unwrap(), b"same bytes");
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
 }
 
 #[test]
@@ -89,12 +89,19 @@ fn put_repairs_truncated_existing_object() {
 
     assert_eq!(store.put(b"original contents").unwrap(), digest);
     assert_eq!(store.read(&digest).unwrap(), b"original contents");
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(
+        fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".tmp-"))
+            .count(),
+        0
+    );
 }
 
 #[cfg(unix)]
 #[test]
-fn gc_removes_staging_files_of_dead_processes_only() {
+fn gc_removes_staging_files_with_valid_names() {
     let (dir, store) = store();
     let mut exited = std::process::Command::new("true").spawn().unwrap();
     let dead_pid = exited.id();
@@ -119,8 +126,8 @@ fn gc_removes_staging_files_of_dead_processes_only() {
         0,
         "staging files are not counted as objects"
     );
-    assert!(!dead.exists(), "dead writer's staging file is collected");
-    assert!(live.exists(), "live writer's staging file is kept");
+    assert!(!dead.exists(), "stale staging file is collected");
+    assert!(!live.exists(), "PID liveness does not keep staging files");
     assert!(
         unrelated.exists(),
         "names outside the staging pattern are kept"
