@@ -371,7 +371,7 @@ pub struct PaletteSession {
     pub selected: usize,
     /// True when this session is the profile switcher, which supports reordering
     /// the highlighted profile with the move-item chord (Ctrl+Alt+↑/↓). Off for
-    /// every other palette. See [`crate::palette::build_profile_palette`].
+    /// every other palette. See `crate::palette::build_profile_palette`.
     pub profile_reorder: bool,
     /// Scroll offset for async-mode result lists (All-mode uses the inner
     /// Palette's own scroll_offset).

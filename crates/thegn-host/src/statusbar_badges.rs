@@ -19,7 +19,7 @@ use thegn_core::theme::Hue;
 /// Appends a dim ` +N ` when other repos have needs-you worktrees too, so
 /// scoping is visible rather than silent. `g` in the System tab widens both.
 ///
-/// Everything comes from [`crate::handlers::attention::rollup`], deliberately
+/// Everything comes from `crate::handlers::attention::rollup`, deliberately
 /// not a filter of its own: there used to be two chips (this `✋` and a `⚑`
 /// inbox flag) fed by two predicates, and one failed pane lit both.
 pub(crate) fn push_attention_badge(model: &FrameModel, items: &mut Vec<(BarItemId, Vec<Seg>)>) {

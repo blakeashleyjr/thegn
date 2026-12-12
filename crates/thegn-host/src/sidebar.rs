@@ -599,7 +599,7 @@ pub struct SidebarStatus {
     pub plugin_fields: std::collections::BTreeMap<String, Vec<PluginFieldValue>>,
     /// The derived lane folders under each project's Pipelines group. The
     /// bounded roster names issue lanes; persisted-only ownership paths get a
-    /// stable path lane. See [`crate::sidebar_pipeline::lanes_with_persisted_paths`].
+    /// stable path lane. See `crate::sidebar_pipeline::lanes_with_persisted_paths`.
     pub pipeline_lanes: Vec<crate::sidebar_pipeline::Lane>,
     /// Durable ownership from every persisted staged dispatch row. This is
     /// deliberately independent of the bounded roster used to name lanes.

@@ -7,7 +7,7 @@
 //! remote-dir removal, and a recursive `remove_dir_all` (a Rust worktree with a
 //! `target/` is easily multi-GB → tens of seconds). That work MUST NOT run on
 //! the event loop, so it is handed to a spawned thread that pulses the
-//! `TerminalWaker` when done — mirroring [`crate::run::delete_groups_with_mode`]. The
+//! `TerminalWaker` when done — mirroring `crate::run::delete_groups_with_mode`. The
 //! loop retains live groups until each worker reports success, then only
 //! performs the in-memory prune; cache writes stay on the worker.
 

@@ -14,7 +14,7 @@
 //! [`remembered_agent_relaunch`] is the whole decision: a fail-open ladder
 //! over the remembered `worktrees.agent` row that composes the agent's spec
 //! through the SAME machinery an interactive launch uses
-//! ([`crate::direnv_warm::launch_spec_synced_with`] — sandbox, credentials,
+//! (`crate::direnv_warm::launch_spec_synced_with` — sandbox, credentials,
 //! bundles, the CPU cap and daemon-persistence by construction), optionally
 //! resumed through the harness's resume form when the `[[agents]]` entry
 //! opted in. [`apply_relaunch`] is the call-site fold the three spec workers

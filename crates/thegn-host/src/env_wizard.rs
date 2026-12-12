@@ -10,7 +10,7 @@
 //! - local → sandbox backend
 //!
 //! Submit yields a [`cmd::env::CreateArgs`](crate::cmd::env::CreateArgs); the loop
-//! hands it to [`crate::cmd::env::create_env`], which stores any entered token via
+//! hands it to `crate::cmd::env::create_env`, which stores any entered token via
 //! the secret backend and writes the env with `config_write` — the same path as
 //! the `thegn env create` CLI. Pure over its inputs; renders + handles keys on
 //! the event loop (zero idle events).

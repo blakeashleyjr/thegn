@@ -1,6 +1,6 @@
 //! Diff/ref fs-watch event classification + the main-checkout self-heal it drives.
 //!
-//! The diff watcher ([`crate::hydrate::retarget_diff_watcher`]) fires on every
+//! The diff watcher (`crate::hydrate::retarget_diff_watcher`) fires on every
 //! filesystem event under the active worktree. These pure predicates decide which
 //! events are worth a panel rehydrate ([`watcher_path_triggers_refresh`] /
 //! [`is_git_state_path`]) and which are a branch-ref move ([`is_ref_move_path`])

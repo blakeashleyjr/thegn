@@ -399,7 +399,7 @@ fn store_yank(
 /// Write `text` into a pane as input, wrapping it in the bracketed-paste
 /// markers when the app has requested them (so editors don't auto-indent),
 /// with embedded markers neutralized (bracketed-paste injection hardening —
-/// see [`crate::pane_writer::build_paste_bytes`]). The whole paste is ONE
+/// see `crate::pane_writer::build_paste_bytes`). The whole paste is ONE
 /// queued chunk, so a congestion drop ([`crate::pane_writer::StdinSendError::Full`]) can never
 /// leave the app inside an open paste bracket, and no keystroke can land
 /// between the markers.

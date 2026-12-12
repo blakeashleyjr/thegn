@@ -2057,7 +2057,7 @@ pub(crate) fn fit_stats_cluster(parts: &[(String, usize)], avail: usize) -> Vec<
 /// The single-row masthead: a regular-font text brand + app-tab chips +
 /// `top_left` breadcrumb on the left and the `[bars]`-configured stats cluster
 /// on the right. Built on the same seg / [`crate::seg::Line::split`] machinery
-/// as the statusbar (see [`crate::masthead::masthead_layout`]), so it degrades
+/// as the statusbar (see `crate::masthead::masthead_layout`), so it degrades
 /// identically at narrow widths — display-width measurement, atomic-unit left
 /// fit, a ghost `…` on the breadcrumb, and the stats cluster shedding by
 /// priority — with nothing ever clipping mid-glyph or overlapping. (The pixel

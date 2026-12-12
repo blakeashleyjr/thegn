@@ -1570,7 +1570,7 @@ impl Panes {
     /// this half is openpty+exec only, safe on the loop. `worktree` is the
     /// owning group's dir (tabs spawn their shells there). `remembered_agent`
     /// is that worktree's `worktrees.agent` row, read off-thread with the specs
-    /// ([`crate::handlers::provision::remembered_agent_row`]): a state-DB read,
+    /// (`crate::handlers::provision::remembered_agent_row`): a state-DB read,
     /// so this loop must not make it — it used to open the DB once per leaf.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]

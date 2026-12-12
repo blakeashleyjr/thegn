@@ -229,7 +229,7 @@ impl PluginsState {
     }
 
     /// Remove `until_scan` values keyed by any changed worktree's path or
-    /// branch (resolved by [`crate::plugin_row_sync::row_store_keys`], the
+    /// branch (resolved by `crate::plugin_row_sync::row_store_keys`, the
     /// same keys the sidebar projection reads). Returns true when anything was
     /// removed.
     pub(crate) fn drop_until_scan(&mut self, changed: &[ScannedWorktree<'_>]) -> bool {

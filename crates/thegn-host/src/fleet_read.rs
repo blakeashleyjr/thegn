@@ -3,7 +3,7 @@
 //! entries, joined to the worktree that owns it, then priced.
 //!
 //! Each env with an API provider is inventoried once (20 s budget per env,
-//! all envs concurrently, through [`crate::agent::block_on_provider`]). An env
+//! all envs concurrently, through `crate::agent::block_on_provider`). An env
 //! whose provider cannot be built (its token does not resolve) or whose read
 //! fails is reported as unavailable, not as an error. Two envs sharing one
 //! account may list the same sandbox; it is shown once, under the first env.

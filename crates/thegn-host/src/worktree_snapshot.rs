@@ -180,7 +180,7 @@ pub(crate) fn observe_rows_cached(
 /// of CPU plus a dozen file reads) repeated on every 5 s idle hydration. A
 /// minute bounds that to ~1/12 of the ticks; staleness is bounded by the TTL
 /// and by [`invalidate_head_reads`], which the ref-move signal
-/// ([`crate::branch_cache::invalidate_all`]) calls.
+/// (`crate::branch_cache::invalidate_all`) calls.
 pub(crate) const HEAD_READ_TTL: Duration = Duration::from_secs(60);
 
 /// Hard bound on the map; past it the whole map is dropped (it is a cache).
