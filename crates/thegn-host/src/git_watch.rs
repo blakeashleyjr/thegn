@@ -20,6 +20,25 @@ pub(crate) fn in_dot_git(p: &std::path::Path) -> bool {
     p.components().any(|c| c.as_os_str() == ".git")
 }
 
+/// Return the path below the most specific resolved Git directory, or below
+/// the last literal `.git` component when no resolved directory matches.
+/// Using a relative path keeps ancestor names such as `logs` and `refs` out of
+/// Git state classification for relocated repositories.
+pub(crate) fn git_state_relative_path(
+    p: &std::path::Path,
+    roots: &[std::path::PathBuf],
+) -> std::path::PathBuf {
+    if let Some(root) = roots
+        .iter()
+        .filter(|root| p.starts_with(root.as_path()))
+        .max_by_key(|root| root.components().count())
+    {
+        return std::path::Path::new(".git")
+            .join(p.strip_prefix(root.as_path()).unwrap_or(p));
+    }
+    below_dot_git(p).to_path_buf()
+}
+
 /// The part of `p` below its last `.git` component, or `p` itself when no
 /// component is `.git`. The git-path predicates match directory names such as
 /// `refs` and `logs`; reading them from the whole path would also match a
@@ -444,14 +463,8 @@ pub(crate) fn watcher_path_triggers_refresh(
     roots: &[std::path::PathBuf],
     ignore: &crate::diff_watch::IgnoreRules,
 ) -> bool {
-    if in_dot_git(p) {
-        return is_git_state_path(p);
-    }
-    // A gitdir/common-dir root outside the `.git` layout (a bare common dir
-    // such as `/srv/repo.git`): judge only the part below the root, so a
-    // `refs`/`logs` directory above it cannot turn index churn into state.
-    if let Some(relative) = roots.iter().find_map(|r| p.strip_prefix(r).ok()) {
-        return is_git_state_path(relative);
+    if in_dot_git(p) || roots.iter().any(|root| p.starts_with(root)) {
+        return is_git_state_path(&git_state_relative_path(p, roots));
     }
     // `matched_path_or_any_parents` PANICS on a path outside its root (a
     // documented precondition, asserted unless the matcher is empty) — and
@@ -656,6 +669,71 @@ mod tests {
         // Git-internal churn stays dropped (index/objects).
         assert!(!fires("/repo/.git/index"));
         assert!(!fires("/repo/.git/objects/ab/cdef"));
+    }
+
+    #[test]
+    fn git_events_use_the_most_specific_resolved_git_root() {
+        use std::path::{Path, PathBuf};
+
+        let linked_roots = vec![
+            PathBuf::from("/repo/.git/worktrees/refs"),
+            PathBuf::from("/repo/.git"),
+        ];
+        let linked_index = Path::new("/repo/.git/worktrees/refs/index");
+        let linked_rel = git_state_relative_path(linked_index, &linked_roots);
+        assert!(!watcher_path_triggers_refresh(
+            linked_index,
+            &linked_roots,
+            &crate::diff_watch::IgnoreRules::new(
+                Path::new("/repo/refs"),
+                ignore::gitignore::Gitignore::empty(),
+            ),
+        ));
+        assert!(!is_ref_move_path(&linked_rel));
+        let linked_head = git_state_relative_path(
+            Path::new("/repo/.git/worktrees/refs/HEAD"),
+            &linked_roots,
+        );
+        assert!(watcher_path_triggers_refresh(
+            Path::new("/repo/.git/worktrees/refs/HEAD"),
+            &linked_roots,
+            &crate::diff_watch::IgnoreRules::new(
+                Path::new("/repo/refs"),
+                ignore::gitignore::Gitignore::empty(),
+            ),
+        ));
+        assert!(is_head_move_path(&linked_head));
+        let linked_ref = git_state_relative_path(
+            Path::new("/repo/.git/refs/heads/main"),
+            &linked_roots,
+        );
+        assert!(is_ref_move_path(&linked_ref));
+
+        let relocated = vec![PathBuf::from("/srv/logs/repo.git")];
+        let relocated_refresh = |path: &str| {
+            watcher_path_triggers_refresh(
+                Path::new(path),
+                &relocated,
+                &crate::diff_watch::IgnoreRules::new(
+                    Path::new("/worktree"),
+                    ignore::gitignore::Gitignore::empty(),
+                ),
+            )
+        };
+        assert!(!relocated_refresh("/srv/logs/repo.git/index"));
+        let branch = git_state_relative_path(
+            Path::new("/srv/logs/repo.git/refs/heads/main"),
+            &relocated,
+        );
+        assert!(relocated_refresh("/srv/logs/repo.git/refs/heads/main"));
+        assert!(is_ref_move_path(&branch));
+        let remote = git_state_relative_path(
+            Path::new("/srv/logs/repo.git/refs/remotes/origin/main"),
+            &relocated,
+        );
+        assert!(is_remote_ref_path(&remote));
+        let head = git_state_relative_path(Path::new("/srv/logs/repo.git/HEAD"), &relocated);
+        assert!(is_head_move_path(&head));
     }
 
     /// A worktree shaped like this repo: gitignored build output at the top,
