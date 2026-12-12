@@ -279,6 +279,26 @@ impl KittyRelay {
                         }
                     }
                 }
+                ScanState::Apc { escape } if escape && byte != b'\\' => {
+                    // ESC not followed by `\` aborts the string and begins a
+                    // new escape, exactly as the pane emulator's VT parser
+                    // does; otherwise an unterminated APC would swallow the
+                    // pane's later text. An aborted chunk invalidates any
+                    // logical transfer it belonged to.
+                    self.partial = Vec::new();
+                    self.drop_transfer(None, &mut None);
+                    if byte == b'_' {
+                        self.partial.extend_from_slice(b"\x1b_");
+                        self.state = ScanState::Apc { escape: false };
+                    } else if byte == ESC {
+                        self.state = ScanState::Escape;
+                    } else {
+                        // `text` is empty here: it was flushed when the APC began.
+                        text.push(ESC);
+                        text.push(byte);
+                        self.state = ScanState::Text;
+                    }
+                }
                 ScanState::Apc { escape } => {
                     let ended = escape && byte == b'\\';
                     if self.partial.len() == MAX_APC_BYTES {
@@ -1239,6 +1259,43 @@ mod tests {
             );
             assert!(relay.feed(&apc("Ga=d")).is_empty());
         }
+    }
+
+    #[test]
+    fn esc_without_backslash_aborts_an_apc_like_a_vt_parser() {
+        // An unterminated APC is ended by the next escape sequence, as in the
+        // pane emulator's own parser: later text must not be swallowed.
+        let input = b"\x1b_Ga=T,f=24,s=1,v=1;AQ\x1b[31mhello";
+        for split in 0..=input.len() {
+            let mut relay = KittyRelay::new();
+            let mut got = relay.feed(&input[..split]);
+            got.extend(relay.feed(&input[split..]));
+            let mut text = Vec::new();
+            for piece in got {
+                match piece {
+                    Piece::Emulator(bytes) => text.extend(bytes),
+                    other => panic!("split {split}: unexpected {other:?}"),
+                }
+            }
+            assert_eq!(text, b"\x1b[31mhello", "split {split}");
+            assert!(relay.partial.is_empty());
+        }
+
+        // An aborted chunk invalidates its logical transfer.
+        let mut relay = KittyRelay::new();
+        assert!(relay.feed(&apc("Ga=T,m=1,f=24,s=1,v=1;AQ")).is_empty());
+        assert_eq!(
+            relay.feed(b"\x1b_Gm=1;AA\x1b[0m"),
+            [Piece::Emulator(b"\x1b[0m".to_vec())]
+        );
+        assert_eq!(relay.feed(&apc("Gm=0;ID")), [Piece::Rejected]);
+
+        // ESC ESC inside an APC aborts it and starts a fresh escape.
+        let mut relay = KittyRelay::new();
+        assert_eq!(
+            relay.feed(b"\x1b_Gjunk\x1b\x1b_Ga=d\x1b\\ok"),
+            [Piece::Emulator(b"ok".to_vec())]
+        );
     }
 
     #[test]

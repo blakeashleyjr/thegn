@@ -143,6 +143,11 @@ The corner relay SHALL examine newly received bytes in amortized linear time, re
 - **WHEN** an APC exceeds the complete-sequence byte cap
 - **THEN** the relay SHALL discard through its ST and SHALL NOT expose its suffix as emulator text or a graphics command
 
+#### Scenario: Unterminated APC followed by another escape
+
+- **WHEN** an APC within the byte cap contains ESC followed by any byte other than `\`
+- **THEN** the relay SHALL abort that APC as a VT parser does, invalidate any logical transfer it belonged to, and pass the new escape sequence and later text to the emulator
+
 #### Scenario: Pane replacement
 
 - **WHEN** the relay is reset for a replacement pane
