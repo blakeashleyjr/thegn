@@ -181,14 +181,18 @@ agent's own login. `open` leaves `$HOME` readable and writable.
 `sealed` / `sealed-tunnel` add _confidentiality_: the host `$HOME` is
 **hidden**. The pane sees a private, empty `$HOME` (tmpfs; systemd uses
 `ProtectHome=tmpfs`, containers never mount it) with only a reviewed
-read-only allowlist of **single files** bound in — `~/.gitconfig`,
-`~/.config/git/{config,ignore,attributes,allowed_signers}`, the zsh and
+read-only allowlist of **single files** bound in —
+`~/.config/git/{ignore,attributes,allowed_signers}`, the zsh and
 bash rc files (`~/.zshrc`, `~/.config/zsh/.zshrc`, …), `~/.profile`,
 `~/.inputrc`, `~/.config/starship.toml` — plus the worktree and build
 caches. No directory is bound from the allowlist (`~/.config/git` and
 `~/.config/zsh` hold `credentials` and `.zsh_history`). Each entry is
 resolved through symlinks and bound from its real target, which must be a
-regular file under `$HOME`, `/nix/store`, `/usr` or `/etc`.
+regular file under `$HOME`, `/nix/store`, `/usr` or `/etc`. Host git
+configuration (`~/.gitconfig`, `~/.config/git/config`) is not on the
+allowlist because it can name credential helpers; the default
+`[sandbox] mounts` entry `~/.gitconfig:ro` still binds `~/.gitconfig`
+unless you remove it from `mounts`.
 
 The deny list (matched against resolved paths, for `$HOME` and the passwd
 home of `$USER` — read from `/etc/passwd` only, so NSS/LDAP users get just
