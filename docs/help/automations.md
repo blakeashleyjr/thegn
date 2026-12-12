@@ -90,6 +90,8 @@ automations test` and `thegn automations list` read config only.
   read-only.
 - `thegn automations runs [rule] [--limit N] [--json]` shows recent audited runs:
   time, rule, trigger, action, outcome, autonomy and error.
+  Human output makes terminal controls in stored/provider text inert; `--json`
+  preserves the machine-readable values.
 - `thegn automations pause` and `resume`: see Pause and resume below.
 
 CLI-added rules are Lead-class: they use the restricted action list, can never

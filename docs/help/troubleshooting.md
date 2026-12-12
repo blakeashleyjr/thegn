@@ -143,5 +143,7 @@ diagnostics without requiring a live daemon query.
 
 **Do this:** Run `thegn doctor` or `thegn doctor --json`. To write a local
 archive, run `thegn doctor bundle --out FILE`; review the manifest and
-extracted files before sharing. Set `THEGN_LOG=info` to record the startup
+extracted files before sharing. Each log contributes at most its final 1 MiB;
+invalid UTF-8 is replaced, and a tail beginning inside a private-key block is
+redacted through that block's end. Set `THEGN_LOG=info` to record the startup
 waterfall in `$XDG_STATE_HOME/thegn/logs/thegn.log`. See [[debugging]].

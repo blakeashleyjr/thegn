@@ -107,6 +107,8 @@ redaction before they are written.
   exist at a wider mode while it holds content
 - **AND** each log tail SHALL read at most the final 1 MiB of its sink and SHALL
   replace invalid UTF-8 rather than omitting the tail
+- **AND** a byte-truncated tail SHALL redact conservatively from an unknown
+  initial PEM state through the first private-key end marker
 
 #### Scenario: A persisted merge diagnostic contains a secret-bearing value
 

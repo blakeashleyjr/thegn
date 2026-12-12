@@ -173,6 +173,18 @@ fn redacted_tail(path: &std::path::Path, n: usize) -> String {
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let start = len.saturating_sub(MAX_TAIL_READ_BYTES);
+    let starts_at_line_boundary = if start == 0 {
+        true
+    } else {
+        let mut previous = [0u8; 1];
+        if file.seek(SeekFrom::Start(start - 1)).is_err()
+            || file.read_exact(&mut previous).is_err()
+            || file.seek(SeekFrom::Start(start)).is_err()
+        {
+            return String::new();
+        }
+        previous[0] == b'\n'
+    };
     if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
         return String::new();
     }
@@ -186,12 +198,24 @@ fn redacted_tail(path: &std::path::Path, n: usize) -> String {
     }
     let content = String::from_utf8_lossy(&bytes);
     let mut lines: Vec<&str> = content.lines().collect();
-    if start > 0 && !lines.is_empty() {
+    if start > 0 && !starts_at_line_boundary && !lines.is_empty() {
         // The first line was cut mid-way by the byte window.
         lines.remove(0);
     }
     let start = lines.len().saturating_sub(n);
-    thegn_core::log_redact::redact_text(&lines[start..].join("\n"))
+    let tail = lines[start..].join("\n");
+    if len > MAX_TAIL_READ_BYTES {
+        // The window may begin inside a PEM body. Treat its initial state as
+        // unknown and redact through the first closing marker before trimming.
+        let guarded = format!("-----BEGIN PRIVATE KEY-----\n{tail}");
+        let redacted = thegn_core::log_redact::redact_text(&guarded);
+        redacted
+            .split_once('\n')
+            .map(|(_, remainder)| remainder.to_string())
+            .unwrap_or_default()
+    } else {
+        thegn_core::log_redact::redact_text(&tail)
+    }
 }
 
 /// Render the WARN ring captured by this bundle process. A bundle command is a
@@ -280,19 +304,53 @@ fn append_retained_report(
 /// bytes go to a fresh owner-only sibling first and are renamed over `out`, so
 /// no reader can open a wider-mode file before the content lands.
 fn write_private_archive(out: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let name = out
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "thegn-bundle".into());
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = out.with_file_name(format!(".{name}.{}-{nanos}.tmp", std::process::id()));
-    thegn_core::fsperm::write_owner_only_new(&tmp, bytes)?;
+    let tmp = out.with_file_name(format!(".thegn-bundle-{}-{nanos}.tmp", std::process::id()));
+    let mut staged = thegn_core::fsperm::create_owner_only_exclusive_unreadable(&tmp)?;
+    staged.write_all(bytes)?;
+    staged.sync_all()?;
+    let identity = staged.metadata()?;
+    if !same_staged_file(&identity, &tmp)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "bundle staging entry was replaced",
+        ));
+    }
     thegn_core::fsperm::rename_replace(&tmp, out).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp); // best-effort: the rename error is what the caller reports
+        if same_staged_file(&identity, &tmp).unwrap_or(false) {
+            let _ = std::fs::remove_file(&tmp); // best-effort cleanup of our staging file
+        }
     })
+}
+
+fn same_staged_file(identity: &std::fs::Metadata, path: &std::path::Path) -> std::io::Result<bool> {
+    let current = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if !current.file_type().is_file() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(identity.dev() == current.dev() && identity.ino() == current.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Ok(identity.volume_serial_number() == current.volume_serial_number()
+            && identity.file_index() == current.file_index())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = identity;
+        Ok(false)
+    }
 }
 
 /// gzip `data` with flate2 (pure-Rust miniz_oxide backend).
@@ -418,16 +476,81 @@ mod tests {
     }
 
     #[test]
+    fn log_tail_keeps_a_complete_line_at_the_byte_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boundary.log");
+        let mut body = vec![b'x'; MAX_TAIL_READ_BYTES as usize - 1];
+        body.push(b'\n');
+        body.extend_from_slice(b"boundary-line\n");
+        body.resize((MAX_TAIL_READ_BYTES * 2) as usize, b'x');
+        std::fs::write(&path, body).unwrap();
+        let tail = redacted_tail(&path, 500);
+        assert!(tail.contains("boundary-line"), "{tail:?}");
+    }
+
+    #[test]
+    fn log_tail_redacts_pem_when_the_byte_window_starts_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pem.log");
+        let mut body = b"-----BEGIN PRIVATE KEY-----\n".to_vec();
+        body.resize(MAX_TAIL_READ_BYTES as usize + 20, b'K');
+        body.extend_from_slice(
+            b"\nkey-body-sentinel-7f31\n-----END PRIVATE KEY-----\nafter-block-safe\n",
+        );
+        std::fs::write(&path, body).unwrap();
+        let tail = redacted_tail(&path, 500);
+        let key_body = "K".repeat(64);
+        assert!(!tail.contains(key_body.as_str()));
+        assert!(!tail.contains("key-body-sentinel-7f31"));
+        assert!(tail.contains("after-block-safe"), "{tail:?}");
+    }
+
+    #[test]
     fn archive_is_written_owner_only_and_replaces_an_existing_file() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("bundle.tar.gz");
         std::fs::write(&out, b"old").unwrap();
+        #[cfg(unix)]
+        thegn_core::fsperm::set_mode_for_test(&out, 0o644).unwrap();
         write_private_archive(&out, b"new").unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), b"new");
         if let Some(mode) = thegn_core::fsperm::mode_bits(&out).unwrap() {
             assert_eq!(mode & 0o777, 0o600, "bundle must be owner-only");
         }
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn archive_supports_long_destination_basenames() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join(format!("{}.tar.gz", "b".repeat(243)));
+        if std::fs::write(&out, b"old").is_err() {
+            return; // This filesystem cannot represent the destination name.
+        }
+        write_private_archive(&out, b"new").unwrap();
+        assert_eq!(std::fs::read(out).unwrap(), b"new");
+    }
+
+    #[test]
+    fn staging_identity_check_rejects_a_replaced_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".thegn-bundle-stage.tmp");
+        let staged = thegn_core::fsperm::create_owner_only_exclusive_unreadable(&path).unwrap();
+        let identity = staged.metadata().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"foreign").unwrap();
+        assert!(!same_staged_file(&identity, &path).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn staged_archive_denies_readers_during_permission_hardening() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stage.tmp");
+        let staged = thegn_core::fsperm::create_owner_only_exclusive_unreadable(&path).unwrap();
+        assert!(std::fs::File::open(&path).is_err());
+        drop(staged);
+        assert!(std::fs::File::open(&path).is_ok());
     }
 
     #[test]
