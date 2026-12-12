@@ -114,11 +114,19 @@ pub fn remove_in(root: &Path, vm_name: &str) -> std::io::Result<()> {
     let name = crate::vps::registry::checked_name(vm_name).map_err(|error| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
     })?;
-    match std::fs::remove_file(dir_in(root).join(format!("{name}.json"))) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+    // Nothing to remove when the attest directory was never created; do not
+    // create it just to unlink from it.
+    match std::fs::symlink_metadata(dir_in(root)) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
     }
+    // Walk `machine0/attest` the same pinned, no-follow way `store_in` does,
+    // so a symlinked component cannot redirect the unlink into another
+    // directory (a path-based `remove_file` follows directory symlinks).
+    let dir = thegn_core::fsperm::ensure_private_dir_beneath(root, Path::new("machine0/attest"))?;
+    dir.remove_file(&format!("{name}.json"))?;
+    Ok(())
 }
 
 pub fn attested(record: Option<&Attestation>, vm_id: &str, flake_identity: &str) -> bool {
@@ -301,6 +309,64 @@ mod tests {
         remove_in(root.path(), "dev").unwrap();
         remove_in(root.path(), "dev").unwrap();
         assert!(load_in(root.path(), "dev").is_none());
+    }
+
+    #[test]
+    fn remove_without_an_attest_directory_is_ok_and_creates_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        remove_in(root.path(), "dev").unwrap();
+        assert!(std::fs::symlink_metadata(root.path().join("machine0")).is_err());
+    }
+
+    #[test]
+    fn remove_refuses_a_symlinked_attest_directory_without_touching_victim() {
+        let root = tempfile::tempdir().unwrap();
+        let machine0 = root.path().join("machine0");
+        let dir = machine0.join("attest");
+        let victim = root.path().join("victim");
+        std::fs::create_dir(&machine0).unwrap();
+        thegn_core::fsperm::restrict_dir_to_owner(&machine0).unwrap();
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::write(victim.join("dev.json"), b"victim").unwrap();
+        if let Err(error) = thegn_core::fsperm::create_symlink(&victim, &dir, true) {
+            assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+                ),
+                "unexpected symlink fixture error: {error}"
+            );
+            return;
+        }
+
+        assert!(remove_in(root.path(), "dev").is_err());
+        assert_eq!(std::fs::read(victim.join("dev.json")).unwrap(), b"victim");
+    }
+
+    #[test]
+    fn remove_refuses_a_symlinked_machine0_directory_without_touching_victim() {
+        let root = tempfile::tempdir().unwrap();
+        let victim = root.path().join("victim");
+        std::fs::create_dir_all(victim.join("attest")).unwrap();
+        std::fs::write(victim.join("attest").join("dev.json"), b"victim").unwrap();
+        if let Err(error) =
+            thegn_core::fsperm::create_symlink(&victim, &root.path().join("machine0"), true)
+        {
+            assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+                ),
+                "unexpected symlink fixture error: {error}"
+            );
+            return;
+        }
+
+        assert!(remove_in(root.path(), "dev").is_err());
+        assert_eq!(
+            std::fs::read(victim.join("attest").join("dev.json")).unwrap(),
+            b"victim"
+        );
     }
 
     #[test]

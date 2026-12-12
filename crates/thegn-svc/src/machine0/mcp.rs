@@ -378,7 +378,11 @@ pub fn tools_call_body(id: u64, name: &str, arguments: Value) -> Value {
 /// Parse a JSON-RPC response body that is either a plain `application/json`
 /// object or a `text/event-stream` (SSE) frame carrying it.
 pub fn parse_rpc_body(content_type: &str, body: &str) -> Result<JsonRpcResponse> {
-    let payload = if content_type.contains("text/event-stream") {
+    // Media types are case-insensitive (RFC 9110 §8.3.1).
+    let payload = if content_type
+        .to_ascii_lowercase()
+        .contains("text/event-stream")
+    {
         sse_last_data(body).ok_or_else(|| anyhow!("empty SSE stream"))?
     } else {
         body.trim().to_string()
@@ -655,6 +659,14 @@ mod tests {
         assert_eq!(r.result.unwrap()["ok"], true);
         let sse = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n\n";
         let r = parse_rpc_body("text/event-stream; charset=utf-8", sse).unwrap();
+        assert_eq!(r.result.unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn parse_rpc_body_matches_the_sse_media_type_case_insensitively() {
+        let sse =
+            "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n\n";
+        let r = parse_rpc_body("Text/Event-Stream; charset=UTF-8", sse).unwrap();
         assert_eq!(r.result.unwrap()["ok"], true);
     }
 
