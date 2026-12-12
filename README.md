@@ -495,8 +495,10 @@ thegn is a TUI, so on macOS the launcher entry is a generated `thegn.app` in
 `~/Applications` that opens a terminal emulator running thegn — Spotlight,
 Raycast, Alfred and the Dock all index it. `./install.sh` writes it
 automatically; for Nix installs or Homebrew, generate it from a
-checkout. Safe staging requires Python 3.9 or newer (`python3`); the generator
-checks for it before changing the app destination:
+checkout. Safe staging requires Python 3.9 or newer (`python3`); batteries
+release verification requires Python 3.11 or newer because it uses `tomllib`.
+The generator checks the applicable minimum before it pins or changes the app
+destination:
 
 ```sh
 just macos-app                                  # points at `thegn` on PATH
@@ -504,14 +506,17 @@ just macos-app "$(command -v thegn)" /Applications
 ./packaging/macos/make-app.sh --help            # the generator's own options
 ```
 
-The opt-in batteries bundle takes its Thegn executable from a release archive
-whose digest is recorded in the supplied release manifest and whose build
-attestation matches the release source and workflow run. Pass `--batteries`,
-the Alacritty and font inputs, `--release-tag`, `--release-assets`,
-`--release-manifest`, `--verification`, and the exact Darwin `--target`; the
-bundle records that release identity in
-`Contents/Resources/thegn-release-identity.json`. Ordinary `--bin` launches
-remain available for development and local installs.
+The opt-in batteries bundle stages an enabled Darwin executable through the
+shared release verifier before promotion. The verifier uses the pinned
+`https://github.com/blakeashleyjr/thegn` repository, obtains the signed release
+manifest attestation and workflow run from GitHub CLI, checks the current
+annotated tag through Git, and compares the release source commit with the
+checked-out source independently of the manifest. Pass `--batteries`, the
+Alacritty and font inputs, `--release-tag`, `--release-assets`,
+`--release-manifest`, and the exact Darwin `--target`; the builder carries the
+verified executable and `Contents/Resources/thegn-release-identity.json` into
+the staged app before promotion. Ordinary `--bin` launches remain available
+for development and local installs.
 
 It picks the first terminal it finds — Ghostty, WezTerm, kitty, Alacritty, then
 Terminal.app — and runs thegn through a login shell so the tools it shells out

@@ -6,7 +6,7 @@
 | ------------------ | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Nix Linux/macOS    | Shipped baseline         | Thegn + pinned Alacritty + Fira Code Nerd Font + generated Fontconfig and writable Alacritty config                                                                                                                                                       |
 | Standalone Linux   | Implemented; unrehearsed | `install.sh --batteries` reuses host Alacritty or builds pinned Alacritty user-locally, verifies and installs the pinned font user-locally, and copies the config only when absent; host dependencies remain delegated; `test/clean-batteries-vm.sh` covers signed release inputs and previous-tag upgrade, but clean-host rehearsal remains open until its output is recorded |
-| macOS app/launcher | Partial                  | Opt-in batteries assembly bundles Alacritty, Fira Code Nerd Font, generated config, and a Darwin Thegn binary staged against the release manifest; clean-host rehearsal remains                                                                                                                                              |
+| macOS app/launcher | Partial                  | Opt-in batteries assembly bundles Alacritty, Fira Code Nerd Font, generated config, and a verified enabled Darwin Thegn binary plus authenticated release identity; clean-host rehearsal remains                                                                                                                             |
 | Windows            | Deferred                 | No batteries components are bundled; host terminal/font/config and source-built binary remain delegated; use a supported x86_64 Linux host; implementation is tracked by THE-140/THE-145                                                                  |
 
 The published matrix in the README names what is bundled, generated
@@ -32,11 +32,13 @@ launchers, previous-tag upgrades, and preservation of pre-existing
 terminal/font configuration; its clean-host rehearsal remains open until a
 release VM run is attached to the release record. macOS batteries assembly
 composes the launcher/app tooling with the terminal and font. It stages the
-requested Darwin executable only after its archive digest matches the release
-manifest and its build attestation matches the manifest's source and workflow
-run. It carries source, target, archive, binary, and attestation identity
-metadata inside the app bundle. Clean-host rehearsal remains required before
-calling the path verified.
+requested enabled Darwin executable and release identity through the shared
+verifier before promotion. The verifier obtains the signed manifest attestation
+and workflow run from GitHub CLI, checks the current annotated tag through Git,
+and binds both to the pinned repository and source commit from the checkout.
+The app carries source, target, archive, binary, and release run identity
+metadata. Refused inputs leave an existing app untouched. Clean-host rehearsal
+remains required before calling the path verified.
 Windows batteries support is explicitly deferred to THE-140/THE-145, with a
 supported x86_64 Linux host as the documented fallback.
 

@@ -47,6 +47,64 @@ exec /usr/bin/install "$@"
 EOF
 chmod 0755 "$mac_bin/uname" "$mac_bin/thegn" "$mac_bin/plutil" "$mac_bin/envdump" "$mac_bin/versioned-thegn" "$mac_bin/install"
 
+cat >"$mac_bin/git" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case " $* " in
+  *" rev-parse HEAD "*)
+    printf '%s\n' "${RELEASE_SOURCE_COMMIT:-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}"
+    ;;
+  *" ls-remote "*)
+    printf '%s\trefs/tags/v1.2.3\n' \
+      "${RELEASE_TAG_OBJECT:-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}"
+    printf '%s\trefs/tags/v1.2.3^{}\n' \
+      "${RELEASE_SOURCE_COMMIT:-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}"
+    ;;
+  *) exit 91 ;;
+esac
+EOF
+cat >"$mac_bin/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ ${1-} == api ]]; then
+  [[ ${GH_API_STATUS:-0} == 0 ]] || exit 92
+  cat <<JSON
+{
+  "id": 12345,
+  "status": "completed",
+  "conclusion": "success",
+  "path": ".github/workflows/release.yml",
+  "head_repository": {"full_name": "blakeashleyjr/thegn"},
+  "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "run_attempt": 1
+}
+JSON
+elif [[ ${1-} == attestation && ${2-} == verify ]]; then
+  [[ ${GH_ATTESTATION_STATUS:-0} == 0 ]] || exit 93
+  manifest="${3-}"
+  digest="$(sha256sum "$manifest" | cut -d ' ' -f 1)"
+  python3 - "$digest" <<'PY'
+import json
+import sys
+
+digest = sys.argv[1]
+print(json.dumps([{"verificationResult": {
+    "signature": {"certificate": {
+        "sourceRepositoryURI": "https://github.com/blakeashleyjr/thegn",
+        "buildSignerURI": "https://github.com/blakeashleyjr/thegn/.github/workflows/release.yml@refs/tags/v1.2.3",
+        "sourceRepositoryDigest": "a" * 40,
+        "runnerEnvironment": "github-hosted",
+        "runInvocationURI": "https://github.com/blakeashleyjr/thegn/actions/runs/12345/attempts/1",
+    }},
+    "statement": {"subject": [{"digest": {"sha256": digest}}]},
+}}]))
+PY
+else
+  exit 94
+fi
+EOF
+chmod 0755 "$mac_bin/git" "$mac_bin/gh"
+
 run_make_app() {
   PATH="$mac_bin:$PATH" HOME="$tmp/home" SHELL=/bin/bash FAKE_PLUTIL_STATUS="${FAKE_PLUTIL_STATUS:-0}" \
     "$repo/packaging/macos/make-app.sh" --bin "$mac_bin/thegn" "$@"
@@ -125,9 +183,11 @@ release_tag=v1.2.3
 release_target=aarch64-apple-darwin
 release_assets="$tmp/release-assets"
 release_manifest="$tmp/release-manifest.json"
-release_verification="$tmp/release-verification.json"
 mkdir -p "$release_assets"
-python3 - "$release_assets" "$release_manifest" "$release_verification" "$mac_bin/thegn" "$release_tag" "$release_target" <<'PY'
+release_binary="$tmp/release-thegn"
+cp "$mac_bin/thegn" "$release_binary"
+printf '# release archive executable\n' >>"$release_binary"
+python3 - "$release_assets" "$release_manifest" "$release_binary" "$release_tag" "$release_target" <<'PY'
 import hashlib
 import io
 import json
@@ -137,25 +197,30 @@ import tarfile
 
 assets = pathlib.Path(sys.argv[1])
 manifest_path = pathlib.Path(sys.argv[2])
-verification_path = pathlib.Path(sys.argv[3])
-binary_path = pathlib.Path(sys.argv[4])
-tag, target = sys.argv[5:]
-archive_name = f"thegn-{tag}-{target}.tar.gz"
-archive_path = assets / archive_name
-with tarfile.open(archive_path, "w:gz") as archive:
-    binary = binary_path.read_bytes()
-    for name, contents, mode in (
-        ("thegn", binary, 0o755),
-        ("thegn-musl", b"bridge-fixture\n", 0o755),
-        ("LICENSE-MIT", b"MIT fixture\n", 0o644),
-        ("LICENSE-APACHE", b"Apache fixture\n", 0o644),
-        ("README.md", b"release fixture\n", 0o644),
-    ):
-        info = tarfile.TarInfo(name)
-        info.size = len(contents)
-        info.mode = mode
-        archive.addfile(info, io.BytesIO(contents))
-digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+binary_path = pathlib.Path(sys.argv[3])
+tag, target = sys.argv[4:]
+archive_records = []
+for selected_target in (target, "x86_64-unknown-linux-gnu"):
+    archive_name = f"thegn-{tag}-{selected_target}.tar.gz"
+    archive_path = assets / archive_name
+    with tarfile.open(archive_path, "w:gz") as archive:
+        binary = binary_path.read_bytes()
+        for name, contents, mode in (
+            ("thegn", binary, 0o755),
+            ("thegn-musl", b"bridge-fixture\n", 0o755),
+            ("LICENSE-MIT", b"MIT fixture\n", 0o644),
+            ("LICENSE-APACHE", b"Apache fixture\n", 0o644),
+            ("README.md", b"release fixture\n", 0o644),
+        ):
+            info = tarfile.TarInfo(name)
+            info.size = len(contents)
+            info.mode = mode
+            archive.addfile(info, io.BytesIO(contents))
+    archive_records.append({
+        "name": archive_name,
+        "sha256": hashlib.sha256(archive_path.read_bytes()).hexdigest(),
+        "size": archive_path.stat().st_size,
+    })
 manifest_path.write_text(
     json.dumps(
         {
@@ -165,37 +230,19 @@ manifest_path.write_text(
             "tag_object": "b" * 40,
             "workflow_sha": "c" * 40,
             "run_id": "12345",
-            "assets": [{"name": archive_name, "sha256": digest, "size": archive_path.stat().st_size}],
+            "assets": archive_records,
         }
-    ),
-    encoding="utf-8",
-)
-verification_path.write_text(
-    json.dumps(
-        [
-            {
-                "verificationResult": {
-                    "signature": {
-                        "certificate": {
-                            "sourceRepositoryURI": "https://github.com/blakeashleyjr/thegn",
-                            "buildSignerURI": "https://github.com/blakeashleyjr/thegn/.github/workflows/release.yml@refs/tags/v1.2.3",
-                            "sourceRepositoryDigest": "a" * 40,
-                            "runnerEnvironment": "github-hosted",
-                            "runInvocationURI": "https://github.com/blakeashleyjr/thegn/actions/runs/12345/attempts/1",
-                        }
-                    },
-                    "statement": {
-                        "subject": [{"digest": {"sha256": digest}}]
-                    },
-                }
-            }
-        ]
     ),
     encoding="utf-8",
 )
 PY
 printf 'export THEGN_ALACRITTY_CONFIG=/login-profile-conflict\n' >"$batteries_home/.bash_profile"
-release_args=(--release-tag "$release_tag" --release-assets "$release_assets" --release-manifest "$release_manifest" --verification "$release_verification" --target "$release_target")
+release_args=(
+  --release-tag "$release_tag"
+  --release-assets "$release_assets"
+  --release-manifest "$release_manifest"
+  --target "$release_target"
+)
 run_make_app --dest "$batteries_apps" --batteries "${release_args[@]}" --alacritty "$batteries_alacritty" --font "$batteries_font" \
   --env THEGN_ALACRITTY_CONFIG=/environment-conflict >/dev/null ||
   fail "batteries bundle generation failed"
@@ -211,7 +258,7 @@ for required in \
 done
 [[ -x "$batteries_bundle/Contents/MacOS/thegn-bin" && -x "$batteries_bundle/Contents/MacOS/alacritty" ]] ||
   fail "batteries executables are not executable"
-if ! python3 - "$batteries_bundle" <<'PY'
+if ! python3 - "$batteries_bundle" "$release_manifest" "$mac_bin/thegn" <<'PY'
 import hashlib
 import json
 import pathlib
@@ -226,12 +273,24 @@ if font_path != "fonts" or not (bundle / "Contents/Resources" / font_path).is_di
     raise SystemExit("ATSApplicationFontsPath does not resolve to the bundled fonts directory")
 identity = json.loads((bundle / "Contents/Resources/thegn-release-identity.json").read_text())
 binary = (bundle / "Contents/MacOS/thegn-bin").read_bytes()
+release_manifest = json.loads(pathlib.Path(sys.argv[2]).read_text())
+archive = next(
+    asset
+    for asset in release_manifest["assets"]
+    if asset["name"].endswith("aarch64-apple-darwin.tar.gz")
+)
 if identity["target"] != "aarch64-apple-darwin" or identity["tag"] != "v1.2.3":
     raise SystemExit("release identity does not name the selected Darwin asset")
 if identity["binary_sha256"] != hashlib.sha256(binary).hexdigest():
     raise SystemExit("release identity binary digest does not match bundled Thegn")
-if identity["source_commit"] != "a" * 40 or not identity["archive_sha256"] or identity["attestation_count"] != 1:
+if identity["source_commit"] != "a" * 40 or identity["release_commit"] != "a" * 40:
     raise SystemExit("release identity omitted source or archive metadata")
+if identity["release_run_id"] != "12345" or identity["archive_sha256"] != archive["sha256"]:
+    raise SystemExit("release identity omitted authenticated run or archive digest")
+if binary == pathlib.Path(sys.argv[3]).read_bytes():
+    raise SystemExit("bundle used the development --bin stub instead of the release archive binary")
+if identity["binary"] != "thegn" or identity["workflow"] != ".github/workflows/release.yml":
+    raise SystemExit("release identity has unexpected binary or workflow fields")
 PY
 then
   fail "bundle plist or verified release identity is invalid"
@@ -247,7 +306,9 @@ cp "$batteries_bundle/Contents/Resources/refusal-sentinel" "$preserved_sentinel"
 assert_release_refusal_preserves_bundle() {
   local label="$1"
   shift
-  if run_make_app --dest "$batteries_apps" --batteries "${release_args[@]}" "$@" \
+  if GH_ATTESTATION_STATUS="${GH_ATTESTATION_STATUS:-0}" \
+    RELEASE_SOURCE_COMMIT="${RELEASE_SOURCE_COMMIT:-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}" \
+    run_make_app --dest "$batteries_apps" --batteries "${release_args[@]}" "$@" \
     --alacritty "$batteries_alacritty" --font "$batteries_font" >/dev/null 2>&1; then
     fail "$label release inputs were accepted"
   fi
@@ -262,9 +323,21 @@ cp -R "$release_assets" "$missing_assets"
 rm "$missing_assets/thegn-$release_tag-$release_target.tar.gz"
 assert_release_refusal_preserves_bundle "missing" --release-assets "$missing_assets"
 assert_release_refusal_preserves_bundle "wrong-target" --target x86_64-apple-darwin
+assert_release_refusal_preserves_bundle "linux-target" --target x86_64-unknown-linux-gnu
+GH_ATTESTATION_STATUS=93 assert_release_refusal_preserves_bundle "failed-attestation"
+RELEASE_SOURCE_COMMIT=dddddddddddddddddddddddddddddddddddddddd \
+  assert_release_refusal_preserves_bundle "source-mismatch"
 tampered_assets="$tmp/tampered-release-assets"
 cp -R "$release_assets" "$tampered_assets"
-printf 'tampered' >>"$tampered_assets/thegn-$release_tag-$release_target.tar.gz"
+python3 - "$tampered_assets/thegn-$release_tag-$release_target.tar.gz" <<'PY'
+import pathlib
+import sys
+
+archive = pathlib.Path(sys.argv[1])
+contents = bytearray(archive.read_bytes())
+contents[-1] ^= 1
+archive.write_bytes(contents)
+PY
 assert_release_refusal_preserves_bundle "tampered" --release-assets "$tampered_assets"
 if run_make_app --dest "$tmp/rejected-font" --batteries "${release_args[@]}" --alacritty "$batteries_alacritty" --font "$batteries_mono_font" >/dev/null 2>&1; then
   fail "Mono-family Fira Code font was accepted for the default profile"

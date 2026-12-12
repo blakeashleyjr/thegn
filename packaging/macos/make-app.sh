@@ -38,7 +38,6 @@ usage: make-app.sh [options]
   --release-tag TAG         release tag for the verified batteries Thegn binary
   --release-assets DIR      directory containing the release target archive
   --release-manifest PATH   release record containing the archive digest
-  --verification PATH       verified build attestation for the release archive
   --target TARGET           release target (for example aarch64-apple-darwin)
   --alacritty PATH          Alacritty executable to bundle (requires --batteries)
   --font PATH               Fira Code Nerd Font file to bundle (requires --batteries)
@@ -61,7 +60,6 @@ batteries_font=""
 release_tag=""
 release_assets=""
 release_manifest=""
-release_verification=""
 release_target=""
 envs=()
 dry_run=0
@@ -113,10 +111,6 @@ while (($#)); do
     release_manifest="${2-}"
     shift
     ;;
-  --verification)
-    release_verification="${2-}"
-    shift
-    ;;
   --target)
     release_target="${2-}"
     shift
@@ -145,9 +139,13 @@ done
 
 if ((batteries)); then
   batteries_font_name="${batteries_font##*/}"
-  if [[ -z $batteries_alacritty || -z $batteries_font || -z $release_tag || -z $release_assets || -z $release_manifest || -z $release_verification || -z $release_target ]]; then
-    echo "make-app.sh: --batteries requires --alacritty, --font, --release-tag, --release-assets, --release-manifest, --verification, and --target" >&2
+  if [[ -z $batteries_alacritty || -z $batteries_font || -z $release_tag || -z $release_assets || -z $release_manifest || -z $release_target ]]; then
+    echo "make-app.sh: --batteries requires --alacritty, --font, --release-tag, --release-assets, --release-manifest, and --target" >&2
     exit 2
+  fi
+  if [[ $release_target != *-apple-darwin ]]; then
+    echo "make-app.sh: --batteries requires an enabled Darwin release target" >&2
+    exit 1
   fi
   if [[ ! -x $batteries_alacritty || ! -f $batteries_font || -L $batteries_font || $batteries_font_name != FiraCodeNerdFont-Regular.ttf ]]; then
     echo "make-app.sh: batteries inputs must be an executable Alacritty and FiraCodeNerdFont-Regular.ttf" >&2
@@ -165,9 +163,8 @@ if ((batteries)); then
   [[ $alacritty_config == /* ]] || alacritty_config="$(cd "$(dirname "$alacritty_config")" && pwd)/$(basename "$alacritty_config")"
   [[ $release_assets == /* ]] || release_assets="$(cd "$(dirname "$release_assets")" && pwd)/$(basename "$release_assets")"
   [[ $release_manifest == /* ]] || release_manifest="$(cd "$(dirname "$release_manifest")" && pwd)/$(basename "$release_manifest")"
-  [[ $release_verification == /* ]] || release_verification="$(cd "$(dirname "$release_verification")" && pwd)/$(basename "$release_verification")"
 fi
-if ((!batteries)) && [[ -n $release_tag || -n $release_assets || -n $release_manifest || -n $release_verification || -n $release_target ]]; then
+if ((!batteries)) && [[ -n $release_tag || -n $release_assets || -n $release_manifest || -n $release_target ]]; then
   echo "make-app.sh: release input options require --batteries" >&2
   exit 2
 fi
@@ -285,11 +282,13 @@ if ((dry_run)); then
   echo "  Contents/Resources/$name.icns <- $icon"
   echo "  Contents/Resources/$name.command -> Terminal.app fallback runner"
   if ((batteries)); then
+    echo "  Verify signed release identity and stage $release_target binary before promotion"
     echo "  Contents/MacOS/thegn-bin    <- verified $release_target release binary"
     echo "  Contents/MacOS/alacritty       <- $batteries_alacritty"
     echo "  Contents/Resources/fonts/      <- $batteries_font"
     echo "  Contents/Resources/alacritty.toml <- $alacritty_config"
     echo "  Contents/Resources/fontconfig.conf <- generated Fontconfig template"
+    echo "  Contents/Resources/thegn-release-identity.json <- verified release identity"
   fi
   echo "  Contents/Info.plist         -> CFBundleShortVersionString $short_version"
   exit 0
@@ -299,8 +298,15 @@ fi
 # bundle path is touched. The helper rejects symlink swaps while pinning this
 # directory; all subsequent bundle names are cwd-relative.
 if [[ -z ${THEGN_MAKE_APP_PINNED-} ]]; then
-  if ! command -v python3 >/dev/null 2>&1 || ! python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 9))'; then
-    echo "make-app.sh: Python 3.9 or newer is required for safe macOS app-bundle staging" >&2
+  if ((batteries)); then
+    python_minimum='(3, 11)'
+    python_requirement='Python 3.11 or newer is required for macOS batteries release verification'
+  else
+    python_minimum='(3, 9)'
+    python_requirement='Python 3.9 or newer is required for safe macOS app-bundle staging'
+  fi
+  if ! command -v python3 >/dev/null 2>&1 || ! python3 -c "import sys; raise SystemExit(sys.version_info < $python_minimum)"; then
+    echo "make-app.sh: $python_requirement" >&2
     exit 1
   fi
   for ((i = 0; i < ${#original_args[@]}; i++)); do
@@ -310,7 +316,6 @@ if [[ -z ${THEGN_MAKE_APP_PINNED-} ]]; then
     --alacritty-config) original_args[i+1]="$alacritty_config"; ((i += 1)) ;;
     --release-assets) original_args[i+1]="$release_assets"; ((i += 1)) ;;
     --release-manifest) original_args[i+1]="$release_manifest"; ((i += 1)) ;;
-    --verification) original_args[i+1]="$release_verification"; ((i += 1)) ;;
     esac
   done
   python3 "$fs_helper" pin --dest "$dest" -- "$here/make-app.sh" "${original_args[@]}"
@@ -352,9 +357,11 @@ trap cleanup EXIT
 
 if ((batteries)); then
   verified_input_dir="$(mktemp -d "${TMPDIR:-/tmp}/thegn-macos-release.XXXXXXXX")"
+  expected_source="$(git -C "$here/../.." rev-parse HEAD)"
   if ! python3 "$here/../release.py" stage-verified-binary --tag "$release_tag" \
     --target "$release_target" --assets-dir "$release_assets" \
-    --release-manifest "$release_manifest" --verification "$release_verification" \
+    --release-manifest "$release_manifest" --repository blakeashleyjr/thegn \
+    --server-url https://github.com --source "$expected_source" \
     --output-dir "$verified_input_dir/staged"; then
     echo "make-app.sh: could not stage the verified $release_target release binary" >&2
     exit 1
