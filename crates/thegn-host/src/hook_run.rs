@@ -47,7 +47,9 @@ impl HookRunResult {
             // it for internal callers, while notifications stay safe.
             HookRunState::Succeeded => "hook succeeded".to_string(),
             HookRunState::Failed => format!("hook failed (exit {:?})", self.code),
-            HookRunState::TimedOut => "hook timed out".to_string(),
+            HookRunState::TimedOut => {
+                "hook timed out waiting for the hook process to exit".to_string()
+            }
         };
         match &self.log_error {
             Some(error) => format!("{primary}; hook log unavailable: {error}"),
@@ -1421,6 +1423,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let result = run_isolated(&spec("sleep 2", 1), &context(), dir.path());
         assert_eq!(result.state, HookRunState::TimedOut);
+        assert_eq!(
+            result.summary(),
+            "hook timed out waiting for the hook process to exit"
+        );
     }
 
     #[test]
