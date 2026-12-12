@@ -117,7 +117,7 @@ impl Engine {
             Some(language)
         });
         if let Some(prompt) = prompt {
-            params.set_initial_prompt(prompt);
+            params.set_initial_prompt(&crate::prompt_for_whisper(prompt));
         }
         params.set_translate(false);
         params.set_no_context(true);

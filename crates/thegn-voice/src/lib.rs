@@ -37,6 +37,17 @@ pub fn tail_done(
     stop_seen.is_some_and(|seen| now.saturating_duration_since(seen) >= tail)
 }
 
+/// Whisper's initial prompt crosses into C as a NUL-terminated string, and
+/// whisper-rs panics on an interior NUL. A vocabulary term from config can
+/// carry one (`"\u0000"` is valid TOML), so drop them before the FFI call.
+pub fn prompt_for_whisper(prompt: &str) -> std::borrow::Cow<'_, str> {
+    if prompt.contains('\0') {
+        std::borrow::Cow::Owned(prompt.replace('\0', ""))
+    } else {
+        std::borrow::Cow::Borrowed(prompt)
+    }
+}
+
 /// Keep the newest words visible during long utterances. The host applies its
 /// cell-width/control filtering after this UTF-8-safe byte bound.
 pub fn preview_snippet(text: &str) -> &str {
@@ -188,6 +199,11 @@ fn preview_tail(text: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn whisper_prompt_never_contains_nul() {
+        assert_eq!(prompt_for_whisper("T3 Code, Ottobit"), "T3 Code, Ottobit");
+        assert_eq!(prompt_for_whisper("ab\0c, \0d"), "abc, d");
+    }
     #[test]
     fn tail_done_waits_for_the_tail_after_stop() {
         let t0 = std::time::Instant::now();
