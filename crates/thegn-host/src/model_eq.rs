@@ -126,6 +126,7 @@ impl FrameModel {
             && self.active_sandbox_backend == other.active_sandbox_backend
             && self.active_placement_kind == other.active_placement_kind
             && self.active_placement_label == other.active_placement_label
+            && self.active_preview_ssh == other.active_preview_ssh
             && self.container_events == other.container_events
             && self.timeline == other.timeline
             && self.panel == other.panel

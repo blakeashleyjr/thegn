@@ -3218,6 +3218,10 @@ pub(crate) fn build_model(
     let show_placement = !active_env.placement.is_local() && !degraded_to_host;
     let active_placement_kind = show_placement.then(|| active_env.placement.kind());
     let active_placement_label = show_placement.then(|| active_env.placement.label());
+    let active_preview_ssh = match &active_env.placement {
+        thegn_core::placement::Placement::Ssh(ssh) if show_placement => Some(ssh.clone()),
+        _ => None,
+    };
 
     let panel_t0 = crate::perf::enabled().then(std::time::Instant::now);
     let panel = build_panel_with_loc(&cwd, &loc, db, &hints, &app_cfg);
@@ -3336,6 +3340,11 @@ pub(crate) fn build_model(
             .map(|_| active_env.sandbox.profile),
         active_placement_kind,
         active_placement_label,
+        active_preview_ssh: active_preview_ssh.filter(|_| {
+            session
+                .active_group()
+                .is_some_and(|g| g.kind != crate::session::GroupKind::Terminal)
+        }),
         // containers is populated by the dedicated container refresh ticker
         // (run.rs) rather than inline here, to avoid blocking model hydration
         // on `podman ps` subprocess calls.

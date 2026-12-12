@@ -242,6 +242,7 @@ mod pr_view;
 mod predict;
 mod preview;
 mod preview_fetch;
+mod preview_forward;
 mod preview_gfx;
 mod preview_jobs;
 mod preview_pane;

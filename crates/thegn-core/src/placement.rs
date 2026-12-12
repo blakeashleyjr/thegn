@@ -250,7 +250,7 @@ pub(crate) fn classify_probe(exit_code: Option<i32>, stdout: &str) -> RuntimePro
 /// An SSH (or mosh-over-ssh) placement. The first four fields reproduce the old
 /// `Remote`; the rest are per-environment SSH knobs (empty/`None` for a worktree
 /// whose target was derived from its `GitLoc`, which keeps argv identical).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshPlacement {
     pub host: String,
     pub port: u16,
@@ -286,7 +286,16 @@ impl SshPlacement {
     /// Extra knobs are appended only when set, so a plain target is unchanged.
     pub fn ssh_base(&self, batch: bool) -> Vec<String> {
         let mux = control_mux(&self.host, self.port);
-        let mut v = ssh_base_with(self.port, self.forward_agent, batch, &mux);
+        self.ssh_base_mux(batch, self.forward_agent, &mux)
+    }
+
+    fn ssh_base_mux(
+        &self,
+        batch: bool,
+        forward_agent: bool,
+        mux: &crate::remote::ControlMux,
+    ) -> Vec<String> {
+        let mut v = ssh_base_with(self.port, forward_agent, batch, mux);
         if let Some(cfg) = &self.ssh_config {
             v.push("-F".into());
             v.push(cfg.clone());
@@ -367,6 +376,42 @@ impl SshPlacement {
         v.push(self.host.clone());
         v.push("--".into());
         v.push(util::sh_join(argv));
+        v
+    }
+
+    /// Stable identity of this transport target. A private preview forward is
+    /// bound to it: when the placement is re-pointed (another host, port,
+    /// bastion or ssh config) the key changes and the old forward is stale.
+    pub fn generation_key(&self) -> String {
+        format!(
+            "ssh|{}|{}|{}|{}|{}",
+            self.host,
+            self.port,
+            self.jump_host.as_deref().unwrap_or(""),
+            self.ssh_config.as_deref().unwrap_or(""),
+            self.identity.as_deref().unwrap_or(""),
+        )
+    }
+
+    /// argv for a point-to-point private preview forward:
+    /// `127.0.0.1:<local_port>` on the client to `127.0.0.1:<remote_port>` on the
+    /// workspace host. The listener is always client-loopback, the forward owns
+    /// its own ssh process (no shared control master, no agent forwarding, no
+    /// interactive prompts), and it carries raw TCP only: HTTP, WebSocket
+    /// upgrades and HMR pass through unmodified.
+    pub fn preview_forward_argv(&self, local_port: u16, remote_port: u16) -> Vec<String> {
+        let mux = crate::remote::ControlMux::Off(crate::remote::MuxOffReason::NoHost);
+        let mut v = self.ssh_base_mux(true, false, &mux);
+        v.extend([
+            "-N".into(),
+            "-o".into(),
+            "ExitOnForwardFailure=yes".into(),
+            "-o".into(),
+            "ClearAllForwardings=no".into(),
+            "-L".into(),
+            format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}"),
+            self.host.clone(),
+        ]);
         v
     }
 
@@ -805,6 +850,20 @@ impl Placement {
             Placement::K8s(k) => run_argv(&k.teardown_argv()),
             Placement::Provider(p) if !p.down_command.is_empty() => run_argv(&p.down_command),
             _ => Ok(()),
+        }
+    }
+
+    /// The transport a private browser-preview forward can use, or the reason
+    /// this placement has none. Only ssh/mosh targets have a point-to-point
+    /// forward today; k8s, providers and agent-only environments are reported as
+    /// unsupported rather than falling back to the host's loopback.
+    pub fn preview_transport(&self) -> Result<&SshPlacement, String> {
+        match self {
+            Placement::Ssh(s) => Ok(s),
+            other => Err(format!(
+                "Private browser preview is unavailable for {} placement; open the app from a browser on that host",
+                other.kind()
+            )),
         }
     }
 
@@ -1723,5 +1782,57 @@ mod tests {
         assert_eq!(&out[..4], &["daytona", "ssh", "abc123", "--"]);
         assert_eq!(out[4], "/bin/sh");
         assert_eq!(p.label(), "daytona:abc123");
+    }
+    #[test]
+    fn ssh_preview_forward_is_loopback_only_point_to_point() {
+        let mut ssh = SshPlacement::plain("build-host-1".into(), 2222, true, TransportKind::Ssh);
+        ssh.jump_host = Some("bastion".into());
+        let argv = ssh.preview_forward_argv(5173, 5173);
+        let joined = argv.join(" ");
+        assert!(
+            joined.contains("-L 127.0.0.1:5173:127.0.0.1:5173"),
+            "{joined}"
+        );
+        assert!(argv.contains(&"-N".to_string()));
+        assert!(
+            !argv.contains(&"-A".to_string()),
+            "agent must not be forwarded"
+        );
+        assert!(joined.contains("ExitOnForwardFailure=yes"));
+        assert!(joined.contains("BatchMode=yes"));
+        assert!(joined.contains("-J bastion"));
+        assert!(
+            !joined.contains("ControlMaster=auto"),
+            "own process, no shared master"
+        );
+        assert_eq!(argv.last().unwrap(), "build-host-1");
+    }
+
+    #[test]
+    fn preview_generation_changes_when_the_target_is_repointed() {
+        let a = SshPlacement::plain("build-host-1".into(), 22, false, TransportKind::Ssh);
+        let mut b = a.clone();
+        assert_eq!(a.generation_key(), b.generation_key());
+        b.host = "build-host-2".into();
+        assert_ne!(a.generation_key(), b.generation_key());
+    }
+
+    #[test]
+    fn only_ssh_placements_have_a_preview_transport() {
+        let ssh = Placement::Ssh(SshPlacement::plain(
+            "build-host-1".into(),
+            22,
+            false,
+            TransportKind::Ssh,
+        ));
+        assert!(ssh.preview_transport().is_ok());
+        assert!(Placement::Local.preview_transport().is_err());
+        let err = Placement::AgentOnly {
+            provider: "sprite".into(),
+            environment: "e".into(),
+        }
+        .preview_transport()
+        .unwrap_err();
+        assert!(err.contains("sprite placement"), "{err}");
     }
 }

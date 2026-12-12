@@ -8057,6 +8057,8 @@ async fn event_loop<T: Terminal>(
     // container netns. `forward_target` is the worktree the detector watches; the
     // loop updates it as the active worktree changes.
     let mut forward_supervisor = crate::forward::ForwardSupervisor::new();
+    let mut preview_forwards = crate::preview_forward::PreviewForwards::new();
+    let mut last_preview_forward_worktree: Option<String> = None;
     let mut preview_supervisor = crate::preview::PreviewSupervisor::new();
     preview_supervisor.set_enabled(keymap.config().preview.enabled);
     let (preview_tx, mut preview_rx) =
@@ -10064,6 +10066,7 @@ async fn event_loop<T: Terminal>(
         if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
             shutdown_shares(&mut share_supervisor);
             forward_supervisor.shutdown_all();
+            preview_forwards.shutdown_all();
             // Deactivate + kill resident plugin sessions. Every other loop
             // exit is covered by PluginsHost's Drop; this explicit call keeps
             // the signal path symmetric with the supervisors above.
@@ -17443,6 +17446,20 @@ async fn event_loop<T: Terminal>(
             && !group.path.is_empty()
         {
             preview_supervisor.active_worktree(&group.path);
+        }
+        // Private preview forwards belong to the selected worktree: leaving it
+        // (switch, terminal tab, close) kills the ssh children it owned.
+        {
+            let active = session
+                .active_group()
+                .filter(|g| g.kind == crate::session::GroupKind::Branch && !g.path.is_empty())
+                .map(|g| g.path.clone());
+            if active != last_preview_forward_worktree {
+                if let Some(prev) = &last_preview_forward_worktree {
+                    preview_forwards.stop_all_on(prev);
+                }
+                last_preview_forward_worktree = active;
+            }
         }
         if let Some(group) = session.active_group()
             && group.kind == crate::session::GroupKind::Branch
@@ -26143,14 +26160,21 @@ async fn event_loop<T: Terminal>(
                                             // Enter copies the focused preview/forward URL.
                                             // Snapshot the preview before re-arming so the
                                             // copied target keeps the status the user saw.
-                                            if panel_ui.cursor == 0
-                                                && let Some(message) =
-                                                    crate::preview::unavailable_action_message(
-                                                        model.preview.is_some(),
-                                                        model.active_placement_kind.as_deref(),
-                                                    )
+                                            let remote_gate = if panel_ui.cursor == 0 {
+                                                crate::preview_forward::gate(
+                                                    &mut preview_forwards,
+                                                    model.preview.as_ref(),
+                                                    model.active_placement_kind.as_deref(),
+                                                    model.active_preview_ssh.as_ref(),
+                                                )
+                                            } else {
+                                                crate::preview_forward::RemoteGate::Local
+                                            };
+                                            if let crate::preview_forward::RemoteGate::Message(
+                                                message,
+                                            ) = &remote_gate
                                             {
-                                                model.status = message;
+                                                model.status = message.clone();
                                             } else {
                                                 if panel_ui.cursor == 0 {
                                                     let worktree = model
@@ -26165,10 +26189,13 @@ async fn event_loop<T: Terminal>(
                                                             preview_supervisor.open_view(&worktree);
                                                     }
                                                 }
-                                                if let Some(url) =
-                                                    forward_url_at(&model, panel_ui.cursor)
-                                                        .map(str::to_owned)
-                                                {
+                                                if let Some(url) = match &remote_gate {
+                                                    crate::preview_forward::RemoteGate::Url(url) => {
+                                                        Some(url.clone())
+                                                    }
+                                                    _ => forward_url_at(&model, panel_ui.cursor)
+                                                        .map(str::to_owned),
+                                                } {
                                                     pending_clipboard_oob.offer(
                                                         crate::copymode::osc52(&url),
                                                         |bytes| {
@@ -27176,13 +27203,20 @@ async fn event_loop<T: Terminal>(
                         }
                         // -- forward: open the focused preview in the browser --
                         (Section::Forward, KeyCode::Char('o')) => {
-                            if panel_ui.cursor == 0
-                                && let Some(message) = crate::preview::unavailable_action_message(
-                                    model.preview.is_some(),
+                            let remote_gate = if panel_ui.cursor == 0 {
+                                crate::preview_forward::gate(
+                                    &mut preview_forwards,
+                                    model.preview.as_ref(),
                                     model.active_placement_kind.as_deref(),
+                                    model.active_preview_ssh.as_ref(),
                                 )
+                            } else {
+                                crate::preview_forward::RemoteGate::Local
+                            };
+                            if let crate::preview_forward::RemoteGate::Message(message) =
+                                &remote_gate
                             {
-                                model.status = message;
+                                model.status = message.clone();
                                 true
                             } else {
                                 // Re-arm after snapshotting: the opened URL and its
@@ -27199,9 +27233,12 @@ async fn event_loop<T: Terminal>(
                                         model.preview = preview_supervisor.open_view(&worktree);
                                     }
                                 }
-                                if let Some(url) =
-                                    forward_url_at(&model, panel_ui.cursor).map(str::to_owned)
-                                {
+                                if let Some(url) = match &remote_gate {
+                                    crate::preview_forward::RemoteGate::Url(url) => {
+                                        Some(url.clone())
+                                    }
+                                    _ => forward_url_at(&model, panel_ui.cursor).map(str::to_owned),
+                                } {
                                     model.status = crate::actions::open_status(
                                         crate::actions::open_url_with(
                                             &url,
