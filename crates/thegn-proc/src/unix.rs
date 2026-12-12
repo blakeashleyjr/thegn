@@ -1,8 +1,10 @@
 use crate::{
     BACKOFF_CAP, Capture, Containment, End, GroupState, InputFeed, Leader, LeaderExit, Limits,
-    OwnedChild, OwnedPipeRequest, OwnedPipes, POLL_INTERVAL, Run, StdinHandoff, Stream,
-    StreamConsumer, TreeOwner, TreeStopOutcome, TreeStopState, Which, aggregate_fit,
+    POLL_INTERVAL, Run, StdinHandoff, Stream, StreamConsumer, TreeOwner, TreeStopOutcome,
+    TreeStopState, Which, aggregate_fit,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::{OwnedChild, OwnedPipeRequest, OwnedPipes};
 #[cfg(not(target_os = "macos"))]
 use nix::errno::Errno;
 use nix::{
@@ -1564,7 +1566,7 @@ mod tests {
     #[test]
     fn owner_suppresses_signal_when_leader_identity_is_lost() {
         let guard = Guard {
-            pid: i32::MAX as libc::pid_t,
+            pid: libc::pid_t::MAX,
             active: true,
             generation_bound: true,
             reaped: None,
@@ -1595,7 +1597,7 @@ mod tests {
         PROC_READS.with(|reads| reads.set(0));
         assert!(!group_has_live_members_in(
             root.path(),
-            i32::MAX as libc::pid_t
+            libc::pid_t::MAX
         ));
         PROC_READS.with(|reads| assert_eq!(reads.get(), 0));
     }
@@ -3376,10 +3378,7 @@ mod tests {
         let mut child = Command::new("sh").args(["-c", "sleep 30"]).spawn().unwrap();
         let started = Instant::now();
         let result = detach_bounded_with(child.id(), |_pid| {
-            Err(io::Error::new(
-                io::ErrorKind::Other,
-                "forced reaper failure",
-            ))
+            Err(io::Error::other("forced reaper failure"))
         });
         assert!(
             matches!(result, Leader::ReapFailed(error) if error.to_string() == "forced reaper failure")

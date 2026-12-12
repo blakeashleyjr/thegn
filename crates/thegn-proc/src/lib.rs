@@ -63,9 +63,15 @@ pub struct TreeOwner {
 }
 
 impl TreeOwner {
+    #[cfg(all(test, windows))]
+    pub(crate) fn test_leader_exited(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.inner.leader_exited()
+    }
+
     /// Allow natural exit for at most `term_grace`, then terminate the process
-    /// container for at most `kill_settle`. Leader reaping gets a separate
-    /// `kill_settle` bound.
+    /// container for at most `kill_settle`. Unix sends SIGTERM during the grace
+    /// phase; Windows waits for natural exit during that phase. Leader reaping
+    /// gets a separate `kill_settle` bound.
     /// Each supplied phase is capped at 30 seconds. The owner is consumed to
     /// prevent stale-generation signals from later calls. Outcomes describe
     /// members of the spawned process container; descendants that leave it are
@@ -262,8 +268,9 @@ pub enum GroupState {
 pub enum Leader {
     Reaped(ExitStatus),
     ReapFailed(io::Error),
-    /// Not reapable within kill_settle after SIGKILL; a one-shot named thread `thegn-proc-reap` owns
-    /// and waits it (inline blocking wait if that thread cannot be spawned). Never a zombie.
+    /// Not reapable within the leader-reap budget after termination. Unix hands
+    /// it to the `thegn-proc-reap` thread. Windows releases the process handles;
+    /// the OS reclaims the process when it exits.
     Detached,
     NotSpawned,
 }

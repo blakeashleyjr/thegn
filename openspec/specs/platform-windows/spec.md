@@ -107,14 +107,21 @@ call sites that rely on child-side cleanup are cancel-and-discard paths.
 - **THEN** the job's kernel handles close with the process and the whole tree
   is reaped by KILL_ON_JOB_CLOSE
 
+#### Scenario: Compositor shutdown signal on Windows
+
+- **WHEN** the console window closes or Ctrl+C is delivered to the compositor
+- **THEN** the shutdown flag is set and the terminal waker is pulsed — the same
+  contract as SIGTERM/SIGHUP on unix — so session state persists before exit
+
 ### Requirement: Long-lived process owners fail closed and verify job quiescence
 
 `thegn-proc::spawn_tree` on Windows SHALL return owned pipes and an owner only
 after the suspended child has been assigned to its kill-on-close Job Object
 and its initial thread has resumed successfully. Assignment or resume failure
-SHALL terminate and reap the suspended child without returning pipes or an
-owner. The owner SHALL retain the Job Object across leader exit, bound its
-grace, termination, and leader-reap phases, and report unverified job
+SHALL attempt to terminate and reap the suspended child without returning
+pipes or an owner; if exit cannot be confirmed, the error SHALL report
+incomplete cleanup. The owner SHALL retain the Job Object across leader exit,
+bound its grace, termination, and leader-reap phases, and report unverified job
 quiescence as `TreeStopState::Unverified`.
 
 #### Scenario: A leader exits while a job member holds a pipe
@@ -129,12 +136,6 @@ quiescence as `TreeStopState::Unverified`.
 - **WHEN** Job Object assignment or initial thread resume fails
 - **THEN** `spawn_tree` returns an error, returns no owner or pipes, and the
   suspended child cannot execute payload code
-
-#### Scenario: Compositor shutdown signal on Windows
-
-- **WHEN** the console window closes or Ctrl+C is delivered to the compositor
-- **THEN** the shutdown flag is set and the terminal waker is pulsed — the same
-  contract as SIGTERM/SIGHUP on unix — so session state persists before exit
 
 ### Requirement: Daemon IPC rides one endpoint seam on both platforms
 

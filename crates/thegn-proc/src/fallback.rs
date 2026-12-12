@@ -11,7 +11,13 @@ use std::{
         mpsc::{self, Receiver, SyncSender},
     },
     thread,
-    time::{Duration, Instant},
+    time::Instant,
+};
+
+#[cfg(windows)]
+use std::{
+    os::windows::io::{FromRawHandle, OwnedHandle},
+    time::Duration,
 };
 
 #[cfg(windows)]
@@ -25,22 +31,32 @@ use std::os::windows::{io::AsRawHandle, process::CommandExt};
 enum SpawnFailurePoint {
     Assignment,
     Resume,
+    CleanupTermination,
 }
 
 #[cfg(all(test, windows))]
 thread_local! {
     static SPAWN_FAILURE_POINT: std::cell::Cell<Option<SpawnFailurePoint>> =
         const { std::cell::Cell::new(None) };
+    static JOB_ACCOUNTING_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CLEANUP_WAIT_TIMEOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(all(test, windows))]
 fn take_spawn_failure(point: SpawnFailurePoint) -> bool {
-    SPAWN_FAILURE_POINT.with(|slot| slot.replace(None) == Some(point))
+    SPAWN_FAILURE_POINT.with(|slot| {
+        if slot.get() == Some(point) {
+            slot.set(None);
+            true
+        } else {
+            false
+        }
+    })
 }
 
 #[cfg(windows)]
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
+    Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
     System::{
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -56,7 +72,16 @@ use windows_sys::Win32::{
 };
 
 #[cfg(windows)]
-struct GroupGuard(HANDLE);
+struct GroupGuard(OwnedHandle);
+
+#[cfg(windows)]
+fn assert_send_contract<T: Send>() {}
+
+#[cfg(windows)]
+const _: fn() = assert_send_contract::<TreeOwner>;
+
+#[cfg(windows)]
+const _: fn() = assert_send_contract::<OwnedChild>;
 
 #[cfg(not(windows))]
 struct GroupGuard;
@@ -76,7 +101,7 @@ impl GroupGuard {
 impl GroupGuard {
     fn terminate(&self) -> bool {
         // SAFETY: the job handle remains owned by this guard for the call.
-        unsafe { TerminateJobObject(self.0, 1) != 0 }
+        unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) != 0 }
     }
 
     fn is_empty(&self) -> bool {
@@ -84,11 +109,15 @@ impl GroupGuard {
     }
 
     fn active_processes(&self) -> io::Result<u32> {
+        #[cfg(all(test, windows))]
+        if JOB_ACCOUNTING_FAILURE.with(std::cell::Cell::get) {
+            return Err(io::Error::other("injected Job Object accounting failure"));
+        }
         let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: `info` is a correctly-sized writable output buffer.
         if unsafe {
             QueryInformationJobObject(
-                self.0,
+                self.0.as_raw_handle(),
                 JobObjectBasicAccountingInformation,
                 (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
                 std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
@@ -108,7 +137,7 @@ impl GroupGuard {
         // deliberate LeaderExit::Detach run.
         unsafe {
             SetInformationJobObject(
-                self.0,
+                self.0.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
                 (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
@@ -133,6 +162,11 @@ pub(super) struct TreeOwnerInner {
 
 #[cfg(windows)]
 impl TreeOwnerInner {
+    #[cfg(test)]
+    pub(super) fn leader_exited(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+
     fn wait_job_empty(&self, deadline: Instant) -> io::Result<bool> {
         let mut backoff = crate::POLL_INTERVAL;
         loop {
@@ -192,19 +226,10 @@ impl TreeOwnerInner {
 }
 
 #[cfg(windows)]
-impl Drop for GroupGuard {
-    fn drop(&mut self) {
-        // SAFETY: this guard uniquely owns the job handle. KILL_ON_JOB_CLOSE
-        // terminates any process still in the group.
-        unsafe { CloseHandle(self.0) };
-    }
-}
-
-#[cfg(windows)]
 fn spawn_owned(cmd: &mut Command) -> io::Result<(Child, GroupGuard)> {
     // Create and configure the job before spawning; no user code can escape
     // between process creation and assignment because the child starts paused.
-    // SAFETY: the handle is either transferred to GroupGuard or closed below.
+    // SAFETY: the handle is either transferred to OwnedHandle or closed below.
     let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
     if job.is_null() {
         return Err(io::Error::last_os_error());
@@ -243,19 +268,19 @@ fn spawn_owned(cmd: &mut Command) -> io::Result<(Child, GroupGuard)> {
     #[cfg(not(all(test, windows)))]
     let assignment_error: Option<io::Error> = None;
     let assignment_error = assignment_error.or_else(|| {
-        if unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) } == 0 {
+        if unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) } == 0 {
             Some(io::Error::last_os_error())
         } else {
             None
         }
     });
     if let Some(error) = assignment_error {
-        let _ = child.kill();
-        let _ = child.wait();
+        let cleanup = terminate_and_reap(&mut child, None);
         unsafe { CloseHandle(job) };
-        return Err(error);
+        return Err(cleanup_error(error, cleanup));
     }
-    let guard = GroupGuard(job);
+    // SAFETY: `job` is a live, uniquely-owned kernel handle from CreateJobObjectW.
+    let guard = GroupGuard(unsafe { OwnedHandle::from_raw_handle(job) });
     #[cfg(all(test, windows))]
     let resume_result = if take_spawn_failure(SpawnFailurePoint::Resume) {
         Err(io::Error::other("injected initial thread resume failure"))
@@ -265,12 +290,70 @@ fn spawn_owned(cmd: &mut Command) -> io::Result<(Child, GroupGuard)> {
     #[cfg(not(all(test, windows)))]
     let resume_result = resume_initial_thread(child.id());
     if let Err(error) = resume_result {
-        guard.terminate();
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error);
+        let terminated = guard.terminate();
+        drop(guard);
+        let cleanup = terminate_and_reap(&mut child, Some(terminated));
+        return Err(cleanup_error(error, cleanup));
     }
     Ok((child, guard))
+}
+
+#[cfg(windows)]
+fn terminate_and_reap(child: &mut Child, job_termination: Option<bool>) -> io::Result<()> {
+    #[cfg(all(test, windows))]
+    let kill_result = if take_spawn_failure(SpawnFailurePoint::CleanupTermination) {
+        Err(io::Error::other("injected cleanup termination failure"))
+    } else {
+        child.kill()
+    };
+    #[cfg(not(all(test, windows)))]
+    let kill_result = child.kill();
+    let mut termination_errors = Vec::new();
+    if job_termination == Some(false) {
+        termination_errors.push("Job Object termination failed".to_owned());
+    }
+    if let Err(error) = kill_result {
+        termination_errors.push(error.to_string());
+    }
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        #[cfg(all(test, windows))]
+        if CLEANUP_WAIT_TIMEOUT.with(|flag| flag.replace(false)) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "injected cleanup wait timeout",
+            ));
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "child exit could not be confirmed during cleanup{}",
+                        if termination_errors.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {}", termination_errors.join("; "))
+                        }
+                    ),
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn cleanup_error(spawn_error: io::Error, cleanup: io::Result<()>) -> io::Error {
+    match cleanup {
+        Ok(()) => spawn_error,
+        Err(cleanup_error) => io::Error::new(
+            spawn_error.kind(),
+            format!("{spawn_error}; incomplete child cleanup: {cleanup_error}"),
+        ),
+    }
 }
 
 #[cfg(not(windows))]
@@ -904,9 +987,9 @@ mod tests {
     fn assert_injected_spawn_failure(point: SpawnFailurePoint) {
         let directory = tempfile::tempdir().unwrap();
         let marker = directory.path().join("child-ran.txt");
-        let command = format!("echo launched>\"{}\"", marker.display());
         let mut cmd = Command::new("cmd.exe");
-        cmd.args(["/C", command.as_str()]);
+        cmd.current_dir(directory.path());
+        cmd.args(["/C", "echo launched>child-ran.txt"]);
         SPAWN_FAILURE_POINT.with(|slot| slot.set(Some(point)));
         let result = crate::spawn_tree(
             &mut cmd,
@@ -915,8 +998,32 @@ mod tests {
                 ..OwnedPipeRequest::default()
             },
         );
-        assert!(result.is_err(), "failed containment must return no owner or pipes");
+        let expected = match point {
+            SpawnFailurePoint::Assignment => "injected Job Object assignment failure",
+            SpawnFailurePoint::Resume => "injected initial thread resume failure",
+            _ => unreachable!("spawn failure helper only accepts setup faults"),
+        };
+        assert!(
+            matches!(result, Err(error) if error.to_string() == expected),
+            "spawn should return the injected {expected:?} error"
+        );
         assert!(!marker.exists(), "the suspended child must not execute on failure");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_failure_payload_creates_its_relative_marker_when_uninjected() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("child-ran.txt");
+        let mut cmd = Command::new("cmd.exe");
+        cmd.current_dir(directory.path());
+        cmd.args(["/C", "echo launched>child-ran.txt"]);
+        let spawned = crate::spawn_tree(&mut cmd, OwnedPipeRequest::default()).unwrap();
+        let outcome = spawned
+            .owner
+            .stop(Duration::from_secs(1), Duration::from_secs(1));
+        assert!(matches!(outcome.leader, crate::Leader::Reaped(status) if status.success()));
+        assert_eq!(std::fs::read_to_string(marker).unwrap().trim(), "launched");
     }
 
     #[cfg(windows)]
@@ -962,9 +1069,36 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn tree_spawn_returns_incomplete_cleanup_error_without_owner_or_pipes() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("child-ran.txt");
+        let mut cmd = Command::new("cmd.exe");
+        cmd.current_dir(directory.path());
+        cmd.args(["/C", "echo launched>child-ran.txt"]);
+        SPAWN_FAILURE_POINT.with(|slot| slot.set(Some(SpawnFailurePoint::Resume)));
+        CLEANUP_WAIT_TIMEOUT.with(|flag| flag.set(true));
+        let started = Instant::now();
+        let result = crate::spawn_tree(
+            &mut cmd,
+            OwnedPipeRequest {
+                stdout: true,
+                ..OwnedPipeRequest::default()
+            },
+        );
+        assert!(
+            matches!(result, Err(error) if error.to_string().contains("incomplete child cleanup")
+                && error.to_string().contains("injected initial thread resume failure")),
+            "cleanup uncertainty must be reported with the spawn failure"
+        );
+        assert!(!marker.exists());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn tree_stop_keeps_job_after_leader_exit_and_closes_held_pipe_boundedly() {
         let mut cmd = Command::new("cmd.exe");
-        cmd.args(["/C", "echo leader-done& start /B ping -n 30 127.0.0.1"]);
+        cmd.args(["/C", "start /B ping -n 30 127.0.0.1 & echo leader-done"]);
         let mut spawned = crate::spawn_tree(
             &mut cmd,
             OwnedPipeRequest {
@@ -973,27 +1107,93 @@ mod tests {
             },
         )
         .unwrap();
-        let stdout = spawned.pipes.stdout.as_mut().unwrap();
-        let mut leader_line = Vec::new();
-        loop {
-            let mut byte = [0_u8; 1];
-            if stdout.read(&mut byte).unwrap() == 0 {
-                break;
+        let mut stdout = spawned.pipes.stdout.take().unwrap();
+        let (tx, rx) = mpsc::sync_channel(8);
+        let reader = thread::spawn(move || {
+            let mut buffer = [0_u8; 256];
+            loop {
+                match stdout.read(&mut buffer) {
+                    Ok(0) => {
+                        if tx.send(Ok(None)).is_err() {
+                            return;
+                        }
+                        return;
+                    }
+                    Ok(read) => {
+                        if tx.send(Ok(Some(buffer[..read].to_vec()))).is_err() {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        if tx.send(Err(error)).is_err() {
+                            return;
+                        }
+                        return;
+                    }
+                }
             }
-            leader_line.push(byte[0]);
-            if byte[0] == b'\n' {
-                break;
+        });
+        let setup_deadline = Instant::now() + Duration::from_secs(3);
+        let mut leader_output = Vec::new();
+        while !String::from_utf8_lossy(&leader_output).contains("leader-done") {
+            let remaining = setup_deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "leader output setup timed out");
+            match rx.recv_timeout(remaining).expect("bounded leader output read") {
+                Ok(Some(bytes)) => leader_output.extend(bytes),
+                Ok(None) => panic!("pipe reached EOF before leader output was observed"),
+                Err(error) => panic!("reading leader output failed: {error}"),
             }
         }
-        assert!(String::from_utf8_lossy(&leader_line).contains("leader-done"));
-        thread::sleep(Duration::from_millis(100));
+        let leader_status = loop {
+            if let Some(status) = spawned
+                .owner
+                .test_leader_exited()
+                .expect("observe leader exit")
+            {
+                break status;
+            }
+            assert!(
+                Instant::now() < setup_deadline,
+                "leader exit observation timed out"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            leader_status.success(),
+            "leader exited unsuccessfully: {leader_status}"
+        );
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "descendant should keep stdout open after the leader exits"
+        );
         let started = Instant::now();
         let outcome = spawned
             .owner
             .stop(Duration::from_millis(100), Duration::from_secs(2));
         assert_eq!(outcome.state, TreeStopState::Terminated);
-        assert!(matches!(outcome.leader, crate::Leader::Reaped(_)));
+        assert!(matches!(outcome.leader, crate::Leader::Reaped(status) if status.success()));
         assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Ok(None))));
+        reader.join().expect("stdout reader should reach EOF after stop");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tree_stop_reports_unverified_when_job_accounting_fails() {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/C", "ping -n 30 127.0.0.1 >NUL"]);
+        let spawned = crate::spawn_tree(&mut cmd, OwnedPipeRequest::default()).unwrap();
+        JOB_ACCOUNTING_FAILURE.with(|failure| failure.set(true));
+        let started = Instant::now();
+        let outcome = spawned
+            .owner
+            .stop(Duration::from_millis(50), Duration::from_millis(100));
+        JOB_ACCOUNTING_FAILURE.with(|failure| failure.set(false));
+        assert_eq!(outcome.state, TreeStopState::Unverified);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[cfg(windows)]
