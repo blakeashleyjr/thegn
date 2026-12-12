@@ -1116,6 +1116,15 @@ windows-vm-destroy:
 test-windows-vm *args:
     scripts/windows-vm.sh test "$@"
 
+# Run PowerShell device checks in the VM and save transcripts under target/.
+[positional-arguments]
+test-windows-sandbox *names:
+    scripts/windows-vm.sh device "$@"
+
+# Hermetic empty-suite check for the Windows device evidence runner.
+test-windows-sandbox-selftest:
+    bash test/windows-device-runner-selftest.sh
+
 # Formal verification (bounded model checking, CBMC via Kani) of the pure
 # color-quantization math in `thegn-core::termcaps` (the `#[cfg(kani)]`
 # proofs). Opt-in and machine-local: needs a one-time `cargo install --locked

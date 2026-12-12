@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Opt-in local Windows 11 VM for running the msvc tests on real Windows.
 #
-#   scripts/windows-vm.sh setup | up | down | status | ssh-config | test [crate [filter...]] | destroy
-#   (just windows-vm-setup / windows-vm-up / windows-vm-down / test-windows-vm)
+#   scripts/windows-vm.sh setup | up | down | status | ssh-config | test [crate [filter...]] | wsl-check | device [name...] | destroy
 #
 # Why: the windows-gnu cross-check proves Windows code compiles; only a real
 # Windows kernel proves named pipes, Job Objects and ConPTY behave. The CI
@@ -34,7 +33,8 @@
 # Tunables: THEGN_WINVM_CPUS (8), THEGN_WINVM_RAM (16G), THEGN_WINVM_DISK (96G,
 # sparse), THEGN_WINVM_SSH_PORT (22220), THEGN_WINVM_MIN_FREE_GB (80),
 # THEGN_WINVM_BOOT_TIMEOUT seconds for `up` to see a provisioned guest (5400:
-# the first boot is a full unattended install plus the Build Tools download).
+# the first boot is a full unattended install plus updates and Build Tools).
+# Optional guest software: THEGN_WINVM_WSL=1 and THEGN_WINVM_ENGINES=docker|podman.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -45,6 +45,7 @@ vmdir="$state/$vm"
 sshcfg="$state/ssh_config"
 host_alias=thegn-winvm
 port=${THEGN_WINVM_SSH_PORT:-22220}
+evidence_dir="$repo/target/windows-evidence"
 
 die() {
   echo "windows-vm: $*" >&2
@@ -107,6 +108,13 @@ cmd_setup() {
   # the script + public key, and one FirstLogonCommand after quickget's six.
   cp "$repo/test/windows-vm/provision.ps1" "$vmdir/unattended/thegn-provision.ps1"
   cp "$state/id_ed25519.pub" "$vmdir/unattended/thegn-winvm.pub"
+  case "${THEGN_WINVM_ENGINES:-}" in
+    ''|docker|podman) ;;
+    *) die "THEGN_WINVM_ENGINES must be docker or podman" ;;
+  esac
+  printf '{"wsl":%s,"engine":"%s"}\n' \
+    "$( [ "${THEGN_WINVM_WSL:-0}" = 1 ] && echo true || echo false )" \
+    "${THEGN_WINVM_ENGINES:-}" >"$vmdir/unattended/thegn-options.json"
   if ! grep -q thegn-provision "$vmdir/unattended/autounattend.xml"; then
     local cmd='<SynchronousCommand wcm:action="add"><CommandLine>powershell -NoProfile -ExecutionPolicy Bypass -File F:\\thegn-provision.ps1</CommandLine><Description>thegn test-remote provisioning</Description><Order>50</Order></SynchronousCommand>'
     sed -i "s|</FirstLogonCommands>|$cmd</FirstLogonCommands>|" "$vmdir/unattended/autounattend.xml"
@@ -122,9 +130,27 @@ cpu_cores="${THEGN_WINVM_CPUS:-8}"
 ram="${THEGN_WINVM_RAM:-16G}"
 disk_size="${THEGN_WINVM_DISK:-96G}"
 ssh_port="$port"
+extra_args="$(nested_cpu_args)"
 EOF
   write_ssh_config
   echo "windows-vm: set up in $state. Next: just windows-vm-up (first boot installs Windows unattended; allow ~30-60 min)." >&2
+}
+
+nested_cpu_args() {
+  local vendor nested=0
+  for flag in /sys/module/kvm_intel/parameters/nested /sys/module/kvm_amd/parameters/nested; do
+    if [ -r "$flag" ]; then
+      case "$(cat "$flag")" in Y|1) nested=1 ;; esac
+      break
+    fi
+  done
+  [ "$nested" -eq 1 ] || return 0
+  vendor=$(sed -n 's/^vendor_id[[:space:]]*: //p' /proc/cpuinfo | head -n1)
+  case "$vendor" in
+    GenuineIntel) printf '%s' '-cpu host,+vmx' ;;
+    AuthenticAMD) printf '%s' '-cpu host,+svm' ;;
+    *) echo "windows-vm: KVM nested is enabled but CPU vendor '$vendor' is unknown; leaving guest CPU unchanged" >&2 ;;
+  esac
 }
 
 cmd_up() {
@@ -170,9 +196,82 @@ cmd_status() {
   if running; then echo "vm:      running (pid $(cat "$vmdir/$vm.pid"))"; else echo "vm:      stopped"; fi
   if [ -f "$sshcfg" ] && vssh 'if exist C:\thegn-provision.done (exit 0) else (exit 1)' </dev/null >/dev/null 2>&1; then
     echo "ssh:     reachable + provisioned (ssh -F $sshcfg $host_alias)"
+    printf 'build:   '
+    vssh powershell -NoProfile -NonInteractive -Command 'Get-Content C:\thegn-provision.done' </dev/null 2>/dev/null || echo unknown
   else
     echo "ssh:     unreachable or not yet provisioned"
   fi
+}
+
+cmd_wsl_check() {
+  cmd_up
+  local command encoded
+  command='Write-Output "== wsl --version =="
+wsl --version
+Write-Output "== wsl --status =="
+wsl --status
+Write-Output "== wsl -l -v =="
+$list = wsl -l -v
+$list
+$distros = (wsl -l -q) -replace "`0", ""
+$distro = $null
+foreach ($candidate in $distros) {
+  $candidate = $candidate.Trim()
+  if ($candidate -and (($list -join "`n") -match "(?m)^\s*\*?\s*$([regex]::Escape($candidate))\s+.*\s2\s*$")) {
+    $distro = $candidate
+    break
+  }
+}
+if (-not $distro) { exit 1 }
+Write-Output "== uname -r ($distro) =="
+wsl -d $distro -e uname -r
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }'
+  encoded=$(printf '%s' "$command" | iconv -f UTF-8 -t UTF-16LE | base64 -w0)
+  vssh powershell -NoProfile -NonInteractive -EncodedCommand "$encoded"
+}
+
+cmd_device() {
+  [ "${THEGN_WINVM_SKIP_UP:-0}" = 1 ] || cmd_up
+  local stamp out host_build hostname commit script name rc failures=0 count=0
+  stamp=$(date -u +%Y%m%dT%H%M%S.%NZ)
+  out="$evidence_dir/$stamp"
+  mkdir -p "$out"
+  host_build=$(vssh powershell -NoProfile -NonInteractive -Command 'Get-Content C:\thegn-provision.done')
+  hostname=$(vssh hostname)
+  commit=$(git -C "$repo" rev-parse HEAD)
+  {
+    printf 'guest_build_ubr=%s\n' "$host_build"
+    printf 'guest_hostname=%s\n' "$hostname"
+    printf 'thegn_commit=%s\n' "$commit"
+  } >"$out/summary.txt"
+  local -a selected=()
+  if [ "$#" -eq 0 ]; then
+    shopt -s nullglob
+    selected=("$repo"/test/windows-device/*.ps1)
+    shopt -u nullglob
+  else
+    local requested found
+    for requested in "$@"; do
+      [[ "$requested" =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid device script name: $requested"
+      found="$repo/test/windows-device/$requested"
+      [[ "$found" == *.ps1 ]] || found="$found.ps1"
+      [ -f "$found" ] || die "device script not found: $requested"
+      selected+=("$found")
+    done
+  fi
+  for script in "${selected[@]}"; do
+    name=$(basename "$script" .ps1)
+    count=$((count + 1))
+    scp -F "$sshcfg" "$script" "$host_alias:C:/thegn-device-$name.ps1"
+    set +e
+    vssh powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\thegn-device-$name.ps1" >"$out/$name.transcript.txt" 2>&1
+    rc=$?
+    set -e
+    printf 'script=%s exit=%s transcript=%s\n' "$name" "$rc" "$name.transcript.txt" >>"$out/summary.txt"
+    [ "$rc" -eq 0 ] || failures=$((failures + 1))
+  done
+  echo "windows-vm: $count scripts; evidence: $out"
+  [ "$failures" -eq 0 ]
 }
 
 # The default Windows gate mirrors the CI `windows` job (.github/workflows/
@@ -232,6 +331,8 @@ ssh-config)
   cat "$sshcfg"
   ;;
 test) cmd_test "$@" ;;
+device) cmd_device "$@" ;;
+wsl-check) cmd_wsl_check ;;
 destroy) cmd_destroy ;;
 *)
   sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//' >&2

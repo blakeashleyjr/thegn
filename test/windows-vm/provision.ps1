@@ -18,6 +18,28 @@ $ProgressPreference = 'SilentlyContinue' # Invoke-WebRequest is ~10x slower with
 $log = 'C:\thegn-provision.log'
 Start-Transcript -Path $log -Append | Out-Null
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$optionsPath = Join-Path $here 'thegn-options.json'
+$options = if (Test-Path $optionsPath) { Get-Content $optionsPath -Raw | ConvertFrom-Json } else { [pscustomobject]@{ wsl = $false; engine = '' } }
+$resumeTask = 'ThegnVmProvisionResume'
+$localScript = 'C:\thegn-provision.ps1'
+if ($MyInvocation.MyCommand.Path -ne $localScript) {
+  Copy-Item -Force $MyInvocation.MyCommand.Path $localScript
+  Copy-Item -Force (Join-Path $here 'thegn-options.json') 'C:\thegn-options.json' -ErrorAction SilentlyContinue
+  Copy-Item -Force (Join-Path $here 'thegn-winvm.pub') 'C:\thegn-winvm.pub'
+}
+
+function Resume-After-Reboot {
+  $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$localScript`""
+  $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+  $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -RunLevel Highest -LogonType Interactive
+  Register-ScheduledTask -TaskName $resumeTask -Action $action -Trigger $trigger -Principal $principal -Force | Out-Null
+  Restart-Computer -Force
+  exit
+}
+
+if (Get-ScheduledTask -TaskName $resumeTask -ErrorAction SilentlyContinue) {
+  Unregister-ScheduledTask -TaskName $resumeTask -Confirm:$false
+}
 
 function Have-Winget { [bool](Get-Command winget -ErrorAction SilentlyContinue) }
 
@@ -64,6 +86,30 @@ Set-Content -Path $cfg -Value (@('PasswordAuthentication no', 'KbdInteractiveAut
 Restart-Service sshd
 Set-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -Enabled True
 
+# --- 1a. Windows cumulative updates --------------------------------------------
+# The unattended consumer image can be behind the minimum MXC build. Install
+# applicable software updates and resume this script at the next logon if one
+# requires a reboot; the host-side `up` command waits for the final marker.
+$session = New-Object -ComObject Microsoft.Update.Session
+$searcher = $session.CreateUpdateSearcher()
+$updates = $searcher.Search('IsInstalled=0 and Type=Software').Updates
+$pending = New-Object -ComObject Microsoft.Update.UpdateColl
+foreach ($update in $updates) {
+  if (-not $update.EulaAccepted) { $update.AcceptEula() }
+  [void]$pending.Add($update)
+}
+if ($pending.Count -gt 0) {
+  $downloader = $session.CreateUpdateDownloader()
+  $downloader.Updates = $pending
+  $downloadResult = $downloader.Download()
+  if ($downloadResult.ResultCode -notin 2, 3) { throw "Windows Update download failed: $($downloadResult.ResultCode)" }
+  $installer = $session.CreateUpdateInstaller()
+  $installer.Updates = $pending
+  $installResult = $installer.Install()
+  if ($installResult.ResultCode -notin 2, 3) { throw "Windows Update install failed: $($installResult.ResultCode)" }
+  if ($installResult.RebootRequired) { Resume-After-Reboot }
+}
+
 # --- 2. Visual Studio Build Tools (MSVC) ---------------------------------------
 $vsArgs = '--quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -100,5 +146,49 @@ if (-not (Test-Path $cargo)) {
 }
 & $cargo --version
 
-Set-Content -Path 'C:\thegn-provision.done' -Value (Get-Date -Format o)
+# --- 5. Optional device-test capabilities --------------------------------------
+if ($options.wsl) {
+  $wslFeature = Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform
+  if ($wslFeature.State -ne 'Enabled') {
+    Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Windows-Subsystem-Linux, VirtualMachinePlatform -NoRestart | Out-Null
+    Resume-After-Reboot
+  }
+  $installedDistros = (wsl -l -q) -replace "`0", ''
+  if ($installedDistros -notmatch '(?im)^Ubuntu\s*$') {
+    wsl --install --distribution Ubuntu --no-launch
+    if ($LASTEXITCODE -ne 0) { throw "Ubuntu install exited $LASTEXITCODE" }
+    Resume-After-Reboot
+  }
+  wsl -d Ubuntu -u root -- uname -r
+  if ($LASTEXITCODE -ne 0) { throw "Ubuntu did not start: $LASTEXITCODE" }
+}
+switch ($options.engine) {
+  'docker' {
+    if (-not (Test-Path 'C:\Program Files\Docker\Docker\Docker Desktop.exe')) {
+      if (-not ((Have-Winget) -and (Winget-Install 'Docker.DockerDesktop'))) { throw 'Docker Desktop install failed' }
+    }
+  }
+  'podman' {
+    if (-not (Get-Command podman -ErrorAction SilentlyContinue)) {
+      if (-not ((Have-Winget) -and (Winget-Install 'RedHat.Podman'))) { throw 'Podman install failed' }
+    }
+  }
+  '' { }
+  default { throw "unsupported engine option: $($options.engine)" }
+}
+
+# Only 24H2 and 25H2 builds are provisioned here. The UBR gates are separate so
+# the supported-build table can grow as later MXC baselines are adopted.
+$buildUbr = @{
+  26100 = 9278
+  26200 = 9278
+}
+$version = [System.Environment]::OSVersion.Version
+$build = $version.Build
+$ubr = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR
+if (-not $buildUbr.ContainsKey($build) -or $ubr -lt $buildUbr[$build]) {
+  throw "Unsupported Windows build $build.$ubr; minimums: 26100.9278 (24H2), 26200.9278 (25H2)"
+}
+
+Set-Content -Path 'C:\thegn-provision.done' -Value "$build.$ubr"
 Stop-Transcript | Out-Null

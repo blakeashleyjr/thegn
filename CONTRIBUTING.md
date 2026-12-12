@@ -438,7 +438,10 @@ not establish Windows behavior. Scope a run with
 
 Linux is the only platform the local gates run on. `just check-cross` proves
 that macOS and Windows code compiles; only running it there proves it works.
-Two opt-in recipes do that without paying for CI runners.
+Use the platform ladder that matches the evidence needed: Wine for compatible
+Windows process behavior, CI for the hosted Windows gate, the local KVM VM for
+repeatable Windows checks, and a physical device for console and hardware
+behavior. The VM and device recipes are opt-in and do not run in `just ci`.
 
 ### Any ssh host: `just test-remote`
 
@@ -488,7 +491,7 @@ Build Tools (C++ workload) and rustup's `x86_64-pc-windows-msvc` toolchain.
 machine. The default gate is `cargo test --workspace --locked`, or
 `cargo test -p <crate> --locked [filter]` when you pass a crate.
 
-### Local Windows VM: `just test-windows-vm`
+### Local Windows VM: `just test-windows-vm` and `just test-windows-sandbox`
 
 A real Windows 11 guest under KVM, managed with
 [quickemu](https://github.com/quickemu-project/quickemu). quickemu and qemu
@@ -502,6 +505,8 @@ THEGN_WINVM_ACCEPT_LICENSES=1 just windows-vm-setup  # download ISO, prepare una
 just windows-vm-up        # first boot: unattended install + provisioning, ~30-60 min
 just test-windows-vm      # up + the CI `windows` job's msvc check and test groups
 just test-windows-vm thegn-svc ipc                   # or one crate/filter
+just test-windows-sandbox # run every test/windows-device/*.ps1 and collect evidence
+just test-windows-sandbox wsl-capture                # select a script by basename
 just windows-vm-down      # clean shutdown;  windows-vm-status / windows-vm-destroy
 ```
 
@@ -517,9 +522,26 @@ just windows-vm-down      # clean shutdown;  windows-vm-status / windows-vm-dest
   local admin `Quickemu`, and `setup` adds a first-logon step that runs
   `test/windows-vm/provision.ps1`. That script installs OpenSSH Server (key
   only, using the VM key, password login disabled), VS Build Tools, Git and
-  rustup (stable msvc), then
-  writes `C:\thegn-provision.done`, which `up` waits for. Its log is
+  rustup (stable msvc), applies Windows updates, and requires build 26100.9278
+  or 26200.9278 or newer before writing `C:\thegn-provision.done`. Set
+  `THEGN_WINVM_WSL=1` or `THEGN_WINVM_ENGINES=docker|podman` before setup to
+  add those optional guest capabilities. Its log is
   `C:\thegn-provision.log` in the guest.
+- **Nested virtualization:** setup passes `-cpu host,+vmx` or `-cpu host,+svm`
+  when the host KVM module reports nested virtualization enabled. Run
+  `scripts/spikes/ws06-p6-03.sh <outdir>` on the Linux KVM host after enabling
+  WSL in the guest; it records the host, QEMU, Windows build, and WSL evidence.
+  The owner must record the resulting decision here before dependent WSL or
+  engine checks rely on guest support. At the time this lane was implemented,
+  the spike had not been run, so no VM-versus-device decision is asserted.
+  This setup keeps one guest; when a check needs both 26100.9278 and
+  26200.9278, run the second build on the owner's Windows device. A Windows 10
+  refusal check also remains on that device.
+- **Device evidence:** `test-windows-sandbox` writes one UTC-stamped directory
+  per run under `target/windows-evidence/`. `summary.txt` records the guest
+  build/UBR, hostname, source commit, and each script's exit status; each full
+  PowerShell output is saved as a transcript. An empty script directory is a
+  valid run and reports `0 scripts`.
 - **Media and licences.** `quickget windows 11` downloads Microsoft's
   consumer Windows 11 ISO from Microsoft's own download API, not evaluation
   media. It runs unactivated, which is fine for testing, and it doesn't expire
