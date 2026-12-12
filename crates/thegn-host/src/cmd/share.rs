@@ -1368,35 +1368,41 @@ mod tests {
             .expect("mark share exposed");
         };
 
-        let state = IsolatedState::new();
-        let db = isolated_db(&state);
-        seed(&db);
-        let error = finish_exited_share(&db, &exited, false, || {
-            teardown_with(thegn_svc::share::StopOutcome::AlreadyExited, 0)
-        })
-        .expect_err("a client that dies on its own must exit non-zero");
-        assert!(format!("{error:#}").contains("no longer shared"));
-        assert!(db.list_shares().expect("read rows").is_empty());
-
-        let state = IsolatedState::new();
-        let db = isolated_db(&state);
-        seed(&db);
-        finish_exited_share(&db, &exited, true, || {
-            teardown_with(thegn_svc::share::StopOutcome::AlreadyExited, 0)
-        })
-        .expect("an exit after Ctrl-C is the requested stop");
-        assert!(db.list_shares().expect("read rows").is_empty());
-
-        let state = IsolatedState::new();
-        let db = isolated_db(&state);
-        seed(&db);
-        finish_exited_share(&db, &exited, false, || {
-            teardown_with(thegn_svc::share::StopOutcome::AlreadyExited, 2)
-        })
-        .expect_err("leaked readers leave teardown unverified");
-        let rows = db.list_shares().expect("read retained row");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].state, "failed");
+        // IsolatedState holds a process-wide lock: scope each case so the
+        // previous state is dropped before the next one is created.
+        {
+            let state = IsolatedState::new();
+            let db = isolated_db(&state);
+            seed(&db);
+            let error = finish_exited_share(&db, &exited, false, || {
+                teardown_with(thegn_svc::share::StopOutcome::AlreadyExited, 0)
+            })
+            .expect_err("a client that dies on its own must exit non-zero");
+            assert!(format!("{error:#}").contains("no longer shared"));
+            assert!(db.list_shares().expect("read rows").is_empty());
+        }
+        {
+            let state = IsolatedState::new();
+            let db = isolated_db(&state);
+            seed(&db);
+            finish_exited_share(&db, &exited, true, || {
+                teardown_with(thegn_svc::share::StopOutcome::AlreadyExited, 0)
+            })
+            .expect("an exit after Ctrl-C is the requested stop");
+            assert!(db.list_shares().expect("read rows").is_empty());
+        }
+        {
+            let state = IsolatedState::new();
+            let db = isolated_db(&state);
+            seed(&db);
+            finish_exited_share(&db, &exited, false, || {
+                teardown_with(thegn_svc::share::StopOutcome::AlreadyExited, 2)
+            })
+            .expect_err("leaked readers leave teardown unverified");
+            let rows = db.list_shares().expect("read retained row");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].state, "failed");
+        }
     }
 
     #[test]
