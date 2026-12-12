@@ -68,6 +68,27 @@ including when it also matches the failed key. Next, a matching failed key
 SHALL yield `failed`. A different baked key SHALL yield `stale` only when no
 matching in-flight or failed key takes precedence. Otherwise, the state SHALL
 be `unbuilt`.
+The lifecycle record SHALL be persisted in a process-shared SQLite store, and
+its active attempt identity SHALL be persisted with the exact image key. A
+completion or failure from any process SHALL update the record only while that
+attempt remains active. Storage calls SHALL run outside the host event loop.
+
+#### Scenario: Independent handles observe a started and completed bake
+
+- **WHEN** one handle begins and completes a bake for a target
+- **THEN** another handle opened on the same store observes `baking` and then
+  `current` for that exact image key
+
+#### Scenario: A failed refresh retains the last successful image key
+
+- **WHEN** a bake of a new key fails after an earlier key succeeded
+- **THEN** the record reports the new key as failed and retains the earlier
+  successful key
+
+#### Scenario: A superseded process cannot complete or fail the active attempt
+
+- **WHEN** a second attempt starts for the same target and image key
+- **THEN** completion or failure from the first attempt has no effect
 
 #### Scenario: A desired image key changes after a successful bake with no matching attempt
 

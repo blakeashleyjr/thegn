@@ -16,12 +16,15 @@
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::builder_image::BuilderImageTarget;
 use crate::host_probe::{Headroom, JobCounts};
+
+static NEXT_IMAGE_ATTEMPT: AtomicU64 = AtomicU64::new(0);
 
 /// Snapshot JSON schema version. Bump it on any incompatible field change.
 pub const SNAPSHOT_SCHEMA: u32 = 1;
@@ -141,14 +144,12 @@ pub fn evaluate_builder_image_policy(
 pub struct BuilderImageBakeId {
     target: BuilderImageTarget,
     generation: u64,
-    attempt: Arc<()>,
 }
 
 impl PartialEq for BuilderImageBakeId {
     fn eq(&self, other: &Self) -> bool {
         self.target == other.target
             && self.generation == other.generation
-            && Arc::ptr_eq(&self.attempt, &other.attempt)
     }
 }
 
@@ -206,11 +207,27 @@ impl BuilderImageRecords {
         target: BuilderImageTarget,
         image_key: impl Into<String>,
     ) -> Option<BuilderImageBakeId> {
-        let generation = self.next_generation.checked_add(1)?;
+        let generation = NEXT_IMAGE_ATTEMPT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .ok()?
+            .checked_add(1)?;
+        self.begin_bake_at_generation(target, image_key, generation)
+    }
+
+    fn begin_bake_at_generation(
+        &mut self,
+        target: BuilderImageTarget,
+        image_key: impl Into<String>,
+        generation: u64,
+    ) -> Option<BuilderImageBakeId> {
+        if generation <= self.next_generation {
+            return None;
+        }
         let id = BuilderImageBakeId {
             target: target.clone(),
             generation,
-            attempt: Arc::new(()),
         };
         let record = self.records.entry(target).or_default();
         record.failed_key = None;
@@ -288,6 +305,223 @@ impl BuilderImageRecords {
         }
         BuilderImageState::Unbuilt
     }
+}
+
+/// Process-shared SQLite storage for builder image lifecycle records.
+///
+/// Methods perform synchronous storage I/O. Call them from a blocking worker,
+/// not from the host event loop. Each operation opens its own connection so
+/// independently opened handles and processes observe the same records.
+#[derive(Debug, Clone)]
+pub struct BuilderImageRecordsStore {
+    path: PathBuf,
+}
+
+impl BuilderImageRecordsStore {
+    /// Open or create the SQLite store at `path`.
+    pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let store = Self {
+            path: path.as_ref().to_path_buf(),
+        };
+        let connection = rusqlite::Connection::open(&store.path)?;
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS builder_image_records (
+                builder TEXT NOT NULL,
+                workspace TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                baked_key TEXT,
+                in_flight_key TEXT,
+                in_flight_generation INTEGER,
+                failed_key TEXT,
+                PRIMARY KEY (builder, workspace, platform)
+             );
+             CREATE TABLE IF NOT EXISTS builder_image_record_meta (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                next_generation INTEGER NOT NULL
+             );
+             INSERT OR IGNORE INTO builder_image_record_meta (singleton, next_generation)
+             VALUES (1, 0);",
+        )?;
+        Ok(store)
+    }
+
+    /// Begin a bake, persisting its target, exact image key and attempt identity.
+    pub fn begin_bake(
+        &self,
+        target: BuilderImageTarget,
+        image_key: impl Into<String>,
+    ) -> anyhow::Result<Option<BuilderImageBakeId>> {
+        let image_key = image_key.into();
+        let mut connection = rusqlite::Connection::open(&self.path)?;
+        let transaction = connection.transaction_with_behavior(
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let mut records = load_image_records(&transaction, &target)?;
+        let generation: i64 = transaction.query_row(
+            "SELECT next_generation FROM builder_image_record_meta WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        let generation = u64::try_from(generation)
+            .map_err(|_| anyhow::anyhow!("builder image generation is negative"))?;
+        records.next_generation = generation;
+        let Some(next_generation) = generation.checked_add(1) else {
+            transaction.rollback()?;
+            return Ok(None);
+        };
+        let Some(id) =
+            records.begin_bake_at_generation(target.clone(), image_key, next_generation)
+        else {
+            transaction.rollback()?;
+            return Ok(None);
+        };
+        persist_image_record(&transaction, &records, &target)?;
+        transaction.execute(
+            "UPDATE builder_image_record_meta SET next_generation = ?1 WHERE singleton = 1",
+            [i64::try_from(id.generation)
+                .map_err(|_| anyhow::anyhow!("builder image generation exceeds SQLite range"))?],
+        )?;
+        transaction.commit()?;
+        Ok(Some(id))
+    }
+
+    /// Complete a bake only while its attempt identity is still active.
+    pub fn complete_bake(&self, id: &BuilderImageBakeId) -> anyhow::Result<bool> {
+        self.finish_bake(id, true)
+    }
+
+    /// Fail a bake only while its attempt identity is still active.
+    pub fn fail_bake(&self, id: &BuilderImageBakeId) -> anyhow::Result<bool> {
+        self.finish_bake(id, false)
+    }
+
+    fn finish_bake(&self, id: &BuilderImageBakeId, success: bool) -> anyhow::Result<bool> {
+        let mut connection = rusqlite::Connection::open(&self.path)?;
+        let transaction = connection.transaction_with_behavior(
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let mut records = load_image_records(&transaction, &id.target)?;
+        let active = records
+            .record(&id.target)
+            .and_then(|record| record.in_flight.as_ref())
+            .is_some_and(|bake| bake.id == *id);
+        if !active {
+            transaction.rollback()?;
+            return Ok(false);
+        }
+        let changed = if success {
+            records.complete_bake(id)
+        } else {
+            records.fail_bake(id)
+        };
+        if changed {
+            persist_image_record(&transaction, &records, &id.target)?;
+        }
+        transaction.commit()?;
+        Ok(changed)
+    }
+
+    /// Read a target's persisted lifecycle record.
+    pub fn record(&self, target: &BuilderImageTarget) -> anyhow::Result<Option<BuilderImageRecord>> {
+        let connection = rusqlite::Connection::open(&self.path)?;
+        let records = load_image_records(&connection, target)?;
+        Ok(records.record(target).cloned())
+    }
+
+    /// Derive lifecycle state from the persisted record and current desired key.
+    pub fn state(
+        &self,
+        target: &BuilderImageTarget,
+        desired_key: Option<&str>,
+    ) -> anyhow::Result<BuilderImageState> {
+        let connection = rusqlite::Connection::open(&self.path)?;
+        let records = load_image_records(&connection, target)?;
+        Ok(records.state(target, desired_key))
+    }
+}
+
+fn load_image_records(
+    connection: &rusqlite::Connection,
+    target: &BuilderImageTarget,
+) -> anyhow::Result<BuilderImageRecords> {
+    use rusqlite::OptionalExtension;
+
+    let row = connection
+        .query_row(
+            "SELECT baked_key, in_flight_key, in_flight_generation, failed_key
+             FROM builder_image_records
+             WHERE builder = ?1 AND workspace = ?2 AND platform = ?3",
+            rusqlite::params![target.builder, target.workspace, target.platform],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let mut records = BuilderImageRecords::default();
+    if let Some((baked_key, in_flight_key, generation, failed_key)) = row {
+        let in_flight = match (in_flight_key, generation) {
+            (Some(image_key), Some(generation)) => {
+                let generation = u64::try_from(generation)
+                    .map_err(|_| anyhow::anyhow!("builder image generation is negative"))?;
+                let id = BuilderImageBakeId {
+                    target: target.clone(),
+                    generation,
+                };
+                records.next_generation = generation;
+                Some(BuilderImageBake { id, image_key })
+            }
+            (None, None) => None,
+            _ => anyhow::bail!("inconsistent builder image in-flight record"),
+        };
+        let record = BuilderImageRecord {
+            baked_key,
+            in_flight,
+            failed_key,
+        };
+        records.records.insert(target.clone(), record);
+    }
+    Ok(records)
+}
+
+fn persist_image_record(
+    connection: &rusqlite::Connection,
+    records: &BuilderImageRecords,
+    target: &BuilderImageTarget,
+) -> anyhow::Result<()> {
+    let Some(record) = records.record(target) else {
+        return Ok(());
+    };
+    let (in_flight_key, generation) = record
+        .in_flight
+        .as_ref()
+        .map(|bake| (Some(bake.image_key.as_str()), Some(bake.id.generation)))
+        .unwrap_or((None, None));
+    connection.execute(
+        "INSERT INTO builder_image_records
+            (builder, workspace, platform, baked_key, in_flight_key,
+             in_flight_generation, failed_key)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(builder, workspace, platform) DO UPDATE SET
+            baked_key = excluded.baked_key,
+            in_flight_key = excluded.in_flight_key,
+            in_flight_generation = excluded.in_flight_generation,
+            failed_key = excluded.failed_key",
+        rusqlite::params![
+            target.builder,
+            target.workspace,
+            target.platform,
+            record.baked_key,
+            in_flight_key,
+            generation.map(i64::try_from).transpose()?,
+            record.failed_key,
+        ],
+    )?;
+    Ok(())
 }
 
 /// What a builder's heartbeat says about it.
@@ -744,5 +978,68 @@ mod tests {
                 BuilderImageState::Unbuilt
             );
         }
+    }
+
+    #[test]
+    fn independent_image_record_stores_share_lifecycle_and_retain_success_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("builder-images.sqlite");
+        let writer = BuilderImageRecordsStore::open(&path).unwrap();
+        let reader = BuilderImageRecordsStore::open(&path).unwrap();
+        let target = image_target();
+
+        let initial = writer.begin_bake(target.clone(), "confirmed").unwrap().unwrap();
+        assert_eq!(
+            reader.state(&target, Some("confirmed")).unwrap(),
+            BuilderImageState::Baking
+        );
+        assert!(reader.complete_bake(&initial).unwrap());
+        assert_eq!(
+            writer.state(&target, Some("confirmed")).unwrap(),
+            BuilderImageState::Current
+        );
+
+        let refresh = writer.begin_bake(target.clone(), "refresh").unwrap().unwrap();
+        assert_eq!(
+            reader.state(&target, Some("refresh")).unwrap(),
+            BuilderImageState::Baking
+        );
+        assert!(reader.fail_bake(&refresh).unwrap());
+        let record = writer.record(&target).unwrap().unwrap();
+        assert_eq!(record.baked_key(), Some("confirmed"));
+        assert_eq!(record.failed_key(), Some("refresh"));
+        assert_eq!(
+            reader.state(&target, Some("refresh")).unwrap(),
+            BuilderImageState::Failed
+        );
+    }
+
+    #[test]
+    fn shared_store_rejects_stale_success_and_failure_for_superseded_attempts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("builder-images.sqlite");
+        let first = BuilderImageRecordsStore::open(&path).unwrap();
+        let second = BuilderImageRecordsStore::open(&path).unwrap();
+        let target = image_target();
+
+        let stale_success = first.begin_bake(target.clone(), "same-key").unwrap().unwrap();
+        let current = second.begin_bake(target.clone(), "same-key").unwrap().unwrap();
+        assert!(!first.complete_bake(&stale_success).unwrap());
+        assert!(!first.fail_bake(&stale_success).unwrap());
+        assert_eq!(
+            first.state(&target, Some("same-key")).unwrap(),
+            BuilderImageState::Baking
+        );
+        assert!(first.complete_bake(&current).unwrap());
+
+        let stale_failure = first.begin_bake(target.clone(), "same-key").unwrap().unwrap();
+        let current = second.begin_bake(target.clone(), "same-key").unwrap().unwrap();
+        assert!(!first.fail_bake(&stale_failure).unwrap());
+        assert!(!first.complete_bake(&stale_failure).unwrap());
+        assert_eq!(
+            first.state(&target, Some("same-key")).unwrap(),
+            BuilderImageState::Baking
+        );
+        assert!(second.fail_bake(&current).unwrap());
     }
 }
