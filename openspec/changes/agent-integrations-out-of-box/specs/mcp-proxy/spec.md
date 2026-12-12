@@ -30,6 +30,11 @@ directory exists for the user. Hermes settings (`~/.hermes/config.yaml`,
 relocated by an absolute `HERMES_HOME`) are edited as text: the marker is a
 comment above each entry under the top-level `mcp_servers:` mapping, and a
 flow, sequence, CRLF or duplicate container is refused rather than rewritten.
+Pi 1.8.0 and later SHALL use `~/.pi/agent/mcp.json` under `mcpServers`,
+relocated by an absolute `PI_CODING_AGENT_DIR`; the same two marked JSON
+entries SHALL be written there. Sprites and Vercel provisioning SHALL write
+those entries with the in-sandbox command resolver and preserve foreign or
+unparseable settings.
 
 #### Scenario: Wire twice, one entry
 
@@ -76,6 +81,12 @@ flow, sequence, CRLF or duplicate container is refused rather than rewritten.
   user comments and a user `mcp_servers.git` entry
 - **THEN** `thegn` and `thegn-serve` are added under thegn's marker comment,
   the user's text is unchanged, and `--remove` restores the file exactly
+
+#### Scenario: Pi is wired in its MCP settings
+
+- **WHEN** `thegn mcp wire --agent pi` runs for pi 1.8.0 or later
+- **THEN** `mcp.json` receives marked `thegn` and `thegn-serve` entries,
+  preserves other servers, and `--remove` removes only those marked entries
 
 ### Requirement: Remote environments are wired with the in-sandbox command
 

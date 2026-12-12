@@ -77,7 +77,7 @@ tables carry a `# x-thegn-managed` comment.
 | ----------------------- | -------------------- | ----------------- | ----------------------- | -------------- |
 | Claude Code             | yes                  | `.claude/skills/` | `~/.claude.json`        | yes            |
 | Codex                   | yes                  | `.agents/skills/` | `~/.codex/config.toml`  | yes            |
-| pi                      | yes                  | `.pi/skills/`     | pi has no MCP client    | yes            |
+| pi (1.8.0+)             | yes                  | `.pi/skills/`     | `~/.pi/agent/mcp.json`  | yes            |
 | Hermes                  | interactive only     | remote only       | `~/.hermes/config.yaml` | yes            |
 | Gemini CLI, Cursor, Amp | interactive only     | no                | yes                     | no             |
 | Windsurf, VS Code, Zed  | not a terminal agent | no                | yes                     | no             |
@@ -105,9 +105,10 @@ A Sprites or Vercel environment installs Claude Code, Codex, pi and Hermes and
 carries their logins and settings from this machine, so an agent there starts
 signed in. Provisioning removes thegn-managed MCP entries from the synced agent
 settings and seeds the `thegn` skill into each agent's own skill folder
-(`[skills] enabled = true`). The resident bridge is managed by the host and
-does not give an in-environment agent an authenticated control endpoint, so
-those agents cannot use thegn MCP to report back or dispatch. The host remains
+(`[skills] enabled = true`). Pi 1.8.0 and later receives both MCP entries in
+`$PI_CODING_AGENT_DIR/mcp.json` (default `~/.pi/agent/mcp.json`) through the
+in-sandbox command resolver. The resident bridge is managed by the host and
+does not give an in-environment agent an authenticated control endpoint. The host remains
 the orchestrator; use host-side `thegn agent run`, pipeline dispatch, or the
 other host controls to start and track remote work. A user-owned MCP entry is
 left untouched. Re-provisioning or restoring a snapshot preserves user-owned

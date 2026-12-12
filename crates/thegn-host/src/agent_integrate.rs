@@ -4,11 +4,9 @@
 //! logins, this removes unusable host-generated MCP entries and seeds the
 //! everyday `thegn` skill into the agent's user-level skill folder:
 //!
-//! * **MCP.** Remove thegn's marked entries from each agent's settings in the
-//!   sandbox. The resident bridge is host-managed and has no scoped control
-//!   endpoint for an in-sandbox agent, so wiring it would advertise tools that
-//!   cannot report back or dispatch. A foreign entry of the same name, or a
-//!   file that does not parse, is left untouched.
+//! * **MCP.** Remove stale marked entries from carried settings, except pi,
+//!   which receives the sandbox-resolved entries. A foreign entry of the same
+//!   name, or a file that does not parse, is left untouched.
 //! * **Skill.** `<agent home>/skills/thegn/SKILL.md`, written only when absent
 //!   or an intact managed copy (the same proof `plan_seed` uses); a file the
 //!   user wrote or edited is never replaced.
@@ -33,7 +31,7 @@ use crate::agent::block_on_provider;
 #[derive(Debug, PartialEq, Eq)]
 struct RemoteLayout {
     /// `(settings file, format, container path)`; `None` for an agent with no
-    /// MCP client (pi).
+    /// MCP client.
     mcp: Option<(&'static str, WireFormat, &'static [&'static str])>,
     /// The user-level skills directory.
     skills: &'static str,
@@ -63,7 +61,7 @@ fn layout(agent: &str) -> Option<RemoteLayout> {
             hooks: Some((".codex/config.toml", HookKind::CodexNotify)),
         },
         "pi" => RemoteLayout {
-            mcp: None,
+            mcp: Some((".pi/agent/mcp.json", WireFormat::Json, &["mcpServers"])),
             skills: ".pi/agent/skills",
             hooks: None,
         },
@@ -89,6 +87,19 @@ fn without_thegn_settings(
         .iter()
         .any(|(_, outcome)| matches!(outcome, wire::WireOutcome::Removed));
     Ok(changed.then_some(text))
+}
+
+/// Merge the sandbox resolver entries into pi's MCP settings.
+fn with_sandbox_thegn_settings(body: &str) -> Result<String, String> {
+    wire::apply_all(
+        WireFormat::Json,
+        body,
+        &["mcpServers"],
+        wire::SANDBOX_COMMAND,
+        wire::SANDBOX_PREFIX,
+        false,
+    )
+    .map(|(text, _)| text)
 }
 
 /// The new text of a sandbox hooks file, or `None` when already installed
@@ -231,13 +242,37 @@ pub(crate) fn integrate_sandbox_agents(
         if !done.insert(lay.skills) {
             continue;
         }
-        if let Some((rel, format, container)) = lay.mcp
-            && let Err(e) =
-                remove_managed_settings(provider, id, &format!("{home}/{rel}"), format, container)
-        {
-            thegn_core::msg::warn(&format!(
-                "agent integration ({agent}): managed mcp cleanup skipped: {e}"
-            ));
+        if let Some((rel, format, container)) = lay.mcp {
+            let path = format!("{home}/{rel}");
+            let result = if agent == "pi" {
+                (|| -> anyhow::Result<()> {
+                    let existing = read_if_exists(provider, id, &path)?;
+                    let body = existing
+                        .as_ref()
+                        .map(|b| {
+                            String::from_utf8(b.clone())
+                                .map_err(|_| anyhow::anyhow!("{path} is not UTF-8"))
+                        })
+                        .transpose()?
+                        .unwrap_or_default();
+                    let text = with_sandbox_thegn_settings(&body)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    if existing.as_deref() != Some(text.as_bytes()) {
+                        mkdir_parent(provider, id, &path)?;
+                        block_on_provider(|| async {
+                            provider.write_private(id, &path, text.as_bytes()).await
+                        })?;
+                    }
+                    Ok(())
+                })()
+            } else {
+                remove_managed_settings(provider, id, &path, format, container)
+            };
+            if let Err(e) = result {
+                thegn_core::msg::warn(&format!(
+                    "agent integration ({agent}): managed mcp update skipped: {e}"
+                ));
+            }
         }
         if let Some((rel, kind)) = lay.hooks
             && let Err(e) = wire_hooks(provider, id, &format!("{home}/{rel}"), kind)
@@ -266,12 +301,19 @@ mod tests {
     }
 
     #[test]
-    fn every_installable_agent_has_a_layout_and_pi_has_no_mcp() {
+    fn every_installable_agent_has_a_layout_and_pi_mcp_path() {
         for kind in ["claude", "claude-code", "codex", "pi", "hermes"] {
             assert!(layout(kind).is_some(), "{kind}");
         }
         assert!(layout("gemini").is_none());
-        assert_eq!(layout("pi").unwrap().mcp, None);
+        assert_eq!(
+            layout("pi").unwrap().mcp,
+            Some((
+                ".pi/agent/mcp.json",
+                WireFormat::Json,
+                &["mcpServers"][..]
+            ))
+        );
         let (rel, format, container) = layout("hermes").unwrap().mcp.unwrap();
         assert_eq!(
             (rel, format, container),
@@ -327,6 +369,19 @@ mod tests {
             );
             assert!(cleaned.contains(user_setting), "{cleaned}");
         }
+    }
+
+    #[test]
+    fn sandbox_pi_entries_are_marked_idempotent_and_preserve_user_entries() {
+        let user = r#"{"mcpServers":{"git":{"command":"git-mcp"}}}"#;
+        let first = with_sandbox_thegn_settings(user).unwrap();
+        assert!(first.contains("git-mcp"));
+        assert!(first.contains("thegn-serve"));
+        assert!(first.contains("x-thegn-managed"));
+        assert_eq!(with_sandbox_thegn_settings(&first).unwrap(), first);
+        let foreign = r#"{"mcpServers":{"thegn":{"command":"mine"}}}"#;
+        assert!(with_sandbox_thegn_settings(foreign).is_err());
+        assert!(with_sandbox_thegn_settings("{ nope").is_err());
     }
 
     #[test]

@@ -194,6 +194,14 @@ const ADAPTERS: &[Adapter] = &[
         home_env: Some("CODEX_HOME"),
     },
     Adapter {
+        kind: "pi",
+        rel_path: ".pi/agent/mcp.json",
+        format: Format::Json,
+        container: &["mcpServers"],
+        detect: ".pi/agent",
+        home_env: Some("PI_CODING_AGENT_DIR"),
+    },
+    Adapter {
         kind: "hermes",
         rel_path: ".hermes/config.yaml",
         format: Format::Yaml,
@@ -695,6 +703,10 @@ mod wire_tests {
         let hermes = adapter("hermes").unwrap();
         assert_eq!(hermes.format, Format::Yaml);
         assert_eq!(hermes.container, &["mcp_servers"]);
+        let pi = adapter("pi").unwrap();
+        assert_eq!(pi.rel_path, ".pi/agent/mcp.json");
+        assert_eq!(pi.container, &["mcpServers"]);
+        assert_eq!(pi.home_env, Some("PI_CODING_AGENT_DIR"));
         for a in ADAPTERS
             .iter()
             .filter(|a| a.kind != "codex" && a.kind != "hermes")
@@ -727,6 +739,16 @@ mod wire_tests {
             settings_path(claude, home, &relocated),
             PathBuf::from("/home/u/.claude.json")
         );
+        let pi = adapter("pi").unwrap();
+        assert_eq!(
+            settings_path(pi, home, &no_env),
+            PathBuf::from("/home/u/.pi/agent/mcp.json")
+        );
+        let relocated_pi = |k: &str| (k == "PI_CODING_AGENT_DIR").then(|| "/srv/pi".to_string());
+        assert_eq!(
+            settings_path(pi, home, &relocated_pi),
+            PathBuf::from("/srv/pi/mcp.json")
+        );
     }
 
     #[test]
@@ -734,13 +756,46 @@ mod wire_tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".claude")).unwrap();
         std::fs::create_dir_all(tmp.path().join(".codex")).unwrap();
+        std::fs::create_dir_all(tmp.path().join(".pi/agent")).unwrap();
         let kinds: Vec<&str> = default_targets(&Config::default(), tmp.path(), &no_env)
             .iter()
             .map(|a| a.kind)
             .collect();
         assert!(kinds.contains(&"claude"), "{kinds:?}");
         assert!(kinds.contains(&"codex"), "{kinds:?}");
+        assert!(kinds.contains(&"pi"), "{kinds:?}");
         assert!(!kinds.contains(&"cursor"), "{kinds:?}");
+    }
+
+    #[test]
+    fn pi_json_wire_is_idempotent_reversible_and_keeps_user_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("mcp.json");
+        let user = r#"{"mcpServers":{"git":{"command":"git-mcp"}}}"#;
+        std::fs::write(&path, user).unwrap();
+        let pi = adapter("pi").unwrap();
+
+        let first = wire_file(pi, &path, "/bin/thegn", false).unwrap();
+        assert_eq!(first, vec![("thegn", WireOutcome::Added), ("thegn-serve", WireOutcome::Added)]);
+        let wired = std::fs::read_to_string(&path).unwrap();
+        assert!(wired.contains("git-mcp"));
+        assert_eq!(wire_file(pi, &path, "/bin/thegn", false).unwrap()[0].1, WireOutcome::Unchanged);
+        wire_file(pi, &path, "/bin/thegn", true).unwrap();
+        let removed: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(removed["mcpServers"]["git"]["command"], "git-mcp");
+        assert!(removed["mcpServers"].get("thegn").is_none());
+        assert!(removed["mcpServers"].get("thegn-serve").is_none());
+    }
+
+    #[test]
+    fn pi_user_owned_thegn_entry_is_never_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("mcp.json");
+        let user = r#"{"mcpServers":{"thegn":{"command":"mine"}}}"#;
+        std::fs::write(&path, user).unwrap();
+        let pi = adapter("pi").unwrap();
+        assert!(wire_file(pi, &path, "/bin/thegn", false).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), user);
     }
 
     #[test]
