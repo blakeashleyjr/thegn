@@ -79,7 +79,10 @@ pub(crate) fn maybe_emit_log_error(
         }
         return;
     }
-    if surface && Some(error_count) > last_logged_error_count(notifs) {
+    if surface
+        && let Some(last) = last_notified_error_count(db, notifs)
+        && Some(error_count) > last
+    {
         let msg = format!(
             "{} error{} in thegn.log",
             error_count,
@@ -87,6 +90,23 @@ pub(crate) fn maybe_emit_log_error(
         );
         let _ = crate::automation_events::emit(db, "log_error", "log:thegn", &msg, ""); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
     }
+}
+
+/// The count last notified, looked up past the inbox cap when needed.
+///
+/// `notifs` is the panel's list, which keeps only the newest
+/// `INBOX_READ_ROWS` read rows: once 50 newer rows are read the read
+/// `log:thegn` row drops out of it, and judging growth from that list alone
+/// re-emitted the same count as a fresh unread notification. Without it in the
+/// list, the store is asked directly. The outer `None` means the lookup failed,
+/// so growth cannot be proven and nothing is emitted.
+fn last_notified_error_count(db: &Db, notifs: &[Notification]) -> Option<Option<usize>> {
+    if notifs.iter().any(|n| n.source_ref == "log:thegn") {
+        return Some(last_logged_error_count(notifs));
+    }
+    db.get_all_notifications(FETCH_CAP)
+        .ok()
+        .map(|all| last_logged_error_count(&all))
 }
 
 /// The `log:thegn` notification ids to mark read when the live log carries no
@@ -330,6 +350,52 @@ mod tests {
             panel.inbox_errors,
             [("work".into(), "authentication failed".into())]
         );
+    }
+
+    fn log_rows(db: &Db) -> usize {
+        db.get_all_notifications(usize::MAX)
+            .unwrap()
+            .iter()
+            .filter(|n| n.source_ref == "log:thegn")
+            .count()
+    }
+
+    #[test]
+    fn a_read_log_row_past_the_inbox_cap_is_not_re_emitted() {
+        let db = Db::open_memory().unwrap();
+        let id = db
+            .put_notification("log_error", "log:thegn", "3 errors in thegn.log", "")
+            .unwrap();
+        db.mark_notification_read(id).unwrap();
+        // More than `INBOX_READ_ROWS` newer read rows push it out of the inbox.
+        for index in 0..55 {
+            let id = db
+                .put_notification("assigned", &format!("R-{index}"), "read", "")
+                .unwrap();
+            db.mark_notification_read(id).unwrap();
+        }
+        let mut panel = crate::panel::PanelData::default();
+        let config = thegn_core::config::Config::default();
+        populate_notifications(&db, std::path::Path::new("/repo"), &config, &mut panel);
+        assert!(
+            !panel
+                .notifications
+                .iter()
+                .any(|n| n.source_ref == "log:thegn"),
+            "precondition: the read log row fell out of the capped inbox"
+        );
+
+        // The same three errors: nothing new, nothing emitted.
+        maybe_emit_log_error(&db, &panel.notifications, 3, true);
+        assert_eq!(
+            log_rows(&db),
+            1,
+            "an unchanged count must not re-light the badge"
+        );
+
+        // Genuine growth still notifies.
+        maybe_emit_log_error(&db, &panel.notifications, 4, true);
+        assert_eq!(log_rows(&db), 2);
     }
 
     #[test]
