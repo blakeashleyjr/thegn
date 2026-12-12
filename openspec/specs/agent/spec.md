@@ -935,3 +935,23 @@ a managed extension whose body was edited SHALL be preserved.
 
 - **WHEN** the proposed extension path contains a user-owned or edited file
 - **THEN** wiring and removal leave that file unchanged
+
+The managed extension SHALL report `agent_start` as working, `ui_prompt_start`
+and `ui_prompt_end` as needs-you and resumed work, and `agent_settled` as
+completion. It SHALL NOT treat `agent_end` as completion because Pi may retry,
+compact and retry, or begin queued work. Provider stream failures SHALL be
+classified as quota, rate limit, expired authentication, or unavailable model
+and carry the active provider name; ordinary assistant content SHALL NOT be
+classified as provider failure. The extension SHALL return before registering
+listeners when `THEGN_SESSION_ID` is absent.
+
+#### Scenario: Pi retries after a low-level run
+
+- **WHEN** Pi emits `agent_end` and immediately starts a retry
+- **THEN** the thegn session remains working until the settled event
+
+#### Scenario: Pi reports a provider failure
+
+- **WHEN** a provider stream reports a recognized failure class
+- **THEN** the failure report carries its class and provider identity for
+  backend classification and usage handling

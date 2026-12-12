@@ -256,10 +256,13 @@ fn adapter(kind: &str) -> Option<&'static Adapter> {
 }
 
 fn known_kinds() -> String {
+    format!("{}, pi", adapter_kinds())
+}
+
+fn adapter_kinds() -> String {
     ADAPTERS
         .iter()
         .map(|a| a.kind)
-        .chain(std::iter::once("pi"))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -335,13 +338,22 @@ pub fn wire(cfg: &Config, agent: Option<&str>, all: bool, remove: bool) -> Resul
         (ADAPTERS.iter().collect(), true)
     } else {
         let hits = default_targets(cfg, &home, &env);
+        let configured_pi_dir = configured_pi_dir(cfg);
+        let pi_dir = env("PI_CODING_AGENT_DIR").or(configured_pi_dir);
         let pi_detected = cfg.agents.iter().any(|a| {
             a.name.eq_ignore_ascii_case("pi")
-                || a.provider.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("pi"))
-        }) || home.join(".pi").is_dir()
-            || env("PI_CODING_AGENT_DIR")
-                .filter(|dir| std::path::Path::new(dir).is_absolute())
-                .is_some_and(|dir| std::path::Path::new(&dir).is_dir());
+                || a.provider
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case("pi"))
+                || a.harness
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case("pi"))
+        }) || pi_dir
+            .as_deref()
+            .map(|dir| resolve_pi_dir(home, dir))
+            .unwrap_or_else(|| home.join(".pi"))
+            .is_dir()
+            || (pi_dir.is_none() && home.join(".pi").is_dir());
         if hits.is_empty() && !pi_detected {
             bail!(
                 "no configured [[agents]] or installed agent matches a known adapter — \
@@ -356,7 +368,13 @@ pub fn wire(cfg: &Config, agent: Option<&str>, all: bool, remove: bool) -> Resul
     if pi_target {
         outln!(
             "{}",
-            wire_pi_extension(&home, env("PI_CODING_AGENT_DIR").as_deref(), remove)
+            wire_pi_extension(
+                &home,
+                env("PI_CODING_AGENT_DIR")
+                    .or_else(|| configured_pi_dir(cfg))
+                    .as_deref(),
+                remove,
+            )
         );
     }
     for a in targets {
@@ -378,27 +396,60 @@ fn pi_extension_content() -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    format!(
-        "{PI_EXTENSION_MARKER}{PI_EXTENSION_VERSION} sha256={digest}\n{PI_EXTENSION_BODY}"
-    )
+    format!("{PI_EXTENSION_MARKER}{PI_EXTENSION_VERSION} sha256={digest}\n{PI_EXTENSION_BODY}")
+}
+
+fn configured_pi_dir(cfg: &Config) -> Option<String> {
+    cfg.agents
+        .iter()
+        .find(|role| {
+            role.harness
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case("pi"))
+        })
+        .and_then(|role| role.env.get("PI_CODING_AGENT_DIR").cloned())
+}
+
+fn resolve_pi_dir(home: &std::path::Path, dir: &str) -> PathBuf {
+    if dir == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = dir.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(dir)
+    }
 }
 
 /// Install/update or remove the managed pi extension. A user edit invalidates
 /// the recorded body digest, so thegn leaves that file alone.
-fn wire_pi_extension(
-    home: &std::path::Path,
-    pi_home: Option<&str>,
-    remove: bool,
-) -> String {
+fn wire_pi_extension(home: &std::path::Path, pi_home: Option<&str>, remove: bool) -> String {
     use sha2::Digest as _;
 
     let path = pi_home
-        .filter(|dir| std::path::Path::new(dir).is_absolute())
-        .map(|dir| std::path::Path::new(dir).join("agent/extensions/thegn-agent-state.ts"))
+        .map(|dir| resolve_pi_dir(home, dir).join("extensions/thegn-agent-state.ts"))
         .unwrap_or_else(|| home.join(".pi/agent/extensions/thegn-agent-state.ts"));
-    let current = match std::fs::read_to_string(&path) {
-        Ok(body) => Some(body),
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_file() => Some(metadata),
+        Ok(_) => {
+            return format!(
+                "pi extension: skipped — non-regular file preserved ({})",
+                path.display()
+            );
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return format!(
+                "pi extension: skipped — cannot inspect {}: {error}",
+                path.display()
+            );
+        }
+    };
+    let current = match metadata
+        .as_ref()
+        .map(|_| std::fs::read_to_string(&path))
+        .transpose()
+    {
+        Ok(body) => body,
         Err(error) => {
             return format!(
                 "pi extension: skipped — cannot read {}: {error}",
@@ -410,8 +461,12 @@ fn wire_pi_extension(
         if remove {
             return format!("pi extension: nothing to remove ({})", path.display());
         }
-        return match write_pi_extension(&path, &pi_extension_content()) {
+        return match create_pi_extension(&path, &pi_extension_content()) {
             Ok(()) => format!("pi extension: installed ({})", path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => format!(
+                "pi extension: skipped — user-owned file preserved ({})",
+                path.display()
+            ),
             Err(error) => format!("pi extension: skipped — {error}"),
         };
     };
@@ -439,9 +494,22 @@ fn wire_pi_extension(
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     if actual_digest != expected_digest {
-        return format!("pi extension: skipped — edited file preserved ({})", path.display());
+        return format!(
+            "pi extension: skipped — edited file preserved ({})",
+            path.display()
+        );
     }
     if remove {
+        let still_owned_inode = std::fs::symlink_metadata(&path)
+            .ok()
+            .zip(metadata.as_ref())
+            .is_some_and(|(current_meta, old_meta)| same_file(&current_meta, old_meta));
+        if !still_owned_inode {
+            return format!(
+                "pi extension: skipped — file changed during removal ({})",
+                path.display()
+            );
+        }
         return match std::fs::remove_file(&path) {
             Ok(()) => format!("pi extension: removed ({})", path.display()),
             Err(error) => format!(
@@ -454,19 +522,90 @@ fn wire_pi_extension(
     if current == desired {
         format!("pi extension: unchanged ({})", path.display())
     } else {
-        match write_pi_extension(&path, &desired) {
+        match metadata.as_ref().map_or_else(
+            || {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "managed file disappeared",
+                ))
+            },
+            |original| replace_pi_extension(&path, &desired, original),
+        ) {
             Ok(()) => format!("pi extension: updated ({})", path.display()),
             Err(error) => format!("pi extension: skipped — {error}"),
         }
     }
 }
 
-fn write_pi_extension(path: &std::path::Path, contents: &str) -> Result<()> {
+fn create_pi_extension(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, contents)?;
+    let temp = pi_temp_path(path);
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    file.write_all(contents.as_bytes())?;
+    drop(file);
+    let result = std::fs::hard_link(&temp, path);
+    drop(std::fs::remove_file(temp));
+    result?;
     Ok(())
+}
+
+fn pi_temp_path(path: &std::path::Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("extension.ts");
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    path.with_file_name(format!(".{name}.thegn-{}-{nonce}.tmp", std::process::id()))
+}
+
+fn replace_pi_extension(
+    path: &std::path::Path,
+    contents: &str,
+    original: &std::fs::Metadata,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temp = pi_temp_path(path);
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    file.write_all(contents.as_bytes())?;
+    drop(file);
+    let current = std::fs::symlink_metadata(path)?;
+    if !current.file_type().is_file() || !same_file(&current, original) {
+        drop(std::fs::remove_file(&temp));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "managed file identity changed",
+        ));
+    }
+    let result = std::fs::rename(&temp, path);
+    if result.is_err() {
+        drop(std::fs::remove_file(temp));
+    }
+    result
+}
+
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    a.len() == b.len() && a.modified().ok() == b.modified().ok()
 }
 
 /// Wire (or remove) one agent end to end: its MCP entries, then its lifecycle
@@ -576,7 +715,7 @@ pub fn wire_kinds(kinds: &[String]) -> Result<Vec<String>> {
     let mut lines = Vec::new();
     for kind in kinds {
         let Some(a) = adapter(kind) else {
-            bail!("unknown agent `{kind}` — known: {}", known_kinds());
+            bail!("unknown agent `{kind}` — known: {}", adapter_kinds());
         };
         lines.extend(wire_target(a, &home, &env, &command, false));
     }
@@ -868,7 +1007,10 @@ mod wire_tests {
         std::fs::write(&path, previous).unwrap();
         assert!(wire_pi_extension(tmp.path(), None, false).contains("updated"));
 
-        let edited = format!("{}\n// user edit\n", std::fs::read_to_string(&path).unwrap());
+        let edited = format!(
+            "{}\n// user edit\n",
+            std::fs::read_to_string(&path).unwrap()
+        );
         std::fs::write(&path, &edited).unwrap();
         assert!(wire_pi_extension(tmp.path(), None, false).contains("edited file preserved"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
@@ -879,6 +1021,61 @@ mod wire_tests {
         assert!(wire_pi_extension(tmp.path(), None, true).contains("removed"));
         assert!(!path.exists());
         assert!(wire_pi_extension(tmp.path(), None, true).contains("nothing to remove"));
+    }
+
+    #[test]
+    fn pi_extension_does_not_claim_unmarked_files_or_follow_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pi_dir = tmp.path().join("relocated");
+        let path = pi_dir.join("extensions/thegn-agent-state.ts");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "export const userOwned = true;\n").unwrap();
+        assert!(
+            wire_pi_extension(tmp.path(), Some(pi_dir.to_str().unwrap()), false)
+                .contains("user-owned file preserved")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "export const userOwned = true;\n"
+        );
+        assert!(
+            wire_pi_extension(tmp.path(), Some(pi_dir.to_str().unwrap()), true)
+                .contains("user-owned file preserved")
+        );
+
+        let linked_dir = tmp.path().join("linked");
+        let link = linked_dir.join("extensions/thegn-agent-state.ts");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(tmp.path().join("missing.ts"), &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(tmp.path().join("missing.ts"), &link).unwrap();
+        let result = wire_pi_extension(tmp.path(), Some(linked_dir.to_str().unwrap()), false);
+        assert!(result.contains("non-regular file preserved"), "{result}");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn pi_extension_resolves_pi_directory_and_relocated_install_path() {
+        let home = std::path::Path::new("/home/build-host-1");
+        assert_eq!(
+            resolve_pi_dir(home, "~/profiles/work"),
+            home.join("profiles/work")
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let pi_dir = tmp.path().join("profiles/pi");
+        let display = wire_pi_extension(tmp.path(), Some(pi_dir.to_str().unwrap()), false);
+        let extension = pi_dir.join("extensions/thegn-agent-state.ts");
+        assert!(display.contains("installed"));
+        assert!(extension.is_file());
+        assert!(
+            wire_pi_extension(tmp.path(), Some(pi_dir.to_str().unwrap()), true).contains("removed")
+        );
     }
 
     #[test]

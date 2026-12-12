@@ -53,11 +53,11 @@ queue hear from the agent itself instead of guessing: Claude gets a `Stop` and
 a `Notification` hook in `~/.claude/settings.json`, Codex a `notify` line in
 `config.toml`. Each calls `thegn agent hook`, which tells the daemon a turn
 finished or the agent needs you, and prints nothing. For pi, thegn installs or
-updates its marked extension at `~/.pi/agent/extensions/thegn-agent-state.ts`
-(or under `$PI_CODING_AGENT_DIR`); `thegn mcp wire --remove` removes an intact
-managed copy. The extension reports completed turns; working and needs-you
-state still follow pi's existing activity and attention signals. A user-owned
-or edited extension is preserved. A hook or `notify` you wrote yourself is
+updates its marked extension at `$PI_CODING_AGENT_DIR/extensions/thegn-agent-state.ts`
+(or `~/.pi/agent/extensions/thegn-agent-state.ts`); `thegn mcp wire --remove`
+removes an intact managed copy. The extension reports run starts, settled
+completion, blocking extension prompts, and recognized provider failures. A
+user-owned, symlinked, or edited extension is preserved. A hook or `notify` you wrote yourself is
 never replaced; Codex runs only one notifier, so thegn skips it and says so.
 The welcome tour offers the Claude and Codex wiring with one key (`w`) on its
 agents step and writes nothing until you press it. If you finished the tour
