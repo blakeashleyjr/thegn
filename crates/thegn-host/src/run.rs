@@ -17461,6 +17461,15 @@ async fn event_loop<T: Terminal>(
                 last_preview_forward_worktree = active;
             }
         }
+        let active_preview_worktree = session
+            .active_group()
+            .filter(|g| g.kind == crate::session::GroupKind::Branch && !g.path.is_empty())
+            .map(|g| g.path.as_str());
+        preview_forwards.retain_selection(
+            active_preview_worktree,
+            model.preview.as_ref(),
+            model.active_preview_ssh.as_ref(),
+        );
         if let Some(group) = session.active_group()
             && group.kind == crate::session::GroupKind::Branch
             && !group.path.is_empty()
@@ -26164,6 +26173,11 @@ async fn event_loop<T: Terminal>(
                                                 crate::preview_forward::gate(
                                                     &mut preview_forwards,
                                                     model.preview.as_ref(),
+                                                    session
+                                                        .active_group()
+                                                        .filter(|group| group.kind == crate::session::GroupKind::Branch)
+                                                        .map(|group| group.path.as_str()),
+                                                    !model.panel_pending,
                                                     model.active_placement_kind.as_deref(),
                                                     model.active_preview_ssh.as_ref(),
                                                 )
@@ -27207,6 +27221,11 @@ async fn event_loop<T: Terminal>(
                                 crate::preview_forward::gate(
                                     &mut preview_forwards,
                                     model.preview.as_ref(),
+                                    session
+                                        .active_group()
+                                        .filter(|group| group.kind == crate::session::GroupKind::Branch)
+                                        .map(|group| group.path.as_str()),
+                                    !model.panel_pending,
                                     model.active_placement_kind.as_deref(),
                                     model.active_preview_ssh.as_ref(),
                                 )
@@ -27334,6 +27353,7 @@ async fn event_loop<T: Terminal>(
                                         (preview.worktree.clone(), preview.port, preview.source)
                                     })
                                 {
+                                    preview_forwards.stop_all_on(&worktree);
                                     if preview_supervisor.is_watched(&worktree, port) {
                                         preview_supervisor.unwatch(&worktree, port);
                                         model.preview = preview_supervisor.view(&worktree);

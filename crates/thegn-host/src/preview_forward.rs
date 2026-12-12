@@ -9,7 +9,7 @@
 //! Contract:
 //! - one forward per `(worktree, remote_port)`, stopped when its worktree is
 //!   left or the app quits; user-owned forwards live in
-//!   [`crate::forward`] and are never touched here;
+//!   `crate::forward` and are never touched here;
 //! - the forward carries raw TCP only, so HTTP, WebSocket upgrades and HMR pass
 //!   through unmodified and no control credential enters app traffic;
 //! - a lookup succeeds only while the child is alive, the worktree matches and
@@ -54,7 +54,7 @@ pub(crate) struct PreviewForward {
     pub local_port: u16,
 }
 
-/// Event-loop local; mirrors [`crate::forward::ForwardSupervisor`].
+/// Event-loop local; mirrors `crate::forward::ForwardSupervisor`.
 #[derive(Default)]
 pub(crate) struct PreviewForwards {
     entries: Vec<Entry>,
@@ -152,6 +152,27 @@ impl PreviewForwards {
         before - self.entries.len()
     }
 
+    /// Keep only the selected preview forward for the active placement. This
+    /// makes selection, placement changes and preview disablement lifecycle
+    /// events; ordinary `[forward]` entries are owned by another supervisor.
+    pub(crate) fn retain_selection(
+        &mut self,
+        worktree: Option<&str>,
+        preview: Option<&crate::chrome::PreviewView>,
+        ssh: Option<&thegn_core::placement::SshPlacement>,
+    ) -> usize {
+        let generation = ssh.map(thegn_core::placement::SshPlacement::generation_key);
+        let before = self.entries.len();
+        self.entries.retain(|entry| {
+            worktree == Some(entry.worktree.as_str())
+                && preview.is_some_and(|selected| {
+                    selected.worktree == entry.worktree && selected.port == entry.remote_port
+                })
+                && generation.as_deref() == Some(entry.generation.as_str())
+        });
+        before - self.entries.len()
+    }
+
     /// Drop everything (quit).
     pub(crate) fn shutdown_all(&mut self) {
         self.entries.clear();
@@ -182,12 +203,22 @@ pub(crate) enum RemoteGate {
 pub(crate) fn gate(
     forwards: &mut PreviewForwards,
     preview: Option<&crate::chrome::PreviewView>,
+    active_worktree: Option<&str>,
+    placement_resolved: bool,
     kind: Option<&str>,
     ssh: Option<&thegn_core::placement::SshPlacement>,
 ) -> RemoteGate {
     let Some(preview) = preview else {
         return RemoteGate::Local;
     };
+    if !placement_resolved {
+        return RemoteGate::Message("Preview placement is still resolving".into());
+    }
+    if active_worktree != Some(preview.worktree.as_str()) {
+        return RemoteGate::Message(
+            "Selected preview does not belong to the active worktree".into(),
+        );
+    }
     let Some(kind) = kind else {
         return RemoteGate::Local;
     };
@@ -296,6 +327,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn selection_change_and_placement_change_drop_preview_children() {
+        let mut f = PreviewForwards::new();
+        let selected = crate::chrome::PreviewView {
+            worktree: "/a".into(),
+            port: 5173,
+            url: "http://localhost:5173".into(),
+            source: thegn_core::preview::PortHintSource::PaneOutput,
+            status: thegn_core::preview::PreviewStatus::Up,
+        };
+        let ssh = thegn_core::placement::SshPlacement::plain(
+            "build-host-1".into(),
+            22,
+            false,
+            thegn_core::placement::TransportKind::Ssh,
+        );
+        let generation = ssh.generation_key();
+        f.ensure_with("/a", &generation, 5173, sleeper).unwrap();
+        f.ensure_with("/a", &generation, 3000, sleeper).unwrap();
+        assert_eq!(f.retain_selection(Some("/a"), Some(&selected), Some(&ssh)), 1);
+        assert_eq!(f.len(), 1, "only the selected service remains active");
+
+        let changed_ssh = thegn_core::placement::SshPlacement::plain(
+            "build-host-2".into(),
+            22,
+            false,
+            thegn_core::placement::TransportKind::Ssh,
+        );
+        assert_eq!(
+            f.retain_selection(Some("/a"), Some(&selected), Some(&changed_ssh)),
+            1
+        );
+        assert_eq!(f.len(), 0, "a changed placement generation is torn down");
+
+        f.ensure_with("/a", &generation, 5173, sleeper).unwrap();
+        assert_eq!(f.retain_selection(Some("/a"), None, Some(&ssh)), 1);
+        assert_eq!(f.len(), 0, "a deselected preview is torn down");
+    }
+
+    #[tokio::test]
     async fn unsupported_placements_report_instead_of_forwarding() {
         let mut f = PreviewForwards::new();
         let err = f.ensure("/wt", &Placement::Local, 5173).unwrap_err();
@@ -313,13 +383,40 @@ mod tests {
             source: thegn_core::preview::PortHintSource::PaneOutput,
             status: thegn_core::preview::PreviewStatus::Up,
         };
-        assert_eq!(gate(&mut f, Some(&view), None, None), RemoteGate::Local);
-        assert_eq!(gate(&mut f, None, Some("ssh"), None), RemoteGate::Local);
-        match gate(&mut f, Some(&view), Some("sprite"), None) {
+        assert_eq!(
+            gate(&mut f, Some(&view), Some("/wt"), true, None, None),
+            RemoteGate::Local
+        );
+        assert_eq!(
+            gate(&mut f, None, Some("/wt"), true, Some("ssh"), None),
+            RemoteGate::Local
+        );
+        match gate(&mut f, Some(&view), Some("/wt"), true, Some("sprite"), None) {
             RemoteGate::Message(m) => assert!(m.contains("sprite placement"), "{m}"),
             other => panic!("{other:?}"),
         }
         assert_eq!(f.len(), 0, "unsupported provider starts nothing");
+    }
+
+    #[test]
+    fn unresolved_or_mismatched_placement_never_returns_a_preview_url() {
+        let mut f = PreviewForwards::new();
+        let view = crate::chrome::PreviewView {
+            worktree: "/destination".into(),
+            port: 5173,
+            url: "http://localhost:5173".into(),
+            source: thegn_core::preview::PortHintSource::PaneOutput,
+            status: thegn_core::preview::PreviewStatus::Up,
+        };
+        assert!(matches!(
+            gate(&mut f, Some(&view), Some("/destination"), false, None, None),
+            RemoteGate::Message(_)
+        ));
+        assert!(matches!(
+            gate(&mut f, Some(&view), Some("/other"), true, Some("ssh"), None),
+            RemoteGate::Message(_)
+        ));
+        assert_eq!(f.len(), 0);
     }
 
     #[test]

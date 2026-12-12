@@ -36,10 +36,10 @@ credentials.
 - **WHEN** any preview surface is used
 - **THEN** no installed-browser profile or OS-keychain material is accessed
 
-#### Scenario: Remote loopback is not presented as client loopback
+#### Scenario: Placements without a supported transport are not presented as client loopback
 
-- **WHEN** the selected worktree is on a remote placement without a
-  client-reachable private preview forward
+- **WHEN** the selected worktree is on a placement with no supported private
+  preview transport
 - **THEN** open and copy report that the placement is unsupported and do not
   hand its loopback URL to the client's browser or clipboard
 
@@ -53,12 +53,14 @@ credentials.
   upgrades and HMR pass unmodified
 - **AND** the forward uses no agent forwarding or shared control master, binds
   loopback only, and never enables public sharing
+- **AND** a preview action is blocked while the selected worktree's placement
+  is unresolved or does not match the selected preview
 
 #### Scenario: Forward lifecycle is bound to the placement generation
 
 - **WHEN** the forward child exits (restart or network loss), the placement is
   re-pointed to another target, another worktree asks for the same service, or
-  the preview is stopped or the worktree is left
+  the preview is stopped, disabled, deselected, or the worktree is left
 - **THEN** the lookup is a miss, the stale child is killed, and the next open
   starts a fresh forward; user-owned `[forward]` forwards are never touched
 
@@ -69,9 +71,11 @@ credentials.
 
 The local port prefers the remote port number so dev servers whose HMR client
 derives its socket from the page URL keep matching their configured origin. When
-that number is taken locally, the dev server's public-host setting (for example
-Vite `server.allowedHosts` and `server.hmr.clientPort`) must allow the remapped
-port. Sites that forbid framing are opened top-level, the default.
+that number is taken locally, configure the browser-facing HMR WebSocket port
+separately (for Vite, `server.hmr.clientPort`) to the remapped local port if the
+client derives another port. Vite's `server.allowedHosts` checks hostnames;
+IP addresses are allowed by default, so the forwarded port does not belong in
+that setting. Sites that forbid framing are opened top-level, the default.
 
 - **FOLLOW-UP** k8s and provider transports, and a separate-network end-to-end
   HMR run, are not yet covered.

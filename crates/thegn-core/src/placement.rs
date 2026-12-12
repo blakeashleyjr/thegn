@@ -383,14 +383,27 @@ impl SshPlacement {
     /// bound to it: when the placement is re-pointed (another host, port,
     /// bastion or ssh config) the key changes and the old forward is stale.
     pub fn generation_key(&self) -> String {
-        format!(
-            "ssh|{}|{}|{}|{}|{}",
-            self.host,
-            self.port,
+        let mut hasher = Sha256::new();
+        let port = self.port.to_string();
+        let kind = format!("{:?}", self.kind);
+        let mut values = vec![
+            self.host.as_str(),
+            port.as_str(),
             self.jump_host.as_deref().unwrap_or(""),
             self.ssh_config.as_deref().unwrap_or(""),
             self.identity.as_deref().unwrap_or(""),
-        )
+            kind.as_str(),
+        ];
+        values.extend(self.extra_args.iter().map(String::as_str));
+        for value in values {
+            hasher.update((value.len() as u64).to_be_bytes());
+            hasher.update(value.as_bytes());
+        }
+        let digest = hasher.finalize();
+        digest[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 
     /// argv for a point-to-point private preview forward:
@@ -401,13 +414,37 @@ impl SshPlacement {
     /// upgrades and HMR pass through unmodified.
     pub fn preview_forward_argv(&self, local_port: u16, remote_port: u16) -> Vec<String> {
         let mux = crate::remote::ControlMux::Off(crate::remote::MuxOffReason::NoHost);
-        let mut v = self.ssh_base_mux(true, false, &mux);
+        // Preview children must remain foreground-owned and may carry only the
+        // one private forward below. Keep placement connection selectors, but
+        // do not inherit the advanced raw-argv escape hatch: it can add public
+        // forwards, background the child, or override ownership settings.
+        let mut v = ssh_base_with(self.port, false, true, &mux);
+        if let Some(cfg) = &self.ssh_config {
+            v.push("-F".into());
+            v.push(cfg.clone());
+        }
+        if let Some(j) = &self.jump_host {
+            v.push("-J".into());
+            v.push(j.clone());
+        }
+        if let Some(id) = &self.identity {
+            v.push("-i".into());
+            v.push(id.clone());
+        }
         v.extend([
             "-N".into(),
             "-o".into(),
             "ExitOnForwardFailure=yes".into(),
             "-o".into(),
-            "ClearAllForwardings=no".into(),
+            "ClearAllForwardings=yes".into(),
+            "-o".into(),
+            "ForkAfterAuthentication=no".into(),
+            "-o".into(),
+            "ControlMaster=no".into(),
+            "-o".into(),
+            "ControlPath=none".into(),
+            "-o".into(),
+            "ForwardAgent=no".into(),
             "-L".into(),
             format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}"),
             self.host.clone(),
@@ -1800,6 +1837,10 @@ mod tests {
         );
         assert!(joined.contains("ExitOnForwardFailure=yes"));
         assert!(joined.contains("BatchMode=yes"));
+        assert!(joined.contains("ClearAllForwardings=yes"));
+        assert!(joined.contains("ForkAfterAuthentication=no"));
+        assert!(joined.contains("ControlPath=none"));
+        assert!(joined.contains("ForwardAgent=no"));
         assert!(joined.contains("-J bastion"));
         assert!(
             !joined.contains("ControlMaster=auto"),
@@ -1815,6 +1856,33 @@ mod tests {
         assert_eq!(a.generation_key(), b.generation_key());
         b.host = "build-host-2".into();
         assert_ne!(a.generation_key(), b.generation_key());
+    }
+
+    #[test]
+    fn preview_generation_includes_advanced_routing_arguments() {
+        let a = SshPlacement::plain("build-host-1".into(), 22, false, TransportKind::Ssh);
+        let mut b = a.clone();
+        b.extra_args.push("-oProxyCommand=ssh proxy".into());
+        assert_ne!(a.generation_key(), b.generation_key());
+    }
+
+    #[test]
+    fn preview_forward_ignores_raw_forwarding_and_backgrounding_arguments() {
+        let mut ssh = SshPlacement::plain("build-host-1".into(), 22, false, TransportKind::Ssh);
+        ssh.extra_args = vec![
+            "-L0.0.0.0:8080:private:80".into(),
+            "-R0.0.0.0:9090:localhost:90".into(),
+            "-D1080".into(),
+            "-f".into(),
+            "-oForkAfterAuthentication=yes".into(),
+        ];
+        let argv = ssh.preview_forward_argv(5173, 5173);
+        let joined = argv.join(" ");
+        assert!(joined.contains("ClearAllForwardings=yes"));
+        assert!(joined.contains("ForkAfterAuthentication=no"));
+        assert!(!joined.contains("0.0.0.0"));
+        assert!(!argv.contains(&"-f".to_string()));
+        assert!(!joined.contains("1080"));
     }
 
     #[test]
