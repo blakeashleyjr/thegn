@@ -165,7 +165,10 @@ pub(crate) fn rail(board: &Board, active_col: usize, width: usize) -> [Line; 2] 
         names.push(seg(name_tone, trunc(&head.name, name_w)).bold());
         names.push(sp(1));
         names.push(seg(Tok::Slot(S::Faint), load));
-        names = pad(names, cw * (i + 1) - if has_next { separator_w } else { 0 });
+        names = pad(
+            names,
+            cw * (i + 1) - if has_next { separator_w } else { 0 },
+        );
         if has_next {
             names.push(seg(Tok::Slot(S::Faint), gl.box_v));
         }
@@ -193,7 +196,10 @@ pub(crate) fn rail(board: &Board, active_col: usize, width: usize) -> [Line; 2] 
             flows.push(sp(content_w - used - arrow_w));
             flows.extend(arrow);
         }
-        flows = pad(flows, cw * (i + 1) - if has_next { separator_w } else { 0 });
+        flows = pad(
+            flows,
+            cw * (i + 1) - if has_next { separator_w } else { 0 },
+        );
         if has_next {
             flows.push(seg(Tok::Slot(S::Faint), gl.box_v));
         }
