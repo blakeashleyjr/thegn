@@ -269,24 +269,26 @@ pub(crate) fn fleet_provider_allowed(
         || thegn_core::config::EnvProviderKind::of(provider).stable_channel()
 }
 
+fn fleet_provider_has_inventory(provider: &str) -> bool {
+    !matches!(
+        thegn_core::config::EnvProviderKind::of(provider),
+        thegn_core::config::EnvProviderKind::Custom
+            | thegn_core::config::EnvProviderKind::ClaudeManaged
+    )
+}
+
 /// [`gather`] over the API-provider envs `keep` selects.
 fn gather_where(
     cfg: &Config,
     keep: impl Fn(&str, &thegn_core::config::EnvConfig) -> bool,
 ) -> Result<FleetView> {
-    use thegn_core::config::EnvProviderKind;
     let channel = crate::channel_state::current();
     let slots: Vec<Slot> = cfg
         .env
         .iter()
         .filter(|(name, envc)| keep(name.as_str(), envc))
         .filter(|(_, envc)| fleet_provider_allowed(channel, &envc.provider.provider))
-        .filter(|(_, envc)| {
-            !matches!(
-                EnvProviderKind::of(&envc.provider.provider),
-                EnvProviderKind::Custom
-            )
-        })
+        .filter(|(_, envc)| fleet_provider_has_inventory(&envc.provider.provider))
         .map(|(name, envc)| Slot {
             env: name.clone(),
             provider_name: envc.provider.provider.clone(),
@@ -489,6 +491,31 @@ mod tests {
             );
             assert!(fleet_provider_allowed(Channel::Dev, dev_only), "{dev_only}");
         }
+    }
+
+    #[test]
+    fn claude_managed_dev_env_is_not_sandbox_fleet_eligible() {
+        use thegn_core::channel::Channel;
+        let cfg = thegn_core::config::Config {
+            env: [(
+                "cloud-dev".to_string(),
+                thegn_core::config::EnvConfig {
+                    placement: thegn_core::config::PlacementMode::AgentOnly,
+                    provider: thegn_core::config::EnvProviderConfig {
+                        provider: "claude-managed".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        assert!(fleet_provider_allowed(Channel::Dev, "claude-managed"));
+        assert!(!fleet_provider_has_inventory(
+            &cfg.env["cloud-dev"].provider.provider
+        ));
     }
 
     #[test]

@@ -482,7 +482,10 @@ impl PlacementConfig {
         for (provider, budget) in &self.fleet_budget {
             if !matches!(
                 EnvProviderKind::from_str_validated(provider),
-                Ok(kind) if kind != EnvProviderKind::Custom && kind.as_str() == provider
+                Ok(kind)
+                    if kind != EnvProviderKind::Custom
+                        && kind != EnvProviderKind::ClaudeManaged
+                        && kind.as_str() == provider
             ) {
                 warnings.push(format!(
                     "placement.fleet_budget.{provider}: unknown provider {provider:?} — no fleet row will match it"
@@ -895,6 +898,18 @@ mod tests {
         assert!(errs.iter().any(|e| e.contains("sprites.warn_hourly")));
         assert!(errs.iter().any(|e| e.contains("sprites.max_hourly")));
         assert!(errs.iter().any(|e| e.contains("machine0.warn_hourly")));
+    }
+
+    #[test]
+    fn managed_agents_budget_key_warns_because_it_has_no_sandbox_row() {
+        let mut pl = PlacementConfig::default();
+        pl.fleet_budget
+            .insert("claude-managed".into(), FleetBudget::default());
+        let warnings = pl.fleet_budget_warnings();
+        assert!(
+            warnings.iter().any(|warning| warning.contains("claude-managed")),
+            "{warnings:?}"
+        );
     }
 
     #[test]

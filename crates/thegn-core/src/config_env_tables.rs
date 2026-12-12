@@ -1565,7 +1565,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_managed_kind_is_registered_as_experimental_and_live_verified() {
+    fn claude_managed_kind_is_registered_without_live_unverified_label() {
         let kind = EnvProviderKind::of("claude-managed");
         assert_eq!(kind, EnvProviderKind::ClaudeManaged);
         assert_eq!(kind.as_str(), "claude-managed");
