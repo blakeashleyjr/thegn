@@ -68,9 +68,56 @@ fn verification_count() -> usize {
 }
 
 #[cfg(test)]
+thread_local! {
+    static INTEGRITY_CHECK_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn count_integrity_check() {
+    INTEGRITY_CHECK_COUNT.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+fn integrity_check_count() -> usize {
+    INTEGRITY_CHECK_COUNT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{VerificationKey, verification_count, verify_once};
+    use super::{VerificationKey, integrity_check_count, verification_count, verify_once};
     use crate::db::Db;
+
+    /// Regression: `PRAGMA quick_check` reads every page of the file, and it
+    /// ran on every current-schema open, so each loop-thread `Db::open` paid a
+    /// full scan of a growing database. Once this process has verified a file
+    /// (same path and inode), later opens skip the scan; a replacement file is
+    /// checked again.
+    #[test]
+    fn verified_fast_open_skips_the_full_integrity_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scan.db");
+        ready_db(&path); // bootstrap
+        ready_db(&path); // first fast open: checks and memoizes
+        let before = integrity_check_count();
+        ready_db(&path);
+        ready_db(&path);
+        assert_eq!(
+            integrity_check_count(),
+            before,
+            "a verified file must not be rescanned on every open"
+        );
+
+        let replacement = dir.path().join("replacement.db");
+        ready_db(&replacement);
+        std::fs::rename(&replacement, &path).unwrap();
+        let before = integrity_check_count();
+        ready_db(&path);
+        assert_eq!(
+            integrity_check_count(),
+            before + 1,
+            "a replacement inode is checked again"
+        );
+    }
 
     fn ready_db(path: &Path) {
         // This is the same canonical shared-path branch used by `open_at` for

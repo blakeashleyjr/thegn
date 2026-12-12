@@ -361,10 +361,15 @@ impl std::fmt::Display for MigrationAccessError {
             Self::NewerSchema {
                 observed,
                 supported,
-            } => f.write_str(
-                &schema_refusal(*observed, *supported, false)
-                    .expect("a newer-schema refusal always has observed > supported"),
-            ),
+            } => match schema_refusal(*observed, *supported, false) {
+                Some(message) => f.write_str(&message),
+                // The variant is publicly constructible; formatting one whose
+                // versions are not ordered must not panic.
+                None => write!(
+                    f,
+                    "database schema v{observed} was refused as newer than this build (v{supported})"
+                ),
+            },
             Self::PolicyUninstalled {
                 database,
                 observed,
@@ -2033,6 +2038,18 @@ impl Db {
             );
         }
 
+        // A current-schema file this process already verified (same path and
+        // inode) skips the full-file integrity scan below: `quick_check` reads
+        // every page, and `Db::open` runs on the host loop hundreds of times a
+        // session. The first open of each file per process still checks it.
+        let verification_key = shared_path
+            .and_then(|path| db_open_memo::VerificationKey::for_path(path, SCHEMA_VERSION));
+        let verified = open_mode(ver, SCHEMA_VERSION) == OpenMode::Fast
+            && ver == SCHEMA_VERSION
+            && verification_key
+                .as_ref()
+                .is_some_and(db_open_memo::is_verified);
+
         if let Some(file) = filesystem_path.filter(|file| !file.as_os_str().is_empty()) {
             let metadata = std::fs::metadata(file).with_context(|| {
                 format!(
@@ -2040,7 +2057,9 @@ impl Db {
                     file.display()
                 )
             })?;
-            if metadata.len() > 0 {
+            if metadata.len() > 0 && !verified {
+                #[cfg(test)]
+                db_open_memo::count_integrity_check();
                 let verdict: String = conn
                     .query_row("PRAGMA quick_check", [], |row| row.get(0))
                     .with_context(|| {
@@ -2102,13 +2121,6 @@ impl Db {
             });
         }
 
-        let verification_key = shared_path
-            .and_then(|path| db_open_memo::VerificationKey::for_path(path, SCHEMA_VERSION));
-        let verified = open_mode(ver, SCHEMA_VERSION) == OpenMode::Fast
-            && ver == SCHEMA_VERSION
-            && verification_key
-                .as_ref()
-                .is_some_and(db_open_memo::is_verified);
         if ver == 0 {
             conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         }
@@ -3179,13 +3191,17 @@ impl Db {
         // Push the cap into SQL so a bounded inbox open never materializes +
         // sorts the whole (monotonically-growing) table — the Rust-side
         // `out.len() >= limit` break below stays as a belt-and-suspenders guard.
-        // `usize::MAX` (the unread feed) means "no cap": leave the SQL untouched.
+        // A limit SQLite cannot hold as an integer (`usize::MAX`, the unread
+        // feed, or any value above `i64::MAX`) means "no cap": leave the SQL
+        // untouched. Formatting it would make SQLite parse the literal as a
+        // REAL and fail the whole query with "datatype mismatch".
         let capped;
-        let sql = if limit == usize::MAX {
-            sql
-        } else {
-            capped = format!("{sql} LIMIT {limit}");
-            &capped
+        let sql = match i64::try_from(limit) {
+            Ok(limit) => {
+                capped = format!("{sql} LIMIT {limit}");
+                &capped
+            }
+            Err(_) => sql,
         };
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map([], |r| {

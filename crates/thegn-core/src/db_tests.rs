@@ -3558,6 +3558,48 @@ fn notifications_query_pushes_limit_into_sql() {
     assert_eq!(db.get_unread_notifications().unwrap().len(), 5);
 }
 
+/// Regression: a limit above `i64::MAX` (reachable from
+/// `thegn notify list --limit 9223372036854775808`) was formatted into the
+/// SQL as-is; SQLite parses that literal as a REAL and failed the whole list
+/// with "datatype mismatch". It now means "no cap", like `usize::MAX`.
+#[test]
+fn notifications_query_treats_a_limit_above_i64_max_as_uncapped() {
+    let db = db();
+    for i in 0..3 {
+        db.put_notification("status_changed", &format!("id-{i}"), "m", "/wt")
+            .unwrap();
+    }
+    let huge = usize::try_from(i64::MAX).unwrap() + 1;
+    assert_eq!(db.get_all_notifications(huge).unwrap().len(), 3);
+    assert_eq!(db.get_inbox_notifications(huge).unwrap().len(), 3);
+    assert_eq!(
+        db.get_all_notifications(usize::try_from(i64::MAX).unwrap())
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+/// Regression: `Display` for a `NewerSchema` whose versions are not ordered
+/// (the variant is publicly constructible) panicked on an `expect`.
+#[test]
+fn newer_schema_display_never_panics_on_unordered_versions() {
+    let error = MigrationAccessError::NewerSchema {
+        observed: 3,
+        supported: 7,
+    };
+    let message = error.to_string();
+    assert!(
+        message.contains("v3") && message.contains("v7"),
+        "{message}"
+    );
+    let ordered = MigrationAccessError::NewerSchema {
+        observed: 8,
+        supported: 7,
+    };
+    assert!(ordered.to_string().contains("Refusing to run"));
+}
+
 #[test]
 fn notifications_have_supporting_indexes() {
     let db = db();
