@@ -46,4 +46,16 @@ rejected before provider I/O.
 #### Scenario: Explicit static IDs remain shared
 
 - **WHEN** a configured ID has no expansion token
-- **THEN** it bypasses the per-worktree marker and keeps its existing semantics
+- **THEN** it bypasses the per-worktree marker; IDs up to 50 bytes retain the
+  configured name, and longer token-free literals resolve to a deterministic
+  DNS-safe ID derived from the literal, shared by new placements across
+  worktrees
+
+#### Scenario: Existing long static IDs are not migrated by generated markers
+
+- **WHEN** a worktree already provisioned a sandbox from a token-free literal
+  longer than 50 bytes using the prior worktree-hash clamping
+- **THEN** the generated-identity marker does not preserve that old sandbox
+  binding; resolving the new placement uses the shared ID derived from the
+  literal, and upgrade migration requires separate verified local ownership
+  handling
