@@ -64,11 +64,26 @@ success, failure, and timeout SHALL reach terminal audit outcomes; overflow
 MUST NOT block the producing subsystem, and failures SHALL emit an
 origin-tagged `automation_failed` notification.
 
+On configuration reload, already admitted actions SHALL finish under the
+runtime generation that admitted them. A replacement generation SHALL wait
+for that generation to drain before dispatching, preserving the configured
+concurrency limit across reloads. Events still waiting for execution admission
+under superseded rules SHALL be retired with a terminal audit and MUST NOT
+dispatch under those rules.
+
 #### Scenario: Queue overflow is visible
 
 - **WHEN** a producer submits beyond the bounded runtime queue
 - **THEN** it continues without waiting and a `queue_overflow` audit outcome is
   persisted best-effort
+
+#### Scenario: Reload retires queued work and drains admitted actions
+
+- **WHEN** a configuration reload disables a rule while one event is executing
+  and another event is waiting for an execution slot
+- **THEN** the admitted action finishes, the waiting event receives a terminal
+  superseded audit, and the replacement runtime dispatches no more than the
+  configured number of actions across both generations
 
 ### Requirement: Current inspection and pure-test surfaces are cataloged
 
