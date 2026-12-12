@@ -521,6 +521,11 @@ fn validate_dashboard(
 }
 
 fn expand_tilde(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("~/")
+        && rest.starts_with('/')
+    {
+        return thegn_core::util::expand_tilde(&format!("~/{}", rest.trim_start_matches('/')));
+    }
     thegn_core::util::expand_tilde(path)
 }
 
@@ -943,7 +948,7 @@ fn bounds_for(frame: &Frame) -> [f64; 4] {
     let pad = (hi - lo) * 0.1;
     let y_min = lo - pad;
     let y_max = hi + pad;
-    if !y_min.is_finite() || !y_max.is_finite() {
+    if !y_min.is_finite() || !y_max.is_finite() || !(y_max - y_min).is_finite() {
         return [0.0, x_max, 0.0, 1.0];
     }
     [0.0, x_max, y_min, y_max]
@@ -968,9 +973,14 @@ fn block_msg(rect: Rect, buf: &mut Buffer, title: &str, msg: &str, token: Tok, t
 mod tests {
     use super::*;
     use gtui_core::frame::{Coverage, Field, FieldType};
+    use std::collections::BTreeMap;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tracing::field::{Field as TraceField, Visit};
+    use tracing::span;
+    use tracing::{Event, Level, Metadata, Subscriber};
 
     static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
 
@@ -1649,6 +1659,10 @@ mod tests {
         for path in ["~", "~/dashboard.toml", "~build-user/dashboard.toml"] {
             assert_eq!(expand_tilde(path), thegn_core::util::expand_tilde(path));
         }
+        assert_eq!(
+            expand_tilde("~//dashboards/host.toml"),
+            expand_tilde("~/dashboards/host.toml")
+        );
     }
 
     #[test]
@@ -1661,18 +1675,96 @@ mod tests {
         let bounds = bounds_for(&f);
         assert!(bounds.iter().all(|bound| bound.is_finite()));
         assert_eq!(bounds, [0.0, 1.0, 0.0, 1.0]);
+
+        let finite_endpoints_with_overflowing_span = Frame::new(vec![Field::new(
+            "v",
+            FieldType::Float64,
+            vec![-8.4e307, 8.4e307],
+        )]);
+        let bounds = bounds_for(&finite_endpoints_with_overflowing_span);
+        assert_eq!(bounds, [0.0, 1.0, 0.0, 1.0]);
     }
 
     #[test]
-    fn unresolved_observe_token_falls_back_to_unauthenticated() {
-        let reference = format!(
-            "env:THEGN_LANE_MISSING_OBSERVE_TOKEN_{}",
-            std::process::id()
-        );
-        let mut warned = false;
-        let token = resolve_observe_token_with(&reference, || warned = true);
-        assert!(warned, "an unresolved non-empty token reference warns");
-        assert!(token.is_empty());
+    fn unresolved_prometheus_and_loki_tokens_warn_with_datasource_names() {
+        #[derive(Clone, Default)]
+        struct CapturedWarnings(Arc<Mutex<Vec<(Level, BTreeMap<String, String>)>>>);
+
+        struct Fields(BTreeMap<String, String>);
+
+        impl Visit for Fields {
+            fn record_debug(&mut self, field: &TraceField, value: &dyn std::fmt::Debug) {
+                self.0
+                    .insert(field.name().to_string(), format!("{value:?}"));
+            }
+
+            fn record_str(&mut self, field: &TraceField, value: &str) {
+                self.0.insert(field.name().to_string(), value.to_string());
+            }
+        }
+
+        impl Subscriber for CapturedWarnings {
+            fn enabled(&self, _: &Metadata<'_>) -> bool {
+                true
+            }
+
+            fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
+            }
+
+            fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+
+            fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+
+            fn event(&self, event: &Event<'_>) {
+                let mut fields = Fields(BTreeMap::new());
+                event.record(&mut fields);
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((*event.metadata().level(), fields.0));
+            }
+
+            fn enter(&self, _: &span::Id) {}
+
+            fn exit(&self, _: &span::Id) {}
+        }
+
+        let missing = format!("THEGN_LANE_MISSING_OBSERVE_TOKEN_{}", std::process::id());
+        let mut cfg = ObserveConfig::default();
+        cfg.prometheus.base_url = "http://127.0.0.1:1".into();
+        cfg.prometheus.token = format!("env:{missing}_PROMETHEUS");
+        cfg.loki.base_url = "http://127.0.0.1:1".into();
+        cfg.loki.token = format!("env:{missing}_LOKI");
+
+        let captured = CapturedWarnings::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = tracing::subscriber::with_default(captured.clone(), || {
+            runtime.block_on(async {
+                ObserveTile::new(
+                    Arc::new(|| {}),
+                    &cfg,
+                    tokio::runtime::Handle::current(),
+                    Theme::prism(),
+                    HostSourceInit::Fed(HostFeed::new()),
+                )
+            })
+        });
+        assert!(result.is_ok());
+
+        let warnings = captured.0.lock().unwrap();
+        for source in ["prometheus", "loki"] {
+            assert!(
+                warnings.iter().any(|(level, fields)| {
+                    *level == Level::WARN
+                        && fields.get("source").is_some_and(|value| value == source)
+                }),
+                "expected a WARN naming the {source} datasource"
+            );
+        }
     }
 
     #[test]
