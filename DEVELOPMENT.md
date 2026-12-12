@@ -181,12 +181,14 @@ Run inside `nix develop` (rust toolchain + tools). Human-contributor
 onboarding (prerequisites per platform, macOS notes) lives in
 `CONTRIBUTING.md`.
 
-**There is exactly ONE dev shell: `flake.nix`'s `devShells.default`.** Enter it
-with `nix develop`, or `direnv allow` once (`.envrc` is a plain `use flake`).
-Every CI job runs `nix develop --command just <gate>`, so the shell you develop
-in is the shell that gates you — including the tiered git hooks and the
-`treefmt`/`clippy` versions they run. **Don't add a second environment
-definition.** There used to be a devenv one, and it cost:
+`flake.nix`'s `devShells.default` is the full development shell. Enter it with
+`nix develop`, or `direnv allow` once (`.envrc` is a plain `use flake`). Every CI
+job runs `nix develop --command just <gate>`, so the shell you develop in is the
+shell that gates you — including the tiered git hooks and the `treefmt`/`clippy`
+versions they run. `nix develop .#mobile` is a narrow Android build shell with
+Android Rust targets, `cargo-ndk` and JDK 21, used on ws-mac-1. It does not
+replace `default`. Keep `default` authoritative for development and CI. There
+used to be a devenv shell, and it cost:
 
 - its own nixpkgs lock, which drifted ~6 weeks from `flake.lock` — so the
   `rustfmt` gating a commit (1.97.1) was a different build from the one

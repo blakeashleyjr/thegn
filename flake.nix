@@ -227,6 +227,14 @@
       spriteRustToolchain = pkgs.rust-bin.stable.latest.minimal.override {
         extensions = ["clippy" "rustfmt" "llvm-tools-preview"];
       };
+      # Android targets for the dedicated mobile devShell. Keep this separate
+      # so the Android rust-std sets do not enlarge the default or CI shells.
+      mobileRustToolchain = pkgs.rust-bin.stable.latest.minimal.override {
+        targets = [
+          "aarch64-linux-android"
+          "x86_64-linux-android"
+        ];
+      };
       # The muse e2e harness, built from the pinned source with the same stable
       # toolchain. Pure-Rust (no system libs / git deps), so a vendored
       # `cargoLock.lockFile` build needs no cargoHash.
@@ -882,6 +890,18 @@
             pkgs.pkg-config
           ]
           ++ voiceNativeInputs;
+      };
+
+      # Dedicated Android/mobile build shell (M-BLD-1). SDK and NDK paths are
+      # supplied separately by M-BLD-2; the app uses its Gradle wrapper.
+      devShells.mobile = pkgs.mkShell {
+        name = "thegn-mobile";
+        packages = [
+          mobileRustToolchain
+          pkgs.cargo-ndk
+          pkgs.jdk21_headless
+          pkgs.just
+        ];
       };
 
       devShells.default = pkgs.mkShell {
