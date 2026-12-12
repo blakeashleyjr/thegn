@@ -13,6 +13,135 @@ use crate::capability::for_verb;
 use crate::control::Verb;
 use crate::lead_confine::RequestShape;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceRule {
+    CapabilityOnly,
+    Input,
+    Wait,
+}
+
+fn rule(verb: Verb) -> DeviceRule {
+    match verb {
+        Verb::SendInput => DeviceRule::Input,
+        Verb::Wait => DeviceRule::Wait,
+        Verb::ListSessions
+        | Verb::SearchSessions
+        | Verb::FleetList
+        | Verb::EnvStatus
+        | Verb::MigrateSession
+        | Verb::ListWorktrees
+        | Verb::OpenSession
+        | Verb::ForkSession
+        | Verb::Attach
+        | Verb::Detach
+        | Verb::Resize
+        | Verb::Snapshot
+        | Verb::LayoutRead
+        | Verb::LayoutWrite
+        | Verb::KillSession
+        | Verb::OpenWorktree
+        | Verb::OpenEditor
+        | Verb::PreviewFetch
+        | Verb::Split
+        | Verb::LaunchPreset
+        | Verb::RecordSession
+        | Verb::GitStatus
+        | Verb::GitStage
+        | Verb::GitCommit
+        | Verb::MergeList
+        | Verb::MergeAdd
+        | Verb::MergeClear
+        | Verb::CalendarEvents
+        | Verb::CalendarClocks
+        | Verb::CalendarIngest
+        | Verb::Events
+        | Verb::LeaseStatus
+        | Verb::Me
+        | Verb::IssuePairing
+        | Verb::ListPairings
+        | Verb::RevokePairing
+        | Verb::ApprovePairing
+        | Verb::Shutdown
+        | Verb::PrStatus
+        | Verb::CiRuns
+        | Verb::CiLogs
+        | Verb::NotifyPush
+        | Verb::DoctorBundle
+        | Verb::SecretSet
+        | Verb::SecretRm
+        | Verb::SecretList
+        | Verb::SecretMigrate
+        | Verb::SecretAudit
+        | Verb::SecretSshRotate
+        | Verb::McpProxyStatus
+        | Verb::McpProxyReload
+        | Verb::PluginsStatus
+        | Verb::ProjectList
+        | Verb::ProjectCreate
+        | Verb::ProjectRename
+        | Verb::ProjectRemove
+        | Verb::ProjectAssign
+        | Verb::ProjectNewFeature
+        | Verb::IssuesList
+        | Verb::IssuesGet
+        | Verb::IssuesUpdate
+        | Verb::IssuesComment
+        | Verb::DispatchesList
+        | Verb::DispatchesPut
+        | Verb::AgentDispatch
+        | Verb::AgentRun
+        | Verb::DispatchesSetStatus
+        | Verb::DispatchesVerify
+        | Verb::DispatchesWait
+        | Verb::DispatchesReport
+        | Verb::DispatchesNote
+        | Verb::DispatchesStatus
+        | Verb::WorktreeCreate
+        | Verb::FolderAssign
+        | Verb::WorktreeSandboxProfile
+        | Verb::WorktreeSandboxProfileSet
+        | Verb::ZonesList
+        | Verb::ZoneAssign
+        | Verb::SearchQuery
+        | Verb::SearchReplace
+        | Verb::HostDiscover
+        | Verb::ContainersList
+        | Verb::ContainersControl
+        | Verb::ContainersPrune
+        | Verb::SemanticMap
+        | Verb::SemanticBlastRadius
+        | Verb::AgentSessions
+        | Verb::AgentList
+        | Verb::AutomationsList
+        | Verb::AutomationsTest
+        | Verb::ToolsRun
+        | Verb::SkillsList
+        | Verb::SkillsSeed
+        | Verb::ModelProxyStatus
+        | Verb::ModelProxyStats
+        | Verb::AutopilotStatus
+        | Verb::ModelProxyStart
+        | Verb::ModelProxyStop
+        | Verb::OverviewGet
+        | Verb::NotificationsList
+        | Verb::NotificationsAck
+        | Verb::AutomationsPut
+        | Verb::AutomationsRm
+        | Verb::AutomationsEnable
+        | Verb::AutomationsRuns
+        | Verb::ApprovalsList
+        | Verb::ApprovalsRequest
+        | Verb::ApprovalsResolve
+        | Verb::MergeDrain
+        | Verb::AutomationsPause
+        | Verb::AutomationsResume
+        | Verb::ApprovalsRedeem
+        | Verb::AutomationsHalt
+        | Verb::McpProxyProfileEnv
+        | Verb::ProducersStatus => DeviceRule::CapabilityOnly,
+    }
+}
+
 /// Prefix used for every device-policy refusal.
 pub const REFUSAL_PREFIX: &str = "device-policy: ";
 
@@ -100,7 +229,7 @@ pub enum DeviceRefusal {
     /// The session has no registered worktree.
     NoWorktree { verb: Verb },
     /// The session's worktree is not registered for this device.
-    WorktreeNotAllowed { verb: Verb, worktree: String },
+    WorktreeNotAllowed { verb: Verb },
     /// Input was sent to a non-agent pane while the policy is agent-only.
     NotAgentPane { verb: Verb },
     /// The wait request attempted to send a regex to the daemon.
@@ -114,7 +243,7 @@ impl DeviceRefusal {
             Self::Capability { verb }
             | Self::InputTooLarge { verb, .. }
             | Self::NoWorktree { verb }
-            | Self::WorktreeNotAllowed { verb, .. }
+            | Self::WorktreeNotAllowed { verb }
             | Self::NotAgentPane { verb }
             | Self::WaitRegex { verb } => *verb,
         }
@@ -146,9 +275,9 @@ impl fmt::Display for DeviceRefusal {
                 "{REFUSAL_PREFIX}{}: the session has no worktree",
                 verb_label(*verb)
             ),
-            Self::WorktreeNotAllowed { verb, worktree } => write!(
+            Self::WorktreeNotAllowed { verb } => write!(
                 f,
-                "{REFUSAL_PREFIX}{}: {worktree} is not a worktree this device may use",
+                "{REFUSAL_PREFIX}{}: the session's worktree is not allowed for this device",
                 verb_label(*verb)
             ),
             Self::NotAgentPane { verb } => write!(
@@ -182,7 +311,7 @@ pub fn check(
         return Err(DeviceRefusal::Capability { verb });
     }
 
-    if let (Verb::SendInput, RequestShape::Input { bytes }) = (verb, shape)
+    if let (DeviceRule::Input, RequestShape::Input { bytes }) = (rule(verb), shape)
         && bytes.len() > policy.max_input_bytes
     {
         return Err(DeviceRefusal::InputTooLarge {
@@ -201,10 +330,11 @@ pub fn check(
 /// filtering for list requests and does not call this for identity or overview.
 pub fn check_target(policy: &DevicePolicy, facts: &TargetFacts<'_>) -> Result<(), DeviceRefusal> {
     let verb = facts.verb;
+    let device_rule = rule(verb);
     if !policy.allows(verb) {
         return Err(DeviceRefusal::Capability { verb });
     }
-    if verb == Verb::Wait && facts.wait_uses_regex {
+    if device_rule == DeviceRule::Wait && facts.wait_uses_regex {
         return Err(DeviceRefusal::WaitRegex { verb });
     }
     let Some(worktree) = facts
@@ -214,12 +344,9 @@ pub fn check_target(policy: &DevicePolicy, facts: &TargetFacts<'_>) -> Result<()
         return Err(DeviceRefusal::NoWorktree { verb });
     };
     if !allows_worktree(policy, worktree) {
-        return Err(DeviceRefusal::WorktreeNotAllowed {
-            verb,
-            worktree: worktree.to_owned(),
-        });
+        return Err(DeviceRefusal::WorktreeNotAllowed { verb });
     }
-    if verb == Verb::SendInput && policy.input_agent_panes_only && !facts.is_agent_pane {
+    if device_rule == DeviceRule::Input && policy.input_agent_panes_only && !facts.is_agent_pane {
         return Err(DeviceRefusal::NotAgentPane { verb });
     }
     Ok(())
@@ -335,11 +462,28 @@ mod tests {
 
     #[test]
     fn unknown_worktree_is_refused() {
+        let refusal =
+            check_target(&phone(), &target(Verb::Snapshot, Some("/home/u/wt-c"))).unwrap_err();
         assert_eq!(
-            check_target(&phone(), &target(Verb::Snapshot, Some("/home/u/wt-c"))),
-            Err(DeviceRefusal::WorktreeNotAllowed {
-                verb: Verb::Snapshot,
-                worktree: "/home/u/wt-c".to_owned(),
+            refusal,
+            DeviceRefusal::WorktreeNotAllowed {
+                verb: Verb::Snapshot
+            }
+        );
+        let message = refusal.to_string();
+        assert!(message.starts_with(REFUSAL_PREFIX), "{message}");
+        assert!(message.contains("snapshot"), "{message}");
+        assert!(!message.contains("/home/u/wt-c"), "{message}");
+    }
+
+    #[test]
+    fn removing_a_permitted_verb_capability_refuses_it() {
+        let mut policy = phone();
+        policy.capabilities.remove("sessions.snapshot");
+        assert_eq!(
+            check(&policy, Verb::Snapshot, &RequestShape::Opaque),
+            Err(DeviceRefusal::Capability {
+                verb: Verb::Snapshot
             })
         );
     }
@@ -429,7 +573,6 @@ mod tests {
             },
             DeviceRefusal::WorktreeNotAllowed {
                 verb: Verb::SendInput,
-                worktree: "/x/wt".to_owned(),
             },
             DeviceRefusal::NotAgentPane {
                 verb: Verb::SendInput,
