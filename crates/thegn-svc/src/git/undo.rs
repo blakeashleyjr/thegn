@@ -31,6 +31,21 @@ pub trait UndoOps: GitBackend {
 
 impl<T: GitBackend + ?Sized> UndoOps for T {}
 
+/// The hard reset landed but popping the autostash failed (the changes stay in
+/// the stash). Carried as the error's context so callers can still record the
+/// reset target as an undo mark: the reset happened even though the op failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetAppliedStashKept {
+    /// The sha the worktree was reset to.
+    pub sha: String,
+}
+
+impl std::fmt::Display for ResetAppliedStashKept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("reset succeeded but stash pop failed; your changes remain in the stash")
+    }
+}
+
 fn undo_apply_within<B: GitBackend + ?Sized>(
     backend: &B,
     loc: &GitLoc,
@@ -96,9 +111,7 @@ fn undo_apply_within<B: GitBackend + ?Sized>(
                         Err(e) => Err(e.context(format!(
                             "stash pop also failed ({pop}); your changes remain in the stash"
                         ))),
-                        Ok(_) => Err(pop.context(
-                            "reset succeeded but stash pop failed; your changes remain in the stash",
-                        )),
+                        Ok(_) => Err(pop.context(ResetAppliedStashKept { sha: sha.clone() })),
                     };
                 }
             }
@@ -137,7 +150,7 @@ fn pop_entry(loc: &GitLoc, entry: &str) -> Result<()> {
 mod tests {
     use super::super::testutil::{TestRepo, git_in};
     use super::super::{BranchOps, CliGit, GitBackend};
-    use super::{UndoOps, undo_apply_within};
+    use super::{ResetAppliedStashKept, UndoOps, undo_apply_within};
     use std::path::Path;
     use thegn_core::reflog::{OurMarks, UndoPlan};
 
@@ -422,6 +435,30 @@ mod tests {
             std::fs::read_to_string(repo.dir.join("f.txt")).unwrap(),
             "precious\n"
         );
+    }
+
+    #[test]
+    fn a_landed_reset_with_a_failed_pop_still_reports_its_target() {
+        let repo = TestRepo::new("un-pop-conflict");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "one\n", "c1");
+        repo.commit_file("f.txt", "two\n", "c2");
+        let c1 = repo.sha_of("c1");
+        // Dirty the file c2 changed: the pop onto c1 conflicts.
+        std::fs::write(repo.dir.join("f.txt"), "dirty\n").unwrap();
+        let loc = repo.loc();
+        let plan = CliGit.undo_plan(&loc, &OurMarks::default()).unwrap();
+        let err = CliGit.undo_apply(&loc, &plan, true).unwrap_err();
+        assert_eq!(repo.head(), c1, "the reset landed");
+        let applied = err
+            .downcast_ref::<ResetAppliedStashKept>()
+            .expect("the error names the landed reset so the host can mark it");
+        assert_eq!(applied.sha, c1);
+        assert!(
+            format!("{err}").contains("your changes remain in the stash"),
+            "{err:#}"
+        );
+        assert_eq!(CliGit.stash_list(&loc).unwrap().len(), 1, "stash kept");
     }
 
     #[test]

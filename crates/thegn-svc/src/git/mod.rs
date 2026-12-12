@@ -50,7 +50,7 @@ pub use read_budget::{ReadPriority, current_read_priority, with_read_priority};
 pub use rebase::{PauseReason, RebaseOps, RebaseOpts, RebaseOutcome, RebaseState, RebaseStatus};
 pub use stage::StageOps;
 pub use stash::StashOps;
-pub use undo::UndoOps;
+pub use undo::{ResetAppliedStashKept, UndoOps};
 
 /// Diff flags for any output that will later be fed to `git apply`: user
 /// config (`diff.noprefix`), external diff drivers, and rename headers all
