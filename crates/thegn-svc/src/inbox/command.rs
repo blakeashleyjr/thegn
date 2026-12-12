@@ -459,12 +459,12 @@ pub struct CommandBackend {
 
 impl CommandBackend {
     pub fn new(acct: &InboxAccount) -> Self {
-        // The program gets the same `~` expansion `availability` checks, so a
+        // The program gets the same `~/` expansion `availability` checks, so a
         // probe that reports Ready runs the same file. Arguments stay verbatim
         // (no shell).
         let mut argv = acct.command.clone();
         if let Some(program) = argv.first_mut() {
-            *program = thegn_core::util::expand_tilde(program);
+            *program = normalize_program_path(program);
         }
         CommandBackend {
             account: acct.name.clone(),
@@ -551,6 +551,26 @@ impl CommandBackend {
         let run = run.map_err(|e| map_run_error(&scrub, e))?;
         finish(run, !cursor.is_empty())
     }
+}
+
+/// Expand `~/` for a program path only when the home directory can be
+/// represented without loss in the command's UTF-8 argv configuration.
+fn normalize_program_path(program: &str) -> String {
+    normalize_program_path_in(program, &thegn_core::util::home())
+}
+
+fn normalize_program_path_in(program: &str, home: &Path) -> String {
+    let Some(rest) = program.strip_prefix("~/") else {
+        return program.to_string();
+    };
+    let Some(home) = home.to_str() else {
+        return program.to_string();
+    };
+    let expanded = std::path::Path::new(home).join(rest);
+    expanded
+        .to_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| program.to_string())
 }
 
 /// A `proc` failure as an [`InboxError`], every text scrubbed once.
@@ -665,7 +685,7 @@ pub fn availability(acct: &InboxAccount) -> Availability {
         return Availability::Unavailable("no command configured".into());
     }
     if bin.contains('/') {
-        let expanded = thegn_core::util::expand_tilde(bin);
+        let expanded = normalize_program_path(bin);
         let path = Path::new(&expanded);
         let path = if path.is_absolute() || acct.cwd.trim().is_empty() {
             path.to_path_buf()

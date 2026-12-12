@@ -77,17 +77,23 @@ filter = "today | overdue"       # default
 
 `kind = "command"` runs an argv (no shell) and reads items as newline-delimited
 JSON from its stdout. `exec` is accepted as an alias. This is how to read mail
-through himalaya or issues through a Jira JQL script:
+through the Himalaya v3 CLI or issues through a Jira JQL script:
+
+For a command account, only a program path beginning with `~/` expands against
+the daemon user's home directory. A bare program name (including `~`) is
+looked up on `PATH`.
 
 ```toml
 [[inbox.accounts]]
 name = "himalaya"
 kind = "command"
 command = ["sh", "-c", """
-himalaya envelope list --output json --page-size "$THEGN_INBOX_MAX_ITEMS" not flag seen \
-  | jq -c '{method:"items", params:{mode:"snapshot", items:[.[] | {
-      id: ("msg-" + (.id|tostring)), title: .subject,
-      from: (.from.name // .from.addr // ""), labels: .flags}]}}'
+output="$(himalaya envelope search --json --page-size "$THEGN_INBOX_MAX_ITEMS" is:unread)" || exit $?
+printf '%s\n' "$output" \
+  | jq -c '{method:"items", params:{mode:"snapshot", items:[.envelopes[] | {
+      id: ("msg-" + .id), title: (.subject // ""),
+      from: ([.from[]? | (.name // .email // "")] | join(", ")),
+      labels: [.flags[]? | (.iana // .raw)]}]}}'
 """]
 
 [[inbox.accounts]]
@@ -104,11 +110,13 @@ with `id` and optionally `title`, `url`, `from`, `labels`, `due`, `updated_at`
 and `priority`. Several `items` lines are joined. A `{"method":"log",
 "params":{"level":"...","message":"..."}}` line goes to the daemon log only.
 A run that prints no `items` line, an unknown method, or more than
-`THEGN_INBOX_MAX_ITEMS` items fails as a whole and changes nothing, so a plain
-JSON array (such as raw `himalaya --output json`) must be wrapped as above.
+`THEGN_INBOX_MAX_ITEMS` items fails as a whole and changes nothing. The
+Himalaya example checks its exit status before mapping output because v3 may
+print partial JSON and still exit with an error.
 The command receives `THEGN_INBOX_ACCOUNT`, `THEGN_INBOX_CURSOR` and
-`THEGN_INBOX_MAX_ITEMS` in its environment. An item with a missing or invalid
-`id` is dropped.
+`THEGN_INBOX_MAX_ITEMS` in its environment. An item with a missing or empty
+string `id` is dropped; a non-string `id` makes the items message malformed
+and fails the run.
 
 ### Reserved kinds
 
@@ -117,10 +125,12 @@ implemented, and an account using one is refused by `thegn config validate`.
 
 ## Secrets: credentials stay in the daemon
 
-`token` and `password` are secret references (`keyring:`, `env:` or `file:`);
-a literal `token` or `password` is refused by `thegn config validate`. A
-command's `env` values may be secret references or plain strings; a reference
-that does not resolve fails the fetch before the command starts. Set a keyring
+Nonempty `token` and `password` secret references (`keyring:`, `env:` or
+`file:`) are resolved in the daemon at fetch time. A literal `token` or
+`password` is refused by `thegn config validate`. A
+command's `env` values may be secret references or plain strings; a nonempty
+reference that does not resolve fails the fetch before the command starts.
+Empty references such as `env:` pass through as plain strings. Set a keyring
 secret with `thegn secret set <name>` (pipe the value in) and refer to it as
 `keyring:<name>`; see [[privacy]].
 
