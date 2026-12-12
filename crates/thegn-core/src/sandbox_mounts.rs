@@ -901,16 +901,22 @@ fn xdg_mount_root(
 ///   bwrap can't create it inside the ro parent) → drop.
 pub fn keep_cfg_mount(existing: &[Mount], m: &Mount) -> bool {
     let mpath = std::path::Path::new(&m.host);
+    let m_dest = std::path::Path::new(&m.dest);
+    // An explicit remap of a source already mounted elsewhere is distinct: it
+    // may expose the same host path at a different guest destination. Compare
+    // both paths before selecting the covering host mount by raw string length.
+    if existing
+        .iter()
+        .any(|e| std::path::Path::new(&e.host) == mpath && std::path::Path::new(&e.dest) == m_dest)
+    {
+        return false;
+    }
     let parent = existing
         .iter()
         .filter(|e| mpath.starts_with(&e.host))
         .max_by_key(|e| e.host.len());
     match parent {
         None => true,
-        // Compare as paths, not strings: `~/` (expanded with a trailing
-        // slash) names the same directory as `~` and must not slip past the
-        // duplicate check as a "child" that overmounts the parent read-write.
-        Some(p) if Path::new(&p.host) == mpath => false,
         Some(p) => !m.ro && p.ro && (mpath.is_dir() || mpath.is_file()),
     }
 }
@@ -2699,6 +2705,25 @@ mod tests {
             cache: false,
         };
         assert!(!keep_cfg_mount(&existing_slashed, &plain));
+    }
+
+    #[test]
+    fn keep_cfg_mount_keeps_explicit_remap_of_ro_home() {
+        let td = tempfile::tempdir().unwrap();
+        let home = td.path().to_string_lossy().into_owned();
+        let existing = [Mount {
+            host: home.clone(),
+            dest: home.clone(),
+            ro: true,
+            cache: false,
+        }];
+        let remap = Mount {
+            host: format!("{home}/"),
+            dest: "/tmp/host-home".into(),
+            ro: false,
+            cache: false,
+        };
+        assert!(keep_cfg_mount(&existing, &remap));
     }
 
     #[test]

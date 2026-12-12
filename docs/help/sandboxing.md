@@ -190,9 +190,12 @@ caches. No directory is bound from the allowlist (`~/.config/git` and
 resolved through symlinks and bound from its real target, which must be a
 regular file under `$HOME`, `/nix/store`, `/usr` or `/etc`. Host git
 configuration (`~/.gitconfig`, `~/.config/git/config`) is not on the
-allowlist because it can name credential helpers; the default
-`[sandbox] mounts` entry `~/.gitconfig:ro` still binds `~/.gitconfig`
-unless you remove it from `mounts`.
+allowlist because it can name credential helpers. The default
+`[sandbox] mounts` entry `~/.gitconfig:ro` can still expose `~/.gitconfig`
+when the source exists on the host and the mount passes the sealed deny
+checks; remove it from `mounts` to withhold it. Because git configuration can
+contain credential-bearing values, this default exposure merits a policy
+follow-up.
 
 The deny list (matched against resolved paths, for `$HOME` and the passwd
 home of `$USER` — read from `/etc/passwd` only, so NSS/LDAP users get just

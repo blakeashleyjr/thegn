@@ -20,7 +20,7 @@
 //! [`SandboxPhase::PullProgress`] events, so the loading screen can draw a
 //! live byte bar for the one legitimately slow phase.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::progress::{self, SandboxPhase};
 use crate::pull_progress::PullParser;
@@ -121,97 +121,59 @@ pub fn prefetch_image(spec: &SandboxSpec) -> anyhow::Result<()> {
 /// Subprocess seam (cov_ignore); the parsing it drives is unit-tested in
 /// [`crate::pull_progress`].
 fn pull_streaming(argv: &[String], timeout: Duration) -> bool {
-    use std::io::{BufRead, BufReader};
-    use std::process::Stdio;
-    let mut command = std::process::Command::new(&argv[0]);
-    command
-        .args(&argv[1..])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // Own process group, so the deadline kill also reaches a grandchild that
-    // holds the pipes (rootful podman runs under `sudo -n`; SIGKILL to sudo is
-    // not relayed to podman).
-    crate::sandbox::proc::configure_event_process_group(&mut command);
-    let Ok(mut child) = command.spawn() else {
+    let Some(program) = argv.first() else {
         return false;
     };
-    // Forward both pipes line-by-line over one channel: podman prints progress
-    // on stderr, docker on stdout — feed the parser whichever speaks. Reader
-    // threads exit on EOF; a send to a dropped receiver (timeout path) is a
-    // best-effort no-op.
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
-    let mut readers = Vec::new();
-    if let Some(out) = child.stdout.take() {
-        let tx = tx.clone();
-        readers.push(crate::thread_name::spawn_named(
-            "thegn-pull-out",
-            move || {
-                for line in BufReader::new(out).lines().map_while(Result::ok) {
-                    let _ = tx.send(line); // best-effort: send to the main thread, which may have hit its deadline and stopped draining
-                }
-            },
-        ));
-    }
-    if let Some(err) = child.stderr.take() {
-        readers.push(crate::thread_name::spawn_named(
-            "thegn-pull-err",
-            move || {
-                for line in BufReader::new(err).lines().map_while(Result::ok) {
-                    let _ = tx.send(line); // best-effort: send to the main thread, which may have hit its deadline and stopped draining
-                }
-            },
-        ));
-    }
-    let deadline = Instant::now() + timeout;
+    let mut command = std::process::Command::new(program);
+    command.args(&argv[1..]);
+    let limits = thegn_proc::Limits {
+        // A pull should not leave helpers running after its leader exits.
+        quiesce_after_leader: Some(Duration::ZERO),
+        term_grace: Duration::ZERO,
+        kill_settle: Duration::from_millis(250),
+        reader_grace: READER_GRACE,
+        stdout: thegn_proc::Stream::Consume,
+        stderr: thegn_proc::Stream::Consume,
+        ..thegn_proc::Limits::silent(timeout)
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
     let mut parser = PullParser::new();
-    let drain = |parser: &mut PullParser| {
-        while let Ok(line) = rx.try_recv() {
-            if let Some(snap) = parser.feed_line(&line) {
+    let mut stdout_line = Vec::new();
+    let mut stderr_line = Vec::new();
+    let mut consume = |which: thegn_proc::Which, bytes: &[u8]| {
+        let line = match which {
+            thegn_proc::Which::Stdout => &mut stdout_line,
+            thegn_proc::Which::Stderr => &mut stderr_line,
+        };
+        line.extend_from_slice(bytes);
+        while let Some(end) = line.iter().position(|byte| *byte == b'\n') {
+            let text = String::from_utf8_lossy(&line[..end]);
+            if let Some(snap) = parser.feed_line(text.trim_end_matches('\r')) {
+                progress::emit(SandboxPhase::PullProgress(snap));
+            }
+            line.drain(..=end);
+        }
+    };
+    let run = thegn_proc::run_consuming_streams(&mut command, &limits, &cancel, &mut consume);
+    drop(consume);
+    for line in [&stdout_line, &stderr_line] {
+        if !line.is_empty() {
+            let text = String::from_utf8_lossy(line);
+            if let Some(snap) = parser.feed_line(text.trim_end_matches('\r')) {
                 progress::emit(SandboxPhase::PullProgress(snap));
             }
         }
-    };
-    let ok = loop {
-        drain(&mut parser);
-        match child.try_wait() {
-            Ok(Some(status)) => break status.success(),
-            Ok(None) if Instant::now() >= deadline => {
-                crate::sandbox::proc::terminate_event_group(&mut child);
-                let _ = child.kill(); // best-effort: probe teardown: force-kill the child at the deadline
-                let _ = child.wait(); // best-effort: probe teardown: force-kill the child at the deadline
-                break false;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(_) => break false,
-        }
-    };
-    // The readers normally hit EOF as soon as the child is gone; drain the
-    // tail so a fast pull's lines aren't lost. A descendant that outlived the
-    // child can keep a pipe open forever, so wait only a bounded grace and
-    // then detach the readers instead of joining them (a blocking join here
-    // would turn the hard deadline into "whenever the grandchild exits").
-    let grace = Instant::now() + READER_GRACE;
-    while readers.iter().any(|r| !r.is_finished()) && Instant::now() < grace {
-        drain(&mut parser);
-        std::thread::sleep(Duration::from_millis(10));
     }
-    drain(&mut parser);
-    for r in readers {
-        if r.is_finished() {
-            let _ = r.join(); // best-effort: reader-thread join: a panicked reader loses its lines, not the launch
-        }
-    }
-    ok
+    run.success()
 }
 
-/// How long `pull_streaming` waits for its pipe readers to reach EOF after
-/// the child is gone before detaching them.
+/// Maximum time to drain pipes after the process group is terminated.
 const READER_GRACE: Duration = Duration::from_millis(500);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn docker_probes_with_inspect_podman_with_exists() {
@@ -266,14 +228,24 @@ mod tests {
         // still return promptly instead of joining readers that wait for the
         // descendant to close the pipes, and the descendant must be killed.
         let td = tempfile::tempdir().unwrap();
-        let marker = td.path().join("survived");
+        let marker_dir = td.path().join("shell's path");
+        std::fs::create_dir(&marker_dir).unwrap();
+        let started_marker = marker_dir.join("started marker");
+        let marker = marker_dir.join("survived");
         let argv = vec![
             "sh".to_string(),
             "-c".to_string(),
-            format!("(sleep 2; touch '{}') & sleep 10", marker.display()),
+            "(touch \"$1\"; sleep 2; touch \"$2\") & sleep 10".to_string(),
+            "sh".to_string(),
+            started_marker.to_string_lossy().into_owned(),
+            marker.to_string_lossy().into_owned(),
         ];
         let started = Instant::now();
         assert!(!pull_streaming(&argv, Duration::from_millis(300)));
+        assert!(
+            started_marker.exists(),
+            "descendant did not start and inherit the pipes"
+        );
         let elapsed = started.elapsed();
         assert!(
             elapsed < Duration::from_millis(1500),
@@ -281,6 +253,40 @@ mod tests {
         );
         std::thread::sleep(Duration::from_secs(3));
         assert!(!marker.exists(), "grandchild survived the deadline kill");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pull_streaming_cleans_up_descendant_after_leader_exits() {
+        // Wait until the descendant has started with inherited stdout/stderr,
+        // then let the leader exit successfully while the descendant holds the
+        // pipes open. Cleanup must still terminate it and return within bounds.
+        let td = tempfile::tempdir().unwrap();
+        let marker_dir = td.path().join("shell's path");
+        std::fs::create_dir(&marker_dir).unwrap();
+        let started_marker = marker_dir.join("started marker");
+        let survived_marker = marker_dir.join("survived");
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "(touch \"$1\"; sleep 2; touch \"$2\") & while [ ! -e \"$1\" ]; do sleep 0.01; done; exit 0".to_string(),
+            "sh".to_string(),
+            started_marker.to_string_lossy().into_owned(),
+            survived_marker.to_string_lossy().into_owned(),
+        ];
+        let started = Instant::now();
+        assert!(pull_streaming(&argv, Duration::from_secs(5)));
+        assert!(
+            started_marker.exists(),
+            "descendant did not start and inherit the pipes"
+        );
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "cleanup took {elapsed:?}");
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(
+            !survived_marker.exists(),
+            "descendant survived leader-exit cleanup"
+        );
     }
 
     #[test]
