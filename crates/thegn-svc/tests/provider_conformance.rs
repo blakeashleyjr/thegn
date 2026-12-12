@@ -11,7 +11,7 @@
 //!
 //! Run: `cargo test -p thegn-svc --test provider_conformance`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use thegn_svc::provider::{Provider, SpritesProvider};
+use thegn_svc::provider::{Provider, RemoteProvider, SpritesProvider};
 use thegn_svc::provider_conformance::{Fixture, suite};
 use thegn_svc::sprites::ledger::OwnerScope;
 use thegn_svc::vps::registry;
@@ -687,5 +687,278 @@ async fn vps_passes_the_conformance_suite() {
             .contains(&"unfinished_listing_is_never_complete")
             && report.passed.contains(&"destroy_keeps_record_until_gone"),
         "{report:?}"
+    );
+}
+
+#[derive(Clone)]
+enum ScriptedMcpResponse {
+    Result(serde_json::Value),
+    Error(String),
+}
+
+#[derive(Default)]
+struct Machine0FakeState {
+    vms: HashMap<String, serde_json::Value>,
+    requests: Vec<(String, serde_json::Value)>,
+    scripted: HashMap<String, VecDeque<ScriptedMcpResponse>>,
+}
+
+struct Machine0Fake {
+    endpoint: String,
+    state: Arc<Mutex<Machine0FakeState>>,
+}
+
+impl Machine0Fake {
+    fn script(&self, tool: &str, response: ScriptedMcpResponse) {
+        self.state
+            .lock()
+            .unwrap()
+            .scripted
+            .entry(tool.to_string())
+            .or_default()
+            .push_back(response);
+    }
+}
+
+fn machine0_fake() -> Machine0Fake {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let state = Arc::new(Mutex::new(Machine0FakeState::default()));
+    let server_state = state.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let state = server_state.clone();
+            thread::spawn(move || {
+                let Some((method, _path, body)) = read_request(&stream) else {
+                    return;
+                };
+                if method != "POST" {
+                    reply(stream, None);
+                    return;
+                }
+                let request = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
+                let request_id = request
+                    .get("id")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                let method = request
+                    .get("method")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if method == "initialize" || method == "notifications/initialized" {
+                    reply(
+                        stream,
+                        Some(format!(
+                            r#"{{"jsonrpc":"2.0","id":{request_id},"result":{{}}}}"#
+                        )),
+                    );
+                    return;
+                }
+                let params = request.get("params").cloned().unwrap_or_default();
+                let tool = params
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let args = params.get("arguments").cloned().unwrap_or_default();
+                let scripted = {
+                    let mut state = state.lock().unwrap();
+                    state.requests.push((tool.clone(), args.clone()));
+                    state.scripted.get_mut(&tool).and_then(VecDeque::pop_front)
+                };
+                let result = match scripted {
+                    Some(ScriptedMcpResponse::Result(value)) => Ok(value),
+                    Some(ScriptedMcpResponse::Error(message)) => Err(message),
+                    None => machine0_fake_tool(&state, &tool, &args),
+                };
+                let rpc_result = match result {
+                    Ok(value) => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": {"structuredContent": value}
+                    }),
+                    Err(message) => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": {"isError": true, "content": [{"type": "text", "text": message}]}
+                    }),
+                };
+                reply(stream, Some(rpc_result.to_string()));
+            });
+        }
+    });
+    Machine0Fake {
+        endpoint: format!("http://127.0.0.1:{port}/mcp"),
+        state,
+    }
+}
+
+fn machine0_fake_tool(
+    state: &Mutex<Machine0FakeState>,
+    tool: &str,
+    args: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let mut state = state.lock().unwrap();
+    match tool {
+        "ssh_key_list" => Ok(serde_json::json!({"keys": []})),
+        "ssh_key_create_public" => Ok(serde_json::json!({"id": "fake-key-1"})),
+        "vm_create" => {
+            let name = args
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let vm = serde_json::json!({
+                "id": format!("id-{name}"), "name": name, "status": "RUNNING",
+                "ipAddress": "192.0.2.10"
+            });
+            state.vms.insert(name.to_string(), vm.clone());
+            Ok(vm)
+        }
+        "vm_get_by_name" => {
+            let name = args
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            state
+                .vms
+                .get(name)
+                .cloned()
+                .ok_or_else(|| "not_found: VM not found".into())
+        }
+        "vm_list" => {
+            Ok(serde_json::json!({"vms": state.vms.values().cloned().collect::<Vec<_>>()}))
+        }
+        "vm_destroy" => {
+            let id = args
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            state
+                .vms
+                .retain(|_, vm| vm.get("id").and_then(serde_json::Value::as_str) != Some(id));
+            Ok(serde_json::json!({"ok": true}))
+        }
+        other => Err(format!("unsupported fake machine0 tool: {other}")),
+    }
+}
+
+fn machine0_provider(fake: &Machine0Fake, key_path: PathBuf, name: &str) -> Provider {
+    use thegn_svc::machine0::{Machine0Provider, Machine0Spec, SizeReq};
+    Provider::Machine0(
+        Machine0Provider::new(Machine0Spec {
+            endpoint: fake.endpoint.clone(),
+            api_key: "local-fake-key".into(),
+            name: name.into(),
+            image: "fixture-image".into(),
+            size: "fixture-size".into(),
+            size_req: SizeReq::default(),
+            region: "fixture-region".into(),
+            provision_flake: String::new(),
+            ssh_user: "root".into(),
+            key_path,
+            pubkey: TEST_PUBKEY.into(),
+            max_instances: 5,
+            max_lifetime_secs: 0,
+            skip_ready_wait: false,
+        })
+        .with_readiness_check(|_, _, _| Box::pin(async { Ok(()) })),
+    )
+}
+
+#[tokio::test]
+async fn machine0_passes_the_conformance_suite() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = machine0_fake();
+    fake.script(
+        "vm_get_by_name",
+        ScriptedMcpResponse::Result(serde_json::json!({
+            "id": "id-tg-machine0-1", "name": "tg-machine0-1", "status": "RUNNING",
+            "ipAddress": "192.0.2.10"
+        })),
+    );
+    let p = machine0_provider(&fake, tmp.path().join("id_ed25519"), "tg-machine0-1");
+    p.create().await.expect("machine0 fake create");
+    let account = thegn_core::managed_ssh::account_label(tmp.path().join("id_ed25519").as_path());
+    thegn_core::managed_ssh::record_authorized(
+        "machine0",
+        &account,
+        MISSING,
+        tmp.path().join("id_ed25519").as_path(),
+        TEST_PUBKEY,
+    )
+    .unwrap();
+    let fx = Fixture {
+        created: "tg-machine0-1".into(),
+        missing: MISSING.into(),
+        ..Fixture::default()
+    };
+    fake.script(
+        "vm_get_by_name",
+        ScriptedMcpResponse::Error("not found".into()),
+    );
+    let report = suite(&p, &fx).await;
+    report.assert_green();
+    assert_eq!(
+        report.skipped,
+        vec![
+            "create_records_before_request",
+            "destroy_unrecorded_refused",
+            "run_captures_exit_and_output",
+            "exec_without_exit_fails",
+            "stopped_run_is_retried_once",
+            "reads_never_resume",
+            "unfinished_listing_is_never_complete",
+            "create_respects_cap",
+            "egress_never_widens",
+            "stop_resume_round_trip",
+            "destroy_keeps_record_until_gone",
+        ],
+        "{report:?}"
+    );
+    p.destroy("tg-machine0-1")
+        .await
+        .expect("machine0 fake destroy");
+    let tools: Vec<String> = fake
+        .state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .map(|(tool, _)| tool.clone())
+        .collect();
+    for tool in ["vm_create", "vm_list", "vm_destroy"] {
+        assert!(
+            tools.iter().any(|seen| seen == tool),
+            "missing {tool}: {tools:?}"
+        );
+    }
+    assert!(!fake.state.lock().unwrap().vms.contains_key("tg-machine0-1"));
+}
+
+#[tokio::test]
+async fn machine0_failed_readiness_keeps_the_created_vm_visible() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = machine0_fake();
+    let provider =
+        match machine0_provider(&fake, tmp.path().join("id_ed25519"), "tg-machine0-failed") {
+            Provider::Machine0(provider) => provider.with_readiness_check(|_, _, _| {
+                Box::pin(async { Err(anyhow::anyhow!("scripted readiness failure")) })
+            }),
+            _ => unreachable!(),
+        };
+    let result = provider.create().await;
+    assert!(result.is_err(), "failed readiness must fail create");
+    assert_eq!(
+        provider.list().await.unwrap(),
+        vec!["tg-machine0-failed".to_string()]
+    );
+    let pending = registry::dir()
+        .join(registry::MACHINE0_PENDING_DIR)
+        .join("tg-machine0-failed.json");
+    assert!(
+        pending.is_file(),
+        "ambiguous create must retain its reservation"
     );
 }
