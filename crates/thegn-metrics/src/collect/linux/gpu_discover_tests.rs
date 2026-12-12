@@ -258,6 +258,44 @@ fn active_card_without_pci_slot_is_excluded_and_not_reinitialized() {
 }
 
 #[test]
+fn reused_frame_updates_runtime_status_from_visible_devices_only() {
+    let (_root, fake, drm, accel) = fixture();
+    let excluded = drm.join("card0/device");
+    put(&excluded.join("uevent"), "DRIVER=amdgpu\n");
+    put(&excluded.join("power/runtime_status"), "active\n");
+    add_card(&drm, "card1", "0000:c1:00.0", "amdgpu");
+    let visible_status = drm.join("card1/device/power/runtime_status");
+    let mut collector = GpuDevicesCollector::with_fs(fake, &drm, &accel);
+    assert_eq!(collector.discover(&Env::default()), Health::Ok);
+
+    let mut frame = MonitorFrame::default();
+    collector.sample(&TickCtx::default(), &mut frame).unwrap();
+    assert_eq!(frame.parts.gpu_devices.devices.len(), 1);
+    assert_eq!(frame.parts.gpu_devices.devices[0].card, 1);
+    assert_eq!(
+        frame.parts.gpu_devices.devices[0].runtime_status,
+        RuntimeStatus::Active
+    );
+
+    fs::write(&visible_status, "suspended\n").unwrap();
+    collector
+        .sample(
+            &TickCtx {
+                tick: 1,
+                now_ms: 500,
+            },
+            &mut frame,
+        )
+        .unwrap();
+    assert_eq!(frame.parts.gpu_devices.devices.len(), 1);
+    assert_eq!(frame.parts.gpu_devices.devices[0].card, 1);
+    assert_eq!(
+        frame.parts.gpu_devices.devices[0].runtime_status,
+        RuntimeStatus::Suspended
+    );
+}
+
+#[test]
 fn deferred_initialization_deduplicates_against_already_known_slots() {
     let (_root, fake, drm, accel) = fixture();
     add_card(&drm, "card0", "0000:c1:00.0", "amdgpu");

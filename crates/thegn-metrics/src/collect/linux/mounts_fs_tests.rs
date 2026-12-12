@@ -11,7 +11,7 @@ use std::{
 
 #[derive(Default)]
 struct FakeIo {
-    mountinfo: String,
+    mountinfo: Vec<u8>,
     changed: bool,
     reads: usize,
     opens: usize,
@@ -30,7 +30,7 @@ impl FilesystemIo for FakeIo {
     fn mountinfo_changed(&mut self) -> io::Result<bool> {
         Ok(std::mem::take(&mut self.changed))
     }
-    fn read_mountinfo(&mut self) -> io::Result<String> {
+    fn read_mountinfo(&mut self) -> io::Result<Vec<u8>> {
         self.reads += 1;
         Ok(self.mountinfo.clone())
     }
@@ -172,7 +172,8 @@ fn added_network_filesystems_are_listed_without_statvfs_calls() {
                     "rw",
                 )
             })
-            .collect(),
+            .collect::<String>()
+            .into_bytes(),
         ..FakeIo::default()
     };
     let mut collector = make_collector(io);
@@ -213,7 +214,8 @@ fn deduplicates_superblocks_filters_pseudo_keeps_network_without_statvfs_and_reu
                 "rw",
             ),
         ]
-        .concat(),
+        .concat()
+        .into_bytes(),
         ..FakeIo::default()
     };
     io.stats.insert(
@@ -275,7 +277,8 @@ fn counts_further_mounts_for_each_kept_superblock_row() {
             mount(3, "8:1", "/bind-b", "ext4", "/dev/a", "rw"),
             mount(4, "8:2", "/other", "ext4", "/dev/b", "rw"),
         ]
-        .concat(),
+        .concat()
+        .into_bytes(),
         ..FakeIo::default()
     };
     let mut collector = make_collector(io);
@@ -295,7 +298,8 @@ fn counts_further_mounts_for_each_kept_superblock_row() {
         mount(4, "8:1", "/bind-c", "ext4", "/dev/a", "rw"),
         mount(5, "8:2", "/other", "ext4", "/dev/b", "rw"),
     ]
-    .concat();
+    .concat()
+    .into_bytes();
     collector.io.changed = true;
     sample_into(&mut collector, &mut frame, 40_100);
     assert_eq!(frame.parts.filesystems.rows[0].extra_mounts, 3);
@@ -304,7 +308,8 @@ fn counts_further_mounts_for_each_kept_superblock_row() {
 #[test]
 fn btrfs_unallocated_uses_device_size_minus_allocation_totals_and_missing_tree_is_absent() {
     let uuid = "aabbcc";
-    let mountinfo = mount(1, "0:34", "/btrfs", "btrfs", "/dev/mapper/crypted", "rw");
+    let mountinfo = mount(1, "0:34", "/btrfs", "btrfs", "/dev/mapper/crypted", "rw")
+        .into_bytes();
     let mut io = FakeIo {
         mountinfo,
         ..FakeIo::default()
@@ -346,7 +351,8 @@ fn btrfs_unallocated_uses_device_size_minus_allocation_totals_and_missing_tree_i
     let missing_devices = missing_uuid.join("devices");
     let missing_device = missing_devices.join("dm-0");
     let mut missing_io = FakeIo {
-        mountinfo: mount(1, "0:34", "/btrfs", "btrfs", "/dev/mapper/crypted", "rw"),
+        mountinfo: mount(1, "0:34", "/btrfs", "btrfs", "/dev/mapper/crypted", "rw")
+            .into_bytes(),
         ..FakeIo::default()
     };
     missing_io.dirs.insert(sys.clone(), vec![missing_uuid]);
@@ -378,7 +384,8 @@ fn truncates_after_sixty_four_unique_superblocks_and_backstop_rereads() {
                 "rw",
             )
         })
-        .collect::<String>();
+        .collect::<String>()
+        .into_bytes();
     let mut collector = make_collector(FakeIo {
         mountinfo,
         ..FakeIo::default()
@@ -392,16 +399,35 @@ fn truncates_after_sixty_four_unique_superblocks_and_backstop_rereads() {
 }
 
 #[test]
-fn non_utf8_mountinfo_bytes_do_not_make_the_collector_absent() {
-    use crate::collect::health::Absent;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("mountinfo");
-    let mut bytes = b"1 1 8:1 / / rw - ext4 /dev/sda1 rw\n".to_vec();
-    bytes.extend_from_slice(b"2 1 8:2 / /mnt/caf\xe9 rw - ext4 /dev/sda2 rw\n");
-    std::fs::write(&path, bytes).unwrap();
-    let mut collector = FilesystemsCollector::at(&path, dir.path().join("btrfs"));
-    let health = collector.discover(&Env::default());
-    assert_ne!(health, Health::Absent(Absent::NoHardware));
+fn non_utf8_mountinfo_path_is_sampled_with_its_original_bytes() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let raw_mount = PathBuf::from("/mnt")
+        .join(std::ffi::OsString::from_vec(b"caf\xe9".to_vec()));
+    let mut mountinfo = b"1 1 8:1 / /sibling rw - ext4 /dev/sda1 rw\n".to_vec();
+    mountinfo.extend_from_slice(b"2 1 8:2 / /mnt/caf\xe9 rw - ext4 /dev/sda2 rw\n");
+    let stats = StatvfsData {
+        blocks: 10,
+        fragment_size: 4096,
+        ..StatvfsData::default()
+    };
+    let mut io = FakeIo {
+        mountinfo,
+        ..FakeIo::default()
+    };
+    io.stats.insert(PathBuf::from("/sibling"), Ok(stats));
+    io.stats.insert(raw_mount.clone(), Ok(stats));
+    let mut collector = make_collector(io);
+    assert_eq!(collector.discover(&Env::default()), Health::Ok);
     let frame = sample(&mut collector, 0);
-    assert_eq!(frame.parts.filesystems.rows.len(), 2);
+    let rows = &frame.parts.filesystems.rows;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].mount_point, "/sibling");
+    assert!(rows[0].total_bytes.is_some());
+    assert_eq!(rows[1].mount_point, "/mnt/caf�");
+    assert_eq!(rows[1].total_bytes, Some(40_960));
+    assert_eq!(
+        collector.io.stat_calls.as_slice(),
+        &[PathBuf::from("/sibling"), raw_mount]
+    );
 }
