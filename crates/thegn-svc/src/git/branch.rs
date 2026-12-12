@@ -47,9 +47,10 @@ pub trait BranchOps: GitBackend {
 
     fn delete_remote_branch(&self, loc: &GitLoc, remote: &str, name: &str) -> Result<()> {
         let (remote, name) = (op::remote_name(remote)?, op::branch_name(name)?);
-        // Fully qualified: a bare name is ambiguous when the remote also has a
-        // same-named tag ("dst refspec matches more than one").
+        // A qualified destination can still match a prefixed alias such as
+        // refs/tags/refs/heads/<name>. Refuse that collision before pushing.
         let refspec = format!("refs/heads/{name}");
+        ensure_no_remote_ref_alias(loc, remote, &refspec)?;
         run_w_network(loc, &[], &["push", remote, "--delete", &refspec]).map(|_| ())
     }
 
@@ -121,9 +122,12 @@ pub trait BranchOps: GitBackend {
 
     fn push_set_upstream(&self, loc: &GitLoc, remote: &str, branch: &str) -> Result<()> {
         let (remote, branch) = (op::remote_name(remote)?, op::branch_name(branch)?);
-        // Fully qualified: a bare name is ambiguous when a same-named tag
-        // exists ("src refspec matches more than one").
-        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+        let source = format!("refs/heads/{branch}");
+        ensure_exact_local_ref(loc, &source)?;
+        // Keep the destination implicit so remote.<name>.push remains in
+        // charge of mapping the branch (including configured tag destinations).
+        // A fully qualified source avoids the ordinary same-name tag collision.
+        let refspec = source;
         run_w_network(loc, &[], &["push", "-u", remote, &refspec]).map(|_| ())
     }
 
@@ -154,6 +158,42 @@ pub trait BranchOps: GitBackend {
     fn nuke_working_tree(&self, loc: &GitLoc) -> Result<()> {
         nuke_working_tree_within(loc, super::MUTATION_LOCK_WAIT)
     }
+}
+
+pub(super) fn ensure_exact_local_ref(loc: &GitLoc, refname: &str) -> Result<()> {
+    let refs = loc.git_text(&["for-each-ref", "--format=%(refname)"])?;
+    ensure_ref_is_unambiguous(&refs, refname, "local")?;
+    if !refs.lines().any(|candidate| candidate == refname) {
+        return Err(anyhow!("expected local ref {refname} does not exist"));
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_no_remote_ref_alias(loc: &GitLoc, remote: &str, refname: &str) -> Result<()> {
+    let refs = loc.git_text(&["ls-remote", "--refs", remote])?;
+    let names = refs
+        .lines()
+        .filter_map(|line| line.split_once('\t').map(|(_, name)| name))
+        .collect::<Vec<_>>();
+    for candidate in names {
+        if candidate != refname && candidate.ends_with(refname) {
+            return Err(anyhow!(
+                "remote ref {candidate} could match intended ref {refname}; refusing mutation"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_ref_is_unambiguous(refs: &str, refname: &str, scope: &str) -> Result<()> {
+    if let Some(candidate) = refs.lines().find(|candidate| {
+        *candidate != refname && candidate.ends_with(refname)
+    }) {
+        return Err(anyhow!(
+            "{scope} ref {candidate} could match intended ref {refname}; refusing mutation"
+        ));
+    }
+    Ok(())
 }
 
 impl<T: GitBackend + ?Sized> BranchOps for T {}
@@ -750,6 +790,128 @@ mod tests {
 
         CliGit.delete_remote_branch(&loc, "origin", "v1").unwrap();
         assert_eq!(refs(), "refs/tags/v1", "only the branch was deleted");
+    }
+
+    #[test]
+    fn stale_remote_branch_delete_refuses_a_prefixed_tag_alias() {
+        use super::super::CommitOps as _;
+        let repo = TestRepo::new("br-delete-prefixed-alias");
+        repo.commit_file("f.txt", "one\n", "c0");
+        let clone = with_remote(&repo);
+        let remote = repo.dir.join("remote.git");
+        let loc = GitLoc::for_worktree(&clone);
+
+        git_in(&clone, &["tag", "refs/heads/v1", "main"]);
+        CliGit.push_tag(&loc, "origin", "refs/heads/v1").unwrap();
+
+        assert!(CliGit.delete_remote_branch(&loc, "origin", "v1").is_err());
+        assert_eq!(
+            out_in(
+                &remote,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    "refs/tags/refs/heads/v1",
+                ]
+            ),
+            "refs/tags/refs/heads/v1",
+            "the stale branch delete must not remove the prefixed tag"
+        );
+    }
+
+    #[test]
+    fn ref_pushes_refuse_prefixed_source_and_destination_aliases() {
+        use super::super::CommitOps as _;
+        let repo = TestRepo::new("br-push-prefixed-alias");
+        repo.commit_file("f.txt", "one\n", "c0");
+        let clone = with_remote(&repo);
+        let remote = repo.dir.join("remote.git");
+        let loc = GitLoc::for_worktree(&clone);
+
+        git_in(&clone, &["branch", "v1", "main"]);
+        git_in(&clone, &["tag", "refs/heads/v1", "main"]);
+        assert!(CliGit.push_set_upstream(&loc, "origin", "v1").is_err());
+        assert!(out_in(
+            &remote,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/v1"]
+        )
+        .is_empty());
+
+        git_in(&clone, &["tag", "release", "main"]);
+        git_in(&remote, &["tag", "refs/tags/release", "main"]);
+        assert!(CliGit.push_tag(&loc, "origin", "release").is_err());
+        assert_eq!(
+            out_in(
+                &remote,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    "refs/tags/refs/tags/release",
+                ]
+            ),
+            "refs/tags/refs/tags/release"
+        );
+    }
+
+    #[test]
+    fn push_set_upstream_respects_configured_branch_destination() {
+        let repo = TestRepo::new("br-push-configured-destination");
+        repo.commit_file("f.txt", "one\n", "c0");
+        let clone = with_remote(&repo);
+        let remote = repo.dir.join("remote.git");
+        let loc = GitLoc::for_worktree(&clone);
+
+        git_in(&clone, &["checkout", "-q", "-b", "topic"]);
+        git_in(
+            &clone,
+            &[
+                "config",
+                "remote.origin.push",
+                "refs/heads/topic:refs/heads/review/topic",
+            ],
+        );
+
+        CliGit.push_set_upstream(&loc, "origin", "topic").unwrap();
+
+        assert_eq!(
+            out_in(&remote, &["rev-parse", "refs/heads/review/topic"]),
+            out_in(&clone, &["rev-parse", "refs/heads/topic"])
+        );
+        assert_eq!(
+            out_in(&clone, &["rev-parse", "--abbrev-ref", "topic@{upstream}"]),
+            "origin/review/topic"
+        );
+    }
+
+    #[test]
+    fn push_set_upstream_respects_configured_tag_destination() {
+        let repo = TestRepo::new("br-push-configured-tag-destination");
+        repo.commit_file("f.txt", "one\n", "c0");
+        let clone = with_remote(&repo);
+        let remote = repo.dir.join("remote.git");
+        let loc = GitLoc::for_worktree(&clone);
+
+        git_in(&clone, &["checkout", "-q", "-b", "topic"]);
+        git_in(
+            &clone,
+            &[
+                "config",
+                "remote.origin.push",
+                "refs/heads/topic:refs/tags/published-topic",
+            ],
+        );
+
+        CliGit.push_set_upstream(&loc, "origin", "topic").unwrap();
+
+        assert_eq!(
+            out_in(&remote, &["rev-parse", "refs/tags/published-topic"]),
+            out_in(&clone, &["rev-parse", "refs/heads/topic"])
+        );
+        assert!(out_in(
+            &remote,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/topic"]
+        )
+        .is_empty());
     }
 
     #[test]

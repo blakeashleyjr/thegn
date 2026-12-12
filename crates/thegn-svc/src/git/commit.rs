@@ -111,9 +111,12 @@ pub trait CommitOps: GitBackend {
 
     fn push_tag(&self, loc: &GitLoc, remote: &str, name: &str) -> Result<()> {
         let (remote, name) = (op::remote_name(remote)?, op::tag_name(name)?);
-        // Fully qualified: a bare name is ambiguous when a same-named branch
-        // exists ("src refspec matches more than one").
-        let refspec = format!("refs/tags/{name}:refs/tags/{name}");
+        let refname = format!("refs/tags/{name}");
+        super::branch::ensure_exact_local_ref(loc, &refname)?;
+        super::branch::ensure_no_remote_ref_alias(loc, remote, &refname)?;
+        // Both sides stay fully qualified after checking that Git cannot
+        // expand either name to a different ref.
+        let refspec = format!("{refname}:{refname}");
         run_w_network(loc, &[], &["push", remote, &refspec]).map(|_| ())
     }
 

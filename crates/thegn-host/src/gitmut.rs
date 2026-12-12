@@ -777,7 +777,13 @@ fn execute_at_with_db(
                         || msg.contains("no configured push destination")
                         || msg.contains("set-upstream")
                     {
-                        let branch = loc.git_text(&["rev-parse", "--abbrev-ref", "HEAD"]);
+                        let branch = loc
+                            .git_text(&["symbolic-ref", "--quiet", "HEAD"])
+                            .map(|head| {
+                                head.strip_prefix("refs/heads/")
+                                    .unwrap_or_default()
+                                    .to_owned()
+                            });
                         let remote = branch
                             .as_deref()
                             .map(|branch| branch_remote(loc, branch))
@@ -1046,6 +1052,46 @@ mod tests {
             ),
             GitOpResult::Err(message) if message == "fatal: no upstream"
         ));
+    }
+
+    #[test]
+    fn no_upstream_confirmation_uses_full_branch_name_with_colliding_tag() {
+        let dir = tmp_repo("push-confirm-ref-collision");
+        let remote = dir.join("remote.git");
+        git_out(&dir, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        git_out(&dir, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        git_out(&dir, &["push", "-q", "origin", "main"]);
+        git_out(&dir, &["checkout", "-q", "-b", "v1"]);
+        git_out(&dir, &["tag", "v1"]);
+        let loc = GitLoc::Local(dir.clone());
+
+        let branch = match execute(
+            GitOp::Push {
+                force: ForceMode::None,
+            },
+            &loc,
+            false,
+        ) {
+            GitOpResult::NoUpstream { remote, branch } => {
+                assert_eq!(remote, "origin");
+                branch
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(branch, "v1");
+
+        assert!(matches!(
+            execute(
+                GitOp::PushSetUpstream {
+                    remote: "origin".into(),
+                    branch,
+                },
+                &loc,
+                false,
+            ),
+            GitOpResult::Ok(_)
+        ));
+        assert_eq!(git_out(&dir, &["rev-parse", "--abbrev-ref", "v1@{upstream}"]), "origin/v1");
     }
 
     #[test]

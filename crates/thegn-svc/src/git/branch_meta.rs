@@ -555,23 +555,31 @@ mod tests {
     /// re-attached branch, nor the reverse.
     #[test]
     fn memo_separates_detached_and_attached_head_at_the_same_commit() {
-        let repo = super::super::testutil::TestRepo::new("branch-meta-detached-memo");
-        repo.commit_file("main-1", "1", "main 1");
-        super::super::testutil::git_in(&repo.dir, &["checkout", "-q", "-b", "feature"]);
-        repo.commit_file("feature-1", "1", "feature 1");
-        let loc = repo.loc();
+        let fixture = |tag| {
+            let repo = super::super::testutil::TestRepo::new(tag);
+            repo.commit_file("main-1", "1", "main 1");
+            super::super::testutil::git_in(&repo.dir, &["checkout", "-q", "-b", "feature"]);
+            repo.commit_file("feature-1", "1", "feature 1");
+            repo
+        };
 
-        super::super::testutil::git_in(&repo.dir, &["checkout", "-q", "--detach"]);
-        assert_eq!(gix(&loc, Some("main")).unwrap().ahead_base, None);
-        assert_eq!(cli(&loc, Some("main"), true).unwrap().ahead_base, None);
+        let gix_repo = fixture("branch-meta-gix-detached-memo");
+        let gix_loc = gix_repo.loc();
+        super::super::testutil::git_in(&gix_repo.dir, &["checkout", "-q", "--detach"]);
+        assert_eq!(gix(&gix_loc, Some("main")).unwrap().ahead_base, None);
+        super::super::testutil::git_in(&gix_repo.dir, &["checkout", "-q", "feature"]);
+        assert_eq!(gix(&gix_loc, Some("main")).unwrap().ahead_base, Some(1));
+        super::super::testutil::git_in(&gix_repo.dir, &["checkout", "-q", "--detach"]);
+        assert_eq!(gix(&gix_loc, Some("main")).unwrap().ahead_base, None);
 
-        super::super::testutil::git_in(&repo.dir, &["checkout", "-q", "feature"]);
-        assert_eq!(gix(&loc, Some("main")).unwrap().ahead_base, Some(1));
-        assert_eq!(cli(&loc, Some("main"), false).unwrap().ahead_base, Some(1));
-
-        super::super::testutil::git_in(&repo.dir, &["checkout", "-q", "--detach"]);
-        assert_eq!(gix(&loc, Some("main")).unwrap().ahead_base, None);
-        assert_eq!(cli(&loc, Some("main"), true).unwrap().ahead_base, None);
+        let cli_repo = fixture("branch-meta-cli-detached-memo");
+        let cli_loc = cli_repo.loc();
+        super::super::testutil::git_in(&cli_repo.dir, &["checkout", "-q", "--detach"]);
+        assert_eq!(cli(&cli_loc, Some("main"), true).unwrap().ahead_base, None);
+        super::super::testutil::git_in(&cli_repo.dir, &["checkout", "-q", "feature"]);
+        assert_eq!(cli(&cli_loc, Some("main"), false).unwrap().ahead_base, Some(1));
+        super::super::testutil::git_in(&cli_repo.dir, &["checkout", "-q", "--detach"]);
+        assert_eq!(cli(&cli_loc, Some("main"), true).unwrap().ahead_base, None);
     }
 
     #[test]
