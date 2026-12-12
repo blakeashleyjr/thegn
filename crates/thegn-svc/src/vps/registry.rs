@@ -470,6 +470,13 @@ pub fn remove_locked_at(
 
 /// Capacity is per provider account. Unknown-account records (legacy or unreadable)
 /// count against every account, and an unstamped reservation counts everything.
+/// Whether a readable `record` counts toward a cap under `scope` and `account`
+/// (the `occupied_at` rule; an unreadable record always counts).
+fn counts_toward_cap(record: &VpsRecord, scope: ReserveScope, account: &str) -> bool {
+    !(matches!(scope, ReserveScope::Provider(provider) if record.provider != provider)
+        || (!account.is_empty() && !record.account.is_empty() && record.account != account))
+}
+
 fn occupied_at(
     root: &thegn_core::fsperm::PrivateDir,
     scope: ReserveScope,
@@ -489,12 +496,7 @@ fn occupied_at(
             .and_then(|stem| stem.to_str());
         let other_record = if matches!(scope, ReserveScope::Provider(_)) || !account.is_empty() {
             stem.and_then(|name| read_in(root, name))
-                .is_some_and(|record| {
-                    matches!(scope, ReserveScope::Provider(provider) if record.provider != provider)
-                        || (!account.is_empty()
-                            && !record.account.is_empty()
-                            && record.account != account)
-                })
+                .is_some_and(|record| !counts_toward_cap(&record, scope, account))
         } else {
             false
         };
@@ -535,6 +537,9 @@ pub fn reserve_checked_at(
             ))
         })?;
     let _lock = lock_ledger(&root).map_err(ReserveError::Store)?;
+    // A record already under this name is replaced, not added: it must not
+    // count against the cap the replacement is checked under.
+    let mut replaced = false;
     {
         let field = if rec.owner.is_empty() {
             "account"
@@ -562,9 +567,12 @@ pub fn reserve_checked_at(
                 });
             }
             check(&existing).map_err(ReserveError::Store)?;
+            replaced = counts_toward_cap(&existing, scope, &rec.account);
         }
     }
-    let occupied = occupied_at(&root, scope, &rec.account).map_err(ReserveError::Store)?;
+    let occupied = occupied_at(&root, scope, &rec.account)
+        .map_err(ReserveError::Store)?
+        .saturating_sub(usize::from(replaced));
     if occupied >= cap {
         return Err(ReserveError::AtCap { occupied, cap });
     }

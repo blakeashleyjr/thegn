@@ -454,6 +454,25 @@ mod tests {
     }
 
     #[test]
+    fn reserve_retry_of_a_recorded_name_does_not_count_itself_against_the_cap() {
+        let (_state, dir) = ledger();
+        // An earlier attempt left its intent (an ambiguous create kept it).
+        reserve_at(dir.path(), &scope(), "sx-a", 1)
+            .unwrap()
+            .preserve();
+        // The retry replaces that record; it is not a second sprite.
+        reserve_at(dir.path(), &scope(), "sx-a", 1)
+            .expect("re-reserving the same name at cap 1 replaces its own record")
+            .preserve();
+        assert_eq!(owned_at(dir.path(), &scope()).unwrap().recorded.len(), 1);
+        // A different name is still over the cap.
+        let error = reserve_at(dir.path(), &scope(), "sx-b", 1)
+            .err()
+            .expect("a second sprite is over the cap");
+        assert!(format!("{error:#}").contains("max_instances"), "{error:#}");
+    }
+
+    #[test]
     fn reserve_cap_ignores_other_providers_records() {
         let (_state, dir) = ledger();
         let mut vercel = record(&scope(), "vx-a", "ready", 1);

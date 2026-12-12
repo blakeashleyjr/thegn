@@ -95,7 +95,8 @@ pub fn remove_at(directory: &Path, worktree: &str) -> Result<bool> {
         .context("remove provider sync journal entry")
 }
 
-/// Load every journal entry, refusing an unexpectedly large store.
+/// Load every journal entry, refusing an unexpectedly large store. Like
+/// [`load_at`], an entry stored under another worktree's name is an error.
 pub fn list_at(directory: &Path) -> Result<Vec<SyncJournalEntry>> {
     let Some(root) = open_root(directory, false)? else {
         return Ok(Vec::new());
@@ -123,7 +124,14 @@ pub fn list_at(directory: &Path) -> Result<Vec<SyncJournalEntry>> {
             let mut file = root
                 .open_regular_nofollow(&name)
                 .with_context(|| format!("open provider sync journal entry {name}"))?;
-            read_entry(&mut file, &name)
+            let entry = read_entry(&mut file, &name)?;
+            // The same rule as `load_at`: an entry stored under another
+            // worktree's name cannot be loaded, updated or removed by its own.
+            anyhow::ensure!(
+                file_name(&entry.worktree) == name,
+                "provider sync journal entry {name} names another worktree"
+            );
+            Ok(entry)
         })
         .collect()
 }
@@ -339,6 +347,22 @@ mod tests {
         );
 
         assert!(load_at(temp.path(), requested).is_err());
+    }
+
+    #[test]
+    fn sync_journal_list_refuses_an_entry_under_another_worktrees_name() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let temp = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
+        // The file for /worktrees/b holds /worktrees/a's entry: load_at,
+        // set_state_at and remove_at for /worktrees/a never reach it.
+        write_raw(
+            temp.path(),
+            "/worktrees/b",
+            &serde_json::to_vec(&entry("/worktrees/a")).unwrap(),
+        );
+
+        assert!(list_at(temp.path()).is_err());
     }
 
     #[test]
