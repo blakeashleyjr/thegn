@@ -68,6 +68,10 @@ impl TodoistBackend {
         let mut items = Vec::new();
         let mut truncated = false;
         let mut cursor: Option<String> = None;
+        // The last page fetched named a next page that was not fetched (the
+        // page cap stopped the loop). `cursor` alone cannot say this: it
+        // keeps the previous page's cursor after the final page.
+        let mut more_pending = false;
         for _ in 0..MAX_PAGES {
             let limit = PAGE_LIMIT.min(max_items.max(1) + 1);
             let mut query = vec![("query", self.filter.clone()), ("limit", limit.to_string())];
@@ -113,13 +117,19 @@ impl TodoistBackend {
                 break;
             }
             match page.next_cursor.filter(|c| !c.is_empty()) {
-                Some(c) => cursor = Some(c),
-                None => break,
+                Some(c) => {
+                    cursor = Some(c);
+                    more_pending = true;
+                }
+                None => {
+                    more_pending = false;
+                    break;
+                }
             }
         }
-        if !truncated && cursor.is_some() && items.len() >= max_items {
-            truncated = true;
-        }
+        // Pages left unfetched at the cap mean the snapshot is incomplete,
+        // however many items it holds.
+        truncated |= more_pending;
         Ok(InboxPage {
             items,
             removed: Vec::new(),

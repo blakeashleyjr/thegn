@@ -131,6 +131,31 @@ async fn max_items_truncates() {
 }
 
 #[tokio::test]
+async fn exactly_max_items_across_pages_is_not_truncated() {
+    // The first page fills max_items and names a next page; that page is
+    // empty and final, so nothing was left out.
+    let p1 = r#"{"results":[{"id":"1","content":"a"}],"next_cursor":"c2"}"#;
+    let p2 = r#"{"results":[],"next_cursor":null}"#;
+    let (base, _) = fake(vec![http("200 OK", "", p1), http("200 OK", "", p2)]).await;
+    let page = backend(&base).fetch("", 1).await.unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert!(!page.truncated, "the final page had no next cursor");
+}
+
+#[tokio::test]
+async fn page_cap_with_a_pending_cursor_is_truncated() {
+    // A provider that keeps naming a next page stops at MAX_PAGES; the
+    // snapshot is then incomplete even though max_items was never reached.
+    let p = r#"{"results":[{"id":"1","content":"a"}],"next_cursor":"again"}"#;
+    let responses = (0..MAX_PAGES).map(|_| http("200 OK", "", p)).collect();
+    let (base, seen) = fake(responses).await;
+    let page = backend(&base).fetch("", 500).await.unwrap();
+    assert_eq!(seen.lock().unwrap().len(), MAX_PAGES);
+    assert_eq!(page.items.len(), MAX_PAGES);
+    assert!(page.truncated, "pages were left unfetched");
+}
+
+#[tokio::test]
 async fn unresolved_token_is_auth_without_network() {
     let b = TodoistBackend::new(&InboxAccount {
         name: "t".into(),

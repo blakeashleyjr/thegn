@@ -75,15 +75,20 @@ filter = "today | overdue"       # default
 
 ### Any command
 
-`kind = "command"` runs an argv (no shell) and reads items as JSON from its
-stdout. `exec` is accepted as an alias. This is how to read mail through
-himalaya or issues through a Jira JQL script:
+`kind = "command"` runs an argv (no shell) and reads items as newline-delimited
+JSON from its stdout. `exec` is accepted as an alias. This is how to read mail
+through himalaya or issues through a Jira JQL script:
 
 ```toml
 [[inbox.accounts]]
 name = "himalaya"
 kind = "command"
-command = ["himalaya", "envelope", "list", "--output", "json"]
+command = ["sh", "-c", """
+himalaya envelope list --output json --page-size "$THEGN_INBOX_MAX_ITEMS" not flag seen \
+  | jq -c '{method:"items", params:{mode:"snapshot", items:[.[] | {
+      id: ("msg-" + (.id|tostring)), title: .subject,
+      from: (.from.name // .from.addr // ""), labels: .flags}]}}'
+"""]
 
 [[inbox.accounts]]
 name = "jira"
@@ -93,9 +98,17 @@ cwd = "/home/me"
 env = { JIRA_TOKEN = "keyring:inbox-jira" }
 ```
 
-A command's output is a JSON array of objects with `id` and `title`, and
-optionally `url`, `from`, `labels`, `due`, `updated_at` and `priority`. An item
-with a missing or invalid `id` is dropped.
+The command prints newline-delimited JSON, one message per line. Items come in
+`{"method":"items","params":{"items":[...]}}` lines; each item is an object
+with `id` and optionally `title`, `url`, `from`, `labels`, `due`, `updated_at`
+and `priority`. Several `items` lines are joined. A `{"method":"log",
+"params":{"level":"...","message":"..."}}` line goes to the daemon log only.
+A run that prints no `items` line, an unknown method, or more than
+`THEGN_INBOX_MAX_ITEMS` items fails as a whole and changes nothing, so a plain
+JSON array (such as raw `himalaya --output json`) must be wrapped as above.
+The command receives `THEGN_INBOX_ACCOUNT`, `THEGN_INBOX_CURSOR` and
+`THEGN_INBOX_MAX_ITEMS` in its environment. An item with a missing or invalid
+`id` is dropped.
 
 ### Reserved kinds
 
@@ -104,10 +117,12 @@ implemented, and an account using one is refused by `thegn config validate`.
 
 ## Secrets: credentials stay in the daemon
 
-`token`, `password` and every `env` value are secret references
-(`keyring:`, `env:` or `file:`). A literal `token` or `password` is refused by
-`thegn config validate`. Set a keyring secret with `thegn secret set <name>`
-(pipe the value in) and refer to it as `keyring:<name>`; see [[privacy]].
+`token` and `password` are secret references (`keyring:`, `env:` or `file:`);
+a literal `token` or `password` is refused by `thegn config validate`. A
+command's `env` values may be secret references or plain strings; a reference
+that does not resolve fails the fetch before the command starts. Set a keyring
+secret with `thegn secret set <name>` (pipe the value in) and refer to it as
+`keyring:<name>`; see [[privacy]].
 
 References are resolved in the daemon at fetch time, and only then. The Lead
 never receives them: it sees only the sanitized notification rows and the

@@ -459,9 +459,16 @@ pub struct CommandBackend {
 
 impl CommandBackend {
     pub fn new(acct: &InboxAccount) -> Self {
+        // The program gets the same `~` expansion `availability` checks, so a
+        // probe that reports Ready runs the same file. Arguments stay verbatim
+        // (no shell).
+        let mut argv = acct.command.clone();
+        if let Some(program) = argv.first_mut() {
+            *program = thegn_core::util::expand_tilde(program);
+        }
         CommandBackend {
             account: acct.name.clone(),
-            argv: acct.command.clone(),
+            argv,
             cwd: thegn_core::util::expand_tilde(&acct.cwd),
             env: acct.env.clone(),
             timeout: Duration::from_secs(acct.timeout_secs.clamp(1, MAX_TIMEOUT_SECS)),

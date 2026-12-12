@@ -153,6 +153,24 @@ fn unknown_verbs_conflicting_cursors_and_modes_fail_the_run() {
 }
 
 #[test]
+fn the_help_page_contract_a_bare_json_array_is_refused_and_items_lines_are_read() {
+    // docs/help/inbox.md: a plain JSON array (raw `himalaya --output json`)
+    // is not the protocol and fails the run; the wrapped form it shows works.
+    let mut s = sink(false, 10);
+    assert!(s.line(r#"[{"id":"msg-1","subject":"Hello"}]"#));
+    let why = parse_err(finish(stream(s), false));
+    assert!(why.contains("no items message"), "{why}");
+
+    let mut s = sink(false, 10);
+    assert!(s.line(
+        r#"{"method":"items","params":{"mode":"snapshot","items":[{"id":"msg-1","title":"Hello","from":"Ann","labels":["Flagged"]}]}}"#
+    ));
+    let page = finish(stream(s), false).unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].title, "Hello");
+}
+
+#[test]
 fn a_snapshot_with_removed_ids_and_a_run_with_no_items_message_fail() {
     let mut s = sink(false, 10);
     assert!(s.line(r#"{"method":"items","params":{"removed":["x"]}}"#));
@@ -500,6 +518,23 @@ fn caps_kind_and_timeout_clamp() {
     assert_eq!(backend.kind(), "command");
     assert!(backend.caps().cursor);
     assert!(!backend.caps().mark_read);
+}
+
+#[test]
+fn a_tilde_program_runs_the_file_the_probe_checked() {
+    // `availability` expands `~/` before checking the program exists; the
+    // run must spawn that same expanded path, not a literal `~` file.
+    let backend = CommandBackend::new(&account(
+        vec!["~/bin/thegn-inbox.sh".into(), "~/kept-verbatim".into()],
+        &[],
+    ));
+    let expanded = thegn_core::util::expand_tilde("~/bin/thegn-inbox.sh");
+    assert_ne!(expanded, "~/bin/thegn-inbox.sh");
+    assert_eq!(backend.argv[0], expanded);
+    assert_eq!(
+        backend.argv[1], "~/kept-verbatim",
+        "arguments are not expanded"
+    );
 }
 
 #[test]
