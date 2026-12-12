@@ -4482,3 +4482,194 @@ async fn the_default_confined_open_fails_closed() {
             .contains(thegn_core::lead_confine::REFUSAL_PREFIX)
     );
 }
+
+/// Lists one live and one exited session; records every spec `open` gets.
+#[derive(Default)]
+struct SplitApi {
+    opened: Mutex<Vec<OpenSpec>>,
+}
+
+impl ControlApi for SplitApi {
+    fn list_sessions(&self) -> BoxFuture<'_, ControlResult<Vec<SessionInfo>>> {
+        Box::pin(async {
+            Ok(vec![
+                SessionInfo {
+                    id: "live".into(),
+                    worktree: Some("/w".into()),
+                    cwd: Some("/w/sub".into()),
+                    rows: 40,
+                    cols: 120,
+                    ..Default::default()
+                },
+                SessionInfo {
+                    id: "dead".into(),
+                    worktree: Some("/w".into()),
+                    rows: 40,
+                    cols: 120,
+                    exited_at_ms: Some(1),
+                    ..Default::default()
+                },
+            ])
+        })
+    }
+    fn open(&self, spec: OpenSpec) -> BoxFuture<'_, ControlResult<SessionInfo>> {
+        self.opened.lock().unwrap().push(spec);
+        Box::pin(async {
+            Ok(SessionInfo {
+                id: "child".into(),
+                ..Default::default()
+            })
+        })
+    }
+    fn attach<'a>(
+        &'a self,
+        _client_id: &'a str,
+        _session: &'a str,
+        _kind: AttachKind,
+        _rows: u16,
+        _cols: u16,
+        _history: bool,
+    ) -> BoxFuture<'a, ControlResult<AttachReply>> {
+        panic!("unexpected attach")
+    }
+    fn detach<'a>(
+        &'a self,
+        _client_id: &'a str,
+        _session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected detach")
+    }
+    fn send_input<'a>(
+        &'a self,
+        _session: &'a str,
+        _bytes: Vec<u8>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected send_input")
+    }
+    fn resize<'a>(
+        &'a self,
+        _session: &'a str,
+        _rows: u16,
+        _cols: u16,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected resize")
+    }
+    fn snapshot<'a>(&'a self, _session: &'a str) -> BoxFuture<'a, ControlResult<EventFrame>> {
+        panic!("unexpected snapshot")
+    }
+    fn kill<'a>(&'a self, _session: &'a str) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected kill")
+    }
+    fn open_worktree<'a>(
+        &'a self,
+        _repo: &'a str,
+        _branch: Option<&'a str>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected open_worktree")
+    }
+    fn merge_add<'a>(&'a self, _worktree: &'a str) -> BoxFuture<'a, ControlResult<String>> {
+        panic!("unexpected merge_add")
+    }
+    fn merge_clear<'a>(&'a self, _worktree: &'a str) -> BoxFuture<'a, ControlResult<usize>> {
+        panic!("unexpected merge_clear")
+    }
+    fn merge_list<'a>(
+        &'a self,
+        _worktree: &'a str,
+    ) -> BoxFuture<'a, ControlResult<Vec<thegn_core::db::MergeQueueRow>>> {
+        panic!("unexpected merge_list")
+    }
+    fn git_status<'a>(
+        &'a self,
+        _worktree: &'a str,
+    ) -> BoxFuture<'a, ControlResult<Vec<GitFileStatus>>> {
+        panic!("unexpected git_status")
+    }
+    fn git_stage<'a>(
+        &'a self,
+        _worktree: &'a str,
+        _paths: &'a [String],
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected git_stage")
+    }
+    fn git_commit<'a>(
+        &'a self,
+        _worktree: &'a str,
+        _message: &'a str,
+    ) -> BoxFuture<'a, ControlResult<String>> {
+        panic!("unexpected git_commit")
+    }
+    fn pr_status(&self) -> BoxFuture<'_, ControlResult<Vec<super::PrStatusRow>>> {
+        panic!("unexpected pr_status")
+    }
+    fn notify_push(&self, _note: super::PushedNote) -> BoxFuture<'_, ControlResult<i64>> {
+        panic!("unexpected notify_push")
+    }
+    fn lease_status(&self) -> BoxFuture<'_, ControlResult<Vec<LeaseRow>>> {
+        panic!("unexpected lease_status")
+    }
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Arc<EventFrame>> {
+        panic!("unexpected subscribe")
+    }
+    fn shutdown(&self) -> BoxFuture<'_, ()> {
+        panic!("unexpected shutdown")
+    }
+}
+
+/// The default `ControlApi::split` (the path the gRPC adapter takes with no
+/// target lookup of its own) refuses a missing or exited target without
+/// opening anything, and the sibling inherits the live target's worktree,
+/// cwd and geometry instead of opening a worktree-less 1x1 pane.
+#[tokio::test]
+async fn default_split_requires_a_live_target_and_inherits_its_context() {
+    let api = SplitApi::default();
+    let bare = OpenSpec {
+        argv: vec!["sh".into()],
+        ..Default::default()
+    };
+    for target in ["ghost", "dead"] {
+        match api
+            .split(target, super::SplitDir::Right, bare.clone())
+            .await
+        {
+            Err(super::ControlError::NotFound(what)) => assert!(what.contains(target), "{what}"),
+            other => panic!("split of {target} gave {:?}", other.map(|info| info.id)),
+        }
+    }
+    assert!(api.opened.lock().unwrap().is_empty());
+
+    let child = api
+        .split("live", super::SplitDir::Down, bare.clone())
+        .await
+        .unwrap();
+    assert_eq!(child.id, "child");
+    let explicit = OpenSpec {
+        cwd: Some("/elsewhere".into()),
+        rows: 10,
+        cols: 20,
+        ..bare.clone()
+    };
+    api.split("live", super::SplitDir::Right, explicit)
+        .await
+        .unwrap();
+    let opened = api.opened.lock().unwrap().clone();
+    assert_eq!(
+        opened,
+        vec![
+            OpenSpec {
+                cwd: Some("/w/sub".into()),
+                worktree: Some("/w".into()),
+                rows: 40,
+                cols: 120,
+                ..bare.clone()
+            },
+            OpenSpec {
+                cwd: Some("/elsewhere".into()),
+                worktree: Some("/w".into()),
+                rows: 10,
+                cols: 20,
+                ..bare
+            },
+        ]
+    );
+}
