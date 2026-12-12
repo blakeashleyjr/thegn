@@ -15,10 +15,12 @@ use std::time::Duration;
 use thegn_core::event_bus::{DesktopNotification, NotificationUrgency};
 
 const ACTIVE_POLL: Duration = Duration::from_millis(25);
-/// Longest a notifier helper may hold the single active slot. A healthy
+/// Delay before attempting to terminate a notifier helper. A healthy
 /// `notify-send`/`osascript`/PowerShell toast returns in well under a second;
 /// one that hangs (unresponsive notification daemon, stuck DBus activation)
 /// would otherwise block every later desktop notification for the session.
+/// Termination still waits for the owned child, so a failed termination
+/// request can keep this dispatcher blocked while the helper remains live.
 const HELPER_TIMEOUT: Duration = Duration::from_secs(15);
 static DISPATCHER_LIVE: AtomicBool = AtomicBool::new(false);
 
@@ -173,7 +175,10 @@ where
         if let Some((mut child, started)) = active.take() {
             match child.poll_exit() {
                 Ok(false) if started.elapsed() >= helper_timeout => {
-                    tracing::debug!(target: "thegn::desktop_notify", "desktop helper timed out; terminating it");
+                    tracing::debug!(
+                        target: "thegn::desktop_notify",
+                        "desktop helper deadline elapsed; attempting termination"
+                    );
                     if let Err(error) = child.terminate_and_wait() {
                         drop(rx);
                         quarantine(child, error);
@@ -629,8 +634,8 @@ mod tests {
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
     }
 
-    /// A hung helper is terminated after the helper deadline so it cannot
-    /// block every later desktop notification for the rest of the session.
+    /// A hung helper is terminated after the helper deadline when the
+    /// termination request succeeds, allowing the next notification through.
     #[cfg(unix)]
     #[test]
     fn hung_helper_is_terminated_after_deadline_and_next_delivery_launches() {
@@ -645,10 +650,11 @@ mod tests {
                 Arc::new(AtomicBool::new(false)),
                 Duration::from_millis(100),
                 move |_| {
-                    let _ = launched_tx.send(());
                     let mut command = Command::new("/bin/sh");
                     command.args(["-c", "sleep 30"]);
-                    Some(crate::platform::DesktopChild::spawn(&mut command).unwrap())
+                    let child = crate::platform::DesktopChild::spawn(&mut command).unwrap();
+                    let _ = launched_tx.send(());
+                    Some(child)
                 },
             );
             let _ = done_tx.send(result);

@@ -9,6 +9,21 @@ forward deterministically.
 
 ## Requirements
 
+### Requirement: Panicking writer jobs are reported and draining continues
+
+The background DB writer SHALL contain panics from individual jobs, report a
+failed best-effort job through the dropped-write count and a failed critical
+job through the required-write loss count and notice, then reopen the
+connection before continuing to drain later jobs. A shutdown flush SHALL
+report these losses even when the failed job has already left the queue.
+
+#### Scenario: Critical write panics before committing
+
+- **WHEN** a critical DB writer job panics before its write commits and later
+  jobs remain queued
+- **THEN** shutdown reports one required write lost and the writer continues
+  draining the queued jobs and accepting later writes
+
 ### Requirement: Single versioned SQLite store
 
 Persistent state SHALL live in a single SQLite database at `$XDG_STATE_HOME/thegn/thegn.db` in WAL mode with the schema version tracked via SQLite `user_version`, and any schema change MUST bump `user_version` and provide a forward migration.

@@ -6,6 +6,22 @@ The aggregated notification and event bus: user-defined routing rules, DND / qui
 
 ## Requirements
 
+### Requirement: Desktop delivery attempts to terminate overdue helpers
+
+Desktop notifications SHALL run on the dedicated dispatcher thread. When an
+active helper has remained live through the helper deadline, the dispatcher
+SHALL attempt to terminate and reap that owned helper before resuming delivery
+from its queue. The deadline starts the termination attempt;
+it does not guarantee bounded completion if the platform termination request
+fails while the child remains live.
+
+#### Scenario: Helper exits after the delivery deadline
+
+- **WHEN** a desktop helper remains live after the helper deadline and
+  termination succeeds
+- **THEN** the dispatcher reaps it and resumes delivery of the next queued
+  notification
+
 ### Requirement: Notification age classification
 
 The notification model SHALL expose `is_stale(now)` using Unix seconds. Info

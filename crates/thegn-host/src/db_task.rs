@@ -399,9 +399,15 @@ fn drain_retained(
             // writer thread, silently lose every retained (even critical)
             // write, and turn every later persist into a reported drop for
             // the rest of the session. The panic hook already logs it.
-            let job = job.job;
+            let QueuedJob { job, critical } = job;
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(d))).is_err() {
                 tracing::error!(target: "thegn::db", "db-writer job panicked; continuing");
+                if critical {
+                    state.critical_lost.fetch_add(1, Ordering::Relaxed);
+                    notify_drop_target("A required database write was lost");
+                } else {
+                    note_drop(state);
+                }
                 panicked = true;
                 break;
             }
@@ -818,12 +824,22 @@ mod tests {
             let _ = release_rx.recv();
         }));
         started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(enqueue(&writer, |_db| panic!("injected db job panic")));
+        assert!(persist_critical_for(&writer, |_db| {
+            panic!("injected critical db job panic before write")
+        }));
         assert!(persist_critical_for(&writer, |db| {
             db.set_ui_state("t", "after-panic", "queued").unwrap();
         }));
         drop(release_tx);
         barrier(&writer);
+        let shutdown = shutdown_flush_for(&writer, Duration::from_secs(5));
+        assert!(shutdown.drained);
+        assert_eq!(shutdown.pending, 0);
+        assert_eq!(shutdown.dropped, 0);
+        assert_eq!(shutdown.critical_lost, 1);
+        assert!(shutdown_notice(&shutdown)
+            .unwrap()
+            .contains("1 required write(s) lost"));
         // A later write still reaches a live writer.
         assert!(enqueue(&writer, |db| {
             db.set_ui_state("t", "later", "yes").unwrap();
@@ -842,6 +858,7 @@ mod tests {
         assert_eq!(writer.state.depth.load(Ordering::Acquire), 0);
         assert_eq!(writer.state.in_flight.load(Ordering::Acquire), 0);
         assert_eq!(writer.state.dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(writer.state.critical_lost.load(Ordering::Relaxed), 1);
     }
 
     #[test]
