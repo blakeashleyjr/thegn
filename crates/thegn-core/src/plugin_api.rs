@@ -2094,9 +2094,13 @@ impl SurfaceCache {
     pub fn degrade(&mut self, surface: &SurfaceId, _reason: DegradeReason) -> CachedView {
         let view = if let Some((v, _)) = self.surfaces.get(surface) {
             let mut degraded_view = v.clone();
-            degraded_view
-                .spans
-                .push(Span::styled(" ⚠", StyleRole::Warning));
+            let marker = Span::styled(" ⚠", StyleRole::Warning);
+            // A multi-row view renders `rows`, not `spans`: mark its last row so
+            // the degradation is visible in the effective content.
+            match degraded_view.rows.last_mut() {
+                Some(row) => row.push(marker),
+                None => degraded_view.spans.push(marker),
+            }
             degraded_view
         } else {
             View::line([Span::styled("⚠", StyleRole::Warning)])
@@ -4214,6 +4218,29 @@ timeout_secs = 5
         let degraded = cache.degrade(&surface, DegradeReason::RenderBudgetExceeded);
         assert!(degraded.degraded);
         assert_eq!(degraded.text_content(), "working ⚠");
+        assert_eq!(cache.view(&surface), Some(&original));
+    }
+
+    #[test]
+    fn degrading_a_multi_row_view_marks_its_effective_rows() {
+        // `rows` is the effective content of a multi-row view; a marker added
+        // only to `spans` would be invisible to the renderer.
+        let mut cache = SurfaceCache::default();
+        let surface = SurfaceId::new("panel");
+        let original = View::multi([
+            vec![Span::styled("one", StyleRole::Default)],
+            vec![Span::styled("two", StyleRole::Default)],
+        ]);
+        cache.update(surface.clone(), original.clone());
+        let degraded = cache.degrade(&surface, DegradeReason::Crash);
+        assert!(degraded.degraded);
+        assert_eq!(degraded.text_content(), "one\ntwo ⚠");
+        let rows = degraded.view.effective_rows();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[1].last().map(|span| span.role),
+            Some(StyleRole::Warning)
+        );
         assert_eq!(cache.view(&surface), Some(&original));
     }
 
