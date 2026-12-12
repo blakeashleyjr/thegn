@@ -131,6 +131,48 @@ second capacity permit.
 - **WHEN** an operation future is dropped while waiting for capacity or streaming a response
 - **THEN** its resources are released so another operation can proceed
 
+### Requirement: Jira mutations and ADF text preserve verified outcomes
+
+The Jira issue adapter SHALL verify title and status mutations against the
+final fetched issue. When no transition matches, it SHALL skip the transition
+POST; a valid refresh showing another status category SHALL report status as
+unapplied, while an already-matching category SHALL count as successful. A
+failed refresh SHALL preserve its typed error, and a successful title PUT
+followed by an inconclusive refresh SHALL report title as applied and status
+as unverified. A valid refresh SHALL report each requested field independently,
+including an unapplied status and an unverified title when both disagree.
+
+ADF plain-text extraction SHALL concatenate inline text runs without adding
+spaces, render hard breaks as newlines, and preserve this behavior when inline
+media nodes appear in a paragraph. Jira issue creation SHALL omit priority when
+the requested priority is unset so the project default applies, and SHALL omit
+an empty description rather than sending an invalid empty ADF text node.
+
+#### Scenario: Jira status already matches without a transition
+
+- **WHEN** a status patch has no matching transition and the refreshed issue is already in the target category
+- **THEN** the patch succeeds without posting a transition
+
+#### Scenario: Jira refresh cannot verify a missing transition
+
+- **WHEN** no transition matches and the final issue refresh fails
+- **THEN** the refresh error retains its error class and a preceding successful title PUT is reported as applied
+
+#### Scenario: Jira mutation refresh reports independent field outcomes
+
+- **WHEN** a valid refreshed issue has both the old title and a status category different from the requested target after no transition matched
+- **THEN** status is reported as unapplied and title as unverified
+
+#### Scenario: ADF inline runs include media and a hard break
+
+- **WHEN** a paragraph contains adjacent marked text runs, a hard break, and inline media
+- **THEN** the extracted text concatenates adjacent runs and renders the break as a newline
+
+#### Scenario: Jira creation leaves unset priority to the project
+
+- **WHEN** an issue is created with no requested priority
+- **THEN** the request omits the priority field and an empty description
+
 ### Requirement: Tracker HTTP requests retain their admitted account origin
 
 Authenticated requests SHALL retain the configured scheme, host, effective

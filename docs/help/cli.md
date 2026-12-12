@@ -230,6 +230,14 @@ required). `update` takes `--status`, `--title`, `--priority` and
 are served only by the running UI. The forge verbs `issue view` and
 `issue comment <number>` are unchanged.
 
+Jira updates verify title and status against a refreshed issue. If no
+transition matches, a status already in the requested category succeeds; a
+different category is reported as unapplied. Refresh failures retain their
+error classification, and partial updates identify applied and unverified
+fields. Creating a Jira issue without a priority leaves the project default in
+place. Jira ADF inline text runs are returned without inserted spaces, and
+hard breaks become newlines.
+
 The multi-repo group commands use the canonical `thegn program` namespace.
 `thegn project` remains a deprecated, behavior-identical alias for three
 stable releases and warns with the replacement. Likewise, `wt new --program`

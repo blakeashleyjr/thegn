@@ -322,6 +322,7 @@ fn is_adf_inline(val: &serde_json::Value) -> bool {
                 | "mention"
                 | "emoji"
                 | "inlineCard"
+                | "mediaInline"
                 | "date"
                 | "status"
                 | "placeholder"
@@ -344,9 +345,7 @@ fn extract_text(val: &serde_json::Value) -> String {
                 content
                     .iter()
                     .map(|child| {
-                        if separator.is_empty()
-                            && child.get("type").and_then(|t| t.as_str()) == Some("hardBreak")
-                        {
+                        if child.get("type").and_then(|t| t.as_str()) == Some("hardBreak") {
                             "\n".to_string()
                         } else {
                             extract_text(child)
@@ -940,8 +939,15 @@ impl IssueBackend for JiraBackend {
             {
                 Ok(ji) => ji,
                 Err(error) => {
-                    return Err(if let Some(unavailable) = unavailable_transition {
-                        unavailable_status_error(&applied, unavailable)
+                    return Err(if unavailable_transition.is_some() {
+                        // The transition list succeeded, but the final fetch
+                        // is what distinguishes an unavailable target from a
+                        // refresh failure. Preserve the refresh's typed error.
+                        if applied.is_empty() {
+                            error
+                        } else {
+                            partial_update(&applied, &[], &["status"], error)
+                        }
                     } else if let Some(post_error) = unknown_transition.take() {
                         // The POST's typed error is the strongest signal
                         // available for retry/backoff classification. The
@@ -956,17 +962,14 @@ impl IssueBackend for JiraBackend {
                     });
                 }
             };
-            if let Some(unavailable) = unavailable_transition {
-                let target_cat = patch.status.map(target_status_category);
-                if checked_jira_key(&ji.key).is_err()
-                    || jira_status_category(ji.fields.status.as_ref()) != target_cat
-                {
-                    return Err(unavailable_status_error(&applied, unavailable));
-                }
-            }
-
             if let Err(error) = checked_jira_key(&ji.key) {
-                return Err(if let Some(post_error) = unknown_transition.take() {
+                return Err(if unavailable_transition.is_some() {
+                    if applied.is_empty() {
+                        error
+                    } else {
+                        partial_update(&applied, &[], &["status"], error)
+                    }
+                } else if let Some(post_error) = unknown_transition.take() {
                     partial_update(&applied, &[], &["status"], post_error)
                 } else if applied.is_empty() {
                     error
@@ -974,7 +977,7 @@ impl IssueBackend for JiraBackend {
                     partial_update(&applied, &[], &[], error)
                 });
             }
-
+            let unavailable_status = unavailable_transition.is_some();
             let mut status_mismatch = false;
             if let Some(status) = patch.status {
                 let target_cat = target_status_category(status);
@@ -996,7 +999,7 @@ impl IssueBackend for JiraBackend {
                     expected_category
                 ));
                 let source = if status_mismatch {
-                    status_error
+                    unavailable_transition.unwrap_or(status_error)
                 } else {
                     IssueError::Api("Jira did not apply the requested title".into())
                 };
@@ -1004,7 +1007,7 @@ impl IssueBackend for JiraBackend {
                 let mut unverified = Vec::new();
                 let mut verified_applied = applied.clone();
                 if status_mismatch {
-                    if unknown_transition.is_some() {
+                    if unknown_transition.is_some() || unavailable_status {
                         unapplied.push("status");
                     } else {
                         verified_applied.retain(|field| *field != "status");
@@ -1219,6 +1222,23 @@ mod tests {
             ]}]
         });
         assert_eq!(extract_text(&doc), "unbelievable: call foo()\nnext line");
+    }
+
+    #[test]
+    fn extract_text_keeps_inline_spacing_and_hard_breaks_with_media() {
+        let doc = json!({
+            "type": "doc",
+            "content": [{ "type": "paragraph", "content": [
+                { "type": "text", "text": "un" },
+                { "type": "text", "text": "believ", "marks": [{ "type": "strong" }] },
+                { "type": "text", "text": "able" },
+                { "type": "hardBreak" },
+                { "type": "text", "text": "next" },
+                { "type": "mediaInline", "attrs": { "id": "attachment-1" } }
+            ]}]
+        });
+
+        assert_eq!(extract_text(&doc), "unbelievable\nnext");
     }
 
     #[test]
@@ -2493,7 +2513,7 @@ mod tests {
             vec![
                 FixtureResponse::new(StatusCode::NO_CONTENT, ""),
                 transition_fixture("indeterminate"),
-                issue_fixture("new title", "new"),
+                issue_fixture("old title", "new"),
             ],
         )
         .await;
@@ -2504,14 +2524,95 @@ mod tests {
                 unverified,
                 source,
             }) => {
-                assert_eq!(applied, vec!["title"]);
+                assert!(applied.is_empty());
                 assert_eq!(unapplied, vec!["status"]);
-                assert!(unverified.is_empty());
+                assert_eq!(unverified, vec!["title"]);
                 assert!(
                     matches!(source.as_ref(), IssueError::Api(message) if message.contains("transition target unavailable"))
                 );
             }
             other => panic!("expected partial update, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_transition_refresh_failure_preserves_auth_error() {
+        let (result, calls) = run_update(
+            IssuePatch {
+                title: Some("new title".into()),
+                status: Some(IssueStatus::Done),
+                ..Default::default()
+            },
+            vec![
+                FixtureResponse::new(StatusCode::NO_CONTENT, ""),
+                transition_fixture("new"),
+                FixtureResponse::new(StatusCode::UNAUTHORIZED, "credential detail"),
+            ],
+        )
+        .await;
+
+        match result {
+            Err(IssueError::PartialUpdate {
+                applied,
+                unapplied,
+                unverified,
+                source,
+            }) => {
+                assert_eq!(applied, vec!["title"]);
+                assert!(unapplied.is_empty());
+                assert_eq!(unverified, vec!["status"]);
+                assert!(matches!(source.as_ref(), IssueError::Auth(_)));
+            }
+            other => panic!("expected typed partial update, got {other:?}"),
+        }
+        assert_eq!(calls.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn unavailable_transition_invalid_refresh_key_preserves_parse_error() {
+        let (result, _) = run_update(
+            IssuePatch {
+                title: Some("new title".into()),
+                status: Some(IssueStatus::Done),
+                ..Default::default()
+            },
+            vec![
+                FixtureResponse::new(StatusCode::NO_CONTENT, ""),
+                transition_fixture("new"),
+                FixtureResponse::new(
+                    StatusCode::OK,
+                    json!({
+                        "id": "10001",
+                        "key": "PROJ/1",
+                        "self": "http://jira.example/rest/api/3/issue/10001",
+                        "fields": {
+                            "summary": "new title",
+                            "status": {
+                                "name": "fixture status",
+                                "statusCategory": { "key": "new" }
+                            }
+                        }
+                    })
+                    .to_string(),
+                ),
+            ],
+        )
+        .await;
+
+        match result {
+            Err(IssueError::PartialUpdate {
+                applied,
+                unapplied,
+                unverified,
+                source,
+                ..
+            }) => {
+                assert_eq!(applied, vec!["title"]);
+                assert!(unapplied.is_empty());
+                assert_eq!(unverified, vec!["status"]);
+                assert!(matches!(source.as_ref(), IssueError::Parse(_)));
+            }
+            other => panic!("expected parse error in partial update, got {other:?}"),
         }
     }
 
