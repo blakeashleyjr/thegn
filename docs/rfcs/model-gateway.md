@@ -161,49 +161,46 @@ The registry stores a provider account/lane, concrete model/version, operation a
 
 Resolve explicit model pin or named alias, then existing model classes and deterministic auto-routing, respecting current precedence. Record requested alias, resolved revision and actual provider model separately. Exact pins reject replacements. A mid-session preview checks model-bound state, feature loss, context, new maximum cost and cache affinity. A switch affects subsequent admissions. Local models can have zero provider invoice cost while still having a separately attributed compute estimate. Default v0 BYOK qualification covers Anthropic, OpenAI, OpenRouter and configured Ollama, with an operation matrix per lane. An OpenAI-compatible local server can serve Chat without claiming Responses. Later, qualify AI Studio, Vertex, Bedrock, Azure OpenAI, DeepSeek, Mistral, xAI, Groq, Cerebras, Together and Fireworks by operation. Verify local vLLM, llama.cpp, LM Studio and MLX or explicitly authorized iroh hosts through opt-in discovery. Avoid scanning networks or starting paid probes by default.
 
-**THE-2292 qualification ledger, schema `provider-capabilities/1`.** A row is
-keyed by provider/runtime, concrete endpoint or model revision, operation,
-capability revision and evidence fixture. `supported` means the pinned fixture
-passed; `unavailable` means this gateway build does not implement that operation;
-`unverified` means there is no provider-specific fixture or enforceable evidence.
-The status is not inferred from a shared wire protocol. Table entries below are
-the current baseline at the implementation commit; they do not claim an external
-provider's product is incapable of an operation.
+**THE-2292 qualification ledger, schema `provider-capabilities/1`.** Each
+candidate has a capability revision and explicit endpoint/model scope. Statuses
+apply only to the named fixture and gateway adapter revision. `supported` means
+the fixture passed; `unavailable` means this gateway build has no operation
+handler; `unverified` means no provider-specific evidence has been recorded.
+Shared wire compatibility does not qualify an operation. This ledger is a
+qualification record; runtime capability advertisement and operation-specific
+admission are still pending implementation.
 
-| Candidate | Chat Completions | Responses | Embeddings | Context / ultimate-provider evidence |
-| --- | --- | --- | --- | --- |
-| Anthropic | unverified (translated Chat) | unavailable | unavailable | Native Messages adapter exists; no Chat-translation fixture is recorded here |
-| OpenAI | unverified | unavailable | unavailable | Native Chat adapter exists; no provider-specific qualification fixture is recorded here |
-| OpenRouter | unverified | unavailable | unavailable | Custom context is configurable; ultimate provider, region and retention are unverified |
-| AI Studio | unverified | unavailable | unavailable | No provider fixture |
-| Vertex | unverified | unavailable | unavailable | Reserved adapter; no provider fixture |
-| Bedrock | unverified | unavailable | unavailable | Reserved adapter; no provider fixture |
-| Azure OpenAI | supported ([Chat fixture](../../crates/thegn-proxy/tests/fixtures/azure-openai-chat-2024-10-21.json)) | unavailable | unavailable | Context is configurable; only Chat request/response shape is fixture-backed |
-| DeepSeek | unverified | unavailable | unavailable | No provider fixture |
-| Mistral | unverified | unavailable | unavailable | No provider fixture |
-| xAI | unverified | unavailable | unavailable | No provider fixture |
-| Groq | unverified | unavailable | unavailable | No provider fixture |
-| Cerebras | unverified | unavailable | unavailable | No provider fixture |
-| Together | unverified | unavailable | unavailable | No provider fixture |
-| Fireworks | unverified | unavailable | unavailable | No provider fixture |
-| Ollama | unverified | unavailable | unavailable | Local endpoint is explicit config only; no local fixture |
-| vLLM | unverified | unavailable | unavailable | No local fixture |
-| llama.cpp | unverified | unavailable | unavailable | No local fixture |
-| LM Studio | unverified | unavailable | unavailable | No local fixture |
-| MLX | unverified | unavailable | unavailable | No local fixture |
-| Approved iroh host | unverified | unavailable | unavailable | No approved-host qualification fixture |
+| Candidate | Endpoint / model scope | Capability revision / API revision | Chat Completions | Responses | Embeddings | Additional evidence |
+| --- | --- | --- | --- | --- | --- | --- |
+| Anthropic | configured `/v1/messages` endpoint and model | `gateway-chat-1` / `2023-06-01` | unverified (translated Chat) | unavailable | unavailable | Native Messages adapter; no Chat-translation fixture recorded |
+| OpenAI | configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No provider-specific qualification fixture recorded |
+| OpenRouter | configured `/api/v1` endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | Custom context is configurable; ultimate provider, region and retention unverified |
+| AI Studio | configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No provider fixture |
+| Vertex | configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | Reserved adapter; no provider fixture |
+| Bedrock | configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | Reserved adapter; no provider fixture |
+| Azure OpenAI | `/openai/deployments/fixture-deployment` | `gateway-chat-1` / Azure REST API `2024-10-21` | supported ([fixture](../../crates/thegn-proxy/tests/fixtures/azure-openai-chat-2024-10-21.json)) | unavailable | unavailable | Request/response shape only; no account or regional qualification |
+| DeepSeek | configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No provider fixture |
+| Mistral | configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No provider fixture |
+| xAI | configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No provider fixture |
+| Groq | configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No provider fixture |
+| Cerebras | configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No provider fixture |
+| Together | configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No provider fixture |
+| Fireworks | configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No provider fixture |
+| Ollama | explicitly configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | Explicit configuration only; no local fixture |
+| vLLM | explicitly configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No local fixture |
+| llama.cpp | explicitly configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No local fixture |
+| LM Studio | explicitly configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No local fixture |
+| MLX | explicitly configured endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No local fixture |
+| Approved iroh host | enrolled host endpoint and model | `gateway-chat-1` / unpinned | unverified | unavailable | unavailable | No enrolled-host qualification fixture |
 
-The next qualification revision must add table-driven fixtures for each status
-change, including independently varied context limits and embeddings dimensions,
-encoding, ordering, usage, input bounds and malformed response diagnostics. A
-chat-only row must never be used to advertise Responses. Until the gateway
-supports explicit OpenRouter constraints, no OpenRouter lane is eligible where
-policy requires an enforced ultimate provider, region, or retention term. A
-future constrained OpenRouter request must set an allowlist and ordered provider
-set, disable fallback outside that set, deny data collection when required, and
-require ZDR when required; the observed ultimate provider and region still need
-to be checked before the lane can satisfy policy. Optional balance alerts are
-advisory signals only and cannot establish a hard budget or justify fallback.
+The owning delivery change must add runtime capability advertisement and
+operation admission, fixtures for embeddings dimensions/encoding/index order/
+usage/input bounds/malformed results, and approved-endpoint discovery. Until
+explicit OpenRouter constraints and pre-dispatch admission exist, no OpenRouter
+lane may satisfy a policy that requires an enforced ultimate provider, region,
+or retention term. Caller-supplied values cannot establish those constraints.
+Optional balance alerts are advisory signals only and cannot establish a hard
+budget or justify fallback.
 
 | Signal                         | Routing decision                                                                                                                                                                                                | What the caller sees                                                                                 |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |

@@ -876,6 +876,13 @@
       ]
     },
     {
+      "issue": "THE-2292",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "qualify-compatible-provider-operations"
+      ]
+    },
+    {
       "issue": "THE-2297",
       "project": "Workspace Product & Observability",
       "changes": [

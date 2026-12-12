@@ -189,59 +189,25 @@ shaping MUST live only inside the adapter implementation files.
 - **THEN** requests fail over onto the local runtime when the cloud lane is
   exhausted, with no local-runtime special case outside the adapter
 
-### Requirement: Provider operations are advertised only from versioned qualification evidence
+### Requirement: Configured context limits apply independently to every route lane
 
-Provider capability evidence SHALL be keyed by provider/runtime, endpoint or
-model revision, operation, capability revision, and fixture or evidence source.
-Chat Completions, native Responses, embeddings, continuation, tools, usage, and
-context limits SHALL be qualified independently. A shared OpenAI-compatible
-wire protocol SHALL NOT imply support for Responses or embeddings. Unsupported
-and unverified operations SHALL not be advertised or selected. Custom context
-limits SHALL apply per configured lane and SHALL be evaluated independently
-when the router skips or admits a candidate.
+A configured non-zero provider context limit SHALL be checked against the
+gateway's estimated request size before dispatch on both buffered and streaming
+routes. A lane that exceeds its own limit SHALL be skipped without upstream I/O,
+while later lanes remain eligible under their own limits. A zero limit means
+unknown and SHALL retain the existing unbounded behavior.
 
-Embeddings, when implemented, SHALL preserve response dimensions, encoding,
-input indexing/order, and provider usage. The gateway SHALL bound input size and
-batch count before upstream dispatch, and malformed or content-bearing error
-diagnostics SHALL be reduced to content-free errors. A failed or unknown local
-discovery result SHALL never create or authorize a provider lane. Local discovery
-SHALL be opt-in and limited to explicitly approved endpoints or enrolled iroh
-hosts; it SHALL not scan networks or change the default route.
+#### Scenario: Context limit skips only the smaller lane
 
-Meta-provider routing SHALL enforce any required ultimate-provider,
-region/residency, and retention constraints after every retry or fallback. If
-the meta-provider cannot constrain and report the ultimate route sufficiently
-to prove those terms, the lane SHALL be excluded for that policy. Optional
-balance alerts are advisory and SHALL not be treated as a hard ceiling or as
-evidence that a fallback is safe.
+- **WHEN** an estimated request exceeds the first lane's configured context
+  limit but fits a later lane's limit
+- **THEN** buffered and streaming routing skip the first lane without a request
+  and dispatch to the later lane
 
-#### Scenario: Chat qualification does not advertise Responses
+#### Scenario: Context limit permits a fitting first lane
 
-- **WHEN** a configured lane has Chat Completions evidence but no Responses
-  qualification
-- **THEN** Responses is not listed as supported and a Responses request is
-  rejected before upstream dispatch
-
-#### Scenario: Unknown local discovery cannot authorize a lane
-
-- **WHEN** opt-in discovery returns an endpoint or capability result that is
-  unapproved, malformed, or absent
-- **THEN** the endpoint is not added to a route and the configured default lane
-  remains unchanged
-
-#### Scenario: Embeddings preserve the provider result
-
-- **WHEN** a qualified embeddings fixture returns vectors with dimensions,
-  encoding, indexed input ordering, and usage
-- **THEN** the response preserves those fields, and an oversized or malformed
-  request fails with a bounded content-free diagnostic before unsafe routing
-
-#### Scenario: Meta-provider fallback cannot cross a mandatory boundary
-
-- **WHEN** a constrained meta-provider retries or fails over to an ultimate
-  provider outside the configured allowlist, region, or retention terms
-- **THEN** the route is rejected or the provider request fails without falling
-  through to an unqualified provider
+- **WHEN** an estimated request fits the first lane's configured context limit
+- **THEN** the first lane is selected and later lanes receive no request
 
 ### Requirement: Cost receipts preserve versioned provider accounting
 
