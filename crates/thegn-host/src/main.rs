@@ -248,6 +248,7 @@ mod preview_pane;
 mod preview_render;
 mod preview_retry;
 mod preview_watch;
+#[allow(dead_code)] // Consumed by the private-workspace importer integration follow-up.
 mod private_workspace_candidate;
 mod probe;
 mod proc_worker;

@@ -5,7 +5,6 @@
 
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, io::Read};
-use unicode_normalization::UnicodeNormalization;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EntryKind {
@@ -22,9 +21,16 @@ pub(crate) struct EntryMetadata {
     pub(crate) size_bytes: u64,
     /// Lowercase hexadecimal SHA-256 digest of the decoded file bytes.
     pub(crate) sha256: String,
-    /// Number of source bytes attributed to this entry before expansion.
-    pub(crate) encoded_size_bytes: u64,
+    /// Untrusted encoded-byte claim from entry metadata; never used for metering.
+    pub(crate) declared_encoded_size_bytes: u64,
 }
+
+/// Encoded bytes measured by the decoder or established from verified source framing.
+///
+/// This count is supplied separately from entry metadata because archive metadata may be
+/// attacker-controlled and cannot be trusted as the expansion-ratio denominator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrustedEncodedByteCount(pub(crate) u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Limits {
@@ -50,20 +56,22 @@ pub(crate) struct ValidationSummary {
 
 /// Validate candidate metadata while consuming each decoded content reader.
 ///
-/// Paths use portable slash-separated names, and aliases are detected using
-/// NFC normalization plus lowercase comparison. Each reader is consumed at
-/// most through one byte beyond the applicable limit so oversized input is
-/// rejected without unbounded buffering.
+/// Paths use portable slash-separated names restricted to ASCII. This portable
+/// subset avoids Unicode names whose case-folding or normalization behavior can
+/// differ between destination filesystems. ASCII aliases are detected after
+/// lowercase conversion. Each reader is consumed at most through one byte beyond
+/// the applicable limit so oversized input is rejected without unbounded buffering.
 pub(crate) fn validate_candidate<R: Read>(
-    entries: impl IntoIterator<Item = (EntryMetadata, R)>,
+    entries: impl IntoIterator<Item = (EntryMetadata, TrustedEncodedByteCount, R)>,
     limits: Limits,
 ) -> Result<ValidationSummary, String> {
     let mut seen = HashSet::new();
+    let mut directory_prefixes = HashSet::new();
     let mut validated = Vec::new();
     let mut total_bytes = 0_u64;
     let mut total_encoded_bytes = 0_u64;
 
-    for (metadata, mut reader) in entries {
+    for (metadata, TrustedEncodedByteCount(encoded_size_bytes), mut reader) in entries {
         if validated.len() >= limits.max_files {
             return Err(format!(
                 "candidate exceeds file-count limit {}",
@@ -72,13 +80,24 @@ pub(crate) fn validate_candidate<R: Read>(
         }
         let path = validate_path(&metadata.path)?;
         let alias = alias_key(&path);
-        if has_destination_collision(&seen, &alias) {
+        if has_destination_collision(&seen, &directory_prefixes, &alias) {
             return Err(format!(
                 "candidate contains duplicate destination name {:?}",
                 path
             ));
         }
-        seen.insert(alias);
+        seen.insert(alias.clone());
+        let mut prefix = String::new();
+        let mut components = alias.split('/').peekable();
+        while let Some(component) = components.next() {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(component);
+            if components.peek().is_some() {
+                directory_prefixes.insert(prefix.clone());
+            }
+        }
         if metadata.kind != EntryKind::Regular {
             return Err(format!("candidate entry {:?} is not a regular file", path));
         }
@@ -96,11 +115,11 @@ pub(crate) fn validate_candidate<R: Read>(
             return Err("candidate exceeds total byte limit".to_string());
         }
         let next_encoded = total_encoded_bytes
-            .checked_add(metadata.encoded_size_bytes)
+            .checked_add(encoded_size_bytes)
             .ok_or_else(|| "candidate encoded byte count overflow".to_string())?;
         if !within_expansion_limit(
             metadata.size_bytes,
-            metadata.encoded_size_bytes,
+            encoded_size_bytes,
             limits.max_expansion_ratio,
         ) || !within_expansion_limit(next_total, next_encoded, limits.max_expansion_ratio)
         {
@@ -140,7 +159,11 @@ pub(crate) fn validate_candidate<R: Read>(
 fn validate_path(value: &str) -> Result<String, String> {
     use std::path::{Component, Path};
 
-    if value.is_empty() || value.contains('\\') || value.chars().any(char::is_control) {
+    if value.is_empty()
+        || !value.is_ascii()
+        || value.contains('\\')
+        || value.chars().any(char::is_control)
+    {
         return Err(format!("candidate path {value:?} is malformed"));
     }
     let path = Path::new(value);
@@ -168,7 +191,7 @@ fn validate_path(value: &str) -> Result<String, String> {
         ));
     }
     for component in value.split('/') {
-        let protected = component.to_lowercase();
+        let protected = component.to_ascii_lowercase();
         if protected == ".git" || protected == ".thegn" {
             return Err(format!("candidate path {value:?} names protected metadata"));
         }
@@ -201,15 +224,15 @@ fn is_windows_device_name(component: &str) -> bool {
 }
 
 fn alias_key(path: &str) -> String {
-    path.nfc()
-        .flat_map(char::to_lowercase)
-        .collect::<String>()
-        .nfc()
-        .collect()
+    path.to_ascii_lowercase()
 }
 
-fn has_destination_collision(seen: &HashSet<String>, alias: &str) -> bool {
-    if seen.contains(alias) {
+fn has_destination_collision(
+    seen: &HashSet<String>,
+    directory_prefixes: &HashSet<String>,
+    alias: &str,
+) -> bool {
+    if seen.contains(alias) || directory_prefixes.contains(alias) {
         return true;
     }
     let mut prefix = String::new();
@@ -222,9 +245,7 @@ fn has_destination_collision(seen: &HashSet<String>, alias: &str) -> bool {
             return true;
         }
     }
-    let descendant_prefix = format!("{alias}/");
-    seen.iter()
-        .any(|existing| existing.starts_with(&descendant_prefix))
+    false
 }
 
 fn validate_digest(digest: &str) -> Result<(), String> {
@@ -288,7 +309,7 @@ mod tests {
     use std::io::Cursor;
 
     const FIXTURE: &[u8] = b"\0private-workspace\xffbinary\n";
-    const FIXTURE_HASH: &str = "dff52127281ecc51cb56dcb36546a4231e2576084449e5db14c17339f17c14d8";
+    const FIXTURE_HASH: &str = "3fac0f7b76a3c4e4750a782abcaddb45e1cee432d9529e12a64a6062db3956b5";
 
     fn limits() -> Limits {
         Limits {
@@ -309,8 +330,27 @@ mod tests {
             } else {
                 hex_digest(&Sha256::digest(bytes))
             },
-            encoded_size_bytes: bytes.len() as u64,
+            declared_encoded_size_bytes: bytes.len() as u64,
         }
+    }
+
+    fn input(
+        path: &str,
+        bytes: &[u8],
+    ) -> (EntryMetadata, TrustedEncodedByteCount, Cursor<Vec<u8>>) {
+        input_with_encoded(path, bytes, bytes.len() as u64)
+    }
+
+    fn input_with_encoded(
+        path: &str,
+        bytes: &[u8],
+        encoded_bytes: u64,
+    ) -> (EntryMetadata, TrustedEncodedByteCount, Cursor<Vec<u8>>) {
+        (
+            metadata(path, bytes),
+            TrustedEncodedByteCount(encoded_bytes),
+            Cursor::new(bytes.to_vec()),
+        )
     }
 
     fn validate_one(
@@ -318,7 +358,10 @@ mod tests {
         bytes: &[u8],
         limits: Limits,
     ) -> Result<ValidationSummary, String> {
-        validate_candidate([(meta, Cursor::new(bytes.to_vec()))], limits)
+        validate_candidate(
+            [(meta, TrustedEncodedByteCount(bytes.len() as u64), Cursor::new(bytes.to_vec()))],
+            limits,
+        )
     }
 
     #[test]
@@ -391,59 +434,109 @@ mod tests {
                 "{path}"
             );
         }
-        let entries = [
-            (metadata("Readme", b"a"), Cursor::new(b"a".to_vec())),
-            (metadata("README", b"b"), Cursor::new(b"b".to_vec())),
-        ];
+        let entries = [input("Readme", b"a"), input("README", b"b")];
         assert!(validate_candidate(entries, limits()).is_err());
 
-        let entries = [
-            (
-                metadata("caf\u{00e9}.txt", b"a"),
-                Cursor::new(b"a".to_vec()),
-            ),
-            (
-                metadata("cafe\u{0301}.txt", b"b"),
-                Cursor::new(b"b".to_vec()),
-            ),
-        ];
+        // Unicode case-fold aliases are outside the accepted ASCII destination subset.
+        let entries = [input("οσ.txt", b"a"), input("ος.txt", b"b")];
         assert!(validate_candidate(entries, limits()).is_err());
 
-        let entries = [
-            (metadata("directory/file", b"a"), Cursor::new(b"a".to_vec())),
-            (metadata("directory", b"b"), Cursor::new(b"b".to_vec())),
-        ];
+        // A compatibility-form spelling of protected metadata is rejected by the subset.
+        assert!(validate_one(metadata(".ＧＩＴ/config", b"x"), b"x", limits()).is_err());
+
+        let entries = [input("directory/file", b"a"), input("directory", b"b")];
         assert!(validate_candidate(entries, limits()).is_err());
+    }
+
+    #[test]
+    fn rejects_extra_bytes_at_read_time_after_declared_size() {
+        use std::{cell::Cell, rc::Rc};
+
+        struct CountingReader {
+            cursor: Cursor<Vec<u8>>,
+            consumed: Rc<Cell<usize>>,
+        }
+
+        impl Read for CountingReader {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let count = self.cursor.read(buffer)?;
+                self.consumed.set(self.consumed.get() + count);
+                Ok(count)
+            }
+        }
+
+        let mut entry = metadata("oversized", b"data");
+        entry.size_bytes = 4;
+        let consumed = Rc::new(Cell::new(0));
+        let reader = CountingReader {
+            cursor: Cursor::new(b"data-extra".to_vec()),
+            consumed: Rc::clone(&consumed),
+        };
+        let error = validate_candidate(
+            [(entry, TrustedEncodedByteCount(10), reader)],
+            limits(),
+        )
+        .unwrap_err();
+        assert_eq!(error, "candidate file exceeds declared or per-file byte limit");
+        assert!(consumed.get() <= 5, "consumed {} bytes", consumed.get());
     }
 
     #[test]
     fn rejects_size_digest_and_each_limit_above_boundary() {
         let mut bad_size = metadata("size", b"data");
         bad_size.size_bytes += 1;
-        assert!(validate_one(bad_size, b"data", limits()).is_err());
+        assert_eq!(
+            validate_one(bad_size, b"data", limits()).unwrap_err(),
+            "candidate file \"size\" size does not match metadata"
+        );
 
         let mut bad_digest = metadata("digest", b"data");
         bad_digest.sha256 = hex_digest(&Sha256::digest(b"else"));
-        assert!(validate_one(bad_digest, b"data", limits()).is_err());
+        assert_eq!(
+            validate_one(bad_digest, b"data", limits()).unwrap_err(),
+            "candidate file \"digest\" digest does not match metadata"
+        );
 
         let mut file_limit = limits();
         file_limit.max_file_bytes = 3;
-        assert!(validate_one(metadata("file", b"four"), b"four", file_limit).is_err());
+        assert_eq!(
+            validate_one(metadata("file", b"four"), b"four", file_limit).unwrap_err(),
+            "candidate file \"file\" exceeds per-file byte limit"
+        );
 
         let mut total_limit = limits();
-        total_limit.max_total_bytes = 3;
-        assert!(validate_one(metadata("total", b"four"), b"four", total_limit).is_err());
+        total_limit.max_total_bytes = 7;
+        let aggregate = [input("one", b"1234"), input("two", b"5678")];
+        assert_eq!(
+            validate_candidate(aggregate, total_limit).unwrap_err(),
+            "candidate exceeds total byte limit"
+        );
 
-        let many = [
-            (metadata("one", b"a"), Cursor::new(b"a".to_vec())),
-            (metadata("two", b"b"), Cursor::new(b"b".to_vec())),
-            (metadata("three", b"c"), Cursor::new(b"c".to_vec())),
-        ];
-        assert!(validate_candidate(many, limits()).is_err());
+        let many = [input("one", b"a"), input("two", b"b"), input("three", b"c")];
+        assert_eq!(
+            validate_candidate(many, limits()).unwrap_err(),
+            "candidate exceeds file-count limit 2"
+        );
 
-        let mut expansion = metadata("expanded", b"12345");
-        expansion.encoded_size_bytes = 1;
-        assert!(validate_one(expansion, b"12345", limits()).is_err());
+        let expansion = input_with_encoded("expanded", b"12345", 1);
+        assert_eq!(
+            validate_candidate([expansion], limits()).unwrap_err(),
+            "candidate exceeds expansion limit"
+        );
+    }
+
+    #[test]
+    fn expansion_uses_trusted_encoded_count_instead_of_entry_metadata() {
+        let (mut entry, trusted_count, reader) = input_with_encoded("expanded", b"12345", 1);
+        entry.declared_encoded_size_bytes = 100;
+        let rejected = validate_candidate([(entry.clone(), trusted_count, reader)], limits());
+        assert_eq!(rejected.unwrap_err(), "candidate exceeds expansion limit");
+
+        let (entry, trusted_count, reader) = input_with_encoded("expanded", b"12345", 2);
+        let mut entry = entry;
+        entry.declared_encoded_size_bytes = 100;
+        let accepted = validate_candidate([(entry, trusted_count, reader)], limits());
+        assert!(accepted.is_ok());
     }
 
     #[test]
@@ -458,13 +551,9 @@ mod tests {
         assert!(validate_one(at_boundary, b"1234", boundary).is_ok());
         boundary.max_files = 2;
         boundary.max_total_bytes = 8;
-        let entries = [
-            (metadata("one", b"1234"), Cursor::new(b"1234".to_vec())),
-            (metadata("two", b"5678"), Cursor::new(b"5678".to_vec())),
-        ];
+        let entries = [input("one", b"1234"), input("two", b"5678")];
         assert!(validate_candidate(entries, boundary).is_ok());
-        let mut expansion = metadata("ratio", b"1234");
-        expansion.encoded_size_bytes = 1;
-        assert!(validate_one(expansion, b"1234", boundary).is_ok());
+        let expansion = input_with_encoded("ratio", b"1234", 1);
+        assert!(validate_candidate([expansion], boundary).is_ok());
     }
 }
