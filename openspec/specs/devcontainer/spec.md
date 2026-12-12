@@ -80,7 +80,9 @@ thegn SHALL give `.devcontainer/devcontainer.json` precedence over
 file exists. It SHALL parse the selected file as JSONC, including line and
 block comments and trailing commas, without executing code, starting a
 container, or performing network I/O. Lifecycle command, forwarded-port, and
-mount polymorphic forms SHALL be normalized for later phases. A read or parse
+mount polymorphic forms SHALL be normalized for later phases. For shorthand
+mounts, bare `readonly`/`ro` and values `true`/`1` SHALL mean read-only, while
+explicit values `false`/`0` SHALL mean writable. A read or parse
 failure MUST apply no partial overlay and MUST be surfaced without preventing
 the worktree from opening.
 
@@ -228,7 +230,9 @@ map scalar feature options to the install environment, fetch in-container with
 deterministic fallback order. Fetched `installsAfter`/`dependsOn` metadata,
 dependency topological sorting, cycle handling, and generated-Dockerfile
 feature layering SHALL remain reserved and MUST NOT be represented as
-implemented behavior.
+implemented behavior. A feature step SHALL fail when fetching or extraction
+fails, or the fetched artifact lacks `install.sh`; remaining best-effort
+provisioning steps SHALL continue.
 
 #### Scenario: Explicit feature override order takes priority
 
@@ -241,6 +245,13 @@ implemented behavior.
 - **WHEN** a feature artifact's fetched metadata declares `installsAfter`
 - **THEN** thegn makes no dependency-order guarantee beyond explicit override
   order and its deterministic fallback
+
+#### Scenario: Failed feature installation does not stop provisioning
+
+- **WHEN** a native feature fetch or extraction fails, or its artifact has no
+  `install.sh`
+- **THEN** that feature step is reported failed and later provisioning steps
+  still run
 
 ### Requirement: Unsafe, reserved, editor-only, and unknown fields have distinct outcomes
 

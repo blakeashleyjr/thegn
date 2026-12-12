@@ -208,6 +208,7 @@ pub fn install_script(f: &Feature, remote_user: &str) -> String {
 /// header). Kept as a plain literal so its embedded regex/glob braces are not
 /// treated as format placeholders.
 const FEATURE_INSTALL_BODY: &str = r#"_tg_d=$(mktemp -d)
+_tg_d=$(cd "$_tg_d" && pwd)
 trap 'rm -rf "$_tg_d"' EXIT
 cd "$_tg_d"
 if command -v oras >/dev/null 2>&1; then
@@ -221,7 +222,7 @@ else
   if [ -z "$_tg_dig" ]; then echo "devcontainer feature $_tg_name: no layer digest in manifest for $_tg_ref" >&2; exit 1; fi
   curl -fsSL -H "$_tg_auth" "https://$_tg_reg/v2/$_tg_repo/blobs/$_tg_dig" -o feature.tgz
 fi
-tar xzf ./*.tgz 2>/dev/null || tar xzf ./*.tar 2>/dev/null || true
+tar xzf ./*.tgz 2>/dev/null || tar xzf ./*.tar 2>/dev/null
 chmod +x ./install.sh 2>/dev/null || true
 if [ ! -f ./install.sh ]; then echo "devcontainer feature $_tg_name: no install.sh in $_tg_ref" >&2; exit 1; fi
 ./install.sh
@@ -383,15 +384,10 @@ mod tests {
         assert!(script.contains("export _FA=on"), "{script}");
     }
 
-    /// Runs the generated script with a stub `oras` on PATH. A fetch that
-    /// yields no `install.sh` used to print a warning and exit 0, so a failed
-    /// feature install looked like success; the temp dir also leaked on any
-    /// failing command under `set -e`.
-    #[cfg(unix)]
+    /// Runs the generated script with a stub `oras` on PATH. A missing
+    /// installer used to look successful, and failed runs leaked temp dirs.
     #[test]
     fn install_script_fails_without_install_sh_and_cleans_up() {
-        use std::os::unix::fs::PermissionsExt;
-
         let run = |oras_body: &str| {
             let dir = tempfile::tempdir().unwrap();
             let bin = dir.path().join("bin");
@@ -400,7 +396,9 @@ mod tests {
             std::fs::create_dir_all(&tmp).unwrap();
             let oras = bin.join("oras");
             std::fs::write(&oras, format!("#!/bin/sh\n{oras_body}\n")).unwrap();
-            std::fs::set_permissions(&oras, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if !crate::testenv::set_executable(&oras).unwrap() {
+                return None;
+            }
             let f = Feature {
                 id: "ghcr.io/x/demo:1".into(),
                 options: BTreeMap::new(),
@@ -418,24 +416,27 @@ mod tests {
                 .output()
                 .expect("run sh");
             let leftovers = std::fs::read_dir(&tmp).unwrap().count();
-            (out, leftovers)
+            Some((out, leftovers))
         };
 
         // Fetch produced nothing: must fail, and still remove its temp dir.
-        let (out, leftovers) = run("exit 0");
+        let Some((out, leftovers)) = run("exit 0") else {
+            return;
+        };
         assert!(!out.status.success(), "missing install.sh reported success");
         assert!(String::from_utf8_lossy(&out.stderr).contains("no install.sh"));
         assert_eq!(leftovers, 0, "temp dir leaked");
 
         // Fetch itself failed: must fail and clean up.
-        let (out, leftovers) = run("exit 3");
+        let (out, leftovers) = run("exit 3").unwrap();
         assert!(!out.status.success());
         assert_eq!(leftovers, 0, "temp dir leaked after fetch failure");
 
         // A fetched install.sh runs and the step succeeds.
         let (out, leftovers) = run(
             "printf '#!/bin/sh\\necho installed-ok\\n' > install.sh; tar czf feature.tgz install.sh; rm install.sh",
-        );
+        )
+        .unwrap();
         assert!(
             out.status.success(),
             "stderr: {}",
@@ -443,6 +444,170 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&out.stdout).contains("installed-ok"));
         assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn install_script_anchors_relative_tmpdir_before_chdir() {
+        let root = tempfile::tempdir().unwrap();
+        let child = root.path().join("child");
+        std::fs::create_dir_all(child.join("scratch")).unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let oras = bin.join("oras");
+        std::fs::write(&oras, "#!/bin/sh\nexit 0\n").unwrap();
+        if !crate::testenv::set_executable(&oras).unwrap() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let feature = Feature {
+            id: "ghcr.io/x/demo:1".into(),
+            options: BTreeMap::new(),
+        };
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(install_script(&feature, "root"))
+            .current_dir(&child)
+            .env("PATH", path)
+            .env("TMPDIR", "scratch")
+            .output()
+            .expect("run sh");
+        assert!(!out.status.success());
+        assert_eq!(
+            std::fs::read_dir(child.join("scratch")).unwrap().count(),
+            0
+        );
+    }
+
+    #[test]
+    fn install_script_rejects_partial_archive_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let tmp = dir.path().join("tmp");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&tmp).unwrap();
+        let marker = dir.path().join("installed");
+        let oras = bin.join("oras");
+        std::fs::write(
+            &oras,
+            "#!/bin/sh\nprintf '%s\\n' '#!/bin/sh' 'touch \"$MARKER\"' > install.sh\n"
+                .to_owned()
+                + "echo later > later\ntar cf feature.tar install.sh later\n"
+                + "dd if=/dev/zero of=feature.tar bs=1 seek=1024 count=1 conv=notrunc 2>/dev/null\n",
+        )
+        .unwrap();
+        if !crate::testenv::set_executable(&oras).unwrap() {
+            return;
+        }
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let feature = Feature {
+            id: "ghcr.io/x/demo:1".into(),
+            options: BTreeMap::new(),
+        };
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(install_script(&feature, "root"))
+            .env("PATH", path)
+            .env("TMPDIR", &tmp)
+            .env("MARKER", &marker)
+            .output()
+            .expect("run sh");
+        assert!(!out.status.success(), "partial extraction reported success");
+        assert!(!marker.exists(), "installer ran after partial extraction");
+        assert_eq!(
+            std::fs::read_dir(tmp).unwrap().count(),
+            0,
+            "temp dir leaked"
+        );
+    }
+
+    #[test]
+    fn curl_fallback_stops_on_http_errors_and_missing_digest() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        // Give the script only the commands it needs, excluding any host oras
+        // or curl binary so the fallback and its stub are deterministic.
+        for name in ["mktemp", "rm", "sed", "grep", "tail", "tar", "chmod"] {
+            let source = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .map(|p| p.join(name))
+                .find(|p| p.is_file())
+                .expect("required system command");
+            if !crate::testenv::symlink_file(&source, &bin.join(name)).unwrap() {
+                return;
+            }
+        }
+        let curl = bin.join("curl");
+        std::fs::write(
+            &curl,
+            r##"#!/bin/sh
+case "$*" in
+  *"/token?"*) printf '{"token":"test"}' ;;
+  *"/manifests/"*)
+    case "$MODE" in
+      manifest-http) case "$*" in *"-fsSL"*) exit 22 ;; esac ;;
+      digestless) printf '{}' ;;
+      *) printf '{"digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}' ;;
+    esac
+    ;;
+  *"/blobs/"*)
+    printf 'blob\n' >> "$CALLS"
+    case "$MODE" in
+      blob-http)
+        case " $* " in
+          *"-fsSL"*) exit 22 ;;
+          *) printf '%s\n' '#!/bin/sh' 'touch "$MARKER"' > install.sh; tar czf feature.tgz install.sh; rm install.sh ;;
+        esac
+        ;;
+    esac
+    ;;
+esac
+"##,
+        )
+        .unwrap();
+        if !crate::testenv::set_executable(&curl).unwrap() {
+            return;
+        }
+
+        for (mode, expected_blob_calls) in [
+            ("manifest-http", 0),
+            ("digestless", 0),
+            ("blob-http", 1),
+        ] {
+            let tmp = root.path().join(format!("tmp-{mode}"));
+            std::fs::create_dir(&tmp).unwrap();
+            let calls = root.path().join(format!("calls-{mode}"));
+            let marker = root.path().join(format!("installed-{mode}"));
+            let feature = Feature {
+                id: "ghcr.io/x/demo:1".into(),
+                options: BTreeMap::new(),
+            };
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(install_script(&feature, "root"))
+                .env("PATH", &bin)
+                .env("TMPDIR", &tmp)
+                .env("MODE", mode)
+                .env("CALLS", &calls)
+                .env("MARKER", &marker)
+                .output()
+                .expect("run sh");
+            assert!(!out.status.success(), "{mode} unexpectedly succeeded");
+            let actual_blob_calls = std::fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .lines()
+                .count();
+            assert_eq!(actual_blob_calls, expected_blob_calls, "{mode}");
+            assert!(!marker.exists(), "{mode} ran the installer");
+            assert_eq!(
+                std::fs::read_dir(&tmp).unwrap().count(),
+                0,
+                "{mode} leaked temp dir"
+            );
+        }
     }
 
     #[test]
