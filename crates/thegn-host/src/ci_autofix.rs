@@ -28,27 +28,54 @@ pub(crate) fn authorize(
     db: &thegn_core::db::Db,
     candidate: &thegn_core::ci_log::CiLogCandidate,
 ) {
-    let Some(entry) = db
-        .get_ci_log(&candidate.worktree, &candidate.run_id, &candidate.job_id)
-        .ok()
-        .flatten()
-    else {
-        return;
-    };
-    if entry.candidate() != *candidate || entry.text.trim().is_empty() {
-        return;
-    }
-    let root = thegn_core::repo::main_worktree(Path::new(&entry.worktree))
-        .unwrap_or_else(|| Path::new(&entry.worktree).to_path_buf());
+    let root = thegn_core::repo::main_worktree(Path::new(&candidate.worktree))
+        .unwrap_or_else(|| Path::new(&candidate.worktree).to_path_buf());
     if full.repo_ci(&root).autofix.mode == CiAutofixMode::Off {
         return;
     }
+    let entry = match db.get_ci_log(&candidate.worktree, &candidate.run_id, &candidate.job_id) {
+        Ok(Some(entry)) if entry.candidate() == *candidate && !entry.text.trim().is_empty() => {
+            entry
+        }
+        // The keypress must not end in silence: retention, a re-run attempt or
+        // a provider-context purge replaced the evidence this action names.
+        Ok(_) => {
+            notify_candidate_unavailable(db, candidate, "its cached log is no longer current");
+            return;
+        }
+        Err(error) => {
+            tracing::debug!(target: "thegn::ci_autofix", %error, "could not read the cached CI log for an authorized handoff");
+            notify_candidate_unavailable(db, candidate, "its cached log could not be read");
+            return;
+        }
+    };
     let location = db.location_for(&entry.worktree).ok().flatten();
     let loc = thegn_core::remote::GitLoc::from_db(&entry.worktree, location.as_deref());
     // Remote/provider readers deliberately have no current context: resolving it would run git
     // through a remote control path, so known-context cached logs fail closed until refreshed.
     let current = crate::ci_refresh::reader_cache_context(&loc, &full.repo_ci(&root));
     authorize_entry(full, db, &entry, current.as_deref(), None);
+}
+
+/// Report that a human-authorized candidate could not be handed off because
+/// its cached evidence is gone or stale; nothing is claimed or spent.
+fn notify_candidate_unavailable(
+    db: &thegn_core::db::Db,
+    candidate: &thegn_core::ci_log::CiLogCandidate,
+    reason: &str,
+) {
+    let message = format!(
+        "CI autofix for run {} job {} held: {reason}; refresh CI and authorize the new candidate",
+        candidate.run_id, candidate.job_id
+    );
+    if let Err(error) = db.put_notification_once(
+        "pr_queue_needs_human",
+        &candidate_ref_id(candidate),
+        &message,
+        &candidate.worktree,
+    ) {
+        tracing::debug!(target: "thegn::ci_autofix", %error, "could not save CI autofix unavailable notification");
+    }
 }
 
 /// The notification source reference for one cached-log candidate. The format is parsed back by
@@ -108,12 +135,7 @@ fn notify_ci_run_failed(db: &thegn_core::db::Db, entry: &CiLogEntry) {
                 .split_once("failed jobs: ")
                 .map(|(_, jobs)| jobs.to_string())
         })
-        .map(|jobs| {
-            jobs.split(", ")
-                .filter(|job| !job.is_empty())
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
+        .map(|jobs| split_job_names(&jobs))
         .unwrap_or_default();
     if !job_names.iter().any(|job| job == &entry.job_name) {
         job_names.push(entry.job_name.clone());
@@ -160,6 +182,39 @@ fn notify_ci_run_failed(db: &thegn_core::db::Db, entry: &CiLogEntry) {
             tracing::debug!(target: "thegn::ci_autofix", %error, "could not update CI run failure notification");
         }
     }
+}
+
+/// Split the `failed jobs: ` list of a `ci_run_failed` message back into job
+/// names. Names are joined with `, `, and provider job names contain that
+/// separator too (GitHub matrix jobs read `test (ubuntu, stable)`), so a
+/// piece that leaves a bracket open is joined with the pieces that close it.
+fn split_job_names(jobs: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut current = String::new();
+    let mut depth: i64 = 0;
+    for piece in jobs.split(", ") {
+        if depth > 0 {
+            current.push_str(", ");
+        }
+        current.push_str(piece);
+        for ch in piece.chars() {
+            match ch {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                _ => {}
+            }
+        }
+        if depth <= 0 {
+            depth = 0;
+            if !current.is_empty() {
+                names.push(std::mem::take(&mut current));
+            }
+        }
+    }
+    if !current.is_empty() {
+        names.push(current);
+    }
+    names
 }
 
 /// The human-authorized gate once the entry is read and the worktree's CURRENT provider context is known:
@@ -1534,6 +1589,45 @@ mod tests {
     }
 
     #[test]
+    fn no_pr_context_keeps_matrix_job_names_whole_and_stable() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let mut entry = CiLogEntry {
+            worktree: "/wt/ci".into(),
+            run_id: "200".into(),
+            job_name: "test (ubuntu, stable)".into(),
+            ..Default::default()
+        };
+        notify_ci_run_failed(&db, &entry);
+        entry.job_name = "test (macos, stable)".into();
+        notify_ci_run_failed(&db, &entry);
+
+        let expected =
+            "CI run 200 failed; failed jobs: test (macos, stable), test (ubuntu, stable)";
+        let notifications = db.get_all_notifications(usize::MAX).unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0].message, expected);
+
+        // Re-seeing a job already listed changes nothing and does not
+        // re-raise a notification the user has dismissed.
+        db.mark_notification_read(notifications[0].id).unwrap();
+        notify_ci_run_failed(&db, &entry);
+        let notifications = db.get_all_notifications(usize::MAX).unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0].message, expected);
+        assert!(notifications[0].read);
+    }
+
+    #[test]
+    fn job_name_split_keeps_bracketed_separators_and_drops_empty_names() {
+        assert_eq!(
+            split_job_names("a, build (x, y), lint [p, q], c"),
+            ["a", "build (x, y)", "lint [p, q]", "c"]
+        );
+        assert_eq!(split_job_names(", linux"), ["linux"]);
+        assert!(split_job_names("").is_empty());
+    }
+
+    #[test]
     // Positive control: legacy notification references still preserve provider context.
     fn notification_candidate_keeps_the_provider_context() {
         let notification = thegn_core::notification::Notification {
@@ -1595,6 +1689,39 @@ mod tests {
                 handoff.entry.context
             )
         );
+    }
+
+    #[test]
+    fn authorize_reports_a_candidate_whose_cached_log_is_gone_or_replaced() {
+        let fixture = Fixture::new();
+        let mut handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
+        let candidate = handoff.entry.candidate();
+
+        // Nothing cached for the candidate (retention or a context purge).
+        authorize(&handoff.config, &handoff.db, &candidate);
+        let notifications = handoff.db.get_unread_notifications().unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert!(notifications[0].message.contains("no longer current"));
+        assert_eq!(notifications[0].source_ref, candidate_ref_id(&candidate));
+
+        // The cache row now holds a re-run attempt of the same job.
+        handoff.entry.attempt = Some(2);
+        handoff.db.put_ci_log(&handoff.entry).unwrap();
+        authorize(&handoff.config, &handoff.db, &candidate);
+        assert_eq!(handoff.db.get_unread_notifications().unwrap().len(), 1);
+
+        assert!(!handoff.sentinel.exists());
+        assert_eq!(handoff.db.list_pr_queue().unwrap()[0].agent_attempts, 0);
+        assert!(handoff.db.claim_ci_autofix(&candidate).unwrap());
+
+        // Off mode stays silent even for a missing candidate.
+        handoff.config.ci.autofix.mode = CiAutofixMode::Off;
+        let missing = thegn_core::ci_log::CiLogCandidate {
+            run_id: "other-run".into(),
+            ..candidate
+        };
+        authorize(&handoff.config, &handoff.db, &missing);
+        assert_eq!(handoff.db.get_unread_notifications().unwrap().len(), 1);
     }
 
     #[test]

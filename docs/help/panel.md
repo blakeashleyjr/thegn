@@ -403,7 +403,10 @@ recorded context never re-fire. When a person authorizes a suggested CI fix,
 the worktree's current provider context is checked again before any claim or
 agent start. A mismatch starts nothing and records one `needs_human`
 notification per candidate; autofix mode `off` stays silent. An unknown
-current context matches only a cached log whose context is also unknown.
+current context matches no cached log, not even one whose context is also
+unknown. If the cached log a suggested fix names was dropped or replaced (by
+retention, a re-run attempt or a context purge), authorizing it starts nothing
+and records a `needs_human` notification asking you to refresh CI.
 CI autofix also keys its once-only claim by the provider's run attempt when one
 is reported (GitHub). A re-run attempt of the same job at the same commit is a
 new candidate, while an attempt is never claimed twice. An unknown attempt is

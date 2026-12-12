@@ -298,6 +298,14 @@ fully functional with no agent configured.
 - **THEN** a notification and a fix action appear, and no agent runs until
   the user invokes the action
 
+#### Scenario: Authorizing a suggestion whose cached log is gone
+
+- **WHEN** the user invokes a suggested fix after its cached log was dropped
+  or replaced (retention, a re-run attempt, or a provider-context purge)
+- **THEN** no candidate is claimed, no attempt is spent, no agent runs, and a
+  `needs_human` notification reports that the evidence is no longer current;
+  in mode `off` nothing is recorded
+
 #### Scenario: Auto mode refuses a stale or owned branch
 
 - **WHEN** `mode = "auto"` and a run fails whose head SHA is not the
