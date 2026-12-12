@@ -38,6 +38,34 @@ agent's inherited default credential home.
 - **THEN** launch resolution fails with a visible error instead of omitting the
   account assignment and using the agent's inherited default credential home
 
+### Requirement: Coding-agent account homes resolve to stable absolute paths
+
+An adopted account `dir` SHALL be injected as an absolute path: a leading `~`
+expands to the home directory, and a path still relative afterwards resolves
+against thegn's config directory, never the agent's working directory. A
+managed account home SHALL use a path component no longer than 255 bytes;
+a name whose canonical slug is longer is hashed like any non-canonical name.
+The provider inferred from an agent command SHALL come from its shell-word
+split program word, past leading `NAME=value` assignments and an `env`
+wrapper.
+
+#### Scenario: A relative adopted dir is the same in every worktree
+
+- **WHEN** an account sets `dir = "creds"`
+- **THEN** its credential home is `<config dir>/creds` for agents launched
+  from any worktree
+
+#### Scenario: A quoted program path still selects the provider
+
+- **WHEN** an agent command is `"/opt/My Tools/codex"` or `env X=1 codex`
+- **THEN** the codex provider is inferred and account switching applies
+
+#### Scenario: An overlong account name gets a creatable home
+
+- **WHEN** an all-alphanumeric account name is longer than 255 bytes
+- **THEN** its managed home component is a bounded hashed name and the home
+  can be created
+
 ### Requirement: Agents and tools are config-driven argv launchers
 
 thegn SHALL let users declare coding agents (`[[agents]]`) and per-worktree
