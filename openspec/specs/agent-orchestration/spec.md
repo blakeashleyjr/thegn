@@ -536,6 +536,13 @@ change.
 - **THEN** the same decisions result, and in particular a validation already
   recorded against the lane's current tip is not proposed again
 
+#### Scenario: A daemon pass uses one clock instant to gather and plan
+
+- **WHEN** the daemon gathers a lane whose worker liveness or approval expiry
+  depends on time
+- **THEN** it gathers those facts and plans the action with the same clock
+  value, so an approval cannot expire between gathering and planning
+
 #### Scenario: Work that may still be running is left alone
 
 - **WHEN** a roster row carries no record of its worker having exited
