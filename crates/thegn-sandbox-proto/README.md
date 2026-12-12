@@ -39,8 +39,9 @@ never meets half a surrogate pair.
 `decode_request_env` removes every request-prefixed entry — case-insensitively,
 because the Windows environment is — before it validates anything, so the
 remaining vector can go straight into the workload environment without leaking
-the request or a later proxy URL. Errors carry a fixed string or a chunk index
-only, never request content (B30).
+the request or a later proxy URL. It also rejects requests whose MXC policy is
+missing or present for the wrong mode, and CPU rates outside `1..=10000`.
+Errors carry fixed strings or a chunk index only, never request content (B30).
 
 ## `win_cmdline` — argv quoting
 
