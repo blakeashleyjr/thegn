@@ -2,6 +2,18 @@
 
 ## ADDED Requirements
 
+### Requirement: Graduated Claude Cloud worker environments are stable
+
+Claude Cloud `agent-only` environments SHALL remain available when the stable
+channel clamps experimental features. The stable clamp MUST NOT label these
+environments experimental or remove them from the loaded configuration.
+
+#### Scenario: Stable config keeps a Claude Cloud environment
+
+- **WHEN** a stable binary loads an `agent-only` environment configured with
+  `provider = "claude-cloud"`
+- **THEN** the environment remains in the loaded configuration
+
 ### Requirement: Agent-only placements refuse shell transport
 
 Thegn SHALL represent providers that accept worker requests but expose no shell

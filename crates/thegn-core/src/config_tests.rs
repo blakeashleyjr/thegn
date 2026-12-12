@@ -3894,8 +3894,8 @@ fn clamp_to_channel_drops_k8s_and_provider_envs_in_stable() {
 }
 
 #[test]
-fn cloud_workers_clamp_agent_only_envs_on_stable_and_keep_them_in_dev() {
-    use crate::channel::{Channel, Feature};
+fn cloud_workers_keep_agent_only_envs_on_stable_and_dev() {
+    use crate::channel::Channel;
     use crate::config::{EnvConfig, PlacementMode};
 
     let mut stable = Config {
@@ -3912,9 +3912,8 @@ fn cloud_workers_clamp_agent_only_envs_on_stable_and_keep_them_in_dev() {
         )]),
         ..Default::default()
     };
-    let clamped = stable.clamp_to_channel(Channel::Stable);
-    assert!(clamped.contains(&Feature::CloudWorkers), "{clamped:?}");
-    assert!(!stable.env.contains_key("cloud-dev"));
+    assert!(stable.clamp_to_channel(Channel::Stable).is_empty());
+    assert!(stable.env.contains_key("cloud-dev"));
 
     let mut dev = Config {
         env: BTreeMap::from([(

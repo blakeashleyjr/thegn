@@ -126,7 +126,7 @@ pub enum Feature {
     PrivateCopy,
     /// In-pane escalation requests. Added by WS00-P1-01; gating owned by WS11.
     Escalation,
-    /// Agent-only cloud workers; experimental until the first provider graduates.
+    /// Agent-only cloud workers; stable after Claude Cloud graduated (THE-2868).
     CloudWorkers,
 }
 
@@ -213,7 +213,7 @@ impl Feature {
             | Feature::AgentPresets
             | Feature::PrivateCopy
             | Feature::Escalation => Stability::Experimental,
-            Feature::CloudWorkers => Stability::Experimental,
+            Feature::CloudWorkers => Stability::Stable,
             // Voice graduated (2026-11-25): shippable on stable, still opt-in
             // via `[voice] enabled = true` and a model pull.
             Feature::PluginApps | Feature::Voice => Stability::Stable,
@@ -362,7 +362,7 @@ mod tests {
         );
         assert_eq!(&Feature::ALL[7..16], &Feature::PROGRAMME[..]);
         assert_eq!(Feature::ALL[16], Feature::CloudWorkers);
-        assert_eq!(Feature::CloudWorkers.stability(), Stability::Experimental);
-        assert!(!Feature::CloudWorkers.allowed_in(Channel::Stable));
+        assert_eq!(Feature::CloudWorkers.stability(), Stability::Stable);
+        assert!(Feature::CloudWorkers.allowed_in(Channel::Stable));
     }
 }

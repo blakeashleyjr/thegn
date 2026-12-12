@@ -74,12 +74,11 @@ that acquire a placement must call it before effects.
 
 ## Channel and event loop
 
-`Feature::CloudWorkers` is Experimental until a provider graduates. Stable
-config admission removes `agent-only` envs and surfaces the shared standard
-channel-disabled message; dev keeps them. Provider kinds remain owned by their
-provider issues. This change adds no event-loop work, render damage path, or
-SQLite schema. Polling and all adapter I/O stay outside core and return through
-existing service boundaries.
+`Feature::CloudWorkers` graduated to Stable with Claude Cloud (THE-2868). Stable
+config admission retains its `agent-only` envs; dev does too. Other provider
+kinds remain owned by their provider issues. This change adds no event-loop
+work, render damage path, or SQLite schema. Polling and all adapter I/O stay
+outside core and return through existing service boundaries.
 
 ## Home Manager
 

@@ -120,7 +120,7 @@ const OMITTED: &[(&str, &str)] = &[
     ("lead", "Lead meta agent is experimental and not exposed"),
     (
         "workers",
-        "cloud workers are dev-channel only and not exposed",
+        "cloud workers are stable and not exposed",
     ),
     (
         "usage.allow_network",
