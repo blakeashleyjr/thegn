@@ -197,13 +197,15 @@ use a host-aware implementation rather than a same-name public repository.
 - **WHEN** an enterprise repository has the same owner/name as a public repository
 - **THEN** the native public GitHub layer does not query or return that repository
 
-#### Scenario: CLI API calls follow an enterprise origin's host
+#### Scenario: CLI API calls match the selected GitHub host
 
-- **WHEN** the `gh` CLI layer reads or writes through `gh api` (review threads,
-  conversation, thread replies and resolves, inline comments, notifications,
-  viewer login) for a worktree whose origin is not on github.com
-- **THEN** the call passes `--hostname <origin host>` so it never reaches a
-  same-named github.com repository through gh's default host
+- **WHEN** the `gh` CLI layer reads or writes through `gh api` for a worktree
+  routed to the GitHub default or a configured GitHub Enterprise host
+- **THEN** repository-scoped calls require an origin authority matching that
+  selected forge and pass it as `--hostname`, including `github.com` when
+  selected, so ambient `GH_HOST` cannot redirect the request
+- **AND** the default account probe does not use the checkout origin to select
+  its host
 
 #### Scenario: Foreign URL path resembles a GitHub authority
 
