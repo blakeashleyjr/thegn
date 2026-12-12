@@ -1738,6 +1738,18 @@ mod tests {
     }
 
     #[test]
+    fn workers_approve_never_reaches_mcp_or_plugin() {
+        if let Some(approval) = lookup("workers.approve") {
+            assert!(!approval.surfaces.contains(Surface::Mcp));
+            assert!(!approval.surfaces.contains(Surface::Plugin));
+            assert!(
+                approval.surfaces.contains(Surface::Http)
+                    || approval.surfaces.contains(Surface::Cli)
+            );
+        }
+    }
+
+    #[test]
     fn streaming_caps_are_not_on_request_response_doors() {
         let attach = lookup("sessions.attach").unwrap();
         assert!(!attach.surfaces.contains(Surface::Mcp));

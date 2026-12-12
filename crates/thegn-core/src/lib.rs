@@ -482,6 +482,7 @@ pub mod trust_class;
 pub mod url_launch;
 pub mod usage;
 pub mod worker;
+pub mod worker_untrusted;
 pub mod usage_alert;
 pub mod usage_tokens;
 pub mod usage_view;
