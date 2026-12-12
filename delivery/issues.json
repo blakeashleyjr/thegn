@@ -678,6 +678,13 @@
       ]
     },
     {
+      "issue": "THE-2069",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "add-sandbox-runtime-endpoints"
+      ]
+    },
+    {
       "issue": "THE-2080",
       "project": "Sandbox & Remote 00: Shared contracts",
       "changes": [

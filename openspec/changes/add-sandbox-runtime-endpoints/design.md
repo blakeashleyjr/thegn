@@ -48,3 +48,41 @@ usable product capture remain candidates and must not be auto-selected.
 The Linux CLI diagnostics above are retained as host observations, but do not
 qualify Docker Engine or Podman presets because no corresponding runtime could
 be reached and Podman's privilege mode was unknown.
+
+The updated script was reviewed on 2026-12-12. It keeps intermediate evidence
+in a mode-0700 staging directory under `--out`, redacts each capture before it
+is published, and moves only the completed `runtimes/` tree into place. It
+rejects an existing `runtimes/` destination rather than following a symlink or
+overwriting earlier evidence. Docker results are kept in a distinct directory
+per context and remain unqualified until product identity and product version
+are independently established; a context name or daemon version alone is not
+product provenance.
+
+Podman machine list and inspect probes are skipped by default because Podman
+may create provider-specific host directories even when it finds no machines.
+They may be enabled with `SPIKE_PODMAN_MACHINE_DIRS_SAFE=yes` only after the
+operator confirms that every supported provider's runtime, config, and
+image-cache directories already exist. In that mode the script parses the
+machine list, passes each discovered name to
+`podman machine inspect` without a format option, associates its listed
+`VMType`, and checks for the state, rootful flag, and connection information.
+
+nerdctl installability check (2026-12-12): `nerdctl` is absent from `PATH` on
+this Linux host. Whether it can be installed without root was not verified,
+and no rootless installation or usable containerd endpoint was established.
+The required real create/exec/rm lifecycle therefore could not be performed.
+This is an install/runtime blocker for this capture; nerdctl remains
+`Unverified` until installation feasibility and that lifecycle are checked on
+a host with a real installation.
+
+Before committing any capture, a maintainer must manually review it for
+credentials, registry authentication data, private hostnames, and private
+endpoints. Automated redaction covers local usernames, home paths, SSH
+user-host endpoints, and Podman `RemoteUsername`, but cannot reliably identify
+all credentials or private hostnames. The current checked-in diagnostics were
+reviewed and contain no apparent credentials, identifying user names, or home
+paths.
+
+WS02-P3-01 owns the remaining endpoint design and completes this change. This
+stub records the shipped evidence-capture behavior and its current
+qualification decisions only.

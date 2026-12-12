@@ -602,6 +602,18 @@
       "summary": "An ordered operation policy in front of `tools.run` and launch admission is specified and unstarted; WS02-P5-12 implements it."
     },
     {
+      "change": "add-sandbox-runtime-endpoints",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2069",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "Real runtime evidence is captured with output-boundary protections; product qualification remains open for unavailable or unproven installs."
+    },
+    {
       "change": "add-sandboxed-merge-gate",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
