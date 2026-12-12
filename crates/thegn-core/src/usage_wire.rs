@@ -18,11 +18,12 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::proxy::stats::{Agg, NamedAgg, Rollup};
-use crate::usage::{AccountUsage, TokenTotals, UsageState, UsageWindow};
+use crate::usage::{AccountUsage, TokenTotals, UsageReason, UsageState, UsageWindow};
 use crate::usage_tokens::{TokenRollup, TranscriptTokens};
 use crate::view::{
     ProxyAggView, ProxyNamedAggView, ProxySpendView, TranscriptTokensView, UsageAccountView,
-    UsageSamplePoint, UsageStateView, UsageTokenTotalsView, UsageTokensView, UsageView,
+    UsageReasonView, UsageSamplePoint, UsageStateView, UsageTokenTotalsView, UsageTokensView,
+    UsageView,
     UsageWindowView,
 };
 
@@ -78,6 +79,45 @@ fn account(a: &AccountUsage) -> UsageAccountView {
             reasoning_output: t.reasoning_output,
             total: t.total,
         }),
+        fetched_at: a.fetched_at,
+        observed_at: a.observed_at,
+        stale: a.stale,
+        reason: reason(&a.reason),
+    }
+}
+
+fn reason(r: &UsageReason) -> UsageReasonView {
+    let (code, detail, status) = match r {
+        UsageReason::ConsentOff => ("consent_off", None, None),
+        UsageReason::SignedOut => ("signed_out", None, None),
+        UsageReason::SessionExpired => ("session_expired", None, None),
+        UsageReason::RateLimited { retry_after } => ("rate_limited", retry_after.clone(), None),
+        UsageReason::Unreachable => ("unreachable", None, None),
+        UsageReason::Http(status) => ("http", None, Some(*status)),
+        UsageReason::NotInstalled => ("not_installed", None, None),
+        UsageReason::NoSessions => ("no_sessions", None, None),
+        UsageReason::Other(text) => ("other", Some(text.clone()), None),
+    };
+    UsageReasonView {
+        code: code.to_string(),
+        detail,
+        status,
+    }
+}
+
+fn reason_back(r: &UsageReasonView) -> UsageReason {
+    match r.code.as_str() {
+        "consent_off" => UsageReason::ConsentOff,
+        "signed_out" => UsageReason::SignedOut,
+        "session_expired" => UsageReason::SessionExpired,
+        "rate_limited" => UsageReason::RateLimited {
+            retry_after: r.detail.clone(),
+        },
+        "unreachable" => UsageReason::Unreachable,
+        "http" => UsageReason::Http(r.status.unwrap_or_default()),
+        "not_installed" => UsageReason::NotInstalled,
+        "no_sessions" => UsageReason::NoSessions,
+        _ => UsageReason::Other(r.detail.clone().unwrap_or_default()),
     }
 }
 
@@ -197,6 +237,10 @@ fn account_back(a: &UsageAccountView) -> AccountUsage {
             reasoning_output: t.reasoning_output,
             total: t.total,
         }),
+        fetched_at: a.fetched_at,
+        observed_at: a.observed_at,
+        stale: a.stale,
+        reason: reason_back(&a.reason),
     }
 }
 

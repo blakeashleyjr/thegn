@@ -345,18 +345,16 @@ impl<'de> Deserialize<'de> for TopicId {
 }
 
 impl JsonSchema for TopicId {
-    fn schema_name() -> String {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
         "TopicId".into()
     }
 
-    fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
-        let mut schema = generator.subschema_for::<String>().into_object();
-        schema.metadata().description = Some(
-            "A view topic: `sessions`, `worktrees`, `status`, `config`, `weather`, `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `calendar:<yyyy-mm>` or \
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "description": "A view topic: `sessions`, `worktrees`, `status`, `config`, `weather`, `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `calendar:<yyyy-mm>` or \
              `panel:<percent-encoded worktree path>`; any other string is an unknown topic."
-                .into(),
-        );
-        schema.into()
+        })
     }
 }
 
@@ -968,6 +966,28 @@ pub struct UsageAccountView {
     /// The credential home the row was read from, as a (lossy) path string.
     pub home: Option<String>,
     pub tokens: Option<UsageTokenTotalsView>,
+    /// When the provider last answered for this account (epoch seconds).
+    pub fetched_at: Option<i64>,
+    /// When this row was last observed by a gather (epoch seconds).
+    pub observed_at: Option<i64>,
+    /// The row carries last-good numbers from an earlier gather.
+    pub stale: bool,
+    /// Structured counterpart to `note`.
+    pub reason: UsageReasonView,
+}
+
+/// Why an account's live usage could not be read, as an open code so an older
+/// client tolerates a reason it does not know (`code` is snake_case:
+/// `consent_off`, `signed_out`, `session_expired`, `rate_limited`,
+/// `unreachable`, `http`, `not_installed`, `no_sessions`, `other`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct UsageReasonView {
+    pub code: String,
+    /// Free text (`other`) or the retry hint (`rate_limited`).
+    pub detail: Option<String>,
+    /// HTTP status for `http`.
+    pub status: Option<u16>,
 }
 
 /// One history sample of a window's `used_percent`.

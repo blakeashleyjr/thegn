@@ -27,6 +27,12 @@ fn account(state: UsageState) -> AccountUsage {
             reasoning_output: 4,
             total: 10,
         }),
+        fetched_at: Some(1_799_999_000),
+        observed_at: Some(1_799_999_100),
+        stale: true,
+        reason: crate::usage::UsageReason::RateLimited {
+            retry_after: Some("60".into()),
+        },
     }
 }
 

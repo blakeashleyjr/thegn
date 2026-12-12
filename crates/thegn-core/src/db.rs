@@ -1232,6 +1232,7 @@ impl Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
             _slot: None,
+            _live: LiveHandle::new(),
         }))
     }
 
