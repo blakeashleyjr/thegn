@@ -129,6 +129,12 @@ pub(crate) fn parse_list_output(out: &str) -> Result<Vec<FileEntry>> {
             valid_remote_component(name),
             "provider returned an unsafe path component"
         );
+        // `run_exec` decodes output lossily: a non-UTF-8 name arrives with
+        // U+FFFD and would name a different (or no) file on the way back.
+        ensure!(
+            !name.contains(char::REPLACEMENT_CHARACTER),
+            "vercel: a sandbox file name is not valid UTF-8"
+        );
         let is_dir = match kind {
             "d" => true,
             "f" => false,
@@ -369,6 +375,8 @@ mod tests {
             "x\t1\tok\0",
             "f\tnope\tok\0",
             "f\t1\0",
+            // A non-UTF-8 name, as `run_exec`'s lossy decode hands it over.
+            "f\t1\tbad\u{FFFD}name\0",
         ] {
             assert!(parse_list_output(out).is_err(), "accepted {out:?}");
         }

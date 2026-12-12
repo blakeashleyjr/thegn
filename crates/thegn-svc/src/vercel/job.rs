@@ -167,11 +167,13 @@ pub const LAUNCH_SCRIPT: &str = r#"fail() { echo "thegn-job-launch-failed: $1" >
 cwd=$1
 home=$2
 shift 2
+# Captured once: the musl fallback below prepends assignments to "$@".
+recipe=$1
 rustup_home=${RUSTUP_HOME:-${HOME:-}/.rustup}
 [ -n "${PATH:-}" ] || fail path
 mkdir -p -- "$home/tmp" "$home/cargo" "$home/target" || fail dirs
 cd -- "$cwd" || fail cwd
-if [ "$1" = cargo ] && ! command -v cargo >/dev/null 2>&1; then
+if [ "$recipe" = cargo ] && ! command -v cargo >/dev/null 2>&1; then
     # The default sandbox image has no Rust toolchain: install a minimal one
     # into the per-attempt home before the recipe starts.
     command -v curl >/dev/null 2>&1 || fail "no-cargo-and-no-curl: the sandbox image has no Rust toolchain and cannot fetch one; use a runtime image that provides cargo"
@@ -184,7 +186,7 @@ if [ "$1" = cargo ] && ! command -v cargo >/dev/null 2>&1; then
     PATH="$home/cargo/bin:$PATH"
     command -v cargo >/dev/null 2>&1 || fail "no-cargo: cargo is missing after the rustup install"
 fi
-if [ "$1" = cargo ] && ! command -v cc >/dev/null 2>&1; then
+if [ "$recipe" = cargo ] && ! command -v cc >/dev/null 2>&1; then
     # Rust links through `cc`: reuse gcc or clang when the image has one rather
     # than installing (a deny-egress sandbox cannot reach a package repository).
     for alt in gcc clang; do
@@ -195,7 +197,7 @@ if [ "$1" = cargo ] && ! command -v cc >/dev/null 2>&1; then
         fi
     done
 fi
-if [ "$1" = cargo ] && ! command -v cc >/dev/null 2>&1; then
+if [ "$recipe" = cargo ] && ! command -v cc >/dev/null 2>&1; then
     # Rust links through `cc`; minimal images ship none.
     echo "thegn-job-launch: installing a C linker" >&2
     sudo=
@@ -238,7 +240,7 @@ if [ "$1" = cargo ] && ! command -v cc >/dev/null 2>&1; then
         command -v cc >/dev/null 2>&1 || fail "no C linker (cc) after the package install"
     fi
 fi
-if [ "$1" = cargo ]; then
+if [ "$recipe" = cargo ]; then
     # A rustc can take ~3 GB, so cargo's default one-job-per-CPU parallelism
     # OOM-kills the build on a memory-tight sandbox (4 vCPU / 8 GB). Unless the
     # sandbox already sets it, use floor(MemTotal / 3 GiB) jobs, at least 1 and
@@ -2224,6 +2226,71 @@ mod tests {
         let jobs = LAUNCH_SCRIPT.find("CARGO_BUILD_JOBS=$jobs").unwrap();
         assert!(jobs < LAUNCH_SCRIPT.find("for v in HTTP_PROXY").unwrap());
         assert!(jobs < LAUNCH_SCRIPT.find("exec env -i").unwrap());
+    }
+
+    /// Run [`LAUNCH_SCRIPT`] for `cargo test` against a stub toolchain on an
+    /// x86_64 root image with no C linker and no package manager, so the musl
+    /// fallback is taken. Returns the environment the stub `cargo` saw, or
+    /// `None` when the host lacks a tool the run needs.
+    fn launch_with_musl_fallback() -> Option<String> {
+        use std::os::unix::fs::PermissionsExt;
+        let real = |tool: &str| {
+            ["/usr/bin", "/bin"]
+                .iter()
+                .map(|dir| Path::new(dir).join(tool))
+                .find(|path| path.exists())
+        };
+        let tmp = tempfile::tempdir().ok()?;
+        let bin = tmp.path().join("bin");
+        let checkout = tmp.path().join("co");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&bin).ok()?;
+        std::fs::create_dir_all(&checkout).ok()?;
+        for tool in ["mkdir", "grep", "env"] {
+            std::os::unix::fs::symlink(real(tool)?, bin.join(tool)).ok()?;
+        }
+        for (tool, body) in [
+            ("id", "echo 0"),
+            ("uname", "echo x86_64"),
+            ("rustup", "exit 0"),
+            ("cargo", "env"),
+        ] {
+            let path = bin.join(tool);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).ok()?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).ok()?;
+        }
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", LAUNCH_SCRIPT, "thegn-job"])
+            .arg(&checkout)
+            .arg(&home)
+            .args(["cargo", "test"])
+            .env_clear()
+            .env("PATH", &bin)
+            .env("CARGO_BUILD_JOBS", "3")
+            .output()
+            .ok()?;
+        assert!(
+            out.status.success(),
+            "launcher failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    #[test]
+    fn the_musl_fallback_keeps_the_cargo_job_bound() {
+        let Some(env) = launch_with_musl_fallback() else {
+            return;
+        };
+        assert!(
+            env.lines()
+                .any(|line| line == "CARGO_BUILD_TARGET=x86_64-unknown-linux-musl"),
+            "the musl fallback was not taken: {env}"
+        );
+        assert!(
+            env.lines().any(|line| line == "CARGO_BUILD_JOBS=3"),
+            "the musl fallback dropped CARGO_BUILD_JOBS: {env}"
+        );
     }
 
     #[test]
