@@ -127,6 +127,18 @@ pub struct ManagedTool {
     layout: Layout,
 }
 
+/// Whether a name is safe and supported as a managed tool identifier. This is
+/// shared by config admission and host-side installation before path access.
+pub fn valid_tool_name(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value != "."
+        && value != ".."
+        && !matches!(value.as_bytes()[0], b'-' | b'.')
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
 /// A user-configured override for a managed tool (`[managed_tools.<name>]`): an
 /// explicit binary path (highest-priority tier) plus optional extra arguments.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

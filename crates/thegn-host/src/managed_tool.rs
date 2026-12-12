@@ -924,16 +924,6 @@ where
     env
 }
 
-fn valid_tool_name(value: &str) -> bool {
-    (1..=64).contains(&value.len())
-        && value != "."
-        && value != ".."
-        && !matches!(value.as_bytes()[0], b'-' | b'.')
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-}
-
 fn valid_npm_package(value: &str) -> bool {
     if value.len() > 214 || value.is_empty() {
         return false;
@@ -1241,7 +1231,7 @@ pub fn acquire(tool: &ManagedTool, host_install: HostInstall) -> Result<()> {
     match &tool.source {
         Source::Npm { package } => {
             anyhow::ensure!(
-                valid_tool_name(&tool.name),
+                thegn_core::managed_tool::valid_tool_name(&tool.name),
                 "invalid tool name: {:?}",
                 tool.name
             );
@@ -1311,7 +1301,7 @@ pub fn acquire(tool: &ManagedTool, host_install: HostInstall) -> Result<()> {
         }
         Source::Cargo { crate_name } => {
             anyhow::ensure!(
-                valid_tool_name(&tool.name),
+                thegn_core::managed_tool::valid_tool_name(&tool.name),
                 "invalid tool name: {:?}",
                 tool.name
             );
@@ -1442,6 +1432,11 @@ pub(crate) fn install_with(
     force: bool,
     host_install: HostInstall,
 ) -> Result<()> {
+    anyhow::ensure!(
+        thegn_core::managed_tool::valid_tool_name(&tool.name),
+        "invalid tool name: {:?}",
+        tool.name
+    );
     if !tool.needs_install(force) {
         let Some((source, package)) = provenance_source(tool) else {
             return Ok(());
@@ -2849,7 +2844,11 @@ mod tests {
             (".hidden", false),
             ("", false),
         ] {
-            assert_eq!(valid_tool_name(value), expected, "tool name {value:?}");
+            assert_eq!(
+                thegn_core::managed_tool::valid_tool_name(value),
+                expected,
+                "tool name {value:?}"
+            );
         }
     }
 

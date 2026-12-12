@@ -81,6 +81,29 @@ impl<'a> DocsRouter<'a> {
 
     /// Handle one JSON-RPC request and return the response value.
     pub fn handle(&self, req_raw: &Value) -> Value {
+        let valid_envelope = req_raw.as_object().is_some_and(|object| {
+            object.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+                && object.get("method").is_some_and(Value::is_string)
+                && object.get("id").is_none_or(|id| {
+                    id.is_null() || id.is_string() || id.is_number()
+                })
+                && object
+                    .get("params")
+                    .is_none_or(|params| params.is_object() || params.is_array())
+        });
+        if !valid_envelope {
+            let id = req_raw
+                .get("id")
+                .filter(|id| id.is_null() || id.is_string() || id.is_number())
+                .cloned()
+                .unwrap_or(Value::Null);
+            return serde_json::to_value(JsonRpcResponse::error(
+                id,
+                -32600,
+                "Invalid Request: invalid JSON-RPC request envelope",
+            ))
+            .unwrap();
+        }
         let req: JsonRpcRequest = match serde_json::from_value(req_raw.clone()) {
             Ok(r) => r,
             Err(e) => {
@@ -409,16 +432,15 @@ mod tests {
     #[test]
     fn mcp_unknown_tool_error() {
         let reg = registry();
-        let r =
-            router(&reg, json!({})).with_state(StateRouter::new(vec![], |_, _| Ok(json!(null))));
+        let r = router(&reg, json!({})).with_state(StateRouter::new(vec![], |_, _| {
+            Ok(json!(null))
+        }));
         let response = call(&r, "not_a_tool", json!({}));
         assert_eq!(response["error"]["code"], -32601);
-        assert!(
-            response["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("not_a_tool")
-        );
+        assert!(response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not_a_tool"));
     }
 
     #[test]
@@ -526,6 +548,19 @@ mod tests {
         let resp = r.handle(&json!({ "jsonrpc": "2.0", "id": {"x": 1}, "method": 3 }));
         assert_eq!(resp["error"]["code"], -32600, "{resp}");
         assert_eq!(resp["id"], Value::Null);
+    }
+
+    #[test]
+    fn invalid_jsonrpc_version_and_structured_id_are_invalid_requests() {
+        let reg = registry();
+        let r = router(&reg, json!({}));
+        let wrong_version = r.handle(&json!({ "jsonrpc": "1.0", "id": 7, "method": "ping" }));
+        assert_eq!(wrong_version["error"]["code"], -32600, "{wrong_version}");
+        assert_eq!(wrong_version["id"], 7);
+
+        let structured_id = r.handle(&json!({ "jsonrpc": "2.0", "id": {}, "method": "ping" }));
+        assert_eq!(structured_id["error"]["code"], -32600, "{structured_id}");
+        assert_eq!(structured_id["id"], Value::Null);
     }
 
     #[test]
