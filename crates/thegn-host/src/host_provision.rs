@@ -101,6 +101,12 @@ fn acquire_container_lease(
     acquire_container_lease_in(&lock_dir, env_name, container)
 }
 
+/// The skip warning when the host's exec channel cannot be opened or probed;
+/// carries the cause so an auth refusal is not reported as a bare "unreachable".
+fn exec_unreachable_warning(error: &thegn_core::transport_error::ClassifiedErr) -> String {
+    format!("host worktree pipeline: host unreachable for exec: {error}")
+}
+
 fn container_home(probe: Result<(bool, String, String), String>) -> Result<String, String> {
     let (ok, out, stderr) =
         probe.map_err(|error| format!("container HOME probe failed: {error}"))?;
@@ -205,8 +211,8 @@ pub(crate) fn provision_worktree_on_host(
             return None;
         }
     };
-    if owned.connect().is_err() || owned.probe().is_err() {
-        thegn_core::msg::warn("host worktree pipeline: host unreachable for exec");
+    if let Err(error) = owned.connect().and_then(|()| owned.probe().map(drop)) {
+        thegn_core::msg::warn(&exec_unreachable_warning(&error));
         return None;
     }
     let runner: &OciRunner = &owned;
@@ -1077,6 +1083,19 @@ mod tests {
                 ..envplan::PlanOpts::default()
             },
         )
+    }
+
+    #[test]
+    fn exec_unreachable_warning_carries_the_cause() {
+        let error = thegn_core::transport_error::ClassifiedErr::transient(
+            "ssh: Permission denied (publickey)",
+        );
+        let warning = exec_unreachable_warning(&error);
+        assert!(warning.contains("host unreachable for exec"), "{warning}");
+        assert!(
+            warning.contains("Permission denied (publickey)"),
+            "{warning}"
+        );
     }
 
     #[test]

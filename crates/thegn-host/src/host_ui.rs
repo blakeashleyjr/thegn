@@ -428,6 +428,20 @@ pub(crate) fn drive_host(
     status
 }
 
+/// Why `c` cannot record a useful install grant for this host: a config
+/// `install_runtime = "never"` beats any persisted answer
+/// (`host_flow::consent_answer`), so offering the grant would promise an
+/// install that provisioning then refuses.
+fn grant_refusal(h: &HostSnapshot) -> Option<String> {
+    (h.consent == "never (config)").then(|| {
+        format!(
+            "host {}: [host.{}] sets install_runtime = \"never\"; c cannot override it \
+             (install a runtime yourself or set it to \"ask\")",
+            h.name, h.name
+        )
+    })
+}
+
 /// A `Section::Hosts` action key: `p` provision, `r` re-probe (reset the
 /// probe TTL, then provision), `c` grant install consent (confirmed), `x`
 /// forget the cached host state (confirmed). Returns whether the key was
@@ -453,6 +467,10 @@ pub(crate) fn panel_key(
             true
         }
         Char('c') => {
+            if let Some(refusal) = grant_refusal(h) {
+                model.status = refusal;
+                return true;
+            }
             *active_menu = Some(crate::menu::confirm_menu(
                 format!("⚙ grant install on {name}?"),
                 format!(
@@ -805,6 +823,24 @@ mod tests {
             !plain.contains("c grants"),
             "c cannot override config never: {plain}"
         );
+    }
+
+    #[test]
+    fn grant_is_refused_when_config_says_never() {
+        let mut h = HostSnapshot {
+            name: "ws".into(),
+            consent: consent_label(InstallConsent::Never, None),
+            ..Default::default()
+        };
+        let refusal = grant_refusal(&h).expect("config never must refuse the grant");
+        assert!(
+            refusal.contains("[host.ws]") && refusal.contains("cannot override"),
+            "{refusal}"
+        );
+        for policy in [InstallConsent::Ask, InstallConsent::Auto] {
+            h.consent = consent_label(policy, None);
+            assert_eq!(grant_refusal(&h), None, "{}", h.consent);
+        }
     }
 
     #[test]
