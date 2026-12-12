@@ -54,7 +54,7 @@ pub(crate) enum PasteImageOutcome {
 }
 
 /// Spawn the off-loop worker: read the clipboard image, gate it, drop it (local
-/// or remote), sweep stale drops, and send a [`PasteImageOutcome`] + waker pulse.
+/// or remote), sweep stale drops, and send a `PasteImageOutcome` + waker pulse.
 ///
 /// `worktree` is the focused tab's worktree path (used to resolve the pane's
 /// `GitLoc` **off-loop** — `GitLoc::for_worktree_checked` opens the DB); `pane` is echoed
@@ -79,7 +79,7 @@ pub(crate) fn spawn(
 }
 
 /// The whole worker body, factored out so it is straight-line and testable in
-/// parts. Never reads the clipboard unless called (i.e. only from [`spawn`]).
+/// parts. Never reads the clipboard unless called (i.e. only from `spawn`).
 fn run(worktree: &Path, pane: u32, cfg: &ClipboardConfig) -> PasteImageOutcome {
     let Some(bytes) = crate::clipboard::read_image() else {
         return PasteImageOutcome::NoImage;
@@ -219,7 +219,7 @@ fn local_drop(cfg: &ClipboardConfig, name: &str, bytes: &[u8]) -> Result<String,
     write_drop_to_dir(&local_drop_dir(), cfg.keep_hours, name, bytes)
 }
 
-/// The dir-explicit core of [`local_drop`], so the write/perms/sweep are
+/// The dir-explicit core of `local_drop`, so the write/perms/sweep are
 /// unit-testable against a tmp dir without touching the process environment.
 fn write_drop_to_dir(
     dir: &Path,
@@ -261,11 +261,11 @@ fn write_drop_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Captured output and process result from one remote drop command.
-struct DriveOutcome {
-    success: bool,
-    timed_out: bool,
-    stdout: String,
-    stderr: String,
+pub(crate) struct DriveOutcome {
+    pub(crate) success: bool,
+    pub(crate) timed_out: bool,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
 }
 
 /// Run the remote drop command with `payload` on stdin under the shared
@@ -276,7 +276,7 @@ struct DriveOutcome {
 /// paste worker until it exits. Success also requires the whole payload to have
 /// been written: a remote that exits 0 after a short read must not be reported
 /// as a delivered image.
-fn drive_child(
+pub(crate) fn drive_child(
     mut cmd: std::process::Command,
     payload: &[u8],
     timeout: std::time::Duration,
@@ -338,7 +338,7 @@ fn remote_drop(
     name: &str,
     bytes: &[u8],
 ) -> Result<String, String> {
-    let script = paste_drop::remote_drop_script(&cfg.remote_dir, name, cfg.keep_hours);
+    let script = paste_drop::remote_drop_script(&cfg.remote_dir, name, cfg.keep_hours, bytes.len());
     let cmd = loc.sh_command(&script);
     let outcome = drive_child(cmd, bytes, REMOTE_DROP_TIMEOUT, REMOTE_DROP_OUTPUT_CAP)?;
     if outcome.timed_out {
@@ -481,64 +481,6 @@ mod tests {
             elapsed < std::time::Duration::from_secs(10),
             "deadline should stop the child promptly, elapsed: {elapsed:?}"
         );
-    }
-
-    /// A descendant that inherits the output pipes must not hold the paste
-    /// worker past the deadline. The old driver killed only the direct child,
-    /// then joined its pipe readers, which waited for the grandchild's EOF.
-    #[cfg(unix)]
-    #[test]
-    fn drive_child_deadline_is_not_held_by_a_pipe_holding_grandchild() {
-        let mut cmd = std::process::Command::new("sh");
-        cmd.args(["-c", "sleep 20 & exec sleep 20"]);
-        let started = std::time::Instant::now();
-
-        let outcome = drive_child(cmd, &[], std::time::Duration::from_millis(300), 4096)
-            .expect("timed-out child is reaped");
-        let elapsed = started.elapsed();
-
-        assert!(outcome.timed_out);
-        assert!(!outcome.success);
-        assert!(
-            elapsed < std::time::Duration::from_secs(10),
-            "a grandchild holding the pipes must not extend the deadline, elapsed: {elapsed:?}"
-        );
-    }
-
-    /// The same holder after a successful exit: the path is reported promptly
-    /// instead of after the grandchild finishes.
-    #[cfg(unix)]
-    #[test]
-    fn drive_child_success_is_not_held_by_a_pipe_holding_grandchild() {
-        let mut cmd = std::process::Command::new("sh");
-        cmd.args(["-c", "cat >/dev/null; sleep 20 & echo /remote/img.png"]);
-        let started = std::time::Instant::now();
-
-        let outcome = drive_child(cmd, b"png", std::time::Duration::from_secs(15), 4096)
-            .expect("child completes");
-        let elapsed = started.elapsed();
-
-        assert!(outcome.success, "stderr: {}", outcome.stderr);
-        assert_eq!(outcome.stdout.trim(), "/remote/img.png");
-        assert!(
-            elapsed < std::time::Duration::from_secs(10),
-            "elapsed: {elapsed:?}"
-        );
-    }
-
-    /// A remote that exits 0 without reading the image has not delivered it.
-    #[cfg(unix)]
-    #[test]
-    fn drive_child_short_read_with_a_zero_exit_is_not_success() {
-        let mut cmd = std::process::Command::new("sh");
-        cmd.args(["-c", "exec 0<&-; echo /remote/img.png"]);
-
-        let payload = vec![7_u8; 300_000];
-        let outcome = drive_child(cmd, &payload, std::time::Duration::from_secs(20), 4096)
-            .expect("child status is returned");
-
-        assert!(!outcome.success, "a truncated image must not be pasted");
-        assert!(!outcome.stderr.trim().is_empty());
     }
 
     #[test]

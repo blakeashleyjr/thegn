@@ -503,7 +503,7 @@ fn done_marker(completed: bool) -> &'static str {
 }
 
 /// Write that marker into an open handle: the exact shape the DB task closes
-/// over, so a test can round-trip it against [`startup_db_state`].
+/// over, so a test can round-trip it against `startup_db_state`.
 fn mark_done(db: &thegn_core::db::Db, completed: bool) -> anyhow::Result<()> {
     db.set_ui_state("", crate::onboarding::UI_STATE_KEY, done_marker(completed))?;
     // The tour and wizard own the keymap step but write a preset only when it
@@ -534,6 +534,7 @@ fn run_effects(
     let path = Config::path();
     let mut wrote = 0usize;
     let mut errs: Vec<String> = Vec::new();
+    let mut saved_host: Option<(String, String)> = None;
     for op in effects.writes {
         let r = match op {
             WriteOp::Set { key, value } => thegn_core::config_write::set_key(&path, &key, &value),
@@ -541,7 +542,11 @@ fn run_effects(
                 thegn_core::config_write::set_string_array(&path, &key, &items)
             }
             WriteOp::Host { name, ssh } => {
-                thegn_core::config_write::upsert_host(&path, &name, &ssh)
+                let result = thegn_core::config_write::upsert_host(&path, &name, &ssh);
+                if result.is_ok() {
+                    saved_host = Some((name, ssh));
+                }
+                result
             }
             WriteOp::KeymapPreset(preset) => {
                 model.status = super::apply_keymap_preset(&preset, cfg);
@@ -595,14 +600,8 @@ fn run_effects(
         }
     }
     // Never swallow a failed write — saving config IS the wizard's primary path.
-    if !errs.is_empty() {
-        model.status = format!("setup: save failed — {}", errs.join("; "));
-    } else if wrote > 0 && !applied.keymap_changed {
-        model.status = format!(
-            "setup: saved {wrote} setting{} to {}",
-            if wrote == 1 { "" } else { "s" },
-            path.display()
-        );
+    if let Some(status) = write_status(&path, wrote, &errs, applied.keymap_changed) {
+        model.status = status;
     }
     // Live theme preview: apply the previewed preset to the runtime palette
     // (colors land on the next repaint; the caller sets `dirty`). Not persisted
@@ -612,7 +611,9 @@ fn run_effects(
         crate::chrome::set_palette(onboarding_palette(cfg, &name, user_themes));
     }
     if let Some(req) = effects.probe {
-        spawn_probe(req, refresh_tx.clone(), waker.clone());
+        if should_spawn_probe(&req, saved_host.as_ref()) {
+            spawn_probe(req, refresh_tx.clone(), waker.clone());
+        }
     }
     if effects.login {
         spawn_wait_tab(
@@ -625,6 +626,25 @@ fn run_effects(
             center,
             applied,
         );
+    }
+}
+
+fn write_status(
+    path: &std::path::Path,
+    wrote: usize,
+    errors: &[String],
+    keymap_changed: bool,
+) -> Option<String> {
+    if !errors.is_empty() {
+        Some(format!("setup: save failed — {}", errors.join("; ")))
+    } else if wrote > 0 && !keymap_changed {
+        Some(format!(
+            "setup: saved {wrote} setting{} to {}",
+            if wrote == 1 { "" } else { "s" },
+            path.display()
+        ))
+    } else {
+        None
     }
 }
 
@@ -814,13 +834,21 @@ fn probe_host(name: String, ssh: &str) -> ProbeResult {
     }
 }
 
+fn should_spawn_probe(req: &ProbeRequest, saved_host: Option<&(String, String)>) -> bool {
+    match req {
+        ProbeRequest::Host { name, ssh } => saved_host
+            .is_some_and(|(saved_name, saved_ssh)| saved_name == name && saved_ssh == ssh),
+        _ => true,
+    }
+}
+
 /// Split `user@box[:port]` the way the host writer (`config_write::upsert_host`)
 /// does: a digit suffix is a port, and one that is out of range or zero is an
 /// error, never a silent fall back to 22. Probing port 22 for `box:99999`
 /// reported the host reachable while the save of that same value failed.
 fn probe_target(ssh: &str) -> Result<(String, u16), String> {
     let ssh = ssh.trim();
-    match ssh.rsplit_once(':') {
+    let target = match ssh.rsplit_once(':') {
         Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
             match p.parse::<u16>() {
                 Ok(port) if port != 0 && !h.is_empty() => Ok((h.to_string(), port)),
@@ -830,7 +858,10 @@ fn probe_target(ssh: &str) -> Result<(String, u16), String> {
             }
         }
         _ => Ok((ssh.to_string(), 22)),
-    }
+    }?;
+    thegn_core::config_validate::validate_ssh_host_setting("host.onboarding.ssh.host", &target.0)
+        .map_err(|_| format!("invalid ssh target {ssh:?} (want user@host[:port])"))?;
+    Ok(target)
 }
 
 #[cfg(test)]
@@ -854,6 +885,28 @@ mod tests {
                 "{bad} must not be probed on a fallback port"
             );
         }
+        for bad in ["-oProxyCommand=touch /tmp/pwned", "me@-box", "me@box:option"] {
+            assert!(probe_target(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn failed_host_write_preserves_save_error_and_does_not_schedule_probe() {
+        let probe = ProbeRequest::Host {
+            name: "build-host-1".into(),
+            ssh: "me@box".into(),
+        };
+        let saved_host: Option<(String, String)> = None;
+        let should_spawn = should_spawn_probe(&probe, saved_host.as_ref());
+        let status = write_status(
+            std::path::Path::new("/config.toml"),
+            0,
+            &["config is not writable".to_string()],
+            false,
+        )
+        .unwrap_or_else(|| "probe queued".to_string());
+        assert!(!should_spawn, "a failed host write must not launch a probe");
+        assert_eq!(status, "setup: save failed — config is not writable");
     }
 
     #[test]

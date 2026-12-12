@@ -19879,11 +19879,14 @@ async fn event_loop<T: Terminal>(
                             sb.marked.clear();
                             sb.sync(&mut model);
                         }
-                        focus.zone = crate::focus::Zone::Center;
-                        if let Some(tab) = session.active_tab_mut() {
-                            let op = crate::session::SessionOp::FocusPane { pane: id };
-                            let _ = tab.apply_op(&op);
-                        }
+                        let drawer_hit = drawer == Some(id)
+                            && chrome.drawer.is_some_and(|rect| rect.contains(mx, my));
+                        crate::handlers::overlay::focus_mouse_hit(
+                            &mut focus,
+                            &mut session,
+                            id,
+                            drawer_hit,
+                        );
                         let freeze = panes.table.get(&id).and_then(|pane| {
                             crate::copymode::MouseFreeze::capture(pane.emulator())
                         });

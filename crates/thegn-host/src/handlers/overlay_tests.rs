@@ -727,6 +727,7 @@ fn forward_press(f: &mut Fixture, id: u32, content: Rect) -> bool {
         &mut f.panes,
         &mut f.focus,
         &mut f.session,
+        None,
         &mut f.down,
         &mut f.selecting,
         &mut f.selection,
@@ -735,27 +736,32 @@ fn forward_press(f: &mut Fixture, id: u32, content: Rect) -> bool {
     )
 }
 
-/// A press forwarded into a mouse-reporting app that is not in the tab's tree
-/// (the bottom drawer's file manager) must not make that pane the tab's focused
-/// center pane: keyboard input, splits and the zoom stack all key off it.
+/// A mouse-reporting drawer click keeps keyboard focus in the drawer without
+/// changing the tab's center pane or its focus history.
 #[test]
-fn forwarded_press_on_a_drawer_app_keeps_the_tab_focus_inside_its_tree() {
+fn pre_dispatch_drawer_press_keeps_drawer_focus_and_tab_focus_history() {
     let mut f = Fixture::new();
     f.session.active_tab_mut().unwrap().grow = Grow::Tiled;
     f.panes.insert_test_pane(9);
     f.panes.table.get_mut(&9).unwrap().feed(b"\x1b[?1000h");
     let drawer = Rect {
-        x: 0,
-        y: 30,
+        x: f.chrome.center.x,
+        y: f.chrome.center.y + f.chrome.center.rows - 8,
         cols: 100,
         rows: 8,
     };
+    f.app = AppHost::new(vec![]);
+    f.drawer = Some(9);
+    f.chrome.drawer = Some(drawer);
+    let history = f.session.active_tab().unwrap().focus_history.clone();
 
-    assert!(forward_press(&mut f, 9, drawer), "the app owns the press");
+    assert!(matches!(f.press_at(drawer.x, drawer.y), MousePre::Consumed));
 
     let tab = f.session.active_tab().unwrap();
     assert_eq!(tab.focused_pane, 1, "the center focus stays on a real pane");
     assert!(!tab.focus_history.contains(&9));
+    assert_eq!(tab.focus_history, history);
+    assert_eq!(f.focus.zone, Zone::Drawer);
 }
 
 /// A forwarded press on a mouse-reporting pane inside a real stack expands

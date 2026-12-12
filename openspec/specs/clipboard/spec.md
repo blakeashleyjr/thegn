@@ -108,10 +108,13 @@ Drop directories SHALL be created mode 0700 with files written 0600
 (umask-guarded on the remote side), locally under thegn's runtime/state paste
 directory and remotely under `[clipboard] remote_dir` (default
 `~/.cache/thegn/paste`) in the target user's own account — never outside the
-drop directory. On each image paste, files in the target drop directory older
-than `[clipboard] keep_hours` SHALL be swept (delete confined to the drop
-directory), with no background timer or reaper thread — the 0%-idle contract
-is untouched.
+drop directory. Remote directory creation and permission restriction MUST
+succeed before the image is written. The receiving side MUST verify that the
+written file contains the full expected byte count before returning its path.
+On each image paste, files in the target drop directory older than
+`[clipboard] keep_hours` SHALL be swept (delete confined to the drop directory),
+with sweep failures treated as best-effort, and with no background timer or
+reaper thread — the 0%-idle contract is untouched.
 
 #### Scenario: Stale drops are swept on the next paste
 
@@ -119,6 +122,13 @@ is untouched.
   than `keep_hours`
 - **THEN** those files are deleted as part of the same operation, and no
   path outside the drop directory is touched
+
+#### Scenario: Remote drop setup or delivery is incomplete
+
+- **WHEN** the remote drop directory cannot be restricted to mode 0700 or the
+  received image is shorter than the transmitted payload
+- **THEN** no image path is returned or pasted, and the operation reports a
+  failure
 
 ### Requirement: Copied text is not persisted by default
 

@@ -25,7 +25,7 @@ fn contains(r: Rect, x: usize, y: usize) -> bool {
     x >= r.x && x < r.x + r.cols && y >= r.y && y < r.y + r.rows
 }
 
-/// Outcome of the mouse arm's front-matter ([`pre_dispatch`]).
+/// Outcome of the mouse arm's front-matter (`pre_dispatch`).
 pub(crate) enum MousePre {
     /// The event was fully handled — the caller should `continue`.
     Consumed,
@@ -44,8 +44,8 @@ pub(crate) enum MousePre {
 ///  2. resolve the pane (or bottom drawer) under the cursor;
 ///  3. forward the event into a mouse-reporting pane app (htop/lazygit).
 ///
-/// Returns [`MousePre::Consumed`] when the caller should `continue`, else
-/// [`MousePre::Fall`] carrying `hit_pane` for the wheel/press dispatch.
+/// Returns `MousePre::Consumed` when the caller should `continue`, else
+/// `MousePre::Fall` carrying `hit_pane` for the wheel/press dispatch.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pre_dispatch(
     dismiss_on_click_outside: bool,
@@ -284,6 +284,7 @@ pub(crate) fn pre_dispatch(
         panes,
         focus,
         session,
+        drawer,
         mouse_left_down,
         mouse_selecting,
         mouse_sel,
@@ -314,6 +315,27 @@ pub(crate) fn should_forward_to_pane(
     pane_reports_mouse && !shift && !sidebar_drag_active
 }
 
+/// Give a mouse hit its keyboard focus without adding a drawer PTY to the
+/// active tab's center focus history.
+pub(crate) fn focus_mouse_hit(
+    focus: &mut crate::focus::FocusState,
+    session: &mut crate::session::Session,
+    pane: u32,
+    drawer_hit: bool,
+) {
+    focus.zone = if drawer_hit {
+        crate::focus::Zone::Drawer
+    } else {
+        crate::focus::Zone::Center
+    };
+    if !drawer_hit {
+        if let Some(tab) = session.active_tab_mut() {
+            let op = crate::session::SessionOp::FocusPane { pane };
+            let _ = tab.apply_op(&op);
+        }
+    }
+}
+
 /// Full terminal support: when the app inside the hit pane asked for mouse
 /// reporting (htop, lazygit, …), forward the event into the pane instead of
 /// handling it ourselves. Holding Shift bypasses the app and forces host
@@ -329,6 +351,7 @@ pub(crate) fn forward_pane_mouse(
     panes: &mut crate::panes::Panes,
     focus: &mut crate::focus::FocusState,
     session: &mut crate::session::Session,
+    drawer: Option<u32>,
     mouse_left_down: &mut bool,
     mouse_selecting: &mut bool,
     mouse_sel: &mut Option<(u32, crate::copymode::Selection)>,
@@ -362,11 +385,7 @@ pub(crate) fn forward_pane_mouse(
         // content-click path uses, so a pane outside the tab's tree (the
         // bottom drawer's app) never becomes its focused center pane, and a
         // member of a real stack is expanded.
-        focus.zone = crate::focus::Zone::Center;
-        if let Some(tab) = session.active_tab_mut() {
-            let op = crate::session::SessionOp::FocusPane { pane: id };
-            let _ = tab.apply_op(&op); // best-effort: a drawer pane is not a tab member; its press is still forwarded
-        }
+        focus_mouse_hit(focus, session, id, drawer == Some(id));
         *mouse_sel = None;
         *dirty = true;
         Some(PaneMouse::Press(0))
