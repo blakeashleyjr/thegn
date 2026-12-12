@@ -370,11 +370,13 @@ impl AlertState {
             // Rule 3: while an alert stands, "back to Ok" needs the retreat to
             // clear the threshold by `margin`, not merely to touch it.
             let effective = if l.fired > AlertLevel::Ok && now_level < l.fired {
-                let thr = rule.threshold(l.fired).unwrap_or(0.0);
-                let cleared = if m.is_under() {
-                    v > thr * (1.0 + margin)
-                } else {
-                    v < thr * (1.0 - margin)
+                // A level disabled since it fired (live config reload) has no
+                // band to hold the alert in: let it clear. A `0.0` fallback
+                // here would make an over-metric un-clearable (`v < 0`).
+                let cleared = match rule.threshold(l.fired) {
+                    None => true,
+                    Some(thr) if m.is_under() => v > thr * (1.0 + margin),
+                    Some(thr) => v < thr * (1.0 - margin),
                 };
                 if cleared { now_level } else { l.fired }
             } else {
@@ -793,6 +795,22 @@ mod tests {
         assert_eq!(ev[0].level, AlertLevel::Warn);
         assert_eq!(ev[0].threshold, 48.0);
         assert_eq!(ev[0].message(), "Disk fill ETA 30h (warn 48h)");
+    }
+
+    #[test]
+    fn disabling_a_standing_alerts_level_on_reload_clears_it() {
+        // `[stats.alerts]` is live-reloadable. Turning a rule off while its
+        // alert stands must clear it (after sustain) rather than leave an
+        // un-clearable latch nagging "CPU 85% (warn 0%)" every repeat_secs.
+        let (mut s, mut c) = (AlertState::new(), cfg());
+        s.observe(&cpu(85.0), &c, 0);
+        assert_eq!(s.observe(&cpu(85.0), &c, 10 * SEC).len(), 1);
+        c.set(AlertMetric::Cpu, AlertRule::default());
+        s.observe(&cpu(85.0), &c, 11 * SEC);
+        for t in 21..400u64 {
+            assert!(s.observe(&cpu(85.0), &c, t * SEC).is_empty(), "t={t}");
+        }
+        assert_eq!(s.level(AlertMetric::Cpu), AlertLevel::Ok);
     }
 
     #[test]
