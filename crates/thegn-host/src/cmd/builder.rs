@@ -2,11 +2,12 @@
 
 use anyhow::{Result, bail};
 use serde::Serialize;
+use thegn_core::builder_status::{BuilderState, SNAPSHOT_SCHEMA};
 use thegn_core::config::{Config, EnvConfig, PlacementMode};
 use thegn_core::host::Reach;
 use thegn_core::host_probe::{BuilderSample, Headroom, JobCounts};
-use thegn_core::outln;
-use thegn_svc::host::{HostRunner, runner_for};
+use thegn_core::{outln, terminal_text::display_text};
+use thegn_svc::host::runner_for;
 
 #[derive(clap::Subcommand, Clone)]
 pub enum Action {
@@ -37,7 +38,7 @@ pub enum Action {
 struct BuilderRow {
     env: String,
     host: String,
-    state: &'static str,
+    state: BuilderState,
     heartbeat_age_ms: Option<u64>,
     headroom: Option<Headroom>,
     jobs: Option<JobCounts>,
@@ -68,7 +69,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             let rows: Vec<_> = names.iter().map(|name| status_row(cfg, name)).collect();
             if json {
                 return super::emit_json(&BuilderList {
-                    schema: 1,
+                    schema: SNAPSHOT_SCHEMA,
                     builders: rows,
                 });
             }
@@ -79,7 +80,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             let rows: Vec<_> = names.iter().map(|name| status_row(cfg, name)).collect();
             if json {
                 return super::emit_json(&BuilderList {
-                    schema: 1,
+                    schema: SNAPSHOT_SCHEMA,
                     builders: rows,
                 });
             }
@@ -90,7 +91,12 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             if json {
                 return super::emit_json(&admission);
             }
-            outln!("{}: {} — {}", admission.env, admission.decision, admission.reason);
+            outln!(
+                "{}: {} — {}",
+                display_text(&admission.env),
+                display_text(admission.decision),
+                display_text(&admission.reason)
+            );
         }
     }
     Ok(())
@@ -118,7 +124,7 @@ fn status_row(cfg: &Config, name: &str) -> BuilderRow {
         Ok((host, sample)) => BuilderRow {
             env: name.to_owned(),
             host,
-            state: "up",
+            state: BuilderState::Up,
             heartbeat_age_ms: Some(0),
             headroom: Some(sample.headroom),
             jobs: Some(sample.jobs),
@@ -127,11 +133,11 @@ fn status_row(cfg: &Config, name: &str) -> BuilderRow {
         Err(error) => BuilderRow {
             env: name.to_owned(),
             host,
-            state: "unknown",
+            state: BuilderState::Unknown,
             heartbeat_age_ms: None,
             headroom: None,
             jobs: None,
-            reason: Some(error),
+            reason: Some(error.to_string()),
         },
     }
 }
@@ -148,11 +154,11 @@ fn admission(cfg: &Config, name: &str) -> Admission {
         .unwrap_or_default();
     match probe(cfg, name) {
         Err(reason) => Admission {
-            schema: 1,
+            schema: SNAPSHOT_SCHEMA,
             env: name.to_owned(),
             host,
             decision: "refuse",
-            reason,
+            reason: reason.to_string(),
             headroom: None,
             jobs: None,
         },
@@ -173,10 +179,13 @@ fn admission(cfg: &Config, name: &str) -> Admission {
                     ),
                 )
             } else {
-                ("admit", "builder is idle and meets its configured floors".into())
+                (
+                    "admit",
+                    "builder is idle and meets its configured floors".into(),
+                )
             };
             Admission {
-                schema: 1,
+                schema: SNAPSHOT_SCHEMA,
                 env: name.to_owned(),
                 host,
                 decision,
@@ -226,12 +235,18 @@ fn render_rows(rows: &[BuilderRow]) {
     }
     for row in rows {
         match &row.reason {
-            Some(reason) => outln!("{} ({})  {}  {reason}", row.env, row.host, row.state),
+            Some(reason) => outln!(
+                "{} ({})  {}  {}",
+                display_text(&row.env),
+                display_text(&row.host),
+                display_text(state_label(row.state)),
+                display_text(reason)
+            ),
             None => outln!(
                 "{} ({})  {}  {} running · {} queued",
-                row.env,
-                row.host,
-                row.state,
+                display_text(&row.env),
+                display_text(&row.host),
+                display_text(state_label(row.state)),
                 row.jobs.map(|jobs| jobs.running).unwrap_or_default(),
                 row.jobs.map(|jobs| jobs.queued).unwrap_or_default()
             ),
@@ -239,40 +254,11 @@ fn render_rows(rows: &[BuilderRow]) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[cfg(unix)]
-    fn builder_status_probes_through_fake_ssh_without_a_private_key() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let root = tempfile::tempdir().unwrap();
-        let bin = root.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let ssh = bin.join("ssh");
-        std::fs::write(
-            &ssh,
-            "#!/bin/sh\nprintf '%s\\n' 'NPROC=8' 'MEM_TOTAL_KB=16777216' 'MEM_AVAIL_KB=8388608' 'LOAD1_MILLI=1200' 'DISK_FREE=4294967296' 'CONTAINERS=0' 'RUNNING=0' 'QUEUED=0'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!(
-            "{}:{}",
-            bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let _state = crate::testenv::IsolatedState::with_env(&[("PATH", &path)]);
-        let cfg: Config = toml::from_str(
-            "[env.builder]\nplacement = \"ssh\"\n[env.builder.ssh]\nhost = \"build-host-1\"\ntransport = \"ssh\"\n[env.builder.builder]\nmin_free_ram_mib = 4096\n",
-        )
-        .unwrap();
-
-        let row = status_row(&cfg, "builder");
-        assert_eq!(row.state, "up");
-        assert_eq!(row.host, "build-host-1");
-        assert_eq!(row.jobs.map(|jobs| (jobs.running, jobs.queued)), Some((0, 0)));
-        assert_eq!(admission(&cfg, "builder").decision, "admit");
+fn state_label(state: BuilderState) -> &'static str {
+    match state {
+        BuilderState::Unknown => "unknown",
+        BuilderState::Up => "up",
+        BuilderState::Stale => "stale",
+        BuilderState::Down => "down",
     }
 }

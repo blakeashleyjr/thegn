@@ -58,7 +58,7 @@ programs grouping repos):
 | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Project       | `wt list\|new\|rm\|folder\|reopen\|prune\|diff\|disk\|clean` · `repo list\|recent\|trust\|provenance\|forget` · `program list\|create\|rename\|rm\|assign` · `open` · `info` · `map` · `land` · `integrate` · `merge` · `release` · `search`                                     |
 | Forge         | `pr` · `issue` · `dispatch` · `supervise` · `kaneo` · `ci` · `autopilot status`                                                                                                                                                                                                  |
-| Environments  | `env list\|show\|status\|set\|clear\|up\|down\|forward\|provision\|deprovision\|snapshot\|snapshots\|restore\|image-bake\|create\|rm\|test\|pull\|reap\|adopt\|sync-retry\|pool-fill` · `zone` · `host` · `builder` — `status\|list\|admit` · `placement` · `fleet` · `job` · `sandbox` · `debug` · `mcp` · `plugin` |
+| Environments  | `env list\|show\|status\|set\|clear\|up\|down\|forward\|provision\|deprovision\|snapshot\|snapshots\|restore\|image-bake\|create\|rm\|test\|pull\|reap\|adopt\|sync-retry\|pool-fill` · `zone` · `host` · `builder status\|list\|admit` · `placement` · `fleet` · `job` · `sandbox` · `debug` · `mcp` · `plugin` |
 | Session       | `session move\|list\|search\|open\|fork\|close\|send\|snapshot\|attach\|wait\|split\|record\|leases` · `notify` · `automations` · `lead` · `inbox` · `logs` · `share` · `forward` · `sandbox-argv` · `events`                                                                    |
 | Control plane | `serve` · `session` · `attach` · `pair` · `api list\|coverage\|schema\|call` · `proxy` · `agent list\|backends\|sessions\|run\|result`                                                                                                                                           |
 | Meta          | `instance env\|exec` · `voice setup\|status\|model list\|model pull\|model rm` · `config` · `secret` · `keys` · `theme` · `skills` · `doctor` · `usage` · `db` · `setup` · `completions`                                                                                         |
@@ -119,6 +119,11 @@ and policy refusals are returned as decisions so an agent can act on the reason.
 `headroom` is either null or contains `cpus`, `mem_total_kb`,
 `mem_available_kb`, `load1_milli`, `load1_available`, `disk_free_bytes`, and
 `containers_running`. `jobs` is either null or contains `running` and `queued`.
+In a sandbox that hides private-key files, pass through an authorized
+`SSH_AUTH_SOCK` socket with the configured builder identity loaded in the agent.
+The socket must be reachable by the CLI process; without an authorized agent or
+another usable authenticated SSH connection, the probe fails and status reports
+`unknown` or admission returns `refuse`.
 
 `thegn db vacuum` is now an escape hatch: the database maintains itself (see
 [[configuration]]). It takes the same maintenance lock as the UI, waiting at

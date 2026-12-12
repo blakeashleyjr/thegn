@@ -286,7 +286,7 @@ mod doc_drift {
             cmd.build();
             cmd
         };
-        let expected: [(&str, &[&str]); 5] = [
+        let expected: [(&str, &[&str]); 6] = [
             (
                 "wt",
                 &[

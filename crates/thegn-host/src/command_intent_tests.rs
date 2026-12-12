@@ -51,6 +51,7 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
     case!(Command::Kaneo { .. }, ["kaneo", "status"]);
     case!(Command::Dispatch { .. }, ["dispatch", "list"]);
     case!(Command::Autopilot { .. }, ["autopilot", "status"]);
+    case!(Command::Builder { .. }, ["builder", "list"]);
     case!(Command::Ci { .. }, ["ci", "runs"]);
     case!(Command::Search(..), ["search", "fixture"]);
     case!(Command::Theme { .. }, ["theme", "list"]);

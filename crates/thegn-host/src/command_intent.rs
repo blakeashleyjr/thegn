@@ -96,6 +96,7 @@ fn classify_command(command: &Command) -> CommandIntent<'_> {
         | Command::Dispatch { .. }
         | Command::Supervise { .. }
         | Command::Autopilot { .. }
+        | Command::Builder { .. }
         | Command::Ci { .. }
         | Command::Search(..)
         | Command::Theme { .. }
