@@ -114,6 +114,10 @@ impl PhysicalCounters for ProcNetDev {
                 "netdev: missing header",
             ));
         }
+        // Forget interfaces that left, so churning veth/tap names cannot fill the
+        // cache and misfile a later physical NIC as virtual.
+        self.scopes
+            .retain(|cached| out.iter().any(|row| row.name == cached.name));
         Ok(())
     }
 
