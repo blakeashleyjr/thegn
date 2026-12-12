@@ -64,6 +64,9 @@ pub(crate) struct Rules {
     /// replaced: the worktree root, every plan entry, every git root.
     protected: std::collections::HashSet<PathBuf>,
     ignore: IgnoreRules,
+    /// Global excludes source, watched separately because it is outside the
+    /// worktree and may expose directories omitted from the current plan.
+    global_ignore: Option<PathBuf>,
     /// Canonical git dir + common dir.
     roots: Vec<PathBuf>,
 }
@@ -172,7 +175,11 @@ impl Coverage {
             && ev
                 .paths
                 .iter()
-                .all(|p| !in_git_dir(p, &rules.roots) && ignored_event_path(p, &rules.ignore))
+                .all(|p| {
+                    rules.global_ignore.as_deref() != Some(p)
+                        && !in_git_dir(p, &rules.roots)
+                        && ignored_event_path(p, &rules.ignore)
+                })
         {
             return;
         }
@@ -219,7 +226,7 @@ impl Coverage {
         if arrives {
             for p in &ev.paths {
                 let parent_unrecursed = p.parent().is_some_and(|d| rules.nonrec.contains(d));
-                if !parent_unrecursed || !p.is_dir() {
+                if !parent_unrecursed || !event_path_is_directory(p) {
                     continue;
                 }
                 if crate::git_watch::prune_dir(p, &rules.ignore) {
@@ -234,7 +241,8 @@ impl Coverage {
         }
         // The prune plan and the exclude rules were derived at registration.
         if ev.paths.iter().any(|p| {
-            p.file_name().is_some_and(|n| n == ".gitignore")
+            rules.global_ignore.as_deref() == Some(p)
+                || p.file_name().is_some_and(|n| n == ".gitignore")
                 || (p.file_name().is_some_and(|n| n == "exclude")
                     && p.parent()
                         .and_then(Path::file_name)
@@ -250,11 +258,17 @@ impl Coverage {
 /// a path already gone) is matched as a FILE, so a dir-only ignore pattern such
 /// as `build/` cannot hide edits to a file named `build` that Git still lists.
 fn ignored_event_path(p: &Path, ignore: &IgnoreRules) -> bool {
-    if p.is_dir() {
+    if event_path_is_directory(p) {
         crate::git_watch::prune_dir(p, ignore)
     } else {
         crate::git_watch::is_panel_excluded_path(p, &ignore.root) || ignore.is_ignored_as(p, false)
     }
+}
+
+/// Classify the directory entry itself. `Path::is_dir` follows symlinks, but
+/// Git treats a symlink to a directory as a file for ignore matching.
+fn event_path_is_directory(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|metadata| metadata.file_type().is_dir())
 }
 
 /// A file under a git dir whose change cannot alter any read (see
@@ -832,6 +846,8 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
     // resolve back under `cwd` and the recursive root watch already covers
     // them. `git rev-parse` runs here, off the event loop.
     let (git_dir, common_dir) = resolve_git_dirs(&cwd);
+    let global_ignore = global_excludes_path(&cwd)
+        .map(|path| crate::git_watch::watch_canonical(&path));
     // Roots used by the event filter to recognise git-internal paths even
     // for bare/relocated gitdirs whose path has no literal `.git` component.
     // Canonicalized because the filter compares them against *event* paths,
@@ -900,6 +916,15 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
             }
         }
     }
+    let global_ignore_parent = global_ignore
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|parent| !parent.starts_with(&canonical_cwd))
+        .filter(|parent| parent.is_dir())
+        .map(Path::to_path_buf);
+    if global_ignore_parent.is_some() {
+        external_watch_count = external_watch_count.saturating_add(1);
+    }
     if external_watch_count >= crate::git_watch::MAX_DIFF_WATCHES {
         tracing::warn!(
             target: "thegn::hydrate",
@@ -959,6 +984,7 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
         nonrec,
         protected,
         ignore,
+        global_ignore: global_ignore.clone(),
         roots,
     };
     let kick_tx = tx.clone();
@@ -1144,6 +1170,18 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
     // pane-driven ref/index writes unobserved, so it withholds the coverage
     // claim below (the refresh itself keeps today's best-effort behaviour).
     let mut external_ok = true;
+    if let Some(parent) = &global_ignore_parent
+        && let Err(error) = nw.watch(parent, RecursiveMode::NonRecursive)
+    {
+        external_ok = false;
+        tracing::debug!(
+            target: "thegn::hydrate",
+            worktree = %cwd.display(),
+            path = %parent.display(),
+            %error,
+            "global excludes watch registration failed"
+        );
+    }
     let mut private_refs: Option<PathBuf> = None;
     let mut private_refs_watched = false;
     let mut registered_external_roots = std::collections::HashSet::new();
@@ -2080,6 +2118,7 @@ mod tests {
             nonrec,
             protected,
             ignore: IgnoreRules::new(&root, ignore::gitignore::Gitignore::empty()),
+            global_ignore: None,
             roots: vec![gitdir],
         }
     }
@@ -2277,6 +2316,117 @@ mod tests {
             &inner,
             &rules.roots,
             &rules.ignore
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_to_ignored_directories_are_classified_as_files() {
+        use notify::EventKind::Create;
+        use notify::event::CreateKind;
+        use std::os::unix::fs::symlink;
+
+        let base = scratch("cls-dir-symlink");
+        let mut rules = rules_for(&base);
+        let root = base.join("wt");
+        let mut builder = ignore::gitignore::GitignoreBuilder::new(&root);
+        builder.add_line(None, "build/").unwrap();
+        rules.ignore = IgnoreRules::new(&root, builder.build().unwrap());
+
+        let real_dir = root.join("build");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real_cov = live_cov();
+        let real_generation = real_cov.generation.load(Ordering::SeqCst);
+        real_cov.observe(&ev(Create(CreateKind::Folder), &[&real_dir]), &rules);
+        assert_eq!(real_generation, real_cov.generation.load(Ordering::SeqCst));
+        assert!(!crate::git_watch::watcher_path_triggers_refresh(
+            &real_dir,
+            &rules.roots,
+            &rules.ignore
+        ));
+
+        let target = root.join("existing-dir");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = root.join("build-link");
+        symlink(&target, &link).unwrap();
+        // The pattern is basename based, like `build/`; rename the symlink to
+        // the ignored name while leaving the real directory in place.
+        let ignored_link = root.join("build");
+        std::fs::remove_dir(&real_dir).unwrap();
+        std::fs::rename(&link, &ignored_link).unwrap();
+        let link_cov = live_cov();
+        let link_generation = link_cov.generation.load(Ordering::SeqCst);
+        link_cov.observe(&ev(Create(CreateKind::Folder), &[&ignored_link]), &rules);
+        assert_ne!(link_generation, link_cov.generation.load(Ordering::SeqCst));
+        assert!(crate::git_watch::watcher_path_triggers_refresh(
+            &ignored_link,
+            &rules.roots,
+            &rules.ignore
+        ));
+    }
+
+    #[test]
+    fn changing_global_ignore_rebuilds_coverage_for_newly_visible_files() {
+        use notify::EventKind::{Create, Modify};
+        use notify::event::CreateKind;
+        use notify::event::{DataChange, ModifyKind::Data};
+
+        let base = scratch("global-ignore-rearm");
+        let mut rules = rules_for(&base);
+        let root = base.join("wt");
+        let ignored_dir = root.join("build");
+        std::fs::create_dir_all(&ignored_dir).unwrap();
+        let ignore_source = base.join("global-ignore");
+        std::fs::write(&ignore_source, "build/\n").unwrap();
+        let mut builder = ignore::gitignore::GitignoreBuilder::new(&root);
+        builder.add_line(None, "build/").unwrap();
+        rules.ignore = IgnoreRules::new(&root, builder.build().unwrap());
+        rules.global_ignore = Some(ignore_source.clone());
+
+        let cov = live_cov();
+        let generation = cov.generation.load(Ordering::SeqCst);
+        std::fs::write(&ignore_source, "").unwrap();
+        cov.observe(
+            &ev(Modify(Data(DataChange::Any)), &[&ignore_source]),
+            &rules,
+        );
+        assert_ne!(generation, cov.generation.load(Ordering::SeqCst));
+        assert!(!cov.vouches(), "changed global rules withdraw stale coverage");
+
+        // The replacement registration uses the new matcher, so the directory
+        // is in its watch plan and edits below it drive both cache invalidation
+        // and immediate refreshes.
+        let fresh = IgnoreRules::new(&root, ignore::gitignore::Gitignore::empty());
+        let plan = crate::git_watch::plan_watches(&root, &fresh);
+        assert!(plan.iter().any(|entry| entry.path == ignored_dir));
+        let mut replacement_rules = rules_for(&base);
+        replacement_rules.ignore = fresh.clone();
+        replacement_rules.global_ignore = Some(ignore_source);
+        let file = ignored_dir.join("new.txt");
+        std::fs::write(&file, "first").unwrap();
+        let replacement = live_cov();
+        let before = replacement.generation.load(Ordering::SeqCst);
+        replacement.observe(
+            &ev(Create(CreateKind::File), &[&file]),
+            &replacement_rules,
+        );
+        assert_ne!(before, replacement.generation.load(Ordering::SeqCst));
+        assert!(crate::git_watch::watcher_path_triggers_refresh(
+            &file,
+            &replacement_rules.roots,
+            &fresh
+        ));
+        let before = replacement.generation.load(Ordering::SeqCst);
+        std::fs::write(&file, "second").unwrap();
+        replacement.observe(
+            &ev(Modify(Data(DataChange::Any)), &[&file]),
+            &replacement_rules,
+        );
+        assert_ne!(before, replacement.generation.load(Ordering::SeqCst));
+        assert!(crate::git_watch::watcher_path_triggers_refresh(
+            &file,
+            &replacement_rules.roots,
+            &fresh
         ));
     }
 

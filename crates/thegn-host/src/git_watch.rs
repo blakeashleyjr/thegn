@@ -1,7 +1,7 @@
 //! Diff/ref fs-watch event classification + the main-checkout self-heal it drives.
 //!
 //! The diff watcher ([`crate::hydrate::retarget_diff_watcher`]) fires on every
-//! filesystem event under the active worktree. These pure predicates decide which
+//! filesystem event under the active worktree. These classifiers decide which
 //! events are worth a panel rehydrate ([`watcher_path_triggers_refresh`] /
 //! [`is_git_state_path`]) and which are a branch-ref move ([`is_ref_move_path`])
 //! that should fast-forward the canonical main checkout ([`spawn_main_checkout_heal`]).
@@ -421,7 +421,8 @@ pub(crate) fn is_tool_state_path(p: &std::path::Path, root: &std::path::Path) ->
 ///    pure waste — and a cargo/agent running in the tree churns them constantly.
 ///    Everything else (real edits to tracked/untracked source files) refreshes.
 ///
-/// Pure (given a prebuilt matcher), so the precedence is unit-tested.
+/// Uses the prebuilt matcher and no-follow metadata to classify the event entry.
+/// The precedence is unit-tested.
 pub(crate) fn watcher_path_triggers_refresh(
     p: &std::path::Path,
     roots: &[std::path::PathBuf],
@@ -446,7 +447,9 @@ pub(crate) fn watcher_path_triggers_refresh(
     // Gitignored build churn is dropped; everything else (real source edits)
     // refreshes. Matched by the path's real kind: a dir-only `build/` pattern
     // must not drop edits to a FILE named `build` that Git still lists.
-    !ignore.is_ignored_as(p, p.is_dir())
+    let is_dir = std::fs::symlink_metadata(p)
+        .is_ok_and(|metadata| metadata.file_type().is_dir());
+    !ignore.is_ignored_as(p, is_dir)
 }
 
 /// Off-loop, guarded fast-forward of the canonical main checkout after its branch
