@@ -43,6 +43,14 @@ fn default_interval() -> u64 {
     5
 }
 
+fn server_poll_interval(interval_secs: u64) -> Duration {
+    Duration::from_secs(interval_secs.max(1))
+}
+
+fn bounded_poll_wait(interval: Duration, remaining: Duration) -> Duration {
+    interval.min(remaining)
+}
+
 fn client() -> Client {
     Client::builder()
         .timeout(Duration::from_secs(10))
@@ -103,17 +111,11 @@ fn classify_token_response(status: reqwest::StatusCode, body: &serde_json::Value
         Some("slow_down") => TokenPoll::SlowDown,
         Some("access_denied") => TokenPoll::Denied,
         Some("expired_token") => TokenPoll::Expired,
-        Some(other) => TokenPoll::Other(other.to_string()),
-        // No OAuth error code (an HTML gateway page, an empty body, …): name
-        // the HTTP status rather than reporting a bare `null`.
-        None if body.is_null() => TokenPoll::Other(format!("HTTP {status} (non-JSON response)")),
-        None => TokenPoll::Other(format!("HTTP {status}: {body}")),
+        Some(_) => TokenPoll::Other(format!("HTTP {status}: unexpected OAuth error")),
+        // Never include server-controlled body content in a diagnostic.
+        None => TokenPoll::Other(format!("HTTP {status}: unexpected token response")),
     }
 }
-
-/// Upper bound on the poll interval a server can request (`interval` and every
-/// `slow_down` bump), so arithmetic on it can never overflow.
-const MAX_POLL_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 /// Step 2: poll the token endpoint until the user approves (returns the access
 /// token), the request is denied/expired, or `timeout` elapses.
@@ -129,40 +131,47 @@ pub async fn poll_access_token(
 ) -> Result<String> {
     let http = client();
     let started = Instant::now();
-    let mut interval = Duration::from_secs(interval_secs.max(1)).min(MAX_POLL_INTERVAL);
+    let mut interval = server_poll_interval(interval_secs);
     let url = device_url(base_url, "token");
     let mut first = true;
     loop {
         if !first {
-            // Never sleep past the deadline: a long server interval must not
-            // delay the timeout report.
-            tokio::time::sleep(interval.min(timeout.saturating_sub(started.elapsed()))).await;
+            let remaining = timeout.saturating_sub(started.elapsed());
+            // The server's interval is a minimum. If it reaches the deadline,
+            // wait only for expiry and do not issue another request.
+            tokio::time::sleep(bounded_poll_wait(interval, remaining)).await;
         }
         first = false;
         if started.elapsed() >= timeout {
             bail!("device authorization timed out waiting for approval");
         }
 
-        let resp = http
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .json(&serde_json::json!({
-                "grant_type": DEVICE_GRANT,
-                "device_code": device_code,
-                "client_id": client_id,
-            }))
-            .send()
-            .await;
+        let remaining = timeout.saturating_sub(started.elapsed());
+        let poll = async {
+            let response = http
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .json(&serde_json::json!({
+                    "grant_type": DEVICE_GRANT,
+                    "device_code": device_code,
+                    "client_id": client_id,
+                }))
+                .send()
+                .await?;
+            let status = response.status();
+            let body = response
+                .json::<serde_json::Value>()
+                .await
+                .unwrap_or(serde_json::Value::Null);
+            Ok::<_, reqwest::Error>((status, body))
+        };
+        let resp = match tokio::time::timeout(remaining, poll).await {
+            Ok(resp) => resp,
+            Err(_) => bail!("device authorization timed out waiting for approval"),
+        };
         let (status, body) = match resp {
-            Ok(r) => {
-                let status = r.status();
-                let v = r
-                    .json::<serde_json::Value>()
-                    .await
-                    .unwrap_or(serde_json::Value::Null);
-                (status, v)
-            }
+            Ok(response) => response,
             // A transient network error: keep polling until the timeout.
             Err(_) => {
                 on_wait();
@@ -173,7 +182,7 @@ pub async fn poll_access_token(
             TokenPoll::Token(t) => return Ok(t),
             TokenPoll::Pending => on_wait(),
             TokenPoll::SlowDown => {
-                interval = (interval + Duration::from_secs(5)).min(MAX_POLL_INTERVAL);
+                interval = slow_down_interval(interval);
                 on_wait();
             }
             TokenPoll::Denied => bail!("device authorization was denied"),
@@ -181,6 +190,10 @@ pub async fn poll_access_token(
             TokenPoll::Other(msg) => bail!("device/token failed: {msg}"),
         }
     }
+}
+
+fn slow_down_interval(interval: Duration) -> Duration {
+    interval.saturating_add(Duration::from_secs(5))
 }
 
 #[cfg(test)]
@@ -262,44 +275,59 @@ mod tests {
     }
 
     #[test]
-    fn non_json_token_error_names_the_http_status() {
-        // A gateway HTML page parses to Null; the error must not read "null".
+    fn unexpected_token_response_diagnostic_redacts_server_content() {
+        let secret = "server-echoed-access-token";
         assert_eq!(
             classify_token_response(StatusCode::BAD_GATEWAY, &serde_json::Value::Null),
-            TokenPoll::Other("HTTP 502 Bad Gateway (non-JSON response)".into())
+            TokenPoll::Other("HTTP 502 Bad Gateway: unexpected token response".into())
         );
         assert_eq!(
             classify_token_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                &json!({ "message": "x" })
+                &json!({ "access_token": secret })
             ),
-            TokenPoll::Other(r#"HTTP 500 Internal Server Error: {"message":"x"}"#.into())
+            TokenPoll::Other("HTTP 500 Internal Server Error: unexpected token response".into())
+        );
+        assert_eq!(
+            classify_token_response(StatusCode::BAD_REQUEST, &json!({ "error": secret })),
+            TokenPoll::Other("HTTP 400 Bad Request: unexpected OAuth error".into())
         );
     }
 
     /// A token endpoint that always answers with `error`.
-    async fn token_server(error: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+    async fn token_server(
+        error: &'static str,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         use axum::routing::post;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let route_calls = std::sync::Arc::clone(&calls);
         let app = axum::Router::new().route(
             "/api/auth/device/token",
-            post(move || async move {
-                (
-                    axum::http::StatusCode::BAD_REQUEST,
-                    axum::Json(json!({ "error": error })),
-                )
+            post(move || {
+                route_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        axum::Json(json!({ "error": error })),
+                    )
+                }
             }),
         );
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        (base, server)
+        (base, server, calls)
     }
 
     #[tokio::test]
     async fn long_server_interval_does_not_overshoot_the_timeout() {
-        let (base, server) = token_server("authorization_pending").await;
+        let (base, server, calls) = token_server("slow_down").await;
         let result = tokio::time::timeout(
             Duration::from_secs(10),
             poll_access_token(
@@ -315,12 +343,13 @@ mod tests {
         .expect("poll must report the timeout instead of sleeping the full interval");
         let err = result.unwrap_err().to_string();
         assert!(err.contains("timed out"), "{err}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         server.abort();
     }
 
     #[tokio::test]
     async fn slow_down_with_a_huge_server_interval_does_not_panic() {
-        let (base, server) = token_server("slow_down").await;
+        let (base, server, calls) = token_server("slow_down").await;
         let result = tokio::time::timeout(
             Duration::from_secs(10),
             poll_access_token(
@@ -336,6 +365,79 @@ mod tests {
         .expect("poll must finish within the timeout");
         let err = result.unwrap_err().to_string();
         assert!(err.contains("timed out"), "{err}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[test]
+    fn server_interval_and_slow_down_increment_are_preserved() {
+        let interval = server_poll_interval(900);
+        assert_eq!(bounded_poll_wait(interval, Duration::from_secs(1800)), interval);
+        assert_eq!(slow_down_interval(interval), Duration::from_secs(905));
+        assert_eq!(
+            bounded_poll_wait(
+                slow_down_interval(server_poll_interval(600)),
+                Duration::from_secs(1800)
+            ),
+            Duration::from_secs(605)
+        );
+        assert_eq!(
+            bounded_poll_wait(interval, Duration::from_secs(600)),
+            Duration::from_secs(600)
+        );
+        assert_eq!(
+            slow_down_interval(Duration::from_secs(u64::MAX)),
+            Duration::new(u64::MAX, 999_999_999)
+        );
+    }
+
+    #[tokio::test]
+    async fn token_poll_timeout_covers_response_body_after_headers() {
+        use axum::body::Body;
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use futures_util::StreamExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let route_calls = std::sync::Arc::clone(&calls);
+        let app = axum::Router::new().route(
+            "/api/auth/device/token",
+            post(move || {
+                route_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    let first = futures_util::stream::iter([Ok::<_, std::io::Error>(
+                        r#"{"access_token":"late-token"}"#.as_bytes().to_vec(),
+                    )]);
+                    let stalled = futures_util::stream::pending::<
+                        Result<Vec<u8>, std::io::Error>,
+                    >();
+                    (axum::http::StatusCode::OK, Body::from_stream(first.chain(stalled)))
+                        .into_response()
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            poll_access_token(
+                &base,
+                DEFAULT_CLIENT_ID,
+                "dc",
+                1,
+                Duration::from_millis(300),
+                || {},
+            ),
+        )
+        .await
+        .expect("authorization deadline should bound a stalled response body");
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("timed out"), "{err}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         server.abort();
     }
 }

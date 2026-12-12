@@ -848,6 +848,7 @@ impl IssueBackend for KaneoBackend {
             }
 
             let mut status_slug = None;
+            let mut status_project_id = None;
             if let Some(status) = patch.status {
                 // Resolve the target status to a project column slug first (needs
                 // the task's project id).
@@ -909,6 +910,7 @@ impl IssueBackend for KaneoBackend {
                     }
                 }
                 status_slug = Some(slug);
+                status_project_id = Some(task.project_id);
                 applied.push("status");
             }
 
@@ -934,9 +936,12 @@ impl IssueBackend for KaneoBackend {
                     "priority" => patch
                         .priority
                         .is_some_and(|priority| map_priority(&task.priority) == priority),
-                    "status" => status_slug
-                        .as_deref()
-                        .is_some_and(|slug| task.status == slug),
+                    "status" => status_slug.as_deref().is_some_and(|slug| {
+                        status_project_id
+                            .as_deref()
+                            .is_some_and(|project_id| task.project_id == project_id)
+                            && task.status == slug
+                    }),
                     _ => false,
                 };
                 if matches {
@@ -1132,6 +1137,15 @@ mod tests {
                     let path = request.uri().path().to_string();
                     let method_path = format!("{} {}", request.method(), request.uri());
                     route_calls.lock().unwrap().push(method_path.clone());
+                    if method_path.starts_with("PUT /api/task/status/") {
+                        let body = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+                            .await
+                            .unwrap();
+                        route_calls.lock().unwrap().push(format!(
+                            "BODY {}",
+                            String::from_utf8_lossy(&body)
+                        ));
+                    }
                     let (_, status, body) = route_responses
                         .iter()
                         .find(|(route, _, _)| route == &method_path)
@@ -1443,6 +1457,7 @@ mod tests {
                 "GET /api/task/t1",
                 "GET /api/task/tasks/p1?limit=1",
                 "PUT /api/task/status/t1",
+                r#"BODY {"status":"done"}"#,
                 "GET /api/task/t1",
             ]
         );
@@ -1469,7 +1484,7 @@ mod tests {
                     })
                     .to_string(),
                 ),
-                ("/api/task/status/t1".into(), StatusCode::OK, "{}".into()),
+                ("PUT /api/task/status/t1".into(), StatusCode::OK, "{}".into()),
             ],
             Some("p1".into()),
         )
@@ -1485,6 +1500,64 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(issue.status, IssueStatus::Done);
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn status_update_refuses_refetch_from_a_different_project() {
+        let before = json!({ "id": "t1", "status": "backlog", "projectId": "p1" });
+        let after = json!({ "id": "t1", "status": "deployed", "projectId": "p2" });
+        let (backend, server, calls) = kaneo_fixture(
+            vec![
+                ("GET /api/task/t1".into(), StatusCode::OK, before.to_string()),
+                (
+                    "GET /api/task/tasks/p1?limit=1".into(),
+                    StatusCode::OK,
+                    json!({
+                        "data": {"columns": [
+                            {"slug": "backlog", "name": "Backlog", "isFinal": false},
+                            {"slug": "deployed", "name": "Deployed", "isFinal": true}
+                        ]}
+                    })
+                    .to_string(),
+                ),
+                ("PUT /api/task/status/t1".into(), StatusCode::OK, "{}".into()),
+                ("GET /api/task/t1".into(), StatusCode::OK, after.to_string()),
+            ],
+            Some("p1".into()),
+        )
+        .await;
+        let result = backend
+            .update_issue(
+                "t1",
+                &IssuePatch {
+                    status: Some(IssueStatus::Done),
+                    ..Default::default()
+                },
+            )
+            .await;
+        match result {
+            Err(IssueError::PartialUpdate {
+                applied,
+                unverified,
+                ..
+            }) => {
+                assert!(applied.is_empty());
+                assert_eq!(unverified, vec!["status"]);
+            }
+            other => panic!("expected unverified status, got {other:?}"),
+        }
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [
+                "GET /api/task/t1",
+                "GET /api/task/tasks/p1?limit=1",
+                "PUT /api/task/status/t1",
+                r#"BODY {"status":"deployed"}"#,
+                "GET /api/task/t1",
+            ]
+        );
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
     }

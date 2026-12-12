@@ -155,3 +155,17 @@ operations, and preserve the current selection.
 - **WHEN** the user cycles project boards from Issues
 - **THEN** each account/project pair remains a distinct board, and creating
   from the selected board targets that account even if it has no visible tasks
+
+### Requirement: Kaneo status updates are verified in the resolved project
+
+After a Kaneo status update, the provider SHALL verify both the refreshed task's
+status slug and project id against the task and project used to resolve the
+requested status. A task that moves to another project during the update SHALL
+report its status as unverified.
+
+#### Scenario: A task changes projects during a status update
+
+- **WHEN** a status update resolves a final column in one project but the
+  refreshed task belongs to another project with the same column slug
+- **THEN** the provider reports the status as unverified instead of returning
+  the requested status
