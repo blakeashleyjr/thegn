@@ -10,40 +10,42 @@ D wave. D1 (THE-3246) is the precursor slice.
 ## Phase 1 — `SessionHandle` seam (pure refactor, no behavior change)
 
 - [ ] 1.1 Add `crates/thegn-host/src/session_handle.rs`: `SessionHandle` trait
-      (`split`/`close_pane`/`focus`/`focus_move`/`add_tab`/`close_tab`/
-      `switch_group`/`switch_tab`/`open_pane`, `snapshot() -> SessionModel`,
-      `subscribe()`), plus a `LocalSession` impl wrapping today's `Session` +
+      (`split`/`close_pane`/`add_tab`/`close_tab`/`open_pane`,
+      `snapshot() -> SessionModel`, `subscribe()`), plus a `LocalSession` impl wrapping today's `Session` +
       `center.rs` mutators, behavior-identical.
 - [ ] 1.2 Route `run.rs`'s ~30 structural-mutation `Action::*` sites through the
-      handle; pane _bytes_ stay on the existing `PaneEvent → emulator → dirty_panes`
-      path (never through the handle).
+      handle; keep focus, zoom and shown group/tab selection local; pane _bytes_
+      stay on the existing `PaneEvent → emulator → dirty_panes` path (never
+      through the handle).
 - [ ] 1.3 Verify `render_plan` invariant tests unchanged; add a test that a
       handle-routed split still yields a Full frame.
 - [x] 1.4 Route TUI split dispatch and stack-member focus through typed
-      `SessionOp` variants in the host session model. This is a narrow
-      migration seam; the `SessionHandle` extraction and GUI/daemon adapters
+      host-local `SessionOp` variants. The focus variant remains local and is
+      never sent through `session.apply`. This is a narrow migration seam; the `SessionHandle` extraction and GUI/daemon adapters
       remain in follow-up tasks.
 
 ## Phase 2 — Semantic session protocol
 
 - [ ] 2.1 Daemon `SessionModel` per session bound to `LayoutBinding`;
-      `session.model` read verb and the `session/{id}` delta topic;
-      `sessions.layout` becomes a projection of the model; extend every
-      exhaustive frame match (adapters). Lands in D2a (THE-3247).
-- [ ] 2.2 `session.apply` (`expected_epoch`, `base_rev`, op list, client op
-      id → `Ack`/`Delta`/`NeedsSnapshot`, deduped) and `attach_session`; HTTP
-      routes + `Verb`s + scopes + exhaustiveness test; `sessions.layout_update`
-      kept one release. Lands in D3a (THE-3249).
-- [ ] 2.3 Client + CLI plumbing for the new verbs.
+      `session.model` read verb; `sessions.layout` becomes a projection of the
+      model. Lands in D2a (THE-3247).
+- [ ] 2.2 `session/{id}` view topic; daemon-enabled TUI seeds and publishes
+      its model until the daemon owns it. Lands in D2b (THE-3248).
+- [ ] 2.3 `session.apply` batch RPC (`session_id`, `expected_epoch`, `base_rev`,
+      ordered operations, client op id; `Ack`/`Delta`/`NeedsSnapshot`); HTTP
+      routes + `Verb`s + scopes; retain `sessions.layout_update` for one
+      release. Lands in D3a (THE-3249).
+- [ ] 2.4 Client + CLI plumbing for the new verbs and advertised daemon features.
 
-## Phase 3 — `RemoteSession` (daemon owns layout/focus/persist)
+## Phase 3 — `RemoteSession` (daemon owns structural state/persist)
 
-- [ ] 3.1 Daemon owns a `SessionModel` per session (`daemon/service.rs`),
-      applying `session.apply` and publishing deltas on `session/{id}`; a
-      daemon-enabled TUI seeds and publishes its model until then. Lands in
-      D2a (THE-3247) and D2b (THE-3248).
+- [ ] 3.1 Daemon owns the structural `SessionModel` per session (`daemon/service.rs`),
+      applying `session.apply` and publishing deltas on `session/{id}`. Focus,
+      zoom and shown group/tab remain client-local.
 - [ ] 3.2 `RemoteSession: SessionHandle` in the host: mutations become
-      `session.apply` RPCs; a relay task turns deltas into loop wakeups (waker +
+      `session.apply` RPCs for structural changes only; focus, zoom and shown
+      group/tab selection remain local. Local `FocusPane` is never sent over
+      the wire. A relay task turns deltas into loop wakeups (waker +
       chrome damage → Full). Filter heartbeat/lease frames so a quiet stream
       never wakes an idle client. Lands in D4 (THE-3252).
 - [ ] 3.3 Move `session.rs` `persist`/`resurrect` behind the daemon (single
@@ -57,11 +59,13 @@ D wave. D1 (THE-3246) is the precursor slice.
 
 - [ ] 4.1 `attach_session`/`detach_session` verbs; extend the relay lease
       machinery (`daemon/mod.rs::lease_loop`) from per-PTY to per-session-group.
+      Lands in D4 (THE-3252).
 - [ ] 4.2 Flip the default `SessionHandle` to `RemoteSession`; the daemon owns
       the session with zero clients; the compositor loop is a pure client.
       Lands in D4 (THE-3252) and D5 (THE-3253).
-- [ ] 4.3 Focus, zoom and the shown tab stay per client; only the binding's
-      owner applies structural ops, guarded by epoch and revision.
+- [ ] 4.3 Focus, zoom and shown group/tab selection stay per client; only the
+      binding owner applies structural operations, guarded by current epoch and
+      revision. Lands in D4/D5 (THE-3252, THE-3253).
 
 - [ ] 4.4 Remove `sessions.layout_update` one release after `session.apply`.
       Lands in D6 (THE-3256).

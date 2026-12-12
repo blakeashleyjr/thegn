@@ -4,8 +4,9 @@
 
 thegn's pane **daemon** already owns the PTYs, so center panes survive a UI exit
 and warm-reattach at next launch (tmux semantics, on by default). But the
-**session model** — the pane-tree layout, focus, active group/tab — still lives
-as locals inside the compositor's event loop (`run.rs`). The loop _is_ the
+**structural session model** — the pane-tree layout and groups/tabs — still lives
+as locals inside the compositor's event loop (`run.rs`); focus, zoom and shown
+group/tab selection are client-local presentation state. The loop _is_ the
 session owner; a second UI cannot attach to a running local session's layout,
 and the loop cannot run headless. Competitor "herdr" makes the runtime the owner
 and every UI (TUI, CLI, SSH) a client: work survives _every_ client closing, and
@@ -16,20 +17,21 @@ the compositor becomes a renderer, delivered in independently-shippable phases
 that each keep the render-decision invariants and the ~0%-idle contract green:
 
 1. **`SessionHandle` seam.** A trait covering the loop's structural mutations
-   (split/close/focus/add-tab/switch/open-pane, plus `snapshot()`/`subscribe()`).
-   A `LocalSession` impl wraps today's in-loop `Session` behavior-identically;
-   `run.rs`'s ~30 structural-mutation sites route through the handle. No
-   semantic change — pure seam.
+   (split/close/add-tab/open-pane, plus `snapshot()`/`subscribe()`). Focus, zoom
+   and shown group/tab selection stay local. A `LocalSession` impl wraps today's
+   in-loop `Session` behavior-identically; `run.rs`'s ~30 structural-mutation
+   sites route through the handle. No semantic change — pure seam.
 2. **Semantic session protocol.** The daemon streams a _model_, not a
    framebuffer — each client composes chrome at its own geometry — through the
    `session.model` read verb, the `session/{id}` view topic, the `session.apply`
    write verb (epoch- and revision-checked, deduped by client op id) and
    `attach_session`. `sessions.layout` becomes a projection of the model, and
    `sessions.layout_update` stays for one release.
-3. **`RemoteSession`.** A socket-backed `SessionHandle` whose mutations are
-   `session.apply` RPCs and whose relay task turns layout deltas into loop wakeups
-   (waker pulse + chrome damage → a full frame — the sanctioned repaint path).
-   Session persistence becomes daemon-owned (single writer; the DB stays a cache).
+3. **`RemoteSession`.** A socket-backed `SessionHandle` that sends structural
+   mutations through `session.apply`; focus, zoom and shown group/tab selection
+   stay local. Its relay task turns layout deltas into loop wakeups (waker pulse
+   + chrome damage → a full frame — the sanctioned repaint path). Session
+   persistence becomes daemon-owned (single writer; the DB stays a cache).
 4. **Whole-session attach + headless owner.** `attach_session`/`detach_session`
    as an atomic unit over per-session-group relay leases; `RemoteSession` becomes
    the default so the daemon owns the session with zero clients attached and the
