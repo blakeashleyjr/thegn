@@ -605,6 +605,24 @@ async fn try_stream_chain(
                     let (kind, reason) = classify_response(resp.status, &resp.body);
                     match kind {
                         FailKind::Serve => {
+                            let sse = match surface {
+                                Surface::OpenAi => {
+                                    thegn_core::proxy::translate::openai_completion_to_stream(
+                                        &resp.body,
+                                        now_unix(),
+                                        "chatcmpl-proxy",
+                                    )
+                                }
+                                Surface::Anthropic => Some(synthesize_anthropic_sse(
+                                    &resp.body,
+                                    client_model,
+                                    est_tokens as u64,
+                                )),
+                            };
+                            let Some(sse) = sse.filter(|sse| !sse.is_empty()) else {
+                                state.metrics.inc_fallthrough(&ident, "soft_fail");
+                                continue;
+                            };
                             state.health.record_success(&ident, &backend.model);
                             let duration_ms = thegn_core::time_policy::saturating_i64(
                                 started.elapsed().as_millis(),
@@ -622,22 +640,8 @@ async fn try_stream_chain(
                                 None,
                             );
                             state.metrics.inc_request(&route.name, &ident, "ok");
-                            let sse = match surface {
-                                Surface::OpenAi => {
-                                    thegn_core::proxy::translate::openai_completion_to_stream(
-                                        &resp.body,
-                                        now_unix(),
-                                        "chatcmpl-proxy",
-                                    )
-                                }
-                                Surface::Anthropic => Some(synthesize_anthropic_sse(
-                                    &resp.body,
-                                    client_model,
-                                    est_tokens as u64,
-                                )),
-                            };
                             drop(permit);
-                            return sse.map(Body::from);
+                            return Some(Body::from(sse));
                         }
                         FailKind::Exhausted => {
                             let until = parse_reset_from_body(&resp.body, now)
@@ -1310,6 +1314,21 @@ mod tests {
         format!("http://{addr}")
     }
 
+    async fn status_server(status: u16, body: &'static [u8]) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let response = format!(
+                "HTTP/1.1 {status} Test\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
     async fn buffered_idle_server(delay: Duration) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1493,7 +1512,8 @@ mod tests {
 
     #[tokio::test]
     async fn route_streaming_failure_writes_an_all_failed_audit_row() {
-        let backend = lane("only", "", None);
+        let mut backend = lane("only", "", None);
+        backend.inflight_cap = 1;
         let ident = backend.identity();
         let route = streaming_route(backend);
         let state = proxy_state(crate::relay::RelayConfig::default());
@@ -1521,8 +1541,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn buffered_anthropic_304_falls_through_before_auditing_success() {
+        let bad_url = status_server(304, b"").await;
+        let mut bad_backend = lane("anthropic-empty", "", None);
+        bad_backend.wire = crate::model::Wire::Anthropic;
+        bad_backend.base_url = bad_url;
+        let mut good_backend = lane("openai-good", "", None);
+        good_backend.base_url = mock_stream_server(Duration::ZERO, true).await;
+        let route = route_with(vec![bad_backend, good_backend], RoutingStrategy::Sequential);
+        let state = proxy_state(crate::relay::RelayConfig::default());
+
+        let outcome = route_streaming(
+            state.clone(),
+            Identity::global(),
+            Surface::OpenAi,
+            &route,
+            "m",
+            br#"{"model":"m","stream":true}"#,
+            false,
+        )
+        .await;
+
+        let StreamOutcome::Body(body) = outcome else {
+            panic!("the second lane should produce a usable stream");
+        };
+        let chunks = body.into_data_stream().collect::<Vec<_>>().await;
+        assert!(!chunks.is_empty());
+        let rows = state
+            .db
+            .lock()
+            .unwrap()
+            .model_proxy_requests_since(0, 10)
+            .unwrap();
+        assert_eq!(rows.len(), 1, "one audit row per successful streaming request");
+        assert_eq!(rows[0].outcome, "ok");
+        assert_eq!(rows[0].backend, "openai-good");
+    }
+
+    #[tokio::test]
+    async fn buffered_anthropic_304_writes_one_terminal_failure_audit_row() {
+        let mut backend = lane("anthropic-empty", "", None);
+        backend.wire = crate::model::Wire::Anthropic;
+        backend.base_url = status_server(304, b"").await;
+        let route = streaming_route(backend);
+        let state = proxy_state(crate::relay::RelayConfig::default());
+
+        let outcome = route_streaming(
+            state.clone(),
+            Identity::global(),
+            Surface::OpenAi,
+            &route,
+            "m",
+            br#"{"model":"m","stream":true}"#,
+            false,
+        )
+        .await;
+
+        assert!(matches!(outcome, StreamOutcome::Failed));
+        let rows = state
+            .db
+            .lock()
+            .unwrap()
+            .model_proxy_requests_since(0, 10)
+            .unwrap();
+        assert_eq!(rows.len(), 1, "one audit row per failed streaming request");
+        assert_eq!(rows[0].outcome, "all_failed");
+    }
+
+    #[tokio::test]
     async fn route_streaming_rejects_a_saturated_sole_backend() {
-        let backend = lane("only", "", None);
+        let mut backend = lane("only", "", None);
+        backend.inflight_cap = 1;
         let ident = backend.identity();
         let rate = backend.rate;
         let route = streaming_route(backend);

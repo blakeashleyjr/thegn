@@ -297,14 +297,6 @@ async fn healthz(State(state): State<SharedState>) -> Response {
     )
 }
 
-/// Escapes a Prometheus label value (`\\`, `"` and newline).
-fn escape_label(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-}
-
 async fn metrics(State(state): State<SharedState>) -> impl IntoResponse {
     let mut out = state.metrics.render();
     let now = now_ms();
@@ -319,7 +311,7 @@ async fn metrics(State(state): State<SharedState>) -> impl IntoResponse {
     );
     for (ident, _reason, next_probe_ms, healthy) in state.health.status(now) {
         if !healthy {
-            let ident = escape_label(&ident);
+            let ident = crate::metrics::escape_label(&ident);
             writeln!(
                 out,
                 "model_proxy_backend_exhausted{{backend=\"{ident}\"}} 1"
@@ -422,6 +414,7 @@ mod tests {
     use thegn_core::db::Db;
     use thegn_core::proxy::attribution::{self, AttributionScope};
     use thegn_core::store::ModelProxyStore;
+    use rusqlite::Connection;
 
     const SCOPE: &str = "worktree:/test/worktree";
     const WORKSPACE: &str = "workspace:/test";
@@ -435,9 +428,42 @@ mod tests {
         assert_eq!(virtual_key(&h).as_deref(), Some("abc"));
     }
 
-    #[test]
-    fn label_escaping_covers_quote_backslash_newline() {
-        assert_eq!(escape_label("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+    #[tokio::test]
+    async fn metrics_endpoint_escapes_counter_and_cooldown_labels() {
+        let state = crate::state::AppState::new(
+            crate::config::build(&ModelProxyConfig {
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap(),
+            Arc::new(Mutex::new(Db::open_memory().unwrap())),
+            crate::shared::now_ms(),
+        );
+        let backend = "provider\"quoted\\name\nnext";
+        let gauge_ident = format!("{backend}:model");
+        let now = crate::shared::now_ms();
+        state.metrics.inc_backend_attempt(backend, "network_error");
+        state
+            .health
+            .mark_exhausted(backend, "model", "auth", Some(now.saturating_add(60_000)), now);
+
+        let response = metrics(State(state)).await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        let escaped_counter_backend = "provider\\\"quoted\\\\name\\nnext";
+        let escaped_gauge_ident = "provider\\\"quoted\\\\name\\nnext:model";
+        assert!(body.contains(&format!(
+            "model_proxy_backend_attempts_total{{backend=\"{escaped_counter_backend}\",outcome=\"network_error\"}} 1"
+        )));
+        assert!(body.contains(&format!(
+            "model_proxy_backend_exhausted{{backend=\"{escaped_gauge_ident}\"}} 1"
+        )));
+        assert!(body.contains(&format!(
+            "model_proxy_backend_next_probe_seconds{{backend=\"{escaped_gauge_ident}\"}}"
+        )));
     }
 
     #[tokio::test]
@@ -457,6 +483,31 @@ mod tests {
         .unwrap();
         let state = crate::state::AppState::new(config, db, crate::shared::now_ms());
         let r = stats(State(state), Query(StatsQuery { since_secs: None })).await;
+        assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn stats_reports_accounting_query_failure_with_healthy_db_lock() {
+        let dir = Builder::new().prefix("thegn-proxy-stats-").tempdir().unwrap();
+        let path = dir.path().join("stats.db");
+        let db = Db::open_at(&path).unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE model_proxy_requests;")
+            .unwrap();
+        let config = crate::config::build(&ModelProxyConfig {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let state = crate::state::AppState::new(
+            config,
+            Arc::new(Mutex::new(db)),
+            crate::shared::now_ms(),
+        );
+
+        let r = stats(State(state), Query(StatsQuery { since_secs: None })).await;
+
         assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
