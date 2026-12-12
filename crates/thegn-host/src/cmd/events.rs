@@ -97,7 +97,7 @@ pub(crate) fn format_frame(frame: &EventFrame, json: bool) -> Result<String> {
         EventFrame::Hello(hello) => format!(
             "hello proto={} server={} scopes={}",
             hello.proto,
-            hello.server,
+            clean(&hello.server),
             hello
                 .scopes
                 .iter()
@@ -112,21 +112,27 @@ pub(crate) fn format_frame(frame: &EventFrame, json: bool) -> Result<String> {
             rows,
             bytes,
         } => format!(
-            "snapshot session={session} seq={seq} size={cols}x{rows} bytes={}",
+            "snapshot session={} seq={seq} size={cols}x{rows} bytes={}",
+            clean(session),
             bytes.len()
         ),
         EventFrame::PaneDelta {
             session,
             seq,
             bytes,
-        } => format!("delta session={session} seq={seq} bytes={}", bytes.len()),
+        } => format!(
+            "delta session={} seq={seq} bytes={}",
+            clean(session),
+            bytes.len()
+        ),
         EventFrame::Activity { json } => format!("activity {json}"),
         EventFrame::Lease {
             session,
             kind,
             expires_at,
         } => format!(
-            "lease session={session} event={} expires_at={}",
+            "lease session={} event={} expires_at={}",
+            clean(session),
             lease_kind_name(*kind),
             expires_at.map_or_else(|| "-".into(), |at| at.to_string())
         ),
@@ -136,17 +142,28 @@ pub(crate) fn format_frame(frame: &EventFrame, json: bool) -> Result<String> {
             scope,
             state,
         } => format!(
-            "pairing id={pairing_id} label={label} scope={scope} state={}",
+            "pairing id={} label={} scope={} state={}",
+            clean(pairing_id),
+            clean(label),
+            clean(scope),
             pairing_state_name(*state)
         ),
         EventFrame::Sessions => "sessions changed".into(),
         EventFrame::SessionExit { session, code } => format!(
-            "exit session={session} code={}",
+            "exit session={} code={}",
+            clean(session),
             code.map_or_else(|| "?".into(), |code| code.to_string())
         ),
         EventFrame::Lagged { missed } => format!("[lagged: missed {missed} frame(s)]"),
         EventFrame::Notice { kind, json } => format!("{} {json}", kind.as_str()),
     })
+}
+
+/// A frame string for the terminal: control characters stripped and bounded.
+/// Pairing labels are chosen by the device that redeemed a pairing code, so
+/// they must not reach the terminal as escape sequences.
+fn clean(value: &str) -> String {
+    super::fleet::sanitize_text(value, 256)
 }
 
 fn lease_kind_name(kind: thegn_core::control_wire::LeaseEventKind) -> &'static str {
@@ -236,6 +253,29 @@ mod tests {
             )
             .unwrap(),
             "notification {\"id\":3}"
+        );
+    }
+
+    #[test]
+    fn human_formatter_strips_terminal_controls_from_frame_strings() {
+        let frame = EventFrame::Pairing {
+            pairing_id: "p1".into(),
+            label: "phone\u{1b}]52;c;aGk=\u{7}\r\nforged".into(),
+            scope: "read".into(),
+            state: PairingState::Requested,
+        };
+        let line = format_frame(&frame, false).unwrap();
+        assert_eq!(
+            line,
+            "pairing id=p1 label=phone]52;c;aGk=forged scope=read state=requested"
+        );
+        let exit = EventFrame::SessionExit {
+            session: "s\u{1b}[2J".into(),
+            code: Some(1),
+        };
+        assert_eq!(
+            format_frame(&exit, false).unwrap(),
+            "exit session=s[2J code=1"
         );
     }
 

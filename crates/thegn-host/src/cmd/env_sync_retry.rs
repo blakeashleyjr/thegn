@@ -163,9 +163,11 @@ pub(crate) fn retry_with(
     entries
         .into_iter()
         .map(|entry| {
-            let worktree = sanitize(&entry.worktree);
-            let env = sanitize(&entry.env_name);
-            let sandbox = sanitize(&entry.sandbox);
+            // Identifiers keep their full length: a truncated worktree path
+            // would print a wrong `env down --worktree` hint and JSON path.
+            let worktree = sanitize_id(&entry.worktree);
+            let env = sanitize_id(&entry.env_name);
+            let sandbox = sanitize_id(&entry.sandbox);
             let (outcome, detail) = match entry.state {
                 SyncState::Failed { reason: _ } if !worktree_exists(&entry.worktree) => {
                     (RetryOutcome::Skipped, Some(WORKTREE_GONE.to_owned()))
@@ -196,7 +198,13 @@ fn outcome_name(outcome: RetryOutcome) -> &'static str {
     }
 }
 
+/// A bounded, control-free detail line (error text).
 fn sanitize(value: &str) -> String {
+    sanitize_id(value).chars().take(300).collect()
+}
+
+/// Control characters replaced by `?`; the length is kept.
+fn sanitize_id(value: &str) -> String {
     value
         .chars()
         .map(|character| {
@@ -206,7 +214,6 @@ fn sanitize(value: &str) -> String {
                 character
             }
         })
-        .take(300)
         .collect()
 }
 
@@ -310,6 +317,23 @@ mod tests {
         assert!(!detail.chars().any(char::is_control));
         assert!(detail.len() <= 300);
         assert_eq!(detail, "bad??[31mnetwork?");
+    }
+
+    #[test]
+    fn long_worktree_path_is_reported_in_full() {
+        let long = format!("/worktree/{}", "a".repeat(400));
+        let rows = retry_with(
+            vec![entry(
+                &long,
+                SyncState::Failed {
+                    reason: "old failure".into(),
+                },
+            )],
+            &|_| true,
+            &mut |_| Ok(()),
+        );
+        assert_eq!(rows[0].outcome, RetryOutcome::Pulled);
+        assert_eq!(rows[0].worktree, long);
     }
 
     #[test]

@@ -454,8 +454,15 @@ fn sprites_row(
 fn render_sprites(usage: &[SpritesUsage]) -> String {
     let mut out = Vec::new();
     for env in usage {
+        // "unpriced" only when no row carries a price: with a `sprites`
+        // entry in `[placement.price]` the USD column is filled.
+        let pricing = if env.rows.iter().any(|row| row.usd.is_some()) {
+            "priced from [placement.price]"
+        } else {
+            "unpriced"
+        };
         out.push(format!(
-            "sprites (usage from the Sprites API; unpriced): {}",
+            "sprites (usage from the Sprites API; {pricing}): {}",
             env.env
         ));
         if let Some(shared_with) = &env.account_shared_with {
@@ -665,7 +672,7 @@ fn render_vercel(usage: &[VercelUsage]) -> String {
             account.envs.join(", ")
         ));
         if let Some(error) = &account.error {
-            out.push(format!("  unavailable: {error}"));
+            out.push(format!("  unavailable: {}", sanitize_text(error, 256)));
             continue;
         }
         if account.rows.is_empty() {
@@ -903,8 +910,18 @@ pub(crate) fn age(created_ms: Option<i64>, now_ms: i64) -> String {
     }
 }
 
-/// Left-aligned columns, two spaces apart, trailing spaces trimmed.
+/// Left-aligned columns, two spaces apart, trailing spaces trimmed. Terminal
+/// control characters are stripped from every cell: cells carry provider API
+/// strings (sandbox names, states, regions) that must not drive the terminal.
 pub(crate) fn table(rows: &[Vec<String>]) -> String {
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| sanitize_text(cell, usize::MAX))
+                .collect()
+        })
+        .collect();
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     let widths: Vec<usize> = (0..columns)
         .map(|c| {
@@ -956,7 +973,11 @@ fn partial_section(view: &FleetView, out: &mut Vec<String>) {
     out.push(String::new());
     out.push("Incomplete envs:".into());
     for env in &view.partial {
-        out.push(format!("  {}: {}", env.env, env.reason));
+        out.push(format!(
+            "  {}: {}",
+            sanitize_text(&env.env, 128),
+            sanitize_text(&env.reason, 512)
+        ));
     }
 }
 
@@ -1497,6 +1518,43 @@ mod tests {
     }
 
     #[test]
+    fn human_fleet_output_strips_terminal_controls_from_provider_strings() {
+        let mut view = view();
+        view.rows[0].state = Some("started\u{1b}]52;c;aGk=\u{7}".into());
+        view.rows[0].region = Some("iad\u{1b}[2J".into());
+        view.partial[0].reason = "unavailable: 500 \u{1b}[31mboom\r\n".into();
+        let cost = fleet_cost::fleet_cost(&view, TABLE, &Default::default(), NOW);
+        let text = render_list(&view, &cost, NOW, &Default::default(), 0, &[]);
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(!text.contains('\u{7}') && !text.contains('\r'), "{text:?}");
+        assert!(text.contains("do: unavailable: 500 [31mboom"), "{text}");
+
+        let mut usage = vercel_fixture();
+        usage[0].rows[0].name = "tg-run\u{1b}[8m".into();
+        usage[1].error = Some("HTTP 502: \u{1b}]0;owned\u{7}".into());
+        let text = render_vercel(&usage);
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{7}'),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn sprites_block_says_unpriced_only_without_a_price() {
+        let mut usage = sprites_fixture();
+        for row in &mut usage[0].rows {
+            row.usd = None;
+        }
+        let text = render_sprites(&usage);
+        assert!(
+            text.starts_with("sprites (usage from the Sprites API; unpriced): sp"),
+            "{text}"
+        );
+        let text = render_sprites(&sprites_fixture());
+        assert!(!text.lines().next().unwrap().contains("unpriced"), "{text}");
+    }
+
+    #[test]
     fn no_vercel_env_keeps_the_report_byte_identical() {
         let cfg = Config::default();
         assert!(vercel_usage(&cfg).is_none());
@@ -1579,7 +1637,7 @@ mod tests {
         let text = render_sprites(&sprites_fixture());
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
-            lines[0], "sprites (usage from the Sprites API; unpriced): sp",
+            lines[0], "sprites (usage from the Sprites API; priced from [placement.price]): sp",
             "{text}"
         );
         assert!(lines[1].starts_with("  NAME"), "{text}");
