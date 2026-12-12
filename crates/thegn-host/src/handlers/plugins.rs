@@ -1270,6 +1270,9 @@ fn drain_with_responder(
                             );
                         }
                         entry.runtime.begin_generation();
+                        // Like the feed subscription, `subscribe` is per
+                        // process: the new one has not asked for events yet.
+                        entry.runtime.clear_subscriptions();
                         entry.feed_sub = None;
                         if entry
                             .contributions
@@ -4119,6 +4122,49 @@ mod tests {
         assert!(has_scan_subscriber(&state), "all three conditions hold");
         emit_into(&state, &mut queue, &[("/wt/a", Some("main"))]);
         assert_eq!(queue.attempts, 1, "only the eligible plugin is sent to");
+        stop_test_session(&runtime, &supervisor, session);
+    }
+
+    #[test]
+    fn worktree_scanned_subscription_does_not_survive_a_respawn() {
+        let mut state = state_with(vec![row_spec("a", "review")]);
+        let (runtime, supervisor, session) = test_session();
+        state.plugins.get_mut("a").unwrap().writer = Some(session.writer());
+        subscribe_scanned(&mut state, "a");
+        assert!(has_scan_subscriber(&state));
+
+        let mut model = FrameModel::default();
+        drain_one(
+            &mut state,
+            &mut model,
+            PluginMsg::Respawned {
+                plugin: "a".into(),
+                session: Some(2),
+                writer: Some(session.writer()),
+            },
+        );
+        assert!(
+            state.plugins["a"].runtime.subscriptions().is_empty(),
+            "the respawned process has not subscribed"
+        );
+        assert!(!has_scan_subscriber(&state));
+        let mut queue = KeyedQueue::new(8);
+        emit_into(&state, &mut queue, &[("/wt/a", Some("main"))]);
+        assert_eq!(queue.attempts, 0, "no event for an unsubscribed process");
+
+        drain_one(
+            &mut state,
+            &mut model,
+            event(
+                "a",
+                2,
+                SessionEvent::Message(msg(
+                    "subscribe",
+                    serde_json::json!({ "events": [WORKTREE_SCANNED_EVENT] }),
+                )),
+            ),
+        );
+        assert!(has_scan_subscriber(&state), "the new process can subscribe");
         stop_test_session(&runtime, &supervisor, session);
     }
 

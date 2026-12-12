@@ -1289,6 +1289,13 @@ impl PluginRuntime {
         &self.subscriptions
     }
 
+    /// Forget every event subscription. Subscriptions belong to the process
+    /// that sent them, so the host clears them when a respawned process takes
+    /// over; the new process subscribes again for itself.
+    pub fn clear_subscriptions(&mut self) {
+        self.subscriptions.clear();
+    }
+
     /// Authorize an application view without mixing its widget tree into the
     /// statusbar View cache. The host retains the last validated app frame.
     pub fn authorize_app_update(
