@@ -198,6 +198,44 @@ submodule commits.
 - **THEN** the adapter returns the pointer change with an unknown/bare-SHA
   summary and performs no network fetch
 
+### Requirement: Panel Git reads are cancellable and cleanup-confirmed
+
+The service panel hunk, submodule preview, and submodule scan reads SHALL use
+bounded local Git execution and the caller's shared cancellation flag. Each
+command SHALL check cancellation before dispatch, and a successful operation
+SHALL check it again before returning. The service SHALL preserve unavailable,
+truncated, timed-out, cancelled, invalid-output, and Git failure outcomes; it
+MUST NOT turn an unexpected command or filesystem failure into empty success.
+An ordinary result SHALL be returned only after the process leader is reaped
+and its contained process group is observed drained or terminated. Authorities
+without a verified process-containment contract SHALL return unavailable before
+dispatch. Preview object probes SHALL disable promisor lazy fetching and
+signature display.
+
+#### Scenario: Unsupported authority is refused before dispatch
+
+- **WHEN** a panel read targets an authority without confirmed process
+  containment
+- **THEN** it returns unavailable without starting a command
+
+#### Scenario: Cancellation between scan commands stops the scan
+
+- **WHEN** the shared cancel flag is set after a scan command completes
+- **THEN** the scan returns cancelled without starting its next command
+
+#### Scenario: Cleanup is complete before a panel result
+
+- **WHEN** a panel command exits while a descendant remains in its process
+  group
+- **THEN** the service waits for group cleanup and reports a supervision
+  failure if cleanup cannot be confirmed
+
+#### Scenario: Missing preview objects do not trigger lazy fetching
+
+- **WHEN** a preview pointer is missing from the local object database
+- **THEN** the service returns the unknown/bare-pointer summary without
+  attempting a network fetch
+
 ### Requirement: Gitlinks are atomic patch entries
 
 Mode `160000` and `Subproject commit` records SHALL classify a change as a

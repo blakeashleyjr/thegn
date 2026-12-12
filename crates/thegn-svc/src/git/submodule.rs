@@ -37,7 +37,7 @@ impl std::error::Error for RecursiveSubmoduleInitRefused {}
 /// using the tab separator used by the human-readable form: `header\0path\0`.
 /// Keep accepting the tab form for small fixture callers, but parse the real
 /// wire format as pairs so live gitlink diffs cannot disappear.
-pub(crate) fn parse_raw_diffs(output: &str) -> Result<Vec<SubmoduleDiff>> {
+pub(super) fn parse_raw_diffs(output: &str) -> Result<Vec<SubmoduleDiff>> {
     let mut records = output.split('\0');
     let mut diffs = Vec::new();
     while let Some(record) = records.next() {
@@ -118,7 +118,7 @@ fn has_gitmodules(loc: &GitLoc) -> bool {
     }
 }
 
-fn status_marks_submodule(status: &[FileStatus], path: &str) -> (bool, bool) {
+pub(super) fn status_marks_submodule(status: &[FileStatus], path: &str) -> (bool, bool) {
     let mut dirty = false;
     let mut untracked = false;
     for row in status {
@@ -135,7 +135,7 @@ fn status_marks_submodule(status: &[FileStatus], path: &str) -> (bool, bool) {
     (dirty, untracked)
 }
 
-fn parse_stage_gitlinks(out: &str) -> Result<HashMap<String, String>> {
+pub(super) fn parse_stage_gitlinks(out: &str) -> Result<HashMap<String, String>> {
     let mut result = HashMap::new();
     for (index, record) in out
         .split('\0')

@@ -126,6 +126,25 @@ impl std::error::Error for GitTextError {}
 
 /// Execute an already-built command with bounded capture and process supervision.
 pub fn run_command(cmd: &mut Command, policy: &GitPolicy, cancel: &AtomicBool) -> GitOutcome {
+    run_command_with_cleanup_requirement(cmd, policy, cancel, false)
+}
+
+/// Execute with the same bounds as [`run_command`], but report ordinary
+/// outcomes only when the process container is drained and the leader reaped.
+pub fn run_command_confirmed(
+    cmd: &mut Command,
+    policy: &GitPolicy,
+    cancel: &AtomicBool,
+) -> GitOutcome {
+    run_command_with_cleanup_requirement(cmd, policy, cancel, true)
+}
+
+fn run_command_with_cleanup_requirement(
+    cmd: &mut Command,
+    policy: &GitPolicy,
+    cancel: &AtomicBool,
+    require_cleanup: bool,
+) -> GitOutcome {
     let limits = Limits {
         quiesce_after_leader: Some(Duration::ZERO),
         term_grace: Duration::from_millis(200),
@@ -139,6 +158,29 @@ pub fn run_command(cmd: &mut Command, policy: &GitPolicy, cancel: &AtomicBool) -
         ..Limits::silent(policy.deadline)
     };
     let run = thegn_proc::run(cmd, &limits, cancel);
+    if require_cleanup {
+        outcome_from_confirmed_run(run, policy)
+    } else {
+        outcome_from_run(run, policy)
+    }
+}
+
+fn outcome_from_confirmed_run(run: thegn_proc::Run, policy: &GitPolicy) -> GitOutcome {
+    if matches!(&run.end, End::Spawn(_)) {
+        return outcome_from_run(run, policy);
+    }
+    let leader_reaped = matches!(&run.leader, Leader::Reaped(_));
+    let group_drained = matches!(
+        run.group,
+        thegn_proc::GroupState::Drained | thegn_proc::GroupState::Terminated
+    );
+    if run.containment != thegn_proc::Containment::ProcessGroup || !leader_reaped || !group_drained
+    {
+        return GitOutcome::Supervise(format!(
+            "process cleanup unconfirmed (containment: {:?}, leader: {:?}, group: {:?})",
+            run.containment, run.leader, run.group
+        ));
+    }
     outcome_from_run(run, policy)
 }
 
