@@ -1443,8 +1443,18 @@ fn redact_snapshot_credentials(text: String, ansi: Vec<u8>) -> (String, Vec<u8>)
     let mut start = 0;
     while start < ansi.len() {
         let mut end = start;
-        while end < ansi.len() && !ansi[end].is_ascii_whitespace() {
+        while end < ansi.len()
+            && !ansi[end].is_ascii_whitespace()
+            && cursor_position_end(&ansi, end).is_none()
+        {
             end += 1;
+        }
+        if end == start
+            && let Some(cursor_end) = cursor_position_end(&ansi, start)
+        {
+            redacted_ansi.extend_from_slice(&ansi[start..cursor_end]);
+            start = cursor_end;
+            continue;
         }
         let chunk = &ansi[start..end];
         if let Some(equal) = chunk.iter().position(|byte| *byte == b'=') {
@@ -1485,13 +1495,39 @@ fn redact_snapshot_credentials(text: String, ansi: Vec<u8>) -> (String, Vec<u8>)
         } else {
             redacted_ansi.extend_from_slice(chunk);
         }
-        if end < ansi.len() {
+        if end < ansi.len() && cursor_position_end(&ansi, end).is_none() {
             redacted_ansi.push(ansi[end]);
+            start = end + 1;
+        } else {
+            start = end;
         }
-        start = end.saturating_add(1);
     }
     let ansi = redacted_ansi;
     (text, ansi)
+}
+
+/// End of a daemon repaint cursor-position escape (`ESC[row;colH`). The
+/// sequence separates rows even when the painted row has no trailing blanks.
+fn cursor_position_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start..start + 2)? != b"\x1b[" {
+        return None;
+    }
+    let mut index = start + 2;
+    let mut digits = 0;
+    let mut separator = false;
+    while let Some(byte) = bytes.get(index) {
+        match byte {
+            b'0'..=b'9' => digits += 1,
+            b';' if !separator && digits > 0 => {
+                separator = true;
+                digits = 0;
+            }
+            b'H' if separator && digits > 0 => return Some(index + 1),
+            _ => return None,
+        }
+        index += 1;
+    }
+    None
 }
 
 /// A tool call's string argument by name (the JSON-RPC `arguments` object,
@@ -2636,6 +2672,58 @@ api_key = "mcp-token-sentinel-9e0"
             redact_snapshot_credentials("x-mode=fast".to_string(), b"x-mode=fast".to_vec());
         assert_eq!(text, "x-mode=fast");
         assert_eq!(ansi, b"x-mode=fast");
+    }
+
+    #[test]
+    fn mcp_snapshot_redacts_credentials_across_daemon_repaint_rows() {
+        use base64::Engine as _;
+        use thegn_core::term_snapshot::{ScreenSnapshot, SnapCell, encode_ansi};
+
+        for (first, second) in [
+            ("mode=fast", "db.password=fixture"),
+            ("db.password=fixture", "mode=fast"),
+        ] {
+            let mut cells = vec![SnapCell::default(); 2 * 24];
+            for (index, ch) in first.chars().enumerate() {
+                cells[index] = SnapCell {
+                    text: ch.to_string(),
+                    ..SnapCell::default()
+                };
+            }
+            for (index, ch) in second.chars().enumerate() {
+                cells[24 + index] = SnapCell {
+                    text: ch.to_string(),
+                    ..SnapCell::default()
+                };
+            }
+            let snapshot = ScreenSnapshot {
+                rows: 2,
+                cols: 24,
+                cursor: (0, 0),
+                cursor_visible: true,
+                alt_screen: false,
+                app_cursor: false,
+                bracketed_paste: false,
+                mouse: 0,
+                sgr_mouse: false,
+                title: String::new(),
+                history_tail: String::new(),
+                cells,
+                seq: 0,
+            };
+            let (text, ansi) = redact_snapshot_credentials(
+                format!("{first}\n{second}"),
+                encode_ansi(&snapshot),
+            );
+            let ansi_b64 = base64::engine::general_purpose::STANDARD.encode(&ansi);
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(ansi_b64)
+                .unwrap();
+            let decoded = String::from_utf8(decoded).unwrap();
+            assert!(!text.contains("fixture"), "text leaked: {text}");
+            assert!(!decoded.contains("fixture"), "ansi_b64 leaked: {decoded:?}");
+            assert!(decoded.contains("mode=fast"), "neighbor row lost: {decoded:?}");
+        }
     }
 
     #[test]
