@@ -425,10 +425,10 @@ impl AppView {
     /// widgets, and 65536 entries in total. The transport separately caps
     /// encoded messages at one MiB. Does not modify the view.
     pub fn validate(&self) -> Result<(), String> {
-        if !safe_text(&self.status)
-            || self.state_scope.len() > 256
-            || self.state_scope.chars().any(char::is_control)
-        {
+        if !safe_text(&self.status) {
+            return Err("app status contains terminal controls".into());
+        }
+        if self.state_scope.len() > 256 || self.state_scope.chars().any(char::is_control) {
             return Err("invalid app state scope".into());
         }
         let mut ids = std::collections::HashSet::new();
@@ -730,6 +730,26 @@ mod tests {
             },
         };
         assert!(view.validate().is_err());
+    }
+    #[test]
+    fn unsafe_status_is_not_reported_as_a_bad_state_scope() {
+        let mut view = AppView {
+            state_scope: "account".into(),
+            revision: 1,
+            status: "bad\u{1b}[2J".into(),
+            root: Widget::Text {
+                id: "text".into(),
+                title: String::new(),
+                text: String::new(),
+            },
+        };
+        assert_eq!(
+            view.validate().unwrap_err(),
+            "app status contains terminal controls"
+        );
+        view.status.clear();
+        view.state_scope = "x".repeat(257);
+        assert_eq!(view.validate().unwrap_err(), "invalid app state scope");
     }
     #[test]
     fn bounded_grid_roundtrips() {
