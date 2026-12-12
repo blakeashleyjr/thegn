@@ -76,14 +76,22 @@ filter = "today | overdue"       # default
 ### Any command
 
 `kind = "command"` runs an argv (no shell) and reads items as JSON from its
-stdout. `exec` is accepted as an alias. This is how to read mail through
-himalaya or issues through a Jira JQL script:
+stdout as newline-delimited JSON. Each line is a message with a `method` and
+`params`; send items as `{"method":"items","params":{"items":[...]}}`.
+`items` must be under `params`, and each object needs an `id`; a bare JSON array
+is not accepted. `exec` is accepted as an alias. This is how to read mail
+through himalaya or issues through a Jira JQL script:
 
 ```toml
 [[inbox.accounts]]
 name = "himalaya"
 kind = "command"
-command = ["himalaya", "envelope", "list", "--output", "json"]
+command = ["sh", "-c", """
+himalaya envelope list --output json --page-size "$THEGN_INBOX_MAX_ITEMS" not flag seen \
+  | jq -c '{method:"items", params:{mode:"snapshot", items:[.[] | {
+      id: ("msg-" + (.id|tostring)), title: .subject,
+      from: (.from.name // .from.addr // ""), labels: .flags}]}}'
+"""]
 
 [[inbox.accounts]]
 name = "jira"

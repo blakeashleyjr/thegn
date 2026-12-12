@@ -266,7 +266,9 @@ impl InboxConfig {
                                 "{at}.env: {key:?} is not a valid variable name (empty, or contains '=' or NUL)"
                             ));
                         } else if value.contains('\0') {
-                            errs.push(format!("{at}.env.{key}: must not contain a NUL byte"));
+                            errs.push(format!(
+                                "{at}.env: value for key {key:?} must not contain a NUL byte"
+                            ));
                         }
                     }
                 }
@@ -546,7 +548,19 @@ mod tests {
             assert!(err.contains(".env:"), "{bad:?}: {err}");
         }
         let err = one_error(with_env("K", "SECRET\0VALUE"));
-        assert!(err.contains(".env.K: must not contain a NUL"), "{err}");
+        assert!(
+            err.contains(".env: value for key \"K\" must not contain a NUL"),
+            "{err}"
+        );
+        assert!(!err.contains("SECRET"), "never echo the value: {err}");
+
+        let err = one_error(with_env("K\nBROKEN", "SECRET\0VALUE"));
+        assert!(err.contains(".env: value for key \"K\\nBROKEN\""), "{err}");
+        assert_eq!(
+            err.lines().count(),
+            1,
+            "diagnostic must stay on one line: {err:?}"
+        );
         assert!(!err.contains("SECRET"), "never echo the value: {err}");
     }
 
