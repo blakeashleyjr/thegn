@@ -5509,6 +5509,115 @@ impl Default for DatabaseConfig {
     }
 }
 
+config_enum! {
+    /// Which host owns a client-visible surface.
+    pub enum Scope: "client surface scope" {
+        Server = "server",
+        Client = "client",
+        Both = "both",
+    } default = Server;
+}
+
+config_enum! {
+    /// Consent for a client-side capability. Enforcement belongs to the
+    /// surface that consumes the policy.
+    pub enum ClientConsent: "client consent" {
+        Ask = "ask",
+        Allow = "allow",
+        Deny = "deny",
+    } default = Ask;
+}
+
+/// `[client.scope]` — choose which host owns each client-visible surface.
+/// Only `perf_monitor` accepts `both`; the other surfaces are single-host.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct ClientScopeConfig {
+    /// Performance-monitor host (`server`, `client`, or `both`).
+    pub perf_monitor: Scope,
+    /// Media-control host.
+    pub media: Scope,
+    /// Notification host.
+    pub notifications: Scope,
+    /// Clipboard host.
+    pub clipboard: Scope,
+    /// File-open host.
+    pub open: Scope,
+    /// Appearance host.
+    pub appearance: Scope,
+    /// Voice host.
+    pub voice: Scope,
+    /// Presence-reporting host.
+    pub presence: Scope,
+}
+
+impl Default for ClientScopeConfig {
+    fn default() -> Self {
+        Self {
+            perf_monitor: Scope::Server,
+            media: Scope::Server,
+            notifications: Scope::Server,
+            clipboard: Scope::Server,
+            open: Scope::Server,
+            appearance: Scope::Server,
+            voice: Scope::Server,
+            presence: Scope::Server,
+        }
+    }
+}
+
+/// `[client.consent]` — per-capability client consent, plus approved roots for
+/// file opens. Before matching, the open implementation normalizes each path
+/// and resolves symlinks. An empty root list permits no file opens.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct ClientConsentConfig {
+    /// Consent for client clipboard access; defaults to `ask`.
+    pub clipboard: ClientConsent,
+    /// Consent for notifications; this governs the `notifications` surface.
+    pub notify: ClientConsent,
+    /// Consent for opening files from approved roots.
+    pub open: ClientConsent,
+    /// Directories that may be opened. Empty means no files are permitted.
+    pub open_roots: Vec<String>,
+}
+
+impl Default for ClientConsentConfig {
+    fn default() -> Self {
+        Self {
+            clipboard: ClientConsent::Ask,
+            notify: ClientConsent::Ask,
+            open: ClientConsent::Ask,
+            open_roots: Vec::new(),
+        }
+    }
+}
+
+/// `[client]` — host identity and client-side behavior policy.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct ClientConfig {
+    /// Optional human-readable label for this client host; empty by default.
+    pub host_label: String,
+    /// Report idle and locked presence to the server; enabled by default.
+    pub report_presence: bool,
+    /// Per-capability consent and approved file-open roots.
+    pub consent: ClientConsentConfig,
+    /// Host placement for each client-visible surface.
+    pub scope: ClientScopeConfig,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            host_label: String::new(),
+            report_presence: true,
+            consent: ClientConsentConfig::default(),
+            scope: ClientScopeConfig::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct Config {
@@ -5592,6 +5701,8 @@ pub struct Config {
     pub update: UpdateConfig,
     /// `[database]` — shared-schema migration authority and executable pin.
     pub database: DatabaseConfig,
+    /// `[client]` — client identity, consent and surface placement policy.
+    pub client: ClientConfig,
     pub sandbox: SandboxConfig,
     /// `[workers]` — routing and budget policy for agent-only providers.
     pub workers: crate::config_workers::WorkersConfig,
@@ -5851,6 +5962,7 @@ impl Default for Config {
             diagnostics: DiagnosticsConfig::default(),
             update: UpdateConfig::default(),
             database: DatabaseConfig::default(),
+            client: ClientConfig::default(),
             sandbox: SandboxConfig::default(),
             workers: crate::config_workers::WorkersConfig::default(),
             hooks: HooksConfig::default(),

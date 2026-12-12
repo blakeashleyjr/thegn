@@ -706,6 +706,7 @@ pub fn rejection_detail(inputs: &LayerInputs<'_>) -> Option<String> {
         )));
     }
     let defaults = inputs.defaults.clone();
+    let mut cli_candidate = defaults.clone();
     for override_value in inputs.overrides {
         let Some((key, value)) = override_value.split_once('=') else {
             return Some("--set: an override is not key=value".into());
@@ -713,6 +714,20 @@ pub fn rejection_detail(inputs: &LayerInputs<'_>) -> Option<String> {
         let key_name = crate::config_compat::canonical_key(key);
         if key_name.len() > config_budget::MAX_CONTEXT_BYTES
             || validate_cli_override_shape(&defaults, key, value).is_err()
+        {
+            return Some(safe_message(&format!(
+                "--set {key_name}: invalid value or key"
+            )));
+        }
+        let (result, _, _) = crate::config_diagnostics::capture_quiet(|| {
+            Config::apply_override_str(&mut cli_candidate, key, value)
+        });
+        if result.is_err()
+            || !config_validate::typed_semantic_errors(
+                &cli_candidate,
+                config_validate::SemanticMode::StopOnError,
+            )
+            .is_empty()
         {
             return Some(safe_message(&format!(
                 "--set {key_name}: invalid value or key"

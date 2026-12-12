@@ -23,6 +23,7 @@ mod commit;
 mod custom;
 pub mod filter_process;
 mod native_diff;
+mod panel_reads;
 mod patch;
 mod plumbing;
 mod read_budget;
@@ -43,6 +44,9 @@ pub use custom::{
     CUSTOM_COMMAND_TIMEOUT_SECS, CUSTOM_OUTCOME_CANCELLED, CUSTOM_OUTCOME_CLEANUP,
     CUSTOM_OUTCOME_EXITED, CUSTOM_OUTCOME_READ, CUSTOM_OUTCOME_SPAWN, CUSTOM_OUTCOME_TIMEOUT,
     CUSTOM_OUTCOME_WAIT, CustomOps,
+};
+pub use panel_reads::{
+    PanelGitRead, PanelSubmoduleScan, panel_hunks, panel_submodule_preview, panel_submodule_scan,
 };
 pub use patch::PatchOps;
 pub use plumbing::{CasOutcome, MergeTreeOutcome, PlumbingOps};
@@ -1282,7 +1286,7 @@ fn output_bounded_with_input_caps(
 /// staged/unstaged flags and truncating the path. Disabling rename detection
 /// reports the change as a plain delete + add, each a well-formed XY row, which
 /// is exactly what a dirty-flag list wants.
-fn parse_status_porcelain(out: &str) -> Result<Vec<FileStatus>> {
+pub(super) fn parse_status_porcelain(out: &str) -> Result<Vec<FileStatus>> {
     if !out.is_empty() && !out.ends_with('\0') {
         anyhow::bail!("status output truncated: missing final NUL");
     }

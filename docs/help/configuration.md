@@ -726,7 +726,8 @@ Unknown keys depend on where they are. In a **security-relevant** table they
 refuse the launch, because "ignored" there can mean a policy you wrote is
 silently not applied: `[accounts]`, `[actions]`, `[[agents]]`, `[apps]`,
 `[automations]`, `[autopilot]`, `[bundle]`, `[calendar]`, `[ci]`,
-`[clipboard]`, `[credentials]`, `[daemon]`, `[database]`, `[disk]`, `[drawer]`,
+`[client]`, `[clipboard]`, `[credentials]`, `[daemon]`, `[database]`, `[disk]`,
+`[drawer]`,
 `[editor]`, `[env.*]`, `[forges]`, `[forward]`, `[git]`, `[git_commands]`,
 `[hooks]`, `[host.*]`, `[host_discovery]`, `[identities]`, `[inbox]`, `[issues]`,
 `[jobs]`, `[lead]`, `[lifecycle]`, `[limits]`, `[lsp]`, `[managed_tools.*]`,

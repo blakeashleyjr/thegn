@@ -32,3 +32,9 @@
 
 - [ ] 3.1 Validate the OpenSpec change, run the Linux lint on every golden, and
       record the owner-Mac golden compilation and THE-536D real-Mac results.
+
+## 4. Daemon denial stream — THE-3031
+
+- [ ] 4.1 [WS05-P3-02, THE-3031] Supervise one bounded unified-log child for
+      registered pane tags, including permission refusal latching, replacement
+      startup ordering, and child reap on final removal or shutdown.

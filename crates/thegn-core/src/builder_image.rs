@@ -116,6 +116,32 @@ pub struct BuilderImageSpec {
     pub dockerfile_tag: Option<String>,
 }
 
+/// The identity of one image built for a specific builder, workspace and platform.
+///
+/// The workspace is an opaque stable identifier supplied by the caller; it is
+/// not interpreted as a local filesystem path here.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BuilderImageTarget {
+    pub builder: String,
+    pub workspace: String,
+    pub platform: String,
+}
+
+impl BuilderImageTarget {
+    /// Identify an image record for one builder, workspace and platform.
+    pub fn new(
+        builder: impl Into<String>,
+        workspace: impl Into<String>,
+        platform: impl Into<String>,
+    ) -> Self {
+        Self {
+            builder: builder.into(),
+            workspace: workspace.into(),
+            platform: platform.into(),
+        }
+    }
+}
+
 struct Found {
     source: BuilderSource,
     usable: bool,

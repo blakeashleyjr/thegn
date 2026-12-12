@@ -42,6 +42,13 @@ pub(crate) async fn apply(http: &SpritesHttp<'_>, limit_mb: u32) -> Result<()> {
         })?;
     let status = response.status();
     if !status.is_success() {
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(crate::provider::lifecycle_status_error(
+                "sprites",
+                "set memory policy",
+                status,
+            ));
+        }
         bail!("sprites: setting the memory policy of `{name}` returned HTTP {status}");
     }
     let got = read(http).await?;
@@ -68,6 +75,13 @@ pub(crate) async fn read(http: &SpritesHttp<'_>) -> Result<Option<u32>> {
         })?;
     let status = response.status();
     if !status.is_success() {
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(crate::provider::lifecycle_status_error(
+                "sprites",
+                "read memory policy",
+                status,
+            ));
+        }
         bail!("sprites: reading the memory policy of `{name}` returned HTTP {status}");
     }
     let deadline = tokio::time::Instant::now() + CONTROL_TIMEOUT;

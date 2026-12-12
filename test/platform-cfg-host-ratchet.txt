@@ -54,6 +54,11 @@ config_startup_tests.rs
 # metadata identity and alias checks live behind src/platform/.
 cmd/db.rs
 daemon/mod.rs
+# TEST-ONLY cfg: the child reaping regressions execute `/bin/sh`, `sleep`, and
+# `kill` to prove cancellation waits for the owned process and inherited pipes
+# do not delay exit notification. Production OS selection is behind
+# `platform::seatbelt_log_supported()`.
+daemon/seatbelt_log.rs
 # TEST-ONLY cfg, not per-OS production code: the daemon fork integration test
 # uses a real Unix PTY and Unix owner-permission bits to verify the handoff
 # lifecycle. The production fork path is platform-free; moving the test behind

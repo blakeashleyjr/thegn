@@ -368,7 +368,7 @@
       "issue": "THE-325",
       "project": "Client API & Remote Access",
       "changes": [],
-      "no_spec_rationale": "The delivered subtask (bounded public-share output and redacted diagnostics) archived as bound-public-share-output. The remaining credential-isolation work — keeping secrets out of public-share client argv — is still In Progress and has no proposal yet."
+      "no_spec_rationale": "The delivered subtask (bounded public-share output and redacted diagnostics) archived as bound-public-share-output. The remaining credential-isolation work \u2014 keeping secrets out of public-share client argv \u2014 is still In Progress and has no proposal yet."
     },
     {
       "issue": "THE-375",
@@ -891,7 +891,7 @@
     },
     {
       "issue": "THE-2332",
-      "project": "Thegn hosted execution — pools and recovery",
+      "project": "Thegn hosted execution \u2014 pools and recovery",
       "changes": [
         "add-sqlite-attempt-recovery"
       ]
@@ -1110,7 +1110,7 @@
     },
     {
       "issue": "THE-2575",
-      "project": "Thegn hosted execution — pools and recovery",
+      "project": "Thegn hosted execution \u2014 pools and recovery",
       "changes": [
         "add-job-contract-v0"
       ]
@@ -1421,8 +1421,36 @@
       ]
     },
     {
+      "issue": "THE-2820",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "the-2820-client-scope-config"
+      ]
+    },
+    {
+      "issue": "THE-2821",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "the-2821-host-identity-attach"
+      ]
+    },
+    {
+      "issue": "THE-2833",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "classify-agent-attempt-failures"
+      ]
+    },
+    {
       "issue": "THE-2874",
-      "project": "Thegn hosted execution — pools and recovery",
+      "project": "Thegn hosted execution \u2014 pools and recovery",
+      "changes": [
+        "add-cloud-workers"
+      ]
+    },
+    {
+      "issue": "THE-2876",
+      "project": "Thegn hosted execution \u2014 pools and recovery",
       "changes": [
         "add-cloud-workers"
       ]
@@ -1484,6 +1512,12 @@
       ]
     },
     {
+      "issue": "THE-2989",
+      "project": "Workspace Product & Observability",
+      "changes": [],
+      "no_spec_rationale": "The combined delivery updates the canonical perf-suite requirement directly across three implementation lanes, with native host verification still open."
+    },
+    {
       "issue": "THE-2991",
       "project": "Sandbox & Remote 01: Truth and fixes",
       "changes": [
@@ -1527,6 +1561,20 @@
     },
     {
       "issue": "THE-3025",
+      "project": "Sandbox & Remote 05: macOS",
+      "changes": [
+        "add-seatbelt-backend"
+      ]
+    },
+    {
+      "issue": "THE-3027",
+      "project": "Sandbox & Remote 05: macOS",
+      "changes": [
+        "add-launch-admission"
+      ]
+    },
+    {
+      "issue": "THE-3031",
       "project": "Sandbox & Remote 05: macOS",
       "changes": [
         "add-seatbelt-backend"

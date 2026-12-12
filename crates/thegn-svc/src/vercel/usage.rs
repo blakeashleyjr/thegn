@@ -53,6 +53,10 @@ impl VercelProvider {
                     complete = false;
                     tracing::debug!("vercel usage: listing unavailable: {reason}");
                 }
+                crate::vps::Inventory::UnknownError(error) => {
+                    complete = false;
+                    tracing::debug!("vercel usage: listing unavailable: {error:#}");
+                }
             },
             Err(error) => {
                 complete = false;

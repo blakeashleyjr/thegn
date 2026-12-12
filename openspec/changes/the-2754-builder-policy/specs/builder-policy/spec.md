@@ -1,5 +1,7 @@
 # Builder capacity policy
 
+## ADDED Requirements
+
 ### Requirement: SSH builders expose optional resource floors
 
 An `[env.<name>.builder]` table SHALL be accepted only when that environment
@@ -25,3 +27,29 @@ SHALL be admitted.
 
 - **WHEN** `[env.<name>.builder]` is present and placement is not `ssh`
 - **THEN** strict config validation reports the incompatible placement
+
+### Requirement: Builder image drift policy evaluates observed lifecycle state
+
+The builder image drift policy SHALL parse exactly `warn`, `wait` or
+`refuse`, and SHALL default to `warn`. The evaluator SHALL preserve the
+observed image state. `current` and `unsupported` SHALL pass through the drift
+gate under every policy. For `stale`, `baking`, `unbuilt` and `failed`, the
+evaluator SHALL return the configured policy decision and a diagnostic or
+remediation reason.
+
+#### Scenario: Default policy preserves existing admission behavior
+
+- **WHEN** no builder image drift policy is configured
+- **THEN** the policy is `warn`
+
+#### Scenario: Current or unsupported image passes through the drift gate
+
+- **WHEN** the observed state is `current` or `unsupported` under any policy
+- **THEN** the result preserves that state and admits the job without a drift
+  reason
+
+#### Scenario: Drift policy applies to every unavailable image state
+
+- **WHEN** the observed state is `stale`, `baking`, `unbuilt` or `failed`
+- **THEN** the result preserves that state, returns the configured `warn`,
+  `wait` or `refuse` decision, and includes a diagnostic or remediation reason

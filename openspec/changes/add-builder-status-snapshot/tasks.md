@@ -34,3 +34,5 @@
 - [ ] 4.3 Surface stale and down in the UI.
 - [ ] 4.4 Decide whether to add the builder's own timestamp as a cross-check
       on the heartbeat (the current design uses the observer's clock only).
+- [x] 4.5 Add per-target builder image lifecycle records, derived drift states
+      and generation-checked bake completion/failure transitions.

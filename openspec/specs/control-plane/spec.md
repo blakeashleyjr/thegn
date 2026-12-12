@@ -12,6 +12,70 @@ remote sessions warm across disconnects.
 
 ## Requirements
 
+### Requirement: Client-side surface placement is explicit and pure
+
+The client configuration SHALL declare an optional `host_label` string,
+defaulting to empty, and `report_presence`, defaulting to `true`. Setting
+`report_presence` to `false` SHALL stop idle and locked presence reports when
+the client presence consumer is implemented; this config-only change does not
+enforce the opt-out. It SHALL declare per-surface placement for performance
+monitoring, media, notifications, clipboard, file opens, appearance, voice and
+presence, using the defaults owned by THE-2819. Each placement SHALL be
+`server` or `client`; `perf_monitor` MAY additionally be `both`. Consent for
+clipboard, notifications and file opens SHALL be independent `ask`, `allow` or
+`deny` settings, defaulting to `ask`. An empty file-open root list SHALL permit
+no file opens.
+Before matching an open path against an approved root, the open implementation
+SHALL normalize both paths and resolve symlinks.
+
+The pure scope resolver SHALL select `Local`, `Remote` or `Both` relative to the
+client. `Both` SHALL be returned only for `perf_monitor` when the hosts are
+known to differ. A same-host or unknown relation SHALL always produce one
+target. Scope changes SHALL be visible from the newly reloaded configuration
+without restarting the client.
+
+The client SHALL determine the host relation from the control connection. A
+unix-socket connection SHALL be `Same` without comparing identities. Network
+connections SHALL compare the client's opaque host ID with the daemon's host
+ID from its hello frame; equal IDs mean `Same`, unequal IDs mean `Different`,
+and a missing ID (including an older daemon's hello) means `Unknown`. A daemon
+hello SHALL expose a stable host ID derived from a salted machine ID and a
+human-readable host label; the raw machine ID SHALL never leave that host.
+Reconnections and active-endpoint changes SHALL recompute the relation.
+
+The config contract and config-key ratchet checklist are tracked in
+[OpenSpec change `the-2820-client-scope-config`](../../changes/the-2820-client-scope-config/proposal.md)
+for THE-2820.
+
+#### Scenario: Place a surface on the client
+
+- **WHEN** a surface is configured with `client` scope
+- **THEN** resolution selects only the local client host
+
+#### Scenario: Run both performance monitors on distinct hosts
+
+- **WHEN** `perf_monitor` uses `both` scope and the host relation is different
+- **THEN** resolution selects both local and remote hosts
+
+#### Scenario: Avoid duplicate work when hosts are the same or unknown
+
+- **WHEN** `perf_monitor` uses `both` scope and the host relation is same or unknown
+- **THEN** resolution selects only the local client host
+
+#### Scenario: Determine relation from the control transport
+
+- **WHEN** a client uses a unix socket
+- **THEN** its relation is `Same` without comparing host IDs
+- **WHEN** a client uses TCP, an HTTP origin, or Iroh with both host IDs
+- **THEN** equal IDs resolve to `Same` and unequal IDs resolve to `Different`
+- **WHEN** a network daemon omits its host ID
+- **THEN** the relation is `Unknown` and scope resolution treats it like `Same`
+
+#### Scenario: Reject both for a non-performance surface
+
+- **WHEN** any other surface is configured with `both`
+- **THEN** config validation reports an error naming `client.scope.<surface>`
+
 ### Requirement: Internal daemon errors have safe client messages
 
 HTTP and gRPC responses for internal daemon failures SHALL use a concise,

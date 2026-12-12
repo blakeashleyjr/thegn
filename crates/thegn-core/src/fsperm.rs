@@ -325,6 +325,60 @@ pub fn read_owner_only_secret_file(path: &Path, max_bytes: u64) -> Result<String
         })
 }
 
+/// Read a worker credential only when the resolved file has exact mode `0600`.
+/// Metadata and content are taken from the same open handle to avoid a second
+/// path lookup between the permission check and the read.
+pub fn read_worker_secret_file(path: &Path, max_bytes: u64) -> Result<String, SecretFileError> {
+    let file = open_regular_file_following(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            SecretFileError::NotFound
+        } else {
+            SecretFileError::Refused(format!("secret file {}: {error}", path.display()))
+        }
+    })?;
+    let metadata = secret_metadata(path, file.metadata())?;
+    check_secret_owner(path, owned_by_current_user_or_root(&metadata))?;
+    if ensure_single_link_regular_file(&metadata).is_err() {
+        return Err(SecretFileError::Refused(format!(
+            "secret file {} has other hard links; refusing to read it",
+            path.display()
+        )));
+    }
+    if full_mode_bits_from_metadata(&metadata) != Some(0o600) {
+        return Err(SecretFileError::Refused(format!(
+            "worker credential file {} must have exact mode 600; refusing to read it",
+            path.display()
+        )));
+    }
+    let bytes = read_secret_bytes(file, max_bytes).map_err(|error| {
+        SecretFileError::Refused(format!("secret file {}: {error}", path.display()))
+    })?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(SecretFileError::Refused(format!(
+            "secret file {} exceeds size limit ({max_bytes} bytes); refusing to read it",
+            path.display()
+        )));
+    }
+    String::from_utf8(bytes)
+        .map(|value| value.trim().to_string())
+        .map_err(|_| {
+            SecretFileError::Refused(format!("secret file {} is not valid UTF-8", path.display()))
+        })
+}
+
+fn full_mode_bits_from_metadata(metadata: &std::fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(metadata.permissions().mode() & 0o7777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
 fn owned_by_current_user_or_root(metadata: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
     {
@@ -4147,6 +4201,32 @@ mod tests {
         std::fs::write(&path, b"1234").unwrap();
         restrict_to_owner(&path).unwrap();
         assert_eq!(read_owner_only_secret_file(&path, 4), Ok("1234".into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_secret_file_requires_exact_0600_on_the_open_handle() {
+        let temp = tempfile::tempdir().unwrap();
+        restrict_dir_to_owner(temp.path()).unwrap();
+        let path = temp.path().join("worker-secret");
+        std::fs::write(&path, b"worker-token").unwrap();
+        set_mode_for_test(&path, 0o600).unwrap();
+        assert_eq!(
+            read_worker_secret_file(&path, 64),
+            Ok("worker-token".into())
+        );
+
+        set_mode_for_test(&path, 0o640).unwrap();
+        assert!(matches!(
+            read_worker_secret_file(&path, 64),
+            Err(SecretFileError::Refused(reason)) if reason.contains("exact mode 600")
+        ));
+
+        set_mode_for_test(&path, 0o4600).unwrap();
+        assert!(matches!(
+            read_worker_secret_file(&path, 64),
+            Err(SecretFileError::Refused(reason)) if reason.contains("exact mode 600")
+        ));
     }
 
     #[test]

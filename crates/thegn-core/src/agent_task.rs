@@ -1364,7 +1364,7 @@ mod tests {
         );
         assert_eq!(
             plain.headless_template().unwrap(),
-            "claude -p {prompt} --permission-mode acceptEdits --setting-sources user --model claude-sonnet-5 \
+            "claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user --model claude-sonnet-5 \
              --settings '{{\"permissions\":{{\"allow\":[\"Read\"]}}}}'"
         );
 
@@ -1425,7 +1425,7 @@ mod tests {
         };
         assert_eq!(
             ungranted.headless_template().unwrap(),
-            "pi -p {prompt} --model model-proxy/fast"
+            "pi --mode json -p {prompt} --model model-proxy/fast"
         );
         let mut bad = crate::config_pipeline::PipelineStage {
             name: "bad".into(),
@@ -1567,7 +1567,7 @@ mod tests {
         assert_eq!(
             rendered,
             format!(
-                "claude -p 'do it' --permission-mode acceptEdits --setting-sources user{suffix}"
+                "claude -p 'do it' --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user{suffix}"
             )
         );
         let empty = EffectiveAgent {
@@ -1611,7 +1611,7 @@ mod tests {
         let pi = effective_agent(&cfg, "pi", None).unwrap();
         assert_eq!(pi.command, "pi");
         assert_eq!(pi.harness, "pi");
-        assert_eq!(pi.headless_template().unwrap(), "pi -p {prompt}");
+        assert_eq!(pi.headless_template().unwrap(), "pi --mode json -p {prompt}");
         assert!(!pi.route_via_proxy);
         // Not launchable (no headless form, no home) ⇒ not a bare id.
         assert!(effective_agent(&cfg, "antigravity", None).is_err());
@@ -1627,7 +1627,7 @@ mod tests {
         let eff = effective_agent(&cfg, "proxy-pi", None).unwrap();
         assert_eq!(
             eff.headless_template().unwrap(),
-            "pi -p {prompt} --model model-proxy/fast"
+            "pi --mode json -p {prompt} --model model-proxy/fast"
         );
         // `harness = "pi"` on a command whose basename is not pi still picks pi.
         let parsed: crate::config::NamedCommand =
@@ -2220,9 +2220,9 @@ mod tests {
     fn known_providers_get_headless_flags() {
         assert_eq!(
             headless_command("claude", "claude"),
-            "claude -p {prompt} --permission-mode acceptEdits --setting-sources user"
+            "claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user"
         );
-        assert_eq!(headless_command("codex", "codex"), "codex exec {prompt}");
+        assert_eq!(headless_command("codex", "codex"), "codex exec --json {prompt}");
         assert_eq!(
             headless_command("aider", "aider --model sonnet"),
             "aider --yes --message {prompt}"
@@ -2299,7 +2299,7 @@ mod tests {
         let cfg = cfg_with_agents(&[("claude", "claude", None)]);
         assert_eq!(
             resolve_agent(&cfg, "claude", "").as_deref(),
-            Some("claude -p {prompt} --permission-mode acceptEdits --setting-sources user")
+            Some("claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user")
         );
     }
 
@@ -2332,7 +2332,7 @@ mod tests {
         let cfg = cfg_with_agents(&[("fix", "/opt/bin/wrapper.sh", Some("codex"))]);
         assert_eq!(
             resolve_agent(&cfg, "fix", "").as_deref(),
-            Some("codex exec {prompt}")
+            Some("codex exec --json {prompt}")
         );
     }
 
@@ -2365,7 +2365,7 @@ mod tests {
         }];
         assert_eq!(
             resolve_agent(&cfg, "codex", "").as_deref(),
-            Some("codex exec {prompt}")
+            Some("codex exec --json {prompt}")
         );
     }
 
