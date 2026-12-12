@@ -275,30 +275,58 @@ impl ObjectStore {
             sync_directory(&pins)?;
             return Ok(());
         }
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        let mut file = options.open(&pin)?;
-        file.write_all(manifest.as_bytes())?;
-        file.sync_all()?;
+        // Keep incomplete manifests outside the directory collection scans.
+        let (temporary, mut file) = loop {
+            let serial = NEXT_TEMP_FILE.fetch_add(1, Ordering::Relaxed);
+            let path = self
+                .root
+                .join(format!(".tmp-pin-{}-{serial}", std::process::id()));
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
+                Ok(file) => break (path, file),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        if let Err(error) = file.write_all(manifest.as_bytes()).and_then(|()| file.sync_all()) {
+            drop(file);
+            drop(fs::remove_file(&temporary));
+            return Err(error.into());
+        }
+        drop(file);
+        if let Err(error) = fs::rename(&temporary, &pin) {
+            drop(fs::remove_file(&temporary));
+            return Err(error.into());
+        }
         sync_directory(&pins)?;
         Ok(())
     }
 
     fn verified_closure(&self, root: &Digest) -> Result<BTreeSet<(String, i64)>> {
         let mut pending = vec![(root.clone(), true)];
-        let mut seen = BTreeSet::new();
+        let mut closure = BTreeSet::new();
+        let mut traversed_directories = BTreeSet::new();
         while let Some((digest, is_directory)) = pending.pop() {
-            if !seen.insert((digest.hash.clone(), digest.size_bytes)) {
-                continue;
-            }
-            let bytes = self.read(&digest)?;
+            closure.insert((digest.hash.clone(), digest.size_bytes));
             if is_directory {
+                if !traversed_directories.insert((digest.hash.clone(), digest.size_bytes)) {
+                    continue;
+                }
+                let bytes = self.read(&digest)?;
                 let directory = Directory::decode(bytes.as_slice())?;
                 for file in directory.files { pending.push((file.digest.try_into()?, false)); }
                 for directory in directory.directories { pending.push((directory.digest.try_into()?, true)); }
+            } else {
+                self.read(&digest)?;
             }
         }
-        Ok(seen)
+        Ok(closure)
     }
 }
 
@@ -456,6 +484,52 @@ mod tests {
         assert!(store.read(&nested).is_ok());
         assert!(store.read(&file).is_ok());
         assert!(store.read(&extra).is_err());
+    }
+
+    #[test]
+    fn pin_traverses_digest_used_as_file_before_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        let store = ObjectStore::open(parent.path()).unwrap();
+        let leaf = store.put(b"reachable child").unwrap();
+        let directory_bytes = super::encode_directory(vec![(
+            "child".into(),
+            super::Entry::File {
+                digest: leaf,
+                executable: false,
+            },
+        )])
+        .unwrap();
+        let shared = store.put(&directory_bytes).unwrap();
+        let later_directory_bytes = super::encode_directory(vec![(
+            "shared-as-file".into(),
+            super::Entry::File {
+                digest: shared.clone(),
+                executable: false,
+            },
+        )])
+        .unwrap();
+        let later_directory = store.put(&later_directory_bytes).unwrap();
+        let root_bytes = super::encode_directory(vec![
+            (
+                "a-shared-directory".into(),
+                super::Entry::Directory(shared.clone()),
+            ),
+            (
+                "z-later-directory".into(),
+                super::Entry::Directory(later_directory.clone()),
+            ),
+        ])
+        .unwrap();
+        let root = store.put(&root_bytes).unwrap();
+
+        assert!(
+            store
+                .pin(
+                    &root,
+                    &[root.clone(), shared.clone(), later_directory.clone()]
+                )
+                .is_err()
+        );
     }
 
     #[cfg(unix)]
