@@ -344,13 +344,19 @@ impl Drop for ConfigTemp {
 }
 
 /// Get-or-create a child table named `key` under `parent`, marking it implicit
-/// (so an empty table isn't emitted as a bare `[header]`).
+/// (so an empty table isn't emitted as a bare `[header]`). An existing inline
+/// table is converted to a standard table with its keys kept; any other
+/// non-table value is replaced.
 fn subtable<'a>(parent: &'a mut Table, key: &str) -> &'a mut Table {
     let entry = parent
         .entry(key)
         .or_insert_with(|| Item::Table(Table::new()));
     if !entry.is_table() {
-        *entry = Item::Table(Table::new());
+        *entry = Item::Table(
+            std::mem::take(entry)
+                .into_table()
+                .unwrap_or_else(|_| Table::new()),
+        );
     }
     entry.as_table_mut().expect("just ensured table")
 }
@@ -475,9 +481,11 @@ pub fn remove_key(config_path: &Path, dotted: &str) -> Result<()> {
     let parts: Vec<&str> = dotted.split('.').filter(|s| !s.is_empty()).collect();
     anyhow::ensure!(!parts.is_empty(), "empty key");
     let (mut doc, expected) = read_doc(config_path)?;
-    let mut tbl = doc.as_table_mut();
+    // Table-like, so a key inside an inline table (`a = { b = 1 }`) is found
+    // instead of the removal silently reporting success with nothing removed.
+    let mut tbl: &mut dyn toml_edit::TableLike = doc.as_table_mut();
     for seg in &parts[..parts.len() - 1] {
-        match tbl.get_mut(seg).and_then(Item::as_table_mut) {
+        match tbl.get_mut(seg).and_then(Item::as_table_like_mut) {
             Some(t) => tbl = t,
             None => return Ok(()),
         }
@@ -1507,6 +1515,45 @@ mod tests {
         let body = std::fs::read_to_string(&p).unwrap();
         let cfg: crate::config::Config = toml::from_str(&body).unwrap();
         assert_eq!(cfg.merge_queue.regenerate_paths.len(), 2);
+    }
+
+    #[test]
+    fn set_key_under_an_inline_table_keeps_its_sibling_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("set_inline_parent.toml");
+        std::fs::write(&p, "sandbox = { backend = \"podman\" }\n").unwrap();
+        set_key(&p, "sandbox.enabled", "true").unwrap();
+        let doc = std::fs::read_to_string(&p)
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert_eq!(doc["sandbox"]["enabled"].as_bool(), Some(true));
+        assert_eq!(
+            doc["sandbox"]["backend"].as_str(),
+            Some("podman"),
+            "setting a key under an inline table must not discard its siblings"
+        );
+    }
+
+    #[test]
+    fn remove_key_reaches_into_inline_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("remove_inline.toml");
+        std::fs::write(
+            &p,
+            "sandbox = { backend = \"podman\", enabled = true }\n[daemon]\nlimits = { a = 1, b = 2 }\n",
+        )
+        .unwrap();
+        remove_key(&p, "sandbox.enabled").unwrap();
+        remove_key(&p, "daemon.limits.a").unwrap();
+        let doc = std::fs::read_to_string(&p)
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert!(doc["sandbox"].get("enabled").is_none(), "{doc}");
+        assert_eq!(doc["sandbox"]["backend"].as_str(), Some("podman"));
+        assert!(doc["daemon"]["limits"].get("a").is_none(), "{doc}");
+        assert_eq!(doc["daemon"]["limits"]["b"].as_integer(), Some(2));
     }
 
     #[test]
