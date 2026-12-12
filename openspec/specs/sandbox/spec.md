@@ -324,6 +324,19 @@ drained bounded diagnostics, and process-tree termination on timeout or
 cancellation. Projection transport commands SHALL refuse to start on platforms
 where the runner cannot terminate the whole process tree.
 
+### Requirement: Staged sync pulls preserve displaced working copies
+
+When a staged initial sync pull replaces its mountpoint, thegn SHALL remove the
+displaced directory only when it is empty. A displaced nonempty directory SHALL
+remain on disk for recovery and SHALL be identified in a warning.
+
+#### Scenario: A concurrent writer leaves data in the displaced copy
+
+- **WHEN** a staged initial pull promotes its completed tree and the displaced
+  mountpoint contains files written during the pull
+- **THEN** the new tree is published, the nonempty displaced copy remains on
+  disk, and the warning identifies its path for recovery
+
 #### Scenario: A descendant holds a projection pipe open
 
 - **WHEN** an SSHFS or rsync command exits while a descendant retains a captured pipe

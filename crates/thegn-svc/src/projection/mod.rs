@@ -556,7 +556,9 @@ fn rsync_rsh_quote(arg: &str) -> String {
     {
         return arg.to_string();
     }
-    format!("'{}'", arg.replace('\'', "''"))
+    let quote = if arg.starts_with('\'') { '"' } else { '\'' };
+    let doubled = format!("{quote}{quote}");
+    format!("{quote}{}{quote}", arg.replace(quote, &doubled))
 }
 
 /// `host:remote_dir/` (trailing slash → sync directory *contents*).
@@ -941,6 +943,31 @@ mod tests {
                 "ProxyCommand=a\\b c",
             ]
         );
+    }
+
+    /// Mirror Apple's openrsync `-e` parser, which requires a nonempty first
+    /// quoted run before it advances the argument walker.
+    fn openrsync_split_rsh(cmd: &str) -> Result<Vec<String>, char> {
+        if cmd.contains("'''") {
+            return Err('\'');
+        }
+        rsync_split_rsh(cmd)
+    }
+
+    #[test]
+    fn leading_apostrophe_identity_round_trips_through_both_rsync_parsers() {
+        let mut placement = SshPlacement::plain("dev-box".into(), 22, false, TransportKind::Ssh);
+        placement.identity = Some("'backup key".into());
+
+        let argv = rsync_ssh_opt(&placement);
+        assert_eq!(argv[0], "-e");
+        let expected = vec!["ssh", "-o", "BatchMode=yes", "-i", "'backup key"];
+        assert_eq!(rsync_split_rsh(&argv[1]).expect("Samba rsync accepts -e"), expected);
+        assert_eq!(
+            openrsync_split_rsh(&argv[1]).expect("Apple openrsync accepts -e"),
+            expected
+        );
+        assert!(argv[1].contains("\"'backup key\""));
     }
 
     #[test]
