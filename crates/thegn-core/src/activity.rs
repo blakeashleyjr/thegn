@@ -50,13 +50,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// ack path (focusing a red tab) and the ~2s hydrate poll both read-modify-write
 /// the same file; without this lock a poll can load a pre-ack snapshot and then
 /// overwrite the ack with its stale `waiting` copy (reverting the dot to unread).
-/// Cross-process safety still rests on the tmp+rename in [`save`]; this only
+/// Cross-process safety still rests on the tmp+rename in `save`; this only
 /// covers the two writers that live in the same host process.
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Monotonic per-write counter so concurrent writers in the same process never
 /// collide on the tmp path (pid alone is not enough — the ack + poll threads
-/// share a pid). See [`save`].
+/// share a pid). See `save`.
 static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Polls closer together than this reuse the previous scan.
@@ -103,12 +103,12 @@ struct Entry {
     tab: String,
     /// Summed CPU counter for the worktree. Still the busy signal on the
     /// remote/bridge path, which reports one number per path rather than per
-    /// process; local worktrees use [`Entry::cpu_baselines`].
+    /// process; local worktrees use `Entry::cpu_baselines`.
     #[serde(default)]
     cpu_jiffies: u64,
     /// Last sample's `pid -> jiffies` for this worktree, so the next poll can
     /// take a per-process delta instead of differencing two sums over a
-    /// changing process set. See [`cpu_delta`] for why the sum lies. Empty on a
+    /// changing process set. See `cpu_delta` for why the sum lies. Empty on a
     /// snapshot written before this field existed — the next poll re-baselines.
     #[serde(default)]
     cpu_baselines: BTreeMap<u32, u64>,
@@ -135,7 +135,8 @@ fn state_path() -> PathBuf {
 }
 
 /// Read the latest activity states as `tab_name -> state` (`"active"`,
-/// `"waiting"`, `"read"`, `"none"`). Empty on any read/parse failure.
+/// `"waiting"`, `"read"`, `"none"`). Corrupt or missing snapshots recover from
+/// the last-good backup when one is available.
 pub fn read_states() -> BTreeMap<String, String> {
     read_states_at(&state_path())
 }
@@ -169,8 +170,8 @@ pub struct ActivityEntry {
     pub last_active_at: Option<f64>,
 }
 
-/// Read the latest activity entries as `worktree_path -> entry`. Empty on any
-/// read/parse failure (same self-healing contract as [`read_states`]).
+/// Read the latest activity entries as `worktree_path -> entry`. Corrupt or
+/// missing snapshots recover from the last-good backup when one is available.
 pub fn read_entries() -> BTreeMap<String, ActivityEntry> {
     read_entries_at(&state_path())
 }
@@ -667,7 +668,7 @@ pub fn cpu_jiffies_by_path(paths: &[String]) -> BTreeMap<String, u64> {
 /// cwd is under it. Unreadable PIDs (races, permissions) are skipped silently.
 ///
 /// Per-PID rather than pre-summed so the caller can difference matching
-/// processes instead of two sums over a changing set — see [`cpu_delta`].
+/// processes instead of two sums over a changing set — see `cpu_delta`.
 #[cfg(target_os = "linux")]
 fn scan_proc(targets: &[(PathBuf, String)]) -> BTreeMap<String, BTreeMap<u32, u64>> {
     let mut out: BTreeMap<String, BTreeMap<u32, u64>> = BTreeMap::new();
@@ -931,30 +932,58 @@ fn stat_jiffies(path: PathBuf) -> Option<u64> {
     Some(utime + stime)
 }
 
-/// The last-good copy of the snapshot that [`save`] keeps beside it.
+/// The last-good copy of the snapshot that `save` keeps beside it.
 fn backup_path(path: &Path) -> PathBuf {
-    path.with_extension("json.bak")
+    append_suffix(path, ".bak")
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut result = path.as_os_str().to_os_string();
+    result.push(suffix);
+    PathBuf::from(result)
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 /// Read the snapshot. A missing file is the normal first-run case and yields
 /// the default silently. An unreadable or unparseable file (torn by a crash,
-/// hand-edited) is logged and the `.bak` copy kept by [`save`] is used instead,
+/// hand-edited) is logged and the `.bak` copy kept by `save` is used instead,
 /// so one bad write does not drop every red dot.
 fn load(path: &Path) -> Snapshot {
     match read_snapshot(path) {
         Ok(Some(snap)) => snap,
-        Ok(None) => Snapshot::default(),
-        Err(err) => {
-            let bak = backup_path(path);
-            let fallback = read_snapshot(&bak);
+        Ok(None) => load_backup(path, None),
+        Err(error) => load_backup(path, Some(error)),
+    }
+}
+
+fn load_backup(path: &Path, live_error: Option<String>) -> Snapshot {
+    let bak = backup_path(path);
+    match read_snapshot(&bak) {
+        Ok(Some(snapshot)) => {
             tracing::warn!(
                 target: "thegn::activity",
                 path = %path.display(),
-                error = %err,
-                backup_used = matches!(fallback, Ok(Some(_))),
-                "activity snapshot unreadable; falling back to its backup"
+                error = ?live_error,
+                "activity snapshot unavailable; recovered its backup"
             );
-            fallback.ok().flatten().unwrap_or_default()
+            snapshot
+        }
+        fallback => {
+            if live_error.is_some() || fallback.is_err() {
+                tracing::warn!(
+                    target: "thegn::activity",
+                    path = %path.display(),
+                    error = ?live_error,
+                    backup_error = ?fallback.err(),
+                    "activity snapshot unavailable and backup could not be read"
+                );
+            }
+            Snapshot::default()
         }
     }
 }
@@ -962,54 +991,82 @@ fn load(path: &Path) -> Snapshot {
 /// `Ok(None)` when the file does not exist; `Err` when it exists but cannot be
 /// read or parsed.
 fn read_snapshot(path: &Path) -> Result<Option<Snapshot>, String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
+    read_snapshot_contents(path).map(|snapshot| snapshot.map(|(parsed, _)| parsed))
+}
+
+/// Read and validate one immutable byte sequence, retaining those bytes for
+/// backup publication so a pathname replacement cannot change what is saved.
+fn read_snapshot_contents(path: &Path) -> Result<Option<(Snapshot, Vec<u8>)>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
-    serde_json::from_str(&text)
-        .map(Some)
+    serde_json::from_slice(&bytes)
+        .map(|parsed| Some((parsed, bytes)))
         .map_err(|e| e.to_string())
 }
 
 /// Atomic, durable write: tmp + fsync + rename, so concurrent readers never see
 /// a torn file and a crash cannot publish an empty one. The snapshot being
-/// replaced is first kept as `activity.json.bak` (hard link, then rename, so the
-/// backup is itself never torn) for [`load`] to fall back on.
+/// replaced is first copied to a synced `activity.json.bak` for `load` to fall
+/// back on.
 fn save(path: &Path, snap: &Snapshot) {
+    if let Err(error) = save_with_sync(path, snap, crate::fsperm::sync_parent_dir) {
+        tracing::warn!(target: "thegn::activity", path = %path.display(), %error, "failed to publish activity snapshot");
+    }
+}
+
+fn save_with_sync(
+    path: &Path,
+    snap: &Snapshot,
+    sync_parent: impl Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     use std::io::Write as _;
 
-    let Ok(json) = serde_json::to_string(snap) else {
-        return;
-    };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir); // best-effort: atomic save: a failed mkdir surfaces as the write failure below
-    }
+    let json = serde_json::to_vec(snap).map_err(std::io::Error::other)?;
+    std::fs::create_dir_all(parent_dir(path))?;
     // Unique per write: pid + a monotonic counter, so two threads in the same
     // process (ack + poll) never truncate+write the *same* tmp file and publish
     // a torn rename.
     let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tag = format!("{}.{seq}", std::process::id());
-    let tmp = path.with_extension(format!("json.{tag}"));
+    let tmp = append_suffix(path, &format!(".{tag}.tmp"));
     let written = std::fs::File::create(&tmp).and_then(|mut f| {
-        f.write_all(json.as_bytes())?;
+        f.write_all(&json)?;
         f.sync_all()
     });
-    if written.is_err() {
-        // best-effort: drop a failed tmp so it doesn't accumulate.
+    if let Err(error) = written {
         let _ = std::fs::remove_file(&tmp);
-        return;
+        return Err(error);
     }
-    // Only a snapshot that still parses is worth keeping: otherwise a corrupt
-    // file would overwrite the good backup `load` just recovered from.
-    if matches!(read_snapshot(path), Ok(Some(_))) {
-        let bak_tmp = path.with_extension(format!("json.bak.{tag}"));
-        if std::fs::hard_link(path, &bak_tmp).is_ok() {
-            let _ = std::fs::rename(&bak_tmp, backup_path(path)); // best-effort: the backup is a convenience; a failure keeps the older one
+
+    if let Some((_, previous_bytes)) = read_snapshot_contents(path).ok().flatten() {
+        let bak = backup_path(path);
+        let bak_tmp = append_suffix(path, &format!(".{tag}.bak-tmp"));
+        let backup_write = std::fs::File::create(&bak_tmp).and_then(|mut file| {
+            file.write_all(&previous_bytes)?;
+            file.sync_all()
+        });
+        if let Err(error) = backup_write {
+            let _ = std::fs::remove_file(&bak_tmp);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
         }
-        let _ = std::fs::remove_file(&bak_tmp); // best-effort: no-op after a successful rename
+        let publish_backup = crate::fsperm::rename_replace(&bak_tmp, &bak)
+            .and_then(|()| sync_parent(parent_dir(path)));
+        if let Err(error) = publish_backup {
+            let _ = std::fs::remove_file(&bak_tmp);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
+        }
     }
-    let _ = std::fs::rename(&tmp, path); // best-effort: atomic publish: on failure the previous snapshot stays in place
+
+    if let Err(error) = crate::fsperm::rename_replace(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    sync_parent(parent_dir(path))
 }
 
 fn unix_now() -> f64 {
@@ -1022,9 +1079,48 @@ fn unix_now() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ops::Deref;
 
-    fn tmp(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("tg-act-{tag}-{}.json", std::process::id()))
+    #[derive(Clone)]
+    struct ScratchPath {
+        _directory: std::sync::Arc<tempfile::TempDir>,
+        path: PathBuf,
+    }
+
+    impl Deref for ScratchPath {
+        type Target = Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for ScratchPath {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    fn tmp(tag: &str) -> ScratchPath {
+        let directory = std::sync::Arc::new(tempfile::tempdir().unwrap());
+        let path = directory.path().join(format!("{tag}.json"));
+        ScratchPath {
+            _directory: directory,
+            path,
+        }
+    }
+
+    fn test_entry(tab: &str, state: &str) -> Entry {
+        Entry {
+            tab: tab.into(),
+            cpu_jiffies: 0,
+            cpu_baselines: BTreeMap::new(),
+            hot_pids: BTreeMap::new(),
+            state: state.into(),
+            quiet_since: None,
+            last_active_at: None,
+            busy_since: None,
+        }
     }
 
     /// Kills **and reaps** a fixture child on every exit path, panics included.
@@ -2351,11 +2447,7 @@ mod tests {
 
     #[test]
     fn mark_unread_restores_waiting_only_from_read() {
-        let path = std::env::temp_dir().join(format!(
-            "thegn-mark-unread-{}-{:?}.json",
-            std::process::id(),
-            std::thread::current().id()
-        ));
+        let path = tmp("mark-unread");
         let mut snap = load(&path);
         for (wt, tab, state) in [
             ("/wt/a", "app/a", "read"),
@@ -2528,14 +2620,13 @@ mod tests {
     fn load_falls_back_to_backup_when_snapshot_is_corrupt() {
         let path = tmp("corrupt");
         let bak = backup_path(&path);
-        // best-effort: test cleanup: scratch removal must never fail the test
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(&bak); // best-effort: test cleanup
         let json = r#"{"worktrees":{"/wt/a":{"tab":"app/fix","state":"waiting","cpu_jiffies":0}}}"#;
         std::fs::write(&path, json).unwrap();
-        // A second save keeps the first published snapshot as the backup.
-        let snap = load(&path);
-        save(&path, &snap);
+        let waiting = load(&path);
+        save(&path, &waiting);
+        let mut read = load(&path);
+        read.worktrees.get_mut("/wt/a").unwrap().state = "read".into();
+        save(&path, &read);
         assert!(bak.exists(), "save must keep the replaced snapshot as .bak");
 
         // Tear the live file the way a crash mid-write would.
@@ -2547,23 +2638,102 @@ mod tests {
         save(&path, &Snapshot::default());
         let restored = read_snapshot(&bak).unwrap().unwrap();
         assert_eq!(restored.worktrees["/wt/a"].state, "waiting");
+    }
 
-        // best-effort: test cleanup: scratch removal must never fail the test
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(&bak); // best-effort: test cleanup
+    #[test]
+    fn missing_live_snapshot_recovers_waiting_backup() {
+        let path = tmp("missing-live");
+        let waiting = Snapshot {
+            worktrees: BTreeMap::from([("/wt/a".into(), test_entry("app/fix", "waiting"))]),
+        };
+        save(&path, &waiting);
+        let mut newer = waiting.clone();
+        newer.worktrees.get_mut("/wt/a").unwrap().state = "read".into();
+        save(&path, &newer);
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(
+            read_states_at(&path).get("app/fix").map(String::as_str),
+            Some("waiting")
+        );
+    }
+
+    #[test]
+    fn backup_suffix_is_unique_for_full_explicit_filename() {
+        let scratch = tmp("explicit-names");
+        let one = scratch._directory.path().join("activity.one");
+        let two = scratch._directory.path().join("activity.two");
+        let mut one_initial = Snapshot::default();
+        one_initial
+            .worktrees
+            .insert("/wt/one".into(), test_entry("app/one", "waiting"));
+        let mut one_next = one_initial.clone();
+        one_next.worktrees.get_mut("/wt/one").unwrap().state = "read".into();
+        save(&one, &one_initial);
+        save(&one, &one_next);
+
+        let mut two_initial = Snapshot::default();
+        two_initial
+            .worktrees
+            .insert("/wt/two".into(), test_entry("app/two", "waiting"));
+        let mut two_next = two_initial.clone();
+        two_next.worktrees.get_mut("/wt/two").unwrap().state = "read".into();
+        save(&two, &two_initial);
+        save(&two, &two_next);
+        std::fs::write(&one, "corrupt").unwrap();
+        std::fs::write(&two, "corrupt").unwrap();
+
+        assert_eq!(
+            read_states_at(&one).get("app/one").map(String::as_str),
+            Some("waiting")
+        );
+        assert_eq!(
+            read_states_at(&two).get("app/two").map(String::as_str),
+            Some("waiting")
+        );
+        assert_eq!(backup_path(&one).file_name().unwrap(), "activity.one.bak");
+        assert_eq!(backup_path(&two).file_name().unwrap(), "activity.two.bak");
+    }
+
+    #[test]
+    fn save_reports_parent_sync_failure_after_publication() {
+        let path = tmp("sync-failure");
+        let mut old = Snapshot::default();
+        old.worktrees
+            .insert("/wt/a".into(), test_entry("app/fix", "waiting"));
+        save(&path, &old);
+        let mut new = old.clone();
+        new.worktrees.get_mut("/wt/a").unwrap().state = "read".into();
+        let syncs = std::cell::Cell::new(0);
+
+        let result = save_with_sync(&path, &new, |_| {
+            syncs.set(syncs.get() + 1);
+            if syncs.get() == 2 {
+                Err(std::io::Error::other("injected parent sync failure"))
+            } else {
+                Ok(())
+            }
+        });
+
+        assert!(result.is_err());
+        assert_eq!(load(&path).worktrees["/wt/a"].state, "read");
+        assert_eq!(
+            read_snapshot(&backup_path(&path))
+                .unwrap()
+                .unwrap()
+                .worktrees["/wt/a"]
+                .state,
+            "waiting"
+        );
     }
 
     /// A missing snapshot is the first-run case, not corruption: default, no backup read.
     #[test]
     fn read_snapshot_distinguishes_missing_from_corrupt() {
         let path = tmp("missing");
-        // best-effort: test cleanup: scratch removal must never fail the test
-        let _ = std::fs::remove_file(&path);
         assert!(matches!(read_snapshot(&path), Ok(None)));
         std::fs::write(&path, "not json").unwrap();
         assert!(read_snapshot(&path).is_err());
-        // best-effort: test cleanup: scratch removal must never fail the test
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
