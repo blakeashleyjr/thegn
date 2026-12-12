@@ -165,6 +165,17 @@ reply to a review thread, re-run failed checks, and post an inline review
 comment anchored to a diff line. Opening the PR in the browser MUST remain
 available (`o`) as an escape hatch.
 
+#### Scenario: Open PRs from the home checkout
+
+- **WHEN** the user views Open PRs from a home checkout and a PR branch has an
+  available linked worktree in that repository
+- **THEN** the PR row shows the linked marker (`◈`) and Enter or `w` jumps to
+  that worktree
+- **WHEN** no matching linked checkout is available, including when its
+  registry row records a deleted checkout
+- **THEN** the row has no linked marker, Enter opens the read-only PR view, and
+  `w` can create a worktree from the home checkout
+
 The Files tab MUST render each expanded file's review threads inline at their
 exact rendered new-side anchor lines. Unresolved threads MUST render by default;
 resolved threads MUST be available through a view-local toggle. Missing,

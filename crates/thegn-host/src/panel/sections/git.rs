@@ -364,16 +364,27 @@ fn threads_and_open_prs(ctx: &SectionCtx) -> Vec<PanelRow> {
                         .map(|(_, _, _, root)| root.as_str())
                 });
             let active_repo = active_path.and_then(|path| {
+                let checked_home_repos: Vec<String> = ctx
+                    .model
+                    .sidebar_workspaces
+                    .iter()
+                    .map(|(_, _, _, root)| root.clone())
+                    .collect();
                 crate::handlers::take_me_there::active_repo_path(
                     path,
+                    &checked_home_repos,
                     &ctx.model.sidebar_db_worktrees,
                 )
             });
             for (j, p) in others.iter().take(cap).enumerate() {
-                let linked =
-                    ctx.model.sidebar_db_worktrees.iter().any(|w| {
-                        w.branch == p.head_ref && Some(w.repo_path.as_str()) == active_repo
-                    });
+                let linked = active_repo.as_deref().is_some_and(|repo| {
+                    crate::handlers::take_me_there::linked_worktree_for_branch(
+                        &p.head_ref,
+                        repo,
+                        &ctx.model.sidebar_db_worktrees,
+                    )
+                    .is_some()
+                });
                 let mut l = vec![seg(ac(), format!("#{} ", p.number))];
                 if linked {
                     l.push(seg(g2(), "◈ "));

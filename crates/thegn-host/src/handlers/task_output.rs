@@ -12,14 +12,14 @@
 /// and the result must stay under the common 255-byte `NAME_MAX`, or the dump
 /// fails with "File name too long" for a long package.json script name.
 const MAX_TASK_FILENAME_BYTES: usize = 200;
+const TASK_FILENAME_PREFIX_BYTES: usize = MAX_TASK_FILENAME_BYTES - 17;
 
 /// Sanitize a repo-controlled task name into a single safe filename segment:
 /// keep only `[A-Za-z0-9._-]`, collapse everything else to `_`, cap the length,
 /// and never let the result be empty or a `.`/`..` traversal.
 pub(crate) fn safe_task_filename(name: &str) -> String {
-    let mut out: String = name
+    let sanitized: String = name
         .chars()
-        .take(MAX_TASK_FILENAME_BYTES)
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
                 c
@@ -28,6 +28,16 @@ pub(crate) fn safe_task_filename(name: &str) -> String {
             }
         })
         .collect();
+    let mut out = if sanitized.len() > MAX_TASK_FILENAME_BYTES {
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        name.hash(&mut hasher);
+        let suffix = format!("-{:016x}", hasher.finish());
+        format!("{}{}", &sanitized[..TASK_FILENAME_PREFIX_BYTES], suffix)
+    } else {
+        sanitized
+    };
     if out.is_empty() || out == "." || out == ".." {
         out = "task".to_string();
     }
@@ -109,5 +119,24 @@ mod tests {
         std::fs::write(temp.path().join(&name), b"out").expect("long task name writes");
         // Multi-byte input is mapped to `_` per char, so the cap holds in bytes.
         assert!(safe_task_filename(&"é".repeat(400)).len() <= MAX_TASK_FILENAME_BYTES);
+    }
+
+    #[test]
+    fn safe_task_filename_keeps_long_names_distinct_and_writable() {
+        let shared = "x".repeat(MAX_TASK_FILENAME_BYTES);
+        let first = format!("{shared}-a");
+        let second = format!("{shared}-b");
+        let first_name = format!("{}.txt", safe_task_filename(&first));
+        let second_name = format!("{}.txt", safe_task_filename(&second));
+
+        assert_ne!(first_name, second_name);
+        assert!(first_name.len() <= 255);
+        assert!(second_name.len() <= 255);
+
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join(&first_name), b"first").expect("first name writes");
+        std::fs::write(temp.path().join(&second_name), b"second").expect("second name writes");
+        assert_eq!(std::fs::read(temp.path().join(first_name)).unwrap(), b"first");
+        assert_eq!(std::fs::read(temp.path().join(second_name)).unwrap(), b"second");
     }
 }

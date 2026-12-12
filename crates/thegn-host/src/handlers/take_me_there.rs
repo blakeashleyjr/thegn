@@ -33,21 +33,30 @@ pub(crate) fn pr_row_at(
 /// Resolve the repository containing an active worktree using hydrated data.
 ///
 /// The home checkout IS the repository root and has no `worktrees` registry
-/// row of its own, so when no row's checkout matches, a row whose repository
-/// root equals `active_path` identifies it.
-pub(crate) fn active_repo_path<'a>(
+/// row of its own, so its checked workspace identity supplies the repo path.
+pub(crate) fn active_repo_path(
     active_path: &str,
-    worktrees: &'a [crate::sidebar::DbWorktree],
-) -> Option<&'a str> {
+    checked_home_repos: &[String],
+    worktrees: &[crate::sidebar::DbWorktree],
+) -> Option<String> {
     worktrees
         .iter()
         .find(|worktree| worktree.path == active_path)
+        .map(|worktree| worktree.repo_path.clone())
         .or_else(|| {
-            worktrees
-                .iter()
-                .find(|worktree| !active_path.is_empty() && worktree.repo_path == active_path)
+            (!active_path.is_empty() && checked_home_repos.iter().any(|repo| repo == active_path))
+                .then(|| active_path.to_string())
         })
-        .map(|worktree| worktree.repo_path.as_str())
+}
+
+pub(crate) fn linked_worktree_for_branch<'a>(
+    branch: &str,
+    repo_path: &str,
+    worktrees: &'a [crate::sidebar::DbWorktree],
+) -> Option<&'a crate::sidebar::DbWorktree> {
+    worktrees.iter().find(|worktree| {
+        !worktree.folder_gone && worktree.branch == branch && worktree.repo_path == repo_path
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,20 +141,33 @@ mod tests {
             external: false,
         };
         assert_eq!(
-            active_repo_path("/repo/.worktrees/feature", std::slice::from_ref(&worktree),),
-            Some("/repo")
+            active_repo_path(
+                "/repo/.worktrees/feature",
+                &[],
+                std::slice::from_ref(&worktree),
+            ),
+            Some("/repo".into())
         );
-        assert_eq!(active_repo_path("/missing", &[worktree]), None);
+        assert_eq!(active_repo_path("/missing", &[], &[worktree]), None);
     }
 
-    /// The home checkout has no registry row; it must still resolve to its own
-    /// repository so Open PRs / My Work Enter can jump to a linked worktree.
+    /// A checked home checkout identifies its repository even when its linked
+    /// worktree registry is empty, so Open PRs and My Work can use repo context.
     #[test]
-    fn active_repo_path_resolves_the_home_checkout_to_its_repo() {
+    fn active_home_repo_resolves_with_an_empty_worktree_registry() {
+        assert_eq!(
+            active_repo_path("/repo", &["/repo".into()], &[]),
+            Some("/repo".into())
+        );
+        assert_eq!(active_repo_path("/repo", &[], &[]), None);
+    }
+
+    #[test]
+    fn linked_worktree_lookup_skips_deleted_checkouts() {
         let worktree = crate::sidebar::DbWorktree {
             slug: "repo".into(),
             branch: "feature".into(),
-            folder_gone: false,
+            folder_gone: true,
             repo_path: "/repo".into(),
             tab_name: "repo/feature".into(),
             path: "/repo/.worktrees/feature".into(),
@@ -156,10 +178,43 @@ mod tests {
             sandbox_profile: None,
             external: false,
         };
+        assert!(linked_worktree_for_branch("feature", "/repo", &[worktree]).is_none());
+    }
+
+    #[test]
+    fn home_pr_actions_keep_the_read_only_fallback_for_a_gone_checkout() {
+        let gone = crate::sidebar::DbWorktree {
+            slug: "repo".into(),
+            branch: "feature".into(),
+            folder_gone: true,
+            repo_path: "/repo".into(),
+            tab_name: "repo/feature".into(),
+            path: "/repo/.worktrees/feature".into(),
+            folder_id: None,
+            sandbox_backend: None,
+            env_name: None,
+            env_degraded: false,
+            sandbox_profile: None,
+            external: false,
+        };
+        let repo = active_repo_path("/repo", &["/repo".into()], std::slice::from_ref(&gone));
+        assert_eq!(repo.as_deref(), Some("/repo"));
+        assert!(linked_worktree_for_branch("feature", "/repo", &[gone]).is_none());
+
+        let row = thegn_core::work::WorkRow {
+            kind: thegn_core::work::WorkKind::Pr,
+            repo_root: Some("/repo".into()),
+            number: "#12".into(),
+            url: "https://github.com/acme/widget/pull/12".into(),
+            ..Default::default()
+        };
         assert_eq!(
-            active_repo_path("/repo", std::slice::from_ref(&worktree)),
-            Some("/repo")
+            crate::panel::sections::my_work::enter_target(&row, &[], &[], repo.as_deref()),
+            crate::panel::sections::my_work::EnterTarget::PrView {
+                owner: "acme".into(),
+                repo: "widget".into(),
+                number: 12,
+            }
         );
-        assert_eq!(active_repo_path("", &[worktree]), None);
     }
 }
