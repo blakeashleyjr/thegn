@@ -107,8 +107,17 @@ pub struct CgroupSliceCollector {
 impl CgroupSliceCollector {
     fn configure(&mut self, root: PathBuf, membership: &[u8], path: PathBuf) {
         let own_membership = env::self_cgroup_v2(membership);
-        let own_leaf = own_membership
-            .and_then(|member| path_from_membership(&root, member.strip_prefix(b"/")?));
+        let own_leaf = own_membership.and_then(|member| {
+            let relative = member.strip_prefix(b"/")?;
+            // Membership text is kernel-supplied but must never walk above the root.
+            if relative
+                .split(|byte| *byte == b'/')
+                .any(|part| part == b"..")
+            {
+                return None;
+            }
+            path_from_membership(&root, relative)
+        });
         self.own_leaf = own_leaf.clone();
         self.own_chain.clear();
         if let Some(leaf) = own_leaf.as_ref() {
@@ -242,6 +251,17 @@ mod tests {
     use crate::collect::frame::MonitorFrame;
     use crate::collect::health::{Absent, Health};
     use crate::collect::{Collector, TickCtx, env::Env};
+
+    #[test]
+    fn own_membership_with_parent_dir_is_not_walked() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        let mut collector = CgroupSliceCollector::default();
+        collector.configure(root.clone(), b"0::/../outside\n", root.join("a"));
+        assert!(collector.own_leaf.is_none());
+        assert!(collector.own_chain.is_empty());
+    }
 
     #[test]
     fn collector_skips_absent_root_limits_and_holds_discovered_files() {
