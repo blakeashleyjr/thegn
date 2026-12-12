@@ -862,9 +862,36 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
             stop!();
         }};
     }
-    let max_load = cfg.sandbox.limits.max_load;
-    if !max_load.is_finite() || max_load < 0.0 {
-        errs.push("sandbox.limits.max_load must be a finite non-negative load average".to_string());
+    // The global table and every `[profiles|env.<n>.sandbox.limits]` overlay:
+    // an overlay's limits replace the global ones wholesale, so a bad value
+    // there would otherwise silently disable the heavy-gate load check.
+    let overlay_limits = cfg
+        .profiles
+        .iter()
+        .filter_map(|(name, p)| {
+            p.sandbox
+                .limits
+                .as_ref()
+                .map(|l| (format!("profiles.{name}."), l))
+        })
+        .chain(cfg.env.iter().filter_map(|(name, e)| {
+            e.sandbox
+                .limits
+                .as_ref()
+                .map(|l| (format!("env.{name}."), l))
+        }));
+    let mut bad_load = false;
+    for (layer, limits) in
+        std::iter::once((String::new(), &cfg.sandbox.limits)).chain(overlay_limits)
+    {
+        if !limits.max_load.is_finite() || limits.max_load < 0.0 {
+            errs.push(format!(
+                "{layer}sandbox.limits.max_load must be a finite non-negative load average"
+            ));
+            bad_load = true;
+        }
+    }
+    if bad_load {
         stop!();
     }
     check_templates(cfg, &mut errs);
@@ -2785,6 +2812,28 @@ template = "image:registry.example/dev:1"
                 .any(|error| error.contains("sandbox.limits.max_load")),
             "{nan:?}"
         );
+    }
+
+    /// HUNT-core-23: only the global `[sandbox.limits]` was checked, so a
+    /// negative or NaN `max_load` in an env/profile overlay passed and then
+    /// silently disabled the heavy-gate load check once the overlay applied.
+    #[test]
+    fn heavy_gate_rejects_bad_load_limits_in_overlays() {
+        let env = validate_str("[env.ci.sandbox.limits]\nmax_load = -1.0\n");
+        assert!(
+            env.iter()
+                .any(|error| error.contains("env.ci.sandbox.limits.max_load")),
+            "{env:?}"
+        );
+        let profile = validate_str("[profiles.fast.sandbox.limits]\nmax_load = nan\n");
+        assert!(
+            profile
+                .iter()
+                .any(|error| error.contains("profiles.fast.sandbox.limits.max_load")),
+            "{profile:?}"
+        );
+        let ok = validate_str("[env.ci.sandbox.limits]\nmax_load = 4.0\n");
+        assert!(!ok.iter().any(|error| error.contains("max_load")), "{ok:?}");
     }
 
     fn float_config(path: &str, value: f64) -> Config {

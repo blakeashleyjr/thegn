@@ -281,7 +281,9 @@ read-only), `push-lane` or `full`. `push_refs` and `deny_refs` take ref globs
 with a trailing `/*` (one level) or `/**` (any depth); the rest of a glob
 must be a valid git ref name (no spaces, `~^:?[\`, `@{`, or `.`-leading or
 `.lock` components), otherwise `config validate` reports it. The merge target
-and default branches are always denied. Only `refs/heads/` branches are
+and default branches are always denied. Denials ignore letter case, because on
+a case-insensitive filesystem `refs/heads/MAIN` is the same ref file as
+`refs/heads/main`; `push_refs` matches exactly. Only `refs/heads/` branches are
 accepted back from a sandbox. Set it globally or per `[env.<name>.sandbox.git]`; a
 repository's `.thegn.toml` cannot set it. `mode = "full"` still lets a sandbox
 move refs.

@@ -132,10 +132,21 @@ fn is_branch_ref(refname: &str) -> bool {
             .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
+/// Does deny glob `pattern` cover `refname`, ignoring ASCII case?
+///
+/// Denials fail closed across case: on a case-insensitive filesystem (macOS
+/// APFS, Windows) the loose refs `refs/heads/MAIN` and `refs/heads/main` are
+/// one file, so an exact match would let a sandbox write a protected branch
+/// through a differently-cased name. Allow lists (`push_refs`) stay exact.
+fn deny_glob_matches(pattern: &str, refname: &str) -> bool {
+    ref_glob_matches(&pattern.to_ascii_lowercase(), &refname.to_ascii_lowercase())
+}
+
 /// May `refname` be accepted back from a sandbox? Only a well-formed
 /// `refs/heads/` branch is; the merge target and the default branch are an
 /// implicit deny regardless of `deny_refs`, and anything matching a
-/// `deny_refs` glob is refused.
+/// `deny_refs` glob is refused. Both denials ignore ASCII case (see
+/// `deny_glob_matches`).
 pub fn check_pull_ref(
     cfg: &SandboxGitConfig,
     refname: &str,
@@ -149,7 +160,7 @@ pub fn check_pull_ref(
     }
     if let Some((what, _)) = protected_refs(target_branch, default_branch)
         .into_iter()
-        .find(|(_, r)| r == refname)
+        .find(|(_, r)| r.eq_ignore_ascii_case(refname))
     {
         return Err(format!(
             "refusing {refname}: it is the {what}; sandbox work lands through the queue"
@@ -158,7 +169,7 @@ pub fn check_pull_ref(
     if let Some(pattern) = cfg
         .deny_refs
         .iter()
-        .find(|pattern| ref_glob_matches(pattern, refname))
+        .find(|pattern| deny_glob_matches(pattern, refname))
     {
         return Err(format!(
             "refusing {refname}: matches sandbox.git.deny_refs entry {pattern:?}"
@@ -303,24 +314,29 @@ fn branch_parent(branch: &str) -> Result<&str, String> {
 /// Does the writable `carve` (`refs/heads/<parent>`) also contain the merge
 /// target, the default branch or anything a `deny_refs` entry protects?
 /// Returns what it exposes. An unknown merge target fails closed: the carve-out
-/// cannot be shown not to contain it.
+/// cannot be shown not to contain it. Comparisons ignore ASCII case, because on
+/// a case-insensitive filesystem `refs/heads/TG/` and `refs/heads/tg/` are the
+/// same directory.
 fn carve_out_conflict(
     cfg: &SandboxGitConfig,
     carve: &str,
     target_branch: Option<&str>,
     default_branch: Option<&str>,
 ) -> Option<String> {
+    let carve = carve.to_ascii_lowercase();
+    let carve = carve.as_str();
     let dir = format!("{carve}/");
     if branch_ref(target_branch).is_none() {
         return Some("an unknown merge target".to_string());
     }
     if let Some((what, r)) = protected_refs(target_branch, default_branch)
         .into_iter()
-        .find(|(_, r)| r.starts_with(&dir))
+        .find(|(_, r)| r.to_ascii_lowercase().starts_with(&dir))
     {
         return Some(format!("the {what} {r}"));
     }
-    cfg.deny_refs.iter().find_map(|p| {
+    cfg.deny_refs.iter().find_map(|raw| {
+        let p = raw.to_ascii_lowercase();
         let conflict = if let Some(s) = p.strip_suffix("/**") {
             s == carve || s.starts_with(&dir) || carve.starts_with(&format!("{s}/"))
         } else if let Some(s) = p.strip_suffix("/*") {
@@ -328,7 +344,7 @@ fn carve_out_conflict(
         } else {
             p.starts_with(&dir)
         };
-        conflict.then(|| format!("sandbox.git.deny_refs entry {p:?}"))
+        conflict.then(|| format!("sandbox.git.deny_refs entry {raw:?}"))
     })
 }
 
@@ -662,6 +678,43 @@ mod tests {
             assert!(check_pull_ref(&cfg, bad, None, None).is_err(), "{bad:?}");
         }
         assert!(check_pull_ref(&open, "refs/heads/tg/a.b@c", None, None).is_ok());
+    }
+
+    /// HUNT-core-23: on a case-insensitive filesystem `refs/heads/MAIN` is
+    /// the loose ref of `main`; exact comparisons let a sandbox hand back or
+    /// push a protected branch under a differently-cased name.
+    #[test]
+    fn denials_ignore_ascii_case() {
+        let open = SandboxGitConfig {
+            deny_refs: Vec::new(),
+            ..SandboxGitConfig::default()
+        };
+        let err = check_pull_ref(&open, "refs/heads/MAIN", Some("main"), None).unwrap_err();
+        assert!(err.contains("merge target"), "{err}");
+        let err = check_pull_ref(&open, "refs/heads/Trunk", Some("x"), Some("trunk")).unwrap_err();
+        assert!(err.contains("default branch"), "{err}");
+        let cfg = SandboxGitConfig::default();
+        let err = check_pull_ref(&cfg, "refs/heads/Main", None, None).unwrap_err();
+        assert!(err.contains("deny_refs"), "{err}");
+        let full = SandboxGitConfig {
+            mode: SandboxGitMode::Full,
+            deny_refs: vec!["refs/heads/Release/**".into()],
+            ..SandboxGitConfig::default()
+        };
+        assert!(check_push_ref(&full, "refs/heads/release/1", Some("main"), None).is_err());
+        // Allow lists stay exact: a differently-cased lane is not pushed.
+        let lane = mode_cfg(SandboxGitMode::PushLane);
+        assert!(check_push_ref(&lane, "refs/heads/TG/a", Some("main"), None).is_err());
+        assert!(check_push_ref(&lane, "refs/heads/tg/a", Some("main"), None).is_ok());
+        // The carve-out refuses a lane dir that case-folds onto a protected ref.
+        let err = plan_for(&open, "TG/lane", Some("tg/main")).unwrap_err();
+        assert!(err.contains("merge target"), "{err}");
+        let deny = SandboxGitConfig {
+            deny_refs: vec!["refs/heads/tg/Release".into()],
+            ..SandboxGitConfig::default()
+        };
+        let err = plan_for(&deny, "TG/lane", Some("main")).unwrap_err();
+        assert!(err.contains("deny_refs"), "{err}");
     }
 
     #[test]
