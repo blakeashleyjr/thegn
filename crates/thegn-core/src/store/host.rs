@@ -63,6 +63,11 @@ pub trait HostStore {
     /// Remove a host row + its inventory + events.
     fn host_delete(&self, id: &HostId) -> Result<()>;
 
+    /// Forget a host's recorded provisioning state, inventory and events while
+    /// keeping a user-added definition (`config_json`) on its row. A row
+    /// without a definition is removed outright, like [`Self::host_delete`].
+    fn host_forget_state(&self, id: &HostId, now: i64) -> Result<()>;
+
     /// Persist a USER-ADDED host definition (the serialized [`HostConfig`] rides
     /// the host's own row, merged into the config catalog at load).
     fn put_host_def(&self, name: &str, hc: &HostConfig, now: i64) -> Result<()>;

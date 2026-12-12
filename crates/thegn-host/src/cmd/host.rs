@@ -562,7 +562,8 @@ fn rm_cache(cfg: &Config, name: &str, force: bool) -> Result<()> {
         );
     }
     let db = Db::open()?;
-    db.host_delete(&binding.id)?;
+    // Keep a `thegn host add` definition: rm-cache forgets state, not the host.
+    db.host_forget_state(&binding.id, now())?;
     outln!("{name}: state + inventory forgotten; next use re-provisions");
     outln!(
         "on-host thegn.managed images/volumes remain \u{2014} reclaim them with `thegn sandbox prune --host {name}`"
@@ -755,10 +756,10 @@ fn check_tailnet_node_identity(
             && existing.tailnet_node_id.as_deref() != Some(node_id)
     });
     if config_has_conflict || db_has_conflict {
-        anyhow::bail!(concat!(
-            "tailnet host {fqdn:?} is already pinned to a different node id; choose a new authority ",
-            "after reviewing the machine identity"
-        ));
+        anyhow::bail!(
+            "tailnet host {fqdn:?} is already pinned to a different node id; choose a new authority \
+             after reviewing the machine identity"
+        );
     }
     Ok(())
 }
@@ -831,6 +832,59 @@ mod tests {
 
         assert!(check_tailnet_node_identity(&cfg, "box.example", "node:replacement", &[]).is_err());
         assert!(check_tailnet_node_identity(&cfg, "box.example", "node:original", &[]).is_ok());
+    }
+
+    #[test]
+    fn tailnet_identity_refusal_names_the_host() {
+        let (_, mut existing) =
+            thegn_core::host_config::parse_host_target("build-host-1.example", None).unwrap();
+        existing.tailnet_node_id = Some("node:original".into());
+        let definitions = vec![("build-host-1".into(), existing)];
+        let message = check_tailnet_node_identity(
+            &Config::default(),
+            "build-host-1.example",
+            "node:replacement",
+            &definitions,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            message.contains("\"build-host-1.example\""),
+            "the refusal must interpolate the FQDN: {message}"
+        );
+        assert!(!message.contains("{fqdn"), "{message}");
+    }
+
+    #[test]
+    fn rm_cache_keeps_a_db_added_host_definition() {
+        use thegn_core::store::HostStore;
+        let _state = crate::testenv::IsolatedState::new();
+        let (_, hc) = thegn_core::host_config::parse_host_target("me@build-host-1", None).unwrap();
+        let db = Db::open().unwrap();
+        db.put_host_def("build-host-1", &hc, 1).unwrap();
+        let mut cfg = Config::default();
+        cfg.host.insert("build-host-1".into(), hc);
+        let binding = binding_for(&cfg, "build-host-1").unwrap();
+        db.host_checkpoint(
+            &binding.id,
+            "build-host-1",
+            "ssh",
+            &HostState::Ready,
+            None,
+            2,
+        )
+        .unwrap();
+        db.host_event(&binding.id, "provision", "done", 3).unwrap();
+
+        rm_cache(&cfg, "build-host-1", true).unwrap();
+
+        assert!(
+            is_db_host(&db, "build-host-1").unwrap(),
+            "rm-cache must not delete the `host add` definition"
+        );
+        let row = db.host_get(&binding.id).unwrap().expect("definition row");
+        assert!(!matches!(row.state, HostState::Ready), "state is forgotten");
+        assert!(db.host_events_recent(&binding.id, 8).unwrap().is_empty());
     }
 
     #[test]

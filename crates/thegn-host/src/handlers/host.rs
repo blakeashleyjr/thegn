@@ -417,7 +417,7 @@ pub(crate) fn intercept_menu_choice(
                 let Some(id) = thegn_core::host::HostId::parse(host) else {
                     return;
                 };
-                if let Err(e) = db.host_delete(&id) {
+                if let Err(e) = db.host_forget_state(&id, unix_now()) {
                     thegn_core::msg::warn(&format!("host rm-cache failed: {e}"));
                 }
             });

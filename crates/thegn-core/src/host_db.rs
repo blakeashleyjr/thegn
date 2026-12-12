@@ -317,6 +317,35 @@ impl HostStore for Db {
         Ok(())
     }
 
+    fn host_forget_state(&self, id: &HostId, now: i64) -> Result<()> {
+        let tx = self.conn().unchecked_transaction()?;
+        let definition: Option<(String, String, Option<String>)> = tx
+            .query_row(
+                "SELECT name, reach_kind, config_json FROM hosts WHERE host_id=?1",
+                params![id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        tx.execute(
+            "DELETE FROM host_inventory WHERE host_id=?1",
+            params![id.as_str()],
+        )?;
+        tx.execute(
+            "DELETE FROM host_events WHERE host_id=?1",
+            params![id.as_str()],
+        )?;
+        tx.execute("DELETE FROM hosts WHERE host_id=?1", params![id.as_str()])?;
+        if let Some((name, reach_kind, Some(config_json))) = definition {
+            tx.execute(
+                "INSERT INTO hosts (host_id, name, reach_kind, state, config_json, updated_at)
+                 VALUES (?1, ?2, ?3, 'unknown', ?4, ?5)",
+                params![id.as_str(), name, reach_kind, config_json, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Persist a USER-ADDED host definition (the in-TUI / CLI "add host"
     /// flow): the serialized [`HostConfig`](crate::host_config::HostConfig)
     /// rides the host's own row and is
@@ -653,6 +682,31 @@ mod tests {
             }),
             "cloud provider sprites"
         );
+    }
+
+    #[test]
+    fn host_forget_state_keeps_definitions_and_drops_bare_rows() {
+        let db = db();
+        let defined = HostId::named("build-host-1");
+        db.put_host_def("build-host-1", &ssh_host("me@build-host-1", 22), 1)
+            .unwrap();
+        db.host_checkpoint(&defined, "build-host-1", "ssh", &HostState::Ready, None, 2)
+            .unwrap();
+        db.host_event(&defined, "provision", "done", 3).unwrap();
+        let bare = HostId::named("build-host-2");
+        db.host_checkpoint(&bare, "build-host-2", "ssh", &HostState::Ready, None, 2)
+            .unwrap();
+
+        db.host_forget_state(&defined, 9).unwrap();
+        db.host_forget_state(&bare, 9).unwrap();
+
+        let defs = db.host_defs().unwrap();
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].0, "build-host-1");
+        let row = db.host_get(&defined).unwrap().unwrap();
+        assert!(!matches!(row.state, HostState::Ready));
+        assert!(db.host_events_recent(&defined, 8).unwrap().is_empty());
+        assert!(db.host_get(&bare).unwrap().is_none());
     }
 
     #[test]
