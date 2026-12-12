@@ -123,13 +123,17 @@ pub fn prefetch_image(spec: &SandboxSpec) -> anyhow::Result<()> {
 fn pull_streaming(argv: &[String], timeout: Duration) -> bool {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
-    let Ok(mut child) = std::process::Command::new(&argv[0])
+    let mut command = std::process::Command::new(&argv[0]);
+    command
         .args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    else {
+        .stderr(Stdio::piped());
+    // Own process group, so the deadline kill also reaches a grandchild that
+    // holds the pipes (rootful podman runs under `sudo -n`; SIGKILL to sudo is
+    // not relayed to podman).
+    crate::sandbox::proc::configure_event_process_group(&mut command);
+    let Ok(mut child) = command.spawn() else {
         return false;
     };
     // Forward both pipes line-by-line over one channel: podman prints progress
@@ -171,16 +175,9 @@ fn pull_streaming(argv: &[String], timeout: Duration) -> bool {
     let ok = loop {
         drain(&mut parser);
         match child.try_wait() {
-            Ok(Some(status)) => {
-                // Child exited: the readers hit EOF right away — join them,
-                // then drain the tail so a fast pull's lines aren't lost.
-                for r in readers.drain(..) {
-                    let _ = r.join(); // best-effort: reader-thread join: a panicked reader loses its lines, not the launch
-                }
-                drain(&mut parser);
-                break status.success();
-            }
+            Ok(Some(status)) => break status.success(),
             Ok(None) if Instant::now() >= deadline => {
+                crate::sandbox::proc::terminate_event_group(&mut child);
                 let _ = child.kill(); // best-effort: probe teardown: force-kill the child at the deadline
                 let _ = child.wait(); // best-effort: probe teardown: force-kill the child at the deadline
                 break false;
@@ -189,13 +186,28 @@ fn pull_streaming(argv: &[String], timeout: Duration) -> bool {
             Err(_) => break false,
         }
     };
-    // Reap any remaining reader threads (timeout/error paths; EOF follows the
-    // kill immediately).
+    // The readers normally hit EOF as soon as the child is gone; drain the
+    // tail so a fast pull's lines aren't lost. A descendant that outlived the
+    // child can keep a pipe open forever, so wait only a bounded grace and
+    // then detach the readers instead of joining them (a blocking join here
+    // would turn the hard deadline into "whenever the grandchild exits").
+    let grace = Instant::now() + READER_GRACE;
+    while readers.iter().any(|r| !r.is_finished()) && Instant::now() < grace {
+        drain(&mut parser);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drain(&mut parser);
     for r in readers {
-        let _ = r.join(); // best-effort: reader-thread join: a panicked reader loses its lines, not the launch
+        if r.is_finished() {
+            let _ = r.join(); // best-effort: reader-thread join: a panicked reader loses its lines, not the launch
+        }
     }
     ok
 }
+
+/// How long `pull_streaming` waits for its pipe readers to reach EOF after
+/// the child is gone before detaching them.
+const READER_GRACE: Duration = Duration::from_millis(500);
 
 #[cfg(test)]
 mod tests {
@@ -244,6 +256,31 @@ mod tests {
         assert!(!skip_local_probe(false, true));
         // Remote, transport-wrapped (ssh placement, no oci_host) → skip.
         assert!(skip_local_probe(false, false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pull_streaming_timeout_is_not_held_open_by_a_grandchild() {
+        // The child spawns a descendant that inherits stdout/stderr and
+        // outlives it (rootful podman under `sudo -n`). The deadline must
+        // still return promptly instead of joining readers that wait for the
+        // descendant to close the pipes, and the descendant must be killed.
+        let td = tempfile::tempdir().unwrap();
+        let marker = td.path().join("survived");
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format!("(sleep 2; touch '{}') & sleep 10", marker.display()),
+        ];
+        let started = Instant::now();
+        assert!(!pull_streaming(&argv, Duration::from_millis(300)));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "timeout held open by a grandchild for {elapsed:?}"
+        );
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!marker.exists(), "grandchild survived the deadline kill");
     }
 
     #[test]
