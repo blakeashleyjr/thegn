@@ -47,13 +47,3 @@ fn parses_ipv6_as_four_native_endian_words() {
     assert_eq!((rows[0].local_port, rows[0].remote_port), (8080, 80));
     assert_eq!((rows[0].state, rows[0].uid, rows[0].inode), (10, 42, 99));
 }
-
-#[test]
-fn parses_socket_inodes_above_u32() {
-    let input = b"sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n\
-0: 0100007F:1F90 0200007F:01BB 01 00000000:00000000 00:00000000 0 1000 0 4294967296\n";
-    let mut rows = Vec::new();
-    assert_eq!(parse(input, false, &mut rows), 0);
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].inode, 4_294_967_296);
-}

@@ -115,6 +115,29 @@ MUST never report recovery.
   disk unmounted)
 - **THEN** the tab hides and focus moves to a tab that still has content
 
+### Requirement: Linux filesystem and interrupt samples preserve available data
+
+Eligible Linux mount rows SHALL remain available when `/proc/self/mountinfo`
+reports an empty source, and filesystem usage SHALL be read using the mount
+point. When `/proc/interrupts` or `/proc/softirqs` contains more CPU columns
+than the model supports, rates for retained per-CPU samples SHALL remain
+available, while aggregate rates that omit out-of-model columns SHALL be
+absent.
+
+#### Scenario: Eligible mount has no source name
+
+- **WHEN** mountinfo reports an otherwise eligible filesystem with an empty
+  source field
+- **THEN** the filesystem row remains present with an empty source and usage
+  is queried by its mount point
+
+#### Scenario: Interrupt capture exceeds the CPU model limit
+
+- **WHEN** the Linux interrupt or softirq capture has CPU columns beyond the
+  model limit
+- **THEN** retained per-CPU rates remain available and aggregate rates are
+  absent because they cannot include the discarded columns
+
 ### Requirement: Doctor reports per-platform metric coverage
 
 `thegn doctor` SHALL report, for each metric family the sampler models (cpu,

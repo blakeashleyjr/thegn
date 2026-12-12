@@ -16,6 +16,7 @@ pub const TYPES: [&[u8]; 10] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SoftirqTable {
     pub cpu_count: usize,
+    pub truncated: bool,
     pub cpu_ids: [u16; MAX_CPUS],
     pub counts: [[u32; MAX_CPUS]; 10],
 }
@@ -23,6 +24,7 @@ impl Default for SoftirqTable {
     fn default() -> Self {
         Self {
             cpu_count: 0,
+            truncated: false,
             cpu_ids: [0; MAX_CPUS],
             counts: [[0; MAX_CPUS]; 10],
         }
@@ -31,6 +33,7 @@ impl Default for SoftirqTable {
 
 pub fn parse(bytes: &[u8], out: &mut SoftirqTable) -> bool {
     out.cpu_count = 0;
+    out.truncated = false;
     out.counts.iter_mut().for_each(|row| row.fill(0));
     let mut lines = bytes.split(|byte| *byte == b'\n');
     let Some(header) = lines.next() else {
@@ -50,6 +53,7 @@ pub fn parse(bytes: &[u8], out: &mut SoftirqTable) -> bool {
         }
         columns += 1;
     }
+    out.truncated = columns > MAX_CPUS;
     if out.cpu_count == 0 {
         return false;
     }
