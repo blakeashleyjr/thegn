@@ -782,32 +782,12 @@ fn drive_claim(
             return;
         }
     };
-    let current = crate::git_handle::get()
-        .current_branch(&loc)
-        .unwrap_or_default();
-    let clean = crate::git_handle::get()
-        .status(&loc)
-        .map(|s| s.is_empty())
-        .unwrap_or(false);
-    let ahead = match commits_ahead(&worktree, &base) {
-        Ok(ahead) => ahead,
-        Err(error) => {
-            mark_worker_failed(
-                db,
-                run_id,
-                dispatch_id,
-                &format!("could not read commits ahead of base: {error}"),
-            );
-            return;
-        }
-    };
-    if current != branch || !clean || ahead == 0 {
-        mark_worker_failed(
-            db,
-            run_id,
-            dispatch_id,
-            &worker_failure(&current, &branch, clean, ahead),
-        );
+    let current = crate::git_handle::get().current_branch(&loc);
+    let clean = crate::git_handle::get().status(&loc).map(|s| s.is_empty());
+    if let Some(reason) =
+        worker_tree_rejection(current, clean, || commits_ahead(&worktree, &base), &branch)
+    {
+        mark_worker_failed(db, run_id, dispatch_id, &reason);
         return;
     }
 
@@ -1367,6 +1347,34 @@ fn worker_run_stop(verdict: &crate::agent_run::AgentRunVerdict) -> Option<String
     }
 }
 
+/// Why the worker's worktree is not pushable, or `None` when it is. A failed
+/// Git read is reported as that failure, never as a rejected worker result.
+fn worker_tree_rejection(
+    current: anyhow::Result<String>,
+    clean: anyhow::Result<bool>,
+    ahead: impl FnOnce() -> anyhow::Result<u64>,
+    expected: &str,
+) -> Option<String> {
+    let current = match current {
+        Ok(current) => current,
+        Err(error) => {
+            return Some(format!(
+                "could not read the worktree's current branch: {error:#}"
+            ));
+        }
+    };
+    let clean = match clean {
+        Ok(clean) => clean,
+        Err(error) => return Some(format!("could not read the worktree's status: {error:#}")),
+    };
+    let ahead = match ahead() {
+        Ok(ahead) => ahead,
+        Err(error) => return Some(format!("could not read commits ahead of base: {error}")),
+    };
+    (current != expected || !clean || ahead == 0)
+        .then(|| worker_failure(&current, expected, clean, ahead))
+}
+
 fn worker_failure(current: &str, expected: &str, clean: bool, ahead: u64) -> String {
     format!(
         "worker result rejected: branch={current:?} expected={expected:?}, clean={clean}, commits_ahead={ahead}"
@@ -1477,6 +1485,7 @@ mod tests {
         base_has_commits, commits_ahead, issue_prompt, needs_human_overwrites, pr_opened_reason,
         record_pr_open, record_worker_result, sealed_autopilot_sandbox, tracker_config_for_account,
         tracker_in_progress_note, worker_failure, worker_run_stop, worker_start_reason,
+        worker_tree_rejection,
     };
     use std::path::{Path, PathBuf};
 
@@ -2065,6 +2074,56 @@ mod tests {
         let text = worker_failure("HEAD", "feat", false, 0);
         assert!(text.contains("expected"));
         assert!(text.contains("commits_ahead=0"));
+    }
+
+    #[test]
+    fn worker_tree_read_failures_are_reported_as_read_failures() {
+        // A failed branch read used to become `branch=""`, and a failed status
+        // read `clean=false`: the run journalled "worker result rejected" and
+        // hid the real Git error.
+        let branch_err = worker_tree_rejection(
+            Err(anyhow::anyhow!("git exploded")),
+            Ok(true),
+            || Ok(1),
+            "feat",
+        )
+        .unwrap();
+        assert!(branch_err.contains("current branch"), "{branch_err}");
+        assert!(branch_err.contains("git exploded"), "{branch_err}");
+        assert!(!branch_err.contains("rejected"), "{branch_err}");
+
+        let status_err = worker_tree_rejection(
+            Ok("feat".into()),
+            Err(anyhow::anyhow!("index locked")),
+            || Ok(1),
+            "feat",
+        )
+        .unwrap();
+        assert!(status_err.contains("status"), "{status_err}");
+        assert!(status_err.contains("index locked"), "{status_err}");
+        assert!(!status_err.contains("rejected"), "{status_err}");
+
+        let ahead_err = worker_tree_rejection(
+            Ok("feat".into()),
+            Ok(true),
+            || Err(anyhow::anyhow!("rev-list failed")),
+            "feat",
+        )
+        .unwrap();
+        assert!(ahead_err.contains("commits ahead"), "{ahead_err}");
+    }
+
+    #[test]
+    fn worker_tree_rejection_accepts_only_a_clean_branch_ahead_of_base() {
+        assert_eq!(
+            worker_tree_rejection(Ok("feat".into()), Ok(true), || Ok(2), "feat"),
+            None
+        );
+        for (current, clean, ahead) in [("other", true, 1), ("feat", false, 1), ("feat", true, 0)] {
+            let reason =
+                worker_tree_rejection(Ok(current.into()), Ok(clean), || Ok(ahead), "feat").unwrap();
+            assert!(reason.contains("worker result rejected"), "{reason}");
+        }
     }
 
     #[test]

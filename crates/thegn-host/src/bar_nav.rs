@@ -12,11 +12,14 @@ use crate::focus::FocusState;
 use crate::layout::ChromeLayout;
 
 /// Step a bar's selected-item index by `delta` (-1/+1), clamped to `[0, count)`.
-/// An empty bar stays at 0.
+/// An empty bar stays at 0. A stale `sel` past the last item (the bar lost
+/// items since the last frame clamp) is clamped first, so a left step lands on
+/// the item before the last one rather than another out-of-range index.
 pub fn step_bar_sel(sel: usize, delta: i8, count: usize) -> usize {
     if count == 0 {
         return 0;
     }
+    let sel = sel.min(count - 1);
     if delta < 0 {
         sel.saturating_sub(1)
     } else {
@@ -66,6 +69,15 @@ mod tests {
         assert_eq!(step_bar_sel(0, -1, 3), 0);
         // An empty bar stays at 0.
         assert_eq!(step_bar_sel(0, 1, 0), 0);
+    }
+
+    #[test]
+    fn step_clamps_a_stale_selection_into_range() {
+        // The bar shrank from 6 items to 2 since the selection was set: a left
+        // step must land inside [0, 2), not at index 4.
+        assert_eq!(step_bar_sel(5, -1, 2), 0);
+        assert_eq!(step_bar_sel(5, 1, 2), 1);
+        assert_eq!(step_bar_sel(7, -1, 0), 0);
     }
 
     #[test]
