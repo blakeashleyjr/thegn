@@ -432,14 +432,18 @@ pub(crate) fn drive_host(
 /// `install_runtime = "never"` beats any persisted answer
 /// (`host_flow::consent_answer`), so offering the grant would promise an
 /// install that provisioning then refuses.
-fn grant_refusal(h: &HostSnapshot) -> Option<String> {
-    (h.consent == "never (config)").then(|| {
-        format!(
-            "host {}: [host.{}] sets install_runtime = \"never\"; c cannot override it \
-             (install a runtime yourself or set it to \"ask\")",
-            h.name, h.name
-        )
-    })
+pub(crate) fn grant_refusal(cfg: &Config, host: &str) -> Option<String> {
+    let name = host.strip_prefix("host:").unwrap_or(host);
+    cfg.host
+        .get(name)
+        .is_some_and(|host| host.install_runtime == InstallConsent::Never)
+        .then(|| {
+            format!(
+                "host {}: [host.{}] sets install_runtime = \"never\"; c cannot override it \
+                 (install a runtime yourself or set it to \"ask\")",
+                name, name
+            )
+        })
 }
 
 /// A `Section::Hosts` action key: `p` provision, `r` re-probe (reset the
@@ -453,7 +457,7 @@ pub(crate) fn panel_key(
     cursor: usize,
     model: &mut crate::chrome::FrameModel,
     cfg: &Config,
-    host_ui: &crate::host_flow::HostUiTx,
+    host_ui: Option<&crate::host_flow::HostUiTx>,
     active_menu: &mut Option<crate::menu::MenuOverlay>,
 ) -> bool {
     use termwiz::input::KeyCode::Char;
@@ -463,11 +467,13 @@ pub(crate) fn panel_key(
     let (name, id) = (h.name.clone(), h.id.clone());
     match key {
         Char(c @ ('p' | 'r')) => {
-            model.status = drive_host(&name, c == 'r', cfg, host_ui);
+            if let Some(host_ui) = host_ui {
+                model.status = drive_host(&name, c == 'r', cfg, host_ui);
+            }
             true
         }
         Char('c') => {
-            if let Some(refusal) = grant_refusal(h) {
+            if let Some(refusal) = grant_refusal(cfg, &id) {
                 model.status = refusal;
                 return true;
             }
@@ -826,21 +832,38 @@ mod tests {
     }
 
     #[test]
-    fn grant_is_refused_when_config_says_never() {
-        let mut h = HostSnapshot {
+    fn hosts_panel_grant_key_refuses_never_without_opening_confirmation() {
+        let mut cfg = Config::default();
+        cfg.host.insert(
+            "ws".into(),
+            thegn_core::host_config::HostConfig {
+                install_runtime: InstallConsent::Never,
+                ..Default::default()
+            },
+        );
+        let mut model = crate::chrome::FrameModel::default();
+        model.panel.hosts.push(HostSnapshot {
             name: "ws".into(),
+            id: "host:ws".into(),
             consent: consent_label(InstallConsent::Never, None),
             ..Default::default()
-        };
-        let refusal = grant_refusal(&h).expect("config never must refuse the grant");
+        });
+        let mut menu = None;
+
+        assert!(panel_key(
+            termwiz::input::KeyCode::Char('c'),
+            0,
+            &mut model,
+            &cfg,
+            None,
+            &mut menu,
+        ));
+        let refusal = model.status.as_str();
         assert!(
             refusal.contains("[host.ws]") && refusal.contains("cannot override"),
             "{refusal}"
         );
-        for policy in [InstallConsent::Ask, InstallConsent::Auto] {
-            h.consent = consent_label(policy, None);
-            assert_eq!(grant_refusal(&h), None, "{}", h.consent);
-        }
+        assert!(menu.is_none(), "never policy must not open a confirmation");
     }
 
     #[test]

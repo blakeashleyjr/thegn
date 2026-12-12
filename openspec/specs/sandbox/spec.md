@@ -992,6 +992,14 @@ message instead of installing.
 - **THEN** no prompt appears and nothing installs; the work is deferred to a
   focused materialize
 
+#### Scenario: Hosts panel grants honor a never policy
+
+- **WHEN** a user presses `c` for a host whose `install_runtime` is `never`,
+  or confirms `host-grant` from its action menu
+- **THEN** the panel reports that the config cannot be overridden, opens no
+  confirmation for the direct key, resolves no pending consent ask, and writes
+  no persisted grant
+
 ### Requirement: Base images are delivered by the best available route and verified by digest before boot
 
 thegn SHALL resolve the multi-arch base image to the target host's
@@ -1161,6 +1169,17 @@ setup commands, agent CLIs + their logins, atuin) to host-backed sandboxes by
 default, over the host's generic exec channel, honoring the existing shell
 strategy knobs; personal-layer failures MUST be best-effort (warned, never
 blocking the pane).
+
+When the host control channel cannot connect or its initial probe fails, the
+provisioning pipeline MUST skip personal-layer work and warn with the concrete
+connect or probe cause.
+
+#### Scenario: Exec-channel failures retain their cause
+
+- **WHEN** the control-channel connect fails, or connect succeeds and the probe
+  fails
+- **THEN** the probe is skipped after a connect failure, and the warning names
+  the failing cause in either case
 
 #### Scenario: Agent logins ride into a host sandbox
 

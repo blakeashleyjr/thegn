@@ -167,19 +167,37 @@ fn strip_markers(line: &str) -> (String, String) {
 /// than the width (a URL, a long path) is hard-split so no line overflows the
 /// popup, whose fixed width would otherwise clip the tail away.
 fn wrap(text: &str, width: usize) -> Vec<String> {
+    use finl_unicode::grapheme_clusters::Graphemes;
+    use unicode_width::UnicodeWidthStr;
+
     let width = width.max(8);
     let mut lines = Vec::new();
     let mut cur = String::new();
     let mut pieces: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
-        let chars: Vec<char> = word.chars().collect();
-        pieces.extend(chars.chunks(width).map(|c| c.iter().collect::<String>()));
+        let mut piece = String::new();
+        for grapheme in Graphemes::new(word) {
+            if !piece.is_empty()
+                && UnicodeWidthStr::width(piece.as_str()) + UnicodeWidthStr::width(grapheme)
+                    > width
+            {
+                pieces.push(std::mem::take(&mut piece));
+            }
+            piece.push_str(grapheme);
+        }
+        if !piece.is_empty() {
+            pieces.push(piece);
+        }
     }
     for word in &pieces {
         let word = word.as_str();
         if cur.is_empty() {
             cur.push_str(word);
-        } else if cur.chars().count() + 1 + word.chars().count() <= width {
+        } else if UnicodeWidthStr::width(cur.as_str())
+            + 1
+            + UnicodeWidthStr::width(word)
+            <= width
+        {
             cur.push(' ');
             cur.push_str(word);
         } else {
@@ -259,14 +277,45 @@ mod tests {
 
     #[test]
     fn overlong_words_are_split_to_the_wrap_width() {
+        use unicode_width::UnicodeWidthStr;
+
         let url = format!("https://example.com/{}", "a".repeat(100));
         let lines = markdown_to_lines(&format!("see {url} here"), 20);
         let t = texts(&lines);
         for l in &t {
-            assert!(l.chars().count() <= 20, "line too wide: {l:?}");
+            assert!(UnicodeWidthStr::width(l.as_str()) <= 20, "line too wide: {l:?}");
         }
         // Nothing is lost: the pieces reassemble into the original word.
         assert!(t.concat().replace(' ', "").contains(&url), "{t:?}");
+    }
+
+    #[test]
+    fn cjk_overlong_word_splits_by_terminal_cells() {
+        use unicode_width::UnicodeWidthStr;
+
+        let lines = texts(&markdown_to_lines(&"界".repeat(72), 72));
+        assert_eq!(lines.len(), 2);
+        assert!(
+            lines
+                .iter()
+                .all(|line| UnicodeWidthStr::width(line.as_str()) <= 72)
+        );
+        assert_eq!(lines.concat(), "界".repeat(72));
+    }
+
+    #[test]
+    fn combining_grapheme_stays_together_at_wrap_boundary() {
+        use unicode_width::UnicodeWidthStr;
+
+        let text = format!("{}e\u{301}", "a".repeat(71));
+        let lines = texts(&markdown_to_lines(&text, 72));
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines
+                .iter()
+                .all(|line| UnicodeWidthStr::width(line.as_str()) <= 72)
+        );
+        assert_eq!(lines.concat(), text);
     }
 
     #[test]

@@ -158,6 +158,22 @@ off rather than sending blind.
 - **THEN** the gate treats document symbols as supported and the request is
   sent
 
+### Requirement: Hover prose wraps to terminal cells at grapheme boundaries
+
+thegn SHALL wrap hover prose to the available terminal-cell width, splitting
+overlong words only between grapheme clusters so rendered text does not exceed
+the popup width or separate a combining mark from its base.
+
+#### Scenario: Wide characters cannot overflow the hover popup
+
+- **WHEN** hover prose contains an overlong word of CJK characters
+- **THEN** each rendered line stays within the configured cell width
+
+#### Scenario: Combining marks stay with their base
+
+- **WHEN** a word ends with a combining sequence at the wrap boundary
+- **THEN** the base and combining mark remain on the same rendered line
+
 ### Requirement: Features degrade by language tier
 
 thegn SHALL degrade per language tier: a language with both a tree-sitter
