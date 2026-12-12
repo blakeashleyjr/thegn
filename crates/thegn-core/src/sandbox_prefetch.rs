@@ -43,7 +43,7 @@ fn image_exists_subcmd(backend: Backend) -> &'static str {
     }
 }
 
-/// The pull verb for `backend`, appended to `crate::sandbox::oci_prefix` ahead
+/// The pull verb for `backend`, appended to [`crate::sandbox::oci_prefix`] ahead
 /// of the image ref.
 ///
 /// podman/docker take a top-level `pull`; Apple's `container` puts every image
