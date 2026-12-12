@@ -55,6 +55,37 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+async fn pairing_is_live(store: Arc<Mutex<dyn ControlStore + Send>>, ctx: &AuthCtx) -> bool {
+    if ctx.pairing_id == "local" {
+        return true;
+    }
+    let pairing_id = ctx.pairing_id.clone();
+    tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        tokio::task::spawn_blocking(move || {
+            store
+                .try_lock()
+                .ok()
+                .and_then(|store| store.pairing_for_auth(&pairing_id, now_ms()).ok())
+                .is_some_and(|row| row.is_some())
+        }),
+    )
+    .await
+    .is_ok_and(|result| result.is_ok_and(|live| live))
+}
+
+fn is_pairing_revocation(frame: &EventFrame, ctx: &AuthCtx) -> bool {
+    ctx.pairing_id != "local"
+        && matches!(
+            frame,
+            EventFrame::Pairing {
+                pairing_id,
+                state: PairingState::Revoked,
+                ..
+            } if pairing_id == &ctx.pairing_id
+        )
+}
+
 fn response_encoding_error() -> Status {
     Status::internal("could not encode the response; retry the request")
 }
@@ -377,7 +408,8 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::AttachRequest>,
     ) -> Result<Response<Self::AttachStream>, Status> {
-        self.authed(&req, Verb::Attach)?;
+        let ctx = self.authed(&req, Verb::Attach)?;
+        let store = self.store.clone();
         let r = req.into_inner();
         let kind = if r.observer {
             AttachKind::Observer
@@ -402,9 +434,28 @@ impl Control for GrpcControl {
         let mut frames = reply.frames;
         let stream = async_stream(move |tx| async move {
             let _ = tx.send(Ok(snapshot)).await; // best-effort: client may be gone
-            while let Some(f) = frames.recv().await {
-                if tx.send(Ok(frame_to_proto(&f))).await.is_err() {
-                    return;
+            let mut expiry_check = tokio::time::interval(std::time::Duration::from_secs(1));
+            expiry_check.tick().await;
+            loop {
+                tokio::select! {
+                    _ = expiry_check.tick() => {
+                        if !pairing_is_live(store.clone(), &ctx).await {
+                            let _ = tx
+                                .send(Err(Status::permission_denied(
+                                    "pairing revoked or expired",
+                                )))
+                                .await;
+                            return;
+                        }
+                    }
+                    frame = frames.recv() => match frame {
+                        Some(frame) => {
+                            if tx.send(Ok(frame_to_proto(&frame))).await.is_err() {
+                                return;
+                            }
+                        }
+                        None => return,
+                    }
                 }
             }
         });
@@ -847,6 +898,7 @@ impl Control for GrpcControl {
         req: Request<proto::EventsRequest>,
     ) -> Result<Response<Self::EventsStream>, Status> {
         let ctx = self.authed(&req, Verb::Events)?;
+        let store = self.store.clone();
         let filter = observer_filter(req.into_inner()).map_err(|status| *status)?;
         let hello = frame_to_proto(&EventFrame::Hello(thegn_core::control_wire::Hello {
             proto: thegn_core::control_wire::PROTO_VERSION,
@@ -866,26 +918,48 @@ impl Control for GrpcControl {
         let mut rx = self.api.subscribe();
         let stream = async_stream(move |tx| async move {
             let _ = tx.send(Ok(hello)).await; // best-effort: client may be gone
+            let mut expiry_check = tokio::time::interval(std::time::Duration::from_secs(1));
+            expiry_check.tick().await;
             loop {
-                match rx.recv().await {
-                    Ok(frame) => {
-                        if filter.matches(&frame)
-                            && tx.send(Ok(frame_to_proto(&frame))).await.is_err()
-                        {
+                tokio::select! {
+                    _ = expiry_check.tick() => {
+                        if !pairing_is_live(store.clone(), &ctx).await {
+                            let _ = tx
+                                .send(Err(Status::permission_denied(
+                                    "pairing revoked or expired",
+                                )))
+                                .await;
                             return;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
-                        if filter.signal_lag
-                            && tx
-                                .send(Ok(frame_to_proto(&EventFrame::Lagged { missed })))
-                                .await
-                                .is_err()
-                        {
-                            return;
+                    received = rx.recv() => match received {
+                        Ok(frame) => {
+                            if is_pairing_revocation(&frame, &ctx) {
+                                let _ = tx
+                                    .send(Err(Status::permission_denied(
+                                        "pairing revoked or expired",
+                                    )))
+                                    .await;
+                                return;
+                            }
+                            if filter.matches(&frame)
+                                && tx.send(Ok(frame_to_proto(&frame))).await.is_err()
+                            {
+                                return;
+                            }
                         }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                            if filter.signal_lag
+                                && tx
+                                    .send(Ok(frame_to_proto(&EventFrame::Lagged { missed })))
+                                    .await
+                                    .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 }
             }
         });

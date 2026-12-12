@@ -41,7 +41,7 @@ pub enum PairAction {
         #[arg(long)]
         json: bool,
     },
-    /// Revoke a pairing by id — its live streams close within a few seconds.
+    /// Revoke a pairing by id — its live streams close within five seconds.
     Revoke { id: String },
     /// Approve a parked token (the `[serve] require_approval` flow).
     Approve { id: String },
@@ -245,9 +245,9 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
                 .enable_all()
                 .build()?;
             if let Some(client) = runtime
-                .block_on(crate::daemon::client::connect_daemon(&cfg.daemon))
+                .block_on(crate::daemon::client::connect_daemon_for_pairing_revoke(&cfg.daemon))?
             {
-                let path = format!("/v1/pairings/{id}");
+                let path = format!("/_local/pairings/{id}");
                 runtime.block_on(client.call_raw("DELETE", &path, None))?;
             } else {
                 db.revoke_pairing(&id, now_ms())?;

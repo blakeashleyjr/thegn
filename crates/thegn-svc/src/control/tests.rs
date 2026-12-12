@@ -34,6 +34,7 @@ struct FakeApi {
     issue_patches: Mutex<Vec<thegn_core::issue::IssuePatch>>,
     fail_issues_list_with_resource_exhausted: std::sync::atomic::AtomicBool,
     keep_attach_open: std::sync::atomic::AtomicBool,
+    suppress_pairing_frames: std::sync::atomic::AtomicBool,
     attach_sender: Mutex<Option<tokio::sync::mpsc::Sender<super::EventFrame>>>,
     events: std::sync::OnceLock<tokio::sync::broadcast::Sender<Arc<EventFrame>>>,
 }
@@ -640,12 +641,23 @@ impl ControlApi for FakeApi {
     }
     fn publish_pairing(
         &self,
-        _pairing_id: &str,
-        _label: &str,
-        _scope: &str,
+        pairing_id: &str,
+        label: &str,
+        scope: &str,
         state: thegn_core::control_wire::PairingState,
     ) {
         self.record(&format!("publish_pairing:{state:?}"));
+        if !self
+            .suppress_pairing_frames
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.publish(EventFrame::Pairing {
+                pairing_id: pairing_id.into(),
+                label: label.into(),
+                scope: scope.into(),
+                state,
+            });
+        }
     }
     fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Arc<EventFrame>> {
         self.events
@@ -806,26 +818,7 @@ async fn revoking_pairing_closes_event_and_attach_streams_and_refuses_input() {
         1_000,
     );
     r.db.lock().unwrap().put_pairing(&code.row).unwrap();
-    let pair_request = Request::builder()
-        .method("POST")
-        .uri("/v1/pair")
-        .header("content-type", "application/json")
-        .body(Body::from(format!(
-            r#"{{"code":"{}","label":"test client"}}"#,
-            code.token
-        )))
-        .unwrap();
-    let pair_response = router(r.state.clone())
-        .oneshot(pair_request)
-        .await
-        .unwrap();
-    assert_eq!(pair_response.status(), StatusCode::OK);
-    let pair_body = axum::body::to_bytes(pair_response.into_body(), 64 * 1024)
-        .await
-        .unwrap();
-    let paired: serde_json::Value = serde_json::from_slice(&pair_body).unwrap();
-    let bearer = paired["token"].as_str().unwrap().to_owned();
-    let pairing_id = paired["pairing_id"].as_str().unwrap().to_owned();
+    let (bearer, pairing_id) = redeem_test_code(&r, &code.token).await;
     let (events_url, server) = event_server(&r).await;
     let attach_url = events_url.replace(
         "/v1/events",
@@ -853,13 +846,9 @@ async fn revoking_pairing_closes_event_and_attach_streams_and_refuses_input() {
         StatusCode::OK
     );
 
-    // Even if the client races the server's close frame, the live-row check
-    // refuses input before it reaches ControlApi.
-    if let Err(error) = attach.send(Message::Binary(vec![1, 2, 3].into())).await {
-        tracing::debug!(%error, "attach socket closed before the post-revoke input race");
-    }
+    let close_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
     for stream in [&mut events, &mut attach] {
-        let close = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let close = tokio::time::timeout_at(close_deadline, async {
             loop {
                 match stream.next().await {
                     Some(Ok(Message::Close(Some(frame)))) => break frame,
@@ -872,10 +861,216 @@ async fn revoking_pairing_closes_event_and_attach_streams_and_refuses_input() {
         .expect("revoked stream close deadline");
         assert_eq!(close.code, CloseCode::Policy);
     }
-    assert!(
-        !r.api.calls().iter().any(|call| call == "send_input"),
-        "attach input after revocation must not reach the control API"
+    assert!(r.api.calls().iter().all(|call| call != "send_input"));
+    server.abort();
+}
+
+async fn redeem_test_code(r: &Rig, code: &str) -> (String, String) {
+    let pair_request = Request::builder()
+        .method("POST")
+        .uri("/v1/pair")
+        .header("content-type", "application/json")
+        .body(Body::from(format!(
+            r#"{{"code":"{code}","label":"test client"}}"#
+        )))
+        .unwrap();
+    let response = router(r.state.clone())
+        .oneshot(pair_request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let paired: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    (
+        paired["token"].as_str().unwrap().to_owned(),
+        paired["pairing_id"].as_str().unwrap().to_owned(),
+    )
+}
+
+#[tokio::test]
+async fn local_pair_revoke_management_publishes_revoked_frame_when_local_admin_is_off() {
+    use thegn_core::store::ControlStore as _;
+
+    let r = rig(false);
+    let code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("admin"),
+        "management revoke test",
+        None,
+        None,
+        1_000,
     );
+    r.db.lock().unwrap().put_pairing(&code.row).unwrap();
+    let (_bearer, pairing_id) = redeem_test_code(&r, &code.token).await;
+    let mut events = r.api.subscribe();
+    let request = Request::builder()
+        .method("DELETE")
+        .uri(format!("/_local/pairings/{pairing_id}"))
+        .extension(axum::extract::ConnectInfo(
+            crate::ipc::IpcConnectInfo::trusted_internal(),
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+        .await
+        .expect("revoked lifecycle frame deadline")
+        .expect("revoked lifecycle frame");
+    assert!(matches!(
+        frame.as_ref(),
+        EventFrame::Pairing {
+            pairing_id: id,
+            state: thegn_core::control_wire::PairingState::Revoked,
+            ..
+        }
+            if id == &pairing_id
+    ));
+}
+
+#[tokio::test]
+async fn attach_refuses_input_after_revoke_before_the_periodic_check() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
+    use thegn_core::store::ControlStore as _;
+
+    let r = rig(false);
+    r.api
+        .keep_attach_open
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    r.api
+        .suppress_pairing_frames
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("admin"),
+        "input revoke test",
+        None,
+        None,
+        1_000,
+    );
+    r.db.lock().unwrap().put_pairing(&code.row).unwrap();
+    let (bearer, pairing_id) = redeem_test_code(&r, &code.token).await;
+    let (events_url, server) = event_server(&r).await;
+    let attach_url = events_url.replace(
+        "/v1/events",
+        "/v1/sessions/s1/attach?client_id=pair-revocation-input-test",
+    );
+    let mut attach = connect_event_stream(&attach_url, &bearer).await;
+    for _ in 0..2 {
+        tokio::time::timeout(std::time::Duration::from_secs(2), attach.next())
+            .await
+            .expect("attach bootstrap deadline")
+            .expect("attach bootstrap frame")
+            .unwrap();
+    }
+    attach
+        .send(Message::Binary(vec![4].into()))
+        .await
+        .expect("live attach input send");
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while !r.api.calls().iter().any(|call| call == "send_input") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("live input reaches API before revoke");
+    let before_revoke = r.api.calls().iter().filter(|call| *call == "send_input").count();
+    assert_eq!(before_revoke, 1);
+
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    tokio::task::yield_now().await;
+
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/pairings/{pairing_id}"),
+            Some(&bearer),
+        )
+        .await,
+        StatusCode::OK
+    );
+    attach
+        .send(Message::Binary(vec![5].into()))
+        .await
+        .expect("socket stays open until the input guard runs");
+    let close = tokio::time::timeout(std::time::Duration::from_millis(900), async {
+        loop {
+            match attach.next().await {
+                Some(Ok(Message::Close(Some(frame)))) => break frame,
+                Some(_) => {}
+                None => panic!("revoked attach ended without a policy close frame"),
+            }
+        }
+    })
+    .await
+    .expect("event frame closes before one-second fallback tick");
+    assert_eq!(close.code, CloseCode::Policy);
+    assert_eq!(
+        r.api.calls().iter().filter(|call| *call == "send_input").count(),
+        before_revoke,
+        "post-revocation input must not reach the API"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn backpressured_event_websocket_is_dropped_after_revocation() {
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    use thegn_core::store::ControlStore as _;
+
+    let r = rig(false);
+    let minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("admin"),
+        "backpressure revoke test",
+        None,
+        None,
+        1_000,
+    );
+    let pairing_id = minted.row.pairing_id.clone();
+    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+    let (events_url, server) = event_server(&r).await;
+    let mut events = connect_event_stream(&events_url, &minted.token).await;
+    receive_hello(&mut events).await;
+
+    // Do not read while sending enough output to fill a loopback WebSocket
+    // send buffer. The lifecycle frame and expiry check must not depend on
+    // that stalled write completing.
+    for seq in 0..24 {
+        r.api.publish(EventFrame::PaneDelta {
+            session: "s1".into(),
+            seq,
+            bytes: vec![b'x'; 512 * 1024],
+        });
+    }
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/pairings/{pairing_id}"),
+            Some(&minted.token),
+        )
+        .await,
+        StatusCode::OK
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    let terminated = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        loop {
+            match events.next().await {
+                Some(Ok(Message::Close(_))) | None => break,
+                Some(Ok(_)) => {}
+                Some(Err(_)) => break,
+            }
+        }
+    })
+    .await;
+    assert!(terminated.is_ok(), "backpressured stream must be torn down promptly");
     server.abort();
 }
 
@@ -2231,6 +2426,77 @@ async fn grpc_generic_merge_add_token_without_a_worktree_binding_fails_closed() 
     assert!(r.api.calls().is_empty(), "rejection must not reach the API");
 }
 
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_attach_and_events_end_with_permission_denied_after_revocation() {
+    use futures_util::StreamExt as _;
+    use super::grpc::{GrpcControl, proto};
+    use proto::control_server::Control;
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false);
+    r.api
+        .keep_attach_open
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("admin"),
+        "grpc stream revocation",
+        None,
+        None,
+        1_000,
+    );
+    let pairing_id = minted.row.pairing_id.clone();
+    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+    let grpc = GrpcControl {
+        api: r.api.clone(),
+        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        local_admin: false,
+        daemon_euid: None,
+        server_label: "test thegn".into(),
+    };
+    let mut events_request = tonic::Request::new(proto::EventsRequest {
+        kinds: Vec::new(),
+        session: String::new(),
+        signal_lag: false,
+    });
+    events_request.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {}", minted.token).parse().unwrap(),
+    );
+    let mut events = grpc.events(events_request).await.unwrap().into_inner();
+    let mut attach_request = tonic::Request::new(proto::AttachRequest {
+        client_id: "grpc-revoke-test".into(),
+        session: "s1".into(),
+        observer: false,
+        rows: 24,
+        cols: 80,
+    });
+    attach_request.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {}", minted.token).parse().unwrap(),
+    );
+    let mut attach = grpc.attach(attach_request).await.unwrap().into_inner();
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        events.next().await.expect("gRPC events hello").unwrap();
+        attach.next().await.expect("gRPC attach snapshot").unwrap();
+    })
+    .await
+    .expect("gRPC stream bootstrap deadline");
+
+    r.db.lock()
+        .unwrap()
+        .revoke_pairing(&pairing_id, super::http::now_ms())
+        .unwrap();
+    for stream in [&mut events, &mut attach] {
+        let item = tokio::time::timeout(std::time::Duration::from_secs(3), stream.next())
+            .await
+            .expect("revoked gRPC stream deadline")
+            .expect("gRPC stream should return a terminal status");
+        assert_eq!(item.unwrap_err().code(), tonic::Code::PermissionDenied);
+    }
+}
+
 #[tokio::test]
 async fn sse_observer_starts_with_the_same_mandatory_hello_as_other_transports() {
     let r = rig(false);
@@ -2258,6 +2524,45 @@ async fn sse_observer_starts_with_the_same_mandatory_hello_as_other_transports()
         "{text:?}"
     );
     assert!(text.contains(r#""kind":"hello""#), "{text:?}");
+}
+
+#[tokio::test]
+async fn sse_observer_terminates_when_pairing_expires() {
+    let r = rig(false);
+    let now = super::http::now_ms();
+    let minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        "sse expiry test",
+        None,
+        Some(now + 250),
+        now,
+    );
+    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/events/sse")
+        .header("authorization", format!("Bearer {}", minted.token))
+        .body(Body::empty())
+        .unwrap();
+    let mut response = router(r.state.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response
+        .body_mut()
+        .frame()
+        .await
+        .expect("SSE hello frame")
+        .expect("valid SSE hello");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if response.body_mut().frame().await.is_none() {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "expired SSE stream should terminate promptly");
 }
 
 #[tokio::test]

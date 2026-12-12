@@ -249,11 +249,24 @@ remain discoverable through the catalog or generated schemas.
 - **WHEN** a client attempts to pair with a revoked or expired pairing token
 - **THEN** the attach is refused and no session access is granted
 
+An authenticated stream remains authorized only while its pairing is approved,
+unrevoked, and unexpired. The server SHALL recheck expiry while streams are
+idle and refuse attach input immediately after revocation. WebSocket streams
+close with the policy close code; SSE terminates its response body; gRPC Attach
+and Events terminate with `PERMISSION_DENIED`.
+
 #### Scenario: Revocation closes established streams
 
 - **WHEN** an operator revokes a pairing with an event or attach stream open
 - **THEN** the WebSocket event and attach streams close with a policy code
-  within five seconds, SSE streams terminate, and attach input is refused
+  within five seconds, SSE streams terminate, gRPC Attach and Events terminate
+  with `PERMISSION_DENIED`, and attach input is refused
+
+#### Scenario: Pairing expires during a stream
+
+- **WHEN** a pairing expires while a stream is open
+- **THEN** the stream terminates using its transport's authorization behavior
+  within five seconds
 
 ### Requirement: Persistent relay keeps remote sessions alive across disconnect
 
