@@ -149,9 +149,10 @@ impl std::fmt::Display for ReplayStage {
 /// The script never creates `dir`: the caller first runs
 /// [`stage_dir_script`] (private, exclusive `mkdir`) and fails closed when that
 /// fails, so no artifact ever touches a predictable or pre-planted path.
-/// Every capture stage is independently guarded and non-fatal; the trailer
-/// only reports artifacts that exist and are non-empty, so a partial capture
-/// is visible (not silently trusted) on the host side.
+/// The tracked patch is required and aborts capture on failure; bundle and
+/// untracked-file capture remain best-effort. The trailer only reports
+/// artifacts that exist and are non-empty, so any partial capture is visible
+/// (not silently trusted) on the host side.
 pub fn capture_script_staged(workdir: &str, dir: &str) -> String {
     let wd = sh_quote(workdir);
     let bundle = sh_quote(&staged_artifact_path(dir, "bundle"));
@@ -163,7 +164,7 @@ pub fn capture_script_staged(workdir: &str, dir: &str) -> String {
         "cd {wd} || exit 1; \
          git bundle create {bundle} HEAD --not --remotes >/dev/null 2>&1 || true; \
          tg_base=$(git rev-parse -q --verify HEAD 2>/dev/null) || tg_base=$(git hash-object -t tree /dev/null 2>/dev/null); \
-         git diff \"$tg_base\" --binary > {patch} 2>/dev/null || true; \
+         git diff --binary \"$tg_base\" -- > {patch} 2>/dev/null || exit 1; \
          git ls-files --others --exclude-standard -z > {list} 2>/dev/null || true; \
          if [ -s {list} ]; then tar -C {wd} --null -T {list} -czf {tar} 2>/dev/null || true; fi; \
          rm -f -- {list} 2>/dev/null; \
@@ -727,7 +728,10 @@ mod tests {
         let s = capture_script_staged("/work/tree", "/tmp/tg-parity-op");
         assert!(s.starts_with("cd /work/tree || exit 1;"));
         assert!(s.contains("git bundle create /tmp/tg-parity-op/bundle HEAD --not --remotes"));
-        assert!(s.contains("git diff \"$tg_base\" --binary > /tmp/tg-parity-op/patch"));
+        assert!(s.contains("git diff --binary \"$tg_base\" -- > /tmp/tg-parity-op/patch"));
+        assert!(s.contains(
+            "git diff --binary \"$tg_base\" -- > /tmp/tg-parity-op/patch 2>/dev/null || exit 1"
+        ));
         assert!(s.contains("git ls-files --others --exclude-standard -z > /tmp/tg-parity-op/list"));
         assert!(s.contains(
             "tar -C /work/tree --null -T /tmp/tg-parity-op/list -czf /tmp/tg-parity-op/tar"
@@ -842,6 +846,66 @@ mod tests {
         }
         // The transient untracked list is removed after the tar stage.
         assert!(!std::path::Path::new(&staged_artifact_path(dir, "list")).exists());
+    }
+
+    #[test]
+    fn staged_capture_handles_a_file_named_after_head_oid() {
+        use std::process::Command;
+
+        let probe = Command::new("sh")
+            .arg("-c")
+            .arg("command -v git >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1 && command -v tar >/dev/null 2>&1")
+            .status();
+        if !probe.is_ok_and(|status| status.success()) {
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            crate::util::git_cmd(repo.path())
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap()
+        };
+        assert!(run_git(&["init", "-q"]).status.success());
+        assert!(run_git(&["config", "user.name", "Capture Test"]).status.success());
+        assert!(run_git(&["config", "user.email", "capture@example.invalid"]).status.success());
+        std::fs::write(repo.path().join("tracked.txt"), "before\n").unwrap();
+        assert!(run_git(&["add", "tracked.txt"]).status.success());
+        assert!(run_git(&["commit", "-q", "-m", "initial"]).status.success());
+        let oid = String::from_utf8(run_git(&["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        std::fs::write(repo.path().join(oid.as_str()), "oid-named file\n").unwrap();
+        std::fs::write(repo.path().join("tracked.txt"), "after\n").unwrap();
+
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("stage");
+        let dir = dir.to_str().unwrap();
+        let sh = |script: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(script);
+            for var in crate::util::GIT_ENV_VARS {
+                cmd.env_remove(var);
+            }
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap()
+        };
+        assert!(sh(&stage_dir_script(dir)).status.success());
+        let out = sh(&capture_script_staged(repo.path().to_str().unwrap(), dir));
+        assert!(out.status.success(), "{out:?}");
+        let report = parse_capture_output(&String::from_utf8_lossy(&out.stdout)).unwrap();
+        let patch = report.artifact("patch").expect("patch artifact");
+        let data = std::fs::read(staged_artifact_path(dir, "patch")).unwrap();
+        assert_eq!(patch.bytes, data.len() as u64);
+        assert!(
+            String::from_utf8_lossy(&data).contains("+after"),
+            "{}",
+            String::from_utf8_lossy(&data)
+        );
     }
 
     #[test]

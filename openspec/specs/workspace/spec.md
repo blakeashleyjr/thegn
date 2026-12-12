@@ -175,7 +175,9 @@ invoke the shared strict, configuration-controlled, trust-gated recursive
 submodule initializer. It MUST NOT bypass that trust/failure contract by
 implicitly recursing repo-controlled submodule URLs during the clone itself.
 Remote/provider creation SHALL provide the same accepted/pending/degraded
-outcome semantics.
+outcome semantics. Initialization SHALL reject unsupported per-submodule
+options because the approval covers paths and URLs, while LOC boundary reads
+may ignore options that do not alter those paths.
 
 #### Scenario: Clone succeeds while init degrades
 

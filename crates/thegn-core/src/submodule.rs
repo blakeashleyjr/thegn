@@ -70,6 +70,20 @@ pub fn validate_submodule_path(path: &str) -> Result<(), String> {
 
 /// Parse a strict `.gitmodules` fixture.
 pub fn parse_gitmodules(input: &str) -> Result<Vec<SubmoduleSpec>, SubmoduleParseError> {
+    parse_gitmodules_with_options(input, false)
+}
+
+/// Read validated submodule paths for LOC exclusion, tolerating per-submodule
+/// options that affect Git initialization but do not change the path boundary.
+pub fn parse_gitmodules_loc_boundaries(input: &str) -> Result<Vec<String>, SubmoduleParseError> {
+    parse_gitmodules_with_options(input, true)
+        .map(|specs| specs.into_iter().map(|spec| spec.path).collect())
+}
+
+fn parse_gitmodules_with_options(
+    input: &str,
+    allow_options: bool,
+) -> Result<Vec<SubmoduleSpec>, SubmoduleParseError> {
     let mut records: Vec<(usize, String, Option<String>, Option<String>)> = Vec::new();
     let mut current: Option<usize> = None;
 
@@ -114,13 +128,10 @@ pub fn parse_gitmodules(input: &str) -> Result<Vec<SubmoduleSpec>, SubmodulePars
             "path" if record.2.is_none() => record.2 = Some(value.to_string()),
             "url" if record.3.is_none() => record.3 = Some(value.to_string()),
             "path" | "url" => return Err(parse_error(line_no, format!("duplicate {key}"))),
-            // Standard per-submodule options git itself writes (`git submodule
-            // add -b`, `git config -f .gitmodules`). They carry no path or URL,
-            // so they are accepted and ignored. A `!command` update is refused.
-            "update" if value.starts_with('!') => {
-                return Err(parse_error(line_no, "custom update command refused"));
-            }
-            "branch" | "update" | "ignore" | "shallow" | "fetchrecursesubmodules" => {}
+            // The LOC reader only needs the path boundary; initialization uses
+            // the strict parser because Git also acts on these options.
+            "branch" | "update" | "ignore" | "shallow" | "fetchrecursesubmodules"
+                if allow_options => {}
             _ => {
                 return Err(parse_error(
                     line_no,
@@ -565,21 +576,31 @@ mod tests {
     }
 
     #[test]
-    fn accepts_standard_submodule_options_git_writes() {
-        // `git submodule add -b main` writes `branch`; keys are case-insensitive.
-        let specs = parse_gitmodules(
-            "[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = ../lib.git\n\tbranch = main\n\
+    fn loc_boundaries_tolerate_options_but_initialization_stays_strict() {
+        // `git submodule add -b main` writes `branch`; the LOC reader only
+        // needs the path and can ignore options that affect initialization.
+        let input = "[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = ../lib.git\n\tbranch = main\n\
              \tignore = dirty\n\tshallow = true\n\tupdate = rebase\n\tfetchRecurseSubmodules = false\n\
-             [submodule \"tool\"]\n\tPath = tools/x\n\tURL = ../x.git\n",
-        )
-        .unwrap();
+             [submodule \"tool\"]\n\tPath = tools/x\n\tURL = ../x.git\n";
+        let paths = parse_gitmodules_loc_boundaries(input).unwrap();
         assert_eq!(
-            specs.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(),
+            paths.iter().map(String::as_str).collect::<Vec<_>>(),
             ["vendor/lib", "tools/x"]
         );
-        let err = parse_gitmodules("[submodule \"x\"]\npath = x\nurl = x\nupdate = !rm -rf x\n")
-            .unwrap_err();
-        assert!(err.message.contains("update"), "{err}");
+        // This same metadata is passed to the production initialization policy
+        // by git_worktree::initialize and recursive_submodules_allowed.
+        for update in ["none", "!\"custom command\""] {
+            let metadata = format!(
+                "[submodule \"x\"]\npath = vendor/x\nurl = ../x.git\nupdate = {update}\n"
+            );
+            let err = parse_gitmodules(&metadata).unwrap_err();
+            assert!(err.message.contains("update"), "{err}");
+            let paths = parse_gitmodules_loc_boundaries(&metadata).unwrap();
+            assert_eq!(
+                paths.iter().map(String::as_str).collect::<Vec<_>>(),
+                ["vendor/x"]
+            );
+        }
     }
 
     #[test]
