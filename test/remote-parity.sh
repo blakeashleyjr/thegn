@@ -154,7 +154,14 @@ for arg in args:
 }
 
 self_test_run() {
-  local test_tmp daemon_pid="" local_session="" remote_session="" status TMP
+  local test_tmp daemon_pid="" local_session="" remote_session="" status TMP probe_rc resolved_bin
+  # Name a missing binary at once (THE-3115). The default THEGN_BIN=thegn needs
+  # an installed thegn; without one the startup probe below used to retry
+  # FileNotFoundError until it timed out as "daemon did not answer".
+  if ! resolved_bin="$(command -v -- "$THEGN_BIN")" || [ ! -f "$resolved_bin" ] || [ ! -x "$resolved_bin" ]; then
+    echo "self-test: thegn binary not found or not executable: $THEGN_BIN (set THEGN_BIN, or run: just test-remote-parity-selftest)" >&2
+    exit 1
+  fi
   test_tmp="$(mktemp -d)"
   TMP="$test_tmp"
   export XDG_STATE_HOME="$test_tmp/state" THEGN_DIR="$test_tmp/thegn"
@@ -255,7 +262,8 @@ FAKE_THEGN
   daemon_pid=$!
   startup_timeout_seconds="${RP_SELF_TEST_STARTUP_TIMEOUT_SECONDS:-60}"
   startup_retry_interval_seconds="${RP_SELF_TEST_RETRY_INTERVAL_SECONDS:-0.5}"
-  if ! python3 -I - "$THEGN_BIN" "$startup_timeout_seconds" "$startup_retry_interval_seconds" <<'PY'
+  probe_rc=0
+  python3 -I - "$THEGN_BIN" "$startup_timeout_seconds" "$startup_retry_interval_seconds" <<'PY' || probe_rc=$?
 import subprocess
 import sys
 import time
@@ -284,6 +292,10 @@ while True:
         )
     except subprocess.TimeoutExpired:
         raise SystemExit(1)
+    except OSError as error:
+        # A binary that cannot be executed will not start working on retry.
+        print(f"self-test: cannot run {thegn_bin}: {error}", file=sys.stderr)
+        raise SystemExit(3)
     if result.returncode == 0:
         raise SystemExit(0)
     remaining = deadline - time.monotonic()
@@ -291,8 +303,9 @@ while True:
         raise SystemExit(1)
     time.sleep(min(retry_interval_seconds, remaining))
 PY
-  then
-    echo "self-test: daemon did not answer session list within ${startup_timeout_seconds} s" >&2
+  if [ "$probe_rc" -ne 0 ]; then
+    [ "$probe_rc" -eq 3 ] ||
+      echo "self-test: daemon did not answer session list within ${startup_timeout_seconds} s" >&2
     self_test_cleanup 1
   fi
   if [ "${RP_SELF_TEST_STARTUP_ONLY:-0}" -eq 1 ]; then

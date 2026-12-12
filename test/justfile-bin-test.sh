@@ -37,6 +37,10 @@ grep -Fq "./test/pty-smoke.sh \"$TMP/ctd/debug/thegn\"" <<<"$plan" || fail "pty-
 if grep -Eq '(^|[ "])(\./)?target/debug/thegn' <<<"$plan"; then
   fail "smoke still names ./target/debug/thegn: $plan"
 fi
+plan="$(cd "$ROOT" && CARGO_TARGET_DIR="$TMP/ctd" just --dry-run test-remote-parity-selftest 2>&1)"
+grep -Fq "cargo build --workspace" <<<"$plan" || fail "remote-parity self-test does not build first: $plan"
+grep -Fq "THEGN_BIN=\"$TMP/ctd/debug/thegn\" test/remote-parity.sh --self-test" <<<"$plan" ||
+  fail "remote-parity self-test does not name the built binary: $plan"
 
 # 3. The freshness probe smoke runs before any check: a binary built from
 # another commit is refused, the HEAD build passes, a sha-less build is let
