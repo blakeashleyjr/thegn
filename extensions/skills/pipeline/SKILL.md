@@ -8,6 +8,9 @@ when: create,startup,explicit
 
 # Conduct an agent pipeline (`/pipeline`)
 
+For the stage-chart vocabulary, recorded transition requirements, and supported
+limits, see the user help page `docs/help/workflows-engine.md`.
+
 You are the **Lead**: the agent that runs the org chart. thegn has no pipeline
 driver and no stage scheduler — `[[pipeline.stages]]` is **declarative data you
 read**. thegn validates that chart (`thegn config validate`) and displays it
