@@ -47,6 +47,9 @@ use super::service::DaemonService;
 use super::stage_land::{LaneCtx, TerminalOutcome};
 use crate::cmd::supervise::Lane;
 
+pub(crate) type DbOpener = Arc<dyn Fn() -> anyhow::Result<Db> + Send + Sync>;
+pub(crate) type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
 /// The most plan/act passes one kick may run. Each pass that changed
 /// something re-plans; a lane that keeps changing past this is left for the
 /// next event rather than spun on.
@@ -69,6 +72,8 @@ struct Handles {
     cfg: Arc<Config>,
     rt: tokio::runtime::Handle,
     permits: Arc<tokio::sync::Semaphore>,
+    open_db: DbOpener,
+    clock: Clock,
 }
 
 static HANDLES: OnceLock<Handles> = OnceLock::new();
@@ -112,6 +117,8 @@ pub(crate) fn install(svc: Arc<DaemonService>, cfg: Arc<Config>) {
             cfg,
             rt: rt.clone(),
             permits,
+            open_db: Arc::new(Db::open),
+            clock: Arc::new(thegn_core::util::now_ms),
         })
         .is_err()
     {
@@ -157,9 +164,10 @@ fn active() -> Option<&'static Handles> {
 /// Re-plan the lane owning dispatch row `row_id`.
 pub(crate) fn kick_row(row_id: i64) {
     let Some(h) = active() else { return };
+    let open_db = Arc::clone(&h.open_db);
     note_spawn();
     h.rt.spawn(async move {
-        let found = tokio::task::spawn_blocking(move || -> anyhow::Result<_> { Db::open()?.get_dispatch(row_id) }).await;
+        let found = tokio::task::spawn_blocking(move || -> anyhow::Result<_> { open_db()?.get_dispatch(row_id) }).await;
         match found {
             Ok(Ok(Some(row))) if row.stage.is_some() => kick_issue(&row.issue_id),
             Ok(Ok(_)) => {}
@@ -178,11 +186,12 @@ pub(crate) fn kick_row(row_id: i64) {
 pub(crate) fn kick_session(session: &str) {
     let Some(h) = active() else { return };
     let session = session.to_owned();
+    let open_db = Arc::clone(&h.open_db);
     note_spawn();
     h.rt.spawn(async move {
         let lookup = session.clone();
         let found =
-            tokio::task::spawn_blocking(move || -> anyhow::Result<_> { Db::open()?.dispatch_by_session(&lookup) }).await;
+            tokio::task::spawn_blocking(move || -> anyhow::Result<_> { open_db()?.dispatch_by_session(&lookup) }).await;
         match found {
             Ok(Ok(Some(row))) if row.stage.is_some() => kick_issue(&row.issue_id),
             Ok(Ok(_)) => {}
@@ -256,8 +265,9 @@ async fn run_claimed(h: &'static Handles, key: String, issue: String) {
 /// done or parked, oldest first, driven one at a time. Then it exits.
 async fn reconcile() {
     let Some(h) = active() else { return };
-    let issues = tokio::task::spawn_blocking(|| -> anyhow::Result<Vec<String>> {
-        let db = Db::open()?;
+    let open_db = Arc::clone(&h.open_db);
+    let issues = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<String>> {
+        let db = open_db()?;
         let (rows, truncated) = db.list_roster_dispatches_with_status(
             &[
                 AgentDispatchStatus::Running,
@@ -318,9 +328,9 @@ enum Step {
 }
 
 /// Whether `path` is a local worktree in thegn's registry.
-fn registered_local_worktree(path: &str) -> bool {
+fn registered_local_worktree(open_db: &DbOpener, path: &str) -> bool {
     use thegn_core::store::WorkspaceStore as _;
-    let Ok(db) = Db::open() else { return false };
+    let Ok(db) = open_db() else { return false };
     let Ok(rows) = db.worktrees() else {
         return false;
     };
@@ -357,23 +367,11 @@ fn log_action(issue: &str, row: i64, action: &str, outcome: &str) {
 async fn drive(h: &'static Handles, issue: &str) {
     for _ in 0..MAX_ITERATIONS {
         let cfg = Arc::clone(&h.cfg);
+        let open_db = Arc::clone(&h.open_db);
+        let clock = Arc::clone(&h.clock);
         let want = issue.to_owned();
         let planned = tokio::task::spawn_blocking(
-            move || -> anyhow::Result<Option<Vec<(Lane, SuperviseAction)>>> {
-                let db = Db::open()?;
-                if thegn_core::automation_control::paused_fail_closed(&db) {
-                    return Ok(None);
-                }
-                let lanes = crate::cmd::supervise::gather_lane(&cfg, &db, &want)?;
-                let facts: Vec<_> = lanes.iter().map(|lane| lane.facts.clone()).collect();
-                let actions = thegn_core::pipeline_supervise::plan(
-                    &facts,
-                    &cfg.pipeline,
-                    &cfg.pipeline.supervisor,
-                    thegn_core::util::now_ms(),
-                );
-                Ok(Some(lanes.into_iter().zip(actions).collect()))
-            },
+            move || planning_input(&open_db, &clock, &cfg, &want),
         )
         .await;
         let planned = match planned {
@@ -407,6 +405,31 @@ async fn drive(h: &'static Handles, issue: &str) {
     log_action(issue, 0, "drive", "iteration_cap");
 }
 
+/// Gather and plan one issue using only the pass's instance-owned store and
+/// clock. Kept synchronous so the caller can run all DB and Git reads on a
+/// blocking thread, and fixtures can supply `Db::open_at` without installation.
+pub(crate) fn planning_input(
+    open_db: &DbOpener,
+    clock: &Clock,
+    cfg: &Config,
+    issue: &str,
+) -> anyhow::Result<Option<Vec<(Lane, SuperviseAction)>>> {
+    let db = open_db()?;
+    if thegn_core::automation_control::paused_fail_closed(&db) {
+        return Ok(None);
+    }
+    let now_ms = clock();
+    let lanes = crate::cmd::supervise::gather_lane(cfg, &db, issue, now_ms)?;
+    let facts: Vec<_> = lanes.iter().map(|lane| lane.facts.clone()).collect();
+    let actions = thegn_core::pipeline_supervise::plan(
+        &facts,
+        &cfg.pipeline,
+        &cfg.pipeline.supervisor,
+        now_ms,
+    );
+    Ok(Some(lanes.into_iter().zip(actions).collect()))
+}
+
 async fn act(h: &'static Handles, lane: &Lane, action: &SuperviseAction) -> Step {
     let row = action.row();
     let token = action.token();
@@ -422,7 +445,8 @@ async fn act(h: &'static Handles, lane: &Lane, action: &SuperviseAction) -> Step
     // Only act in a local worktree thegn registered: a roster row's path is
     // caller-supplied, so an arbitrary git dir must never run tasks.
     let wt = lane.row.worktree_path.clone();
-    let registered = tokio::task::spawn_blocking(move || registered_local_worktree(&wt))
+    let open_db = Arc::clone(&h.open_db);
+    let registered = tokio::task::spawn_blocking(move || registered_local_worktree(&open_db, &wt))
         .await
         .unwrap_or(false);
     if !registered {
@@ -678,8 +702,8 @@ fn sandboxed_end(
     }
 }
 
-fn paused_now() -> bool {
-    match Db::open() {
+fn paused_now(open_db: &DbOpener) -> bool {
+    match open_db() {
         Ok(db) => thegn_core::automation_control::paused_fail_closed(&db),
         // An unopenable DB cannot record anything either: treat as a stop.
         Err(_) => true,
@@ -699,7 +723,8 @@ async fn validate(
     };
     let worktree = PathBuf::from(&lane.row.worktree_path);
     for name in tasks {
-        if tokio::task::spawn_blocking(paused_now)
+        let open_db = Arc::clone(&h.open_db);
+        if tokio::task::spawn_blocking(move || paused_now(&open_db))
             .await
             .unwrap_or(true)
         {
@@ -781,8 +806,10 @@ async fn validate(
             return Step::Changed;
         }
         let (task_name, sha) = (name.clone(), commit_sha.to_owned());
+        let open_db = Arc::clone(&h.open_db);
+        let clock = Arc::clone(&h.clock);
         let recorded = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            let db = Db::open()?;
+            let db = open_db()?;
             db.record_validation(
                 &thegn_core::db_pipeline_supervise::ValidationOutcome {
                     dispatch_id: row,
@@ -792,7 +819,7 @@ async fn validate(
                     exit_code,
                     digest: &digest,
                 },
-                thegn_core::util::now_ms(),
+                clock(),
             )?;
             Ok(())
         })
@@ -889,15 +916,21 @@ async fn advance(h: &'static Handles, lane: &Lane, row: i64, next: &str) -> Step
 
     // 1. Pause + budget.
     let cfg = Arc::clone(&h.cfg);
+    let open_db = Arc::clone(&h.open_db);
+    let clock = Arc::clone(&h.clock);
     let (n_next, n_wt) = (next.to_owned(), worktree.clone());
     let admission = tokio::task::spawn_blocking(move || -> anyhow::Result<Admission> {
-        let db = Db::open()?;
+        let db = open_db()?;
         if thegn_core::automation_control::paused_fail_closed(&db) {
             return Ok(Admission::Paused);
         }
-        match crate::automation_budget::admit(
+        let budgets = thegn_core::automation_budget::Budgets::from_config(
+            &cfg.effective_automations(),
+        );
+        match crate::automation_budget::admit_at(
             &db,
-            &cfg,
+            &budgets,
+            clock(),
             thegn_core::automation_budget::SpawnKind::NextStage,
         ) {
             Ok(()) => Ok(Admission::Admitted),
@@ -958,8 +991,9 @@ async fn advance(h: &'static Handles, lane: &Lane, row: i64, next: &str) -> Step
     };
     if let Some(reason) = refusal {
         let (n_next, n_wt) = (next.to_owned(), worktree.clone());
+        let open_db = Arc::clone(&h.open_db);
         let filed = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
-            Db::open()?.put_notification_once(
+            open_db()?.put_notification_once(
                 "automation_failed",
                 &format!("floor:{row}:{n_next}"),
                 &reason,
@@ -993,8 +1027,9 @@ async fn advance(h: &'static Handles, lane: &Lane, row: i64, next: &str) -> Step
     let origin = match live_origin {
         Some(origin) => Some(origin),
         None => {
+            let open_db = Arc::clone(&h.open_db);
             let rule = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<String>> {
-                Ok(Db::open()?.dispatch_automation(row)?.1)
+                Ok(open_db()?.dispatch_automation(row)?.1)
             })
             .await;
             match rule {
@@ -1046,8 +1081,9 @@ async fn advance(h: &'static Handles, lane: &Lane, row: i64, next: &str) -> Step
     };
 
     // 4. Carry the lane's autonomy ceiling and rule onto the child.
+    let open_db = Arc::clone(&h.open_db);
     let copied = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let db = Db::open()?;
+        let db = open_db()?;
         let (autonomy, rule) = db.dispatch_automation(row)?;
         match child_automation(autonomy, rule) {
             ChildAutomation::Both { autonomy, rule } => {
@@ -1094,11 +1130,12 @@ pub(crate) fn chain_of(rows: &[(i64, Option<i64>)], leaf: i64) -> Vec<i64> {
 }
 
 /// Read the lane's parent links (bounded) and build its terminal context.
-async fn lane_ctx(lane: &Lane) -> Option<LaneCtx> {
+async fn lane_ctx(open_db: &DbOpener, lane: &Lane) -> Option<LaneCtx> {
     let leaf = lane.row.id;
     let first_parent = lane.row.parent_id;
+    let open_db = Arc::clone(open_db);
     let links = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let db = Db::open()?;
+        let db = open_db()?;
         let mut links = vec![(leaf, first_parent)];
         let mut next = first_parent;
         let mut seen = HashSet::from([leaf]);
@@ -1140,7 +1177,7 @@ async fn lane_ctx(lane: &Lane) -> Option<LaneCtx> {
 async fn terminal(h: &'static Handles, lane: &Lane, action: &SuperviseAction) -> Step {
     let issue = lane.facts.issue_id.as_str();
     let row = action.row();
-    let Some(ctx) = lane_ctx(lane).await else {
+    let Some(ctx) = lane_ctx(&h.open_db, lane).await else {
         return Step::Unchanged;
     };
     match super::stage_land::on_terminal(&h.svc, &h.cfg, &ctx, action).await {
