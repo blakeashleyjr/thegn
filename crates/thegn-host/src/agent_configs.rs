@@ -1793,7 +1793,10 @@ pub(crate) fn upload_dotfiles(
     let host_home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
     let base = sandbox_home.trim_end_matches('/');
     for name in files {
-        let src = Path::new(&host_home).join(name);
+        let Some(src) = crate::agent_home::dotfile_upload_source(Path::new(&host_home), name)
+        else {
+            continue;
+        };
         let dest = format!("{base}/{name}");
         if src.is_dir() {
             with_provision_timeout("dotfiles upload", PROVISION_WRITE_TIMEOUT, || {

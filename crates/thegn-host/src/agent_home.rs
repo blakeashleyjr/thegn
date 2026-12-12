@@ -137,6 +137,29 @@ fn dotfile_source_allowed(resolved: &Path, canonical_home: Option<&Path>) -> boo
         || resolved.starts_with("/nix/store")
 }
 
+/// The host path to upload for dotfile `name`, or `None` when it must not be
+/// read: an unsafe name, an absent entry, or a symlink that resolves outside
+/// the host home and the Nix store (so a planted `~/.gitconfig -> /etc/...`
+/// link cannot ship an arbitrary host file into a sandbox).
+pub(crate) fn dotfile_upload_source(home_dir: &Path, name: &str) -> Option<std::path::PathBuf> {
+    if !is_safe_dotfile_name(name) {
+        thegn_core::msg::warn(&format!(
+            "[sandbox.home] skipping unsafe dotfile path {name:?}"
+        ));
+        return None;
+    }
+    let src = home_dir.join(name);
+    let resolved = std::fs::canonicalize(&src).ok()?;
+    if !dotfile_source_allowed(&resolved, home_dir.canonicalize().ok().as_deref()) {
+        thegn_core::msg::warn(&format!(
+            "[sandbox.home] not uploading {name:?}: it resolves outside the home directory \
+             and the Nix store"
+        ));
+        return None;
+    }
+    Some(src)
+}
+
 /// Dotfile configuration names represent one item directly under HOME, never
 /// a path expression. Reject separators and control characters before any
 /// filesystem join so configuration cannot escape the selected home.
@@ -210,6 +233,27 @@ mod tests {
         } else {
             assert!(roots.is_empty());
         }
+    }
+
+    #[test]
+    fn dotfile_upload_refuses_symlink_escaping_home() {
+        if !crate::platform::test_symlink_supported() {
+            return;
+        }
+        let home_dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret");
+        std::fs::write(&secret, "hunter2").unwrap();
+        crate::platform::test_symlink(&secret, &home_dir.path().join(".gitconfig")).unwrap();
+        std::fs::write(home_dir.path().join(".vimrc"), "set nu\n").unwrap();
+
+        assert_eq!(dotfile_upload_source(home_dir.path(), ".gitconfig"), None);
+        assert_eq!(
+            dotfile_upload_source(home_dir.path(), ".vimrc"),
+            Some(home_dir.path().join(".vimrc"))
+        );
+        assert_eq!(dotfile_upload_source(home_dir.path(), "../x"), None);
+        assert_eq!(dotfile_upload_source(home_dir.path(), ".absent"), None);
     }
 
     #[test]
