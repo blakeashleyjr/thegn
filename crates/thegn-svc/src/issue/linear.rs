@@ -943,8 +943,7 @@ where
             Err(error) => return Err(budget_partial(error, all)),
         };
         let page_info = data.issues.page_info;
-        let mut linear_issues = data.issues.nodes;
-        for issue in &mut linear_issues {
+        for mut issue in data.issues.nodes {
             let first_relations = issue
                 .inverse_relations
                 .take()
@@ -953,17 +952,12 @@ where
                 Ok(relations) => issue.inverse_relations = Some(relations),
                 Err(error) => return Err(budget_partial(error, all)),
             }
+            let issue = linear_issue_to_domain(issue)?;
+            // First-seen wins: repeated rows neither appear twice nor consume the caller's limit.
+            if seen_ids.insert(issue.id.clone()) {
+                all.push(issue);
+            }
         }
-        let nodes = linear_issues
-            .into_iter()
-            .map(linear_issue_to_domain)
-            .collect::<Result<Vec<_>, _>>()?;
-        // First-seen wins: repeated rows neither appear twice nor consume the caller's limit.
-        all.extend(
-            nodes
-                .into_iter()
-                .filter(|issue| seen_ids.insert(issue.id.clone())),
-        );
         let Some(info) = page_info else {
             return Err(IssueError::PartialList {
                 issues: all,
@@ -2527,6 +2521,72 @@ mod tests {
         match result {
             Err(IssueError::PartialList { issues, reason }) => {
                 assert_eq!(reason, "Linear listing deadline reached");
+                let ids: Vec<_> = issues.iter().map(|issue| issue.id.as_str()).collect();
+                assert_eq!(ids, ["linear:ABC-1"]);
+            }
+            other => panic!("expected a partial listing, got {other:?}"),
+        }
+        assert_eq!(queries.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn listing_deadline_on_later_issue_blockers_keeps_valid_rows_from_same_page() {
+        let mut second = list_item(2);
+        second["inverseRelations"] = json!({
+            "nodes": [],
+            "pageInfo": {"hasNextPage": true, "endCursor": "r-1"}
+        });
+        let budget = Arc::new(TrackerHttpBudget::with_permits(1));
+        budget.expire_after_responses_for_test(1);
+        let (result, queries) = run_list(
+            0,
+            vec![json!({"data": {"issues": {
+                "nodes": [list_item(1), second],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            }}})],
+            budget,
+        )
+        .await;
+        match result {
+            Err(IssueError::PartialList { issues, reason }) => {
+                assert_eq!(reason, "Linear listing deadline reached");
+                let ids: Vec<_> = issues.iter().map(|issue| issue.id.as_str()).collect();
+                assert_eq!(ids, ["linear:ABC-1"]);
+            }
+            other => panic!("expected a partial listing, got {other:?}"),
+        }
+        assert_eq!(queries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn listing_byte_cap_on_later_issue_blockers_keeps_valid_rows_from_same_page() {
+        let mut second = list_item(2);
+        second["inverseRelations"] = json!({
+            "nodes": [],
+            "pageInfo": {"hasNextPage": true, "endCursor": "r-1"}
+        });
+        let first_page = json!({"data": {"issues": {
+            "nodes": [list_item(1), second],
+            "pageInfo": {"hasNextPage": false, "endCursor": null}
+        }}});
+        let byte_cap = first_page.to_string().len() + 1;
+        let budget = Arc::new(TrackerHttpBudget::with_permits(1));
+        budget.response_byte_cap_for_test(byte_cap);
+        let (result, queries) = run_list(
+            0,
+            vec![
+                first_page,
+                json!({"data": {"issue": {"inverseRelations": {
+                    "nodes": [{"type": "blocks", "issue": {"identifier": "ABC-3"}}],
+                    "pageInfo": {"hasNextPage": false, "endCursor": null}
+                }}}}),
+            ],
+            budget,
+        )
+        .await;
+        match result {
+            Err(IssueError::PartialList { issues, reason }) => {
+                assert_eq!(reason, "Linear listing response byte cap reached");
                 let ids: Vec<_> = issues.iter().map(|issue| issue.id.as_str()).collect();
                 assert_eq!(ids, ["linear:ABC-1"]);
             }
