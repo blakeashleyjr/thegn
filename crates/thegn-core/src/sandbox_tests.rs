@@ -3899,6 +3899,38 @@ fn wrap_script_skips_exec_for_or_and_pipe_fallbacks() {
     );
 }
 
+/// Regression: with devenv on, a compound inner (the OCI shell probe chain)
+/// was spliced after `devenv shell --`, so the outer shell parsed `&&`/`;`
+/// and devenv ran only the first simple command. Run the wrapped script with
+/// a stand-in devenv that execs its command and check the whole chain ran.
+#[cfg(unix)]
+#[test]
+fn wrap_script_devenv_runs_a_compound_inner_inside_devenv() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = private_tempdir();
+    let devenv = dir.path().join("devenv");
+    // `devenv shell -- <cmd…>`: drop `shell --`, mark the env, exec the command.
+    std::fs::write(&devenv, "#!/bin/sh\nshift 2\nIN_DEVENV=1 exec \"$@\"\n").unwrap();
+    std::fs::set_permissions(&devenv, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut s = spec(Backend::Bwrap);
+    s.image = None;
+    s.env_block.clear();
+    s.devenv = true;
+    s.devenv_path = Some(devenv.to_string_lossy().into_owned());
+    let script = wrap_script(
+        &s,
+        "command -v sh >/dev/null 2>&1 && echo \"first:$IN_DEVENV\"; echo 'second'\"$IN_DEVENV\"",
+    );
+    let out = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&script)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout, "first:1\nsecond1\n", "script:\n{script}");
+}
+
 #[test]
 fn wrap_script_does_not_double_exec_a_pre_execd_simple_inner() {
     let mut s = spec(Backend::Bwrap);
@@ -6313,6 +6345,52 @@ fn vpn_staging_sweep_removes_old_unlisted_and_gc_removed_sidecars() {
     assert!(!nested_residue.join("secret").exists());
     assert!(nested_residue.is_dir());
     assert!(nested_residue.join("nested").is_dir());
+}
+
+/// Regression: orphan GC reported every planned container as removed and fed
+/// it to the VPN staging sweep even when `rm -f` failed or timed out, so a
+/// still-existing sidecar lost its staged tunnel config and `thegn sandbox gc`
+/// claimed a removal that never happened.
+#[cfg(unix)]
+#[test]
+fn gc_failed_rm_is_not_reported_removed_and_keeps_vpn_staging() {
+    use std::time::{Duration, SystemTime};
+    let parent = private_tempdir();
+    let vpn = parent.path().join("thegn/vpn");
+    std::fs::create_dir_all(&vpn).unwrap();
+    let gone = vpn.join("thegn-gone-tgvpn");
+    let stuck = vpn.join("thegn-stuck-tgvpn");
+    for dir in [&gone, &stuck] {
+        std::fs::create_dir(dir).unwrap();
+        std::fs::write(dir.join("secret"), b"staged").unwrap();
+    }
+    let mut attempted = Vec::new();
+    let removed = remove_gc_orphans(
+        vec![
+            "thegn-gone-tgvpn".to_string(),
+            "thegn-stuck-tgvpn".to_string(),
+        ],
+        |name| {
+            attempted.push(name.to_string());
+            name == "thegn-gone-tgvpn"
+        },
+    );
+    assert_eq!(attempted, ["thegn-gone-tgvpn", "thegn-stuck-tgvpn"]);
+    assert_eq!(removed, ["thegn-gone-tgvpn"]);
+    let listed = std::collections::HashSet::from([
+        "thegn-gone-tgvpn".to_string(),
+        "thegn-stuck-tgvpn".to_string(),
+    ]);
+    sweep_orphan_vpn_staging_in(
+        parent.path(),
+        std::path::Path::new("thegn/vpn"),
+        Some(&listed),
+        &removed,
+        SystemTime::now(),
+        Duration::from_secs(3600),
+    );
+    assert!(!gone.exists());
+    assert!(stuck.join("secret").is_file());
 }
 
 #[cfg(unix)]

@@ -4529,18 +4529,29 @@ fn wrap_script(spec: &SandboxSpec, inner: &str) -> String {
         .strip_prefix("exec ")
         .map(str::trim_start)
         .unwrap_or(inner);
+    let compound = inner.contains("&&")
+        || inner.contains("||")
+        || inner.contains('|')
+        || inner.contains(';')
+        || inner.contains('\n');
     if spec.devenv {
         // Prefer the absolute path resolved at spec-build time so OCI containers
         // (which don't inherit the host PATH) can exec devenv without it being on
         // their default PATH.
         let devenv = spec.devenv_path.as_deref().unwrap_or("devenv");
-        write!(s, "exec {devenv} shell -- {bare}").expect("writing to String cannot fail");
-    } else if inner.contains("&&")
-        || inner.contains("||")
-        || inner.contains('|')
-        || inner.contains(';')
-        || inner.contains('\n')
-    {
+        if compound {
+            // `devenv shell -- <argv>` takes ONE command. Splicing a compound
+            // expression after it lets the outer shell parse the operators:
+            // `exec devenv shell -- command -v zsh && exec zsh -l; …` execs
+            // devenv for `command -v zsh` alone and the rest never runs. Hand
+            // the whole expression to a shell inside the devenv environment.
+            let quoted = inner.replace('\'', "'\\''");
+            write!(s, "exec {devenv} shell -- /bin/sh -c '{quoted}'")
+                .expect("writing to String cannot fail");
+        } else {
+            write!(s, "exec {devenv} shell -- {bare}").expect("writing to String cannot fail");
+        }
+    } else if compound {
         // Compound expressions (e.g. a shell probe chain like
         // `command -v zsh && exec zsh -l; exec bash -l`, or an `||` fallback
         // like `claude --resume || claude`) must NOT be prefixed with `exec` —
@@ -6956,6 +6967,27 @@ pub struct GcReport {
     pub unverified: Vec<(&'static str, Vec<String>)>,
 }
 
+/// Force-remove each planned orphan and return only the names the runtime
+/// confirmed removing. A failed or timed-out `rm -f` leaves the container (and
+/// its VPN sidecar staging) in place, so it must not be reported as removed nor
+/// feed the staging sweep, which deletes the staging of every returned name.
+fn remove_gc_orphans(orphans: Vec<String>, mut rm: impl FnMut(&str) -> bool) -> Vec<String> {
+    orphans
+        .into_iter()
+        .filter(|orphan| {
+            let ok = rm(orphan);
+            if !ok {
+                tracing::warn!(
+                    target: "thegn::sandbox",
+                    container = %orphan,
+                    "orphan GC could not remove container; kept"
+                );
+            }
+            ok
+        })
+        .collect()
+}
+
 pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
     let state_home = util::xdg_state_home();
     sweep_stale_env_files_in(
@@ -7056,14 +7088,14 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
             plan
         };
 
-        for orphan in &plan.remove {
-            removed_names.push(orphan.clone());
+        let removed = remove_gc_orphans(plan.remove, |orphan| {
             let mut rm = backend_prefix(backend);
-            rm.extend(["rm".into(), "-f".into(), orphan.clone()]);
-            let _ = status_with_timeout(&rm, PROBE_TIMEOUT); // best-effort: teardown: orphan container rm -f is best-effort
-        }
-        if !plan.remove.is_empty() {
-            removed_report.push((backend.label(), plan.remove));
+            rm.extend(["rm".into(), "-f".into(), orphan.to_string()]);
+            status_with_timeout(&rm, PROBE_TIMEOUT) == Some(true)
+        });
+        removed_names.extend(removed.iter().cloned());
+        if !removed.is_empty() {
+            removed_report.push((backend.label(), removed));
         }
         if !plan.unverified.is_empty() {
             unverified_report.push((backend.label(), plan.unverified));
