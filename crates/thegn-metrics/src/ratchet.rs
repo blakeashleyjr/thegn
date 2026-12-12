@@ -375,6 +375,43 @@ pub fn code_only(body: &str) -> String {
     output
 }
 
+/// Replace every string, byte-string, raw-string and char literal in `code`
+/// with spaces of the same byte length, so byte offsets still line up with
+/// `code` but literal text can neither look like code nor hide statement
+/// boundaries (`;`, `{`, `}` inside a `format!` string).
+fn blank_literals(code: &str) -> String {
+    let bytes = code.as_bytes();
+    let mut output = String::with_capacity(code.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let end = if let Some(end) = raw_string_end(bytes, index) {
+            Some(end)
+        } else if let Some(end) = char_literal_end(bytes, index) {
+            Some(end)
+        } else if bytes[index] == b'b'
+            && let Some(end) = char_literal_end(bytes, index + 1)
+        {
+            Some(end)
+        } else if bytes[index] == b'"' {
+            Some(quoted_string_end(bytes, index))
+        } else if bytes[index] == b'b' && bytes.get(index + 1) == Some(&b'"') {
+            Some(quoted_string_end(bytes, index + 1))
+        } else {
+            None
+        };
+        if let Some(end) = end {
+            let end = end.min(bytes.len());
+            output.extend(std::iter::repeat_n(' ', end - index));
+            index = end;
+            continue;
+        }
+        let character = code[index..].chars().next().expect("index is in code");
+        output.push(character);
+        index += character.len_utf8();
+    }
+    output
+}
+
 /// Test-code portion of a source file for the state-env ratchet.
 pub fn state_env_test_body<'a>(key: &str, body: &'a str) -> Option<&'a str> {
     if key.ends_with("_tests.rs") || key.starts_with("tests/") {
@@ -549,7 +586,7 @@ fn predicate(tokens: &[Token<'_>], mut index: usize) -> (bool, usize) {
 ///
 /// * `let _ = …spawn();`
 /// * `…spawn().ok();` — but **not** `…spawn().ok()?`, which unwraps and keeps it
-/// * `…spawn().is_ok()` — the handle reduced to a bool
+/// * `…spawn().is_ok()` / `…spawn().is_err()` — the handle reduced to a bool
 /// * `drop(…spawn())`
 ///
 /// Anything that binds the child, or chains into `wait`/`wait_with_output`/
@@ -557,14 +594,17 @@ fn predicate(tokens: &[Token<'_>], mut index: usize) -> (bool, usize) {
 /// **empty**: the census found no real instance in the tree, so there is no debt
 /// to pin, and an addition is a regression rather than inherited history.
 pub fn discards_spawned_child(body: &str) -> bool {
-    let code = code_only(body);
+    // Literals are blanked as well as comments: a `{` in a `format!` string
+    // must not end the statement scan early, and prose in a string must not
+    // look like a spawn.
+    let code = blank_literals(&code_only(body));
     code.match_indices(".spawn()").any(|(at, _)| {
         let after = code[at + ".spawn()".len()..].trim_start();
-        // `.ok()?` / `.is_ok()` are distinguished by what follows the call.
+        // `.ok()?` / `.is_ok()` / `.is_err()` are distinguished by what follows the call.
         let discarded_tail = if let Some(rest) = after.strip_prefix(".ok()") {
             !rest.trim_start().starts_with('?')
         } else {
-            after.starts_with(".is_ok()")
+            after.starts_with(".is_ok()") || after.starts_with(".is_err()")
         };
         if discarded_tail {
             return true;
@@ -798,6 +838,38 @@ mod tests {
         // prose about the rule cannot trip it.
         assert!(!discards_spawned_child(
             "// never write `let _ = cmd.spawn();` here\nfn ok() { let c = cmd.spawn()?; }"
+        ));
+    }
+
+    #[test]
+    fn discard_detection_sees_through_string_literal_contents() {
+        // A brace or semicolon inside a string literal is not a statement
+        // boundary: the `let _ =` / `drop(` before it still owns the spawn.
+        assert!(discards_spawned_child(
+            "fn a() { let _ = Command::new(format!(\"{bin}\")).spawn(); }"
+        ));
+        assert!(discards_spawned_child(
+            "fn b() { let _ = Command::new(\"sh\").arg(\"-c\").arg(\"a; b\").spawn(); }"
+        ));
+        assert!(discards_spawned_child(
+            "fn c() { drop(Command::new(\"x\").arg(r#\"}\"#).spawn()); }"
+        ));
+        assert!(discards_spawned_child(
+            "fn d() { let _ = Command::new(\"x\").arg(&'}'.to_string()).spawn(); }"
+        ));
+        // Text inside a literal is never code.
+        assert!(!discards_spawned_child(
+            "fn e() { let hint = \"let _ = cmd.spawn();\"; let c = cmd.spawn()?; }"
+        ));
+        assert!(!discards_spawned_child(
+            "fn f() { let c = cmd.spawn()?; log(\"x.spawn().ok();\"); }"
+        ));
+    }
+
+    #[test]
+    fn discard_detection_flags_a_child_reduced_to_is_err() {
+        assert!(discards_spawned_child(
+            "fn e() { if cmd.spawn().is_err() { warn(); } }"
         ));
     }
 

@@ -124,9 +124,15 @@ impl EnvGuard {
     fn mutate<'a>(ops: impl Iterator<Item = (String, Option<&'a str>)>) -> Self {
         let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ambient_roots = ambient_state_roots();
-        let mut restore = Vec::new();
+        // Build the guard before the first mutation: `set_var` panics on a
+        // malformed key or value, and the unwind must still restore every
+        // variable this guard already changed.
+        let mut guard = Self {
+            _lock: lock,
+            restore: Vec::new(),
+        };
         for (k, new) in ops {
-            restore.push((k.clone(), std::env::var_os(&k)));
+            guard.restore.push((k.clone(), std::env::var_os(&k)));
             // SAFETY: the guard holds ENV_LOCK for its whole lifetime, so no
             // other ENV_LOCK-respecting test reads/writes the env concurrently.
             unsafe {
@@ -136,17 +142,18 @@ impl EnvGuard {
                 }
             }
         }
-        Self {
-            _lock: lock,
-            restore,
-        }
+        guard
     }
 }
 
 #[cfg(any(test, feature = "test-utils"))]
 impl Drop for EnvGuard {
     fn drop(&mut self) {
-        for (k, prev) in self.restore.drain(..) {
+        // Undo in reverse: when a key appears more than once (for example an
+        // `IsolatedState::with_env` extra that names a state variable), only
+        // its first snapshot holds the pre-guard value, so it must be
+        // restored last.
+        for (k, prev) in self.restore.drain(..).rev() {
             // SAFETY: ENV_LOCK is still held until this guard finishes dropping.
             unsafe {
                 match prev {
@@ -607,6 +614,29 @@ mod tests {
         assert!(state.state_home().starts_with(state.root()));
         assert!(state.config_home().starts_with(state.root()));
         assert!(state.thegn_dir().starts_with(state.root()));
+    }
+
+    #[test]
+    fn env_guard_restores_a_repeated_key_to_its_pre_guard_value() {
+        const KEY: &str = "THEGN_TESTENV_REPEATED_KEY";
+        // KEY is unique to this test, so it is absent before and after.
+        {
+            let _env =
+                super::EnvGuard::mutate_pairs(&[(KEY, Some("first")), (KEY, Some("second"))]);
+            assert_eq!(std::env::var(KEY).as_deref(), Ok("second"));
+        }
+        assert_eq!(std::env::var_os(KEY), None);
+    }
+
+    #[test]
+    fn env_guard_restores_earlier_vars_when_a_later_set_panics() {
+        const KEY: &str = "THEGN_TESTENV_PANIC_RESTORE";
+        let result = std::panic::catch_unwind(|| {
+            super::EnvGuard::set(&[(KEY, "leaked"), ("THEGN_TESTENV_BAD_VALUE", "nul\0byte")])
+        });
+        assert!(result.is_err(), "a NUL in a value must make set_var panic");
+        let _lock = super::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(std::env::var_os(KEY), None);
     }
 
     #[test]

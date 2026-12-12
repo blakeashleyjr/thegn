@@ -76,17 +76,80 @@ fn inline_test_module_start(code: &str) -> Option<usize> {
         r"(?m)((?:^[ \t]*#[^\n]*\n)+)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{",
     )
     .expect("inline module header regex is valid");
-    let test_cfg = Regex::new(r"#\[cfg\((?:test|all\([^)]*\btest\b[^)]*\))\)\]")
-        .expect("test cfg regex is valid");
 
     header.captures_iter(code).find_map(|captures| {
         let attributes = captures.get(1)?.as_str();
-        if test_cfg.is_match(attributes) {
+        if has_test_only_cfg(attributes) {
             captures.get(0).map(|capture| capture.start())
         } else {
             None
         }
     })
+}
+
+/// Whether `attributes` carries a `#[cfg(test)]` or `#[cfg(all(test, ..))]`
+/// attribute: one whose predicate can only hold under `cfg(test)`. The
+/// predicate is split on top-level commas with balanced parentheses, so
+/// nested arguments such as `not(windows)` are read whole and a `test`
+/// that is only a string (`feature = "test"`) or sits under `not(..)` or
+/// `any(..)` does not count.
+fn has_test_only_cfg(attributes: &str) -> bool {
+    let opener = Regex::new(r"#\[\s*cfg\s*\(").expect("cfg opener regex is valid");
+    opener.find_iter(attributes).any(|open| {
+        balanced_args(&attributes[open.end()..]).is_some_and(|args| {
+            let [predicate] = args.as_slice() else {
+                return false;
+            };
+            if *predicate == "test" {
+                return true;
+            }
+            predicate
+                .strip_prefix("all")
+                .map(str::trim_start)
+                .and_then(|rest| rest.strip_prefix('('))
+                .and_then(balanced_args)
+                .is_some_and(|args| args.contains(&"test"))
+        })
+    })
+}
+
+/// Split the text up to the `)` that closes an already-opened `(` into its
+/// trimmed top-level comma-separated arguments. `None` if it never closes.
+fn balanced_args(text: &str) -> Option<Vec<&str>> {
+    let mut depth = 0usize;
+    let mut start = 0;
+    let mut args = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, byte) in text.bytes().enumerate() {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'(' => depth += 1,
+            b')' if depth == 0 => {
+                let last = text[start..index].trim();
+                if !last.is_empty() || !args.is_empty() {
+                    args.push(last);
+                }
+                return Some(args);
+            }
+            b')' => depth -= 1,
+            b',' if depth == 0 => {
+                args.push(text[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -148,6 +211,26 @@ mod tests {
             ),
             ("#[cfg(not(test))] mod real { thread::spawn(|| {}); }", true),
             ("#[cfg(test)] mod tests;\nthread::spawn(|| {});", true),
+            (
+                "#[cfg(all(test, not(windows)))]\nmod tests { thread::spawn(|| {}); }",
+                false,
+            ),
+            (
+                "#[cfg(all(test, target_os = \"linux\"))]\nmod tests { thread::spawn(|| {}); }",
+                false,
+            ),
+            (
+                "#[cfg(all(feature = \"test\", unix))]\nmod real { thread::spawn(|| {}); }",
+                true,
+            ),
+            (
+                "#[cfg(all(unix, not(test)))]\nmod real { thread::spawn(|| {}); }",
+                true,
+            ),
+            (
+                "#[cfg(any(test, feature = \"x\"))]\nmod real { thread::spawn(|| {}); }",
+                true,
+            ),
             ("// thread::spawn(|| {});", false),
         ];
 
