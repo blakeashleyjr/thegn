@@ -38,11 +38,25 @@ pub fn rotation_victims(names: &[String], keep: usize) -> Vec<String> {
 
 /// Delete all but the newest `keep` backups in `dir`. Best-effort per file.
 pub fn rotate(dir: &Path, keep: usize) -> Result<Vec<PathBuf>> {
-    let names: Vec<String> = std::fs::read_dir(dir)
+    rotate_sparing(dir, keep, None)
+}
+
+/// [`rotate`], but `spare` (a backup file name) is never deleted and counts
+/// toward `keep`. Names sort by their stamp, so a backup written after the
+/// clock stepped back would otherwise sort oldest and be removed at once.
+fn rotate_sparing(dir: &Path, keep: usize, spare: Option<&str>) -> Result<Vec<PathBuf>> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
         .with_context(|| format!("list {}", dir.display()))?
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| entry.file_name().into_string().ok())
         .collect();
+    let mut keep = keep;
+    if let Some(spare) = spare
+        && let Some(index) = names.iter().position(|name| name == spare)
+    {
+        names.swap_remove(index);
+        keep = keep.saturating_sub(1);
+    }
     let mut removed = Vec::new();
     for name in rotation_victims(&names, keep) {
         let path = dir.join(&name);
@@ -116,13 +130,15 @@ fn backup_before_migration_with(
         }
         return Err(error);
     }
-    std::fs::remove_dir(&temporary_dir).with_context(|| {
-        format!(
-            "remove temporary backup directory {}",
-            temporary_dir.display()
-        )
-    })?;
-    rotate(dir, KEEP)?;
+    // The verified backup is published: housekeeping failures below must not
+    // turn it into a reported "could not back up".
+    if let Err(cleanup_error) = std::fs::remove_dir_all(&temporary_dir) {
+        tracing::warn!(%cleanup_error, path = %temporary_dir.display(), "could not remove a temporary database backup directory");
+    }
+    let dest_name = backup_file_name(&stamp, from_version);
+    if let Err(error) = rotate_sparing(dir, KEEP, Some(&dest_name)) {
+        tracing::warn!(%error, "could not rotate old state database backups");
+    }
     Ok(dest)
 }
 
@@ -299,5 +315,58 @@ mod tests {
                 .unwrap(),
             23
         );
+    }
+
+    #[test]
+    fn published_backup_is_reported_even_if_temporary_cleanup_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_file = dir.path().join("thegn.db");
+        let conn = Connection::open(&db_file).unwrap();
+        conn.execute_batch("CREATE TABLE t(x); PRAGMA user_version = 6;")
+            .unwrap();
+        let now = chrono::Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap();
+        let backup = backup_before_migration_with(&conn, &db_file, 6, now, |conn, temporary| {
+            // A stray sibling keeps the temporary directory non-empty.
+            std::fs::write(temporary.with_file_name("stray"), b"x")?;
+            let text = temporary.to_str().unwrap();
+            conn.execute("VACUUM INTO ?1", [text])?;
+            Ok(())
+        })
+        .expect("a published, verified backup must be reported as written");
+        verify(&backup, 6).unwrap();
+        let leftovers = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.unwrap().file_name().into_string().ok())
+            .filter(|n| n.ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0, "the temporary directory is still removed");
+    }
+
+    #[test]
+    fn backup_written_after_a_clock_step_back_survives_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_file = dir.path().join("thegn.db");
+        let conn = Connection::open(&db_file).unwrap();
+        conn.execute_batch("CREATE TABLE t(x); PRAGMA user_version = 4;")
+            .unwrap();
+        // Backups stamped by a clock that ran ahead (or a later restore of the
+        // directory) sort after anything written once the clock is corrected.
+        for day in 1..=KEEP as u32 {
+            let ahead = chrono::Utc.with_ymd_and_hms(2030, 1, day, 0, 0, 0).unwrap();
+            backup_before_migration(&conn, &db_file, 4, ahead).unwrap();
+        }
+        let now = chrono::Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap();
+        let backup = backup_before_migration(&conn, &db_file, 4, now).unwrap();
+        assert!(
+            backup.exists(),
+            "the backup just written must not be rotated away"
+        );
+        verify(&backup, 4).unwrap();
+        let present = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.unwrap().file_name().into_string().ok())
+            .filter(|n| is_backup_name(n))
+            .count();
+        assert_eq!(present, KEEP);
     }
 }
