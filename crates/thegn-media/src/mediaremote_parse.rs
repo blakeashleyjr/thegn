@@ -76,13 +76,13 @@ pub fn to_state(v: &Value) -> Option<MediaState> {
 
     let length = f(obj, &["duration", "kMRMediaRemoteNowPlayingInfoDuration"])
         .filter(|d| d.is_finite() && *d > 0.0)
-        .map(Duration::from_secs_f64);
+        .and_then(|d| Duration::try_from_secs_f64(d).ok());
     let position = f(
         obj,
         &["elapsedTime", "kMRMediaRemoteNowPlayingInfoElapsedTime"],
     )
     .filter(|p| p.is_finite() && *p >= 0.0)
-    .map(Duration::from_secs_f64);
+    .and_then(|d| Duration::try_from_secs_f64(d).ok());
 
     // `playing` when present, else derive from playback rate (>0 == playing).
     // A payload that states no playback state is Stopped (the model's unknown
@@ -190,6 +190,13 @@ mod tests {
         assert_eq!(to_state(&wrapped).unwrap().title, "X");
         // No metadata at all → nothing to show.
         assert!(to_state(&json!({ "playing": false })).is_none());
+    }
+
+    #[test]
+    fn out_of_range_times_are_unknown_not_a_panic() {
+        let s = to_state(&json!({"title": "X", "duration": 1e300, "elapsedTime": 1e300})).unwrap();
+        assert_eq!(s.length, None);
+        assert_eq!(s.position, None);
     }
 
     #[test]

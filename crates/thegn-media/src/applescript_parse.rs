@@ -58,12 +58,12 @@ pub(crate) fn parse_line(line: &str) -> Result<MediaState, MediaError> {
         .parse::<f64>()
         .ok()
         .filter(|s| s.is_finite() && *s > 0.0)
-        .map(Duration::from_secs_f64);
+        .and_then(|d| Duration::try_from_secs_f64(d).ok());
     let position = get(6)
         .parse::<f64>()
         .ok()
         .filter(|s| s.is_finite() && *s >= 0.0)
-        .map(Duration::from_secs_f64);
+        .and_then(|d| Duration::try_from_secs_f64(d).ok());
 
     let player = get(0).to_string();
     let kind = MediaKind::from_hints(&player, None, None);
@@ -247,6 +247,15 @@ mod tests {
         assert_eq!(s.length, None);
         assert_eq!(s.loop_mode, Some(LoopMode::None));
         assert_eq!(s.volume, None);
+    }
+
+    #[test]
+    fn out_of_range_times_are_unknown_not_a_panic() {
+        let line =
+            "Music\u{1f}playing\u{1f}X\u{1f}\u{1f}\u{1f}1e300\u{1f}1e300\u{1f}\u{1f}off\u{1f}5";
+        let s = parse_line(line).unwrap();
+        assert_eq!(s.length, None);
+        assert_eq!(s.position, None);
     }
 
     #[test]
