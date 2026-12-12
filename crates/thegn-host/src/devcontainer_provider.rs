@@ -625,16 +625,26 @@ impl DevcontainerProvider for CliProvider {
         )?;
         ensure_config_contained(&handle.workspace_folder, handle.config_snapshot.path())?;
         verify_config_digest(&handle.config_path, &handle.config_digest)?;
+        // argv is a Vec<String>: a lossy conversion would replace non-UTF-8
+        // bytes and point the provider at a different path, so refuse instead.
+        let utf8 = |path: &Path| {
+            path.to_str().map(str::to_string).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "devcontainer path {} is not valid UTF-8; refusing provider exec",
+                    path.display()
+                )
+            })
+        };
         // The CLI accepts the command after the workspace/config options. Keep
         // it as one shell command so the core's normalized command semantics
         // and init hooks remain unchanged.
         Ok(vec![
-            handle.executable.display().to_string(),
+            utf8(&handle.executable)?,
             "exec".into(),
             "--workspace-folder".into(),
-            handle.workspace_folder.display().to_string(),
+            utf8(&handle.workspace_folder)?,
             "--config".into(),
-            handle.config_snapshot.path().display().to_string(),
+            utf8(handle.config_snapshot.path())?,
             "sh".into(),
             "-lc".into(),
             command.into(),
@@ -867,7 +877,9 @@ fn closure_digest(config_dir: &Path, config_bytes: &[u8]) -> anyhow::Result<[u8;
 }
 
 fn read_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
-    let file = std::fs::File::open(path)?;
+    // A plain open of a FIFO blocks until a writer appears. Open without
+    // blocking and refuse any nonregular file before reading.
+    let file = crate::platform::open_capability_identity(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > limit {
         return Err(std::io::Error::new(
@@ -2109,5 +2121,67 @@ mod tests {
         );
         environment.sandbox.enabled = false;
         assert!(status(&environment).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closure_digest_refuses_a_fifo_reference_without_blocking() {
+        // Opening a FIFO for reading blocks until a writer appears; the digest
+        // must reject the special file instead of hanging the caller.
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join(".devcontainer");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_path = config_dir.join("devcontainer.json");
+        std::fs::write(&config_path, r#"{ "build": { "dockerfile": "pipe" } }"#).unwrap();
+        let fifo = {
+            use std::os::unix::ffi::OsStrExt;
+            std::ffi::CString::new(config_dir.join("pipe").as_os_str().as_bytes()).unwrap()
+        };
+        // SAFETY: `fifo` is a valid NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+
+        let (send, receive) = std::sync::mpsc::channel();
+        let path = config_path.clone();
+        std::thread::spawn(move || {
+            send.send(config_digest(&path).map_err(|error| error.to_string()))
+                .unwrap();
+        });
+        let result = receive
+            .recv_timeout(Duration::from_secs(10))
+            .expect("config_digest blocked on a FIFO reference");
+        let error = result.expect_err("a FIFO reference must be refused");
+        assert!(error.contains("pipe"), "{error}");
+        // Unblock a leaked reader if the fix ever regresses past the timeout.
+        drop(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_argv_refuses_non_utf8_paths_instead_of_mangling_them() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join(std::ffi::OsStr::from_bytes(b"ws-\xff"));
+        std::fs::create_dir_all(&ws).unwrap();
+        let config_path = ws.join(".devcontainer.json");
+        let content = b"{\"image\":\"approved\"}";
+        std::fs::write(&config_path, content).unwrap();
+        let digest = config_digest(&config_path).unwrap();
+        let snapshot = snapshot_config(&config_path, &digest, content).unwrap();
+        let handle = DevcontainerHandle {
+            executable: "/bin/devcontainer".into(),
+            workspace_folder: ws.clone(),
+            config_path: config_path.clone(),
+            config_identity: identity(&ws, &config_path),
+            config_digest: digest,
+            config_snapshot: snapshot,
+            env: Vec::new(),
+        };
+        let result =
+            CliProvider::with_executable("/bin/devcontainer").exec_argv(&handle, "printf ok");
+        // A lossy `display()` would replace the 0xFF byte with U+FFFD and
+        // point the provider at a different workspace.
+        let error = result.expect_err("a non-UTF-8 workspace must not be mangled into argv");
+        assert!(error.to_string().contains("UTF-8"), "{error}");
     }
 }

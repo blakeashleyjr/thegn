@@ -407,15 +407,15 @@ fn usage_sections(
             peak_only: false,
         },
     );
-    let updated = p
-        .accounts
+    // Hidden accounts are excluded from the overlay: they must not feed the
+    // header counts, the freshness note, or the Claude consent banner either.
+    let updated = accounts
         .iter()
         .filter_map(|a| a.fetched_at)
         .max()
         .map(|at| format!("updated {} ago", thegn_core::usage::fmt_age_ago(at, now)))
         .unwrap_or_else(|| "waiting for first fetch".into());
-    let reporting = p
-        .accounts
+    let reporting = accounts
         .iter()
         .filter(|a| a.state == thegn_core::usage::UsageState::Ok)
         .count();
@@ -423,7 +423,7 @@ fn usage_sections(
         label: "Usage".into(),
         note: Some(format!(
             "{reporting} of {} reporting · {updated}",
-            p.accounts.len()
+            accounts.len()
         )),
     }];
     let mut providers: Vec<String> = cfg.providers.clone();
@@ -442,11 +442,7 @@ fn usage_sections(
     }
     let mut first = true;
     for provider in providers {
-        let claude_accounts: Vec<_> = p
-            .accounts
-            .iter()
-            .filter(|a| a.provider == "claude")
-            .collect();
+        let claude_accounts: Vec<_> = accounts.iter().filter(|a| a.provider == "claude").collect();
         let all_claude_consent_off = provider == "claude"
             && !claude_accounts.is_empty()
             && claude_accounts
@@ -1503,5 +1499,52 @@ mod usage_actions_regressions {
             })
             .is_empty()
         );
+    }
+
+    #[test]
+    fn hidden_accounts_do_not_drive_the_consent_banner_or_header_counts() {
+        // A hidden consent-off Claude account must not resurrect the Claude
+        // group as a live-fetch banner, nor count in the reporting header.
+        let claude = AccountUsage::unavailable("claude", "Hidden", "live fetch off")
+            .with_reason(UsageReason::ConsentOff, "live fetch off");
+        let codex = AccountUsage::ok(
+            "codex",
+            "Work",
+            None,
+            vec![UsageWindow::new("5h", 12.0, None)],
+        );
+        let cfg = UsageConfig {
+            enabled: true,
+            hidden: vec!["Hidden".into()],
+            ..UsageConfig::default()
+        };
+        let secs = sections(
+            &UsagePayload {
+                accounts: vec![claude, codex],
+                ..Default::default()
+            },
+            None,
+            &cfg,
+        );
+        assert!(
+            !secs.iter().any(|s| matches!(
+                s,
+                Section::Heading { label, .. } if label.starts_with("Live fetch is off.")
+            )),
+            "hidden account produced the consent banner"
+        );
+        assert!(
+            !secs
+                .iter()
+                .any(|s| matches!(s, Section::HeadingToned { label, .. } if label == "CLAUDE")),
+            "hidden account produced a Claude group"
+        );
+        let Section::Heading {
+            note: Some(note), ..
+        } = &secs[0]
+        else {
+            panic!("expected the summary heading");
+        };
+        assert!(note.starts_with("1 of 1 reporting"), "{note}");
     }
 }
