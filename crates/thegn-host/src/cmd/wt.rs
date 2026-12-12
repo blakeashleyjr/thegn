@@ -373,7 +373,10 @@ pub(crate) fn new_core(
         thegn_core::identity::validate_path_identity_name(env_name, "execution env name", false)
             .map_err(anyhow::Error::new)?;
     }
-    if from_issue.is_none()
+    // A blank `--from-issue` is ignored below (no issue is fetched and the
+    // positional name is used), so it must not skip the name validation.
+    let issue_id = from_issue.filter(|s| !s.trim().is_empty());
+    if issue_id.is_none()
         && let Some(raw_name) = name.as_deref()
     {
         thegn_core::identity::validate_path_identity_name(raw_name, "worktree name", true)
@@ -399,7 +402,6 @@ pub(crate) fn new_core(
     // `issue_branch_seed` rule the `D` key and `worktrees.create` use) and links
     // the issue after registration, so the three doors cannot drift. It ignores
     // any positional `name`.
-    let issue_id = from_issue.filter(|s| !s.trim().is_empty());
     let issue_resolution = match &issue_id {
         Some(id) => Some(resolve_issue_branch(
             cfg,
@@ -677,6 +679,9 @@ fn create_and_register(
                 Ok(()) => format!("db: {error}"),
                 Err(cleanup) => format!("db: {error}; rollback failed: {cleanup}"),
             };
+            // The row was registered above; retire it with the checkout so a
+            // failed create does not leave a sidebar row for a missing path.
+            let _ = db.del_worktree(&path_s); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
             return Err(anyhow::anyhow!(message));
         }
     }
@@ -2683,6 +2688,85 @@ mod folder_tests {
                 "unexpected error: {error}"
             );
         }
+    }
+
+    #[test]
+    fn wt_new_blank_from_issue_still_validates_the_raw_name() {
+        // A blank `--from-issue` is ignored (the positional name is used), so
+        // it must not switch off the path-identity check for that name.
+        for blank in ["", "   "] {
+            let error = new_core(
+                &Config::default(),
+                NewOptions {
+                    name: Some("../topic".into()),
+                    repo: Some("/".into()),
+                    base: None,
+                    env: None,
+                    profile: None,
+                    from_issue: Some(blank.into()),
+                    account: None,
+                    exact_branch: false,
+                    folder: None,
+                },
+                std::path::Path::new("."),
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("worktree name"),
+                "blank --from-issue {blank:?} skipped name validation: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_profile_pin_rolls_back_the_registered_row() {
+        let _state = crate::testenv::IsolatedState::new();
+        let scratch =
+            std::env::temp_dir().join(format!("tg-wt-profile-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch); // best-effort: test tmp cleanup
+        std::fs::create_dir_all(&scratch).unwrap();
+        let repo = temp_repo(&scratch, "repo");
+        let db = db();
+        db.put_workspace(&repo.to_string_lossy(), "repo", "repo")
+            .unwrap();
+        let cfg = Config {
+            worktrees_dir: scratch.join("checkouts").to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+
+        // The store refuses to pin sealed-tunnel, so the pin write fails after
+        // the row was registered.
+        let error = create_and_register(
+            &cfg,
+            &repo,
+            "tg/profile-rollback",
+            "main",
+            WorktreeCreateOptions {
+                env: None,
+                profile: Some(thegn_core::config::SandboxProfile::SealedTunnel),
+                folder: None,
+            },
+            &db,
+        )
+        .unwrap_err();
+        assert!(error.to_string().starts_with("db: "), "{error}");
+        let leftover: Vec<_> = db
+            .worktrees()
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.branch == "tg/profile-rollback")
+            .map(|row| row.worktree)
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "rolled-back checkout left registered rows: {leftover:?}"
+        );
+        assert!(!thegn_core::worktree::branch_exists(
+            &repo,
+            "tg/profile-rollback"
+        ));
+
+        let _ = std::fs::remove_dir_all(scratch); // best-effort: test tmp cleanup
     }
 
     #[test]
