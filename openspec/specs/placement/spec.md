@@ -198,6 +198,12 @@ their count; `fleet list --all` SHALL show them.
 - **WHEN** the user runs `fleet list --all`
 - **THEN** the down records appear in the list
 
+#### Scenario: The Fleet popup accounts for missing rows beyond its table cap
+
+- **WHEN** the Fleet popup has more missing recorded environments than fit in
+  its visible table
+- **THEN** it shows the capped rows and a `+N more` line for every omitted row
+
 ### Requirement: Independent hosts join the pool with probed capacity behind a conservative haircut
 
 thegn SHALL admit user-owned (`[host.*]` ssh/iroh/local) machines to the

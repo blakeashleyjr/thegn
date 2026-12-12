@@ -2,7 +2,7 @@
 //! stacked-sections popup covering daemon identity + health + policy, the
 //! daemon's live session table, both processes' memory/CPU trends, and the full
 //! event-loop rollup. A child module of `detail` (like `ci_drill` / `usage_dash`)
-//! so it reaches the private [`DetailOverlay`] fields.
+//! so it reaches the private `DetailOverlay` fields.
 //!
 //! **Where the session numbers come from.** Not the lease table — that records
 //! only *detached* sessions (`kind = "relay"`, deleted again on attach), so a
@@ -22,12 +22,12 @@ use crate::seg::Tok;
 use thegn_core::theme::Hue;
 use thegn_svc::control::SessionInfo;
 
-/// The overlay title — also the marker [`refresh_open`] uses to recognise a
+/// The overlay title — also the marker `refresh_open` uses to recognise a
 /// still-open status modal when fresh data lands.
 pub(crate) const TITLE: &str = "thegn status";
 
 /// Requested content width. The popup clamps this to the screen (see
-/// [`super::sections`]), and every derived size reads the CLAMPED width back —
+/// `super::sections`), and every derived size reads the CLAMPED width back —
 /// feeding a sample count derived from 88 into a plot the layer shrank to 68
 /// cells would silently drop the newest samples, because `viz::braille_graph`
 /// truncates rather than resamples.
@@ -193,7 +193,7 @@ fn tilde(p: &str) -> String {
     tilde_with(p, std::env::var("HOME").ok().as_deref())
 }
 
-/// [`tilde`] with `$HOME` injected. Collapses only on a whole-component match:
+/// `tilde` with `$HOME` injected. Collapses only on a whole-component match:
 /// `HOME=/home/bob` must leave `/home/bobby/x` alone rather than render it as
 /// `~by/x`. A trailing `/` on `$HOME` is ignored.
 fn tilde_with(p: &str, home: Option<&str>) -> String {
@@ -349,7 +349,7 @@ fn identity_cells(
 /// The session table's heading note: `N live · N attached · N warm`, or the
 /// probe state when there is no list to summarise.
 /// `age_secs` is how old the live list is (the probe is re-run while the modal
-/// is open, so this normally reads "just now"); past [`SESSIONS_STALE_SECS`]
+/// is open, so this normally reads "just now"); past `SESSIONS_STALE_SECS`
 /// the note says so in amber rather than letting an old table look live.
 fn sessions_note(s: &DaemonSessions, age_secs: Option<u64>) -> (String, Tok) {
     match s {
@@ -359,9 +359,15 @@ fn sessions_note(s: &DaemonSessions, age_secs: Option<u64>) -> (String, Tok) {
         DaemonSessions::Live(all) => {
             let v = live_only(all);
             if v.is_empty() {
-                return ("none".into(), Tok::Slot(S::Ghost));
+                return match age_secs {
+                    Some(a) if a >= SESSIONS_STALE_SECS => (
+                        format!("none · as of {} ago", fmt_uptime(a)),
+                        Tok::Hue(Hue::Amber),
+                    ),
+                    _ => ("none".into(), Tok::Slot(S::Ghost)),
+                };
             }
-            let attached: u32 = v.iter().map(|s| s.attached_clients).sum();
+            let attached: u64 = v.iter().map(|s| u64::from(s.attached_clients)).sum();
             let warm = v.iter().filter(|s| s.attached_clients == 0).count();
             let base = format!("{} live · {attached} attached · {warm} warm", v.len());
             match age_secs {
@@ -948,10 +954,13 @@ fn build_sections(model: &FrameModel, ctx: &super::StatusCtx) -> Vec<Section> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DaemonSessions, fmt_policy, live_only, loop_cells, plugin_rows_table, plugin_sections,
-        session_rows, sessions_note, tail_cell, tail_only, tilde_with,
+        DaemonSessions, build_sections, fmt_policy, live_only, loop_cells, plugin_rows_table,
+        plugin_sections, policy_cells, session_rows, sessions_note, tail_cell, tail_only,
+        tilde_with,
     };
-    use crate::chrome::S;
+    use crate::chrome::{DaemonStatus, FrameModel, S};
+    use crate::compositor::Rect;
+    use crate::detail::StatusCtx;
     use crate::perf::PerfSnapshot;
     use crate::plugin_stats::{PluginCounters, Totals};
     use crate::sections::{Cell, Section};
@@ -989,6 +998,60 @@ mod tests {
     }
 
     #[test]
+    fn stale_tombstone_only_roster_keeps_amber_summary_without_table() {
+        let sessions = DaemonSessions::Live(vec![session("done", 0, Some(5))]);
+        let hist = crate::telemetry::TelemetryHistory::default();
+        let loop_perf = crate::telemetry::LoopPerfHistory::default();
+        let daemon = DaemonStatus::default();
+        let daemon_cfg = thegn_core::config::DaemonConfig::default();
+        let cal = crate::calendar_docs::CalendarDocs::default();
+        let ctx = StatusCtx {
+            hist: &hist,
+            loop_perf: &loop_perf,
+            daemon: &daemon,
+            sessions: &sessions,
+            sessions_age_secs: Some(30),
+            daemon_cfg: &daemon_cfg,
+            cal: &cal,
+            screen: Rect::full(120, 40),
+            now_ms: 0,
+            uptime_secs: 0,
+        };
+
+        let sections = build_sections(&FrameModel::default(), &ctx);
+        let sessions_heading = sections
+            .iter()
+            .position(|section| {
+                matches!(section, Section::HeadingToned { label, .. } if label == "sessions")
+            })
+            .expect("sessions heading");
+        assert!(matches!(
+            &sections[sessions_heading],
+            Section::HeadingToned {
+                note,
+                tone: Tok::Hue(Hue::Amber),
+                ..
+            } if note == "none · as of 30s ago"
+        ));
+        assert!(matches!(
+            sections.get(sessions_heading + 1),
+            Some(Section::Heading { label, note: None }) if label.is_empty()
+        ));
+    }
+
+    #[test]
+    fn attached_session_total_exceeds_u32_without_wrapping() {
+        let sessions = DaemonSessions::Live(vec![
+            session("live-a", u32::MAX, None),
+            session("live-b", u32::MAX, None),
+        ]);
+        assert_eq!(
+            sessions_note(&sessions, None).0,
+            "2 live · 8589934590 attached · 0 warm"
+        );
+    }
+
+    #[test]
     fn a_hostile_lease_expiry_does_not_overflow() {
         let mut s = session("warm-a", 0, None);
         s.lease_expires_at = Some(i64::MIN);
@@ -1005,6 +1068,21 @@ mod tests {
         assert_eq!(fmt_policy(1), "1s");
         assert_eq!(fmt_policy(60), "1m");
         assert_eq!(fmt_policy(1800), "30m");
+    }
+
+    #[test]
+    fn policy_cells_keep_distinct_sub_minute_durations() {
+        let cfg = thegn_core::config::DaemonConfig {
+            lease_grace_secs: 23,
+            idle_exit_secs: 41,
+            ..Default::default()
+        };
+        let status = DaemonStatus::default();
+        let cells = policy_cells(&cfg, &status);
+        assert_eq!(cells[0].0, "lease grace");
+        assert_eq!(cells[0].1, "23s");
+        assert_eq!(cells[1].0, "idle exit");
+        assert_eq!(cells[1].1, "41s");
     }
 
     #[test]
