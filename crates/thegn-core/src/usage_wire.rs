@@ -23,8 +23,7 @@ use crate::usage_tokens::{TokenRollup, TranscriptTokens};
 use crate::view::{
     ProxyAggView, ProxyNamedAggView, ProxySpendView, TranscriptTokensView, UsageAccountView,
     UsageReasonView, UsageSamplePoint, UsageStateView, UsageTokenTotalsView, UsageTokensView,
-    UsageView,
-    UsageWindowView,
+    UsageView, UsageWindowView,
 };
 
 /// Recent samples per window, oldest first, keyed `<account key>#<label>`.

@@ -1723,6 +1723,7 @@ pub(crate) fn rm_for_control(cfg: &Config, target: &str, force: bool) -> Result<
     rm_core(cfg, target, false, true, force, force, false, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rm_core(
     cfg: &Config,
     target: &str,

@@ -1354,16 +1354,16 @@ pub(super) fn diff_blocking(query: GitDiffQuery) -> ControlResult<GitDiffReply> 
         GitDiffAgainst::Base => "Base",
     };
     let diff_id = thegn_core::util::hex_lower(Sha256::digest(
-            format!(
-                "{stage_target}\0{}\0{}\0{}\0{}\0{}",
-                query.worktree,
-                target,
-                query.path.as_deref().unwrap_or("*"),
-                tree_state,
-                raw
-            )
-            .as_bytes()
-        ));
+        format!(
+            "{stage_target}\0{}\0{}\0{}\0{}\0{}",
+            query.worktree,
+            target,
+            query.path.as_deref().unwrap_or("*"),
+            tree_state,
+            raw
+        )
+        .as_bytes(),
+    ));
     let diff = parse_unified_diff(&raw);
     let mut reply = GitDiffReply {
         worktree: query.worktree.clone(),

@@ -1051,7 +1051,8 @@ mod tests {
 
     async fn publish_late(svc: &Arc<DaemonService>, row_id: i64, session: &'static str) {
         let task_svc = svc.clone();
-        let task = tokio::spawn(async move { handle_exit(&task_svc, session, Some(1), None).await });
+        let task =
+            tokio::spawn(async move { handle_exit(&task_svc, session, Some(1), None).await });
         {
             let db = svc.db.lock().unwrap();
             let row = db.get_dispatch(row_id).expect("get row").expect("row");
@@ -1601,7 +1602,8 @@ mod tests {
             .insert(session.into(), "native-id".into());
         let task_svc = svc.clone();
         let started = tokio::time::Instant::now();
-        let task = tokio::spawn(async move { handle_exit(&task_svc, session, Some(1), None).await });
+        let task =
+            tokio::spawn(async move { handle_exit(&task_svc, session, Some(1), None).await });
         {
             let db = svc.db.lock().unwrap();
             let row = db.get_dispatch(row_id).unwrap().unwrap();
@@ -1648,7 +1650,8 @@ mod tests {
         let tomb_guard = svc.tombs.lock().await;
         let task_svc = svc.clone();
         let started = tokio::time::Instant::now();
-        let task = tokio::spawn(async move { handle_exit(&task_svc, session_a, Some(1), None).await });
+        let task =
+            tokio::spawn(async move { handle_exit(&task_svc, session_a, Some(1), None).await });
         {
             let row = svc
                 .db
