@@ -182,6 +182,10 @@ check-cross:
 check-wasm:
     #!/usr/bin/env bash
     set -euo pipefail
+    if [ -z "${IN_NIX_SHELL:-}" ]; then
+      echo "check-wasm: SKIP outside 'nix develop' — run inside the dev shell." >&2
+      exit 0
+    fi
     rustlib="$(rustc --print sysroot)/lib/rustlib"
     if [ ! -d "$rustlib/wasm32-unknown-unknown" ]; then
       echo "check-wasm: SKIP wasm32-unknown-unknown — no rust-std for that target." >&2
@@ -196,6 +200,11 @@ check-wasm:
     for crate in "${crates[@]}"; do
       cargo check -p "$crate" --target wasm32-unknown-unknown
     done
+
+# Regression check for check-wasm's outside-dev-shell SKIP path. Uses a rustc
+# stub that fails if the recipe probes for a toolchain before deciding to skip.
+check-wasm-test:
+    bash test/check-wasm-test.sh
 
 # RUN the test suite as Windows binaries: cross-compile the tests for
 # x86_64-pc-windows-gnu and execute every test process under Wine
@@ -952,7 +961,7 @@ ratchets-all: ratchets
     cargo nextest run -p thegn-metrics -E 'test(/ratchet/)'
     cargo nextest run -p thegn-proc -E 'test(/ratchet/)'
 
-lint: ratchets perf-selftest
+lint: ratchets perf-selftest check-wasm-test
     @for t in treefmt shellcheck yamllint taplo; do command -v "$t" >/dev/null 2>&1 || { echo "lint: '$t' not found — run inside 'nix develop' (or 'direnv allow'); 'just doctor' for details"; exit 1; }; done
     # Formatting gate (treefmt, fail-on-change) — FIRST so drift fails fast before
     # the clippy compile. This is what makes `just lint` (and thus the merge-queue

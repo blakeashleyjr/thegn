@@ -100,9 +100,7 @@ const PORTABLE_FORBIDDEN: &[&str] = &[
 
 fn portable_violations(krate: &str, deps: &[String]) -> Vec<String> {
     deps.iter()
-        .filter(|dep| {
-            PORTABLE_FORBIDDEN.contains(&dep.as_str()) || dep.starts_with("tree-sitter-")
-        })
+        .filter(|dep| PORTABLE_FORBIDDEN.contains(&dep.as_str()) || dep.starts_with("tree-sitter-"))
         .map(|dep| {
             format!(
                 "{krate} depends directly on `{dep}`; shared client crates must compile \
@@ -223,14 +221,24 @@ fn shared_crates_are_wasm_clean() {
 
 #[test]
 fn portable_forbidden_rule_flags_substrates() {
-    let deps = ["serde", "tokio", "tree-sitter-rust", "thegn-core", "thiserror"]
-        .map(String::from);
+    let deps = [
+        "serde",
+        "tokio",
+        "tree-sitter-rust",
+        "thegn-core",
+        "thiserror",
+    ]
+    .map(String::from);
     let problems = portable_violations("thegn-x", &deps);
 
     assert_eq!(problems.len(), 3, "{problems:?}");
     for dependency in ["tokio", "tree-sitter-rust", "thegn-core"] {
         assert!(
-            problems.iter().any(|problem| problem.contains(dependency)),
+            problems
+                .iter()
+                .any(|problem| {
+                    problem.contains(format!("depends directly on `{dependency}`").as_str())
+                }),
             "{dependency} was not flagged: {problems:?}"
         );
     }
