@@ -44,6 +44,8 @@ pub enum SearchScope {
     Worktree,
     /// All worktrees in the active workspace.
     Workspace,
+    /// Retained output from recently closed panes in the active profile.
+    Past,
 }
 
 impl SearchScope {
@@ -54,28 +56,31 @@ impl SearchScope {
             SearchScope::Tab => "tab",
             SearchScope::Worktree => "worktree",
             SearchScope::Workspace => "workspace",
+            SearchScope::Past => "past",
         }
     }
 
-    /// Cycle to the next wider scope (wraps from Workspace → Pane).
+    /// Cycle to the next wider scope (wraps from Past → Pane).
     #[must_use]
     pub fn widen(self, pane_id: u32) -> SearchScope {
         match self {
             SearchScope::Pane(_) => SearchScope::Tab,
             SearchScope::Tab => SearchScope::Worktree,
             SearchScope::Worktree => SearchScope::Workspace,
-            SearchScope::Workspace => SearchScope::Pane(pane_id),
+            SearchScope::Workspace => SearchScope::Past,
+            SearchScope::Past => SearchScope::Pane(pane_id),
         }
     }
 
-    /// Cycle to the next narrower scope (wraps from Pane → Workspace).
+    /// Cycle to the next narrower scope (wraps from Pane → Past).
     #[must_use]
     pub fn narrow(self, pane_id: u32) -> SearchScope {
         match self {
-            SearchScope::Pane(_) => SearchScope::Workspace,
+            SearchScope::Pane(_) => SearchScope::Past,
             SearchScope::Tab => SearchScope::Pane(pane_id),
             SearchScope::Worktree => SearchScope::Tab,
             SearchScope::Workspace => SearchScope::Worktree,
+            SearchScope::Past => SearchScope::Workspace,
         }
     }
 }
@@ -866,8 +871,8 @@ mod tests {
         assert_eq!(SearchScope::Pane(id).widen(id), SearchScope::Tab);
         assert_eq!(SearchScope::Tab.widen(id), SearchScope::Worktree);
         assert_eq!(SearchScope::Worktree.widen(id), SearchScope::Workspace);
-        // Workspace wraps to Pane; there is no separate profile scope.
-        assert_eq!(SearchScope::Workspace.widen(id), SearchScope::Pane(id));
+        assert_eq!(SearchScope::Workspace.widen(id), SearchScope::Past);
+        assert_eq!(SearchScope::Past.widen(id), SearchScope::Pane(id));
     }
 
     #[test]
@@ -876,7 +881,8 @@ mod tests {
         assert_eq!(SearchScope::Tab.narrow(id), SearchScope::Pane(id));
         assert_eq!(SearchScope::Worktree.narrow(id), SearchScope::Tab);
         assert_eq!(SearchScope::Workspace.narrow(id), SearchScope::Worktree);
-        assert_eq!(SearchScope::Pane(id).narrow(id), SearchScope::Workspace);
+        assert_eq!(SearchScope::Past.narrow(id), SearchScope::Workspace);
+        assert_eq!(SearchScope::Pane(id).narrow(id), SearchScope::Past);
     }
 
     #[test]
@@ -886,6 +892,7 @@ mod tests {
             (SearchScope::Tab, "tab"),
             (SearchScope::Worktree, "worktree"),
             (SearchScope::Workspace, "workspace"),
+            (SearchScope::Past, "past"),
         ] {
             assert_eq!(scope.label(), label);
         }
