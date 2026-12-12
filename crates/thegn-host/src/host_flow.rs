@@ -103,14 +103,49 @@ impl HostUiTx {
 
 // ── Flight registry: in-process single-flight with live snapshots ──────────
 
+/// The leader's terminal snapshot: last step views plus the result.
+type FlightOutcome = (Vec<ProvisionStepView>, Result<ReadyHostSpec, HostFailure>);
+
 #[derive(Default)]
 struct Flight {
     steps: Vec<ProvisionStepView>,
     seq: u64,
-    done: Option<Result<ReadyHostSpec, HostFailure>>,
+    /// Shared with every follower at join time, so the result survives the
+    /// leader removing this entry from the registry (which it does in the
+    /// same critical section that publishes the result).
+    outcome: std::sync::Arc<std::sync::OnceLock<FlightOutcome>>,
     /// A parked consent ask: `None` = not asked; `Some(None)` = awaiting;
     /// `Some(Some(granted))` = answered.
     consent: Option<Option<bool>>,
+}
+
+/// Leader-side ownership of a flight entry. Dropping it — on the normal path
+/// or while unwinding from a panic in the drive — publishes an outcome to the
+/// followers and removes the entry, so a dead leader can never wedge every
+/// later caller for this host as a follower of a flight that never finishes.
+struct FlightLease {
+    key: String,
+    result: Option<Result<ReadyHostSpec, HostFailure>>,
+}
+
+impl Drop for FlightLease {
+    fn drop(&mut self) {
+        let result = self.result.take().unwrap_or_else(|| {
+            Err(HostFailure {
+                step: HostStep::Connect,
+                error: "host provision aborted unexpectedly; retry".into(),
+                retryable: true,
+            })
+        });
+        let (map, cv) = &*FLIGHTS;
+        let mut m = map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(f) = m.remove(&self.key) {
+            let _ = f.outcome.set((f.steps, result)); // only the lease ever sets it
+        }
+        cv.notify_all();
+    }
 }
 
 static FLIGHTS: LazyLock<(Mutex<HashMap<String, Flight>>, Condvar)> =
@@ -388,21 +423,32 @@ pub(crate) fn ensure_ready(
     progress: &mut dyn FnMut(&[ProvisionStepView]),
     ui: Option<&HostUiTx>,
 ) -> Result<HostOutcome, HostFailure> {
-    let Some((_env, binding)) =
-        resolve_binding(cfg, worktree, crate::placement_flow::PlaceIntent::Commit)?
-    else {
-        return Ok(HostOutcome::NotHostBacked);
-    };
-    let out = ensure_host_ready(&binding, policy, progress, ui, &mut |reach| {
-        runner_for(reach)
-    })?;
-    if let HostOutcome::Ready(spec) = &out {
-        READY_SPECS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(worktree.to_string(), spec.clone());
+    let out = resolve_binding(cfg, worktree, crate::placement_flow::PlaceIntent::Commit).and_then(
+        |resolved| match resolved {
+            None => Ok(HostOutcome::NotHostBacked),
+            Some((_env, binding)) => {
+                ensure_host_ready(&binding, policy, progress, ui, &mut |reach| {
+                    runner_for(reach)
+                })
+            }
+        },
+    );
+    // The registry mirrors the LATEST outcome for this worktree: anything but
+    // Ready (binding removed, host failed or deferred) must drop assets an
+    // earlier run registered, or the next spec build still pins that host's
+    // image and volumes.
+    let mut specs = READY_SPECS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match &out {
+        Ok(HostOutcome::Ready(spec)) => {
+            specs.insert(worktree.to_string(), spec.clone());
+        }
+        _ => {
+            specs.remove(worktree);
+        }
     }
-    Ok(out)
+    out
 }
 
 /// The binding-level core (also the CLI entry): fast path → flight join →
@@ -452,17 +498,22 @@ pub(crate) fn ensure_host_ready_with(
     }
 
     // Join or start the in-process flight.
-    {
+    let mut lease = {
         let (map, _cv) = &*FLIGHTS;
         let mut m = map
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if m.contains_key(&key) {
+        if let Some(f) = m.get(&key) {
+            let outcome = std::sync::Arc::clone(&f.outcome);
             drop(m);
-            return follow_flight(&key, progress);
+            return follow_flight(&key, &outcome, progress);
         }
         m.insert(key.clone(), Flight::default());
-    }
+        FlightLease {
+            key: key.clone(),
+            result: None,
+        }
+    };
 
     // Leader. The gate lock is belt-and-braces vs a racing CLI thread in the
     // same process that bypassed the flight map.
@@ -470,25 +521,16 @@ pub(crate) fn ensure_host_ready_with(
     let result = drive(db, binding, policy, progress, ui, make_runner);
 
     // Publish the terminal state and remove the flight.
-    let (map, cv) = &*FLIGHTS;
-    let mut m = map
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(f) = m.get_mut(&key) {
-        f.done = Some(match &result {
-            Ok(HostOutcome::Ready(spec)) => Ok(spec.clone()),
-            Ok(_) => Err(HostFailure {
-                step: HostStep::Consent,
-                error: "deferred (background provisioning never installs)".into(),
-                retryable: true,
-            }),
-            Err(e) => Err(e.clone()),
-        });
-        f.seq += 1;
-    }
-    cv.notify_all();
-    m.remove(&key);
-    drop(m);
+    lease.result = Some(match &result {
+        Ok(HostOutcome::Ready(spec)) => Ok(spec.clone()),
+        Ok(_) => Err(HostFailure {
+            step: HostStep::Consent,
+            error: "deferred (background provisioning never installs)".into(),
+            retryable: true,
+        }),
+        Err(e) => Err(e.clone()),
+    });
+    drop(lease);
 
     if let Some(ui) = ui {
         ui.send(HostUiEvent::Done {
@@ -506,6 +548,7 @@ pub(crate) fn ensure_host_ready_with(
 /// finishes.
 fn follow_flight(
     key: &str,
+    outcome: &std::sync::OnceLock<FlightOutcome>,
     progress: &mut dyn FnMut(&[ProvisionStepView]),
 ) -> Result<HostOutcome, HostFailure> {
     let (map, cv) = &*FLIGHTS;
@@ -514,10 +557,20 @@ fn follow_flight(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut seen = 0u64;
     loop {
-        let Some(f) = m.get(key) else {
-            // Leader finished and cleaned up between wakes: re-read the DB via
-            // the caller retrying is overkill — the done snapshot was pushed
-            // before removal, so reaching here means we joined very late.
+        // The leader publishes into the shared slot and removes the registry
+        // entry in one critical section, so check the slot first: a woken
+        // follower always finds the entry already gone.
+        if let Some((steps, done)) = outcome.get() {
+            drop(m);
+            progress(steps);
+            return done.clone().map(HostOutcome::Ready);
+        }
+        let Some(f) = m
+            .get(key)
+            .filter(|f| std::ptr::eq(std::sync::Arc::as_ptr(&f.outcome), outcome))
+        else {
+            // Unreachable while the lease publishes before removing; never
+            // follow a different (newer) flight's entry.
             return Err(HostFailure {
                 step: HostStep::Connect,
                 error: "host provision finished elsewhere; retry".into(),
@@ -527,21 +580,12 @@ fn follow_flight(
         if f.seq != seen {
             seen = f.seq;
             let steps = f.steps.clone();
-            if let Some(done) = &f.done {
-                let done = done.clone();
-                drop(m);
-                progress(&steps);
-                return done.map(HostOutcome::Ready);
-            }
             drop(m);
             progress(&steps);
             m = map
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             continue;
-        }
-        if let Some(done) = &f.done {
-            return done.clone().map(HostOutcome::Ready);
         }
         m = cv
             .wait_timeout(m, Duration::from_secs(2))
@@ -1715,6 +1759,165 @@ mod tests {
         assert!(results.iter().any(|r| r.is_ok()));
     }
 
+    /// Delegates to [`MockRunner`] but blocks in `connect` until released.
+    struct GatedRunner {
+        inner: MockRunner,
+        gate: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl HostRunner for GatedRunner {
+        fn connect(&mut self) -> Result<(), ClassifiedErr> {
+            self.gate.recv().ok();
+            self.inner.connect()
+        }
+        fn probe(&mut self) -> Result<HostCaps, ClassifiedErr> {
+            self.inner.probe()
+        }
+        fn install_runtime(
+            &mut self,
+            kind: RuntimeKind,
+            note: &mut dyn FnMut(String),
+        ) -> Result<RuntimeInfo, ClassifiedErr> {
+            self.inner.install_runtime(kind, note)
+        }
+        fn resolve_image(&mut self, reference: &ImageRef) -> Result<ResolvedImage, ClassifiedErr> {
+            self.inner.resolve_image(reference)
+        }
+        fn image_present(
+            &mut self,
+            image: &ImageRef,
+            digest: &Digest,
+        ) -> Result<bool, ClassifiedErr> {
+            self.inner.image_present(image, digest)
+        }
+        fn deliver(
+            &mut self,
+            strategy: DeliveryStrategy,
+            image: &ImageRef,
+            digest: &Digest,
+            progress: &mut dyn FnMut(u64, Option<u64>),
+        ) -> Result<Digest, ClassifiedErr> {
+            self.inner.deliver(strategy, image, digest, progress)
+        }
+        fn seed_volume(
+            &mut self,
+            spec: &VolumeSpec,
+            image: &ImageRef,
+            digest: &Digest,
+        ) -> Result<(), ClassifiedErr> {
+            self.inner.seed_volume(spec, image, digest)
+        }
+        fn oci_url(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn follower_receives_the_leaders_ready_result() {
+        let b = binding("follower-box");
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (joined_tx, joined_rx) = std::sync::mpsc::channel::<()>();
+        let (built_tx, built_rx) = std::sync::mpsc::channel::<()>();
+
+        let leader_binding = b.clone();
+        let leader = std::thread::spawn(move || {
+            let db = Db::open_memory().unwrap();
+            let mut gate = Some(release_rx);
+            let mut mk = |_reach: &Reach| -> Result<Box<dyn HostRunner>, String> {
+                built_tx.send(()).ok();
+                Ok(Box::new(GatedRunner {
+                    inner: MockRunner::new(Default::default(), Default::default()),
+                    gate: gate.take().expect("one runner"),
+                }))
+            };
+            ensure_host_ready_with(
+                &db,
+                &leader_binding,
+                ConsentPolicy::Interactive,
+                &mut |_| {},
+                None,
+                &mut mk,
+            )
+        });
+        // The leader owns the flight once it builds its runner.
+        built_rx.recv().unwrap();
+
+        let follower_binding = b.clone();
+        let follower = std::thread::spawn(move || {
+            let db = Db::open_memory().unwrap();
+            let mut joined = Some(joined_tx);
+            ensure_host_ready_with(
+                &db,
+                &follower_binding,
+                ConsentPolicy::Interactive,
+                &mut |_| {
+                    if let Some(tx) = joined.take() {
+                        tx.send(()).ok();
+                    }
+                },
+                None,
+                &mut |_| panic!("a follower must not build a runner"),
+            )
+        });
+        // The follower forwarded the leader's connect snapshot: it is attached.
+        joined_rx.recv().unwrap();
+        release_tx.send(()).unwrap();
+
+        assert!(matches!(leader.join().unwrap(), Ok(HostOutcome::Ready(_))));
+        match follower.join().unwrap() {
+            Ok(HostOutcome::Ready(spec)) => {
+                assert_eq!(spec.image, managed_tag(&Digest::parse(D_AMD).unwrap()));
+            }
+            other => panic!("follower must receive the leader's Ready result, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn panicking_leader_does_not_wedge_later_callers() {
+        let b = binding("panic-box");
+        let leader_binding = b.clone();
+        let panicked = std::thread::spawn(move || {
+            let db = Db::open_memory().unwrap();
+            ensure_host_ready_with(
+                &db,
+                &leader_binding,
+                ConsentPolicy::Interactive,
+                &mut |_| {},
+                None,
+                &mut |_| panic!("runner construction blew up"),
+            )
+        })
+        .join();
+        assert!(panicked.is_err(), "the leader panicked");
+
+        // A later caller must lead its own drive instead of following the
+        // dead leader's flight forever.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let db = Db::open_memory().unwrap();
+            let mut mk = |_reach: &Reach| -> Result<Box<dyn HostRunner>, String> {
+                Ok(Box::new(MockRunner::new(
+                    Default::default(),
+                    Default::default(),
+                )))
+            };
+            let out = ensure_host_ready_with(
+                &db,
+                &b,
+                ConsentPolicy::Interactive,
+                &mut |_| {},
+                None,
+                &mut mk,
+            );
+            done_tx.send(out.is_ok()).ok();
+        });
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(20)),
+            Ok(true),
+            "the next caller must drive the host to Ready, not hang"
+        );
+    }
+
     #[test]
     fn step_board_shapes_are_splash_safe() {
         let mut b = StepBoard::new("box");
@@ -1786,6 +1989,42 @@ mod tests {
             }
             Ok(_) => panic!("unreadable worktree location must refuse host placement"),
         }
+    }
+
+    #[test]
+    fn ensure_ready_drops_assets_when_the_worktree_is_no_longer_host_backed() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().to_string_lossy().into_owned();
+        READY_SPECS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                wt.clone(),
+                ReadyHostSpec {
+                    image: managed_tag(&Digest::parse(D_AMD).unwrap()),
+                    oci_url: None,
+                    volumes: vec![("thegn-nix-store".into(), "/nix".into())],
+                    init_script: None,
+                },
+            );
+
+        let out = ensure_ready(
+            &Config::default(),
+            &wt,
+            ConsentPolicy::BackgroundSkip,
+            &mut |_| {},
+            None,
+        );
+
+        assert!(matches!(out, Ok(HostOutcome::NotHostBacked)));
+        assert!(
+            !READY_SPECS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&wt),
+            "a stale host's image must not keep pinning this worktree's spec"
+        );
     }
 
     #[test]
