@@ -39,11 +39,16 @@ impl ConnGate {
     }
 
     /// Take a slot, waiting at most `wait`. `None` means the wait expired and
-    /// the caller proceeds ungated.
+    /// the caller proceeds ungated. A `wait` too large to add to the clock
+    /// (e.g. `Duration::MAX`) waits without a deadline instead of panicking.
     pub fn acquire(&'static self, wait: Duration) -> Option<ConnSlot> {
-        let deadline = Instant::now() + wait;
+        let deadline = Instant::now().checked_add(wait);
         let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
         while *free == 0 {
+            let Some(deadline) = deadline else {
+                free = self.ready.wait(free).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 tracing::debug!("db connection gate wait expired; opening ungated");
@@ -98,6 +103,22 @@ mod tests {
         let waited = start.elapsed();
         assert!(waited >= Duration::from_millis(30), "{waited:?}");
         assert!(waited < Duration::from_secs(5), "{waited:?}");
+    }
+
+    #[test]
+    fn unbounded_wait_does_not_overflow_the_deadline() {
+        // `Instant::now() + Duration::MAX` overflows and panics; the gate must
+        // treat an unrepresentable deadline as "wait until a slot frees".
+        static G: ConnGate = ConnGate::new(1);
+        assert!(G.acquire(Duration::MAX).is_some(), "free slot, no wait");
+        let held = G.acquire(Duration::from_millis(10)).expect("slot");
+        let waiter = std::thread::spawn(|| G.acquire(Duration::MAX).is_some());
+        std::thread::sleep(Duration::from_millis(20));
+        drop(held);
+        assert!(
+            waiter.join().expect("waiter"),
+            "slot handed over on release"
+        );
     }
 
     #[test]
