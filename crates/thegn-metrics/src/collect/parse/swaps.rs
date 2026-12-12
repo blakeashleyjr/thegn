@@ -94,7 +94,18 @@ pub fn parse(buf: &[u8], out: &mut Vec<SwapDev>) {
         } else {
             SwapKind::Other
         };
-        let name = std::str::from_utf8(name).unwrap_or("");
+        // The kernel octal-escapes space, tab, newline and backslash in the
+        // path (`seq_file_path`), and a path need not be UTF-8: decode both
+        // rather than dropping the device or showing raw escapes.
+        let decoded: std::borrow::Cow<'_, str> = match std::str::from_utf8(name) {
+            Ok(text) if !name.contains(&b'\\') => std::borrow::Cow::Borrowed(text),
+            _ => {
+                let mut bytes = Vec::with_capacity(name.len());
+                super::mountinfo::unescape_into(name, &mut bytes);
+                std::borrow::Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
+            }
+        };
+        let name = decoded.as_ref();
         if name.is_empty() {
             continue;
         }
@@ -152,5 +163,19 @@ mod tests {
         assert_eq!(rows[0].name.as_ptr(), ptr);
         parse(b"Filename Type Size Used Priority\n", &mut rows);
         assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn decodes_escaped_and_non_utf8_filenames_instead_of_dropping_them() {
+        let mut rows: Vec<SwapDev> = Vec::new();
+        parse(
+            b"Filename\tType\tSize\tUsed\tPriority\n/swap\\040file\tfile\t4\t1\t-2\n/swap-\xff\tfile\t8\t0\t-3\n",
+            &mut rows,
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "/swap file");
+        assert_eq!(rows[0].size_bytes, 4096);
+        assert_eq!(rows[1].name, "/swap-\u{fffd}");
+        assert_eq!(rows[1].size_bytes, 8192);
     }
 }
