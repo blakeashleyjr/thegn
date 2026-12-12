@@ -471,8 +471,7 @@ fn stage_worker_status(cfg: &Config) -> StageWorkerStatus {
         &worktree,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )
-    .ok()
-    .filter(|p| p.as_path() != worktree.as_path() && !worktree.starts_with(p));
+    .ok();
     let callback_ok =
         thegn_core::util::self_exe_path().is_some() && !thegn_core::util::self_exe_is_stale();
     let linux_host = std::env::consts::OS == "linux";
@@ -9323,27 +9322,26 @@ agent = "unsafe"
 
     #[test]
     fn stage_worker_readiness_is_ready_for_bwrap_with_writable_worktree_and_git_dir() {
-        let mounts = [
+        let root = std::env::temp_dir().join("thegn-doctor-worker-readiness");
+        let worktree = root.join("worktree");
+        let git_common_dir = root.join("git-common");
+        let mount = |path: &std::path::Path, ro| {
+            let text = path.to_string_lossy().into_owned();
             thegn_core::sandbox::Mount {
-                host: "/w/t".into(),
-                dest: "/w/t".into(),
-                ro: false,
+                host: text.clone(),
+                dest: text,
+                ro,
                 cache: false,
-            },
-            thegn_core::sandbox::Mount {
-                host: "/g/c".into(),
-                dest: "/g/c".into(),
-                ro: false,
-                cache: false,
-            },
-        ];
+            }
+        };
+        let mounts = [mount(&worktree, false), mount(&git_common_dir, false)];
         assert_eq!(
             stage_worker_readiness(
                 true,
                 Backend::Bwrap,
                 &mounts,
-                std::path::Path::new("/w/t"),
-                Some(std::path::Path::new("/g/c")),
+                &worktree,
+                Some(&git_common_dir),
                 (true, true),
                 (None, true),
             ),
@@ -9352,6 +9350,7 @@ agent = "unsafe"
     }
 
     #[test]
+    #[cfg(unix)]
     fn stage_worker_readiness_reports_a_read_only_git_dir_and_a_stale_callback() {
         let mounts = [
             thegn_core::sandbox::Mount {
@@ -9419,6 +9418,7 @@ agent = "unsafe"
     }
 
     #[test]
+    #[cfg(unix)]
     fn stage_provider_homes_follow_each_stages_effective_agent_env() {
         let cfg: Config = toml::from_str(
             r#"
@@ -9453,41 +9453,60 @@ agent = "plain-agent"
 
     #[test]
     fn stage_worker_readiness_reports_a_missing_provider_home_and_accepts_an_existing_one() {
-        let mounts = [
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let worktree = root.join("worktree");
+        let git_common_path = root.join("git-common");
+        let home = root.join("provider-home");
+        let mount = |path: &std::path::Path, ro| {
+            let text = path.to_string_lossy().into_owned();
             thegn_core::sandbox::Mount {
-                host: "/w/t".into(),
-                dest: "/w/t".into(),
-                ro: false,
+                host: text.clone(),
+                dest: text,
+                ro,
                 cache: false,
-            },
-            thegn_core::sandbox::Mount {
-                host: "/g/c".into(),
-                dest: "/g/c".into(),
-                ro: false,
-                cache: false,
-            },
-        ];
-        let worktree = std::path::Path::new("/w/t");
-        let git_common_dir = Some(std::path::Path::new("/g/c"));
-        let home = std::path::Path::new("/provider/home");
+            }
+        };
+        let mounts = [mount(&worktree, false), mount(&git_common_path, false)];
+        let git_common_dir = Some(git_common_path.as_path());
         let missing = stage_worker_readiness(
             true,
             Backend::Bwrap,
             &mounts,
-            worktree,
+            &worktree,
             git_common_dir,
             (true, true),
-            (Some(home), false),
+            (Some(&home), false),
         );
-        let carved = thegn_core::sandbox_worker_ready::with_provider_home_mount(&mounts, home);
+        std::fs::create_dir(&home).unwrap();
+        let carved = thegn_core::sandbox_worker_ready::with_provider_home_mount(&mounts, &home);
         let existing = stage_worker_readiness(
             true,
             Backend::Bwrap,
             &carved,
-            worktree,
+            &worktree,
             git_common_dir,
             (true, true),
-            (Some(home), true),
+            (Some(&home), true),
+        );
+
+        let readonly_home_mounts = [
+            mount(&worktree, false),
+            mount(&git_common_path, false),
+            mount(&home, true),
+        ];
+        let preserved = thegn_core::sandbox_worker_ready::with_provider_home_mount(
+            &readonly_home_mounts,
+            &home,
+        );
+        let existing_but_readonly = stage_worker_readiness(
+            true,
+            Backend::Bwrap,
+            &preserved,
+            &worktree,
+            git_common_dir,
+            (true, true),
+            (Some(&home), true),
         );
 
         assert_eq!(
@@ -9497,6 +9516,10 @@ agent = "plain-agent"
         assert_eq!(
             existing,
             thegn_core::sandbox_worker_ready::WorkerReadiness::Ready
+        );
+        assert_eq!(
+            existing_but_readonly,
+            thegn_core::sandbox_worker_ready::WorkerReadiness::ProviderHomeUnavailable
         );
     }
 

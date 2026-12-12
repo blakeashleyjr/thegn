@@ -139,18 +139,21 @@ pub fn relocated_provider_homes(
     homes
 }
 
-/// Add the path-preserving read-write mount used by a launch for a relocated
-/// credential home. Doctor's remaining check is whether the home exists as a
-/// directory; this mount mirrors the launch carve and makes the path writable.
+/// Apply the path-preserving read-write mount used by a launch for a relocated
+/// credential home. An existing exact destination is preserved, matching
+/// launch behavior; otherwise the launch adds a writable mount. Doctor's
+/// remaining check is whether the home exists as a directory.
 pub fn with_provider_home_mount(mounts: &[Mount], home: &Path) -> Vec<Mount> {
     let text = home.to_string_lossy().into_owned();
     let mut all = mounts.to_vec();
-    all.push(Mount {
-        host: text.clone(),
-        dest: text,
-        ro: false,
-        cache: false,
-    });
+    if !all.iter().any(|mount| mount.dest == text) {
+        all.push(Mount {
+            host: text.clone(),
+            dest: text,
+            ro: false,
+            cache: false,
+        });
+    }
     all
 }
 
@@ -205,6 +208,16 @@ mod tests {
         }
     }
 
+    fn m_path(dest: &Path, ro: bool) -> Mount {
+        let text = dest.to_string_lossy().into_owned();
+        Mount {
+            host: text.clone(),
+            dest: text,
+            ro,
+            cache: false,
+        }
+    }
+
     fn facts<'a>(mounts: &'a [Mount], worktree: &'a Path) -> WorkerFacts<'a> {
         WorkerFacts {
             linux_host: true,
@@ -220,11 +233,13 @@ mod tests {
 
     #[test]
     fn classify_ready_for_a_linked_worktree_with_rw_worktree_and_git_dir() {
-        let mounts = [m("/work/tree", false), m("/git/common", false)];
-        let worktree = Path::new("/work/tree");
+        let root = std::env::temp_dir().join("thegn-worker-readiness");
+        let worktree = root.join("worktree");
+        let common = root.join("git-common");
+        let mounts = [m_path(&worktree, false), m_path(&common, false)];
         let facts = WorkerFacts {
-            git_common_dir: Some(Path::new("/git/common")),
-            ..facts(&mounts, worktree)
+            git_common_dir: Some(&common),
+            ..facts(&mounts, &worktree)
         };
 
         assert_eq!(classify_worker(&facts), WorkerReadiness::Ready);
@@ -285,6 +300,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn classify_bwrap_and_oci_are_both_evaluated_by_mounts() {
         let mounts = [m("/work/tree", false)];
         for backend in [Backend::Bwrap, Backend::Podman] {
@@ -333,10 +349,12 @@ mod tests {
     fn writable_ignores_empty_and_relative_mount_destinations() {
         // An empty dest is a `Path::starts_with` prefix of every path; it must
         // not make an unmounted worktree read as writable.
+        let worktree = std::env::temp_dir().join("thegn-worker-readiness-worktree");
         let empty_dest = [m("", false)];
-        assert!(!writable(&empty_dest, Path::new("/work/tree")));
+        assert!(worktree.is_absolute());
+        assert!(!writable(&empty_dest, &worktree));
         assert_eq!(
-            classify_worker(&facts(&empty_dest, Path::new("/work/tree"))),
+            classify_worker(&facts(&empty_dest, &worktree)),
             WorkerReadiness::CannotWriteWorktree
         );
         // A relative dest cannot cover anything, even a matching relative path.
@@ -345,11 +363,31 @@ mod tests {
         assert!(!writable(&relative, Path::new("/work/tree")));
 
         // An absolute rw mount alongside still works.
-        let mixed = [m("", true), m("/work/tree", false)];
-        assert!(writable(&mixed, Path::new("/work/tree/src")));
+        let source = worktree.join("src");
+        let mixed = [m("", true), m_path(&worktree, false)];
+        assert!(writable(&mixed, &source));
     }
 
     #[test]
+    fn main_checkout_read_only_git_mount_is_not_ready_for_commits() {
+        let worktree = std::env::temp_dir()
+            .join("thegn-worker-readiness-main-checkout")
+            .join("repo");
+        let git_common_dir = worktree.join(".git");
+        let mounts = [m_path(&worktree, false), m_path(&git_common_dir, true)];
+        let facts = WorkerFacts {
+            git_common_dir: Some(&git_common_dir),
+            ..facts(&mounts, &worktree)
+        };
+
+        assert_eq!(
+            classify_worker(&facts),
+            WorkerReadiness::CannotWriteGitMetadata
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn classify_cannot_write_git_metadata_when_the_common_dir_is_ro_or_unmounted() {
         let worktree = Path::new("/work/tree");
         for mounts in [
@@ -369,6 +407,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn classify_ready_when_git_policy_carves_the_commit_paths_out_of_a_ro_common_dir() {
         let worktree = Path::new("/work/tree");
         let carved = [
@@ -398,6 +437,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn classify_config_pin_does_not_make_git_metadata_unwritable() {
         let mounts = [
             m("/work/tree", false),
@@ -414,6 +454,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn classify_most_specific_mount_wins_regardless_of_order() {
         let child_before_parent = [m("/work/tree/cache", true), m("/work/tree", false)];
         assert!(!writable(
@@ -430,6 +471,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn classify_callback_missing_is_unavailable() {
         let mounts = [m("/work/tree", false)];
         let facts = WorkerFacts {
@@ -444,6 +486,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn classify_provider_home_missing_or_unwritable() {
         let worktree = Path::new("/work/tree");
         let provider_home = Path::new("/provider/home");
@@ -471,18 +514,22 @@ mod tests {
 
     #[test]
     fn relocated_provider_homes_keeps_absolute_home_vars_in_order_without_duplicates() {
+        let root = std::env::temp_dir().join("thegn-relocated-homes");
+        let codex = root.join("codex").to_string_lossy().into_owned();
+        let claude = root.join("claude").to_string_lossy().into_owned();
+        let other = root.join("other").to_string_lossy().into_owned();
         let env = vec![
-            ("CODEX_HOME".to_owned(), "/h/codex".to_owned()),
-            ("OTHER".to_owned(), "/x".to_owned()),
-            ("CLAUDE_CONFIG_DIR".to_owned(), "/h/claude".to_owned()),
-            ("CODEX_HOME".to_owned(), "/h/codex".to_owned()),
+            ("CODEX_HOME".to_owned(), codex.clone()),
+            ("OTHER".to_owned(), other),
+            ("CLAUDE_CONFIG_DIR".to_owned(), claude.clone()),
+            ("CODEX_HOME".to_owned(), codex.clone()),
         ];
 
         assert_eq!(
             relocated_provider_homes(&env, &["CODEX_HOME", "CLAUDE_CONFIG_DIR"]),
             vec![
-                std::path::PathBuf::from("/h/codex"),
-                std::path::PathBuf::from("/h/claude"),
+                std::path::PathBuf::from(codex),
+                std::path::PathBuf::from(claude)
             ]
         );
     }
@@ -491,7 +538,13 @@ mod tests {
     fn relocated_provider_homes_ignores_relative_unset_and_non_home_keys() {
         let env = vec![
             ("CODEX_HOME".to_owned(), ".codex".to_owned()),
-            ("PATH".to_owned(), "/usr/bin".to_owned()),
+            (
+                "PATH".to_owned(),
+                std::env::temp_dir()
+                    .join("bin")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
         ];
 
         assert!(relocated_provider_homes(&env, &["CODEX_HOME"]).is_empty());
@@ -499,20 +552,23 @@ mod tests {
     }
 
     #[test]
-    fn with_provider_home_mount_appends_a_path_preserving_rw_mount_and_makes_the_home_writable() {
-        let mounts = [m("/work/tree", false)];
-        let home = Path::new("/provider/home");
-        let carved = with_provider_home_mount(&mounts, home);
+    fn with_provider_home_mount_adds_rw_mount_and_preserves_existing_destination() {
+        let root = std::env::temp_dir().join("thegn-worker-readiness-home");
+        let worktree = root.join("worktree");
+        let home = root.join("provider-home");
+        let mounts = [m_path(&worktree, false)];
+        let carved = with_provider_home_mount(&mounts, &home);
+        let home_text = home.to_string_lossy().into_owned();
 
         assert_eq!(carved.len(), 2);
-        assert_eq!(carved[1].host, "/provider/home");
-        assert_eq!(carved[1].dest, "/provider/home");
+        assert_eq!(carved[1].host.as_str(), home_text.as_str());
+        assert_eq!(carved[1].dest.as_str(), home_text.as_str());
         assert!(!carved[1].ro);
 
         let provider_home = WorkerFacts {
-            provider_home: Some(home),
+            provider_home: Some(&home),
             provider_home_exists: true,
-            ..facts(&mounts, Path::new("/work/tree"))
+            ..facts(&mounts, &worktree)
         };
         let carved_provider_home = WorkerFacts {
             mounts: &carved,
@@ -524,15 +580,30 @@ mod tests {
         );
         assert_eq!(
             classify_worker(&WorkerFacts {
-                provider_home: Some(home),
+                provider_home: Some(&home),
                 provider_home_exists: true,
-                ..facts(&mounts, Path::new("/work/tree"))
+                ..facts(&mounts, &worktree)
+            }),
+            WorkerReadiness::ProviderHomeUnavailable
+        );
+
+        let readonly_home = [m_path(&worktree, false), m_path(&home, true)];
+        let preserved = with_provider_home_mount(&readonly_home, &home);
+        assert_eq!(preserved.len(), readonly_home.len());
+        assert!(preserved[1].ro);
+        assert_eq!(
+            classify_worker(&WorkerFacts {
+                mounts: &preserved,
+                provider_home: Some(&home),
+                provider_home_exists: true,
+                ..facts(&preserved, &worktree)
             }),
             WorkerReadiness::ProviderHomeUnavailable
         );
     }
 
     #[test]
+    #[cfg(unix)]
     fn classify_check_order_is_stable() {
         let mounts = [m("/work/tree", true)];
         let first_failure = WorkerFacts {
