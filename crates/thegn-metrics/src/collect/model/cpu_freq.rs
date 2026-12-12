@@ -17,10 +17,8 @@ pub fn mean_mhz(khz: &[u64]) -> Option<u64> {
     if khz.is_empty() {
         return None;
     }
-    let sum = khz
-        .iter()
-        .fold(0_u64, |sum, value| sum.saturating_add(*value));
-    Some(sum / khz.len() as u64 / 1000)
+    let sum = khz.iter().fold(0_u128, |sum, value| sum + u128::from(*value));
+    Some((sum / khz.len() as u128 / 1000) as u64)
 }
 impl CpuFreqPart {
     pub fn mean_cur_mhz(&self) -> Option<u64> {
@@ -28,10 +26,10 @@ impl CpuFreqPart {
             .policies
             .iter()
             .filter_map(|policy| policy.cur_khz)
-            .fold((0_u64, 0_u64), |(sum, count), value| {
-                (sum.saturating_add(value), count + 1)
+            .fold((0_u128, 0_u128), |(sum, count), value| {
+                (sum + u128::from(value), count + 1)
             });
-        (count > 0).then(|| sum / count / 1000)
+        (count > 0).then(|| (sum / count / 1000) as u64)
     }
     /// Mean current frequency (MHz) over the policies of `class` that report
     /// one; `None` when no such policy has a current value.
@@ -41,10 +39,10 @@ impl CpuFreqPart {
             .iter()
             .filter(|policy| policy.core_class == class)
             .filter_map(|policy| policy.cur_khz)
-            .fold((0_u64, 0_u64), |(sum, count), value| {
-                (sum.saturating_add(value), count + 1)
+            .fold((0_u128, 0_u128), |(sum, count), value| {
+                (sum + u128::from(value), count + 1)
             });
-        (count > 0).then(|| sum / count / 1000)
+        (count > 0).then(|| (sum / count / 1000) as u64)
     }
     pub fn max_cur_khz(&self) -> Option<u64> {
         self.policies.iter().filter_map(|p| p.cur_khz).max()
@@ -158,10 +156,10 @@ mod tests {
             ],
             ..CpuFreqPart::default()
         };
-        // Sum saturates at u64::MAX; mean = MAX / 2 / 1000.
+        // The u128 sum keeps the mean of both readings representable.
         assert_eq!(
             part.class_mean_cur_mhz(CoreClass::Performance),
-            Some(u64::MAX / 2 / 1000)
+            Some(u64::MAX / 1000)
         );
     }
     #[test]
@@ -174,8 +172,8 @@ mod tests {
             policies: vec![huge, huge],
             ..CpuFreqPart::default()
         };
-        assert_eq!(part.mean_cur_mhz(), Some(u64::MAX / 2 / 1000));
-        assert_eq!(mean_mhz(&[u64::MAX, u64::MAX]), Some(u64::MAX / 2 / 1000));
+        assert_eq!(part.mean_cur_mhz(), Some(u64::MAX / 1000));
+        assert_eq!(mean_mhz(&[u64::MAX, u64::MAX]), Some(u64::MAX / 1000));
     }
     #[test]
     fn part_clears_values_and_retains_policy_capacity() {
