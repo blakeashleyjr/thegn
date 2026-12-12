@@ -1545,9 +1545,11 @@ test-nix-metadata:
 
 # The remote-parity TUI probe drives a real pty; every child gets a throwaway
 # HOME, config and state so the owner's thegn is never written. Pure Python.
-test-remote-parity-selftest:
+# The self-test drives a real daemon, so it builds first and names the fresh
+# binary (THE-3115); without THEGN_BIN it fell back to a `thegn` on PATH.
+test-remote-parity-selftest: build
     bash test/remote-parity-startup-test.sh
-    test/remote-parity.sh --self-test
+    THEGN_BIN="{{bin}}" test/remote-parity.sh --self-test
 
 test-remote-parity-tui:
     python3 -B test/remote_parity_tui_test.py
