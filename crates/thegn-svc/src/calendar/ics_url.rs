@@ -188,7 +188,7 @@ impl CalendarBackend for IcsUrlBackend {
                 // Nothing changed. Return the SAME token and `unchanged`, so the
                 // caller leaves the cache exactly as it is rather than reading an
                 // empty page as "the calendar was emptied".
-                return Ok(EventPage::unchanged(sync_token));
+                return EventPage::unchanged(sync_token, &self.admission);
             }
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED
                 || resp.status() == reqwest::StatusCode::FORBIDDEN

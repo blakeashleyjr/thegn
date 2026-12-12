@@ -563,7 +563,14 @@ fn a_304_advances_the_stamp_without_touching_the_events() {
     );
     let before = t.db.get_calendar_sync("work").unwrap().unwrap().fetched_at;
 
-    let not_modified = EventPage::unchanged("etag-1");
+    let not_modified = EventPage::unchanged(
+        "etag-1",
+        &thegn_svc::calendar::AccountAdmission::isolated(
+            thegn_core::calendar::AdmissionBudget::default(),
+            thegn_core::calendar::Tz::UTC,
+        ),
+    )
+    .unwrap();
     assert!(
         !apply_page(&t.db, "work", "ics_url", &not_modified, from, to),
         "nothing changed, so no repaint"
@@ -1504,7 +1511,14 @@ fn an_unchanged_page_advances_the_cursor_without_a_repaint() {
         &t.db,
         "work",
         "ics",
-        &EventPage::unchanged("tok-2"),
+        &EventPage::unchanged(
+            "tok-2",
+            &thegn_svc::calendar::AccountAdmission::isolated(
+                thegn_core::calendar::AdmissionBudget::default(),
+                thegn_core::calendar::Tz::UTC,
+            ),
+        )
+        .unwrap(),
         from,
         to,
     ));

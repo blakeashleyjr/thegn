@@ -4534,7 +4534,30 @@ fn page_construction_rejects_contradictory_modes() {
     assert!(ev(PageMode::Snapshot, vec!["a".into()]).is_err());
     assert!(ev(PageMode::Reset, vec!["a".into()]).is_err());
     assert!(ev(PageMode::Unchanged, vec![]).is_err());
-    assert!(EventPage::unchanged("t").is_unchanged());
+    assert!(EventPage::unchanged("t", &adm()).unwrap().is_unchanged());
+}
+
+#[test]
+fn unchanged_page_retains_admission_for_its_sync_token() {
+    let admission = adm();
+    let token = "cursor";
+    let page = EventPage::unchanged(token, &admission).unwrap();
+
+    assert_eq!(page.reserved(), (0, token.len()));
+    assert_eq!(admission.pool().in_use(), page.reserved());
+    drop(page);
+    assert_eq!(admission.pool().in_use(), (0, 0));
+}
+
+#[test]
+fn unchanged_page_rejects_a_sync_token_over_the_account_byte_budget() {
+    let admission = adm();
+    let token = "x".repeat(AdmissionBudget::default().account_bytes() + 1);
+
+    assert!(matches!(
+        EventPage::unchanged(token, &admission),
+        Err(CalendarError::Admission(_))
+    ));
 }
 
 #[test]
