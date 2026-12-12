@@ -143,10 +143,34 @@ pub fn parse_any(path: &Path, src: &str) -> Result<Vec<ImportedLayout>> {
     }
 }
 
+/// The largest project file discovery reads. Real tmuxinator/sesh files are a
+/// few KiB; anything bigger is skipped rather than slurped.
+pub const MAX_LAYOUT_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Read `path` only if it is a regular file (symlinks followed) no larger than
+/// [`MAX_LAYOUT_FILE_BYTES`]. A FIFO, socket or device named `*.yml` would
+/// otherwise block `read_to_string` forever (opening a FIFO for reading waits
+/// for a writer) or read without bound, on the thread that opened the picker.
+fn read_layout_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_LAYOUT_FILE_BYTES {
+        return None;
+    }
+    let mut src = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_LAYOUT_FILE_BYTES + 1)
+        .read_to_string(&mut src)
+        .ok()?;
+    (src.len() as u64 <= MAX_LAYOUT_FILE_BYTES).then_some(src)
+}
+
 /// Discover importable layouts under the conventional config locations:
 /// `<config_home>/tmuxinator/*.yml|*.yaml` and `<config_home>/sesh/sesh.toml`.
-/// Best-effort: unreadable or malformed files are skipped (an import offer
-/// must never break the new-worktree flow). Sorted by name for a stable list.
+/// Best-effort: unreadable, malformed, oversized or non-regular files are
+/// skipped (an import offer must never break or hang the new-worktree flow).
+/// Sorted by name for a stable list.
 pub fn discover_layouts(config_home: &Path) -> Vec<ImportedLayout> {
     let mut out: Vec<ImportedLayout> = Vec::new();
     let tmuxinator_dir = config_home.join("tmuxinator");
@@ -161,7 +185,7 @@ pub fn discover_layouts(config_home: &Path) -> Vec<ImportedLayout> {
             if ext != "yml" && ext != "yaml" {
                 continue;
             }
-            if let Ok(src) = std::fs::read_to_string(&path)
+            if let Some(src) = read_layout_file(&path)
                 && let Ok(layout) = parse_tmuxinator(&src)
             {
                 out.push(layout);
@@ -169,7 +193,7 @@ pub fn discover_layouts(config_home: &Path) -> Vec<ImportedLayout> {
         }
     }
     let sesh_file = config_home.join("sesh/sesh.toml");
-    if let Ok(src) = std::fs::read_to_string(&sesh_file)
+    if let Some(src) = read_layout_file(&sesh_file)
         && let Ok(layouts) = parse_sesh(&src)
     {
         out.extend(layouts);
@@ -341,6 +365,68 @@ name = "scratch"
         );
         // A missing config home is just an empty offer.
         assert!(discover_layouts(&home.join("missing")).is_empty());
+        let _ = std::fs::remove_dir_all(&home); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    #[test]
+    fn discover_layouts_skips_oversized_files() {
+        let home = std::env::temp_dir().join(format!("tg-layouts-big-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home); // best-effort: test setup: fresh scratch dir
+        std::fs::create_dir_all(home.join("tmuxinator")).unwrap();
+        std::fs::create_dir_all(home.join("sesh")).unwrap();
+        // Valid YAML/TOML, padded past the cap with a comment.
+        let pad = "#".repeat(MAX_LAYOUT_FILE_BYTES as usize);
+        std::fs::write(
+            home.join("tmuxinator/huge.yml"),
+            format!("name: huge\nwindows:\n  - a: ls\n{pad}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("sesh/sesh.toml"),
+            format!("[[session]]\nname = \"bigsesh\"\n{pad}\n"),
+        )
+        .unwrap();
+        std::fs::write(home.join("tmuxinator/small.yml"), "name: small\n").unwrap();
+        let found = discover_layouts(&home);
+        assert_eq!(
+            found.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+            vec!["small"],
+            "files over MAX_LAYOUT_FILE_BYTES are skipped"
+        );
+        let _ = std::fs::remove_dir_all(&home); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    #[test]
+    fn discover_layouts_does_not_block_on_a_fifo() {
+        let home = std::env::temp_dir().join(format!("tg-layouts-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home); // best-effort: test setup: fresh scratch dir
+        std::fs::create_dir_all(home.join("tmuxinator")).unwrap();
+        std::fs::write(home.join("tmuxinator/ok.yml"), "name: ok\n").unwrap();
+        let fifo = home.join("tmuxinator/pipe.yml");
+        // No mkfifo (e.g. Windows): nothing to prove on this platform.
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            let _ = std::fs::remove_dir_all(&home); // best-effort: test cleanup
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let scan = home.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(discover_layouts(&scan)); // best-effort: receiver may have timed out
+        });
+        let found = rx.recv_timeout(std::time::Duration::from_secs(5));
+        if found.is_err() {
+            // Unblock the stuck reader so the thread can finish.
+            let _ = std::fs::write(&fifo, "name: x\n"); // best-effort: test cleanup
+        }
+        let found = found.expect("discover_layouts blocked opening a FIFO");
+        assert_eq!(
+            found.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+            vec!["ok"]
+        );
         let _ = std::fs::remove_dir_all(&home); // best-effort: test cleanup: scratch removal must never fail the test
     }
 }
