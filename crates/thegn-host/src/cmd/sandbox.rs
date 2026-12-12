@@ -219,7 +219,7 @@ fn gc() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("worktrees query failed, refusing to sweep: {e}"))?;
     let worktrees: Vec<String> = rows.into_iter().map(|r| r.worktree).collect();
     let report = sandbox::run_gc_detailed(&worktrees);
-    if report.removed.is_empty() && report.unverified.is_empty() {
+    if report.removed.is_empty() && report.failed.is_empty() && report.unverified.is_empty() {
         outln!("sandbox gc: no orphan containers to remove");
         return Ok(());
     }
@@ -229,6 +229,15 @@ fn gc() -> Result<()> {
         outln!("  {backend}: {} — {}", removed.len(), removed.join(", "));
     }
     outln!("sandbox gc: removed {total} orphan container(s)");
+    if !report.failed.is_empty() {
+        for (backend, names) in &report.failed {
+            outln!(
+                "  {backend}: failed to remove {} — {}",
+                names.len(),
+                names.join(", ")
+            );
+        }
+    }
     if !report.unverified.is_empty() {
         for (backend, names) in &report.unverified {
             outln!(
@@ -242,6 +251,16 @@ fn gc() -> Result<()> {
             "(older thegn, another profile/user, or a remote or pre-label compose service). ",
             "If one is yours and unused, remove it with your runtime's `rm -f <name>`."
         ));
+    }
+    if !report.failed.is_empty() {
+        anyhow::bail!(
+            "sandbox gc could not remove {} orphan container(s)",
+            report
+                .failed
+                .iter()
+                .map(|(_, names)| names.len())
+                .sum::<usize>()
+        );
     }
     Ok(())
 }

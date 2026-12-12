@@ -3908,7 +3908,9 @@ fn wrap_script_skips_exec_for_or_and_pipe_fallbacks() {
 fn wrap_script_devenv_runs_a_compound_inner_inside_devenv() {
     use std::os::unix::fs::PermissionsExt;
     let dir = private_tempdir();
-    let devenv = dir.path().join("devenv");
+    let spaced = dir.path().join("path with spaces");
+    std::fs::create_dir(&spaced).unwrap();
+    let devenv = spaced.join("devenv");
     // `devenv shell -- <cmd…>`: drop `shell --`, mark the env, exec the command.
     std::fs::write(&devenv, "#!/bin/sh\nshift 2\nIN_DEVENV=1 exec \"$@\"\n").unwrap();
     std::fs::set_permissions(&devenv, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3928,7 +3930,23 @@ fn wrap_script_devenv_runs_a_compound_inner_inside_devenv() {
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "stderr: {}\nscript:\n{script}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(stdout, "first:1\nsecond1\n", "script:\n{script}");
+}
+
+#[test]
+fn wrap_script_leaves_oci_login_snippet_in_charge_of_toolchain_fallbacks() {
+    let mut s = spec(Backend::Podman);
+    s.devenv = true;
+    s.devenv_path = Some("/devenv path/devenv".into());
+    let login = "# thegn-oci-login-snippet\nexec sh -lc \"$sel\"";
+    let wrapped = wrap_script(&s, login);
+    assert!(wrapped.ends_with(login), "login snippet changed: {wrapped}");
+    assert!(!wrapped.contains("exec '/devenv path/devenv'"), "{wrapped}");
 }
 
 #[test]
@@ -6353,44 +6371,76 @@ fn vpn_staging_sweep_removes_old_unlisted_and_gc_removed_sidecars() {
 /// claimed a removal that never happened.
 #[cfg(unix)]
 #[test]
-fn gc_failed_rm_is_not_reported_removed_and_keeps_vpn_staging() {
-    use std::time::{Duration, SystemTime};
+fn gc_removals_report_per_backend_and_only_sweep_names_gone_everywhere() {
+    use std::time::SystemTime;
     let parent = private_tempdir();
     let vpn = parent.path().join("thegn/vpn");
     std::fs::create_dir_all(&vpn).unwrap();
-    let gone = vpn.join("thegn-gone-tgvpn");
-    let stuck = vpn.join("thegn-stuck-tgvpn");
-    for dir in [&gone, &stuck] {
-        std::fs::create_dir(dir).unwrap();
+    let shared = "thegn-same-tgvpn".to_string();
+    let gone = "thegn-gone-tgvpn".to_string();
+    let all_failed = "thegn-failed-tgvpn".to_string();
+    for name in [&shared, &gone, &all_failed] {
+        let dir = vpn.join(name);
+        std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("secret"), b"staged").unwrap();
     }
-    let mut attempted = Vec::new();
-    let removed = remove_gc_orphans(
+    let listed =
+        std::collections::HashSet::from([shared.clone(), gone.clone(), all_failed.clone()]);
+    let (removed, failed, _, _) = gc_remove_and_sweep(
         vec![
-            "thegn-gone-tgvpn".to_string(),
-            "thegn-stuck-tgvpn".to_string(),
+            GcBackendPlan {
+                backend: Backend::Podman,
+                listed: vec![shared.clone(), gone.clone(), all_failed.clone()],
+                remove: vec![shared.clone(), gone.clone(), all_failed.clone()],
+                unverified: Vec::new(),
+            },
+            GcBackendPlan {
+                backend: Backend::PodmanRootful,
+                listed: vec![shared.clone(), gone.clone(), all_failed.clone()],
+                remove: vec![shared.clone(), gone.clone(), all_failed.clone()],
+                unverified: Vec::new(),
+            },
         ],
-        |name| {
-            attempted.push(name.to_string());
-            name == "thegn-gone-tgvpn"
+        Some(listed),
+        parent.path(),
+        SystemTime::now(),
+        |backend, name| {
+            (backend == Backend::Podman && name == shared.as_str()) || name == gone.as_str()
         },
     );
-    assert_eq!(attempted, ["thegn-gone-tgvpn", "thegn-stuck-tgvpn"]);
-    assert_eq!(removed, ["thegn-gone-tgvpn"]);
-    let listed = std::collections::HashSet::from([
-        "thegn-gone-tgvpn".to_string(),
-        "thegn-stuck-tgvpn".to_string(),
-    ]);
-    sweep_orphan_vpn_staging_in(
-        parent.path(),
-        std::path::Path::new("thegn/vpn"),
-        Some(&listed),
-        &removed,
-        SystemTime::now(),
-        Duration::from_secs(3600),
+    assert_eq!(
+        removed,
+        [
+            ("podman-rootless", vec![shared.clone(), gone.clone()]),
+            ("podman-rootful", vec![gone.clone()]),
+        ]
     );
-    assert!(!gone.exists());
-    assert!(stuck.join("secret").is_file());
+    assert_eq!(
+        failed,
+        [
+            ("podman-rootless", vec![all_failed.clone()]),
+            ("podman-rootful", vec![shared.clone(), all_failed.clone()]),
+        ]
+    );
+    assert!(!vpn.join(&gone).exists());
+    assert!(vpn.join(&shared).join("secret").is_file());
+    assert!(vpn.join(&all_failed).join("secret").is_file());
+
+    let (removed, failed, _, _) = gc_remove_and_sweep(
+        vec![GcBackendPlan {
+            backend: Backend::Docker,
+            listed: vec![all_failed.clone()],
+            remove: vec![all_failed.clone()],
+            unverified: Vec::new(),
+        }],
+        Some(std::collections::HashSet::from([all_failed.clone()])),
+        parent.path(),
+        SystemTime::now(),
+        |_, _| false,
+    );
+    assert!(removed.is_empty());
+    assert_eq!(failed, [("docker", vec![all_failed.clone()])]);
+    assert!(vpn.join(&all_failed).join("secret").is_file());
 }
 
 #[cfg(unix)]
