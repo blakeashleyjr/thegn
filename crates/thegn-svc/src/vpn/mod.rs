@@ -452,7 +452,7 @@ impl VpnProvider for BuiltinProvider<'_> {
 
     fn down(&self, rt: &OciRuntime, container: &str) -> Result<()> {
         // De-register the ephemeral node before the container is removed.
-        if let Some(argv) = deregister_argv(self.spec) {
+        if let Some(argv) = deregister_argv(self.spec, container) {
             let _ = exec_in(rt, container, &argv); // best-effort: dereg during teardown; container is about to be removed
         }
         remove_sidecar_record(rt, container);
@@ -1183,6 +1183,12 @@ fn plan_tailscale(
     })
 }
 
+/// A configured host path for a read-only bind mount, with a leading `~`
+/// expanded: the OCI runtime treats an unexpanded `~/x` as a volume name.
+fn host_config_path(path: &str) -> String {
+    thegn_core::util::expand_tilde(path.trim())
+}
+
 fn plan_wireguard(
     w: &thegn_core::config::WireguardConfig,
     container: &str,
@@ -1200,7 +1206,7 @@ fn plan_wireguard(
         )
     } else if !w.config_path.trim().is_empty() {
         (
-            vec![(w.config_path.trim().to_string(), dest.clone())],
+            vec![(host_config_path(&w.config_path), dest.clone())],
             Vec::new(),
         )
     } else {
@@ -1238,7 +1244,7 @@ fn plan_openvpn(
         bail!("vpn: openvpn requires config_path");
     }
     let dest = "/vpn/config.ovpn".to_string();
-    let mut mounts = vec![(o.config_path.trim().to_string(), dest.clone())];
+    let mut mounts = vec![(host_config_path(&o.config_path), dest.clone())];
     let mut command = vec!["openvpn".into(), "--config".into(), dest];
     if !o.auth_user_pass.trim().is_empty() {
         let creds = require_secret(&o.auth_user_pass, "openvpn auth_user_pass")?;
@@ -1441,9 +1447,19 @@ fn expand_templates(s: &str, container: &str, hostname: &str) -> String {
         .replace("{worktree}", hostname)
 }
 
-/// The de-registration command run inside the sidecar on teardown (ephemeral
-/// nodes), or `None` when the provider has nothing to do.
-fn deregister_argv(spec: &VpnSpec) -> Option<Vec<String>> {
+/// The teardown command run inside the sidecar: a custom provider's `down`
+/// (always, with its template vars expanded like `up`/`ready_check`), or the
+/// de-registration of an ephemeral node. `None` when there is nothing to do.
+fn deregister_argv(spec: &VpnSpec, container: &str) -> Option<Vec<String>> {
+    if let VpnParams::Custom(c) = &spec.params {
+        return (!c.down.trim().is_empty()).then(|| {
+            vec![
+                "sh".into(),
+                "-c".into(),
+                expand_templates(&c.down, container, &spec.hostname),
+            ]
+        });
+    }
     if !spec.ephemeral {
         return None;
     }
@@ -1455,9 +1471,6 @@ fn deregister_argv(spec: &VpnSpec) -> Option<Vec<String>> {
             "leave".into(),
             z.network_id.trim().into(),
         ]),
-        VpnParams::Custom(c) if !c.down.trim().is_empty() => {
-            Some(vec!["sh".into(), "-c".into(), c.down.clone()])
-        }
         _ => None,
     }
 }

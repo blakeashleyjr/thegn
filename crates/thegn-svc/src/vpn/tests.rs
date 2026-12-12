@@ -768,6 +768,74 @@ fn custom_plan_expands_templates_and_requires_up() {
     }
 }
 
+/// Regression: the custom `down` command expands `{name}`/`{netns}`/
+/// `{worktree}` like `up`/`ready_check`, and runs on teardown even when the
+/// node is not ephemeral (the config documents it as the teardown command).
+#[test]
+fn custom_down_expands_templates_and_ignores_ephemeral() {
+    let mut c = VpnConfig {
+        provider: VpnProviderKind::Custom,
+        ..VpnConfig::default()
+    };
+    c.custom = CustomVpnConfig {
+        image: "docker.io/me/tunnel".into(),
+        up: "mytunnel up".into(),
+        down: "mytunnel down --id {name} --ns {netns} --host {worktree}".into(),
+        ..CustomVpnConfig::default()
+    };
+    for ephemeral in [true, false] {
+        c.ephemeral = ephemeral;
+        let argv = deregister_argv(&spec(c.clone()), "the-sidecar").expect("custom down runs");
+        assert_eq!(
+            argv,
+            vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "mytunnel down --id the-sidecar --ns the-sidecar --host thegn-repo-feat"
+                    .to_string(),
+            ],
+            "ephemeral = {ephemeral}"
+        );
+    }
+    c.custom.down = "  ".into();
+    assert!(deregister_argv(&spec(c), "the-sidecar").is_none());
+}
+
+/// Ephemeral de-registration of a managed provider stays gated on `ephemeral`.
+#[test]
+fn managed_deregister_is_gated_on_ephemeral() {
+    let mut c = ts_cfg();
+    assert!(deregister_argv(&spec(c.clone()), "c-tgvpn").is_some());
+    c.ephemeral = false;
+    assert!(deregister_argv(&spec(c), "c-tgvpn").is_none());
+}
+
+/// Regression: a `~/…` `config_path` is expanded before it becomes a bind
+/// mount source; podman/docker read an unexpanded `~/x` as a volume name.
+#[test]
+fn config_path_mount_sources_expand_tilde() {
+    let mut wg = VpnConfig {
+        provider: VpnProviderKind::Wireguard,
+        ..VpnConfig::default()
+    };
+    wg.wireguard.config_path = " ~/vpn/dev.conf ".into();
+    let mut ovpn = VpnConfig {
+        provider: VpnProviderKind::Openvpn,
+        ..VpnConfig::default()
+    };
+    ovpn.openvpn.config_path = "~/vpn/dev.ovpn".into();
+    for (cfg, file) in [(wg, "dev.conf"), (ovpn, "dev.ovpn")] {
+        let plan = for_provider(&spec(cfg)).sidecar_plan("c-tgvpn").unwrap();
+        let (host, _) = &plan.mounts[0];
+        assert_eq!(
+            Path::new(host),
+            thegn_core::util::home().join("vpn").join(file),
+            "{host}"
+        );
+        assert!(!host.starts_with('~'), "{host}");
+    }
+}
+
 #[test]
 fn in_container_mode_moves_caps_to_worktree() {
     let mut c = ts_cfg();
