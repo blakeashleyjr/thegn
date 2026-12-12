@@ -285,13 +285,30 @@ fn note_cycle_failure(worktree: &str, error: &anyhow::Error) -> String {
     warning
 }
 
-fn spawn_cycle(cfg: Config, cycle: Cycle) {
-    if IN_FLIGHT.swap(true, Ordering::SeqCst) {
-        return;
+/// Holds the process-wide `IN_FLIGHT` claim; dropping it releases the claim,
+/// so a cycle that panics (or a thread that fails to spawn) cannot leave
+/// hibernation disabled for the rest of the process.
+struct InFlight;
+
+impl InFlight {
+    fn claim() -> Option<Self> {
+        (!IN_FLIGHT.swap(true, Ordering::SeqCst)).then_some(Self)
     }
-    thegn_core::thread_name::spawn_named("thegn-hibernate", move || {
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
+
+fn spawn_cycle(cfg: Config, cycle: Cycle) {
+    let Some(claim) = InFlight::claim() else {
+        return;
+    };
+    let spawned = thegn_core::thread_name::try_spawn_named("thegn-hibernate", move || {
+        let _claim = claim;
         crate::platform::qos::set_self(crate::platform::qos::Qos::Background); // Background: idle hibernation housekeeping.
-        let done = || IN_FLIGHT.store(false, Ordering::SeqCst);
         match cycle {
             Cycle::Hibernate { worktree, env_name } => {
                 if let Err(e) = hibernate_one(&cfg, &worktree, &env_name) {
@@ -308,14 +325,14 @@ fn spawn_cycle(cfg: Config, cycle: Cycle) {
                         let _ = db.delete_hibernation(&worktree); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
                     }
                 }
-                done();
             }
-            Cycle::FinishDestroy(row) => {
-                finish_destroy(&cfg, &row);
-                done();
-            }
+            Cycle::FinishDestroy(row) => finish_destroy(&cfg, &row),
         }
     });
+    // A refused spawn drops the closure, and with it the claim.
+    if let Err(error) = spawned {
+        tracing::warn!(target: "thegn::hibernate", %error, "hibernation pass skipped: could not start its thread");
+    }
 }
 
 /// Complete a `destroying` row: the snapshot already verified, only the
@@ -953,55 +970,39 @@ fn capture_to_store(
         getrandom::fill(&mut generation)
             .map_err(|error| anyhow::anyhow!("generate snapshot generation: {error}"))?;
         let generation = generation_hex(generation);
-        let id_probe = SnapshotManifest::new(head, &report.branch, created_at, Vec::new())
-            .with_generation(&generation);
-
-        let mut metas: Vec<ArtifactMeta> = Vec::new();
-        for a in &report.artifacts {
-            let path = syncstate::staged_artifact_path(&dir, &a.name);
-            let data = block_on_provider(|| async {
-                tokio::time::timeout(READ_TIMEOUT, provider.read(id, &path))
-                    .await
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("download of {path} timed out")))
-            })?;
-            if data.len() as u64 != a.bytes {
-                anyhow::bail!(
-                    "artifact {}: downloaded {} bytes, sandbox reported {}",
-                    a.name,
-                    data.len(),
-                    a.bytes
-                );
-            }
-            let sha = hex_sha256(&data);
-            if !sha.eq_ignore_ascii_case(&a.sha256) {
-                anyhow::bail!("artifact {}: checksum mismatch across transport", a.name);
-            }
-            if a.name == "bundle" {
-                verify_bundle_shape(&data)?;
-            }
-            store.put(key, &id_probe.id, &a.name, &data)?;
-            metas.push(ArtifactMeta {
-                name: a.name.clone(),
-                bytes: a.bytes,
-                sha256: sha,
-            });
-        }
-
-        let manifest = SnapshotManifest::new(head, &report.branch, created_at, metas)
-            .with_generation(&generation);
-        store.put_manifest(key, &manifest)?;
-
-        if let Err(error) = verify_published(store, key, &manifest) {
-            if let Err(cleanup) = store.delete(key, &manifest.id) {
-                tracing::debug!(
-                    target: "thegn::hibernate",
-                    %cleanup,
-                    id = %manifest.id,
-                    "could not delete an unverified snapshot generation"
-                );
-            }
-            return Err(error);
-        }
+        let manifest = publish_generation(
+            store,
+            key,
+            &report.artifacts,
+            |artifacts| {
+                SnapshotManifest::new(head, &report.branch, created_at, artifacts)
+                    .with_generation(&generation)
+            },
+            |a| {
+                let path = syncstate::staged_artifact_path(&dir, &a.name);
+                let data = block_on_provider(|| async {
+                    tokio::time::timeout(READ_TIMEOUT, provider.read(id, &path))
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("download of {path} timed out")))
+                })?;
+                if data.len() as u64 != a.bytes {
+                    anyhow::bail!(
+                        "artifact {}: downloaded {} bytes, sandbox reported {}",
+                        a.name,
+                        data.len(),
+                        a.bytes
+                    );
+                }
+                let sha = hex_sha256(&data);
+                if !sha.eq_ignore_ascii_case(&a.sha256) {
+                    anyhow::bail!("artifact {}: checksum mismatch across transport", a.name);
+                }
+                if a.name == "bundle" {
+                    verify_bundle_shape(&data)?;
+                }
+                Ok((data, sha))
+            },
+        )?;
 
         // Retention: prune older snapshots only after this one reads back intact.
         match store.list(key) {
@@ -1032,6 +1033,54 @@ fn capture_to_store(
     )
     .map(|_| ());
     finish_capture(capture, cleanup, &dir)
+}
+
+/// Write one snapshot generation: every artifact `fetch` returns (verified
+/// bytes plus their sha256), then the manifest `manifest_for` builds from the
+/// artifact metadata, then a read-back. Any failure deletes the whole
+/// generation — artifacts already written included — because `list` only sees
+/// manifests, so retention could never prune a manifest-less generation.
+fn publish_generation(
+    store: &dyn SnapshotStore,
+    key: &SnapshotKey,
+    artifacts: &[syncstate::CaptureArtifact],
+    manifest_for: impl Fn(Vec<ArtifactMeta>) -> SnapshotManifest,
+    mut fetch: impl FnMut(&syncstate::CaptureArtifact) -> anyhow::Result<(Vec<u8>, String)>,
+) -> anyhow::Result<SnapshotManifest> {
+    // The id depends only on head, time and generation, never on artifacts.
+    let id = manifest_for(Vec::new()).id;
+    let publish = (|| -> anyhow::Result<SnapshotManifest> {
+        let mut metas: Vec<ArtifactMeta> = Vec::new();
+        for a in artifacts {
+            let (data, sha) = fetch(a)?;
+            store.put(key, &id, &a.name, &data)?;
+            metas.push(ArtifactMeta {
+                name: a.name.clone(),
+                bytes: a.bytes,
+                sha256: sha,
+            });
+        }
+        let manifest = manifest_for(metas);
+        anyhow::ensure!(
+            manifest.id == id,
+            "snapshot id changed while publishing ({id} -> {})",
+            manifest.id
+        );
+        store.put_manifest(key, &manifest)?;
+        verify_published(store, key, &manifest)?;
+        Ok(manifest)
+    })();
+    if publish.is_err()
+        && let Err(cleanup) = store.delete(key, &id)
+    {
+        tracing::debug!(
+            target: "thegn::hibernate",
+            %cleanup,
+            id = %id,
+            "could not delete an unpublished snapshot generation"
+        );
+    }
+    publish
 }
 
 fn hex_sha256(data: &[u8]) -> String {
@@ -1538,6 +1587,106 @@ mod tests {
         let error = verify_published(&store, &key, &manifest).unwrap_err();
         assert!(error.to_string().contains("manifest differs"));
         assert!(error.to_string().contains("read-back"));
+    }
+
+    fn capture_artifacts() -> Vec<syncstate::CaptureArtifact> {
+        [
+            ("bundle", b"bundle-bytes".as_slice()),
+            ("patch", b"patch-bytes"),
+        ]
+        .into_iter()
+        .map(|(name, data)| syncstate::CaptureArtifact {
+            name: name.into(),
+            bytes: data.len() as u64,
+            sha256: hex_sha256(data),
+        })
+        .collect()
+    }
+
+    fn fixture_manifest(artifacts: Vec<ArtifactMeta>) -> SnapshotManifest {
+        SnapshotManifest::new(Some("abc"), "main", 1, artifacts).with_generation("00112233")
+    }
+
+    /// An artifact failing after an earlier one was written used to leave
+    /// that earlier object in the store under a generation with no manifest:
+    /// `list` never reports it, so retention could never prune it.
+    #[test]
+    fn failed_publish_removes_artifacts_already_written() {
+        let key = readback_fixture(Tamper::None).1;
+        let store = ReadbackStore::new(Tamper::None);
+        let error = publish_generation(&store, &key, &capture_artifacts(), fixture_manifest, |a| {
+            if a.name == "patch" {
+                anyhow::bail!("download of patch timed out");
+            }
+            Ok((b"bundle-bytes".to_vec(), a.sha256.clone()))
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("patch"), "{error:#}");
+        assert!(
+            store.objects.lock().unwrap().is_empty(),
+            "orphaned artifacts: {:?}",
+            store.objects.lock().unwrap().keys().collect::<Vec<_>>()
+        );
+        assert!(store.manifests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_readback_removes_the_whole_generation() {
+        let key = readback_fixture(Tamper::None).1;
+        let store = ReadbackStore::new(Tamper::FlipByte);
+        let data = |a: &syncstate::CaptureArtifact| -> Vec<u8> {
+            if a.name == "bundle" {
+                b"bundle-bytes".to_vec()
+            } else {
+                b"patch-bytes".to_vec()
+            }
+        };
+        assert!(
+            publish_generation(&store, &key, &capture_artifacts(), fixture_manifest, |a| {
+                Ok((data(a), a.sha256.clone()))
+            })
+            .is_err()
+        );
+        assert!(store.objects.lock().unwrap().is_empty());
+        assert!(store.manifests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn successful_publish_keeps_every_artifact_and_the_manifest() {
+        let key = readback_fixture(Tamper::None).1;
+        let store = ReadbackStore::new(Tamper::None);
+        let manifest =
+            publish_generation(&store, &key, &capture_artifacts(), fixture_manifest, |a| {
+                let data = if a.name == "bundle" {
+                    b"bundle-bytes".to_vec()
+                } else {
+                    b"patch-bytes".to_vec()
+                };
+                Ok((data, a.sha256.clone()))
+            })
+            .unwrap();
+        assert_eq!(manifest.id, fixture_manifest(Vec::new()).id);
+        assert_eq!(manifest.artifacts.len(), 2);
+        assert_eq!(store.objects.lock().unwrap().len(), 2);
+        assert!(store.manifests.lock().unwrap().contains_key(&manifest.id));
+    }
+
+    /// A cycle that panicked used to skip its `IN_FLIGHT` reset, so every
+    /// later `tick` returned early and hibernation (and the healing sweep)
+    /// stopped for the life of the process.
+    #[test]
+    fn a_panicking_cycle_releases_the_in_flight_claim() {
+        let claim = InFlight::claim().expect("no cycle in flight in tests");
+        assert!(InFlight::claim().is_none(), "the claim is exclusive");
+        let worker = std::thread::spawn(move || {
+            let _claim = claim;
+            panic!("provider blew up mid-cycle");
+        });
+        assert!(worker.join().is_err());
+        assert!(
+            InFlight::claim().is_some(),
+            "a later pass can start a cycle"
+        );
     }
 
     #[test]

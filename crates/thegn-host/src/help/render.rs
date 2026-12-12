@@ -45,6 +45,21 @@ fn seg_like(base: &Seg, text: &str) -> Seg {
     s
 }
 
+/// `seg::take_cols` for the start of a row: never empty for non-empty
+/// text. A grapheme wider than the whole row is taken alone (the row overflows
+/// and `draw_line` truncates it) instead of yielding nothing, which would make
+/// every wrapping loop here spin forever.
+fn take_row_cols(text: &str, width: usize) -> &str {
+    let chunk = crate::seg::take_cols(text, width);
+    if chunk.is_empty() {
+        finl_unicode::grapheme_clusters::Graphemes::new(text)
+            .next()
+            .unwrap_or(text)
+    } else {
+        chunk
+    }
+}
+
 /// Split text into display-width-bounded rows without dropping any characters.
 fn wrap_cols(text: &str, width: usize) -> Vec<&str> {
     if text.is_empty() {
@@ -53,7 +68,7 @@ fn wrap_cols(text: &str, width: usize) -> Vec<&str> {
     let mut rows = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
-        let row = crate::seg::take_cols(rest, width);
+        let row = take_row_cols(rest, width);
         rows.push(row);
         rest = &rest[row.len()..];
     }
@@ -201,7 +216,7 @@ impl Flow {
                     atom_idx += 1;
                     continue; // no leading spaces on any line
                 }
-                let room = avail - cur_w;
+                let room = avail.saturating_sub(cur_w);
                 let take = atom.seg.text.len().min(room);
                 if take > 0 {
                     cur.push(seg_like(&atom.seg, &atom.seg.text[..take]));
@@ -226,7 +241,7 @@ impl Flow {
                     });
                 }
             };
-            if w <= avail - cur_w {
+            if w <= avail.saturating_sub(cur_w) {
                 note_link(self, atom.link);
                 cur.push(atom.seg.clone());
                 cur_w += w;
@@ -244,8 +259,12 @@ impl Flow {
             // Wider than a whole line: hard-split on display cells.
             let mut rest = atom.seg.text.as_str().to_string();
             while !rest.is_empty() {
-                let room = avail - cur_w;
-                let chunk = crate::seg::take_cols(&rest, room);
+                let room = avail.saturating_sub(cur_w);
+                let chunk = if cur_w == 0 {
+                    take_row_cols(&rest, room)
+                } else {
+                    crate::seg::take_cols(&rest, room)
+                };
                 if chunk.is_empty() {
                     break_line!();
                     continue;
@@ -1135,6 +1154,52 @@ mod tests {
         for l in &page.lines {
             assert!(line_text(l).width() <= 10);
         }
+    }
+
+    /// Run `f` on a helper thread and fail (instead of hanging the suite) if it
+    /// does not finish promptly.
+    fn finishes<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f()); // best-effort: test: the receiver may have timed out
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("render did not finish: a wrapping loop made no progress")
+    }
+
+    /// A grapheme wider than the row used to make `take_cols` return "" at
+    /// the start of a row, and the hard-split / heading loops spun forever on
+    /// the render path.
+    #[test]
+    fn grapheme_wider_than_the_row_does_not_hang() {
+        assert_eq!(finishes(|| wrap_cols("你好", 1)), vec!["你", "好"]);
+
+        let texts = finishes(|| {
+            let mut flow = Flow {
+                width: 1,
+                lines: Vec::new(),
+                links: Vec::new(),
+                headings: Vec::new(),
+            };
+            let mut atoms = Vec::new();
+            split_runs("你好 x", &seg(Tok::Slot(S::Text), ""), &mut atoms);
+            flow.flow(atoms, &[], &[], &[]);
+            flow.lines.iter().map(line_text).collect::<Vec<_>>()
+        });
+        assert_eq!(texts.concat(), "你好x", "no characters lost: {texts:?}");
+
+        // Through the public entry point: a nested ordered item numbered 100+
+        // leaves one cell at the minimum width of 8.
+        let mut src = String::from("1. top\n");
+        for _ in 0..100 {
+            src.push_str("   1. 你\n");
+        }
+        let page = finishes(move || render_page(&parse(&src), 8, None));
+        assert!(
+            page.lines.iter().any(|l| line_text(l).contains("100. 你")),
+            "{:?}",
+            page.lines.iter().map(line_text).collect::<Vec<_>>()
+        );
     }
 
     #[test]
