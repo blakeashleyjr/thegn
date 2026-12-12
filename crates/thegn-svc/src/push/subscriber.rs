@@ -50,11 +50,7 @@ struct RawLine {
 /// `message` event carrying a body; `open`/`keepalive`/`poll_request` control
 /// lines and blank lines return `None`.
 pub fn parse_ntfy_line(line: &str) -> Option<NtfyMessage> {
-    let line = line.trim();
-    if line.is_empty() {
-        return None;
-    }
-    let raw: RawLine = serde_json::from_str(line).ok()?;
+    let raw = parse_raw(line)?;
     if raw.event != "message" {
         return None;
     }
@@ -63,6 +59,53 @@ pub fn parse_ntfy_line(line: &str) -> Option<NtfyMessage> {
         message,
         time: raw.time.unwrap_or(0),
     })
+}
+
+fn parse_raw(line: &str) -> Option<RawLine> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    serde_json::from_str(line).ok()
+}
+
+/// Split every complete `\n`-terminated line off `buf`. Lines are decoded
+/// only once whole, so a multi-byte UTF-8 character that a chunk boundary
+/// splits is not turned into replacement characters (which would corrupt the
+/// signed command envelope).
+fn drain_lines(buf: &mut Vec<u8>) -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+        let line: Vec<u8> = buf.drain(..=nl).collect();
+        lines.push(String::from_utf8_lossy(&line).into_owned());
+    }
+    lines
+}
+
+/// Apply one stream line to the resume point and return a delivered message
+/// body. A message advances `since`; the connection's `open` event seeds it
+/// when no message has arrived yet, so a reconnect still resumes from the
+/// first connection instead of silently skipping what was published while
+/// the stream was down.
+fn apply_line(line: &str, since: &mut Option<i64>) -> Option<String> {
+    let raw = parse_raw(line)?;
+    let time = raw.time.unwrap_or(0);
+    match raw.event.as_str() {
+        "open" => {
+            if since.is_none() && time > 0 {
+                *since = Some(time);
+            }
+            None
+        }
+        "message" => {
+            let message = raw.message?;
+            if time > 0 {
+                *since = Some(time);
+            }
+            Some(message)
+        }
+        _ => None,
+    }
 }
 
 /// A long-lived subscription to an ntfy command topic.
@@ -150,7 +193,7 @@ impl NtfySubscriber {
         shutdown: &Arc<Notify>,
     ) -> ConsumeEnd {
         let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
+        let mut buf: Vec<u8> = Vec::new();
         loop {
             let chunk = tokio::select! {
                 _ = shutdown.notified() => return ConsumeEnd::Shutdown,
@@ -162,19 +205,14 @@ impl NtfySubscriber {
             let Ok(bytes) = chunk else {
                 return ConsumeEnd::Ended; // read error
             };
-            buf.push_str(&String::from_utf8_lossy(&bytes));
+            buf.extend_from_slice(&bytes);
             // Emit each complete line; keep the trailing partial in `buf`.
-            while let Some(nl) = buf.find('\n') {
-                let line: String = buf.drain(..=nl).collect();
-                if let Some(msg) = parse_ntfy_line(&line) {
-                    // Resume just after this message on the next reconnect.
-                    if msg.time > 0 {
-                        *since = Some(msg.time);
-                    }
-                    if tx.send(msg.message).await.is_err() {
-                        // The inbox loop is gone — nothing left to feed.
-                        return ConsumeEnd::Shutdown;
-                    }
+            for line in drain_lines(&mut buf) {
+                if let Some(message) = apply_line(&line, since)
+                    && tx.send(message).await.is_err()
+                {
+                    // The inbox loop is gone — nothing left to feed.
+                    return ConsumeEnd::Shutdown;
                 }
             }
             // Guard against an endless line (a hostile server never sending \n).
@@ -206,6 +244,41 @@ mod tests {
         );
         assert_eq!(parse_ntfy_line(""), None);
         assert_eq!(parse_ntfy_line("not json"), None);
+    }
+
+    #[test]
+    fn utf8_split_across_chunks_is_not_corrupted() {
+        let line = "{\"event\":\"message\",\"time\":5,\"message\":\"caf\u{e9} \u{754c}\"}\n";
+        let bytes = line.as_bytes();
+        // Split inside the two-byte `é`.
+        let split = line.find('\u{e9}').unwrap() + 1;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&bytes[..split]);
+        assert!(drain_lines(&mut buf).is_empty(), "no complete line yet");
+        buf.extend_from_slice(&bytes[split..]);
+        let lines = drain_lines(&mut buf);
+        assert!(buf.is_empty());
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            parse_ntfy_line(&lines[0]).unwrap().message,
+            "caf\u{e9} \u{754c}"
+        );
+    }
+
+    #[test]
+    fn open_event_seeds_resume_point_before_any_message() {
+        let mut since = None;
+        let open = r#"{"id":"x","time":100,"event":"open","topic":"t"}"#;
+        assert_eq!(apply_line(open, &mut since), None);
+        assert_eq!(since, Some(100), "a reconnect must resume from the open");
+        let msg = r#"{"id":"z","time":102,"event":"message","topic":"t","message":"m"}"#;
+        assert_eq!(apply_line(msg, &mut since).as_deref(), Some("m"));
+        assert_eq!(since, Some(102));
+        // A later connection's open never moves the resume point forward past
+        // messages published while the stream was down.
+        let reopen = r#"{"id":"y","time":200,"event":"open","topic":"t"}"#;
+        assert_eq!(apply_line(reopen, &mut since), None);
+        assert_eq!(since, Some(102));
     }
 
     #[test]
