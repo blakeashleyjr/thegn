@@ -13,6 +13,8 @@ use std::io::{Read, Write, stdin, stdout};
 
 use serde_json::{Value, json};
 
+const MAX_FRAME_LENGTH: usize = 16 * 1024 * 1024;
+
 fn frame(body: &str) -> Vec<u8> {
     let mut out = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
     out.extend_from_slice(body.as_bytes());
@@ -68,11 +70,15 @@ fn next_message(buf: &mut Vec<u8>) -> Option<String> {
             buf.drain(..start);
             continue;
         };
-        if buf.len() < start + len {
+        let Some(end) = start.checked_add(len).filter(|_| len <= MAX_FRAME_LENGTH) else {
+            buf.drain(..start);
+            continue;
+        };
+        if buf.len() < end {
             return None;
         }
-        let body = String::from_utf8_lossy(&buf[start..start + len]).into_owned();
-        buf.drain(..start + len);
+        let body = String::from_utf8_lossy(&buf[start..end]).into_owned();
+        buf.drain(..end);
         return Some(body);
     }
 }
@@ -264,6 +270,17 @@ mod tests {
     #[test]
     fn headerless_frame_does_not_wedge_later_messages() {
         let mut buf = b"X-Junk: 1\r\n\r\nContent-Length: 2\r\n\r\n{}".to_vec();
+        assert_eq!(next_message(&mut buf).as_deref(), Some("{}"));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn oversized_frame_does_not_wedge_later_messages() {
+        let mut buf = format!(
+            "Content-Length: {}\r\n\r\nContent-Length: 2\r\n\r\n{{}}",
+            usize::MAX
+        )
+        .into_bytes();
         assert_eq!(next_message(&mut buf).as_deref(), Some("{}"));
         assert!(buf.is_empty());
     }
