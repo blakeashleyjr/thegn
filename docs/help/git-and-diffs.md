@@ -46,6 +46,9 @@ an older git refuses with a clear error. `U` stashes only the unstaged and
 untracked changes and leaves the index as it was. `S` with nothing staged
 reports `nothing staged to stash`, and `U` with nothing unstaged reports
 `no unstaged changes to stash`; neither opens the message box.
+`U` is refused before the first commit and while a merge, cherry-pick or
+revert is in progress, because its temporary index commit would end that
+operation.
 
 For long-running `process` filters such as Git LFS, diffs reuse one filter per
 worktree and command, with at most 8 in total; a filter idle for 2 minutes is

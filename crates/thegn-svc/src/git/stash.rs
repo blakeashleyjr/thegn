@@ -137,6 +137,23 @@ fn stash_unstaged_within(loc: &GitLoc, message: &str, wait: std::time::Duration)
     } else {
         None
     };
+    // The temp commit must be a plain one-parent commit that `reset --soft
+    // HEAD^` can undo. On an unborn branch it would be a root commit with no
+    // `HEAD^`, and during a merge/cherry-pick/revert `git commit` concludes
+    // that operation (consuming MERGE_HEAD etc.), so the soft reset would
+    // silently throw away the in-progress merge state. Refuse up front.
+    let (head_exit, _) = super::run_status(loc, &["rev-parse", "-q", "--verify", "HEAD^{commit}"])?;
+    if head_exit != 0 {
+        bail!("cannot stash only unstaged changes before the first commit; nothing was changed");
+    }
+    for pseudo in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"] {
+        let (exit, _) = super::run_status(loc, &["rev-parse", "-q", "--verify", pseudo])?;
+        if exit == 0 {
+            bail!(
+                "cannot stash only unstaged changes while {pseudo} exists (a merge, cherry-pick or revert is in progress); finish or abort it first; nothing was changed"
+            );
+        }
+    }
     run_w(
         loc,
         &[],
@@ -323,6 +340,53 @@ mod tests {
         let patch = repo.out(&["stash", "show", "-p", "stash@{0}"]);
         assert!(patch.contains("b.txt"), "{patch}");
         assert!(!patch.contains("a.txt"), "{patch}");
+    }
+
+    #[test]
+    fn stash_unstaged_refuses_during_a_merge_and_keeps_merge_state() {
+        let repo = TestRepo::new("st-unstaged-merge");
+        ident(&repo.dir);
+        repo.commit_file("base.txt", "base\n", "c0");
+        let main = repo.out(&["rev-parse", "--abbrev-ref", "HEAD"]);
+        git_in(&repo.dir, &["checkout", "-q", "-b", "side"]);
+        repo.commit_file("side.txt", "side\n", "side");
+        git_in(&repo.dir, &["checkout", "-q", &main]);
+        repo.commit_file("main.txt", "main\n", "main");
+        git_in(
+            &repo.dir,
+            &["merge", "-q", "--no-commit", "--no-ff", "side"],
+        );
+        std::fs::write(repo.dir.join("main.txt"), "dirty\n").unwrap();
+        let head = repo.head();
+        let loc = repo.loc();
+
+        let error = CliGit.stash_unstaged(&loc, "unstaged only").unwrap_err();
+
+        assert!(error.to_string().contains("MERGE_HEAD"), "{error:#}");
+        assert_eq!(repo.head(), head, "no temp commit");
+        assert!(
+            repo.dir.join(".git/MERGE_HEAD").exists(),
+            "the in-progress merge must survive"
+        );
+        assert!(CliGit.stash_list(&loc).unwrap().is_empty());
+        assert_eq!(read(&repo, "main.txt"), "dirty\n");
+    }
+
+    #[test]
+    fn stash_unstaged_refuses_on_an_unborn_branch() {
+        let repo = TestRepo::new("st-unstaged-unborn");
+        ident(&repo.dir);
+        std::fs::write(repo.dir.join("a.txt"), "a\n").unwrap();
+        git_in(&repo.dir, &["add", "a.txt"]);
+        std::fs::write(repo.dir.join("a.txt"), "b\n").unwrap();
+        let loc = repo.loc();
+
+        assert!(CliGit.stash_unstaged(&loc, "unstaged only").is_err());
+        assert!(
+            repo.out(&["rev-list", "--all"]).is_empty(),
+            "no temp root commit left behind"
+        );
+        assert_eq!(read(&repo, "a.txt"), "b\n");
     }
 
     #[test]

@@ -605,6 +605,7 @@ pub trait RebaseOps: GitBackend {
                 if !staged {
                     bail!("nothing staged to amend into the commit");
                 }
+                let before = head_oid(loc).context("read HEAD before the fixup commit")?;
                 let mut args = gpg_args(opts.override_gpg).to_vec();
                 let fixup = format!("--fixup={target}");
                 args.extend(["commit", "--no-verify", &fixup]);
@@ -612,10 +613,34 @@ pub trait RebaseOps: GitBackend {
                 let fixup_sha = loc
                     .git_text(&["rev-parse", "HEAD"])
                     .map_err(|e| anyhow!("no HEAD after fixup commit: {e}"))?;
-                let base = base_for(loc, target)?;
-                let todo = todo_for(loc, &base)?;
-                let todo = place_fixup(&todo, &fixup_sha, target)?;
-                rebase_with_todo(loc, &base, &todo, opts)
+                let res = (|| {
+                    let base = base_for(loc, target)?;
+                    let todo = todo_for(loc, &base)?;
+                    let todo = place_fixup(&todo, &fixup_sha, target)?;
+                    rebase_with_todo(loc, &base, &todo, opts)
+                })();
+                // A rebase that never started (unstaged changes, merges in the
+                // range, a target that is not an ancestor, …) must not strand
+                // the `fixup!` commit on HEAD while reporting failure: undo it
+                // so the changes are staged again, exactly as before.
+                if let Err(error) = res {
+                    let rebase_started = read_rebase_marker(loc, "rebase-merge/onto")
+                        .map(|m| m.is_some())
+                        .unwrap_or(true);
+                    let still_fixup = head_oid(loc).is_ok_and(|h| h == fixup_sha);
+                    if rebase_started || !still_fixup {
+                        return Err(error);
+                    }
+                    return match run_w(loc, &[], &["reset", "--soft", &before]) {
+                        Ok(_) => Err(error.context(
+                            "amend into the old commit did not start; the fixup commit was undone and the changes are staged again",
+                        )),
+                        Err(undo) => Err(error.context(format!(
+                            "amend into the old commit did not start, and undoing the fixup commit {fixup_sha} also failed ({undo:#})"
+                        ))),
+                    };
+                }
+                res
             },
         )
     }
@@ -873,6 +898,18 @@ fn reword_within<T: RebaseOps + ?Sized>(
         };
         let res = rewrite();
         if staged {
+            // On the error path the rebase may still be paused (e.g. the
+            // amend failed at the `edit` stop). Popping into that state would
+            // drop the stash and leave the changes where `rebase --abort`'s
+            // hard reset destroys them, so keep them parked instead.
+            let rebase_running = read_rebase_marker(loc, "rebase-merge/onto")
+                .map(|m| m.is_some())
+                .unwrap_or(true);
+            if res.is_err() && rebase_running {
+                return res.context(
+                    "your staged changes are parked in the stash \"thegn reword\"; finish or abort the rebase, then pop it",
+                );
+            }
             // Best-effort on the error path (a conflicted worktree cannot
             // take the pop); the stash stays recoverable either way.
             let pop = run_w(loc, &[], &["stash", "pop", "--index", "--quiet"]);
@@ -1755,6 +1792,48 @@ mod tests {
             "newer dup gained the amend"
         );
         assert_eq!(r.out(&["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn amend_old_commit_that_cannot_start_leaves_no_fixup_commit() {
+        let r = linear("amend-dirty");
+        let head = r.head();
+        std::fs::write(r.dir.join("amend.txt"), "amended\n").unwrap();
+        git_in(&r.dir, &["add", "amend.txt"]);
+        // An unstaged edit makes `git rebase -i` refuse to start.
+        std::fs::write(r.dir.join("f1.txt"), "dirty\n").unwrap();
+
+        let err = CliGit
+            .amend_old_commit(&r.loc(), &r.sha_of("c2"), &opts())
+            .unwrap_err();
+
+        assert!(format!("{err:#}").contains("undone"), "{err:#}");
+        assert_eq!(r.head(), head, "the fixup! commit must not be stranded");
+        assert_eq!(r.subjects(), ["c4", "c3", "c2", "c1"]);
+        let status = r.out(&["status", "--porcelain"]);
+        assert!(status.lines().any(|l| l == "A  amend.txt"), "{status}");
+        assert!(status.lines().any(|l| l == " M f1.txt"), "{status}");
+    }
+
+    #[test]
+    fn reword_failing_at_the_edit_stop_keeps_staged_changes_parked() {
+        let r = linear("reword-fail");
+        std::fs::write(r.dir.join("junk.txt"), "junk\n").unwrap();
+        git_in(&r.dir, &["add", "junk.txt"]);
+
+        // An empty message makes the amend at the `edit` stop fail while the
+        // rebase is still paused.
+        let c2 = r.sha_of("c2");
+        assert!(CliGit.reword(&r.loc(), &c2, "", &opts()).is_err());
+
+        let stashes = r.out(&["stash", "list"]);
+        assert!(
+            stashes.contains("thegn reword"),
+            "stash was popped: {stashes}"
+        );
+        git_in(&r.dir, &["rebase", "--abort"]);
+        git_in(&r.dir, &["stash", "pop", "--index", "-q"]);
+        assert_eq!(r.out(&["status", "--porcelain"]), "A  junk.txt");
     }
 
     #[test]
