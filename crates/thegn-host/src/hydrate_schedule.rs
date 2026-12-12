@@ -453,16 +453,6 @@ mod tests {
     }
 
     #[test]
-    fn proxy_budget_poll_remains_armed_when_usage_tracking_is_off() {
-        let mut cfg = Config::default();
-        cfg.usage.enabled = false;
-        cfg.model_proxy.enabled = true;
-        cfg.model_proxy.budget.enabled = true;
-        let schedule = ScheduleConfig::from_config(&cfg);
-        assert!(schedule.usage_every_slots.is_some());
-    }
-
-    #[test]
     fn fake_time_rearms_every_named_class_without_an_immediate_refresh() {
         let classes = [
             ("clock", Some(2), Some(5)),

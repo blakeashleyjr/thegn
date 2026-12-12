@@ -10,8 +10,9 @@
 //! Both run on the producer owner's `spawn_blocking` worker: no new thread.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use thegn_core::config::Config;
 use thegn_core::db::Db;
 
 use super::{TickCtx, TickOutcome};

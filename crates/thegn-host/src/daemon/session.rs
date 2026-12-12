@@ -3242,6 +3242,7 @@ mod tests {
         let attached = quiet
             .actor
             .on_attach(
+                thegn_svc::control::LOCAL_PRINCIPAL.into(),
                 "quiet-interactive".into(),
                 AttachKind::Interactive,
                 24,

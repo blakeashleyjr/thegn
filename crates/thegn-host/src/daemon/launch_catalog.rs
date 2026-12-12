@@ -284,6 +284,7 @@ mod tests {
             route_via_proxy: false,
             drawer_scope: None,
             drawer_cwd: None,
+            backends: Vec::new(),
         }
     }
 

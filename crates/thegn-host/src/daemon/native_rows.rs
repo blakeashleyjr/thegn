@@ -1353,9 +1353,7 @@ pub(super) fn diff_blocking(query: GitDiffQuery) -> ControlResult<GitDiffReply> 
         GitDiffAgainst::Head => "Staged",
         GitDiffAgainst::Base => "Base",
     };
-    let diff_id = format!(
-        "{:x}",
-        Sha256::digest(
+    let diff_id = thegn_core::util::hex_lower(Sha256::digest(
             format!(
                 "{stage_target}\0{}\0{}\0{}\0{}\0{}",
                 query.worktree,
@@ -1365,8 +1363,7 @@ pub(super) fn diff_blocking(query: GitDiffQuery) -> ControlResult<GitDiffReply> 
                 raw
             )
             .as_bytes()
-        )
-    );
+        ));
     let diff = parse_unified_diff(&raw);
     let mut reply = GitDiffReply {
         worktree: query.worktree.clone(),

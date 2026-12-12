@@ -10039,6 +10039,7 @@ pub(crate) mod tests {
                 recipe: None,
                 process: None,
                 lead_opener: Some("lead:g/0".into()),
+                draft: Default::default(),
             },
         );
         svc.paste("s1", "echo hi".into())
@@ -12402,6 +12403,7 @@ pub(crate) mod tests {
         let with_agent = OpenSpec {
             agent: Some(thegn_svc::control::AgentLaunch {
                 agent: "claude".into(),
+                backend: None,
                 prompt: String::new(),
                 headless: None,
                 bind_worktree: false,

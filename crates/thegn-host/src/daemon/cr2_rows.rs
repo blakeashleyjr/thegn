@@ -21,13 +21,10 @@ fn diff_id(
     tree_state: &str,
     raw: &str,
 ) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(
+    thegn_core::util::hex_lower(Sha256::digest(
             format!("{target:?}\0{worktree}\0{target_tree}\0{path}\0{tree_state}\0{raw}")
                 .as_bytes()
-        )
-    )
+        ))
 }
 
 fn diff_args(req: &GitStageLinesReq, raw: bool) -> Vec<&str> {

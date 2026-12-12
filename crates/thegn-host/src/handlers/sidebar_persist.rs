@@ -212,7 +212,6 @@ impl SidebarState {
                 .iter()
                 .map(|(slug, open)| (slug.clone(), *open)),
         );
-        );
         self.view.finished_cleared.extend(
             prefs
                 .finished_cleared

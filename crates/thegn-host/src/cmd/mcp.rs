@@ -1163,6 +1163,8 @@ async fn fetch_state(
                 repo: str_arg(args, "repo").map(str::to_string),
                 issue: str_arg(args, "issue").map(str::to_string),
                 branch: str_arg(args, "branch").map(str::to_string),
+                base: None,
+                template: None,
                 env_name: create_env.map(str::to_string),
             };
             let info = c.worktree_create(&request).await.map_err(|e| e.to_string())?;

@@ -14588,6 +14588,9 @@ async fn event_loop<T: Terminal>(
                         &model.usage_history,
                         model.usage_tokens.as_ref(),
                         &model.usage_cfg,
+                        show_hidden_usage,
+                        cols,
+                        rows,
                     );
                 }
             }
@@ -22596,28 +22599,17 @@ async fn event_loop<T: Terminal>(
                             } = &choice
                             {
                                 let path = thegn_core::config::Config::path();
-                                let tx = refresh_tx.clone();
-                                let wake = waker.clone();
-                                let mut cfg = current_config.usage.clone();
-                                cfg.allow_network = true;
-                                let proxy_enabled = current_config.model_proxy.enabled;
-                                let proxy_budget = current_config.model_proxy.budget.clone();
                                 model.status = "Saving live usage consent and refreshing…".into();
                                 tokio::spawn(async move {
                                     let result = tokio::task::spawn_blocking(move || {
+                                        // The saved `[usage] allow_network` reaches the
+                                        // service through the config reload, which
+                                        // rebuilds the `usage` topic; no host-side
+                                        // poll is started here.
                                         crate::detail::usage_dash::enable_live_fetch_then(
                                             &path,
                                             true,
-                                            || {
-                                                crate::actions::spawn_usage(
-                                                    &tx,
-                                                    &wake,
-                                                    cfg,
-                                                    true,
-                                                    proxy_enabled,
-                                                    proxy_budget,
-                                                );
-                                            },
+                                            || {},
                                         )
                                     })
                                     .await;

@@ -91,12 +91,6 @@ impl Recorder {
     pub fn path(&self) -> &Path {
         &self.path
     }
-
-    /// Flush the final frame and return the playable cast path.
-    pub fn finish(mut self) -> Result<PathBuf> {
-        self.file.flush().context("flush cast file")?;
-        Ok(self.path)
-    }
 }
 
 #[cfg(test)]
@@ -174,7 +168,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod lifecycle_tests {
     use super::Recorder;
 
     #[test]
