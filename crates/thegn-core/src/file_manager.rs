@@ -313,8 +313,10 @@ pub(crate) fn scan_drawer_control(bytes: &[u8]) -> Option<DrawerCmd> {
         if bytes[i] == 0x1b && bytes[i + 1] == b']' {
             let body = &bytes[i + 2..];
             if let Some((seq, len)) = osc_seq(body) {
-                if let Some(rest) = seq.strip_prefix(DRAWER_OSC) {
-                    return decode_drawer_cmd(rest);
+                // A malformed `5379` message is skipped like any other OSC so a
+                // valid command later in the same chunk still decodes.
+                if let Some(cmd) = seq.strip_prefix(DRAWER_OSC).and_then(decode_drawer_cmd) {
+                    return Some(cmd);
                 }
                 i += 2 + len;
                 continue;
@@ -492,6 +494,18 @@ mod tests {
         assert_eq!(scan_drawer_control(b"\x1b]5379;bogus\x07"), None);
         assert_eq!(scan_drawer_control(b"\x1b]5379;editor;\x07"), None);
         assert_eq!(scan_drawer_control(b"just some text\r\n"), None);
+    }
+
+    #[test]
+    fn drawer_control_skips_a_malformed_message_before_a_valid_one() {
+        assert_eq!(
+            scan_drawer_control(b"\x1b]5379;editor;\x07\x1b]5379;close\x07"),
+            Some(DrawerCmd::Close)
+        );
+        assert_eq!(
+            scan_drawer_control(b"\x1b]5379;bogus\x1b\\x\x1b]5379;editor;/a\x07"),
+            Some(DrawerCmd::Editor("/a".into()))
+        );
     }
 
     #[test]

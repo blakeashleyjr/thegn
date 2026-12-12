@@ -302,21 +302,15 @@ fn remove_managed_block(path: &Path, begin: &str, end: &str) {
     let Ok(body) = std::fs::read_to_string(path) else {
         return;
     };
-    let (Some(start), Some(end_at)) = (body.find(begin), body.find(end)) else {
+    let Some(start) = body.find(begin) else {
         return;
     };
-    let end = end_at + end.len();
-    let mut next = String::with_capacity(body.len());
-    next.push_str(body[..start].trim_end());
-    next.push_str(body[end..].trim_start_matches(['\r', '\n']));
-    let next = next.trim_start_matches('\n').to_string();
-    let next = if next.is_empty() {
-        String::new()
-    } else if next.ends_with('\n') {
-        next
-    } else {
-        format!("{next}\n")
+    // The end marker must follow the begin marker; an earlier stray copy would
+    // otherwise splice out the wrong range.
+    let Some(end_rel) = body[start..].find(end) else {
+        return;
     };
+    let next = splice_out(&body, start, start + end_rel + end.len());
     // best-effort (see `prepare`): the managed block simply stays until the
     // next prepare retries the removal.
     let _ = std::fs::write(path, next);
@@ -363,13 +357,33 @@ fn remove_managed_image_policy(body: &str) -> String {
         return body.to_string();
     };
     let end = start + end_rel + IMAGE_POLICY_END.len();
-    let mut next = String::with_capacity(body.len());
-    next.push_str(body[..start].trim_end());
-    next.push_str(body[end..].trim_start_matches(['\r', '\n']));
-    if !next.ends_with('\n') {
-        next.push('\n');
+    let next = splice_out(body, start, end);
+    if next.is_empty() {
+        "\n".to_string()
+    } else {
+        next
     }
-    next
+}
+
+/// `body` with `start..end` (a managed block) cut out. The text either side is
+/// kept on separate lines — a blank line between them — so the line before the
+/// block never absorbs the line after it (which would comment out a following
+/// TOML table header or Lua statement). Empty when nothing else remains;
+/// otherwise newline-terminated.
+fn splice_out(body: &str, start: usize, end: usize) -> String {
+    let before = body[..start].trim_end();
+    let after = body[end..].trim_start_matches(['\r', '\n']);
+    let next = match (before.is_empty(), after.is_empty()) {
+        (true, true) => return String::new(),
+        (true, false) => after.to_string(),
+        (false, true) => before.to_string(),
+        (false, false) => format!("{before}\n\n{after}"),
+    };
+    if next.ends_with('\n') {
+        next
+    } else {
+        format!("{next}\n")
+    }
 }
 
 /// Regenerate `theme.toml` from the accent (an `#rrggbb`). Always overwritten —
@@ -754,6 +768,77 @@ mod tests {
         );
         let theme = std::fs::read_to_string(dir.join("theme.toml")).unwrap();
         assert!(!theme.contains("{{ACCENT}}"), "theme.toml regenerated");
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_preview_opt_in_keeps_neighbouring_lines_apart() {
+        // The bundled yazi.toml has user-visible config right after the managed
+        // image block; removing the block must not glue `tab_size = 2` onto the
+        // next line (here a table header, which would then vanish into the
+        // previous line and break the TOML).
+        let dir = tmpdir();
+        let mut cfg = cfg_with("", dir.to_str().unwrap());
+        cfg.drawer.git_status = false;
+        let body = format!(
+            "[preview]\ntab_size = 2\n\n{IMAGE_POLICY_BLOCK}\n\n[[opener.edit]]\nrun = 'x'\n"
+        );
+        std::fs::write(dir.join("yazi.toml"), body).unwrap();
+
+        cfg.drawer.image_previews = true;
+        Yazi::from_cfg(&cfg).prepare().unwrap();
+        let yazi = std::fs::read_to_string(dir.join("yazi.toml")).unwrap();
+        assert!(!yazi.contains(IMAGE_POLICY_BEGIN));
+        assert!(yazi.contains("tab_size = 2\n"), "{yazi}");
+        let parsed: toml::Value = toml::from_str(&yazi).expect("still valid TOML");
+        assert_eq!(parsed["preview"]["tab_size"].as_integer(), Some(2));
+        assert!(parsed["opener"]["edit"].is_array(), "{yazi}");
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_status_opt_out_keeps_user_lines_after_the_block() {
+        // A user line after the managed init block must not be appended onto a
+        // preceding Lua comment (which would silently comment it out).
+        let dir = tmpdir();
+        let mut cfg = cfg_with("", dir.to_str().unwrap());
+        Yazi::from_cfg(&cfg).prepare().unwrap();
+        let init = dir.join("init.lua");
+        let seeded = std::fs::read_to_string(&init).unwrap();
+        std::fs::write(
+            &init,
+            format!(
+                "-- my plugins\n\n{}\n\nrequire(\"mine\"):setup()\n",
+                seeded.trim_end()
+            ),
+        )
+        .unwrap();
+
+        cfg.drawer.git_status = false;
+        Yazi::from_cfg(&cfg).prepare().unwrap();
+        let body = std::fs::read_to_string(&init).unwrap();
+        assert!(!body.contains(GIT_INIT_BEGIN));
+        assert!(
+            body.lines().any(|l| l == "require(\"mine\"):setup()"),
+            "user statement kept on its own line: {body:?}"
+        );
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_managed_block_ignores_an_end_marker_before_begin() {
+        let dir = tmpdir();
+        let path = dir.join("init.lua");
+        let body = format!("-- see {GIT_INIT_END}\nlocal a = 1\n{GIT_INIT_BLOCK}\nlocal b = 2\n");
+        std::fs::write(&path, body).unwrap();
+        remove_managed_block(&path, GIT_INIT_BEGIN, GIT_INIT_END);
+        let next = std::fs::read_to_string(&path).unwrap();
+        assert!(!next.contains(GIT_INIT_BEGIN), "{next}");
+        assert_eq!(next.matches("local a = 1").count(), 1, "{next}");
+        assert!(next.contains("local b = 2"), "{next}");
         // best-effort: test cleanup: scratch removal must never fail the test
         let _ = std::fs::remove_dir_all(&dir);
     }
