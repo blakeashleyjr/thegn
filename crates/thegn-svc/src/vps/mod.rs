@@ -19,7 +19,7 @@ pub mod hetzner;
 pub mod registry;
 pub mod ssh_shim;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -749,8 +749,9 @@ pub struct VpsProvider {
     client: reqwest::Client,
     owner: Option<String>,
     credential_ref: Option<String>,
-    /// Resolved public IP, cached per provider instance (registry, then API).
-    ip: Mutex<Option<String>>,
+    /// Resolved public IPs keyed by instance name (registry, then API). Keyed
+    /// by name because every lifecycle/exec call takes the target id.
+    ips: Mutex<HashMap<String, String>>,
 }
 
 impl VpsProvider {
@@ -760,7 +761,7 @@ impl VpsProvider {
             client: crate::provider::provider_http_client(),
             owner: None,
             credential_ref: None,
-            ip: Mutex::new(None),
+            ips: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1055,7 +1056,14 @@ impl VpsProvider {
     /// Resolve the instance's public IP: cache → registry → API (then persist).
     pub async fn resolve_ip(&self, name: &str) -> Result<String> {
         registry::checked_name(name)?;
-        if let Some(ip) = self.ip.lock().unwrap().clone().filter(|i| !i.is_empty()) {
+        if let Some(ip) = self
+            .ips
+            .lock()
+            .unwrap()
+            .get(name)
+            .filter(|ip| !ip.is_empty())
+            .cloned()
+        {
             return Ok(ip);
         }
         let existing = registry::read_checked(name).with_context(|| {
@@ -1063,11 +1071,25 @@ impl VpsProvider {
                 "vps: the ledger record for {name} is unreadable; refusing to resolve or rewrite it"
             )
         })?;
+        let account = match self.account() {
+            Ok(account) => account,
+            Err(error) => {
+                tracing::debug!(target: "thegn::vps", %error, "registry cache account unavailable");
+                String::new()
+            }
+        };
+        // The ledger is shared with Fly and other VPS accounts: only trust an
+        // address recorded by this vendor under a compatible account.
         if let Some(rec) = existing.as_ref()
+            && rec.provider == self.spec.kind.as_str()
+            && may_write_resolve_cache(Some(rec), &account)
             && rec.state == "ready"
             && !rec.ip.is_empty()
         {
-            *self.ip.lock().unwrap() = Some(rec.ip.clone());
+            self.ips
+                .lock()
+                .unwrap()
+                .insert(name.to_string(), rec.ip.clone());
             return Ok(rec.ip.clone());
         }
         let inst = self
@@ -1077,13 +1099,6 @@ impl VpsProvider {
         let ip = inst
             .ip
             .ok_or_else(|| anyhow!("vps: instance {name} has no public IPv4 yet"))?;
-        let account = match self.account() {
-            Ok(account) => account,
-            Err(error) => {
-                tracing::debug!(target: "thegn::vps", %error, "registry cache account unavailable");
-                String::new()
-            }
-        };
         let can_write_cache = may_write_resolve_cache(existing.as_ref(), &account);
         if can_write_cache
             && let Err(error) = registry::write(&registry::VpsRecord {
@@ -1111,7 +1126,10 @@ impl VpsProvider {
                 "registry cache write skipped: record belongs to another provider account"
             );
         }
-        *self.ip.lock().unwrap() = Some(ip.clone());
+        self.ips
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), ip.clone());
         Ok(ip)
     }
 
@@ -1565,8 +1583,10 @@ impl RemoteProvider for VpsProvider {
                 account,
                 worktree: String::new(),
             })?;
-            if !ip.is_empty() {
-                *self.ip.lock().unwrap() = Some(ip.clone());
+            if ip.is_empty() {
+                self.ips.lock().unwrap().remove(&name);
+            } else {
+                self.ips.lock().unwrap().insert(name.clone(), ip.clone());
             }
             thegn_core::managed_ssh::record_authorized(
                 self.spec.kind.as_str(),
@@ -1596,6 +1616,19 @@ impl RemoteProvider for VpsProvider {
                     registry::dir().display()
                 )
             })?;
+            // The ledger is shared with Fly and the other VPS vendor: a record
+            // another provider wrote names a resource this vendor cannot
+            // delete, and retiring it would orphan a billing instance.
+            if let Some(other) = record
+                .as_ref()
+                .filter(|r| r.provider != self.spec.kind.as_str())
+            {
+                return Err(anyhow!(
+                    "vps destroy {id}: the ledger record belongs to provider {}, not {}; refusing to delete or retire it (keeping SSH custody)",
+                    other.provider,
+                    self.spec.kind.as_str()
+                ));
+            }
             let instance_id = match record.filter(|r| !r.instance_id.is_empty()) {
                 Some(r) => Some(r.instance_id),
                 None => self
@@ -1608,6 +1641,7 @@ impl RemoteProvider for VpsProvider {
             };
             let Some(iid) = instance_id else {
                 // Nothing at the provider — clear any lingering ledger entry.
+                self.ips.lock().unwrap().remove(id);
                 registry::remove(id);
                 thegn_core::managed_ssh::record_revoked(
                     self.spec.kind.as_str(),
@@ -1641,6 +1675,7 @@ impl RemoteProvider for VpsProvider {
                 };
                 if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
                     self.confirm_absent(id, &iid).await?;
+                    self.ips.lock().unwrap().remove(id);
                     registry::remove(id);
                     thegn_core::managed_ssh::record_revoked(
                         self.spec.kind.as_str(),
@@ -2807,6 +2842,104 @@ mod tests {
             registry::read(name).map(|record| record.instance_id),
             Some("84".into()),
             "a name match under a different vendor id retargets the next destroy"
+        );
+    }
+
+    fn ledger_record(
+        name: &str,
+        provider: &str,
+        ip: &str,
+        instance_id: &str,
+    ) -> registry::VpsRecord {
+        registry::VpsRecord {
+            name: name.into(),
+            provider: provider.into(),
+            state: "ready".into(),
+            instance_id: instance_id.into(),
+            ip: ip.into(),
+            created_at: 1,
+            owner: String::new(),
+            account: String::new(),
+            worktree: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_ip_ignores_a_ledger_address_written_by_another_provider() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-shared-name";
+        registry::write(&ledger_record(name, "fly", "192.0.2.9", "fly-machine")).unwrap();
+        let provider = destroy_test_provider(name, "http://127.0.0.1:1".into());
+
+        let resolved = provider.resolve_ip(name).await;
+        assert!(
+            !matches!(resolved.as_deref(), Ok("192.0.2.9")),
+            "a Fly ledger address must not be used as the Hetzner instance address: {resolved:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_ip_ignores_a_ledger_address_of_another_account() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-other-account";
+        let mut record = ledger_record(name, "hetzner", "192.0.2.10", "7");
+        record.account = "acct1-someone-else".into();
+        registry::write(&record).unwrap();
+        let provider = destroy_test_provider(name, "http://127.0.0.1:1".into())
+            .with_credential_ref("HCLOUD_TOKEN");
+
+        let resolved = provider.resolve_ip(name).await;
+        assert!(
+            !matches!(resolved.as_deref(), Ok("192.0.2.10")),
+            "another account's ledger address must not be trusted: {resolved:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_ip_caches_addresses_per_instance_name() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        registry::write(&ledger_record("tg-vps-a", "hetzner", "192.0.2.1", "1")).unwrap();
+        registry::write(&ledger_record("tg-vps-b", "hetzner", "192.0.2.2", "2")).unwrap();
+        let provider = destroy_test_provider("tg-vps-a", "http://127.0.0.1:1".into());
+
+        assert_eq!(provider.resolve_ip("tg-vps-a").await.unwrap(), "192.0.2.1");
+        assert_eq!(provider.resolve_ip("tg-vps-b").await.unwrap(), "192.0.2.2");
+    }
+
+    #[tokio::test]
+    async fn destroy_forgets_the_cached_address() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-destroy-proof";
+        registry::write(&ledger_record(name, "hetzner", "192.0.2.7", "42")).unwrap();
+        let (base, _server) = fake_hetzner_server(200, false, 42, 200).await;
+        let provider = destroy_test_provider(name, base);
+        assert_eq!(provider.resolve_ip(name).await.unwrap(), "192.0.2.7");
+
+        provider.destroy(name).await.unwrap();
+
+        let resolved = provider.resolve_ip(name).await;
+        assert!(
+            resolved.is_err(),
+            "a destroyed instance's address must not be served from the cache: {resolved:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_refuses_a_ledger_record_of_another_provider() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-destroy-proof";
+        registry::write(&ledger_record(name, "fly", "192.0.2.8", "42")).unwrap();
+        let (base, _server) = fake_hetzner_server(200, false, 42, 200).await;
+        let provider = destroy_test_provider(name, base);
+
+        let error = match provider.destroy(name).await {
+            Ok(()) => panic!("a Fly ledger record must not be deleted through Hetzner"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("belongs to provider fly"));
+        assert_eq!(
+            registry::read(name).map(|record| record.provider),
+            Some("fly".into())
         );
     }
 }
