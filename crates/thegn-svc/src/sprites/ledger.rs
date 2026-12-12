@@ -108,7 +108,8 @@ pub fn reserve_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Res
     // The other-provider refusal runs under the reserve lock, on the same
     // single strict read as the owner/account checks.
     let mut foreign = None;
-    let reserved = registry::reserve_checked_at(
+    let mut inherited = false;
+    let reserved = registry::reserve_checked_replacement_at(
         dir,
         &intent,
         cap,
@@ -118,6 +119,7 @@ pub fn reserve_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Res
                 foreign = Some(existing.provider.clone());
                 bail!("recorded by another provider");
             }
+            inherited = in_scope(existing, scope);
             Ok(())
         },
     );
@@ -127,7 +129,13 @@ pub fn reserve_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Res
         );
     }
     reserved.map_err(|error| reserve_error(name, error))?;
-    Ok(IntentGuard::at(dir, name))
+    Ok(if inherited {
+        // A retry owns this name already. If cancelled before its POST, keep
+        // the replacement creating record as the durable ownership evidence.
+        IntentGuard::disarmed(name)
+    } else {
+        IntentGuard::at(dir, name)
+    })
 }
 
 /// What [`adopt`] did.
@@ -461,10 +469,18 @@ mod tests {
             .unwrap()
             .preserve();
         // The retry replaces that record; it is not a second sprite.
-        reserve_at(dir.path(), &scope(), "sx-a", 1)
-            .expect("re-reserving the same name at cap 1 replaces its own record")
-            .preserve();
+        let retry = reserve_at(dir.path(), &scope(), "sx-a", 1)
+            .expect("re-reserving the same name at cap 1 replaces its own record");
+        // Cancellation before POST must leave the only ownership record intact.
+        drop(retry);
         assert_eq!(owned_at(dir.path(), &scope()).unwrap().recorded.len(), 1);
+        assert_eq!(
+            registry::read_checked_at(dir.path(), "sx-a")
+                .unwrap()
+                .unwrap()
+                .state,
+            "creating"
+        );
         // A different name is still over the cap.
         let error = reserve_at(dir.path(), &scope(), "sx-b", 1)
             .err()

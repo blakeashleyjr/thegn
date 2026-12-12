@@ -47,6 +47,11 @@ journal, keeping the sandbox when the pull does not succeed.
 - **WHEN** an entry cannot be read or its target no longer matches the env
 - **THEN** the command refuses, keeps the entry and names the file
 
+#### Scenario: Mismatched journal file beside a failed entry
+
+- **WHEN** the journal contains a failed pull-back and a file whose name does not match its worktree
+- **THEN** `env sync-retry` retries the valid failed entry, reports the rejected filename, and retains the mismatched file
+
 ### Requirement: Exec routes to the owning account
 
 `sprite-exec` MUST use the Sprites env whose provider account matches the

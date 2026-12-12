@@ -378,10 +378,19 @@ mod tests {
                 .usage_reading_since(name, "2026-01-01T00:00:00Z")
                 .await;
             assert!(
-                result.is_err(),
+                result
+                    .as_ref()
+                    .is_err_and(|error| error.to_string().contains("invalid sprite name")),
                 "{name:?} must not read another URL's usage: {result:?}"
             );
         }
+        assert!(
+            provider
+                .usage_reading_since("valid-name", "2026-01-01T00:00:00Z")
+                .await
+                .is_ok(),
+            "the mock API should accept a valid name"
+        );
         server.abort();
     }
 
