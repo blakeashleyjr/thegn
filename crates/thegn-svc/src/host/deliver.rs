@@ -11,7 +11,7 @@
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use thegn_core::image::{Digest, ImageRef, managed_tag};
@@ -254,10 +254,14 @@ fn cat_append(
     // hasn't moved for STALL_LIMIT (a blocked write can't time itself out).
     let sent = Arc::new(AtomicU64::new(offset));
     let done = Arc::new(AtomicU64::new(0));
+    // Set by the watchdog when it kills the child, so the resulting broken
+    // pipe / signal exit is reported as the retryable stall it is.
+    let stalled = Arc::new(AtomicBool::new(false));
     let pid = child.id();
     let watchdog = {
         let sent = Arc::clone(&sent);
         let done = Arc::clone(&done);
+        let stalled = Arc::clone(&stalled);
         thegn_core::thread_name::spawn_named("thegn-dlv-wdog", move || {
             let mut last = sent.load(Ordering::Relaxed);
             let mut last_change = Instant::now();
@@ -271,6 +275,7 @@ fn cat_append(
                     last = now;
                     last_change = Instant::now();
                 } else if last_change.elapsed() >= STALL_LIMIT {
+                    stalled.store(true, Ordering::Relaxed);
                     // best-effort: kill the stalled ssh child; the write side
                     // then errors out and reports the stall.
                     let _ = Command::new("kill").arg(pid.to_string()).status(); // best-effort: kill the stalled ssh child (see above)
@@ -316,7 +321,16 @@ fn cat_append(
         .wait()
         .map_err(|e| ClassifiedErr::permanent(format!("transfer: wait: {e}")))?;
     let _ = watchdog.join(); // best-effort: join failure (thread panic) must not mask the transfer error
-    stream?;
+    if stalled.load(Ordering::Relaxed) {
+        return Err(ClassifiedErr::transient(format!(
+            "transfer stalled: no progress for {}s at {}/{total} bytes",
+            STALL_LIMIT.as_secs(),
+            sent.load(Ordering::Relaxed)
+        )));
+    }
+    // A remote append that exited on its own (unwritable path, disk full,
+    // ssh refusal) is the real cause of any broken pipe on our side: report
+    // its exit and stderr, not a generic transient "channel died".
     if !status.success() {
         let mut err = String::new();
         if let Some(mut r) = child.stderr.take() {
@@ -327,7 +341,7 @@ fn cat_append(
             msg: describe_exec_failure("transfer: remote append", status.code(), false, &err),
         });
     }
-    Ok(())
+    stream
 }
 
 /// rsync `--partial --inplace` variant: sturdier resume; progress scraped from
@@ -422,7 +436,7 @@ pub fn stream_archive_over_ssh(
     let total = local.metadata().map_err(|e| e.to_string())?.len();
     let out = runner
         .exec(
-            // Portable size probe — see the `wc -c` note in `pull_and_stage`.
+            // Portable size probe — see the `wc -c` note in `ssh_stream`.
             &format!(
                 "mkdir -p $(dirname {remote_path}) && \
                  if [ -f {remote_path} ]; then wc -c < {remote_path} | tr -d ' '; \
@@ -431,19 +445,27 @@ pub fn stream_archive_over_ssh(
             Duration::from_secs(30),
         )
         .map_err(|f| f.msg("offset query"))?;
-    let offset: u64 = if out.ok {
-        out.stdout
-            .trim()
-            .lines()
-            .last()
-            .unwrap_or("0")
-            .trim()
-            .parse()
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    if offset >= total {
+    // An unknown offset must never read as 0: `cat >>` would then append the
+    // whole file after whatever the remote already holds.
+    if !out.ok {
+        return Err(out.msg("offset query"));
+    }
+    let answer = out.stdout.trim().lines().last().unwrap_or("").trim();
+    let mut offset: u64 = answer
+        .parse()
+        .map_err(|_| format!("offset query: unparsable size {answer:?}"))?;
+    if offset > total {
+        // A stale, longer file from a different source: it can never become
+        // this file by appending, so restart clean rather than report done.
+        let out = runner
+            .exec(&format!("rm -f {remote_path}"), Duration::from_secs(30))
+            .map_err(|f| f.msg("stale remote discard"))?;
+        if !out.ok {
+            return Err(out.msg("stale remote discard"));
+        }
+        offset = 0;
+    }
+    if offset == total {
         progress(total, Some(total));
         return Ok(());
     }
@@ -530,6 +552,54 @@ mod tests {
             first_progress.unwrap() > cut as u64,
             "streaming started FROM the offset (remainder only), got {first_progress:?}"
         );
+    }
+
+    #[test]
+    fn stream_archive_over_ssh_replaces_a_stale_longer_remote_file() {
+        let dir = tmpdir("stale-longer");
+        let src = dir.join("src.bin");
+        let payload = vec![3u8; 64 * 1024];
+        std::fs::write(&src, &payload).unwrap();
+        let dst = dir.join("dst.tar");
+        // A leftover from an older, larger archive at the same path.
+        std::fs::write(&dst, vec![9u8; payload.len() * 2]).unwrap();
+        stream_archive_over_ssh(
+            &local_runner(),
+            &src,
+            &dst.to_string_lossy(),
+            &mut |_, _| {},
+        )
+        .expect("stale file is replaced");
+        assert_eq!(
+            std::fs::read(&dst).unwrap(),
+            payload,
+            "a longer stale file must not be reported as the delivered archive"
+        );
+    }
+
+    #[test]
+    fn cat_append_reports_the_remote_failure_not_a_transient_stall() {
+        let dir = tmpdir("remote-fail");
+        let src = dir.join("src.bin");
+        // Larger than a pipe buffer, so our writes hit the broken pipe.
+        let payload = vec![1u8; 3 * 1024 * 1024];
+        std::fs::write(&src, &payload).unwrap();
+        let dst = dir.join("missing-dir/dst.partial");
+        let err = cat_append(
+            &local_runner(),
+            &src,
+            &dst.to_string_lossy(),
+            0,
+            payload.len() as u64,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.class,
+            thegn_core::transport_error::ErrorClass::Permanent,
+            "{err}"
+        );
+        assert!(err.msg.contains("remote append"), "{err}");
     }
 
     #[test]
