@@ -124,6 +124,11 @@ podman) that holds the worktree's container. If more than one runtime has a
 container of that name, forwarding is paused for that worktree and the status
 line says why.
 
+When a local client closes only its request side, the host bridge closes the
+sandbox process's stdin and keeps relaying its response until stdout closes.
+The production `socat` bridge waits 0.5 seconds after EOF by default, so a
+sandbox service that waits longer before replying may still lose that reply.
+
 Reverse tunnels have a per-run connection cap (`forward.reverse_max_connections`,
 default 256) and a process-wide host cap
 (`forward.reverse_max_connections_total`, default 1024). Zero rejects all

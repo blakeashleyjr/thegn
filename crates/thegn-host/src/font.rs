@@ -1261,51 +1261,28 @@ fn stage_sibling(
 
 pub fn patch_alacritty_font_family(input: &str, family: &str) -> Result<String, String> {
     validate_family(family)?;
-    let escaped = family.replace('\\', "\\\\").replace('"', "\\\"");
-    let mut changed = false;
-    let mut out = Vec::new();
-    for line in input.lines() {
-        let indent_len = line.len() - line.trim_start().len();
-        let indent = &line[..indent_len];
-        let trimmed = line.trim_start();
-        const PREFIX: &str = "normal = { family = ";
-        if !trimmed.starts_with('#') && trimmed.starts_with(PREFIX) {
-            // Replace only the family string: other keys in the inline table
-            // (`style = "Medium"`) and a trailing comment are the user's.
-            let after = &trimmed[PREFIX.len()..];
-            let tail = toml_string_len(after).map_or(" }", |len| &after[len..]);
-            out.push(format!("{indent}{PREFIX}\"{escaped}\"{tail}"));
-            changed = true;
-        } else {
-            out.push(line.to_string());
-        }
-    }
-    if !changed {
-        return Err("no alacritty [font] normal.family line found".into());
-    }
-    let mut rendered = out.join("\n");
-    if input.ends_with('\n') {
-        rendered.push('\n');
-    }
-    Ok(rendered)
-}
+    use toml_edit::{DocumentMut, Item, Value, value};
 
-/// Byte length of the TOML basic (`"…"`) or literal (`'…'`) string that `s`
-/// starts with, closing quote included; `None` when `s` does not start with one
-/// that closes on this line.
-fn toml_string_len(s: &str) -> Option<usize> {
-    let quote = s.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-    let mut escaped = false;
-    for (i, c) in s.char_indices().skip(1) {
-        if escaped {
-            escaped = false;
-        } else if c == '\\' && quote == '"' {
-            escaped = true;
-        } else if c == quote {
-            return Some(i + 1);
+    let mut document = input
+        .parse::<DocumentMut>()
+        .map_err(|error| format!("invalid Alacritty TOML: {error}"))?;
+    let font = document
+        .get_mut("font")
+        .and_then(Item::as_table_mut)
+        .ok_or_else(|| "no alacritty [font] normal.family value found".to_string())?;
+    let normal = font
+        .get_mut("normal")
+        .ok_or_else(|| "no alacritty [font] normal.family value found".to_string())?;
+    match normal {
+        Item::Value(Value::InlineTable(inline)) => {
+            let _previous = inline.insert("family", Value::from(family));
         }
+        Item::Table(table) => {
+            let _previous = table.insert("family", value(family));
+        }
+        _ => return Err("[font].normal is not a table".into()),
     }
-    None
+    Ok(document.to_string())
 }
 
 fn validate_family(family: &str) -> Result<(), String> {
@@ -2324,13 +2301,22 @@ normal = { family = \"Fira \\\"Code\\\"\", style = \"Medium\" } # mine\n";
 
         let patched = patch_alacritty_font_family(input, "JetBrainsMono Nerd Font").unwrap();
 
+        let parsed = patched.parse::<toml_edit::DocumentMut>().unwrap();
         assert_eq!(
-            patched,
-            "[font]\nnormal = { family = \"JetBrainsMono Nerd Font\", style = \"Medium\" } # mine\n"
+            parsed["font"]["normal"]["family"].as_str(),
+            Some("JetBrainsMono Nerd Font")
         );
-        let literal =
-            patch_alacritty_font_family("normal = { family = 'X', style = 'Bold' }", "Y").unwrap();
-        assert_eq!(literal, "normal = { family = \"Y\", style = 'Bold' }");
+        assert_eq!(parsed["font"]["normal"]["style"].as_str(), Some("Medium"));
+        assert!(patched.contains("# mine"));
+
+        let literal = patch_alacritty_font_family(
+            "[font]\nnormal = { family = '''Fira Code''', style = 'Bold' }\n",
+            "Y",
+        )
+        .unwrap();
+        let parsed = literal.parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(parsed["font"]["normal"]["family"].as_str(), Some("Y"));
+        assert_eq!(parsed["font"]["normal"]["style"].as_str(), Some("Bold"));
     }
 
     #[test]
