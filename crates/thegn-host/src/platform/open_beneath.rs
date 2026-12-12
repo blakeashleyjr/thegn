@@ -4,6 +4,42 @@ use std::fs::File;
 use std::io;
 use std::path::{Component, Path};
 
+/// A selected file whose later open must still identify the same regular file
+/// beneath the same permitted root.
+pub(crate) struct SelectedRegularFile {
+    root: std::path::PathBuf,
+    rel: std::path::PathBuf,
+    identity: same_file::Handle,
+}
+
+impl SelectedRegularFile {
+    /// Open the selected file again and reject disappearance, replacement, or
+    /// an entry that no longer resolves to the selected identity.
+    pub(crate) fn open(&self) -> io::Result<File> {
+        let file = open_regular_beneath(&self.root, &self.rel)?;
+        if same_file::Handle::from_file(file.try_clone()?)? != self.identity {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "selected source identity changed before open",
+            ));
+        }
+        Ok(file)
+    }
+}
+
+/// Select an already-resolved path relative to an allowed root. Callers may
+/// canonicalize a deliberate symlink alias first, then pass its resolved path
+/// and the matching canonical root here.
+pub(crate) fn select_regular_beneath(root: &Path, rel: &Path) -> io::Result<SelectedRegularFile> {
+    let file = open_regular_beneath(root, rel)?;
+    let identity = same_file::Handle::from_file(file)?;
+    Ok(SelectedRegularFile {
+        root: root.to_path_buf(),
+        rel: rel.to_path_buf(),
+        identity,
+    })
+}
+
 /// Open a regular file beneath `root`, refusing absolute paths and traversal.
 ///
 /// Unix walks with `openat` and `O_NOFOLLOW` for every component. Other
@@ -17,12 +53,23 @@ pub(crate) fn open_regular_beneath(root: &Path, rel: &Path) -> io::Result<File> 
     }
     #[cfg(not(unix))]
     {
-        let path = root.join(rel);
+        let canonical_root = root.canonicalize()?;
+        let path = canonical_root.join(rel);
         let file = crate::platform::open_read_nonblocking_nofollow(&path)?;
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "not a regular file",
+            ));
+        }
+        let resolved = path.canonicalize()?;
+        if !resolved.starts_with(&canonical_root)
+            || same_file::Handle::from_file(file.try_clone()?)?
+                != same_file::Handle::from_path(&resolved)?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "resolved file escaped its root or changed during open",
             ));
         }
         Ok(file)

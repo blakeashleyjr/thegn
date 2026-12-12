@@ -1160,7 +1160,11 @@ thegn SHALL apply the user's `[sandbox.home]` personal layer (dotfiles,
 setup commands, agent CLIs + their logins, atuin) to host-backed sandboxes by
 default, over the host's generic exec channel, honoring the existing shell
 strategy knobs; personal-layer failures MUST be best-effort (warned, never
-blocking the pane).
+blocking the pane). Personal source files SHALL be opened beneath the
+permitted host HOME or Nix store root, preserving symlink aliases only when
+their resolved target remains beneath one of those roots. A selected file
+whose identity changes or cannot be verified at open time SHALL fail that
+personal-layer read.
 
 #### Scenario: Agent logins ride into a host sandbox
 
