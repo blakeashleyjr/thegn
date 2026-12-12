@@ -23,12 +23,18 @@ pub enum FailKind {
 
 /// Extracts an OpenAI-style error (`message` + `code` + `type`) from a response
 /// body, lowercased and joined for keyword matching. Returns `None` when the
-/// body carries no error object. Mirrors `errorBodyMessage`.
+/// body carries no error object. Mirrors `errorBodyMessage`. A bare string
+/// `error` (`{"error": "insufficient credits"}`, used by several
+/// OpenAI-compatible gateways) is taken as the message itself, so its text
+/// still reaches the availability keyword match.
 pub fn error_body_message(body: &[u8]) -> Option<String> {
     let v: serde_json::Value = serde_json::from_slice(body).ok()?;
     let err = v.get("error")?;
     if err.is_null() {
         return None;
+    }
+    if let Some(message) = err.as_str() {
+        return Some(message.trim().to_lowercase());
     }
     let field = |k: &str| err.get(k).and_then(|x| x.as_str()).unwrap_or("");
     let joined = format!("{} {} {}", field("message"), field("code"), field("type"));
@@ -146,11 +152,24 @@ pub fn classify_response(status_code: u16, body: &[u8]) -> (FailKind, String) {
 pub fn is_auth_exhaustion_reason(reason: &str) -> bool {
     let r = reason.to_lowercase();
     r.contains("(auth)")
-        || r.contains("401")
-        || r.contains("403")
+        || contains_status_code(&r, "401")
+        || contains_status_code(&r, "403")
         || r.contains("unauthorized")
         || r.contains("forbidden")
         || r.contains("invalid api key")
+}
+
+/// Whether `code` appears in `haystack` as a standalone number, not as part of
+/// a longer digit run (a request id `req_14012` or a port `4030` is not a 401
+/// or a 403).
+fn contains_status_code(haystack: &str, code: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    haystack.match_indices(code).any(|(start, _)| {
+        let end = start + code.len();
+        let digit_before = start > 0 && bytes[start - 1].is_ascii_digit();
+        let digit_after = bytes.get(end).is_some_and(u8::is_ascii_digit);
+        !digit_before && !digit_after
+    })
 }
 
 #[cfg(test)]
@@ -215,6 +234,35 @@ mod tests {
         assert!(is_auth_exhaustion_reason("invalid api key"));
         assert!(is_auth_exhaustion_reason("Forbidden"));
         assert!(!is_auth_exhaustion_reason("HTTP 429 (rate limit)"));
+    }
+
+    #[test]
+    fn auth_reason_ignores_status_digits_inside_longer_numbers() {
+        // An outage whose body snippet carries a request id or port with "401"
+        // or "403" inside it is not an auth failure.
+        assert!(!is_auth_exhaustion_reason(
+            "HTTP 503 (upstream outage): request req_14012 failed"
+        ));
+        assert!(!is_auth_exhaustion_reason(
+            "HTTP 502 (upstream outage): connect to 10.0.0.1:4030 refused"
+        ));
+        assert!(is_auth_exhaustion_reason("quota exhausted 401 unpaid"));
+        assert!(is_auth_exhaustion_reason("error 403"));
+    }
+
+    #[test]
+    fn string_error_body_is_classified_by_its_text() {
+        let body = br#"{"error":"Insufficient credits for this request"}"#;
+        assert_eq!(
+            error_body_message(body).as_deref(),
+            Some("insufficient credits for this request")
+        );
+        let (k, r) = classify_response(200, body);
+        assert_eq!(k, FailKind::Exhausted);
+        assert!(r.contains("insufficient credits"));
+        let (k, r) = classify_response(200, br#"{"error":"bad tool schema"}"#);
+        assert_eq!(k, FailKind::Soft);
+        assert_eq!(r, "bad tool schema");
     }
 
     #[test]
