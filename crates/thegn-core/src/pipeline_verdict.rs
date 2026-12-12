@@ -179,9 +179,12 @@ pub fn effective_verdict<'a>(
         if !declared_verdicts.iter().any(|value| value == blocking) {
             return Err(VerdictError::InvalidField("block_verdict"));
         }
+        // Ranks only order the conventional vocabulary. A step-specific
+        // blocking verdict (rank 0) is authoritative: comparing against it
+        // would let a stated `approve` outrank it and survive the floor.
         let stated_rank = conventional_verdict_rank(&document.verdict);
         let blocking_rank = conventional_verdict_rank(blocking);
-        if stated_rank > blocking_rank {
+        if blocking_rank != 0 && stated_rank > blocking_rank {
             return Ok(&document.verdict);
         }
         return Ok(blocking);
@@ -493,6 +496,26 @@ mod tests {
         assert_eq!(
             effective_verdict(&custom, &custom_verdicts, Some("high"), Some("fail")),
             Ok("fail")
+        );
+    }
+
+    #[test]
+    fn severity_floor_overrides_approve_with_a_step_specific_block_verdict() {
+        // A step mixing `approve` with its own blocking word: `approve` ranks
+        // above any unconventional verdict, so it used to survive the floor.
+        let verdicts = vec!["approve".to_owned(), "needs_human".to_owned()];
+        let parsed = validate(
+            &artifact(
+                "approve",
+                r#"[{"severity":"critical","category":"security","title":"issue"}]"#,
+            ),
+            &verdicts,
+            TIP,
+        )
+        .expect("valid verdict");
+        assert_eq!(
+            effective_verdict(&parsed, &verdicts, Some("high"), Some("needs_human")),
+            Ok("needs_human")
         );
     }
 }
