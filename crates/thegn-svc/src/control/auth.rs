@@ -237,6 +237,13 @@ pub fn slid_expiry(
     (next > expires_at).then_some(next)
 }
 
+/// Labels only the host may mint: the Lead's (`lead`, `lead:*`) and a
+/// route-to-host binding's.
+fn is_reserved_label(label: &str) -> bool {
+    thegn_core::lead_confine::is_lead_label(label)
+        || label.starts_with(thegn_core::control::ROUTE_TO_HOST_TOKEN_LABEL_PREFIX)
+}
+
 /// Redeem a pairing code for a fresh control token (the unauthenticated
 /// `/v1/pair` flow). Verifies the code's secret hash, consumes it atomically,
 /// and mints a `kind = "token"` row inheriting the code's scope. The returned
@@ -252,6 +259,14 @@ pub fn redeem(
     let Some((TokenKind::PairingCode, parts)) = parse_token(code) else {
         return Ok(None);
     };
+    // The label is client-chosen on this unauthenticated path. Lead and
+    // route-to-host labels are reserved for tokens the host mints itself: a
+    // stored Lead label is what makes `verify` treat a caller as the Lead
+    // (e.g. for its MCP profile env), so a redeemer must never pick one.
+    // Refuse before consuming, so the code survives for a retry.
+    if is_reserved_label(label) {
+        return Ok(None);
+    }
     // Hash-check BEFORE consuming: a wrong secret must not burn the code.
     let Some(row) = store
         .pairings()?
@@ -491,6 +506,37 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// `/v1/pair` is unauthenticated and the label is client-chosen: a
+    /// redeemer must not mint itself a Lead (or route-to-host) identity, and
+    /// the refused attempt must not burn the code.
+    #[test]
+    fn redeem_refuses_reserved_labels_without_consuming_the_code() {
+        let db = Db::open_memory().unwrap();
+        let code = mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            None,
+            1_000,
+        );
+        db.put_pairing(&code.row).unwrap();
+        for label in ["lead", "lead:g/0", "route-to-host:{\"worktree\":\"w\"}"] {
+            assert!(
+                redeem(&db, &code.token, label, false, 2_000)
+                    .unwrap()
+                    .is_none(),
+                "reserved label {label:?} must not redeem"
+            );
+        }
+        let minted = redeem(&db, &code.token, "phone", false, 2_100)
+            .unwrap()
+            .expect("code survives refused attempts");
+        let ctx = verify(&db, &minted.token, 3_000).unwrap();
+        assert!(!ctx.lead_confined);
+        assert_eq!(ctx.label, "phone");
     }
 
     #[test]

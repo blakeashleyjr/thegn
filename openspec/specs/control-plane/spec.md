@@ -428,6 +428,13 @@ unauthenticated-route list grows to exactly `/health`, `/pair`, `/v1/pair`.
 - **THEN** the redeem is refused with a clear message and no pairing state
   changes
 
+#### Scenario: A redeemer cannot choose a host-reserved label
+
+- **WHEN** `POST /v1/pair` asks for a Lead label (`lead`, `lead:…`) or a
+  `route-to-host:` label
+- **THEN** the redeem is refused like a bad code, the code is not consumed,
+  and no token carrying that label is minted
+
 ### Requirement: Browser-hosted clients are ordinary paired thin clients
 
 A web client SHALL authenticate exactly like every thin client — redeem a
