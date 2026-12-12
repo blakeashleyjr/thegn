@@ -945,6 +945,14 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
             }) else {
                 return true;
             };
+            // A row `apply_step` materialized before hydration has no target
+            // branch (or location) yet; the enqueue upsert would persist the
+            // empty target over the real one. Wait for the refresh instead.
+            if target.trim().is_empty() {
+                ctx.model.status =
+                    "Merge queue: row still loading — retry once the queue refreshes".into();
+                return true;
+            }
             // Optimistic: back to queued (the enqueue upsert does exactly this).
             apply_step(
                 &mut ctx.model.panel,
@@ -1296,29 +1304,60 @@ fn add_all(cfg: &Config, any_path: &Path) -> String {
         Ok(d) => d,
         Err(e) => return format!("Add failed: {e}"),
     };
-    let mut queued = 0usize;
-    let mut pipeline_refusals = Vec::new();
-    for (branch, wt) in &cands.worktrees {
-        match crate::merge_ops::enqueue_bound_local(&db, wt, branch, &target) {
-            Ok(()) => {
-                crate::merge_lifecycle::apply(mq, &db, &root, wt, branch, LifecycleEvent::Enqueued);
-                queued += 1;
-            }
+    let tally = enqueue_candidates(&cands.worktrees, |branch, wt| {
+        crate::merge_ops::enqueue_bound_local(&db, wt, branch, &target)?;
+        crate::merge_lifecycle::apply(mq, &db, &root, wt, branch, LifecycleEvent::Enqueued);
+        Ok(())
+    });
+    add_all_message(&tally, cands.skipped_dirty.len())
+}
+
+/// Per-branch results of an add-all pass.
+#[derive(Debug, Default)]
+struct EnqueueTally {
+    queued: usize,
+    /// `branch: reason` for pipeline-gate refusals.
+    pipeline_refusals: Vec<String>,
+    /// `branch: error` for every other enqueue failure (DB, git, claimed row).
+    failures: Vec<String>,
+}
+
+/// Enqueue each `(branch, worktree)` candidate, classifying every failure so
+/// none is silently dropped from the summary (the CLI `merge add --all`
+/// propagates non-refusal errors; the panel reports them).
+fn enqueue_candidates<'a>(
+    candidates: impl IntoIterator<Item = (&'a String, &'a String)>,
+    mut enqueue: impl FnMut(&str, &str) -> anyhow::Result<()>,
+) -> EnqueueTally {
+    let mut tally = EnqueueTally::default();
+    for (branch, wt) in candidates {
+        match enqueue(branch, wt) {
+            Ok(()) => tally.queued += 1,
             Err(error) => {
                 if let Some(refusal) = error
                     .downcast_ref::<thegn_core::pipeline_merge_admission::PipelineMergeRefused>(
                 ) {
-                    pipeline_refusals.push(format!("{branch}: {refusal}"));
+                    tally.pipeline_refusals.push(format!("{branch}: {refusal}"));
+                } else {
+                    tally.failures.push(format!("{branch}: {error:#}"));
                 }
             }
         }
     }
-    let mut message = if cands.skipped_dirty.is_empty() {
+    tally
+}
+
+fn add_all_message(tally: &EnqueueTally, skipped_dirty: usize) -> String {
+    let EnqueueTally {
+        queued,
+        pipeline_refusals,
+        failures,
+    } = tally;
+    let mut message = if skipped_dirty == 0 {
         format!("Queued {queued} branch(es)")
     } else {
         format!(
-            "Queued {queued} branch(es); skipped {} dirty (set [merge_queue] snapshot_dirty = true)",
-            cands.skipped_dirty.len()
+            "Queued {queued} branch(es); skipped {skipped_dirty} dirty (set [merge_queue] snapshot_dirty = true)"
         )
     };
     if !pipeline_refusals.is_empty() {
@@ -1327,6 +1366,15 @@ fn add_all(cfg: &Config, any_path: &Path) -> String {
             "; {} refused (pipeline gate): {}",
             pipeline_refusals.len(),
             pipeline_refusals.join("; ")
+        )
+        .expect("writing to String cannot fail");
+    }
+    if !failures.is_empty() {
+        write!(
+            message,
+            "; {} failed: {}",
+            failures.len(),
+            failures.join("; ")
         )
         .expect("writing to String cannot fail");
     }
@@ -1975,6 +2023,90 @@ mod tests {
             agent_attempts: 0,
             isolated: false,
         }
+    }
+
+    #[test]
+    fn add_all_reports_non_refusal_enqueue_failures() {
+        let candidates: std::collections::BTreeMap<String, String> = [
+            ("ok".to_string(), "/wt/ok".to_string()),
+            ("gated".to_string(), "/wt/gated".to_string()),
+            ("broken".to_string(), "/wt/broken".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let tally = enqueue_candidates(&candidates, |branch, wt| match branch {
+            "ok" => Ok(()),
+            "gated" => Err(anyhow::Error::new(
+                thegn_core::pipeline_merge_admission::PipelineMergeRefused {
+                    worktree: wt.to_string(),
+                    row: 7,
+                    reason: "dispatch still running".into(),
+                },
+            )),
+            _ => Err(anyhow::anyhow!("database is locked")),
+        });
+        assert_eq!(tally.queued, 1);
+        assert_eq!(tally.pipeline_refusals.len(), 1);
+        assert_eq!(
+            tally.failures,
+            vec!["broken: database is locked".to_string()]
+        );
+
+        let message = add_all_message(&tally, 0);
+        assert!(message.starts_with("Queued 1 branch(es)"), "{message}");
+        assert!(message.contains("1 refused (pipeline gate)"), "{message}");
+        assert!(
+            message.contains("1 failed: broken: database is locked"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn retry_refuses_a_row_materialized_before_hydration() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let mut cfg = Config::default();
+        cfg.merge_queue.enabled = true;
+        let mut model = crate::chrome::FrameModel::default();
+        // A drive step for a worktree hydration has not delivered yet: the
+        // placeholder row carries no target branch.
+        apply_step(
+            &mut model.panel,
+            "/wt/feature",
+            "feature",
+            "deferred",
+            &MergeStatusFields::default(),
+        );
+        assert!(model.panel.merge_queue[0].target_branch.is_empty());
+        let (refresh_tx, mut refresh_rx) = tokio_mpsc::unbounded_channel();
+        let (drive_tx, mut drive_rx) = tokio_mpsc::unbounded_channel();
+        let mut fold_inflight = false;
+        let mut toasts = Toasts::default();
+        let mut guard = crate::panel::confirm::TwoPress::default();
+        // No tokio runtime: the refusal must happen before any spawn (an
+        // enqueue would persist `target_branch = ''` over the real target).
+        assert!(section_key(
+            'r',
+            0,
+            MqKeyCtx {
+                model: &mut model,
+                cfg: &cfg,
+                active_wt: PathBuf::from("/wt/feature"),
+                refresh_tx: &refresh_tx,
+                waker: &waker,
+                drive_tx: &drive_tx,
+                fold_inflight: &mut fold_inflight,
+                toasts: &mut toasts,
+                guard: &mut guard,
+                now: Instant::now(),
+            },
+        ));
+        assert!(model.status.contains("still loading"), "{}", model.status);
+        assert_eq!(model.panel.merge_queue[0].status, "deferred");
+        assert!(drive_rx.try_recv().is_err());
+        assert!(refresh_rx.try_recv().is_err());
     }
 
     #[test]
