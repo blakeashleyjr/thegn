@@ -165,12 +165,10 @@ impl AnthropicSink {
                         },
                     }),
                 ));
-            } else if let Some(&idx) = self.tool_block.get(&tc.index) {
-                // A continuation fragment for an already-open tool block.
-                self.open_index = idx;
-                self.block = Block::Tool;
             }
-            if !tc.args_fragment.is_empty() {
+            let is_open_block = self.block == Block::Tool
+                && self.tool_block.get(&tc.index) == Some(&self.open_index);
+            if is_open_block && !tc.args_fragment.is_empty() {
                 out.extend_from_slice(&Self::event(
                     "content_block_delta",
                     json!({
@@ -335,6 +333,19 @@ mod tests {
             .filter(|l| *l == "event: content_block_stop")
             .count();
         assert_eq!(stops, 2);
+    }
+
+    #[test]
+    fn interleaved_tool_fragments_do_not_reopen_a_stopped_block() {
+        let sse = drive(&[
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t0\",\"function\":{\"name\":\"f0\",\"arguments\":\"{\\\"a\\\":\"}}]}}]}\n",
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"t1\",\"function\":{\"name\":\"f1\",\"arguments\":\"{\\\"b\\\":\"}}]}}]}\n",
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"1}\"}}]}}]}\n",
+            b"data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n",
+        ]);
+
+        assert!(sse.contains("event: content_block_stop"));
+        assert_eq!(sse.matches("event: content_block_delta").count(), 2);
     }
 
     #[test]

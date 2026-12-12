@@ -16,7 +16,7 @@
 //!
 //! The OpenAI surface passes lines through byte-for-byte (true passthrough); the
 //! Anthropic surface translates OpenAI chunks into live Anthropic events (see
-//! [`crate::anthropic_stream`]).
+//! `crate::anthropic_stream`).
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::time::Duration;
@@ -24,7 +24,9 @@ use std::time::Duration;
 use axum::body::{Body, Bytes};
 use futures::StreamExt;
 use thegn_core::proxy::cost::{ProviderUsage, Usage};
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, timeout, timeout_at};
+
+const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 
 /// Tunables for the relay (Go-compatible defaults).
 #[derive(Clone, Copy, Debug)]
@@ -354,10 +356,27 @@ pub async fn peek<S: StreamSink>(
             match stream.next().await {
                 Some(Ok(chunk)) => {
                     total += chunk.len();
-                    line_buf.extend_from_slice(&chunk);
-                    // Drain complete lines, feeding the sink and scanning for output.
-                    while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
-                        let line: Vec<u8> = line_buf.drain(..=pos).collect();
+                    // Append incrementally so an upstream chunk without newlines cannot
+                    // grow the retained line buffer beyond the configured limit.
+                    let mut start = 0;
+                    while start < chunk.len() {
+                        let end = match chunk[start..].iter().position(|&b| b == b'\n') {
+                            Some(pos) => start + pos + 1,
+                            None => chunk.len(),
+                        };
+                        if line_buf.len().saturating_add(end - start) > MAX_SSE_LINE_BYTES {
+                            if committed {
+                                stream = Box::pin(futures::stream::empty());
+                                return PeekInner::Commit;
+                            }
+                            return PeekInner::Empty;
+                        }
+                        line_buf.extend_from_slice(&chunk[start..end]);
+                        start = end;
+                        if line_buf.last() != Some(&b'\n') {
+                            break;
+                        }
+                        let line = std::mem::take(&mut line_buf);
                         if sse_chunk_has_output(&line) {
                             committed = true;
                         }
@@ -414,6 +433,14 @@ pub struct RelayStats {
     pub tool_proposal_signals: Vec<ToolProposalSignal>,
 }
 
+async fn send_before_deadline(
+    tx: &tokio::sync::mpsc::Sender<Bytes>,
+    bytes: Bytes,
+    deadline: tokio::time::Instant,
+) -> bool {
+    matches!(timeout_at(deadline, tx.send(bytes)).await, Ok(Ok(())))
+}
+
 /// Spawns the relay loop for a committed stream and returns the client [`Body`].
 /// `on_finish` is invoked (off the request path) with the reconciled stats once
 /// the stream completes, for cost/spend/audit finalization.
@@ -432,19 +459,21 @@ where
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(64);
 
     tokio::spawn(async move {
-        if !prefix_out.is_empty() && tx.send(Bytes::from(prefix_out)).await.is_err() {
+        let total_deadline = tokio::time::Instant::now() + total;
+        if !prefix_out.is_empty()
+            && !send_before_deadline(&tx, Bytes::from(prefix_out), total_deadline).await
+        {
             return; // client gone
         }
         let mut line_buf: Vec<u8> = Vec::new();
         let mut last_data = Instant::now();
-        let total_deadline = tokio::time::Instant::now() + total;
         let total_sleep = tokio::time::sleep_until(total_deadline);
         tokio::pin!(total_sleep);
         let mut hb = tokio::time::interval(cfg.heartbeat);
         hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         hb.tick().await; // consume the immediate first tick
 
-        loop {
+        'relay: loop {
             tokio::select! {
                 biased;
                 _ = &mut total_sleep => {
@@ -454,12 +483,29 @@ where
                 next = rest.next() => match next {
                     Some(Ok(chunk)) => {
                         last_data = Instant::now();
-                        line_buf.extend_from_slice(&chunk);
-                        while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
-                            let line: Vec<u8> = line_buf.drain(..=pos).collect();
+                        let mut start = 0;
+                        while start < chunk.len() {
+                            let end = match chunk[start..].iter().position(|&b| b == b'\n') {
+                                Some(pos) => start + pos + 1,
+                                None => chunk.len(),
+                            };
+                            if line_buf.len().saturating_add(end - start) > MAX_SSE_LINE_BYTES {
+                                line_buf.clear();
+                                tracing::warn!("stream SSE line exceeded size limit — terminating");
+                                break 'relay;
+                            }
+                            line_buf.extend_from_slice(&chunk[start..end]);
+                            start = end;
+                            if line_buf.last() != Some(&b'\n') {
+                                break;
+                            }
+                            let line = std::mem::take(&mut line_buf);
                             let out = sink.process(&line);
-                            if !out.is_empty() && tx.send(Bytes::from(out)).await.is_err() {
-                                return;
+                            if !out.is_empty()
+                                && !send_before_deadline(&tx, Bytes::from(out), total_deadline)
+                                    .await
+                            {
+                                break 'relay;
                             }
                         }
                     }
@@ -472,8 +518,10 @@ where
                         break;
                     }
                     let frame = sink.heartbeat_frame();
-                    if !frame.is_empty() && tx.send(Bytes::from(frame)).await.is_err() {
-                        return;
+                    if !frame.is_empty()
+                        && !send_before_deadline(&tx, Bytes::from(frame), total_deadline).await
+                    {
+                        break 'relay;
                     }
                 }
             }
@@ -483,12 +531,12 @@ where
         if !line_buf.is_empty() {
             let out = sink.process(&line_buf);
             if !out.is_empty() {
-                let _ = tx.send(Bytes::from(out)).await; // best-effort: consumer may be gone
+                let _ = tx.try_send(Bytes::from(out)); // best-effort: consumer may be gone
             }
         }
         let tail = sink.finish();
         if !tail.is_empty() {
-            let _ = tx.send(Bytes::from(tail)).await; // best-effort: consumer may be gone
+            let _ = tx.try_send(Bytes::from(tail)); // best-effort: consumer may be gone
         }
         on_finish(RelayStats {
             usage: sink.usage(),
@@ -549,6 +597,35 @@ impl StreamSink for OpenAiSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn full_client_channel_cannot_hold_a_send_past_the_total_deadline() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        tx.send(Bytes::new()).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1);
+        assert!(!send_before_deadline(&tx, Bytes::from_static(b"blocked"), deadline).await);
+    }
+
+    #[tokio::test]
+    async fn oversized_unterminated_sse_line_is_dropped() {
+        let bytes = Bytes::from(vec![b'x'; MAX_SSE_LINE_BYTES + 1]);
+        let rest: ByteStream =
+            Box::pin(futures::stream::iter(vec![Ok::<_, reqwest::Error>(bytes)]));
+        let body = spawn_relay(
+            Vec::new(),
+            rest,
+            OpenAiSink::default(),
+            RelayConfig::default(),
+            Duration::from_secs(1),
+            |_| {},
+        );
+        let mut data = body.into_data_stream();
+        let mut output = Vec::new();
+        while let Some(chunk) = data.next().await {
+            output.extend_from_slice(&chunk.unwrap());
+        }
+        assert!(output.is_empty());
+    }
 
     async fn stalled_upstream(send_chunk: bool) -> String {
         use tokio::io::AsyncWriteExt;

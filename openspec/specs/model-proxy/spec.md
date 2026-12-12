@@ -291,13 +291,17 @@ The proxy SHALL attempt a route's lanes in strategy order, classifying each
 response: a usable success is served; a request-specific failure falls through
 with no penalty; an availability failure (rate limit, auth/credit exhaustion,
 upstream 5xx) falls through AND cools the lane down, honoring `Retry-After`
-and reset-window hints, with recovery probing after cooldown. For streaming
-requests the proxy SHALL wait a bounded first-byte window before falling
-through to the next lane, and MUST kill and account a committed stream that
-goes silent past the idle timeout. When every lane of a route is exhausted and
-a `last_resort` tier is configured, the proxy SHALL borrow other routes' lanes
-as a final tier; otherwise it MUST return a classified error to the client
-rather than hanging.
+and reset-window hints, with recovery probing after cooldown. Absolute reset
+hints in the past SHALL be ignored and future hints SHALL be capped to the
+maximum supported duration from the current time. For streaming requests the
+proxy SHALL wait a bounded first-byte window before falling through to the next
+lane, cap each buffered SSE line at 1 MiB, and enforce the total stream deadline
+while sending to the client. Anthropic translation SHALL emit tool argument
+deltas only while the matching content block is open. It MUST kill and account
+a committed stream that goes silent past the idle timeout. When every lane of a
+route is exhausted and a `last_resort` tier is configured, the proxy SHALL
+borrow other routes' lanes as a final tier; otherwise it MUST return a
+classified error to the client rather than hanging.
 
 #### Scenario: Provider outage fails over
 
@@ -317,6 +321,13 @@ rather than hanging.
   window
 - **THEN** the request is retried on the next lane and the client stream carries
   the successful lane's output
+
+#### Scenario: Oversized SSE lines and blocked clients stay bounded
+
+- **WHEN** an upstream sends an SSE line longer than 1 MiB or the client stops
+  reading until the relay channel fills
+- **THEN** the oversized line is discarded or the stream terminates, and the
+  total deadline still ends the relay without retaining unbounded line data
 
 ### Requirement: Usage-aware ordering respects account headroom without refusing service
 
