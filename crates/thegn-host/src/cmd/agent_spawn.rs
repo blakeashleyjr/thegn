@@ -103,6 +103,19 @@ fn model_credentials_required(
     })
 }
 
+/// Apply the headless credential policy to the harness and environment that
+/// this launch will actually use.
+fn credential_refusal_for_run(
+    cfg: &Config,
+    env: Option<&str>,
+    agent: &str,
+    backend: Option<&str>,
+) -> Option<ModelCredentialsRequired> {
+    let env = env?;
+    let provider = &cfg.env.get(env)?.provider;
+    model_credentials_required(env, &run_harness(cfg, agent, backend), provider)
+}
+
 /// The harness a run launches: the selected backend's harness when a backend
 /// was chosen, else the agent entry's resolved harness (its `harness`/
 /// `provider`, or the command's program basename), else the agent name as a
@@ -124,12 +137,14 @@ fn run_harness(cfg: &Config, agent: &str, backend: Option<&str>) -> String {
         .unwrap_or_else(|_| name.to_string())
 }
 
-/// The `--wait` deadline, saturating instead of panicking when `--timeout`
-/// is too large to add to the clock (e.g. `--timeout 18446744073709551615`).
-fn wait_deadline(now: tokio::time::Instant, timeout: Duration) -> tokio::time::Instant {
-    /// ~30 years: effectively "never" while staying far from overflow.
-    const FAR_FUTURE: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
-    now.checked_add(timeout).unwrap_or(now + FAR_FUTURE)
+/// The absolute `--wait` deadline when the clock can represent it.
+/// Overflowing timeouts use elapsed-duration checks at progress wakeups.
+fn wait_deadline(now: tokio::time::Instant, timeout: Duration) -> Option<tokio::time::Instant> {
+    now.checked_add(timeout)
+}
+
+fn wait_timed_out(elapsed: Duration, timeout: Duration) -> bool {
+    elapsed >= timeout
 }
 
 /// How a `--wait` ended.
@@ -712,11 +727,11 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     };
     let target = crate::provision_gate::provider_target(cfg, &wt)?;
     if let Some((env_name, _)) = target
-        && let Some(env_cfg) = cfg.env.get(&env_name)
-        && let Some(error) = model_credentials_required(
-            &env_name,
-            &run_harness(cfg, &agent, backend.as_deref()),
-            &env_cfg.provider,
+        && let Some(error) = credential_refusal_for_run(
+            cfg,
+            Some(&env_name),
+            &agent,
+            backend.as_deref(),
         )
     {
         if json {
@@ -921,36 +936,46 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             .await
             .map_err(|e| anyhow::anyhow!("agent failover selection task failed: {e}"))??;
             if let Some(next_backend) = next {
-                thegn_core::msg::info(&format!(
-                    "agent run: quota limit on backend {current}; retrying once on {next_backend}"
-                ));
-                let (retry_info, _) = crate::cmd::session::open_plain(
+                let retry_env = pinned.as_deref().unwrap_or(&selected_env);
+                if let Some(error) = credential_refusal_for_run(
                     cfg,
-                    &client,
-                    crate::cmd::session::PlainOpen {
-                        agent: Some(agent),
-                        backend: Some(next_backend.clone()),
-                        stage: None,
-                        worktree: Some(worktree),
-                        prompt,
-                        headless: true,
-                        bind: true,
-                        adopt: false,
-                        track: None,
-                        permissions: Vec::new(),
-                        widen_permissions: false,
-                    },
-                )
-                .await?;
-                info = retry_info;
-                backend = Some(next_backend);
-                observed = observe_until_exit(
-                    &client,
-                    &info.id,
-                    Duration::from_secs(timeout_secs),
-                    std::io::IsTerminal::is_terminal(&std::io::stderr()),
-                )
-                .await?;
+                    Some(retry_env),
+                    &agent,
+                    Some(&next_backend),
+                ) {
+                    msg::warn(&error.to_string());
+                } else {
+                    thegn_core::msg::info(&format!(
+                        "agent run: quota limit on backend {current}; retrying once on {next_backend}"
+                    ));
+                    let (retry_info, _) = crate::cmd::session::open_plain(
+                        cfg,
+                        &client,
+                        crate::cmd::session::PlainOpen {
+                            agent: Some(agent),
+                            backend: Some(next_backend.clone()),
+                            stage: None,
+                            worktree: Some(worktree),
+                            prompt,
+                            headless: true,
+                            bind: true,
+                            adopt: false,
+                            track: None,
+                            permissions: Vec::new(),
+                            widen_permissions: false,
+                        },
+                    )
+                    .await?;
+                    info = retry_info;
+                    backend = Some(next_backend);
+                    observed = observe_until_exit(
+                        &client,
+                        &info.id,
+                        Duration::from_secs(timeout_secs),
+                        std::io::IsTerminal::is_terminal(&std::io::stderr()),
+                    )
+                    .await?;
+                }
             }
         }
     }
@@ -1722,10 +1747,14 @@ async fn observe_until_exit(
     let client_id = format!("agent-run-{}", std::process::id());
     let mut stream = client.attach(session, &client_id, 0, 0, true).await?;
     loop {
-        let wait_until = deadline.min(next_note);
+        let wait_until = deadline.map_or(next_note, |deadline| deadline.min(next_note));
         match tokio::time::timeout_at(wait_until, stream.frames.recv()).await {
             Err(_) => {
-                if next_note <= deadline {
+                if deadline.map_or(true, |deadline| next_note <= deadline) {
+                    if deadline.is_none() && wait_timed_out(observed.elapsed(), timeout) {
+                        detach(&stream.control).await;
+                        return Ok((WaitStatus::Timeout, ring.bytes()));
+                    }
                     if progress {
                         msg::info(&progress_line(session, observed.elapsed(), &ring.bytes()));
                     }
@@ -1767,7 +1796,8 @@ mod tests {
         CliCheck, DEFAULT_TIMEOUT_SECS, EnvChoice, PIPELINE_ENV, PROGRESS_EVERY, TAIL_BYTES,
         TAIL_LINES, TailRing, TrackedClose, WaitStatus, agent_program, cli_check_argv,
         cli_check_outcome, cli_missing_warning, close_result, close_tracked_row, env_choice,
-        exit_hint, fallback_json, local_fallback_env, model_credentials_required,
+        credential_refusal_for_run, exit_hint, fallback_json, local_fallback_env,
+        model_credentials_required,
         other_live_sessions, output_tail, pin_env_for_run, process_exit_code, progress_line,
         pull_result, run_harness, should_stop_after_run, stop_result, strip_ansi, tail_lines,
         tracked_exit_status, wait_deadline,
@@ -2167,16 +2197,103 @@ mod tests {
     }
 
     #[test]
-    fn wait_deadline_saturates_instead_of_panicking() {
+    fn credential_admission_checks_initial_named_role_and_retry_harness() {
+        // Keep the exercised admission function wired into both production
+        // paths: an assembled helper-only test would miss a raw role name at
+        // the initial launch site.
+        let source = include_str!("agent_spawn.rs");
+        assert!(source.contains("Some(&env_name),\n            &agent,\n            backend.as_deref(),"));
+        assert!(source.contains(
+            "credential_refusal_for_run(\n                    cfg,\n                    Some(retry_env),"
+        ));
+        let cfg: Config = toml::from_str(
+            r#"
+                [env.remote.provider]
+                provider = "sprites"
+
+                [env.local]
+                placement = "local"
+
+                [[agents]]
+                name = "reviewer"
+                command = "pi"
+
+                [[agents.backends]]
+                name = "pi"
+                harness = "pi"
+
+                [[agents.backends]]
+                name = "claude"
+                harness = "claude"
+            "#,
+        )
+        .expect("config parses");
+        let initial_cfg: Config = toml::from_str(
+            r#"
+                [env.remote.provider]
+                provider = "sprites"
+
+                [[agents]]
+                name = "claude-reviewer"
+                command = "claude"
+            "#,
+        )
+        .expect("initial config parses");
+        let initial = credential_refusal_for_run(
+            &initial_cfg,
+            Some("remote"),
+            "claude-reviewer",
+            None,
+        )
+        .expect("initial named-role Claude run must refuse");
+        assert_eq!(initial.agent, "claude");
+        let retry = credential_refusal_for_run(&cfg, Some("remote"), "reviewer", Some("claude"))
+            .expect("quota retry Claude backend must use production admission");
+        assert_eq!(retry.agent, "claude");
+        assert!(
+            credential_refusal_for_run(&cfg, Some("local"), "reviewer", Some("claude")).is_none()
+        );
+    }
+
+    #[test]
+    fn quota_retry_with_no_remaining_backend_is_a_normal_empty_selection() {
+        let cfg: Config = toml::from_str(
+            r#"
+                [[agents]]
+                name = "worker"
+                command = "pi"
+
+                [[agents.backends]]
+                name = "only"
+                harness = "pi"
+            "#,
+        )
+        .expect("config parses");
+        let attempted = ["only".to_string()];
+        let retry = super::super::agent::choose_backend_for_retry_excluding(
+            &cfg,
+            "worker",
+            &attempted,
+        )
+        .expect("no candidate is not a selection failure");
+        assert_eq!(retry, None);
+    }
+
+    #[test]
+    fn wait_deadline_is_optional_when_the_clock_cannot_represent_it() {
         let now = tokio::time::Instant::now();
         assert_eq!(
             wait_deadline(now, Duration::from_secs(5)),
-            now + Duration::from_secs(5)
+            Some(now + Duration::from_secs(5))
         );
-        assert!(
-            wait_deadline(now, Duration::from_secs(u64::MAX))
-                > now + Duration::from_secs(365 * 24 * 60 * 60)
-        );
+        assert_eq!(wait_deadline(now, Duration::from_secs(u64::MAX)), None);
+    }
+
+    #[test]
+    fn overflowed_wait_deadline_uses_elapsed_duration_for_timeout_decision() {
+        let timeout = Duration::from_secs(u64::MAX);
+        assert!(!super::wait_timed_out(timeout - Duration::from_secs(1), timeout));
+        assert!(super::wait_timed_out(timeout, timeout));
     }
 
     #[test]

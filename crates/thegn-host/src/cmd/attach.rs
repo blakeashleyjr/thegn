@@ -2,12 +2,13 @@
 //!
 //! This is herdr's "SSH in and just run one command" ergonomic: the pane
 //! daemon owns the terminals, and `thegn attach` is a *client* of it over the
-//! local unix socket (peer-cred auth — no bearer token, no TCP). With no
+//! local unix socket by default (peer-cred auth — no bearer token). With no
 //! argument it lists what's live; with a session id it grabs that session
 //! interactively — raw-mode keystrokes go to the PTY, the PTY's bytes paint
 //! the screen, and detaching (Ctrl-\) or the session exiting leaves the work
-//! running under the daemon's warm relay lease. Local-only by construction:
-//! it never dials the TCP `serve` listener (`ControlAddr::Unix` only).
+//! running under the daemon's warm relay lease. When the scoped
+//! `THEGN_CONTROL_ADDR` and `THEGN_CONTROL_TOKEN` pair is set, it uses that
+//! bearer-authenticated TCP endpoint instead.
 //!
 //! Interactive input is decoded by termwiz and re-encoded with the same
 //! `crate::input::key_bytes` the compositor uses to feed its own panes, so a
@@ -103,24 +104,23 @@ async fn interactive(
     };
 
     let mut out = std::io::stdout();
-    let exit_note;
-    loop {
+    let pump_result = loop {
         tokio::select! {
             frame = stream.frames.recv() => match frame {
                 Some(EventFrame::PaneSnapshot { bytes, .. })
                 | Some(EventFrame::PaneDelta { bytes, .. }) => {
-                    out.write_all(&bytes)?;
-                    out.flush()?;
+                    if let Err(error) = out.write_all(&bytes).and_then(|()| out.flush()) {
+                        break Err(error.into());
+                    }
                 }
                 Some(EventFrame::SessionExit { code, .. }) => {
-                    exit_note = Some(format!(
+                    break Ok(Some(format!(
                         "[session exited: {}]",
                         code.map_or("?".into(), |c| c.to_string())
-                    ));
-                    break;
+                    )));
                 }
                 // Daemon hung up (restart / kill). Stop; the session is gone.
-                None => { exit_note = Some("[disconnected]".into()); break; }
+                None => break Ok(Some("[disconnected]".into())),
                 _ => {}
             },
             msg = tty_rx.recv() => match msg {
@@ -132,21 +132,23 @@ async fn interactive(
                 }
                 Some(FromTty::Detach) => {
                     let _ = stream.control.send(AttachControl::Close).await; // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
-                    exit_note = Some("[detached — session still running]".into());
-                    break;
+                    break Ok(Some("[detached — session still running]".into()));
                 }
                 // Input thread died: nothing left to drive it.
-                None => { exit_note = None; break; }
+                None => break Ok(None),
             },
         }
-    }
+    };
 
     // Tear the terminal down: signal the input thread and wake its blocking
-    // poll so it exits the alt screen + restores cooked mode, then join it.
+    // poll so it exits the alt screen + restores cooked mode. Drop the input
+    // receiver first so a full queue cannot leave its blocking sender stuck.
     done.store(true, Ordering::SeqCst);
+    drop(tty_rx);
     let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
     let _ = input_thread.join(); // best-effort: thread join: a panicked helper loses its output, not the caller
 
+    let exit_note = pump_result?;
     if let Some(note) = exit_note {
         outln!("{note}");
     }
@@ -234,5 +236,15 @@ mod tests {
     fn plain_backslash_is_not_detach() {
         assert!(!is_detach_chord(&key(KeyCode::Char('\\'), Modifiers::NONE)));
         assert!(!is_detach_chord(&key(KeyCode::Char('q'), Modifiers::CTRL)));
+    }
+
+    #[test]
+    fn closing_a_full_input_queue_unblocks_a_blocking_sender() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.blocking_send(FromTty::Detach).expect("fill queue");
+        let sender = std::thread::spawn(move || tx.blocking_send(FromTty::Detach));
+        rx.close();
+        drop(rx);
+        assert!(sender.join().expect("input sender thread").is_err());
     }
 }
