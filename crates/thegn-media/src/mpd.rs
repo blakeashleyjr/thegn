@@ -862,6 +862,9 @@ impl MediaBackend for Mpd {
     }
     fn volume_step(&self, delta: f64) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
+            if delta.is_nan() {
+                return Ok(());
+            }
             self.require_commands(&["status", "setvol"])?;
             // One connection: observe, then write. Never write from a guess.
             let mut c = self.conn().await?;
@@ -1771,6 +1774,20 @@ mod tests {
         m.volume_step(0.05).await.unwrap();
         let cmds = seen.lock().unwrap().clone();
         assert_eq!(cmds, vec!["status".to_string(), "setvol 45".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn volume_step_with_nan_does_not_write() {
+        let (ep, seen) = recording_server("volume: 40\nstate: play\nOK\n").await;
+        let m = Mpd {
+            ep,
+            caps: MediaCaps::default(),
+            commands: all_commands(),
+        };
+        m.volume_step(f64::NAN).await.unwrap();
+        let cmds = seen.lock().unwrap().clone();
+        assert!(cmds.iter().all(|cmd| cmd != "setvol 40"));
+        assert!(cmds.iter().all(|cmd| !cmd.starts_with("setvol ")));
     }
 
     #[tokio::test]
