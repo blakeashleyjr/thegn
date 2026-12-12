@@ -283,6 +283,13 @@ impl Mcp0Client {
                         .unwrap_or("")
                         .to_string();
                     if !status.is_success() {
+                        if status == reqwest::StatusCode::UNAUTHORIZED {
+                            return Err(crate::provider::lifecycle_status_error(
+                                "machine0",
+                                &format!("mcp {name}"),
+                                status,
+                            ));
+                        }
                         let text = match crate::provider::response_text(
                             resp,
                             "machine0",

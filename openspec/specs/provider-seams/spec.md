@@ -96,6 +96,28 @@ The managed-sandbox provider kinds (`[env.<name>.provider] provider`) SHALL be d
 - **WHEN** a variant is added to `EnvProviderKind`
 - **THEN** `provider_for_named` fails to compile until it has an arm
 
+### Requirement: Remote-provider lifecycle auth expiry has one typed error
+
+The remote-provider lifecycle boundary SHALL map provider control-plane
+authentication expiry responses (HTTP 401) to one shared typed error carrying
+the provider, operation, and status. It MUST NOT classify not-found responses
+or ambiguous transport failures as authentication expiry. Error messages MUST
+remain sanitized and identify the provider operation without exposing tokens
+or arbitrary response bodies.
+
+#### Scenario: provider auth refusal is surfaced uniformly
+
+- **WHEN** Sprites, Fly, VPS, Vercel, or machine0 refuses a lifecycle request
+  with HTTP 401
+- **THEN** callers can downcast the error to the shared auth-expiry type and
+  inspect the provider, operation, and status
+
+#### Scenario: missing resource or ambiguous transport remains distinct
+
+- **WHEN** a lifecycle request receives HTTP 404 or fails before an HTTP
+  response is received
+- **THEN** the result does not downcast to the shared auth-expiry type
+
 ### Requirement: Probe reports conform to one shape
 
 The probe registry's output SHALL satisfy machine-checked shape invariants (`thegn_svc::conformance`): every report names a seam from the known set and a non-empty provider id; every `Unavailable` availability carries a non-empty reason; reserved selections report a reason containing "reserved"; per-account factories (issues, calendar) return a backend exactly for implemented, non-`none` kinds; and two registry runs over the same config agree (probes are cheap, deterministic snapshots — never a network round-trip).

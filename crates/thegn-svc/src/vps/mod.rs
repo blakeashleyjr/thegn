@@ -861,7 +861,7 @@ impl VpsProvider {
         let status = resp.status();
         if !status.is_success() {
             // The remote error body is neither read nor echoed.
-            return Err(anyhow!("vps GET request failed ({status})"));
+            return Err(crate::provider::lifecycle_status_error("vps", "GET", status));
         }
         crate::provider::response_json(resp, "vps", "GET").await
     }
@@ -891,7 +891,7 @@ impl VpsProvider {
             .map_err(|error| crate::provider::redacted_transport_error("vps", "POST", &error))?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(anyhow!("vps POST request failed ({status})"));
+            return Err(crate::provider::lifecycle_status_error("vps", "POST", status));
         }
         crate::provider::response_json(resp, "vps", "POST").await
     }
@@ -1658,12 +1658,15 @@ impl RemoteProvider for VpsProvider {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }
             }
-            Err(anyhow!(
-                "vps destroy {id} failed ({})",
-                last_status
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "no response".into())
-            ))
+            Err(match last_status {
+                Some(status) => crate::provider::lifecycle_status_error(
+                    "vps",
+                    "DELETE",
+                    status,
+                )
+                .context(format!("vps destroy {id}")),
+                None => anyhow!("vps destroy {id} failed (no response)"),
+            })
         })
     }
 

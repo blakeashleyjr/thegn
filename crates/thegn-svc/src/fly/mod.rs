@@ -340,7 +340,7 @@ impl FlyProvider {
         if !status.is_success() {
             // The remote error body is neither read nor echoed: it can reflect
             // request values, and allocating it only to discard it is waste.
-            return Err(anyhow!("fly GET request failed ({status})"));
+            return Err(crate::provider::lifecycle_status_error("fly", "GET", status));
         }
         crate::provider::response_json(resp, "fly", "GET").await
     }
@@ -370,7 +370,7 @@ impl FlyProvider {
             .map_err(|error| crate::provider::redacted_transport_error("fly", "POST", &error))?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(anyhow!("fly POST request failed ({status})"));
+            return Err(crate::provider::lifecycle_status_error("fly", "POST", status));
         }
         crate::provider::response_json(resp, "fly", "POST").await
     }
@@ -787,12 +787,15 @@ impl FlyProvider {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
         }
-        Err(anyhow!(
-            "fly destroy {id} failed ({})",
-            last_status
-                .map(|status| status.to_string())
-                .unwrap_or_else(|| "no response".into())
-        ))
+        Err(match last_status {
+            Some(status) => crate::provider::lifecycle_status_error(
+                "fly",
+                "DELETE",
+                status,
+            )
+            .context(format!("fly destroy {id}")),
+            None => anyhow!("fly destroy {id} failed (no response)"),
+        })
     }
 
     /// Poll `GET /v1/apps/{app}` until 404 (gone), within the budget. A

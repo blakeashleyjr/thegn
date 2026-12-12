@@ -1226,6 +1226,15 @@ impl VercelClient {
 
     /// The sanitized error for `status` and an already-read `body` (same text as today).
     fn error_from(&self, status: reqwest::StatusCode, body: &[u8], op: &str) -> anyhow::Error {
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            let context = self.snippet(&String::from_utf8_lossy(body));
+            return crate::provider::lifecycle_status_error_with_context(
+                PROVIDER,
+                op,
+                status,
+                (!context.is_empty()).then_some(context),
+            );
+        }
         if status.is_redirection() {
             return anyhow!(
                 "{PROVIDER}: {op}: redirect refused (HTTP {})",
