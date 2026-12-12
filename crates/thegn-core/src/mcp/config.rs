@@ -207,11 +207,53 @@ pub fn needs_network_acquire(cfg: &McpServerConfig) -> bool {
     if cfg.source.is_some() {
         return true;
     }
-    let bin = cfg
-        .command
-        .first()
-        .map(|s| s.rsplit(['/', '\\']).next().unwrap_or(s));
-    matches!(bin, Some("npx" | "uvx" | "bunx" | "pnpx" | "dlx"))
+    let argv = launch_argv(cfg);
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    // Basename, minus a Windows launcher extension (`npx.cmd`, `uvx.exe`).
+    let base = first.rsplit(['/', '\\']).next().unwrap_or(first);
+    let lower = base.to_ascii_lowercase();
+    let bin = [".cmd", ".exe", ".bat", ".ps1"]
+        .iter()
+        .find_map(|ext| lower.strip_suffix(ext))
+        .unwrap_or(&lower);
+    if matches!(bin, "npx" | "uvx" | "bunx" | "pnpx" | "dlx") {
+        return true;
+    }
+    // Package-manager subcommands that fetch on run: `pnpm dlx`, `yarn dlx`,
+    // `npm exec`, `bun x`, `uv tool run`.
+    let sub = argv.get(1).map(String::as_str);
+    match bin {
+        "pnpm" | "yarn" => sub == Some("dlx"),
+        "npm" => matches!(sub, Some("exec" | "x")),
+        "bun" => sub == Some("x"),
+        "uv" => sub == Some("tool") && argv.get(2).map(String::as_str) == Some("run"),
+        _ => false,
+    }
+}
+
+/// Config errors for `[mcp_servers.<name>]` keys. The name becomes the managed
+/// install directory (`~/.thegn/tools/<name>`) and binary name, so it must be
+/// one plain path component: no separators, no `.`/`..`, not empty.
+pub fn validate_server_names(servers: &BTreeMap<String, McpServerConfig>) -> Vec<String> {
+    servers
+        .keys()
+        .filter(|name| !server_name_is_path_safe(name))
+        .map(|name| {
+            format!(
+                "mcp_servers.{name:?} is not a valid server name; use one path component without `/`, `\\`, `.` or `..`"
+            )
+        })
+        .collect()
+}
+
+fn server_name_is_path_safe(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', '\0'])
+        && !(name.len() >= 2 && name.as_bytes()[1] == b':')
 }
 
 /// The full launch argv (`command` then `args`).
@@ -347,6 +389,62 @@ mod tests {
         assert!(!needs_network_acquire(&server(&["/opt/tools/my-mcp"])));
         // No command at all → nothing to launch, nothing to acquire.
         assert!(!needs_network_acquire(&McpServerConfig::default()));
+    }
+
+    #[test]
+    fn needs_network_acquire_sees_windows_launchers_and_fetching_subcommands() {
+        for argv in [
+            &["npx.cmd", "-y", "@scope/srv"][..],
+            &["C:\\Program Files\\nodejs\\NPX.CMD", "srv"][..],
+            &["uvx.exe", "srv"][..],
+            &["pnpm", "dlx", "@scope/srv"][..],
+            &["yarn", "dlx", "@scope/srv"][..],
+            &["npm", "exec", "@scope/srv"][..],
+            &["bun", "x", "srv"][..],
+            &["uv", "tool", "run", "srv"][..],
+        ] {
+            assert!(needs_network_acquire(&server(argv)), "{argv:?}");
+        }
+        // The subcommand may come from `args` rather than `command`.
+        let mut split = server(&["pnpm"]);
+        split.args = vec!["dlx".into(), "@scope/srv".into()];
+        assert!(needs_network_acquire(&split));
+        // Local package-manager runs stay offline-capable.
+        for argv in [
+            &["pnpm", "run", "mcp"][..],
+            &["npm", "start"][..],
+            &["uv", "run", "srv.py"][..],
+            &["bun", "srv.ts"][..],
+        ] {
+            assert!(!needs_network_acquire(&server(argv)), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn server_names_must_be_one_path_component() {
+        let servers: BTreeMap<String, McpServerConfig> = [
+            "git",
+            "my.server",
+            "mem-0",
+            "../../evil",
+            "a/b",
+            "a\\b",
+            "/usr/local",
+            "C:evil",
+            "..",
+            ".",
+            "",
+            " ",
+        ]
+        .into_iter()
+        .map(|name| (name.to_string(), server(&["x"])))
+        .collect();
+        let errs = validate_server_names(&servers);
+        assert_eq!(errs.len(), 9, "{errs:?}");
+        for good in ["\"git\"", "\"my.server\"", "\"mem-0\""] {
+            assert!(!errs.iter().any(|e| e.contains(good)), "{errs:?}");
+        }
+        assert!(errs.iter().any(|e| e.contains("../../evil")), "{errs:?}");
     }
 
     #[test]

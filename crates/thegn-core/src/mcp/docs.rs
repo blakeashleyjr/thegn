@@ -84,10 +84,19 @@ impl<'a> DocsRouter<'a> {
         let req: JsonRpcRequest = match serde_json::from_value(req_raw.clone()) {
             Ok(r) => r,
             Err(e) => {
+                // The text already parsed as JSON (the host reports real parse
+                // failures); a value that is not a request object is an
+                // Invalid Request (-32600). Echo a well-formed id so the
+                // client can correlate the error.
+                let id = req_raw
+                    .get("id")
+                    .filter(|id| id.is_string() || id.is_number())
+                    .cloned()
+                    .unwrap_or(Value::Null);
                 return serde_json::to_value(JsonRpcResponse::error(
-                    Value::Null,
-                    -32700,
-                    &format!("Parse error: {e}"),
+                    id,
+                    -32600,
+                    &format!("Invalid Request: {e}"),
                 ))
                 .unwrap();
             }
@@ -95,6 +104,9 @@ impl<'a> DocsRouter<'a> {
         let id = req.id.clone().unwrap_or(Value::Null);
         let result = match req.method.as_str() {
             "initialize" => Ok(self.initialize()),
+            // MCP base protocol: a receiver MUST answer `ping` with an empty
+            // result, or clients treat the server as dead.
+            "ping" => Ok(json!({})),
             "tools/list" => Ok(self.tools_list()),
             "tools/call" => self.tools_call(&req.params),
             "resources/list" => Ok(self.resources_list()),
@@ -397,15 +409,16 @@ mod tests {
     #[test]
     fn mcp_unknown_tool_error() {
         let reg = registry();
-        let r = router(&reg, json!({})).with_state(StateRouter::new(vec![], |_, _| {
-            Ok(json!(null))
-        }));
+        let r =
+            router(&reg, json!({})).with_state(StateRouter::new(vec![], |_, _| Ok(json!(null))));
         let response = call(&r, "not_a_tool", json!({}));
         assert_eq!(response["error"]["code"], -32601);
-        assert!(response["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("not_a_tool"));
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not_a_tool")
+        );
     }
 
     #[test]
@@ -489,6 +502,30 @@ mod tests {
             out.contains("sandbox.backend = <value> (from user)"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn ping_answers_an_empty_result() {
+        let reg = registry();
+        let r = router(&reg, json!({}));
+        let resp = r.handle(&json!({ "jsonrpc": "2.0", "id": 7, "method": "ping" }));
+        assert_eq!(resp["id"], 7);
+        assert!(resp.get("error").is_none(), "{resp}");
+        assert_eq!(resp["result"], json!({}));
+    }
+
+    #[test]
+    fn a_non_request_object_is_an_invalid_request_not_a_parse_error() {
+        let reg = registry();
+        let r = router(&reg, json!({}));
+        // Valid JSON, but no `method`: Invalid Request, with the id echoed.
+        let resp = r.handle(&json!({ "jsonrpc": "2.0", "id": 9 }));
+        assert_eq!(resp["error"]["code"], -32600, "{resp}");
+        assert_eq!(resp["id"], 9);
+        // A structured id is not echoed.
+        let resp = r.handle(&json!({ "jsonrpc": "2.0", "id": {"x": 1}, "method": 3 }));
+        assert_eq!(resp["error"]["code"], -32600, "{resp}");
+        assert_eq!(resp["id"], Value::Null);
     }
 
     #[test]

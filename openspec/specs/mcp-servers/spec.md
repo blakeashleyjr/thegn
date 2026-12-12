@@ -38,6 +38,19 @@ a server specifies an acquisition `source` (npm / cargo / github-release).
 - **WHEN** a server's source acquisition is not covered by any declared grant
 - **THEN** thegn refuses the install and names the missing capability
 
+### Requirement: MCP server names are single path components
+
+Config validation SHALL reject a `[mcp_servers.<name>]` whose name is empty,
+`.`, `..`, starts with a drive prefix (`C:`), or contains a path separator
+(`/` or `\`), because the name names the server's managed install directory
+under `~/.thegn/tools`.
+
+#### Scenario: A traversal name is refused
+
+- **WHEN** config declares `[mcp_servers."../../x"]`
+- **THEN** config validation reports the name as invalid and no install path is
+  derived from it
+
 ### Requirement: Declared servers and grants are inspectable
 
 `thegn mcp list` SHALL list declared servers with their launch spec and grants,

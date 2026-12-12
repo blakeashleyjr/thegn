@@ -825,6 +825,9 @@ oversized worktree maps _partially_ and says so). The same map is a
 read-scope MCP tool (`semantic.map`) on `thegn mcp serve`.
 
 `thegn mcp install <name>` installs a declared `[mcp_servers.<name>]` source.
+The server name is also its install directory under `~/.thegn/tools`, so it
+must be one path component: config validation rejects an empty name, `.`,
+`..`, or a name containing `/` or `\`.
 npm and cargo installers run inside bubblewrap with a read-only host root, the
 host home hidden (with toolchain directories under it kept readable) and
 temporary directories hidden, and only the staging and install directories
