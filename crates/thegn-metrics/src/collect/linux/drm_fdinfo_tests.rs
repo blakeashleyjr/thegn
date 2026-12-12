@@ -9,6 +9,7 @@ struct FakeFdFs {
     start_reads: usize,
     start: u64,
     overreport_lengths: bool,
+    hide_drm: bool,
 }
 
 impl FdFs for FakeFdFs {
@@ -32,7 +33,7 @@ impl FdFs for FakeFdFs {
     }
     fn readlink(&mut self, _pid: u32, fd: u32, out: &mut [u8]) -> io::Result<usize> {
         self.readlinks += 1;
-        let target = if fd < 2 {
+        let target = if fd < 2 && !self.hide_drm {
             b"/dev/dri/renderD128".as_slice()
         } else {
             b"/tmp/file".as_slice()
@@ -203,4 +204,37 @@ fn seventeen_thousand_descriptors_respect_readlink_budget_each_tick() {
         assert!(scanner.tick() <= READLINKS_PER_TICK);
     }
     assert_eq!(scanner.fs().readlinks, 17_000);
+}
+
+#[test]
+fn rescan_keeps_existing_client_until_the_full_scan_finishes() {
+    let fs = FakeFdFs {
+        descriptors: vec![0, 1],
+        start: 900,
+        ..FakeFdFs::default()
+    };
+    let mut scanner = DrmFdinfoScanner::new(fs);
+    scanner.tick();
+    assert_eq!(scanner.clients()[0].fd, 1);
+
+    scanner.fs_mut().descriptors = (0..601).collect();
+    scanner.fs_mut().hide_drm = true;
+    assert_eq!(scanner.tick(), READLINKS_PER_TICK);
+    assert_eq!(scanner.clients().len(), 1);
+    assert_eq!(scanner.clients()[0].fd, 1);
+
+    scanner.tick();
+    assert!(scanner.clients().is_empty());
+}
+
+#[test]
+fn budget_exhaustion_clears_new_pid_flag() {
+    let fs = FakeFdFs {
+        descriptors: (0..601).collect(),
+        start: 900,
+        ..FakeFdFs::default()
+    };
+    let mut scanner = DrmFdinfoScanner::new(fs);
+    assert_eq!(scanner.tick(), READLINKS_PER_TICK);
+    assert!(!scanner.processes[0].newly_added);
 }

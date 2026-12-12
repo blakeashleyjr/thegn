@@ -101,8 +101,10 @@ the first frame.
 Every snapshot field SHALL be optional (or an empty collection), and a metric
 the current platform, hardware, or permissions cannot supply MUST render as an
 absent widget, hidden tab, or omitted row — never as zero, a placeholder
-value, or an error. Threshold alerts on an absent metric MUST never fire and
-MUST never report recovery.
+value, or an error. Failed reads of AMD GPU busy and memory-usage values MUST
+clear those values so stale data is not presented as a fresh sample.
+Threshold alerts on an absent metric MUST never fire and MUST never report
+recovery.
 
 #### Scenario: No load average on Windows
 
@@ -114,6 +116,13 @@ MUST never report recovery.
 - **WHEN** the hardware behind a monitor tab goes away (battery unplugged,
   disk unmounted)
 - **THEN** the tab hides and focus moves to a tab that still has content
+
+#### Scenario: An AMD GPU metric read fails
+
+- **WHEN** a non-terminal read error prevents sampling an AMD GPU busy or
+  memory-usage value
+- **THEN** that value is absent in the next snapshot instead of retaining its
+  previous sample
 
 ### Requirement: Doctor reports per-platform metric coverage
 

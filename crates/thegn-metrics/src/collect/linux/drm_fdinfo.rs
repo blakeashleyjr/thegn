@@ -48,6 +48,7 @@ struct Process {
     discovered: bool,
     newly_added: bool,
     start_checked: bool,
+    scan_clients: Vec<(u64, [u8; 32], u8)>,
 }
 
 pub struct DrmFdinfoScanner<F> {
@@ -139,6 +140,7 @@ impl<F: FdFs> DrmFdinfoScanner<F> {
                     discovered: false,
                     newly_added: true,
                     start_checked: true,
+                    scan_clients: Vec::with_capacity(8),
                 });
             }
         }
@@ -167,6 +169,9 @@ impl<F: FdFs> DrmFdinfoScanner<F> {
             }
             used += self.scan_process(index, READLINKS_PER_TICK - used);
             if used == READLINKS_PER_TICK {
+                for process in &mut self.processes {
+                    process.newly_added = false;
+                }
                 return used;
             }
         }
@@ -230,11 +235,7 @@ impl<F: FdFs> DrmFdinfoScanner<F> {
             self.processes[index]
                 .fds
                 .extend_from_slice(&self.fd_scratch);
-            for client in &mut self.clients {
-                if client.pid == pid {
-                    client.fd = u32::MAX;
-                }
-            }
+            self.processes[index].scan_clients.clear();
         }
         let end = (self.processes[index].cursor + allowance).min(self.processes[index].fds.len());
         let mut readlinks = 0;
@@ -256,8 +257,16 @@ impl<F: FdFs> DrmFdinfoScanner<F> {
         if self.processes[index].cursor == self.processes[index].fds.len() {
             self.processes[index].cursor = 0;
             self.processes[index].discovered = true;
-            self.clients
-                .retain(|client| client.pid != pid || client.fd != u32::MAX);
+            let seen = &self.processes[index].scan_clients;
+            self.clients.retain(|client| {
+                client.pid != pid
+                    || seen.iter().any(|(client_id, pdev, pdev_len)| {
+                        *client_id == client.client_id
+                            && *pdev_len == client.pdev_len
+                            && pdev[..usize::from(*pdev_len)]
+                                == client.pdev[..usize::from(client.pdev_len)]
+                    })
+            });
         }
         readlinks
     }
@@ -266,6 +275,12 @@ impl<F: FdFs> DrmFdinfoScanner<F> {
         let Some(client_id) = info.client_id else {
             return;
         };
+        if let Some(process) = self.processes.iter_mut().find(|process| process.pid == pid) {
+            let identity = (client_id, info.pdev, info.pdev_len);
+            if !process.scan_clients.contains(&identity) {
+                process.scan_clients.push(identity);
+            }
+        }
         let found = self.clients.iter().position(|client| {
             client.client_id == client_id
                 && client.pdev_len == info.pdev_len

@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::collect::{
@@ -33,7 +34,7 @@ pub struct StatvfsData {
 pub trait FilesystemIo: Send {
     fn open_mountinfo(&mut self, path: &Path) -> io::Result<()>;
     fn mountinfo_changed(&mut self) -> io::Result<bool>;
-    fn read_mountinfo(&mut self) -> io::Result<String>;
+    fn read_mountinfo(&mut self) -> io::Result<Vec<u8>>;
     fn statvfs(&mut self, mount: &Path) -> io::Result<StatvfsData>;
     fn list(&mut self, path: &Path) -> io::Result<Vec<PathBuf>>;
     fn canonicalize(&mut self, path: &Path) -> io::Result<PathBuf>;
@@ -76,15 +77,15 @@ impl FilesystemIo for RealFilesystemIo {
             Ok(result > 0 && descriptor.revents & libc::POLLPRI != 0)
         }
     }
-    fn read_mountinfo(&mut self) -> io::Result<String> {
+    fn read_mountinfo(&mut self) -> io::Result<Vec<u8>> {
         let file = self
             .mountinfo
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "mountinfo is not open"))?;
         file.seek(SeekFrom::Start(0))?;
-        let mut text = String::new();
-        file.read_to_string(&mut text)?;
-        Ok(text)
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
     }
     fn statvfs(&mut self, mount: &Path) -> io::Result<StatvfsData> {
         let stats = nix::sys::statvfs::statvfs(mount).map_err(io::Error::from)?;
@@ -209,7 +210,7 @@ impl<F: FilesystemIo> FilesystemsCollector<F> {
             }
             self.opened = true;
         }
-        let Ok(text) = self.io.read_mountinfo() else {
+        let Ok(bytes) = self.io.read_mountinfo() else {
             return Health::Absent(Absent::NoHardware);
         };
         let previous_identity = self
@@ -222,8 +223,8 @@ impl<F: FilesystemIo> FilesystemsCollector<F> {
         self.io.clear_btrfs_files();
         self.truncated = false;
         let mut unique_count = 0;
-        for line in text.lines() {
-            let Some(parsed) = parse_line(line.as_bytes()) else {
+        for line in bytes.split(|byte| *byte == b'\n') {
+            let Some(parsed) = parse_line(line) else {
                 continue;
             };
             let Some((mut row, mount_path)) = self.make_row(parsed) else {
@@ -301,7 +302,7 @@ impl<F: FilesystemIo> FilesystemsCollector<F> {
                 btrfs_unallocated: None,
                 read_only,
             },
-            PathBuf::from(mount_point),
+            PathBuf::from(std::ffi::OsStr::from_bytes(&mount_bytes)),
         ))
     }
 
