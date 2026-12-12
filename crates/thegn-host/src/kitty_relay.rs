@@ -279,14 +279,32 @@ impl KittyRelay {
                         }
                     }
                 }
+                ScanState::Apc { escape } if self.partial.len() == MAX_APC_BYTES => {
+                    // The next byte would exceed the complete-APC cap. Size
+                    // enforcement takes precedence over VT escape recovery:
+                    // discard the entire oversized string through its ST.
+                    let ended = escape && byte == b'\\';
+                    self.partial = Vec::new();
+                    self.drop_transfer(None, &mut None);
+                    self.state = if ended {
+                        ScanState::Text
+                    } else {
+                        ScanState::Discard {
+                            escape: byte == ESC,
+                        }
+                    };
+                }
                 ScanState::Apc { escape } if escape && byte != b'\\' => {
                     // ESC not followed by `\` aborts the string and begins a
                     // new escape, exactly as the pane emulator's VT parser
                     // does; otherwise an unterminated APC would swallow the
-                    // pane's later text. An aborted chunk invalidates any
-                    // logical transfer it belonged to.
+                    // pane's later text. An aborted graphics chunk invalidates
+                    // the logical transfer it belonged to.
+                    let graphics_apc = self.partial.get(2) == Some(&b'G');
                     self.partial = Vec::new();
-                    self.drop_transfer(None, &mut None);
+                    if graphics_apc {
+                        self.drop_transfer(None, &mut None);
+                    }
                     if byte == b'_' {
                         self.partial.extend_from_slice(b"\x1b_");
                         self.state = ScanState::Apc { escape: false };
@@ -301,34 +319,17 @@ impl KittyRelay {
                 }
                 ScanState::Apc { escape } => {
                     let ended = escape && byte == b'\\';
-                    if self.partial.len() == MAX_APC_BYTES {
-                        // Release capacity too: a discarded oversized command
-                        // does not retain its 4 MiB allocation indefinitely.
-                        self.partial = Vec::new();
-                        // An oversized/malformed APC inside a logical transfer
-                        // invalidates the whole unit; later Gm chunks are orphans.
-                        self.drop_transfer(None, &mut None);
-                        self.state = if ended {
-                            ScanState::Text
-                        } else {
-                            ScanState::Discard {
-                                escape: byte == ESC,
-                            }
-                        };
+                    self.partial.push(byte);
+                    if ended {
+                        let seq = std::mem::take(&mut self.partial);
+                        let mut reservation = None;
+                        let piece = classify(seq, content_size, &mut self.ids, &mut reservation);
+                        self.accept_piece(piece, content_size, reservation, &mut emit);
+                        self.state = ScanState::Text;
                     } else {
-                        self.partial.push(byte);
-                        if ended {
-                            let seq = std::mem::take(&mut self.partial);
-                            let mut reservation = None;
-                            let piece =
-                                classify(seq, content_size, &mut self.ids, &mut reservation);
-                            self.accept_piece(piece, content_size, reservation, &mut emit);
-                            self.state = ScanState::Text;
-                        } else {
-                            self.state = ScanState::Apc {
-                                escape: byte == ESC,
-                            };
-                        }
+                        self.state = ScanState::Apc {
+                            escape: byte == ESC,
+                        };
                     }
                 }
                 ScanState::Discard { escape } => {
@@ -610,15 +611,22 @@ struct Control<'a> {
 
 impl<'a> Control<'a> {
     fn parse(bytes: &'a [u8]) -> Option<Self> {
+        const MAX_CONTROL_FIELDS: usize = 32;
         if bytes.is_empty() {
             return None;
         }
         let mut fields = Vec::new();
         for field in bytes.split(|&b| b == b',') {
+            if fields.len() == MAX_CONTROL_FIELDS {
+                return None;
+            }
             let equals = field.iter().position(|&b| b == b'=')?;
             let (key, rest) = field.split_at(equals);
             let value = &rest[1..];
-            if key.is_empty() || value.is_empty() || fields.iter().any(|(old, _)| *old == key) {
+            // Kitty control keys are one-byte spellings. Reject longer keys
+            // before duplicate detection, and cap fields so this bounded scan
+            // cannot grow quadratically with attacker-controlled input.
+            if key.len() != 1 || value.is_empty() || fields.iter().any(|(old, _)| *old == key) {
                 return None;
             }
             fields.push((key, value));
@@ -1262,6 +1270,22 @@ mod tests {
     }
 
     #[test]
+    fn oversized_apc_cap_takes_priority_over_escape_recovery() {
+        let mut relay = KittyRelay::new();
+        let mut prefix = b"\x1b_G".to_vec();
+        prefix.resize(MAX_APC_BYTES - 1, b'x');
+        prefix.push(ESC);
+        relay.feed_with(&prefix, |_| panic!());
+        assert_eq!(relay.partial.len(), MAX_APC_BYTES);
+
+        relay.feed_with(b"Xoversized suffix\x1b", |_| panic!());
+        assert_eq!(
+            relay.feed(b"\\safe tail"),
+            [Piece::Emulator(b"safe tail".to_vec())]
+        );
+    }
+
+    #[test]
     fn esc_without_backslash_aborts_an_apc_like_a_vt_parser() {
         // An unterminated APC is ended by the next escape sequence, as in the
         // pane emulator's own parser: later text must not be swallowed.
@@ -1289,6 +1313,19 @@ mod tests {
             [Piece::Emulator(b"\x1b[0m".to_vec())]
         );
         assert_eq!(relay.feed(&apc("Gm=0;ID")), [Piece::Rejected]);
+
+        // An unrelated APC that aborts at ESC does not belong to the pending
+        // graphics transfer and therefore cannot cancel it.
+        let mut relay = KittyRelay::new();
+        assert!(relay.feed(&apc("Ga=T,m=1,f=24,s=1,v=1;AQ")).is_empty());
+        assert_eq!(
+            relay.feed(b"\x1b_X\x1b[0m\x1b\\"),
+            [Piece::Emulator(b"\x1b[0m\x1b\\".to_vec())]
+        );
+        let mut expected =
+            apc("Ga=T,m=1,f=24,s=1,v=1,i=2147418112,q=2,C=1,z=-1,c=65535,r=65535;AQ");
+        expected.extend(apc("Gm=0,q=2;ID"));
+        assert_eq!(relay.feed(&apc("Gm=0;ID")), [Piece::GfxDisplay(expected)]);
 
         // ESC ESC inside an APC aborts it and starts a fresh escape.
         let mut relay = KittyRelay::new();
@@ -1611,6 +1648,21 @@ mod tests {
         // APC that is not `ESC _ G …` stays in the emulator stream verbatim.
         let pieces = r.feed(&apc("0;something"));
         assert_eq!(pieces, vec![Piece::Emulator(apc("0;something"))]);
+    }
+
+    #[test]
+    fn control_parser_bounds_field_count_and_key_spelling() {
+        assert!(Control::parse(b"aa=1").is_none());
+        let mut too_many = Vec::new();
+        for key in b'A'..=b'a' {
+            if !too_many.is_empty() {
+                too_many.push(b',');
+            }
+            too_many.push(key);
+            too_many.extend_from_slice(b"=1");
+        }
+        assert_eq!(too_many.iter().filter(|&&byte| byte == b',').count(), 32);
+        assert!(Control::parse(&too_many).is_none());
     }
 
     #[test]
