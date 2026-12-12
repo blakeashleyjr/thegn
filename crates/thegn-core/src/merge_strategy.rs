@@ -217,6 +217,16 @@ fn merge_optional(
 ) -> Result<Option<Value>, String> {
     match (base, ours, theirs) {
         (_, Some(ours), Some(theirs)) => {
+            if base.is_none()
+                && matches!((ours, theirs), (Value::Array(_), Value::Array(_)))
+                && array_path.is_some_and(|selected| selected != current_path)
+            {
+                return if ours == theirs {
+                    Ok(Some(ours.clone()))
+                } else {
+                    Err("JSON sides added different values for the same member".to_string())
+                };
+            }
             let empty = match (ours, theirs) {
                 (Value::Array(_), Value::Array(_)) => Value::Array(Vec::new()),
                 (Value::Object(_), Value::Object(_)) => Value::Object(serde_json::Map::new()),
@@ -788,6 +798,33 @@ mod tests {
             json_array_union("{}", r#"{"x":null}"#, r#"{"x":null}"#, None, None).unwrap(),
             "{\n  \"x\": null\n}\n"
         );
+    }
+
+    #[test]
+    fn different_arrays_added_outside_selected_path_conflict() {
+        let rule = crate::config_merge::MergeStrategyRule {
+            strategy: crate::config_merge::MergeStrategyKind::JsonArrayUnion,
+            identity_key: None,
+            sort_key: None,
+            array_path: Some("entries".to_owned()),
+            sort_order: None,
+        };
+        assert!(json_array_union_with_rule(
+            r#"{"entries":[]}"#,
+            r#"{"entries":[],"x":[]}"#,
+            r#"{"entries":[],"x":[1]}"#,
+            &rule,
+        )
+        .is_err());
+
+        let merged = json_array_union_with_rule(
+            r#"{"entries":[]}"#,
+            r#"{"entries":[1],"x":[]}"#,
+            r#"{"entries":[2],"x":[]}"#,
+            &rule,
+        )
+        .expect("selected arrays still union");
+        assert!(merged.contains("\"entries\": [\n    1,\n    2\n  ]"));
     }
 
     #[test]

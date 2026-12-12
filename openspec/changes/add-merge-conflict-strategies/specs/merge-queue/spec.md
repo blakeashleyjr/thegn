@@ -33,6 +33,13 @@ unresolved.
 - **THEN** the strategy returns an error and the caller leaves the conflict
   unresolved
 
+#### Scenario: Different values are added at an unselected array member
+
+- **WHEN** both sides add the same object member outside the configured
+  `array_path`, but its arrays differ
+- **THEN** the strategy returns an error and the caller leaves the conflict
+  unresolved
+
 ### Requirement: Merge strategy paths are explicit
 
 The config SHALL accept `[merge.strategies]` path patterns mapped to `union` or

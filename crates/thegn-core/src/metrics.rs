@@ -47,18 +47,17 @@ fn parse_sample_line(line: &str) -> Option<MetricSample> {
 /// outside quotes rather than at the first whitespace.
 fn split_sample(s: &str) -> Option<(&str, &str)> {
     let ws = s.find(char::is_whitespace);
-    let idx = match s.find('{') {
-        Some(open) if ws.is_none_or(|ws| open < ws) => {
+    let open = s.find('{');
+    let idx = match open {
+        Some(open)
+            if ws.is_none_or(|ws| open <= ws || s[ws..open].trim().is_empty()) =>
+        {
             let close = open + 1 + label_set_end(&s[open + 1..])?;
-            let after = close + 1;
-            if !s[after..].starts_with(char::is_whitespace) {
-                return None;
-            }
-            after
+            close + 1
         }
         _ => ws?,
     };
-    let left = &s[..idx];
+    let left = s[..idx].trim_end();
     let right = s[idx..].trim_start();
     (!left.is_empty() && !right.is_empty()).then_some((left, right))
 }
@@ -285,8 +284,8 @@ go_goroutines 42
 
     #[test]
     fn rejects_lines_missing_value_or_name() {
-        // Only whitespace after trimming the name → split_first_ws yields None
-        // (handled as no-value); also a name-only line with no value token.
+        // Only whitespace after the name → split_sample has no value field;
+        // a name-only line likewise has no value token.
         assert!(parse_metrics("lonely\n").is_empty());
         // A line that is only a value with leading whitespace collapses to one
         // token after trim, so there is no value field.
@@ -343,6 +342,17 @@ go_goroutines 42
         assert_eq!(samples[0].labels.get("a").map(String::as_str), Some("x} y"));
         // Still rejected: an unterminated label set.
         assert!(parse_metrics("m{a=\"x y\" 2\n").is_empty());
+    }
+
+    #[test]
+    fn label_sets_allow_whitespace_before_open_and_no_space_after_close() {
+        for line in ["m {a=\"x y\"} 2", "m\t{a=\"x y\"} 2", "m{a=\"x y\"}2"] {
+            let samples = parse_metrics(line);
+            assert_eq!(samples.len(), 1, "{line}");
+            assert_eq!(samples[0].name, "m");
+            assert_eq!(samples[0].value, 2.0);
+            assert_eq!(samples[0].labels.get("a").map(String::as_str), Some("x y"));
+        }
     }
 
     #[test]

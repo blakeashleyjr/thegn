@@ -707,10 +707,16 @@ mod tests {
         assert!(main.is_absolute(), "{}", main.display());
         assert_eq!(main, wt.join("../../../../code/repo"));
 
-        std::fs::write(wt.join(".git"), "gitdir: /abs/repo/.git/worktrees/wt-a\n").unwrap();
+        let main_repo = t.path().join("main-repo");
+        let absolute_gitdir = main_repo.join(".git/worktrees/wt-a");
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", absolute_gitdir.display()),
+        )
+        .unwrap();
         assert_eq!(
             worktree_main_repo(&wt).as_deref(),
-            Some(Path::new("/abs/repo"))
+            Some(main_repo.as_path())
         );
     }
 
