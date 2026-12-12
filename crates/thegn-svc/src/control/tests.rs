@@ -2370,7 +2370,32 @@ async fn missing_revoked_and_expired_tokens_are_401() {
         call(&r, "GET", "/v1/sessions", Some(&t)).await,
         StatusCode::UNAUTHORIZED
     );
+    // Expired: the HTTP layer checks wall-clock time, so an epoch-ms expiry
+    // of 2_000 is long past. Same scopes as a live token, still refused.
+    let expired = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        "test",
+        None,
+        Some(2_000),
+        1_000,
+    );
+    {
+        use thegn_core::store::ControlStore;
+        r.db.lock().unwrap().put_pairing(&expired.row).unwrap();
+    }
+    assert_eq!(
+        call(&r, "GET", "/v1/sessions", Some(&expired.token)).await,
+        StatusCode::UNAUTHORIZED
+    );
     assert!(r.api.calls().is_empty());
+    // Control: an otherwise identical unexpired token is accepted, so the
+    // 401s above are the revocation and expiry, not the fixture.
+    let live = token(&r, "read");
+    assert_eq!(
+        call(&r, "GET", "/v1/sessions", Some(&live)).await,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
@@ -4298,18 +4323,23 @@ async fn the_lead_listener_confines_any_token() {
 #[tokio::test]
 async fn lead_refused_verbs_never_reach_the_api() {
     let r = rig(false);
-    let lead = token_with_label(&r, "read,write,git", LEAD_LABEL.to_string());
+    // Admin too, so the sandbox-profile pin (admin-scoped) cannot pass this
+    // test on an ordinary scope refusal: every 403 must be the Lead's.
+    let lead = token_with_label(&r, "read,write,git,admin", LEAD_LABEL.to_string());
     for path in [
         "/v1/sessions/s1/split",
         "/v1/sessions/s1/resize",
         "/v1/git/commit",
         "/v1/git/stage",
         "/v1/worktrees/open",
+        "/v1/worktrees/sandbox-profile/set",
     ] {
-        assert_eq!(
-            call(&r, "POST", path, Some(&lead)).await,
-            StatusCode::FORBIDDEN,
-            "{path}"
+        let body: serde_json::Value = serde_json::from_str(default_body(path)).unwrap();
+        let (status, reply) = post_json(&r, path, &lead, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {reply}");
+        assert!(
+            refusal_text(&reply).starts_with(thegn_core::lead_confine::REFUSAL_PREFIX),
+            "{path} must be a Lead refusal, not a scope refusal: {reply}"
         );
     }
     let (status, _) = post_json(
