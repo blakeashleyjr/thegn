@@ -876,6 +876,13 @@ still render at the workspace root, never vanish from the tree.
 - **THEN** the folder disappears and its worktrees reappear at the
   workspace root
 
+#### Scenario: Folder names stay unique after concurrent sidebar changes
+
+- **WHEN** another write creates a case-insensitive, trimmed duplicate name
+  after the sidebar hydrated and before a folder create or rename is persisted
+- **THEN** creation reuses the existing folder and reports that it already
+  exists, while rename is refused and the existing folder names remain intact
+
 ### Requirement: Manual ordering is scoped to a sibling run
 
 Within a workspace, a worktree's ordering neighbourhood SHALL be its

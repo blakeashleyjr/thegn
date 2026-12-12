@@ -246,6 +246,10 @@ pub trait WorkspaceStore {
 
     fn rename_folder(&self, folder_id: i64, new_name: &str) -> Result<()>;
 
+    /// Rename a folder only if no sibling in its workspace already has the
+    /// requested name (case-insensitive, trimmed). Returns false on conflict.
+    fn rename_folder_if_available(&self, folder_id: i64, new_name: &str) -> Result<bool>;
+
     /// Persist the folder order within a workspace: `position = index` over
     /// `order` (folder ids, top to bottom as the sidebar shows them). Folder
     /// contents follow their header, so reordering folders never touches
@@ -266,6 +270,15 @@ pub trait WorkspaceStore {
         workspace_name: &str,
         workspace_kind: &str,
     ) -> Result<i64>;
+
+    /// Find or create a folder and report whether this call created it.
+    fn ensure_folder_with_outcome(
+        &self,
+        repo_path: &str,
+        name: &str,
+        workspace_name: &str,
+        workspace_kind: &str,
+    ) -> Result<(i64, bool)>;
 
     /// File (or unfile, with `None`) a single worktree into a folder.
     fn set_worktree_folder(&self, worktree: &str, folder_id: Option<i64>) -> Result<()>;

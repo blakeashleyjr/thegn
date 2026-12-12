@@ -2680,6 +2680,30 @@ fn ensure_folder_creates_then_reuses() {
 }
 
 #[test]
+fn folder_writes_recheck_names_after_sidebar_hydration() {
+    let db = db();
+    let first = db
+        .ensure_folder_with_outcome("/x/app", "Ready", "app", "repo")
+        .unwrap();
+    assert!(first.1, "the first persistence call created the folder");
+
+    // Model a competing write after the sidebar hydrated but before its
+    // deferred create reaches the database.
+    let concurrent = db
+        .ensure_folder_with_outcome("/x/app", " READY ", "app", "repo")
+        .unwrap();
+    assert_eq!(concurrent.0, first.0);
+    assert!(!concurrent.1, "the deferred write reports the existing row");
+
+    let other = db.ensure_folder("/x/app", "Done", "app", "repo").unwrap();
+    assert!(
+        !db.rename_folder_if_available(other, " ready ").unwrap(),
+        "the deferred rename refuses a name claimed after hydration"
+    );
+    assert_eq!(db.folders_for_workspace("/x/app").unwrap().len(), 2);
+}
+
+#[test]
 fn ensure_folder_refuses_tombstoned_workspace_without_writes() {
     let db = db();
     db.tombstone_workspace("/x/removed").unwrap();

@@ -34,8 +34,8 @@ pub(crate) fn rename_folder(
         .sidebar_db_folders
         .iter()
         .find(|f| f.folder_id == folder_id)
-        .map(|f| f.repo_path.clone())
-        && folder_name_taken(&model.sidebar_db_folders, &repo_path, name, Some(folder_id))
+        .map(|f| f.repo_path.as_str())
+        && folder_name_taken(&model.sidebar_db_folders, repo_path, name, Some(folder_id))
     {
         return format!("A folder named \"{name}\" already exists");
     }
@@ -58,12 +58,30 @@ pub(crate) fn rename_folder(
         // explanation — log why.
         match thegn_core::db::Db::open() {
             Ok(db) => {
-                if let Err(e) = db.rename_folder(folder_id, &name) {
-                    tracing::warn!(target: "thegn::sidebar", error = %e, "folder rename not persisted");
+                match db.rename_folder_if_available(folder_id, &name) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(target: "thegn::sidebar", "folder rename no longer available; another folder claimed the name");
+                        report_folder_persisted(
+                            &refresh_tx,
+                            format!("Folder name \"{name}\" is no longer available"),
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(target: "thegn::sidebar", error = %e, "folder rename not persisted");
+                        report_folder_persisted(
+                            &refresh_tx,
+                            format!("Could not rename folder to \"{name}\""),
+                        );
+                    }
                 }
             }
             Err(e) => {
                 tracing::warn!(target: "thegn::sidebar", error = %e, "folder rename not persisted: DB unavailable");
+                report_folder_persisted(
+                    &refresh_tx,
+                    format!("Could not rename folder to \"{name}\""),
+                );
             }
         }
         if refresh_tx.send(RefreshKind::Model).is_ok() {
@@ -155,21 +173,63 @@ pub(crate) fn create_empty_folder(
                         &repo_path,
                         known_kind.as_deref(),
                     );
-                if let Err(e) =
-                    db.ensure_folder(&repo_path, &name_owned, &workspace_name, workspace_kind)
-                {
-                    tracing::warn!(target: "thegn::sidebar", error = %e, "folder create not persisted");
+                match db.ensure_folder_with_outcome(
+                    &repo_path,
+                    &name_owned,
+                    &workspace_name,
+                    workspace_kind,
+                ) {
+                    Ok((_, true)) => {
+                        report_folder_persisted(
+                            &refresh_tx,
+                            format!("Created folder \"{name_owned}\""),
+                        );
+                    }
+                    Ok((_, false)) => {
+                        report_folder_persisted(
+                            &refresh_tx,
+                            format!("Folder \"{name_owned}\" already exists"),
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "thegn::sidebar",
+                            error = %e,
+                            "folder create not persisted"
+                        );
+                        report_folder_persisted(
+                            &refresh_tx,
+                            format!("Could not create folder \"{name_owned}\""),
+                        );
+                    }
                 }
             }
             Err(e) => {
-                tracing::warn!(target: "thegn::sidebar", error = %e, "folder create not persisted: DB unavailable");
+                tracing::warn!(
+                    target: "thegn::sidebar",
+                    error = %e,
+                    "folder create not persisted: DB unavailable"
+                );
+                report_folder_persisted(
+                    &refresh_tx,
+                    format!("Could not create folder \"{name_owned}\""),
+                );
             }
         }
         if refresh_tx.send(RefreshKind::Model).is_ok() {
             let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }
     });
-    format!("Created folder \"{name}\"")
+    format!("Creating folder \"{name}\"…")
+}
+
+fn report_folder_persisted(refresh_tx: &UnboundedSender<RefreshKind>, message: String) {
+    if let Err(error) = refresh_tx.send(RefreshKind::Toast {
+        message,
+        priority: thegn_core::notification::Priority::Info,
+    }) {
+        tracing::debug!(target: "thegn::sidebar", error = %error, "folder outcome toast receiver is gone");
+    }
 }
 
 /// Delete the folder in `arg` (a stringified folder id): its filed worktrees
@@ -324,9 +384,11 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn rename_onto_a_sibling_folder_name_is_refused() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
         let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut model = FrameModel {
@@ -343,9 +405,11 @@ mod tests {
         assert!(sb.optimistic_db_edit_at.is_none(), "no optimistic edit");
     }
 
-    #[cfg(unix)]
     #[test]
     fn creating_an_existing_folder_does_not_claim_it_was_created() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
         let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut model = FrameModel {

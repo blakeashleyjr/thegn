@@ -845,6 +845,16 @@ fn effective_uncontained_agent_sandbox(
         )
         .map_err(|error| format!("could not read the worktree environment selection: {error:#}"))?;
     let environment = full.resolve_env(&repo_root, &location, &worktree_path, &selected);
+    if !full.zone.is_empty() {
+        use thegn_core::store::ZoneStore as _;
+        db.zone_of_worktree(&worktree_path.to_string_lossy())
+            .map_err(|error| {
+                format!(
+                    "thegn cannot read the zone membership of {}: {error:#}; refusing the agent without its zone policy",
+                    worktree_path.display()
+                )
+            })?;
+    }
     if environment.unresolved_selection || environment.is_remote() {
         return Ok((sandbox, pin_known));
     }
@@ -2369,6 +2379,47 @@ mod tests {
             dispatch,
             AgentDispatch::InfraHold(reason) if reason.contains("requires a sandbox that hides $HOME")
         ));
+    }
+
+    #[test]
+    fn uncontained_queue_agent_holds_when_zone_membership_is_unreadable() {
+        use thegn_core::store::{WorkspaceStore, ZoneStore};
+
+        let state = crate::testenv::IsolatedState::new();
+        let worktree = std::env::current_dir().unwrap();
+        let worktree_s = worktree.to_string_lossy().into_owned();
+        let db = thegn_core::db::Db::open().unwrap();
+        db.put_worktree("agent/wt", &worktree_s, &worktree_s, "tg/wt", None, None)
+            .unwrap();
+        db.set_worktree_env(&worktree_s, "missing-env").unwrap();
+        db.create_zone("corp", 0).unwrap();
+        drop(db);
+        rusqlite::Connection::open(
+            state.state_home().join("thegn/thegn.db"),
+        )
+        .unwrap()
+        .execute_batch("ALTER TABLE zones RENAME TO zones_unreadable;")
+        .unwrap();
+
+        let full = thegn_core::config::Config {
+            zone: std::collections::BTreeMap::from([(
+                "corp".into(),
+                thegn_core::zone::ZoneConfig::default(),
+            )]),
+            ..Default::default()
+        };
+        let dispatch = agent_floor_gate_with_profile(
+            &full,
+            &worktree_s,
+            false,
+            thegn_core::config::IsolationFloor::Off,
+            thegn_core::config::OnFloorMiss::Degrade,
+            None,
+        );
+        assert!(
+            matches!(dispatch, AgentDispatch::InfraHold(reason) if reason.contains("zone membership")),
+            "dispatch was {dispatch:?}"
+        );
     }
 
     #[test]

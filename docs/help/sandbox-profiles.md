@@ -65,7 +65,8 @@ sub-vault. Zones only tighten: egress is intersected down and the sandbox floor
 only rises. Create zones with `thegn zone create <name>`. When any zone is
 configured and thegn cannot read a worktree's zone membership from its state
 database, the launch is refused rather than run without the zone's limits;
-`thegn doctor` checks the database.
+without `[zone.*]` policy, membership does not affect launch. `thegn doctor`
+checks the database.
 
 The command palette action **Assign workspace to zone…** (`zone-assign`) lists
 the zones for the active repository workspace. The current zone is marked

@@ -181,6 +181,50 @@ fn sealed_worktree_pin_refuses_a_disabled_sandbox_on_the_launch_path() {
 }
 
 #[test]
+fn pane_launch_halts_when_zone_membership_cannot_be_read() {
+    use thegn_core::config::{Config, ZoneConfig};
+    use thegn_core::sandbox_pin::EnvSelection;
+    use thegn_core::store::ZoneStore as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("thegn.db");
+    let db = thegn_core::db::Db::open_at(&path).unwrap();
+    let zone = db.create_zone("corp", 0).unwrap();
+    db.assign_workspace_zone(root.path().to_str().unwrap(), Some(zone))
+        .unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("ALTER TABLE zones RENAME TO zones_unreadable;")
+        .unwrap();
+
+    let cfg = Config {
+        sandbox: thegn_core::config::SandboxConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        zone: std::collections::BTreeMap::from([("corp".into(), ZoneConfig::default())]),
+        ..Config::default()
+    };
+    let worktree = root.path().to_string_lossy().into_owned();
+    let loc = GitLoc::from_db(&worktree, None);
+    let error = prepare_sandbox_env_with_selection(
+        &cfg,
+        root.path(),
+        &worktree,
+        &loc,
+        None,
+        false,
+        &EnvSelection::named("missing-env"),
+        Some(&db),
+    )
+    .expect_err("unreadable configured zone membership must halt pane launch");
+    let halt = error
+        .downcast_ref::<SandboxHalt>()
+        .expect("zone membership refusal is surfaced as a typed halt");
+    assert!(halt.reason.contains("zone membership"), "{}", halt.reason);
+}
+
+#[test]
 fn unpinned_global_sealed_profile_opens_under_a_disabled_sandbox() {
     use thegn_core::config::SandboxProfile;
     use thegn_core::sandbox_pin::EnvSelection;
