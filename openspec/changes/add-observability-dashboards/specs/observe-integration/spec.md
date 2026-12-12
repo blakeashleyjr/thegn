@@ -21,6 +21,13 @@
 - **WHEN** a source is configured with a bearer token via `env:`
 - **THEN** the token is never written to logs or shown in the query inspector
 
+#### Scenario: A configured token reference cannot be resolved
+
+- **WHEN** an Observe datasource has a non-empty token reference that cannot be
+  resolved from the environment or a permitted file
+- **THEN** thegn logs a warning naming the datasource and continues without
+  authentication
+
 ### Requirement: Sane first run and self-contained operation
 
 [M] Observe SHALL start usable with no configuration — defaulting to the test and `host` sources so the user sees data immediately — and MUST operate fully offline against reachable backends with no external runtime or config server.

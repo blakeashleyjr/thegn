@@ -79,8 +79,7 @@ impl ObserveTile {
         };
         sources.insert("host".to_string(), Arc::new(host_source));
         if !cfg.prometheus.base_url.trim().is_empty() {
-            let token =
-                thegn_core::config::expand_env_ref(&cfg.prometheus.token).unwrap_or_default();
+            let token = resolve_observe_token("prometheus", &cfg.prometheus.token);
             sources.insert(
                 "prometheus".to_string(),
                 Arc::new(PrometheusSource::new(
@@ -90,7 +89,7 @@ impl ObserveTile {
             );
         }
         if !cfg.loki.base_url.trim().is_empty() {
-            let token = thegn_core::config::expand_env_ref(&cfg.loki.token).unwrap_or_default();
+            let token = resolve_observe_token("loki", &cfg.loki.token);
             sources.insert(
                 "loki".to_string(),
                 Arc::new(LokiSource::new(cfg.loki.base_url.clone(), token)),
@@ -522,12 +521,29 @@ fn validate_dashboard(
 }
 
 fn expand_tilde(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-    {
-        return format!("{home}/{rest}");
+    thegn_core::util::expand_tilde(path)
+}
+
+fn resolve_observe_token(source: &'static str, reference: &str) -> String {
+    resolve_observe_token_with(reference, || {
+        tracing::warn!(
+            target: "gtui::observe",
+            source = source,
+            "Observe datasource token could not be resolved; requests will be unauthenticated"
+        );
+    })
+}
+
+fn resolve_observe_token_with(reference: &str, on_failure: impl FnOnce()) -> String {
+    match thegn_core::config::expand_env_ref(reference) {
+        Some(token) => token,
+        None => {
+            if !reference.trim().is_empty() {
+                on_failure();
+            }
+            String::new()
+        }
     }
-    path.to_string()
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -925,7 +941,12 @@ fn bounds_for(frame: &Frame) -> [f64; 4] {
         hi = lo + 1.0;
     }
     let pad = (hi - lo) * 0.1;
-    [0.0, x_max, lo - pad, hi + pad]
+    let y_min = lo - pad;
+    let y_max = hi + pad;
+    if !y_min.is_finite() || !y_max.is_finite() {
+        return [0.0, x_max, 0.0, 1.0];
+    }
+    [0.0, x_max, y_min, y_max]
 }
 
 /// A bordered block with a centered message — the loading/error/empty state.
@@ -1621,6 +1642,37 @@ mod tests {
         )]);
         let b = bounds_for(&flat);
         assert!(b[3] > b[2], "flat series still yields a non-zero y range");
+    }
+
+    #[test]
+    fn expand_tilde_uses_core_path_semantics() {
+        for path in ["~", "~/dashboard.toml", "~build-user/dashboard.toml"] {
+            assert_eq!(expand_tilde(path), thegn_core::util::expand_tilde(path));
+        }
+    }
+
+    #[test]
+    fn bounds_for_falls_back_when_padding_overflows() {
+        let f = Frame::new(vec![Field::new(
+            "v",
+            FieldType::Float64,
+            vec![-f64::MAX, f64::MAX],
+        )]);
+        let bounds = bounds_for(&f);
+        assert!(bounds.iter().all(|bound| bound.is_finite()));
+        assert_eq!(bounds, [0.0, 1.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn unresolved_observe_token_falls_back_to_unauthenticated() {
+        let reference = format!(
+            "env:THEGN_LANE_MISSING_OBSERVE_TOKEN_{}",
+            std::process::id()
+        );
+        let mut warned = false;
+        let token = resolve_observe_token_with(&reference, || warned = true);
+        assert!(warned, "an unresolved non-empty token reference warns");
+        assert!(token.is_empty());
     }
 
     #[test]
