@@ -24,7 +24,8 @@ thegn SHALL open a selected preview in the user's external browser or, when a
 terminal preview tool is configured, through the existing ordinary pane/tool
 placement mechanisms. thegn MUST NOT embed a browser engine or read, copy, or
 decrypt an installed browser's profile, cookies, history, sessions, or
-credentials.
+credentials. An unusable `$BROWSER` value SHALL fall through to the OS opener;
+an explicit `[forward] browser` remains final.
 
 #### Scenario: Open in the user's browser
 
@@ -35,6 +36,11 @@ credentials.
 
 - **WHEN** any preview surface is used
 - **THEN** no installed-browser profile or OS-keychain material is accessed
+
+#### Scenario: Malformed environment browser falls through
+
+- **WHEN** `$BROWSER` contains an unusable command template
+- **THEN** the malformed value is logged and the OS opener is tried
 
 #### Scenario: Remote loopback is not presented as client loopback
 

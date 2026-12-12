@@ -164,6 +164,7 @@ runtime evidence, `down` means a watched process or forward ended, and
 a failure: `↵` still copies the URL and `o` still opens it in the configured
 external browser (`[forward] browser`: an argv template with `%s` for the URL,
 no shell; an explicit value is final, otherwise `$BROWSER`, then the OS opener;
+an unusable `$BROWSER` value is ignored and the OS opener is tried;
 only http/https URLs are opened; also used by `open_on_detect`). The active
 worktree also gets a compact preview token in the sidebar.
 
