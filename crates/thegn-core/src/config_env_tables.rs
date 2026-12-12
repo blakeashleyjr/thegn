@@ -596,6 +596,7 @@ config_enum! {
         Fly = "fly",
         Machine0 = "machine0",
         Vercel = "vercel",
+        ClaudeManaged = "claude-managed",
     } default = Custom;
 }
 
@@ -1514,6 +1515,7 @@ mod tests {
             EnvProviderKind::Fly,
             EnvProviderKind::Machine0,
             EnvProviderKind::Vercel,
+            EnvProviderKind::ClaudeManaged,
         ] {
             match kind {
                 EnvProviderKind::Fly
@@ -1525,7 +1527,8 @@ mod tests {
                 EnvProviderKind::Custom
                 | EnvProviderKind::Daytona
                 | EnvProviderKind::Sprites
-                | EnvProviderKind::Machine0 => {
+                | EnvProviderKind::Machine0
+                | EnvProviderKind::ClaudeManaged => {
                     assert!(!kind.lifetime_reaped(), "{kind:?} has no lifetime reaper");
                 }
             }
@@ -1543,6 +1546,7 @@ mod tests {
             EnvProviderKind::Fly,
             EnvProviderKind::Machine0,
             EnvProviderKind::Vercel,
+            EnvProviderKind::ClaudeManaged,
         ] {
             match kind {
                 EnvProviderKind::Hetzner | EnvProviderKind::Daytona | EnvProviderKind::Vercel => {
@@ -1552,11 +1556,21 @@ mod tests {
                 | EnvProviderKind::Sprites
                 | EnvProviderKind::DigitalOcean
                 | EnvProviderKind::Fly
-                | EnvProviderKind::Machine0 => {
+                | EnvProviderKind::Machine0
+                | EnvProviderKind::ClaudeManaged => {
                     assert!(!kind.live_unverified(), "{kind:?} is not live-unverified");
                 }
             }
         }
+    }
+
+    #[test]
+    fn claude_managed_kind_is_registered_as_experimental_and_live_verified() {
+        let kind = EnvProviderKind::of("claude-managed");
+        assert_eq!(kind, EnvProviderKind::ClaudeManaged);
+        assert_eq!(kind.as_str(), "claude-managed");
+        assert!(!kind.stable_channel());
+        assert!(!kind.live_unverified());
     }
 
     /// Background eager scopes never create a paid sandbox: Vercel and Sprites
@@ -1572,6 +1586,7 @@ mod tests {
             EnvProviderKind::Fly,
             EnvProviderKind::Machine0,
             EnvProviderKind::Vercel,
+            EnvProviderKind::ClaudeManaged,
         ] {
             let paid = matches!(kind, EnvProviderKind::Vercel | EnvProviderKind::Sprites);
             assert_eq!(kind.eager_create_enabled(), !paid, "{kind:?}");
@@ -1603,6 +1618,7 @@ mod tests {
             EnvProviderKind::DigitalOcean,
             EnvProviderKind::Fly,
             EnvProviderKind::Machine0,
+            EnvProviderKind::ClaudeManaged,
         ] {
             assert!(!other.credential_free(), "{other:?}");
             assert!(other.exit_pull_back_enabled(), "{other:?}");
@@ -1677,6 +1693,7 @@ mod tests {
             (EnvProviderKind::Fly, false, false, true),
             (EnvProviderKind::Machine0, false, true, true),
             (EnvProviderKind::Vercel, true, false, true),
+            (EnvProviderKind::ClaudeManaged, false, false, false),
         ];
         assert_eq!(
             table.len(),
@@ -1692,6 +1709,7 @@ mod tests {
             EnvProviderKind::Fly,
             EnvProviderKind::Machine0,
             EnvProviderKind::Vercel,
+            EnvProviderKind::ClaudeManaged,
         ] {
             let row = table
                 .iter()
