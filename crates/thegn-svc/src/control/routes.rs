@@ -382,8 +382,9 @@ fn api_query_fields(cap: &str) -> &'static [&'static str] {
 /// do so on every method. Other values ride in the JSON body on `POST`.
 /// Non-string query values, including arrays, retain their existing
 /// JSON text representation as one value; an empty query value remains
-/// `name=`. `Err` names the problem (unknown/unrouted cap, streaming cap,
-/// missing or unsafe placeholder).
+/// `name=`; a JSON `null` query value means absent and is omitted. `Err`
+/// names the problem (unknown/unrouted cap, streaming cap, missing, null,
+/// structured or unsafe placeholder).
 ///
 /// This is the ONE place the catalog id → HTTP call mapping lives, so a new door
 /// (the inbox) reuses it rather than growing a second dispatch table.
@@ -405,13 +406,17 @@ pub fn build_call(
     let mut path = fill_path(template, &mut params)?;
     let mut query = serde_json::Map::new();
     for key in api_query_fields(cap) {
-        if let Some(value) = params.remove(*key) {
+        if let Some(value) = params.remove(*key)
+            && !value.is_null()
+        {
             query.insert((*key).to_string(), value);
         }
     }
     let body = if method == "GET" || method == "DELETE" {
         for (key, value) in params {
-            query.insert(key, value);
+            if !value.is_null() {
+                query.insert(key, value);
+            }
         }
         if !query.is_empty() {
             path = format!("{path}?{}", encode_query(&query));
@@ -447,7 +452,8 @@ fn encode_query(query: &serde_json::Map<String, serde_json::Value>) -> String {
 }
 
 /// Fill `{placeholders}` in a path template from `params`, removing the used
-/// keys. Errors on a placeholder with no matching param.
+/// keys. Errors on a placeholder with no matching param, a `null` one, or an
+/// array/object one (only strings, numbers and booleans name a resource).
 pub fn fill_path(
     template: &str,
     params: &mut serde_json::Map<String, serde_json::Value>,
@@ -466,7 +472,14 @@ pub fn fill_path(
             .ok_or_else(|| format!("missing path parameter {key:?}"))?;
         let raw = match val {
             serde_json::Value::String(s) => s,
-            other => other.to_string().trim_matches('"').to_string(),
+            serde_json::Value::Number(n) => n.to_string(),
+            serde_json::Value::Bool(b) => b.to_string(),
+            serde_json::Value::Null => {
+                return Err(format!("missing path parameter {key:?} (null)"));
+            }
+            serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+                return Err(format!("path parameter {key:?} must be a string or number"));
+            }
         };
         if raw.is_empty() {
             return Err(format!("path parameter {key:?} must not be empty"));
@@ -964,6 +977,60 @@ mod tests {
             let (_, path, _) = build_call("sessions.snapshot", params).unwrap();
             assert_eq!(path, format!("/v1/sessions/{encoded}/snapshot"));
         }
+    }
+
+    #[test]
+    fn build_call_rejects_null_and_structured_path_components() {
+        // A JSON null must not become a literal `null` segment that targets a
+        // session (or issue, pairing…) actually named "null"; arrays and
+        // objects are not identifiers either.
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!(["a"]),
+            serde_json::json!({"a": 1}),
+        ] {
+            let mut params = serde_json::Map::new();
+            params.insert("s".into(), value.clone());
+            let error = build_call("sessions.kill", params).unwrap_err();
+            assert!(error.contains("path parameter"), "{value}: {error}");
+        }
+        // Scalars keep working: numbers fill `{id}` for dispatches.
+        let params = serde_json::json!({"id": 7, "status": "done"})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let (_, path, _) = build_call("dispatches.set_status", params).unwrap();
+        assert_eq!(path, "/v1/dispatches/7/status");
+    }
+
+    #[test]
+    fn build_call_omits_null_query_values() {
+        // JSON null means "absent": it must not ride as the text `null`,
+        // which a typed `Option<…>` query field would read as a real value
+        // (`worktree=null`) or fail to parse (`limit=null`).
+        let params = serde_json::json!({"worktree": "/w", "limit": null})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let (_, path, _) = build_call("git.status", params).unwrap();
+        assert_eq!(path, "/v1/git/status?worktree=%2Fw");
+
+        let params = serde_json::json!({"limit": null})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let (_, path, _) = build_call("git.status", params).unwrap();
+        assert_eq!(path, "/v1/git/status");
+
+        // Declared query fields on POST routes follow the same rule.
+        let params =
+            serde_json::json!({"id": "linear:THE-1", "account": null, "repo": "/r", "body": "x"})
+                .as_object()
+                .cloned()
+                .unwrap();
+        let (_, path, body) = build_call("issues.comment", params).unwrap();
+        assert_eq!(path, "/v1/issues/linear%3ATHE-1/comment?repo=%2Fr");
+        assert_eq!(body, Some(serde_json::json!({"body": "x"})));
     }
 
     #[test]
