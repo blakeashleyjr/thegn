@@ -233,6 +233,23 @@ fn sandbox_rules_advisory_warning(cfg: &thegn_core::config::Config) -> Option<St
 fn collect_repo(health: &mut ConfigHealth, discovery: &RepoOverlayDiscovery) {
     if let Some(candidate) = discovery.selected() {
         health.repo_path = Some(candidate.path.clone());
+    } else if discovery.is_ambiguous() {
+        let path = discovery
+            .candidates
+            .first()
+            .map(|candidate| candidate.path.clone())
+            .or_else(|| {
+                discovery
+                    .unreadable_candidates()
+                    .first()
+                    .map(|candidate| candidate.path.clone())
+            });
+        if let Some(path) = path {
+            health.repo_path = Some(path.clone());
+            if let Some(message) = discovery.shadow_warning() {
+                add_problem(health, Layer::Repo, &path, message);
+            }
+        }
     } else if let Some(candidate) = discovery.unreadable_candidates().first() {
         // There is no selected readable layer, but an existing unreadable
         // candidate is still the repo layer that validation must identify.
@@ -252,9 +269,6 @@ fn collect_repo(health: &mut ConfigHealth, discovery: &RepoOverlayDiscovery) {
         return;
     };
 
-    if let Some(warning) = discovery.shadow_warning() {
-        add_warning(health, &candidate.path, warning);
-    }
     for diagnostic in
         thegn_core::config_repo::validate_repo_overlay(&candidate.body, candidate.format)
     {

@@ -14,9 +14,9 @@ TOML fragments. The trusted files are TOML; `--config` changes the main file's
 path but not its parser. A repo-root `.thegn.toml`, `.thegn.yaml`,
 `.thegn.yml`, or `.thegn.json` is a separate untrusted overlay for
 `[sandbox]` (trust-clamped), `[keybinds]`, `[notifications]`, `[issues]`, the
-`env` selector, and metrics detection/refusal data. TOML wins, then YAML, YML,
-and JSON; if multiple readable candidates exist, thegn warns which path won
-and which paths were ignored.
+`env` selector, and metrics detection/refusal data. TOML, YAML, YML, and JSON
+are accepted individually. If multiple candidates exist,
+thegn refuses to load any of them and names the conflicting paths.
 
 Stable includes placement, SSH/mosh remote worktrees, Sprites, Vercel Sandbox,
 Observe, plugin app tabs, issue trackers, and opt-in voice. Admission preserves

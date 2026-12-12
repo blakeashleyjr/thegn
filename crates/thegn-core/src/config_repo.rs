@@ -48,9 +48,9 @@ impl std::fmt::Display for OverlayFormat {
     }
 }
 
-/// A readable repo overlay candidate, in precedence order. The selected
-/// candidate carries its body; shadowed candidates carry only path/format so
-/// discovery does not read untrusted lower-precedence files unnecessarily.
+/// A readable repo overlay candidate. The sole candidate carries its body;
+/// additional candidates carry only path/format because ambiguous overlays
+/// are refused without reading untrusted contents unnecessarily.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoOverlayCandidate {
     pub path: PathBuf,
@@ -68,10 +68,9 @@ pub struct RepoOverlayUnreadableCandidate {
     pub error: String,
 }
 
-/// All readable candidates, unreadable candidates, and the selected winner.
-/// TOML wins, followed by YAML/YML, then JSON among readable candidates;
-/// unreadable files are never selected, but remain visible to validation and
-/// health reporting.
+/// All readable and unreadable candidates. A single readable candidate may be
+/// selected; multiple existing candidates are ambiguous and none is selected.
+/// Unreadable files remain visible to validation and health reporting.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepoOverlayDiscovery {
     pub candidates: Vec<RepoOverlayCandidate>,
@@ -79,8 +78,12 @@ pub struct RepoOverlayDiscovery {
 }
 
 impl RepoOverlayDiscovery {
+    pub fn is_ambiguous(&self) -> bool {
+        self.candidates.len() + self.unreadable.len() > 1
+    }
+
     pub fn selected(&self) -> Option<&RepoOverlayCandidate> {
-        self.candidates.first()
+        (!self.is_ambiguous() && self.candidates.len() == 1).then(|| &self.candidates[0])
     }
 
     pub fn shadowed(&self) -> &[RepoOverlayCandidate] {
@@ -93,19 +96,25 @@ impl RepoOverlayDiscovery {
 
     /// The path-only warning for a multi-candidate repo overlay.
     pub fn shadow_warning(&self) -> Option<String> {
-        let winner = self.selected()?;
-        if self.shadowed().is_empty() {
+        if !self.is_ambiguous() {
             return None;
         }
-        let ignored = self
-            .shadowed()
+        let readable = self
+            .candidates
             .iter()
             .map(|candidate| candidate.path.display().to_string())
+            .collect::<Vec<_>>();
+        let unreadable = self
+            .unreadable
+            .iter()
+            .map(|candidate| candidate.path.display().to_string());
+        let paths = readable
+            .into_iter()
+            .chain(unreadable)
             .collect::<Vec<_>>()
             .join(", ");
         Some(format!(
-            "using repo overlay {}; ignoring shadowed candidate(s): {ignored}",
-            winner.path.display()
+            "multiple repo overlay formats are present ({paths}); refusing to load any of them"
         ))
     }
 }
@@ -173,11 +182,10 @@ pub(crate) fn reject_overlay_command_collectors(targets: &[MetricsTarget]) -> Ve
         .collect()
 }
 
-/// Discover every candidate without parsing it. The first readable regular
-/// file is the winner; later readable candidates are shadowed and remain
-/// visible to validation/health callers without their bodies being read.
-/// Existing candidates that cannot be read are retained separately so a
-/// lower-precedence readable file cannot hide them. Symlinks and other
+/// Discover every candidate without parsing it. A sole readable regular file
+/// is selected; multiple existing candidates are refused and remain visible
+/// to validation/health callers without their bodies being read. Existing
+/// candidates that cannot be read are retained separately. Symlinks and other
 /// non-regular files are rejected, preventing repo overlays from escaping the
 /// repo root or blocking on a FIFO/device.
 pub fn discover_repo_overlay(repo_root: &Path) -> RepoOverlayDiscovery {
@@ -342,9 +350,8 @@ pub fn validate_repo_overlay(body: &str, format: OverlayFormat) -> Vec<RepoOverl
         .collect()
 }
 
-/// Load the selected repo overlay, preserving the tolerant behavior used by
-/// the compositor.  A malformed winner is ignored and does not fall through
-/// to a lower-precedence candidate.
+/// Load the single repo overlay, preserving the tolerant behavior used by the
+/// compositor. Ambiguous or malformed candidates are ignored.
 pub(crate) fn load_repo_overlay(repo_root: &Path) -> Option<RepoConfigFile> {
     let discovery = discover_repo_overlay(repo_root);
     warn_about_shadowed(&discovery);
@@ -398,8 +405,8 @@ impl std::fmt::Display for RepoOverlayParseError {
 
 impl std::error::Error for RepoOverlayParseError {}
 
-/// Return a parse error for the selected candidate, if any.  This mirrors the
-/// tolerant loader's precedence: a malformed winner does not fall through.
+/// Return a parse error for the single selected candidate, if any. Ambiguous
+/// candidates are not selected.
 pub fn repo_overlay_parse_error(repo_root: &Path) -> Option<RepoOverlayParseError> {
     let discovery = discover_repo_overlay(repo_root);
     let candidate = discovery.selected()?;
@@ -554,7 +561,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_reports_shadowed_candidates_in_precedence_order() {
+    fn multiple_repo_overlay_formats_are_refused_and_named() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(".thegn.toml"),
@@ -567,14 +574,24 @@ mod tests {
         )
         .unwrap();
         let discovery = discover_repo_overlay(dir.path());
-        assert_eq!(discovery.selected().unwrap().format, OverlayFormat::Toml);
+        assert!(discovery.selected().is_none());
         assert_eq!(discovery.shadowed().len(), 1);
         assert_eq!(discovery.shadowed()[0].path, dir.path().join(".thegn.yaml"));
         assert!(discovery.shadowed()[0].body.is_empty());
         let warning = discovery.shadow_warning().unwrap();
         assert!(warning.contains(&dir.path().join(".thegn.toml").display().to_string()));
         assert!(warning.contains(&dir.path().join(".thegn.yaml").display().to_string()));
+        assert!(warning.contains("refusing to load"));
         assert!(!warning.contains("enabled = true"));
+    }
+
+    #[test]
+    fn ambiguous_repo_overlay_is_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".thegn.toml"), "env = \"toml-env\"\n").unwrap();
+        std::fs::write(dir.path().join(".thegn.json"), r#"{"env":"json-env"}"#).unwrap();
+
+        assert!(load_repo_overlay(dir.path()).is_none());
     }
 
     #[test]
@@ -593,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_retains_unreadable_candidates_and_selects_lower_readable_file() {
+    fn discovery_refuses_multiple_candidates_when_one_is_unreadable() {
         let dir = tempfile::tempdir().unwrap();
         // A directory at the candidate path reliably exercises a read failure
         // even when tests run with elevated permissions.
@@ -601,10 +618,12 @@ mod tests {
         std::fs::write(dir.path().join(".thegn.yaml"), "sandbox: {}\n").unwrap();
 
         let discovery = discover_repo_overlay(dir.path());
-        assert_eq!(
-            discovery.selected().unwrap().path,
-            dir.path().join(".thegn.yaml")
-        );
+        assert!(discovery.selected().is_none());
+        assert!(discovery.is_ambiguous());
+        assert!(discovery
+            .shadow_warning()
+            .unwrap()
+            .contains(&dir.path().join(".thegn.toml").display().to_string()));
         assert_eq!(discovery.unreadable_candidates().len(), 1);
         assert_eq!(
             discovery.unreadable_candidates()[0].path,
