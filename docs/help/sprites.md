@@ -72,6 +72,9 @@ session starts and pulls changes back when the worktree closes. This pull-back
 is separate from `env down`, which pulls Git commits before attempting to
 destroy the sprite. If a sync pull-back fails, thegn keeps a journal entry and
 the sprite; it does not discard the failed result.
+Before upload, sync checks that every local path component can be represented
+safely by the provider filesystem; an unsupported name fails before any files
+are written.
 
 Retry retained pull-backs with:
 

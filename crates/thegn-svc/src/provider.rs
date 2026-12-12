@@ -2592,8 +2592,22 @@ pub(crate) async fn upload_tree<F: ProviderFiles + ?Sized>(
 ) -> Result<SyncBaseline> {
     use sha2::{Digest, Sha256};
 
+    let collected = collect_files(local)?;
+    // Validate the complete upload before the first provider write. Some local
+    // names (notably `\\` on Unix) cannot be represented as safe remote
+    // components and would make pull-back reject the very baseline we create.
+    for (abs, rel) in &collected {
+        for component in rel.split('/') {
+            anyhow::ensure!(
+                valid_remote_component(component),
+                "unsupported local path component {component:?} in {}",
+                abs.display()
+            );
+        }
+    }
+
     let mut baseline = SyncBaseline::new();
-    for (abs, rel) in collect_files(local)? {
+    for (abs, rel) in collected {
         let data = std::fs::read(&abs).with_context(|| format!("read {}", abs.display()))?;
         files.write(id, &join_remote(remote, &rel), &data).await?;
         baseline.insert(rel, Sha256::digest(&data).into());
@@ -9626,11 +9640,12 @@ mod tests {
     #[test]
     fn collect_files_keeps_a_backslash_inside_a_file_name() {
         let dir = tempfile::tempdir().unwrap();
-        // Only a platform whose file names may contain `\` can create this;
-        // elsewhere the write fails and there is nothing to check.
-        if std::fs::write(dir.path().join("a\\b.txt"), b"x").is_err() {
+        // Windows treats `\` as a path separator, so this fixture only applies
+        // on platforms where it is a legal filename character.
+        if cfg!(windows) {
             return;
         }
+        std::fs::write(dir.path().join("a\\b.txt"), b"x").unwrap();
         let rels: Vec<String> = collect_files(dir.path())
             .unwrap()
             .into_iter()
@@ -9642,6 +9657,30 @@ mod tests {
             "a\\b.txt"
         };
         assert_eq!(rels, vec![expected.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn sync_upload_rejects_backslash_name_before_provider_writes() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        if cfg!(windows) {
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("a\\b.txt");
+        std::fs::write(&path, b"x").unwrap();
+        let files = TreeFiles::new();
+
+        let error = upload_tree(&files, "id", temp.path(), "/w")
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("unsupported local path component"));
+        assert!(error.to_string().contains(&path.display().to_string()));
+        assert!(
+            files.files.lock().unwrap().is_empty(),
+            "invalid local names must be rejected before any provider write"
+        );
     }
 
     #[test]
