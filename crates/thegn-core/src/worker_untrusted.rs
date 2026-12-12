@@ -256,20 +256,14 @@ mod tests {
     #[test]
     fn redaction_precedes_truncation_for_worker_output_and_briefs() {
         let worker_pem = format!(
-            "{}{}{}{}",
-            format!("{}\n", "p".repeat(MAX_UNTRUSTED_TEXT_BYTES / 2 + 100)),
-            "-----BEGIN PRIVATE KEY-----\n",
+            "{}\n-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----",
+            "p".repeat(MAX_UNTRUSTED_TEXT_BYTES / 2 + 100),
             "x".repeat(MAX_UNTRUSTED_TEXT_BYTES + 100),
-            "\n-----END PRIVATE KEY-----"
         );
         let brief_pem = format!(
-            "{}{}{}",
-            format!("{}\n", "p".repeat(MAX_UNTRUSTED_TEXT_BYTES / 4 + 100)),
-            "-----BEGIN PRIVATE KEY-----\n",
-            format!(
-                "{}\n-----END PRIVATE KEY-----",
-                "x".repeat(MAX_UNTRUSTED_TEXT_BYTES)
-            )
+            "{}\n-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----",
+            "p".repeat(MAX_UNTRUSTED_TEXT_BYTES / 4 + 100),
+            "x".repeat(MAX_UNTRUSTED_TEXT_BYTES),
         );
         let output = untrusted_envelope(&worker_pem);
         let brief = brief_envelope(&brief_pem, "safe");
