@@ -269,8 +269,8 @@ impl HelpRegistry {
 }
 
 /// Arrange pages into a forest by `parent`, ordered by (`order`, title).
-/// Dangling parents and cycle members are reported and promoted to roots so
-/// every page stays reachable.
+/// Dangling parents are promoted to roots; for each parent cycle, one member
+/// is promoted while every cycle member is reported, keeping every page reachable.
 fn build_toc(
     pages: &[HelpPage],
     by_id: &HashMap<String, usize>,
@@ -335,8 +335,9 @@ fn build_toc(
 
     // Anything unreachable from a root sits on, or hangs below, a parent
     // cycle. Walk up from it to a page on the cycle, report every cycle
-    // member (not a descendant that merely hangs off one), and promote the
-    // cycle entry so its whole subtree stays reachable.
+    // member (not a descendant that merely hangs off one), and promote one
+    // cycle member so its whole subtree stays reachable.
+    let mut seen_on_walk = vec![usize::MAX; pages.len()];
     for i in 0..pages.len() {
         if visited[i] {
             continue;
@@ -348,10 +349,9 @@ fn build_toc(
                 .as_ref()
                 .and_then(|id| by_id.get(id).copied())
         };
-        let mut seen_on_walk = vec![false; pages.len()];
         let mut cur = i;
-        while !seen_on_walk[cur] {
-            seen_on_walk[cur] = true;
+        while seen_on_walk[cur] != i {
+            seen_on_walk[cur] = i;
             match parent_of(cur) {
                 Some(p) => cur = p,
                 None => break,
@@ -474,7 +474,11 @@ mod tests {
         let kid = page("kid", "parent: aa\n", "");
         let a = page("aa", "parent: bb\n", "");
         let b = page("bb", "parent: aa\n", "");
-        let (reg, errors) = HelpRegistry::build(&[&index, &kid, &a, &b], CONTEXTS);
+        let other_kid = page("other-kid", "parent: cc\n", "");
+        let c = page("cc", "parent: dd\n", "");
+        let d = page("dd", "parent: cc\n", "");
+        let (reg, errors) =
+            HelpRegistry::build(&[&index, &kid, &a, &b, &other_kid, &c, &d], CONTEXTS);
         let mut cyclic: Vec<&str> = errors
             .iter()
             .filter_map(|e| match e {
@@ -483,11 +487,11 @@ mod tests {
             })
             .collect();
         cyclic.sort_unstable();
-        assert_eq!(cyclic, vec!["aa", "bb"], "{errors:?}");
+        assert_eq!(cyclic, vec!["aa", "bb", "cc", "dd"], "{errors:?}");
         fn count(nodes: &[TocNode]) -> usize {
             nodes.iter().map(|n| 1 + count(&n.children)).sum()
         }
-        assert_eq!(count(reg.toc()), 4, "every page stays reachable");
+        assert_eq!(count(reg.toc()), 7, "every page stays reachable");
     }
 
     #[test]

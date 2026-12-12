@@ -27,28 +27,50 @@ struct Section {
 fn escape_wikilinks(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
-    let mut in_code = false;
+    let mut offset = 0;
     while let Some(start) = rest.find("[[") {
         if let Some(end) = rest[start..].find("]]") {
             let before = &rest[..start];
-            in_code ^= before.matches('`').count() % 2 == 1;
             let mention = &rest[start..start + end + 2];
             out.push_str(before);
-            if in_code {
+            if is_page_link_at(line, offset + start, offset + start + end + 2) {
+                out.push('`');
                 out.push_str(mention);
-                in_code ^= mention.matches('`').count() % 2 == 1;
+                out.push('`');
             } else {
-                out.push('`');
                 out.push_str(mention);
-                out.push('`');
             }
-            rest = &rest[start + end + 2..];
+            let consumed = start + end + 2;
+            rest = &rest[consumed..];
+            offset += consumed;
         } else {
             break;
         }
     }
     out.push_str(rest);
     out
+}
+
+/// Ask the Markdown parser whether this occurrence becomes an internal link.
+/// This follows its marker precedence, unlike counting every backtick (some
+/// backticks are consumed as part of bold or link markup before code parsing).
+fn is_page_link_at(line: &str, start: usize, end: usize) -> bool {
+    const PROBE_ID: &str = "thegn-wikilink-probe";
+    let mut probe = String::with_capacity(line.len());
+    probe.push_str(&line[..start]);
+    probe.push_str("[[");
+    probe.push_str(PROBE_ID);
+    probe.push_str("]]");
+    probe.push_str(&line[end..]);
+    crate::help::markdown::inlines(&probe).iter().any(|inline| {
+        matches!(
+            inline,
+            crate::help::Inline::Link {
+                target: crate::help::LinkTarget::Page(id),
+                ..
+            } if id.as_str() == PROBE_ID
+        )
+    })
 }
 
 fn strip_hash(line: &str) -> &str {
@@ -305,6 +327,30 @@ name = \"x\"
                 crate::help::Inline::Code("[[agents]]".into()),
                 crate::help::Inline::Text(" set".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn generated_page_escapes_mentions_after_backticks_consumed_by_bold() {
+        let src = page("# **a literal `** before [[actions]]`\n");
+        let (_, body) = frontmatter::parse(&src).expect("generated page must parse");
+        let blocks = markdown::parse(body);
+        assert!(
+            blocks.iter().any(|block| matches!(
+                block,
+                Block::Para(inlines)
+                    if inlines.iter().any(|inline| matches!(
+                        inline,
+                        crate::help::Inline::Code(text) if text == "[[actions]]"
+                    ))
+            )),
+            "the mention should render as a literal code span: {blocks:?}"
+        );
+        assert!(
+            markdown::links(&blocks)
+                .iter()
+                .all(|target| !matches!(target, crate::help::LinkTarget::Page(_))),
+            "the generated page must not contain an internal page link: {blocks:?}"
         );
     }
 
