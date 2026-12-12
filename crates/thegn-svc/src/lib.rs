@@ -9,6 +9,7 @@
 pub mod bg_runtime;
 pub mod bridge;
 pub mod calendar;
+pub mod claude_cloud;
 pub mod ci;
 pub mod ci_credential_report;
 pub mod conformance;
