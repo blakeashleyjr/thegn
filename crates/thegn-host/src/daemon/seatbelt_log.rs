@@ -26,6 +26,7 @@ enum ChildEvent {
     Line(String),
     Unavailable,
     Exited,
+    #[cfg(test)]
     Acknowledged(oneshot::Sender<()>),
 }
 
@@ -96,10 +97,8 @@ impl SeatbeltLogSupervisor {
 
     async fn send_and_wait(&self, command: impl FnOnce(oneshot::Sender<()>) -> Command) {
         let (reply, receive) = oneshot::channel();
-        if self.tx.send(command(reply)).await.is_ok() {
-            if receive.await.is_err() {
-                tracing::trace!("Seatbelt supervisor ended before acknowledging a command");
-            }
+        if self.tx.send(command(reply)).await.is_ok() && receive.await.is_err() {
+            tracing::trace!("Seatbelt supervisor ended before acknowledging a command");
         }
     }
 
@@ -243,6 +242,7 @@ async fn run_supervisor(
                         permission_denied = true;
                         set_availability(&snapshot, Availability::Unavailable);
                     }
+                    #[cfg(test)]
                     Some(ChildEvent::Acknowledged(reply)) => acknowledge(reply),
                     Some(ChildEvent::Exited) | None => {
                         child = None;
@@ -338,8 +338,8 @@ enum BoundedRecord {
 fn own_child(
     mut child: tokio::process::Child,
     stop: tokio_util::sync::CancellationToken,
-    mut stdout_reader: tokio::task::JoinHandle<()>,
-    mut stderr_reader: tokio::task::JoinHandle<()>,
+    stdout_reader: tokio::task::JoinHandle<()>,
+    stderr_reader: tokio::task::JoinHandle<()>,
     event_tx: mpsc::Sender<ChildEvent>,
 ) {
     tokio::spawn(async move {
@@ -416,7 +416,7 @@ where
 
 impl ChildFactory for LogChildFactory {
     fn start(&self, run_suffix: &str) -> io::Result<ChildProcess> {
-        if !cfg!(target_os = "macos") {
+        if !crate::platform::seatbelt_log_supported() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "unified log stream is available only on macOS",
@@ -467,13 +467,12 @@ impl ChildFactory for LogChildFactory {
                 match read_bounded_record(&mut stderr, MAX_SEATBELT_STDERR_LINE_BYTES).await {
                     Ok(BoundedRecord::Bytes(line)) => {
                         let line = String::from_utf8_lossy(&line).to_ascii_lowercase();
-                        if line.contains("permission")
+                        if (line.contains("permission")
                             || line.contains("not authorized")
-                            || line.contains("must be admin")
+                            || line.contains("must be admin"))
+                            && stderr_events.send(ChildEvent::Unavailable).await.is_err()
                         {
-                            if stderr_events.send(ChildEvent::Unavailable).await.is_err() {
-                                break;
-                            }
+                            break;
                         }
                     }
                     Ok(BoundedRecord::Overlong) => {}
@@ -792,7 +791,7 @@ mod tests {
         let stdout_reader = tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             drop(read_bounded_record(&mut reader, super::MAX_SEATBELT_LOG_LINE_BYTES).await);
-            drop(stdout_closed.send(()));
+            let _ = stdout_closed.send(());
         });
         let stderr_reader = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
@@ -876,7 +875,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_stderr_record_is_discarded_at_its_delimiter() {
         assert_eq!(MAX_SEATBELT_STDERR_LINE_BYTES, 4 * 1024);
-        assert!(MAX_SEATBELT_STDERR_LINE_BYTES < super::MAX_SEATBELT_LOG_LINE_BYTES);
+        const { assert!(MAX_SEATBELT_STDERR_LINE_BYTES < super::MAX_SEATBELT_LOG_LINE_BYTES) };
         let oversized = vec![b'x'; MAX_SEATBELT_STDERR_LINE_BYTES + 1];
         let input = [oversized, b"\nMust be admin\n".to_vec()].concat();
         let mut reader = tokio::io::BufReader::new(std::io::Cursor::new(input));

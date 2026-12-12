@@ -23,6 +23,19 @@ mod windows;
 #[cfg(windows)]
 pub use windows::*;
 
+/// Whether this host can read the unified macOS log stream used for Seatbelt
+/// violations. Keep the OS selection here so daemon call sites stay portable.
+pub(crate) const fn seatbelt_log_supported() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "../lead/netbridge.rs"]
 mod lead_netbridge;
