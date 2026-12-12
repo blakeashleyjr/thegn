@@ -51,6 +51,10 @@ pub(crate) fn glyph_cache()
     CACHE.get_or_init(|| std::sync::Mutex::new(crate::warmcache::load_glyphs()))
 }
 
+fn lock_recover<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 /// THE-999: the diff-watch print at which the active glyph row last completed a clean scan.
 static GLYPHS_SEEN: crate::diff_watch::Seen = crate::diff_watch::Seen::new();
 
@@ -68,7 +72,7 @@ pub(crate) fn invalidate_glyphs(paths: &[String]) {
     if paths.is_empty() {
         return;
     }
-    let mut cache = glyph_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = lock_recover(glyph_cache());
     for p in paths {
         cache.remove(p);
     }
@@ -93,7 +97,7 @@ pub(crate) fn patch_glyph_ahead_behind(
     behind: usize,
     read_at: Instant,
 ) -> GlyphPatch {
-    let mut cache = glyph_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = lock_recover(glyph_cache());
     let Some((row, scanned_at)) = cache.get_mut(path) else {
         return GlyphPatch::Missing;
     };
@@ -1550,9 +1554,7 @@ pub(crate) fn db_worktree_list_with_snapshot(
     // Sidebar display may use cached observations, but only scoped glyph scans
     // below are allowed to perform fresh branch reads during model hydration.
     let cached_branches: std::collections::HashMap<String, String> = {
-        let cache = glyph_cache()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let cache = lock_recover(glyph_cache());
         rows.iter()
             .filter_map(|row| {
                 cache
@@ -1756,7 +1758,7 @@ fn observe_rows_warm(
     rows: &[thegn_core::models::WorktreeRow],
 ) -> std::collections::HashMap<String, crate::worktree_snapshot::BranchObservation> {
     let cached: std::collections::HashMap<String, String> = {
-        let cache = glyph_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let cache = lock_recover(glyph_cache());
         rows.iter()
             .filter_map(|row| {
                 let branch = cache.get(&row.worktree)?.0.branch.clone()?;
@@ -2209,7 +2211,7 @@ fn collect_sidebar_status(
     // Cache lock now protects only map lookups and cloning. Suspended remote
     // paths with no row remain absent instead of being fabricated clean.
     let (to_scan, reused, prior_for_scan) = {
-        let cache = glyph_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let cache = lock_recover(glyph_cache());
         partition_glyph_paths(
             &paths,
             &cache,
@@ -2328,7 +2330,7 @@ fn collect_sidebar_status(
     // write contention — holding those writes under the lock would freeze the
     // event loop for the duration. Serialize outside the critical section too.
     let to_persist: Vec<(String, String)> = {
-        let mut cache = glyph_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = lock_recover(glyph_cache());
         let mut persist = Vec::new();
         let scan_completed_at = Instant::now();
         for (p, row, clean, _) in &scanned {
@@ -4665,7 +4667,8 @@ fn read_log_tail_lines(
         .and_then(|mut f| {
             f.seek(SeekFrom::Start(read_from))?;
             let mut buf = Vec::new();
-            f.read_to_end(&mut buf)?;
+            f.take(cur_len.saturating_sub(read_from))
+                .read_to_end(&mut buf)?;
             Ok(buf)
         })
         .unwrap_or_default();
@@ -5448,20 +5451,20 @@ mod pr_cas_tests {
     }
 }
 
-struct RepoPrBranchPolls(std::sync::Mutex<std::collections::BTreeMap<String, i64>>);
+struct RepoPrBranchPolls(std::sync::Mutex<std::collections::BTreeMap<String, Instant>>);
 
 impl RepoPrBranchPolls {
     const fn new() -> Self {
         Self(std::sync::Mutex::new(std::collections::BTreeMap::new()))
     }
 
-    fn claim(&self, repo_root: &str, now: i64, ttl_secs: u64) -> bool {
+    fn claim(&self, repo_root: &str, now: Instant, ttl_secs: u64) -> bool {
         let mut polls = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        polls.retain(|_, last| pr_branch_feed_fresh(*last, now, ttl_secs));
-        if polls
-            .get(repo_root)
-            .is_some_and(|last| pr_branch_feed_fresh(*last, now, ttl_secs))
-        {
+        let ttl = Duration::from_secs(ttl_secs);
+        polls.retain(|_, last| now.saturating_duration_since(*last) < ttl);
+        if polls.get(repo_root).is_some_and(|last| {
+            now.saturating_duration_since(*last) < ttl
+        }) {
             return false;
         }
         polls.insert(repo_root.to_owned(), now);
@@ -5473,6 +5476,18 @@ static PR_BRANCH_FEED_POLLS: RepoPrBranchPolls = RepoPrBranchPolls::new();
 
 fn pr_branch_feed_fresh(fetched_at: i64, now: i64, ttl_secs: u64) -> bool {
     cache_ttl_is_fresh(fetched_at, now, ttl_secs)
+}
+
+fn claim_pr_branch_feed_poll(
+    polls: &RepoPrBranchPolls,
+    repo_root: &str,
+    cached_at: Option<i64>,
+    wall_now: i64,
+    monotonic_now: Instant,
+    ttl_secs: u64,
+) -> bool {
+    !cached_at.is_some_and(|fetched_at| pr_branch_feed_fresh(fetched_at, wall_now, ttl_secs))
+        && polls.claim(repo_root, monotonic_now, ttl_secs)
 }
 
 /// Sibling feed: repo-wide open-PR headers join onto branch rows as badges
@@ -5516,9 +5531,14 @@ fn spawn_pr_branch_feed(
             .ok()
             .flatten()
             .map(|(_, fetched_at)| fetched_at);
-        if cached_at.is_some_and(|fetched_at| pr_branch_feed_fresh(fetched_at, now, poll_ttl_secs))
-            || !PR_BRANCH_FEED_POLLS.claim(&repo_root, now, poll_ttl_secs)
-        {
+        if !claim_pr_branch_feed_poll(
+            &PR_BRANCH_FEED_POLLS,
+            &repo_root,
+            cached_at,
+            now,
+            Instant::now(),
+            poll_ttl_secs,
+        ) {
             mentions_poll(&db, &repo_root, &loc, forge, PrSite::Ui, || {
                 load_hydration_config().notifications.github_mentions
             });
@@ -5640,29 +5660,64 @@ fn spawn_pr_branch_feed(
 
 #[cfg(test)]
 mod pr_branch_feed_poll_tests {
-    use super::RepoPrBranchPolls;
+    use super::{RepoPrBranchPolls, pr_branch_feed_fresh};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn worktrees_in_one_repo_share_the_repo_poll_ttl() {
         let polls = RepoPrBranchPolls::new();
         let repo_root = "/repo/root";
         let worktrees = ["/repo/root", "/repo/wt-a", "/repo/wt-b", "/repo/wt-c"];
+        let first_at = Instant::now();
         let first = worktrees
             .iter()
-            .filter(|_| polls.claim(repo_root, 100, 30))
+            .filter(|_| polls.claim(repo_root, first_at, 30))
             .count();
+        let within_at = first_at + Duration::from_secs(29);
         let within_ttl = worktrees
             .iter()
-            .filter(|_| polls.claim(repo_root, 129, 30))
+            .filter(|_| polls.claim(repo_root, within_at, 30))
             .count();
+        let after_at = first_at + Duration::from_secs(30);
         let after_ttl = worktrees
             .iter()
-            .filter(|_| polls.claim(repo_root, 130, 30))
+            .filter(|_| polls.claim(repo_root, after_at, 30))
             .count();
 
         assert_eq!(first, 1);
         assert_eq!(within_ttl, 0);
         assert_eq!(after_ttl, 1);
+    }
+
+    #[test]
+    fn future_persisted_stamp_does_not_bypass_recent_monotonic_claim() {
+        let polls = RepoPrBranchPolls::new();
+        let first_claim = Instant::now();
+
+        assert!(super::claim_pr_branch_feed_poll(
+            &polls,
+            "/repo/root",
+            None,
+            100,
+            first_claim,
+            30
+        ));
+        assert!(!super::claim_pr_branch_feed_poll(
+            &polls,
+            "/repo/root",
+            Some(100),
+            99,
+            first_claim + Duration::from_secs(1),
+            30
+        ));
+        assert!(super::claim_pr_branch_feed_poll(
+            &polls,
+            "/repo/root",
+            Some(100),
+            99,
+            first_claim + Duration::from_secs(30),
+            30
+        ));
     }
 }
 
