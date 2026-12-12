@@ -424,8 +424,17 @@ fn derived_profile_root(
         return None;
     }
     let profile = home.parent()?;
-    if user_home.is_some_and(|user_home| user_home == profile) {
-        return None;
+    if let Some(user_home) = user_home {
+        let same_identity = match (
+            thegn_core::util::file_identity(user_home),
+            thegn_core::util::file_identity(profile),
+        ) {
+            (Some(user_home_id), Some(profile_id)) => user_home_id == profile_id,
+            _ => false,
+        };
+        if same_identity || user_home == profile {
+            return None;
+        }
     }
     let root = profile.parent()?;
     root.parent()?;
@@ -749,10 +758,7 @@ fn parse_codex_app_server(snapshot: &serde_json::Value, now: i64) -> Option<Acco
             "weekly"
         };
         windows.push(thegn_core::usage::UsageWindow::with_len(
-            label,
-            used as f32,
-            resets_at,
-            minutes,
+            label, used as f32, resets_at, minutes,
         ));
     }
     (!windows.is_empty()).then(|| AccountUsage::ok("codex", "Codex", None, windows))
@@ -782,11 +788,7 @@ fn parse_claude_statusline(bytes: &[u8], now: i64) -> Option<AccountUsage> {
         if reset.is_some_and(|at| at <= now) {
             continue;
         }
-        windows.push(thegn_core::usage::UsageWindow::new(
-            label,
-            used as f32,
-            reset,
-        ));
+        windows.push(thegn_core::usage::UsageWindow::new(label, used as f32, reset));
     }
     (!windows.is_empty()).then(|| AccountUsage::ok("claude", "Claude", None, windows))
 }
@@ -2018,10 +2020,14 @@ mod tests {
         let marker = account::provider("claude").unwrap().auth_marker;
         std::fs::write(user_home.join(".claude").join(marker), b"{} ").unwrap();
         std::fs::write(neighbour.join(marker), b"{} ").unwrap();
-        let _env = thegn_core::testenv::IsolatedState::with_env(&[
-            ("HOME", user_home.to_str().unwrap()),
-            ("CLAUDE_CONFIG_DIR", ""),
-        ]);
+        let aliased_home = user_home.join("../me");
+        let mut env = thegn_core::testenv::state_env_all(&user_home);
+        env.push(("CLAUDE_CONFIG_DIR", aliased_home.join(".claude")));
+        let env: Vec<_> = env
+            .iter()
+            .map(|(key, value)| (*key, value.to_str().unwrap()))
+            .collect();
+        let _env = thegn_core::testenv::EnvGuard::set(&env);
         let cfg = UsageConfig {
             discover_profiles: true,
             profile_roots: Vec::new(),

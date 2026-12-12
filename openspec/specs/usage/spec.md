@@ -65,3 +65,28 @@ debug bundles.
 - **WHEN** a user accepts the overlay warning for the unsupported Claude path
 - **THEN** the confirmation explains the endpoint, polling cadence, and token use
 - **AND** the token is read and sent only after explicit confirmation
+
+### Requirement: Profile discovery stays within admitted roots
+
+The ambient credential home SHALL remain a candidate for usage gathering when
+its provider is enabled and no configured home replaces it. Its presence SHALL
+NOT implicitly authorize scanning sibling home directories. Profile discovery
+SHALL scan explicitly configured `[usage] profile_roots` and profile roots
+derived from active credential homes shaped like
+`<root>/<profile>/<provider-default-dir>`. An active credential home whose
+profile directory has the same filesystem identity as `HOME` SHALL NOT derive
+a profile root.
+
+#### Scenario: The ambient credential home is enabled
+
+- **WHEN** the provider's ambient credential home is active and
+  `[usage] profile_roots` is empty
+- **THEN** the ambient credential home remains a usage candidate
+- **AND** sibling home directories are not scanned for credentials
+
+#### Scenario: A profile home is active
+
+- **WHEN** an active credential home is under a profile root as
+  `<root>/<profile>/<provider-default-dir>`
+- **THEN** `<root>` is admitted for profile discovery
+- **AND** each explicitly configured profile root is also admitted
