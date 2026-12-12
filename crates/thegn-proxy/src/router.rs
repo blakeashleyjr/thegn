@@ -513,6 +513,7 @@ pub async fn route_streaming(
         }
     }
     state.metrics.inc_request(&route.name, "none", "all_failed");
+    audit_failure(&state, &identity, surface.protocol(), route, started);
     StreamOutcome::Failed
 }
 
@@ -1488,6 +1489,35 @@ mod tests {
         );
         assert_eq!(u.prompt_tokens, 10);
         assert_eq!(u.cache_read_tokens, 40);
+    }
+
+    #[tokio::test]
+    async fn route_streaming_failure_writes_an_all_failed_audit_row() {
+        let backend = lane("only", "", None);
+        let ident = backend.identity();
+        let route = streaming_route(backend);
+        let state = proxy_state(crate::relay::RelayConfig::default());
+        let _held = state.inflight.try_acquire(&ident, 1).unwrap();
+        let outcome = route_streaming(
+            state.clone(),
+            Identity::global(),
+            Surface::Anthropic,
+            &route,
+            "m",
+            br#"{"model":"m","stream":true}"#,
+            false,
+        )
+        .await;
+        assert!(matches!(outcome, StreamOutcome::Failed));
+        let rows = state
+            .db
+            .lock()
+            .unwrap()
+            .model_proxy_requests_since(0, 10)
+            .unwrap();
+        assert_eq!(rows.len(), 1, "one audit row per failed streaming request");
+        assert_eq!(rows[0].outcome, "all_failed");
+        assert_eq!(rows[0].protocol, "anthropic");
     }
 
     #[tokio::test]

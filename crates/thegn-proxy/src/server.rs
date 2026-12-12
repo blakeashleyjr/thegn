@@ -40,10 +40,12 @@ pub fn app(state: SharedState) -> Router {
 
 /// Extracts the virtual key from `Authorization: Bearer <key>` or `x-api-key`.
 fn virtual_key(headers: &HeaderMap) -> Option<String> {
+    // The auth scheme is case-insensitive (RFC 9110 §11.1).
     if let Some(v) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        && let Some(rest) = v.strip_prefix("Bearer ")
+        && let Some((scheme, rest)) = v.split_once(' ')
+        && scheme.eq_ignore_ascii_case("bearer")
     {
         return Some(rest.trim().to_string());
     }
@@ -295,6 +297,14 @@ async fn healthz(State(state): State<SharedState>) -> Response {
     )
 }
 
+/// Escapes a Prometheus label value (`\\`, `"` and newline).
+fn escape_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
 async fn metrics(State(state): State<SharedState>) -> impl IntoResponse {
     let mut out = state.metrics.render();
     let now = now_ms();
@@ -309,6 +319,7 @@ async fn metrics(State(state): State<SharedState>) -> impl IntoResponse {
     );
     for (ident, _reason, next_probe_ms, healthy) in state.health.status(now) {
         if !healthy {
+            let ident = escape_label(&ident);
             writeln!(
                 out,
                 "model_proxy_backend_exhausted{{backend=\"{ident}\"}} 1"
@@ -364,13 +375,19 @@ struct StatsQuery {
 async fn stats(State(state): State<SharedState>, Query(q): Query<StatsQuery>) -> Response {
     let now = now_ms();
     let since_ms = now.saturating_sub(q.since_secs.unwrap_or(86_400).max(0).saturating_mul(1000));
-    let (rows, budgets) = match state.db.lock() {
-        Ok(g) => (
-            g.model_proxy_requests_since(since_ms, 10_000)
-                .unwrap_or_default(),
-            g.model_proxy_budget_states().unwrap_or_default(),
-        ),
-        Err(_) => (Vec::new(), Vec::new()),
+    let loaded = match state.db.lock() {
+        Ok(g) => g
+            .model_proxy_requests_since(since_ms, 10_000)
+            .and_then(|rows| g.model_proxy_budget_states().map(|b| (rows, b))),
+        Err(_) => Err(anyhow::anyhow!("db lock poisoned")),
+    };
+    // A failed read must not masquerade as "no spend": report it.
+    let (rows, budgets) = match loaded {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(target: "thegn::proxy", error = %e, "/stats read failed");
+            return error_json(500, "stats unavailable", "proxy_error");
+        }
     };
     let rollup = thegn_core::proxy::stats::rollup(&rows);
     let health: Vec<Value> = state
@@ -408,6 +425,40 @@ mod tests {
 
     const SCOPE: &str = "worktree:/test/worktree";
     const WORKSPACE: &str = "workspace:/test";
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive() {
+        let mut h = HeaderMap::new();
+        h.insert(header::AUTHORIZATION, "bearer abc".parse().unwrap());
+        assert_eq!(virtual_key(&h).as_deref(), Some("abc"));
+        h.insert(header::AUTHORIZATION, "BEARER abc".parse().unwrap());
+        assert_eq!(virtual_key(&h).as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn label_escaping_covers_quote_backslash_newline() {
+        assert_eq!(escape_label("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+    }
+
+    #[tokio::test]
+    async fn stats_reports_a_poisoned_db_instead_of_empty_rollup() {
+        let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
+        let d2 = db.clone();
+        std::thread::spawn(move || {
+            let _g = d2.lock().unwrap();
+            panic!("poison");
+        })
+        .join()
+        .unwrap_err();
+        let config = crate::config::build(&ModelProxyConfig {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let state = crate::state::AppState::new(config, db, crate::shared::now_ms());
+        let r = stats(State(state), Query(StatsQuery { since_secs: None })).await;
+        assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
 
     #[derive(Clone, Copy, Debug)]
     enum RefusalSetup {
