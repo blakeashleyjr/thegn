@@ -1567,7 +1567,7 @@ mod tests {
         assert_eq!(
             rendered,
             format!(
-                "claude -p 'do it' --permission-mode acceptEdits --setting-sources user{suffix}"
+                "claude -p 'do it' --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user{suffix}"
             )
         );
         let empty = EffectiveAgent {

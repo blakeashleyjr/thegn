@@ -345,7 +345,7 @@ fn find_reset_marker(text: &str) -> Option<String> {
     let marker = text.get(start..)?.lines().next()?.trim();
     (!marker.is_empty()).then(|| {
         marker
-            .trim_end_matches(|character: char| matches!(character, '.' | ',' | ';'))
+            .trim_end_matches(['.', ',', ';'])
             .to_string()
     })
 }

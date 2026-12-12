@@ -1240,11 +1240,11 @@ mod tests {
         assert!(err.to_string().contains("stage"), "{err}");
     }
 
-    /// `pi` is a launchable bare harness id: headless is `pi -p <prompt>`.
+    /// `pi` is a launchable bare harness id: headless uses JSON mode and `-p`.
     #[test]
     fn a_bare_pi_launch_is_headless_via_dash_p() {
         let cmd = command_for(&cfg(), "pi", "reply OK", true, None, false, None).expect("resolves");
-        assert!(cmd.starts_with("pi -p "), "got {cmd}");
+        assert!(cmd.starts_with("pi --mode json -p "), "got {cmd}");
         assert!(cmd.contains("reply OK"));
     }
 
