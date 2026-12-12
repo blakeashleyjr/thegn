@@ -109,8 +109,11 @@ fn plan_and_launch(
         },
         Placement::External => {
             if spawn_external(&launch) {
-                let fallback = fallback.map_or_else(String::new, |note| format!("; {note}"));
-                Outcome::Status(format!("Opened {label} in {}{fallback}", launch.provider))
+                Outcome::Status(opened_status(
+                    &label,
+                    &launch.provider,
+                    fallback.as_deref(),
+                ))
             } else {
                 Outcome::Status(format!(
                     "{source}: failed to launch {} for {label}",
@@ -119,6 +122,11 @@ fn plan_and_launch(
             }
         }
     }
+}
+
+fn opened_status(label: &str, provider: &str, fallback: Option<&str>) -> String {
+    let fallback = fallback.map_or_else(String::new, |note| format!("; {note}"));
+    format!("Opened {label} in {provider}{fallback}")
 }
 
 fn plan_with_fallback(
@@ -368,8 +376,7 @@ pub(crate) fn apply(
             if opened {
                 focus.zone = crate::focus::Zone::Center;
                 crate::run::refresh_tab_model(model, session, sb);
-                let fallback = fallback.map_or_else(String::new, |note| format!("; {note}"));
-                model.status = format!("Opened {label} in {}{fallback}", launch.provider);
+                model.status = opened_status(&label, &launch.provider, fallback.as_deref());
             } else {
                 model.status = format!("{source}: failed to open terminal editor pane");
             }
@@ -512,6 +519,10 @@ mod tests {
         };
         assert_eq!(launch.placement, Placement::Pane);
         assert_eq!(label, "src/lib.rs");
+        assert_eq!(
+            opened_status(&label, &launch.provider, None),
+            format!("Opened src/lib.rs in {}", launch.provider)
+        );
         // The old argv-derived label named the shell command line instead.
         assert_ne!(launch.argv.last().map(String::as_str), Some("src/lib.rs"));
 
