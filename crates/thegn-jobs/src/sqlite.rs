@@ -146,6 +146,15 @@ impl Queue {
                 return Err(QueueError::Conflict);
             }
         } else {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM job_run WHERE run_id=?1)",
+                [run],
+                |r| r.get(0),
+            )?;
+            if exists {
+                // Same run id under a different submit key is a conflict, not a SQL fault.
+                return Err(QueueError::Conflict);
+            }
             tx.execute("INSERT INTO job_run(run_id,submit_key,request_digest,state,deadline_ms) VALUES(?1,?2,?3,'queued',?4)", params![run,key,digest,sql_int(deadline_ms)?])?;
         }
         tx.commit()?;
@@ -163,10 +172,12 @@ impl Queue {
         if [run, pool, worker].iter().any(|s| s.is_empty()) || ttl_ms == 0 {
             return Err(QueueError::Invalid);
         }
-        let now = (self.clock)();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Read the clock only once the write lock is held; waiting for the lock
+        // must not leave a stale timestamp in the expiry decision.
+        let now = (self.clock)();
         let row: Option<(i64, i64, String, i64)> = tx
             .query_row(
                 "SELECT epoch,deadline_ms,state,available_ms FROM job_run WHERE run_id=?1",
@@ -316,11 +327,13 @@ impl Queue {
         {
             return Err(QueueError::Invalid);
         }
-        let now = sql_int((self.clock)())?;
         let epoch = sql_int(attempt.epoch)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Read the clock after the write lock is acquired so a lease that
+        // expired while we waited cannot still be treated as live.
+        let now = sql_int((self.clock)())?;
         let accepted: Option<(String,String)> = tx.query_row("SELECT fingerprint,receipt FROM job_attempt WHERE run_id=?1 AND epoch=?2 AND worker_id=?3 AND pool_id=?4 AND state='committed'", params![attempt.run_id,epoch,attempt.worker_id,attempt.pool_id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
         if let Some((old_fp, old_receipt)) = accepted {
             if old_fp != fingerprint || old_receipt != receipt {
