@@ -170,8 +170,13 @@ is the source of truth for which agents are wired by default.
 `thegn mcp wire` SHALL write an installed `thegn` executable found on
 `PATH`, or the bare command `thegn` for launch-time `PATH` resolution. It MUST
 NEVER persist an executable path inside a build tree such as `target/`.
-`thegn doctor` SHALL report configured MCP commands that are missing, point
-inside a build tree, or name a `thegn` binary older than the running version.
+`thegn doctor` SHALL report MCP commands declared in thegn config and in each
+pipeline stage's effective Codex settings that are missing, point inside a
+build tree (including through a symlink), or name a `thegn` binary older than
+the running version. It SHALL resolve bare commands against executable entries
+in the launch `PATH` and SHALL NOT execute an arbitrary configured MCP command
+to inspect it. A bounded version probe MAY run only for a `thegn` executable in
+the same verified install prefix as the running thegn.
 
 #### Scenario: A development invocation wires the installed binary
 
@@ -187,9 +192,10 @@ inside a build tree, or name a `thegn` binary older than the running version.
 - **THEN** its settings contain the bare command `thegn` for launch-time
   resolution, never a build-tree path
 
-#### Scenario: Doctor identifies stale MCP executables
+#### Scenario: Doctor identifies stale MCP executables in pipeline Codex settings
 
-- **WHEN** `thegn doctor` inspects configured MCP commands
+- **WHEN** `thegn doctor` inspects configured MCP commands or a pipeline stage's
+  effective Codex settings, including a relocated `CODEX_HOME`
 - **THEN** it reports missing commands, build-tree paths, and older `thegn`
   versions with a diagnostic for each affected entry
 

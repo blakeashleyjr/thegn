@@ -47,8 +47,12 @@ again. An entry with the same name that you wrote yourself is never changed or
 removed, and a settings file thegn cannot parse is left alone. Wire one agent
 with `--agent <kind>`. Wiring uses an installed `thegn` found on `PATH`, or the
 bare command `thegn` for launch-time lookup; it never stores a worktree
-`target/` path. `thegn doctor` reports missing MCP commands, build-tree paths,
-and older thegn binaries.
+`target/` path. `thegn doctor` reports missing MCP commands and build-tree
+paths from thegn config and each pipeline stage's effective Codex settings
+(including a relocated `CODEX_HOME`). It checks executable candidates in the
+launch `PATH`, follows symlinks when checking build paths, and uses a bounded
+version probe only for a thegn binary in the running installation's verified
+prefix to flag older binaries.
 
 The same command also writes lifecycle hooks, so the [[sidebar]] and attention
 queue hear from the agent itself instead of guessing: Claude gets a `Stop` and

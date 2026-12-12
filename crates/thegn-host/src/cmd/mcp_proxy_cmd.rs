@@ -30,12 +30,24 @@ fn proxy_command() -> String {
 fn installed_thegn_command(paths: impl IntoIterator<Item = PathBuf>) -> String {
     paths
         .into_iter()
+        .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join("thegn"))
-        .filter(|path| path.is_file())
-        .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
-        .find(|path| !is_build_tree_path(path))
+        .find(|path| {
+            is_executable(path)
+                && std::fs::canonicalize(path).is_ok_and(|resolved| {
+                    is_executable(&resolved)
+                        && !is_build_tree_path(path)
+                        && !is_build_tree_path(&resolved)
+                })
+        })
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|| "thegn".to_string())
+}
+
+fn is_executable(path: &Path) -> bool {
+    path.metadata().is_ok_and(|metadata| {
+        metadata.is_file() && crate::platform::gate_path::executable_bit(&metadata) != Some(false)
+    })
 }
 
 fn is_build_tree_path(path: &Path) -> bool {
@@ -714,18 +726,72 @@ mod wire_tests {
         std::fs::create_dir_all(&installed).unwrap();
         std::fs::write(build.join("thegn"), "build").unwrap();
         std::fs::write(installed.join("thegn"), "installed").unwrap();
+        crate::platform::make_shim_executable(&installed.join("thegn")).unwrap();
         assert_eq!(
             installed_thegn_command([build.clone(), installed.clone()]),
-            std::fs::canonicalize(installed.join("thegn"))
-                .unwrap()
-                .to_string_lossy()
-                .into_owned()
+            installed.join("thegn").to_string_lossy().into_owned()
         );
         assert_eq!(
             installed_thegn_command([build]),
             "thegn",
             "fallback is resolved by the agent's PATH at launch"
         );
+    }
+
+    #[test]
+    fn wire_command_skips_non_executable_shadows_and_relative_path_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shadow = tmp.path().join("shadow");
+        let installed = tmp.path().join("installed");
+        std::fs::create_dir_all(&shadow).unwrap();
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(shadow.join("thegn"), "not executable").unwrap();
+        std::fs::write(installed.join("thegn"), "installed").unwrap();
+        crate::platform::make_shim_executable(&installed.join("thegn")).unwrap();
+
+        assert_eq!(
+            installed_thegn_command([shadow, installed.clone()]),
+            installed.join("thegn").to_string_lossy()
+        );
+        assert_eq!(installed_thegn_command([PathBuf::from(".")]), "thegn");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wire_command_rejects_build_symlinks_and_keeps_stable_installed_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let build = tmp.path().join("repo/target/debug/thegn");
+        let shadow = tmp.path().join("shadow");
+        let build_shadow = tmp.path().join("build-shadow");
+        let profile = tmp.path().join("profile/bin");
+        let store = tmp.path().join("nix/store/thegn");
+        std::fs::create_dir_all(build.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&shadow).unwrap();
+        std::fs::create_dir_all(&build_shadow).unwrap();
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::fs::write(&build, "build").unwrap();
+        std::fs::write(shadow.join("thegn"), "non-executable shadow").unwrap();
+        std::fs::write(&store, "installed").unwrap();
+        crate::platform::make_shim_executable(&build).unwrap();
+        crate::platform::make_shim_executable(&store).unwrap();
+        std::os::unix::fs::symlink(&build, build_shadow.join("thegn")).unwrap();
+        std::os::unix::fs::symlink(&store, profile.join("thegn")).unwrap();
+
+        let command = installed_thegn_command([shadow, build_shadow.clone(), profile.clone()]);
+        assert_eq!(
+            command,
+            profile.join("thegn").to_string_lossy().into_owned()
+        );
+        let settings = tmp.path().join("config.toml");
+        wire_file(adapter("codex").unwrap(), &settings, &command, false).unwrap();
+        let document: toml::Value =
+            toml::from_str(&std::fs::read_to_string(settings).unwrap()).unwrap();
+        assert_eq!(
+            document["mcp_servers"]["thegn"]["command"].as_str(),
+            Some(command.as_str())
+        );
+        assert_eq!(installed_thegn_command([build_shadow]), "thegn");
     }
 
     #[test]
