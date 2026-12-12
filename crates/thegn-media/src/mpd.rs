@@ -500,8 +500,10 @@ fn quote_into(out: &mut String, s: &str) -> Result<(), MediaError> {
             "mpd argument contains a forbidden control character".into(),
         ));
     }
-    if s.bytes()
-        .any(|b| b.is_ascii_whitespace() || b == b'"' || b == b'\\')
+    // An empty argument must still be present on the wire, as `""`.
+    if s.is_empty()
+        || s.bytes()
+            .any(|b| b.is_ascii_whitespace() || b == b'"' || b == b'\\')
     {
         out.push('"');
         for ch in s.chars() {
@@ -745,6 +747,10 @@ fn parse_volume(status: &[Pair]) -> Result<Option<u8>, MediaError> {
 
 /// Compute a relative volume target from an observed base. Pure.
 fn relative_volume(cur: u8, delta: f64) -> u8 {
+    // A NaN delta would clamp to NaN and saturate to 0 (mute); keep the volume.
+    if delta.is_nan() {
+        return cur;
+    }
     (f64::from(cur) + delta * 100.0).clamp(0.0, 100.0).round() as u8
 }
 
@@ -1052,6 +1058,20 @@ mod tests {
         let mut out = String::new();
         quote_into(&mut out, "two words").unwrap();
         assert_eq!(out, "\"two words\"");
+    }
+
+    #[test]
+    fn quote_into_emits_empty_argument_as_empty_quotes() {
+        let mut out = String::from("password ");
+        quote_into(&mut out, "").unwrap();
+        assert_eq!(out, "password \"\"");
+    }
+
+    #[test]
+    fn relative_volume_nan_delta_keeps_current_volume() {
+        assert_eq!(relative_volume(40, f64::NAN), 40);
+        assert_eq!(relative_volume(40, 0.1), 50);
+        assert_eq!(relative_volume(40, f64::NEG_INFINITY), 0);
     }
 
     #[test]
