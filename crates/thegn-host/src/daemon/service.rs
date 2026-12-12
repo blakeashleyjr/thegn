@@ -5762,8 +5762,8 @@ mod tests {
 
     #[tokio::test]
     async fn tombstone_search_and_lookup_stay_inside_the_active_profile() {
-        let (profile_a, _) = service(0);
-        let (profile_b, _) = service(0);
+        let (mut profile_a, _) = service(0);
+        let (mut profile_b, _) = service(0);
         profile_a.daemon_id = "daemon-a".into();
         profile_b.daemon_id = "daemon-b".into();
         let now = now_ms();
