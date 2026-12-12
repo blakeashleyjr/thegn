@@ -462,7 +462,9 @@ fn is_gitlab_host(hostname: &str) -> bool {
 /// `github.com.evil.test` carries `github.com` as its leading labels and belongs
 /// to `evil.test`. An unrelated name is fine; a name wearing github.com's is not.
 fn impersonates_github(hostname: &str) -> bool {
-    hostname.starts_with("github.com.")
+    // `github.com` as any non-final label run (`www.github.com.evil.test`)
+    // wears the name just as much as the leading form does.
+    hostname.starts_with("github.com.") || hostname.contains(".github.com.")
 }
 
 fn parse_github_remote(raw: &str) -> Option<GithubRemote> {
@@ -484,6 +486,12 @@ fn parse_github_remote(raw: &str) -> Option<GithubRemote> {
 
 fn github_targeted_argv(remote: &GithubRemote, args: &[&str]) -> Vec<String> {
     let mut targeted: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+    // `gh api` has no `--repo` flag (gh rejects it as unknown); its explicit
+    // authority is `--hostname`, so pin the host there instead.
+    if args.first() == Some(&"api") {
+        targeted.splice(1..1, ["--hostname".to_string(), remote.host.clone()]);
+        return targeted;
+    }
     let delimiter = targeted.iter().position(|arg| arg == "--");
     let at = delimiter.unwrap_or(targeted.len());
     let target = format!("{}/{}", remote.host, remote.repository);
@@ -627,6 +635,10 @@ const CI_TOKEN_ENV_VARS: &[&str] = &[
     "GH_ENTERPRISE_TOKEN",
     "GITHUB_ENTERPRISE_TOKEN",
 ];
+
+/// Every environment variable `glab` takes an API token from (its `token`
+/// setting's env equivalents, checked in this order).
+const GLAB_TOKEN_ENV_VARS: &[&str] = &["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN"];
 
 /// Shorter values are not replaced verbatim: a short string would mangle
 /// ordinary diagnostic text, and a real provider token is never that short.
@@ -2037,8 +2049,11 @@ impl GitlabCi {
             loc.cli_command("glab", args)
         };
         // CLI-managed auth means glab's own login. An inherited token must not
-        // silently select an unrelated account.
-        cmd.env_remove("GITLAB_TOKEN");
+        // silently select an unrelated account. glab reads a token from any
+        // of these, in this order, so clearing only the first is not enough.
+        for name in GLAB_TOKEN_ENV_VARS {
+            cmd.env_remove(name);
+        }
         if let GitlabCredential::Configured { token, explicit } = &self.credential
             && (!loc.is_remote() || *explicit)
         {
@@ -2754,7 +2769,8 @@ mod tests {
         std::fs::write(
             &gh,
             format!(
-                "#!/bin/sh\ncase \" $* \" in *\" api user \"*) cat '{}' ;; *) printf '[]\\n' ;; esac\n",
+                // Like real gh, `api` rejects `--repo` as an unknown flag.
+                "#!/bin/sh\ncase \" $* \" in *\" api \"*\" --repo \"*) echo 'unknown flag: --repo' >&2; exit 1 ;; *\" api \"*\" user \"*) cat '{}' ;; *) printf '[]\\n' ;; esac\n",
                 account_file.display()
             ),
         )
@@ -4304,6 +4320,24 @@ esac
         );
     }
 
+    /// Regression: `gh api` rejects `--repo` ("unknown flag"), so the account
+    /// probe always failed and every GitHub cache context resolved to None.
+    #[test]
+    fn github_api_argv_targets_hostname_not_repo() {
+        let remote = parse_github_remote("ssh://git@ghe.example.test:2222/owner/repo.git").unwrap();
+        assert_eq!(
+            github_targeted_argv(&remote, &["api", "user", "--jq", ".id"]),
+            [
+                "api",
+                "--hostname",
+                "ghe.example.test",
+                "user",
+                "--jq",
+                ".id"
+            ]
+        );
+    }
+
     #[test]
     fn github_origin_parsing_and_target_argv_preserve_authority() {
         for (raw, host) in [
@@ -4340,6 +4374,21 @@ esac
         ] {
             assert!(parse_github_remote(raw).is_none(), "{raw:?}");
         }
+    }
+
+    /// Regression: only a leading `github.com.` was refused, so a lookalike
+    /// with a subdomain in front still became an authenticated `--repo` target.
+    #[test]
+    fn github_remote_refuses_inner_github_label_lookalikes() {
+        for raw in [
+            "https://www.github.com.evil.test/owner/repo",
+            "git@api.github.com.evil.test:owner/repo.git",
+        ] {
+            assert!(parse_github_remote(raw).is_none(), "{raw:?}");
+        }
+        // Enterprise hosts and real GitHub subdomains are still accepted.
+        assert!(parse_github_remote("https://ghe.example.test/owner/repo").is_some());
+        assert!(parse_github_remote("https://www.github.com/owner/repo").is_some());
     }
 
     #[test]
@@ -5313,6 +5362,35 @@ esac
                 .command(&provider_loc, &remote, &["api", "projects/g%2Fr/pipelines"])
                 .is_ok()
         );
+    }
+
+    /// Regression: only `GITLAB_TOKEN` was cleared, so an inherited
+    /// `GITLAB_ACCESS_TOKEN` or `OAUTH_TOKEN` still overrode glab's own login
+    /// in CLI-managed mode.
+    #[test]
+    fn cli_managed_gitlab_clears_every_glab_token_variable() {
+        let client = GitlabCi {
+            credential: GitlabCredential::CliManaged,
+            host: None,
+            ..GitlabCi::default()
+        };
+        let loc = GitLoc::Local(std::env::temp_dir());
+        let remote = GitlabRemote {
+            host: "gitlab.example.test".into(),
+            project: "g/r".into(),
+        };
+        let command = client
+            .command(&loc, &remote, &["api", "projects/g%2Fr/pipelines"])
+            .unwrap();
+        for name in ["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN"] {
+            let entry = command
+                .get_envs()
+                .find(|(key, _)| *key == std::ffi::OsStr::new(name));
+            assert!(
+                matches!(entry, Some((_, None))),
+                "{name} must be removed from the glab environment"
+            );
+        }
     }
 
     #[test]
