@@ -153,7 +153,7 @@ fn worktree_mq_entries(
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum NewWorktreeTarget {
     /// The cursor row's repo resolved — open the wizard there.
-    Root(String),
+    Root(std::path::PathBuf),
     /// The cursor row names a workspace/worktree/folder but its repo is
     /// unresolvable (a live fallback whose registry heal also failed).
     /// Refuse — NEVER silently build in another workspace's repo.
@@ -205,8 +205,19 @@ impl SidebarState {
             crate::sidebar::RowKind::Worktree | crate::sidebar::RowKind::PipelineWorktree => {
                 Self::workspace_repo_path(model, &row.workspace_slug).or_else(|| {
                     row.worktree_path.as_deref().and_then(|p| {
-                        resolve_repo_root(model, p, thegn_core::repo::main_worktree)
-                            .map(|p| p.to_string_lossy().into_owned())
+                        match model_repo_root_for_row(
+                            model,
+                            p,
+                            &row.workspace_slug,
+                            row.branch.as_deref(),
+                        ) {
+                            ModelRepoRoot::Git(root) => Some(root.to_string_lossy().into_owned()),
+                            ModelRepoRoot::NotGit => None,
+                            ModelRepoRoot::Unknown => thegn_core::repo::main_worktree(
+                                std::path::Path::new(p),
+                            )
+                            .map(|p| p.to_string_lossy().into_owned()),
+                        }
                     })
                 })
             }
@@ -283,7 +294,15 @@ impl SidebarState {
             return NewWorktreeTarget::ActiveFallback;
         }
         match self.cursor_repo_root(model) {
-            Some(root) => NewWorktreeTarget::Root(root),
+            Some(root)
+                if model
+                    .sidebar_workspaces
+                    .iter()
+                    .any(|(_, _, kind, workspace_path)| workspace_path == &root && kind == "dir") =>
+            {
+                NewWorktreeTarget::Refuse(NEW_WORKTREE_REFUSAL)
+            }
+            Some(root) => NewWorktreeTarget::Root(std::path::PathBuf::from(root)),
             None => NewWorktreeTarget::Refuse(NEW_WORKTREE_REFUSAL),
         }
     }
@@ -745,7 +764,8 @@ impl SidebarState {
                 }
                 KeyCode::Enter => {
                     let id = menu.entries.get(menu.cursor).map(|e| e.id.clone());
-                    let target = menu.clone();
+                    let target_pin_key = menu.target_pin_key.clone();
+                    let target_slug = menu.target_slug.clone();
                     self.menu = None;
                     if let Some(id) = id.filter(|id| !id.is_empty()) {
                         // The action runs against the row the menu was OPENED
@@ -757,7 +777,9 @@ impl SidebarState {
                             .sidebar_rows
                             .iter()
                             .filter(|r| r.visible)
-                            .position(|r| target.targets(r))
+                            .position(|r| {
+                                r.pin_key == target_pin_key && r.workspace_slug == target_slug
+                            })
                         else {
                             model.status = "That row is gone — menu closed".into();
                             self.sync(model);
@@ -1070,7 +1092,12 @@ impl SidebarState {
         // own path.
         let repo_root = Self::workspace_repo_path(model, &row.workspace_slug)
             .or_else(|| {
-                match model_repo_root(model, &path) {
+                match model_repo_root_for_row(
+                    model,
+                    &path,
+                    &row.workspace_slug,
+                    row.branch.as_deref(),
+                ) {
                     ModelRepoRoot::Git(root) => Some(root),
                     // A plain-directory workspace has no main checkout to
                     // resolve; the row's own path stands (as before).
@@ -1701,6 +1728,41 @@ pub(crate) fn model_repo_root(model: &FrameModel, path: &str) -> ModelRepoRoot {
     ModelRepoRoot::Unknown
 }
 
+/// Resolve a selected row's registered worktree only when the registry's
+/// workspace and tab identity agree with the row. A stale entry at the same
+/// filesystem path must not redirect an action into another project.
+fn model_repo_root_for_row(
+    model: &FrameModel,
+    path: &str,
+    workspace_slug: &str,
+    branch: Option<&str>,
+) -> ModelRepoRoot {
+    let Some(worktree) = model
+        .sidebar_db_worktrees
+        .iter()
+        .find(|worktree| worktree.path == path && !worktree.repo_path.is_empty())
+    else {
+        return model_repo_root(model, path);
+    };
+    if worktree.slug != workspace_slug
+        || branch.is_some_and(|branch| worktree.tab_name != format!("{workspace_slug}/{branch}"))
+    {
+        return ModelRepoRoot::NotGit;
+    }
+    model
+        .sidebar_workspaces
+        .iter()
+        .find(|(_, _, _, workspace_path)| workspace_path == &worktree.repo_path)
+        .map(|(_, _, kind, workspace_path)| {
+            if kind == "dir" {
+                ModelRepoRoot::NotGit
+            } else {
+                ModelRepoRoot::Git(std::path::PathBuf::from(workspace_path))
+            }
+        })
+        .unwrap_or_else(|| ModelRepoRoot::Git(std::path::PathBuf::from(&worktree.repo_path)))
+}
+
 /// Resolve from hydrated state, falling back to git only for unknown paths.
 pub(crate) fn resolve_repo_root(
     model: &FrameModel,
@@ -1796,6 +1858,50 @@ mod tests {
     }
 
     #[test]
+    fn selected_live_fallback_row_rejects_registry_path_owned_by_another_project() {
+        use crate::sidebar::{DbWorktree, RowKind, SidebarRow};
+        let row = SidebarRow {
+            worktree_path: Some("/work/topic".into()),
+            branch: Some("topic".into()),
+            ..SidebarRow::base(RowKind::Worktree, 1, "topic", "alpha")
+        };
+        let model = FrameModel {
+            sidebar_workspaces: vec![(
+                "alpha".into(),
+                "alpha".into(),
+                "git".into(),
+                String::new(),
+            )],
+            sidebar_db_worktrees: vec![DbWorktree {
+                slug: "beta".into(),
+                branch: "topic".into(),
+                repo_path: "/repos/beta".into(),
+                tab_name: "beta/topic".into(),
+                path: "/work/topic".into(),
+                folder_id: None,
+                sandbox_backend: None,
+                env_name: None,
+                env_degraded: false,
+                sandbox_profile: None,
+                external: false,
+                folder_gone: false,
+            }],
+            sidebar_rows: vec![row],
+            ..FrameModel::default()
+        };
+        let sb = SidebarState::default();
+
+        assert!(matches!(
+            sb.new_worktree_target(&model, true),
+            NewWorktreeTarget::Refuse(_)
+        ));
+        assert!(matches!(
+            sb.fork_outcome(&model),
+            Some(SidebarOutcome::Fork { ref repo_root, .. }) if repo_root == "/work/topic"
+        ));
+    }
+
+    #[test]
     fn resolve_repo_root_falls_back_to_git_only_for_unknown_paths() {
         let model = FrameModel::default();
         let git_calls = std::cell::Cell::new(0);
@@ -1876,6 +1982,11 @@ mod tests {
             Some("/hydrated/root".to_string()),
             "repo root must come from the hydrated workspace, not a git subprocess \
              on the loop (old code would return the git-resolved main worktree)",
+        );
+        assert_eq!(
+            sb.new_worktree_target(&model, true),
+            NewWorktreeTarget::Root(std::path::PathBuf::from("/hydrated/root")),
+            "dispatch receives the resolved registry root and need not probe it again",
         );
         let _ = std::fs::remove_dir_all(&repo); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
@@ -2116,7 +2227,7 @@ mod tests {
         let sb = SidebarState::default();
         match sb.new_worktree_target(&model, true) {
             crate::handlers::sidebar_keys::NewWorktreeTarget::Root(p) => {
-                assert_eq!(p, "/repo");
+                assert_eq!(p, std::path::PathBuf::from("/repo"));
             }
             other => panic!("expected Root for focused resolvable workspace, got {other:?}"),
         }
@@ -2218,7 +2329,7 @@ mod tests {
             assert!(!sb.cursor_in_terminals(&model), "row {cursor}");
             assert_eq!(
                 sb.new_worktree_target(&model, true),
-                NewWorktreeTarget::Root("/src/terminals".into()),
+                NewWorktreeTarget::Root(std::path::PathBuf::from("/src/terminals")),
                 "row {cursor}"
             );
             assert!(

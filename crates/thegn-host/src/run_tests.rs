@@ -2,6 +2,34 @@ use super::*;
 use crate::hydrate::load_or_seed_session;
 
 #[test]
+fn focused_project_removal_refusal_cannot_schedule_active_project_removal() {
+    use crate::sidebar::{RowKind, SidebarRow};
+    let mut model = FrameModel::default();
+    model.sidebar_workspaces = vec![(
+        "terminals".into(),
+        "terminals".into(),
+        "repo".into(),
+        "/projects/terminals".into(),
+    )];
+    model.sidebar_rows = vec![
+        SidebarRow::base(RowKind::Workspace, 0, "terminals", "terminals"),
+        SidebarRow::base(RowKind::SectionHeading, 0, "TERMINALS", "terminals"),
+        SidebarRow::base(RowKind::EmptyHint, 1, "No terminals", "terminals"),
+    ];
+    for cursor in [1, 2] {
+        let sb = crate::handlers::sidebar_persist::SidebarState {
+            focused: true,
+            cursor,
+            ..Default::default()
+        };
+        assert!(matches!(
+            focused_sidebar_project_removal(&sb, &model),
+            Some(Err(()))
+        ));
+    }
+}
+
+#[test]
 fn host_minimum_frame_survives_damage_and_normal_frame_returns_after_resize() {
     let mut undersized = Surface::new(12, 6);
     assert!(render_minimum_size_frame(&mut undersized, 12, 6));

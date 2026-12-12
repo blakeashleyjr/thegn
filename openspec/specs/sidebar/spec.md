@@ -723,6 +723,13 @@ MUST say that it skips the pull-back.
 - **THEN** the workspace is forgotten but every worktree directory stays on
   disk
 
+#### Scenario: Palette project removal follows the focused sidebar selection
+
+- **WHEN** the sidebar is focused and the cursor is on a terminal banner or
+  empty hint
+- **THEN** removing a project is consumed with a status message and does not
+  target the active project
+
 ### Requirement: The context menu is the canonical action catalog
 
 Every sidebar action SHALL be reachable from the row context menu (`m` or
