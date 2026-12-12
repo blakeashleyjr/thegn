@@ -167,10 +167,20 @@ fn writable(mounts: &[Mount], path: &Path) -> bool {
         return false;
     }
 
+    // Only an absolute destination can cover an absolute path. `Path::starts_with`
+    // treats an empty destination as a prefix of every path, so without this an
+    // empty (or relative) dest would make anything not covered by a more
+    // specific mount read as writable.
+    if !path.is_absolute() {
+        return false;
+    }
     mounts
         .iter()
         .enumerate()
-        .filter(|(_, mount)| path.starts_with(Path::new(&mount.dest)))
+        .filter(|(_, mount)| {
+            let dest = Path::new(&mount.dest);
+            dest.is_absolute() && path.starts_with(dest)
+        })
         .max_by_key(|(index, mount)| (Path::new(&mount.dest).components().count(), *index))
         .is_some_and(|(_, mount)| !mount.ro)
 }
@@ -317,6 +327,26 @@ mod tests {
 
         let mixed_mounts = [m("/work/tree", false), m("/outside/../secret", false)];
         assert!(!writable(&mixed_mounts, Path::new("/work/tree")));
+    }
+
+    #[test]
+    fn writable_ignores_empty_and_relative_mount_destinations() {
+        // An empty dest is a `Path::starts_with` prefix of every path; it must
+        // not make an unmounted worktree read as writable.
+        let empty_dest = [m("", false)];
+        assert!(!writable(&empty_dest, Path::new("/work/tree")));
+        assert_eq!(
+            classify_worker(&facts(&empty_dest, Path::new("/work/tree"))),
+            WorkerReadiness::CannotWriteWorktree
+        );
+        // A relative dest cannot cover anything, even a matching relative path.
+        let relative = [m("work/tree", false)];
+        assert!(!writable(&relative, Path::new("work/tree")));
+        assert!(!writable(&relative, Path::new("/work/tree")));
+
+        // An absolute rw mount alongside still works.
+        let mixed = [m("", true), m("/work/tree", false)];
+        assert!(writable(&mixed, Path::new("/work/tree/src")));
     }
 
     #[test]
