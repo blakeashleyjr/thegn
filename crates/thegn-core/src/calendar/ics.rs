@@ -1101,19 +1101,23 @@ pub fn parse_trigger_minutes(v: &str) -> Option<u32> {
         Some((d, t)) => (d, t),
         None => (body, ""),
     };
+    // Feed-controlled numbers: every step is checked, and a lead time that
+    // does not fit is dropped rather than wrapped (or read as zero, which
+    // would fire the reminder at the start time).
     let mut mins: u32 = 0;
     let mut num = String::new();
     for c in date_part.chars() {
         if c.is_ascii_digit() {
             num.push(c);
         } else {
-            let n: u32 = num.parse().unwrap_or(0);
+            let n: u32 = if num.is_empty() { 0 } else { num.parse().ok()? };
             num.clear();
-            match c {
-                'W' => mins += n * 7 * 24 * 60,
-                'D' => mins += n * 24 * 60,
-                _ => {}
-            }
+            let scale = match c {
+                'W' => 7 * 24 * 60,
+                'D' => 24 * 60,
+                _ => 0,
+            };
+            mins = mins.checked_add(n.checked_mul(scale)?)?;
         }
     }
     num.clear();
@@ -1121,15 +1125,15 @@ pub fn parse_trigger_minutes(v: &str) -> Option<u32> {
         if c.is_ascii_digit() {
             num.push(c);
         } else {
-            let n: u32 = num.parse().unwrap_or(0);
+            let n: u32 = if num.is_empty() { 0 } else { num.parse().ok()? };
             num.clear();
-            match c {
-                'H' => mins += n * 60,
-                'M' => mins += n,
-                // Sub-minute reminder lead times round to "now".
-                'S' => {}
-                _ => {}
-            }
+            // Sub-minute reminder lead times round to "now".
+            let scale = match c {
+                'H' => 60,
+                'M' => 1,
+                _ => 0,
+            };
+            mins = mins.checked_add(n.checked_mul(scale)?)?;
         }
     }
     Some(mins)
@@ -1386,12 +1390,13 @@ impl Builder {
             }
             "ORGANIZER" => {
                 meter.charge_event(text, 0)?;
-                self.organizer = line
-                    .value
-                    .trim()
-                    .strip_prefix("mailto:")
-                    .unwrap_or(&line.value)
-                    .to_string()
+                // URI schemes are case-insensitive: Exchange emits `MAILTO:`.
+                let value = line.value.trim();
+                self.organizer = match value.get(..7) {
+                    Some(scheme) if scheme.eq_ignore_ascii_case("mailto:") => &value[7..],
+                    _ => value,
+                }
+                .to_string()
             }
             "STATUS" => {
                 self.status = match line.value.trim().to_ascii_uppercase().as_str() {

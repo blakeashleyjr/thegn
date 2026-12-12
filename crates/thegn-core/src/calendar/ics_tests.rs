@@ -242,6 +242,42 @@ fn trigger_durations_convert_to_minutes_before() {
 }
 
 #[test]
+fn organizer_mailto_scheme_is_stripped_case_insensitively() {
+    // URI schemes are case-insensitive (RFC 3986 §3.1); Exchange and Outlook
+    // emit `MAILTO:`, which used to leak into the displayed organizer.
+    for value in [
+        "mailto:jane@example.com",
+        "MAILTO:jane@example.com",
+        "MailTo:jane@example.com",
+        " mailto:jane@example.com ",
+    ] {
+        let doc = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:o\r\nDTSTART:20260821T090000Z\r\nORGANIZER;CN=Jane:{value}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let events = parse_ics(&doc, "UTC");
+        assert_eq!(events.len(), 1, "{value:?}");
+        assert_eq!(events[0].organizer, "jane@example.com", "{value:?}");
+    }
+}
+
+#[test]
+fn oversized_trigger_durations_are_dropped_not_wrapped_or_zeroed() {
+    // 500000 weeks overflows u32 minutes: this used to panic in debug builds
+    // and wrap to an arbitrary lead time in release.
+    assert_eq!(parse_trigger_minutes("-P500000W"), None);
+    assert_eq!(parse_trigger_minutes("-P4000000D"), None);
+    assert_eq!(parse_trigger_minutes("-P400000W2000000D"), None);
+    // A component too large for u32 used to parse as 0, i.e. "remind at start".
+    assert_eq!(parse_trigger_minutes("-PT99999999999M"), None);
+    assert_eq!(parse_trigger_minutes("-PT99999999999S"), None);
+    // The largest representable lead still parses.
+    assert_eq!(
+        parse_trigger_minutes(&format!("-PT{}M", u32::MAX)),
+        Some(u32::MAX)
+    );
+}
+
+#[test]
 fn valarm_related_controls_reminder_reference_point() {
     let parse_reminder = |duration: &str, trigger: &str| {
         let doc = format!(

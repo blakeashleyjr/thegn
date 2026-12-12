@@ -48,29 +48,34 @@ impl DisplayText {
         let (scalar_limit, cell_limit) = field.budget();
         let mut out = String::new();
         let mut scalars = 0;
-        let mut cells = 0;
         let mut space = false;
         for c in raw.chars().take(4096) {
             if separator(c) {
                 space = !out.is_empty();
                 continue;
             }
-            let width = UnicodeWidthChar::width(c).unwrap_or(0);
             // A leading combining character must not attach to an adjacent
             // field's last terminal cell. Keep marks after our own base text.
-            if width == 0 && out.is_empty() {
+            if out.is_empty() && UnicodeWidthChar::width(c).unwrap_or(0) == 0 {
                 continue;
             }
             let padding = usize::from(space);
-            if scalars + padding + 1 > scalar_limit || cells + padding + width > cell_limit {
+            if scalars + padding + 1 > scalar_limit {
                 break;
             }
+            let restore = out.len();
             if space {
                 out.push(' ');
             }
             out.push(c);
+            // Measure the string, not the sum of its chars: a sequence such as
+            // `❤` + VS16 is wider than its parts, and `cells()` (like the
+            // host) measures the whole string.
+            if UnicodeWidthStr::width(out.as_str()) > cell_limit {
+                out.truncate(restore);
+                break;
+            }
             scalars += padding + 1;
-            cells += padding + width;
             space = false;
         }
         Self(out)
@@ -146,6 +151,22 @@ mod tests {
                 .as_str()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn cell_budget_uses_the_same_string_width_as_cells() {
+        // `❤` is one cell alone but `❤` + VS16 renders two; summing per-char
+        // widths let this title measure 341 cells against a 256-cell budget.
+        for field in [Field::Title, Field::Calendar, Field::Reminder] {
+            let raw = "❤\u{fe0f}界".repeat(400);
+            let text = DisplayText::new(&raw, field);
+            assert!(
+                text.cells() <= field.budget().1,
+                "{field:?}: {}",
+                text.cells()
+            );
+            assert!(!text.as_str().is_empty());
+        }
     }
 
     #[test]
