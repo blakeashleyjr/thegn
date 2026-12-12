@@ -1208,7 +1208,7 @@ fn provider_config<'a>(
         // A historic shared custody row derived its account label from the
         // basename (`shared`). Selecting by provider alone is safe only when
         // there is exactly one configured account; ambiguity must fail closed.
-        .or_else(|| (provider_configs.len() == 1).then_some(provider_configs[0]))
+        .or_else(|| (provider_configs.len() == 1).then(|| provider_configs[0]))
         .ok_or_else(|| {
             anyhow!(
                 "no unambiguous configured {} provider account owns managed key {} for instance {}",
@@ -1328,11 +1328,11 @@ pub(crate) fn key_id(public_key: &str) -> Result<(String, String)> {
 fn awk_key_match(key_id: &(String, String), program: &str) -> String {
     let key_type = thegn_core::util::sh_quote(&key_id.0);
     let body = thegn_core::util::sh_quote(&key_id.1);
-    // Quoted option values (`command="a --flag value"`) may contain words that
-    // look like a key type and body; collapse each to `""` before scanning so
-    // only the real key pair after the options is compared.
+    // Find the end of the leading options field using OpenSSH's quote rule:
+    // a backslash escapes only a following double quote. Then compare only
+    // the key pair immediately after that boundary.
     format!(
-        "awk -v key_type={key_type} -v key_body={body} 'function key_matches( i, n, line, f) {{ if ($0 ~ /^[ \\t]*#/) return 0; line = $0; gsub(/\"([^\"\\\\]|\\\\.)*\"/, \"\\\"\\\"\", line); n = split(line, f); for (i = 1; i < n; i++) if (f[i] ~ /^[a-z0-9@.-]+$/ && f[i + 1] ~ /^[A-Za-z0-9+\\/=]+$/) return (f[i] == key_type && f[i + 1] == key_body); return 0 }} {program}'"
+        "awk -v key_type={key_type} -v key_body={body} 'function key_matches( n, line, pos, start, quoted, c, first, rest, f) {{ if ($0 ~ /^[ \\t]*#/) return 0; line = $0; start = 1; while (substr(line, start, 1) == \" \" || substr(line, start, 1) == \"\\t\") start++; pos = start; quoted = 0; while (pos <= length(line)) {{ c = substr(line, pos, 1); if (c == \"\\\\\" && substr(line, pos + 1, 1) == \"\\\"\") {{ pos += 2; continue }} if (c == \"\\\"\") quoted = !quoted; if (!quoted && (c == \" \" || c == \"\\t\")) break; pos++ }} first = substr(line, start, pos - start); rest = substr(line, pos); sub(/^[ \\t]+/, \"\", rest); n = split(rest, f, /[ \\t]+/); if (first == key_type) return (f[1] == key_body); return (f[1] == key_type && f[2] == key_body) }} {program}'"
     )
 }
 
@@ -1583,6 +1583,14 @@ mod fault_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_removed_from_config_returns_an_error_without_panicking() {
+        let cfg = Config::default();
+        let record = custody_record("instance-a", None);
+
+        assert!(provider_config(&cfg, &record, Path::new("/keys/managed")).is_err());
+    }
 
     fn custody_record(instance: &str, recovery: Option<RotationRecovery>) -> AuthorizedKeyRecord {
         AuthorizedKeyRecord {
@@ -2204,6 +2212,43 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "ssh-ed25519 AAAAOTHER unrelated\n",
             "the retired key must not survive behind its options"
+        );
+    }
+
+    #[test]
+    fn deauthorize_handles_openssh_escaped_quote_after_two_backslashes() {
+        let temp = tempfile::tempdir().unwrap();
+        let ssh = temp.path().join(".ssh");
+        std::fs::create_dir(&ssh).unwrap();
+        let path = ssh.join("authorized_keys");
+        std::fs::write(
+            &path,
+            concat!(
+                "ssh-ed25519 AAAAOTHER unrelated\n",
+                r#"command="echo \\" still quoted" ssh-ed25519 AAAATARGET trailing "comment""#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let id = key_id("ssh-ed25519 AAAATARGET rotation@test").unwrap();
+        let Some(probe) = run_local_sh(temp.path(), &authorized_probe_script(&id)) else {
+            return;
+        };
+        assert!(
+            probe.status.success(),
+            "the authorization probe recognizes the key after the escaped quote: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let output = run_local_sh(temp.path(), &deauthorize_script(&id).unwrap()).unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "ssh-ed25519 AAAAOTHER unrelated\n",
+            "de-authorization removes only the target row and keeps unrelated rows"
         );
     }
 
