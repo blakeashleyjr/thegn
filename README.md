@@ -64,25 +64,32 @@ TAG=vREPLACE_WITH_RELEASE_TAG
 TARGET=x86_64-unknown-linux-gnu
 ARCHIVE="thegn-${TAG}-${TARGET}.tar.gz"
 CHECKSUM="thegn-${TAG}-${TARGET}.sha256"
-curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${ARCHIVE}"
-curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${CHECKSUM}"
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' 0
+trap 'exit 1' 1 2 15
+cd "$STAGE"
+curl -fL -o "$ARCHIVE" "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${ARCHIVE}"
+curl -fL -o "$CHECKSUM" "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${CHECKSUM}"
+EXPECTED="$(awk -v archive="$ARCHIVE" '$2 == archive { print $1 }' "$CHECKSUM")"
+[ -n "$EXPECTED" ] || { echo "checksum file does not contain $ARCHIVE" >&2; exit 1; }
 if command -v sha256sum >/dev/null 2>&1; then
-  sha256sum -c "$CHECKSUM" || exit 1
+  printf '%s  %s\n' "$EXPECTED" "$ARCHIVE" | sha256sum -c -
 else
-  shasum -a 256 -c "$CHECKSUM" || exit 1
+  printf '%s  %s\n' "$EXPECTED" "$ARCHIVE" | shasum -a 256 -c -
 fi
-# Optional provenance check before installing (requires authenticated GitHub CLI).
-# Uncomment this line when GitHub CLI is installed and authenticated:
-# gh attestation verify "$ARCHIVE" --repo blakeashleyjr/thegn
-tar -xzf "$ARCHIVE" thegn thegn-musl
+if [ "${VERIFY_ATTESTATION:-0}" = 1 ]; then
+  gh attestation verify "$ARCHIVE" --repo blakeashleyjr/thegn
+fi
+mkdir extract
+tar -xzf "$ARCHIVE" -C extract thegn thegn-musl
 mkdir -p "$HOME/.local/bin"
-install -m 755 thegn "$HOME/.local/bin/thegn"
-install -m 755 thegn-musl "$HOME/.local/bin/thegn-musl"
+install -m 755 extract/thegn "$HOME/.local/bin/thegn"
+install -m 755 extract/thegn-musl "$HOME/.local/bin/thegn-musl"
 ```
 
 Replace `vREPLACE_WITH_RELEASE_TAG` with the tag shown on the [releases
-page][releases]. Uncomment the optional `gh attestation verify` line when you
-have the authenticated GitHub CLI installed.
+page][releases]. Set `VERIFY_ATTESTATION=1` to require `gh attestation verify`
+before extraction and installation; this requires an authenticated GitHub CLI.
 
 With Nix, you can also run it straight from the flake. There is no public binary
 cache yet, so this compiles the workspace from source (expect a long first run):
@@ -417,20 +424,27 @@ TAG=vREPLACE_WITH_RELEASE_TAG
 TARGET=x86_64-unknown-linux-gnu
 ARCHIVE="thegn-${TAG}-${TARGET}.tar.gz"
 CHECKSUM="thegn-${TAG}-${TARGET}.sha256"
-curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${ARCHIVE}"
-curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${CHECKSUM}"
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' 0
+trap 'exit 1' 1 2 15
+cd "$STAGE"
+curl -fL -o "$ARCHIVE" "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${ARCHIVE}"
+curl -fL -o "$CHECKSUM" "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${CHECKSUM}"
+EXPECTED="$(awk -v archive="$ARCHIVE" '$2 == archive { print $1 }' "$CHECKSUM")"
+[ -n "$EXPECTED" ] || { echo "checksum file does not contain $ARCHIVE" >&2; exit 1; }
 if command -v sha256sum >/dev/null 2>&1; then
-  sha256sum -c "$CHECKSUM" || exit 1
+  printf '%s  %s\n' "$EXPECTED" "$ARCHIVE" | sha256sum -c -
 else
-  shasum -a 256 -c "$CHECKSUM" || exit 1
+  printf '%s  %s\n' "$EXPECTED" "$ARCHIVE" | shasum -a 256 -c -
 fi
-# Optional provenance check before installing (requires authenticated GitHub CLI).
-# Uncomment this line when GitHub CLI is installed and authenticated:
-# gh attestation verify "$ARCHIVE" --repo blakeashleyjr/thegn
-tar -xzf "$ARCHIVE" thegn thegn-musl
+if [ "${VERIFY_ATTESTATION:-0}" = 1 ]; then
+  gh attestation verify "$ARCHIVE" --repo blakeashleyjr/thegn
+fi
+mkdir extract
+tar -xzf "$ARCHIVE" -C extract thegn thegn-musl
 mkdir -p "$HOME/.local/bin"
-install -m 755 thegn "$HOME/.local/bin/thegn"
-install -m 755 thegn-musl "$HOME/.local/bin/thegn-musl"
+install -m 755 extract/thegn "$HOME/.local/bin/thegn"
+install -m 755 extract/thegn-musl "$HOME/.local/bin/thegn-musl"
 ```
 
 The musl build is statically linked and works on any Linux distribution. The

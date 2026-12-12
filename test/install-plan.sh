@@ -19,39 +19,120 @@ cp -R "$repo/packaging/macos/." "$install_repo/packaging/macos/"
 printf '#!/usr/bin/env sh\nexit 0\n' >"$install_repo/target/release/thegn"
 chmod 0755 "$install_repo/target/release/thegn"
 
-# The published tarball instructions must stop at a failed checksum before
-# extraction or installation can replace an existing binary. Keep the README
-# snippets fail-fast and in checksum-before-extract/install order.
+# Execute documented tarball examples against a valid archive and controlled
+# downloads. A corrupt or mispaired checksum must never reach extraction.
 for readme in "$repo/README.md"; do
-  mapfile -t install_blocks < <(awk '
-    /^```sh$/ { in_shell=1; block=""; next }
+  awk -v directory="$tmp" '
+    /^```sh$/ { in_shell=1; body=""; next }
     in_shell && /^```$/ {
-      if (block ~ /TAG=vREPLACE_WITH_RELEASE_TAG/) print block
+      if (body ~ /TAG=vREPLACE_WITH_RELEASE_TAG/) {
+        count++
+        path=sprintf("%s/readme-block-%02d.sh", directory, count)
+        print body > path
+        close(path)
+      }
       in_shell=0
       next
     }
-    in_shell { block=block $0 "\n" }
-  ' "$readme")
-  [[ ${#install_blocks[@]} -ge 2 ]] || {
+    in_shell { body=body $0 "\n" }
+    END { print count+0 }
+  ' "$readme" >"$tmp/block-count"
+  [[ $(<"$tmp/block-count") -ge 2 ]] || {
     echo "README is missing the Linux and macOS tarball install examples" >&2
     exit 1
   }
-  for block in "${install_blocks[@]}"; do
-    [[ $block == $'set -e\n'* ]] || {
-      echo "tarball install example must stop on checksum failure before installation" >&2
+  for block in "$tmp"/readme-block-*.sh; do
+    [[ -s $block ]] || continue
+    grep -q 'sha256sum -c -' "$block"
+    grep -q 'shasum -a 256 -c -' "$block"
+    grep -q 'tar -xzf .* -C extract' "$block"
+    grep -q 'curl -fL -o' "$block"
+  done
+done
+
+fixture="$tmp/tarball-fixture"
+fixture_bin="$tmp/tarball-bin"
+fixture_home="$tmp/tarball-home"
+mkdir -p "$fixture" "$fixture-bin" "$fixture-home/.local/bin" "$tmp/tarball-payload"
+printf 'valid new executable\n' >"$tmp/tarball-payload/thegn"
+printf 'valid bridge executable\n' >"$tmp/tarball-payload/thegn-musl"
+tar -czf "$fixture/tarball.tar.gz" -C "$tmp/tarball-payload" thegn thegn-musl
+printf 'old installed binary\n' >"$fixture_home/.local/bin/thegn"
+printf 'old installed bridge\n' >"$fixture_home/.local/bin/thegn-musl"
+cp "$fixture_home/.local/bin/thegn" "$tmp/old-installed-thegn"
+cp "$fixture_home/.local/bin/thegn-musl" "$tmp/old-installed-bridge"
+cat >"$fixture_bin/curl" <<'EOF'
+#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = -o ]; then output="$2"; shift 2; else shift; fi
+done
+name="${output##*/}"
+case "$name" in
+  *.tar.gz) cp "${TG_FIXTURE:?}/tarball.tar.gz" "$output" ;;
+  *.sha256)
+    archive="${name%.sha256}.tar.gz"
+    if [ "${TG_MISPAIRED:-0}" = 1 ]; then
+      printf '%064d  another-archive.tar.gz\n' 0 >"$output"
+    elif [ "${TG_VALID_SIDECAR:-0}" = 1 ]; then
+      digest="$(shasum -a 256 "$(dirname "$output")/$archive" | awk '{print $1}')"
+      printf '%s  %s\n' "$digest" "$archive" >"$output"
+    else
+      printf '%064d  %s\n' 0 "$archive" >"$output"
+    fi
+    ;;
+esac
+EOF
+cat >"$fixture_bin/tar" <<'EOF'
+#!/bin/sh
+printf 'extraction attempted\n' >>"${TG_TAR_LOG:?}"
+exit 1
+EOF
+cat >"$fixture_bin/gh" <<'EOF'
+#!/bin/sh
+exit 23
+EOF
+chmod +x "$fixture_bin/curl" "$fixture_bin/tar" "$fixture_bin/gh"
+for tool in awk cp dirname install mkdir mktemp rm shasum; do
+  ln -s "$(command -v "$tool")" "$fixture_bin/$tool"
+done
+for block in "$tmp"/readme-block-*.sh; do
+  [[ -s $block ]] || continue
+  for mismatched_sidecar in 0 1; do
+    rm -f "$tmp/tar-extraction.log"
+    if env PATH="$fixture_bin" HOME="$fixture_home" TG_FIXTURE="$fixture" \
+      TG_TAR_LOG="$tmp/tar-extraction.log" TG_MISPAIRED="$mismatched_sidecar" \
+      /bin/bash "$block" >"$tmp/readme-install.log" 2>&1; then
+      echo "README install block accepted an invalid checksum sidecar: $block" >&2
+      exit 1
+    fi
+    cmp -s "$tmp/old-installed-thegn" "$fixture_home/.local/bin/thegn" || {
+      echo "README install block replaced thegn after checksum failure" >&2
       exit 1
     }
-    checksum_line="$(grep -nE '^[[:space:]]*(sha256sum|shasum -a 256) -c' <<<"$block" | head -n 1 | cut -d: -f1)"
-    attestation_line="$(grep -n '^# gh attestation verify ' <<<"$block" | head -n 1 | cut -d: -f1)"
-    extract_line="$(grep -n '^tar -xzf ' <<<"$block" | head -n 1 | cut -d: -f1)"
-    install_line="$(grep -n '^install -m 755 ' <<<"$block" | head -n 1 | cut -d: -f1)"
-    [[ -n $checksum_line && -n $extract_line && -n $install_line &&
-      -n $attestation_line && $checksum_line -lt $attestation_line &&
-      $attestation_line -lt $extract_line && $attestation_line -lt $install_line ]] || {
-      echo "tarball install example must verify checksum and provenance before extraction and installation" >&2
+    cmp -s "$tmp/old-installed-bridge" "$fixture_home/.local/bin/thegn-musl" || {
+      echo "README install block replaced thegn-musl after checksum failure" >&2
+      exit 1
+    }
+    [[ ! -e $tmp/tar-extraction.log ]] || {
+      echo "README install block extracted after checksum failure" >&2
       exit 1
     }
   done
+  rm -f "$tmp/tar-extraction.log"
+  if env PATH="$fixture_bin" HOME="$fixture_home" TG_FIXTURE="$fixture" \
+    TG_TAR_LOG="$tmp/tar-extraction.log" TG_VALID_SIDECAR=1 VERIFY_ATTESTATION=1 \
+    /bin/bash "$block" >"$tmp/readme-install.log" 2>&1; then
+    echo "README install block ignored failed attestation: $block" >&2
+    exit 1
+  fi
+  cmp -s "$tmp/old-installed-thegn" "$fixture_home/.local/bin/thegn" || {
+    echo "README install block replaced thegn after attestation failure" >&2
+    exit 1
+  }
+  [[ ! -e $tmp/tar-extraction.log ]] || {
+    echo "README install block extracted after attestation failure" >&2
+    exit 1
+  }
 done
 
 # Launcher integration is per-platform, because the registry is: a freedesktop
