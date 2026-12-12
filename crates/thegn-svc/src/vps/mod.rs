@@ -752,6 +752,7 @@ pub struct VpsProvider {
     /// Resolved public IPs keyed by instance name (registry, then API). Keyed
     /// by name because every lifecycle/exec call takes the target id.
     ips: Mutex<HashMap<String, String>>,
+    resolve_epochs: Mutex<HashMap<String, u64>>,
 }
 
 impl VpsProvider {
@@ -762,7 +763,31 @@ impl VpsProvider {
             owner: None,
             credential_ref: None,
             ips: Mutex::new(HashMap::new()),
+            resolve_epochs: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn resolve_epoch(&self, name: &str) -> u64 {
+        *self
+            .resolve_epochs
+            .lock()
+            .unwrap()
+            .entry(name.to_string())
+            .or_default()
+    }
+
+    fn invalidate_resolves(&self, name: &str) {
+        let mut epochs = self.resolve_epochs.lock().unwrap();
+        let epoch = epochs.entry(name.to_string()).or_default();
+        *epoch = epoch.wrapping_add(1);
+    }
+
+    fn clear_destroyed_instance(&self, name: &str) {
+        let mut epochs = self.resolve_epochs.lock().unwrap();
+        let epoch = epochs.entry(name.to_string()).or_default();
+        *epoch = epoch.wrapping_add(1);
+        self.ips.lock().unwrap().remove(name);
+        registry::remove(name);
     }
 
     pub fn spec(&self) -> &VpsSpec {
@@ -1092,6 +1117,7 @@ impl VpsProvider {
                 .insert(name.to_string(), rec.ip.clone());
             return Ok(rec.ip.clone());
         }
+        let resolve_epoch = self.resolve_epoch(name);
         let inst = self
             .find_by_name(name)
             .await?
@@ -1099,37 +1125,41 @@ impl VpsProvider {
         let ip = inst
             .ip
             .ok_or_else(|| anyhow!("vps: instance {name} has no public IPv4 yet"))?;
-        let can_write_cache = may_write_resolve_cache(existing.as_ref(), &account);
-        if can_write_cache
-            && let Err(error) = registry::write(&registry::VpsRecord {
-                // best-effort: registry is a cache; write failure just means no resurrection row
-                name: name.to_string(),
-                provider: self.spec.kind.as_str().into(),
-                state: "ready".into(),
-                instance_id: inst.id,
-                ip: ip.clone(),
-                created_at: inst.created.unwrap_or_else(thegn_core::util::now),
-                owner: String::new(),
-                account: account.clone(),
-                worktree: String::new(),
-            })
-        {
+        let cache_record = registry::VpsRecord {
+            // best-effort: registry is a cache; write failure just means no resurrection row
+            name: name.to_string(),
+            provider: self.spec.kind.as_str().into(),
+            state: "ready".into(),
+            instance_id: inst.id,
+            ip: ip.clone(),
+            created_at: inst.created.unwrap_or_else(thegn_core::util::now),
+            owner: String::new(),
+            account: account.clone(),
+            worktree: String::new(),
+        };
+        let epochs = self.resolve_epochs.lock().unwrap();
+        if epochs.get(name).copied().unwrap_or_default() != resolve_epoch {
+            anyhow::bail!("vps: instance {name} was destroyed while resolving its address");
+        }
+        let cache_write = registry::update_locked_at(&registry::dir(), name, |current| {
+            let compatible = current.as_ref().is_none_or(|record| {
+                record.provider == self.spec.kind.as_str()
+                    && may_write_resolve_cache(Some(record), &account)
+            });
+            Ok(compatible.then_some(cache_record))
+        });
+        if let Err(error) = cache_write {
             tracing::debug!(
                 target: "thegn::vps",
                 %error,
                 "registry cache write failed"
-            );
-        } else if !can_write_cache {
-            tracing::debug!(
-                target: "thegn::vps",
-                name,
-                "registry cache write skipped: record belongs to another provider account"
             );
         }
         self.ips
             .lock()
             .unwrap()
             .insert(name.to_string(), ip.clone());
+        drop(epochs);
         Ok(ip)
     }
 
@@ -1606,6 +1636,7 @@ impl RemoteProvider for VpsProvider {
     fn destroy<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             registry::checked_name(id)?;
+            self.invalidate_resolves(id);
             let custody_account = thegn_core::managed_ssh::account_label(&self.spec.key_path);
             thegn_core::managed_ssh::read(self.spec.kind.as_str(), &custody_account, id)
                 .context("vps: validate managed SSH custody before destroy")?;
@@ -1629,6 +1660,14 @@ impl RemoteProvider for VpsProvider {
                     self.spec.kind.as_str()
                 ));
             }
+            let account = self.account()?;
+            if record.as_ref().is_some_and(|r| {
+                !r.account.is_empty() && r.account != account
+            }) {
+                return Err(anyhow!(
+                    "vps destroy {id}: the ledger record belongs to another provider account; refusing to delete or retire it (keeping SSH custody)"
+                ));
+            }
             let instance_id = match record.filter(|r| !r.instance_id.is_empty()) {
                 Some(r) => Some(r.instance_id),
                 None => self
@@ -1641,8 +1680,7 @@ impl RemoteProvider for VpsProvider {
             };
             let Some(iid) = instance_id else {
                 // Nothing at the provider — clear any lingering ledger entry.
-                self.ips.lock().unwrap().remove(id);
-                registry::remove(id);
+                self.clear_destroyed_instance(id);
                 thegn_core::managed_ssh::record_revoked(
                     self.spec.kind.as_str(),
                     &custody_account,
@@ -1675,8 +1713,7 @@ impl RemoteProvider for VpsProvider {
                 };
                 if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
                     self.confirm_absent(id, &iid).await?;
-                    self.ips.lock().unwrap().remove(id);
-                    registry::remove(id);
+                    self.clear_destroyed_instance(id);
                     thegn_core::managed_ssh::record_revoked(
                         self.spec.kind.as_str(),
                         &custody_account,
@@ -2702,7 +2739,7 @@ mod tests {
                             (
                                 list_status,
                                 format!(
-                                    r#"[{{"id":{listed_id},"name":"tg-vps-destroy-proof","status":"running","labels":{{}}}}]"#
+                                    r#"[{{"id":{listed_id},"name":"tg-vps-destroy-proof","status":"running","public_net":{{"ipv4":{{"ip":"192.0.2.42"}}}},"labels":{{}}}}]"#
                                 ),
                                 1,
                             )
@@ -2941,5 +2978,108 @@ mod tests {
             registry::read(name).map(|record| record.provider),
             Some("fly".into())
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_ip_preserves_a_foreign_row_after_successful_inventory_lookup() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-destroy-proof";
+        registry::write(&ledger_record(name, "fly", "", "fly-machine")).unwrap();
+        let (base, _server) = fake_hetzner_server(200, true, 42, 200).await;
+        let provider = destroy_test_provider(name, base);
+
+        assert_eq!(provider.resolve_ip(name).await.unwrap(), "192.0.2.42");
+        assert_eq!(
+            registry::read(name).map(|record| (record.provider, record.instance_id)),
+            Some(("fly".into(), "fly-machine".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_refuses_a_ledger_record_of_another_account() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-destroy-proof";
+        let key_path = std::path::Path::new("/tmp/nonexistent-managed-key");
+        let provider = destroy_test_provider(name, "http://127.0.0.1:1".into())
+            .with_credential_ref("HCLOUD_TOKEN");
+        let mut record = ledger_record(name, "hetzner", "192.0.2.8", "42");
+        record.account = "acct1-another-account".into();
+        registry::write(&record).unwrap();
+        let custody_account = thegn_core::managed_ssh::account_label(key_path);
+        thegn_core::managed_ssh::record_authorized(
+            "hetzner",
+            &custody_account,
+            name,
+            key_path,
+            TEST_PUBKEY,
+        )
+        .unwrap();
+
+        let error = provider.destroy(name).await.unwrap_err();
+        assert!(error.to_string().contains("another provider account"));
+        assert_eq!(registry::read(name).map(|record| record.instance_id), Some("42".into()));
+        assert!(thegn_core::managed_ssh::read("hetzner", &custody_account, name)
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn resolve_started_before_destroy_cannot_restore_the_deleted_address() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-destroy-proof";
+        registry::write(&ledger_record(name, "hetzner", "", "42")).unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let request_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let started_tx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(started_tx)));
+            let release_rx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { return };
+                let request_count = request_count.clone();
+                let started_tx = started_tx.clone();
+                let release_rx = release_rx.clone();
+                tokio::spawn(async move {
+                    let mut bytes = vec![0_u8; 8192];
+                    let length = socket.read(&mut bytes).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&bytes[..length]);
+                    let first = request.lines().next().unwrap_or_default();
+                    let response = if first.starts_with("DELETE /servers/42 ") {
+                        (200, "{}".to_string())
+                    } else if first.starts_with("GET /servers?") {
+                        let ordinal = request_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if ordinal == 0 {
+                            if let Some(sender) = started_tx.lock().await.take() {
+                                let _ = sender.send(());
+                            }
+                            if let Some(receiver) = release_rx.lock().await.take() {
+                                let _ = receiver.await;
+                            }
+                            (200, r#"{"servers":[{"id":42,"name":"tg-vps-destroy-proof","status":"running","public_net":{"ipv4":{"ip":"192.0.2.42"}}}],"meta":{"pagination":{"next_page":null,"total_entries":1}}}"#.to_string())
+                        } else {
+                            (200, r#"{"servers":[],"meta":{"pagination":{"next_page":null,"total_entries":0}}}"#.to_string())
+                        }
+                    } else {
+                        (500, "{}".to_string())
+                    };
+                    let (code, body) = response;
+                    let output = format!("HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = socket.write_all(output.as_bytes()).await;
+                });
+            }
+        });
+        let provider = std::sync::Arc::new(destroy_test_provider(name, base));
+        let resolving_provider = provider.clone();
+        let resolving = tokio::spawn(async move { resolving_provider.resolve_ip(name).await });
+        started_rx.await.unwrap();
+        provider.destroy(name).await.unwrap();
+        release_tx.send(()).unwrap();
+        assert!(resolving.await.unwrap().is_err());
+        assert!(registry::read(name).is_none());
+        assert!(provider.resolve_ip(name).await.is_err());
+        server.abort();
     }
 }
