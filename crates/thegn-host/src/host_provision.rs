@@ -2011,6 +2011,45 @@ mod tests {
         file.write_all(bytes).map_err(|e| e.to_string())
     }
 
+    /// THE-441: a permissive process umask must not weaken staged secrets or
+    /// their intermediate directories.
+    #[cfg(unix)]
+    #[test]
+    fn permissive_umask_does_not_weaken_staged_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Restore(libc::mode_t);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: umask only swaps the process file-creation mask.
+                unsafe { libc::umask(self.0) };
+            }
+        }
+        // SAFETY: as above; restored by the guard even on panic.
+        let _guard = Restore(unsafe { libc::umask(0) });
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        std::fs::write(&source, b"secret").unwrap();
+        let staging = root.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        let nested = staging.join("a").join("b").join("key");
+        stage_file(&staging, &source, &nested, false).unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&nested), 0o600);
+        assert_eq!(mode(&staging.join("a")), 0o700);
+        assert_eq!(mode(&staging.join("a").join("b")), 0o700);
+        let seen = std::cell::RefCell::new(None);
+        with_private_staging(
+            |dir| {
+                *seen.borrow_mut() = Some(mode(dir));
+                stage_file_from_bytes_for_test(dir, "k", b"x")
+            },
+            false,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(seen.borrow().unwrap(), 0o700);
+    }
+
     #[test]
     fn stage_file_is_exclusive_owner_only_and_rejects_symlinks() {
         let root = tempfile::tempdir().unwrap();
