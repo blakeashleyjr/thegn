@@ -124,9 +124,9 @@ pub(crate) fn sync(
     let active_id = app_host.active_id().unwrap_or("work");
     plugins.update_app_context(active_id, modal);
     keymap.sync_app_context(mode, active_id, modal);
-    // The ticket was checked at drain time against the previous turn's modal
-    // flag; an overlay that opened since still denies it. The request is
-    // consumed either way: a refused focus is never deferred.
+    // A focus ticket's modal check happens here, after the host has applied
+    // refresh results and knows which overlays own input this turn. The
+    // request is consumed either way: a refused focus is never deferred.
     let focus_request = plugins.take_focus_request().filter(|_| !modal);
     let changed = app_host.sync_plugins(plugins.loading, plugins.app_tabs(), focus_request, cfg);
     let active_id = app_host.active_id().unwrap_or("work");

@@ -1406,6 +1406,7 @@ fn handle_exit(
         app.writer = None;
         app.session = None;
         app.ready = false;
+        app.focus_requested = false;
         app.epoch = app.epoch.wrapping_add(1);
         if let Some(view) = &mut app.view {
             view.status = "Plugin unavailable; waiting for restart".into();
@@ -1723,7 +1724,6 @@ fn apply_message_with(
     }
     if verb == HostVerb::Update && params_has_app(&msg.params) {
         let navigation_epoch = state.navigation_epoch;
-        let modal_owns_input = state.modal_owns_input;
         let Some(entry) = state.plugins.get_mut(plugin) else {
             return PluginDamage::None;
         };
@@ -1793,7 +1793,6 @@ fn apply_message_with(
                 && ticket.surface == surface
                 && Some(ticket.session) == entry.session
                 && ticket.epoch == navigation_epoch
-                && !modal_owns_input
                 && ticket.deadline > std::time::Instant::now()
             {
                 app.focus_requested = true;
@@ -6832,23 +6831,44 @@ pub(crate) mod app_tests {
                     deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
                 },
             );
-        apply_message(
+        let mut model = FrameModel::default();
+        drain_one(
             &mut state,
-            "p",
-            RpcMessage {
-                id: None,
-                method: "update".into(),
-                params: serde_json::json!({
-                    "surface":"p/app", "app":app_view(2,"modal"), "focus":true, "focus_ticket":"7:modal"
+            &mut model,
+            event(
+                "p",
+                7,
+                SessionEvent::Message(RpcMessage {
+                    id: None,
+                    method: "update".into(),
+                    params: serde_json::json!({
+                        "surface":"p/app", "app":app_view(2,"modal"),
+                        "focus":true, "focus_ticket":"7:modal"
+                    }),
                 }),
-            },
+            ),
         );
         assert!(
-            !app.lock()
+            app.lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .focus_requested,
-            "a modal that owns input refuses focus"
+            "the prior turn's modal flag does not reject a reply after its palette closed"
         );
+        let cfg = thegn_core::config::Config::default();
+        let mut app_host = crate::apps::AppHost::from_config(&cfg);
+        let mut keymap = crate::keymap::default_keymap();
+        crate::handlers::plugin_apps::sync(
+            &mut app_host,
+            &mut state,
+            &mut keymap,
+            crate::keymap::Mode::Normal,
+            false,
+            &cfg,
+        );
+        assert_eq!(app_host.active_id(), Some("plugin:p:app"));
+        app.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .focus_requested = false;
         state.modal_owns_input = false;
         state.plugins["p"]
             .focus_tickets
@@ -6906,6 +6926,134 @@ pub(crate) mod app_tests {
                 .focus_requested,
             "a used ticket cannot focus twice"
         );
+        drop(_guard);
+    }
+
+    #[test]
+    fn app_focus_from_update_is_denied_by_overlay_opened_before_sync() {
+        let _guard = channel_guard(Channel::Dev);
+        let mut state = install_app("p");
+        state.plugins.get_mut("p").unwrap().session = Some(7);
+        let navigation_epoch = state.navigation_epoch;
+        let app = state.plugins["p"].apps["app"].clone();
+        app.lock().unwrap_or_else(|error| error.into_inner()).session = Some(7);
+        state.plugins["p"]
+            .focus_tickets
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                "7:overlay".into(),
+                FocusTicket {
+                    surface: "p/app".into(),
+                    session: 7,
+                    epoch: navigation_epoch,
+                    deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+                },
+            );
+        let mut model = FrameModel::default();
+        drain_one(
+            &mut state,
+            &mut model,
+            event(
+                "p",
+                7,
+                SessionEvent::Message(RpcMessage {
+                    id: None,
+                    method: "update".into(),
+                    params: serde_json::json!({
+                        "surface":"p/app", "app":app_view(1,"ready"),
+                        "focus":true, "focus_ticket":"7:overlay"
+                    }),
+                }),
+            ),
+        );
+        assert!(app.lock().unwrap_or_else(|error| error.into_inner()).focus_requested);
+
+        // The run loop applies refresh results before sync; this models a
+        // result that opens a modal after the update drain and before focus.
+        let cfg = thegn_core::config::Config::default();
+        let mut app_host = crate::apps::AppHost::from_config(&cfg);
+        let mut keymap = crate::keymap::default_keymap();
+        crate::handlers::plugin_apps::sync(
+            &mut app_host,
+            &mut state,
+            &mut keymap,
+            crate::keymap::Mode::Normal,
+            true,
+            &cfg,
+        );
+        assert_eq!(app_host.active_id(), Some("work"));
+        assert!(!app.lock().unwrap_or_else(|error| error.into_inner()).focus_requested);
+        crate::handlers::plugin_apps::sync(
+            &mut app_host,
+            &mut state,
+            &mut keymap,
+            crate::keymap::Mode::Normal,
+            false,
+            &cfg,
+        );
+        assert_eq!(app_host.active_id(), Some("work"));
+        drop(_guard);
+    }
+
+    #[test]
+    fn resident_exit_clears_focus_requested_by_its_last_update() {
+        let _guard = channel_guard(Channel::Dev);
+        let mut state = install_app("p");
+        state.plugins.get_mut("p").unwrap().session = Some(7);
+        let navigation_epoch = state.navigation_epoch;
+        let app = state.plugins["p"].apps["app"].clone();
+        app.lock().unwrap_or_else(|error| error.into_inner()).session = Some(7);
+        state.plugins["p"]
+            .focus_tickets
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                "7:exit".into(),
+                FocusTicket {
+                    surface: "p/app".into(),
+                    session: 7,
+                    epoch: navigation_epoch,
+                    deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+                },
+            );
+        let mut model = FrameModel::default();
+        drain_one(
+            &mut state,
+            &mut model,
+            event(
+                "p",
+                7,
+                SessionEvent::Message(RpcMessage {
+                    id: None,
+                    method: "update".into(),
+                    params: serde_json::json!({
+                        "surface":"p/app", "app":app_view(1,"ready"),
+                        "focus":true, "focus_ticket":"7:exit"
+                    }),
+                }),
+            ),
+        );
+        assert!(app.lock().unwrap_or_else(|error| error.into_inner()).focus_requested);
+        drain_one(
+            &mut state,
+            &mut model,
+            event("p", 7, SessionEvent::Exit { code: Some(1) }),
+        );
+
+        let cfg = thegn_core::config::Config::default();
+        let mut app_host = crate::apps::AppHost::from_config(&cfg);
+        let mut keymap = crate::keymap::default_keymap();
+        crate::handlers::plugin_apps::sync(
+            &mut app_host,
+            &mut state,
+            &mut keymap,
+            crate::keymap::Mode::Normal,
+            false,
+            &cfg,
+        );
+        assert_eq!(app_host.active_id(), Some("work"));
+        assert!(!app.lock().unwrap_or_else(|error| error.into_inner()).focus_requested);
         drop(_guard);
     }
 

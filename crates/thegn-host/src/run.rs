@@ -15743,39 +15743,6 @@ async fn event_loop<T: Terminal>(
         }
         let plugin_backlog = !plugin_rx.is_empty();
         crate::handlers::plugins::flush_alerts(&mut plugins_state);
-        let modals = crate::handlers::plugin_apps::HostModals::from_flags([
-            active_menu.is_some(),
-            palette.is_some(),
-            host_input.is_some(),
-            git_input.is_some(),
-            rollback.is_some(),
-            wizard_ui.is_some(),
-            env_wizard_ui.is_some(),
-            terminal_wizard_ui.is_some(),
-            workspace_picker.is_some(),
-            help_overlay.is_some(),
-            theme_builder.is_some(),
-            monitor.is_some(),
-            diff_view.is_some(),
-            board.is_some(),
-            pr_view.is_some(),
-            bar_detail.is_some(),
-            replay.is_some(),
-            search.is_some(),
-            search_replace.is_some(),
-            onboarding.active(),
-            !which_key.is_empty(),
-            which_key_filter.is_some(),
-            hover_popup.is_some(),
-        ]);
-        dirty |= crate::handlers::plugin_apps::sync(
-            &mut app_host,
-            &mut plugins_state,
-            &mut keymap,
-            mode,
-            modals.any(),
-            &current_config,
-        );
         let applied = crate::worktree_lifecycle::apply_completions(
             &mut session,
             &mut panes,
@@ -16371,6 +16338,42 @@ async fn event_loop<T: Terminal>(
                 RefreshKind::Scheduled { .. } => {}
             }
         }
+        // Refresh results can open overlays (for example, the Lead setup
+        // menu). Decide plugin focus and input ownership only after applying
+        // those results, so a newly visible modal owns this turn's input.
+        let modals = crate::handlers::plugin_apps::HostModals::from_flags([
+            active_menu.is_some(),
+            palette.is_some(),
+            host_input.is_some(),
+            git_input.is_some(),
+            rollback.is_some(),
+            wizard_ui.is_some(),
+            env_wizard_ui.is_some(),
+            terminal_wizard_ui.is_some(),
+            workspace_picker.is_some(),
+            help_overlay.is_some(),
+            theme_builder.is_some(),
+            monitor.is_some(),
+            diff_view.is_some(),
+            board.is_some(),
+            pr_view.is_some(),
+            bar_detail.is_some(),
+            replay.is_some(),
+            search.is_some(),
+            search_replace.is_some(),
+            onboarding.active(),
+            !which_key.is_empty(),
+            which_key_filter.is_some(),
+            hover_popup.is_some(),
+        ]);
+        dirty |= crate::handlers::plugin_apps::sync(
+            &mut app_host,
+            &mut plugins_state,
+            &mut keymap,
+            mode,
+            modals.any(),
+            &current_config,
+        );
         // Fast-forward the canonical main checkout if its ref advanced (throttled ~2s,
         // off-loop). What the heal saw is recorded only if it really spawns (a
         // request the throttle drops must stay due); see `maybe_spawn_heal`.
