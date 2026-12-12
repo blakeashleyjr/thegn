@@ -3060,8 +3060,7 @@ fn reject_unparsed(ctx: &ReaderContext, body: &[u8], reason: &str) {
             .params_uri
             .and_then(|(start, end)| unescape_solidus(&body[start..end]))
             .as_deref()
-            .and_then(path_from_uri)
-            .and_then(|path| path.to_str().map(str::to_owned));
+            .and_then(path_from_uri);
         ctx.diag_tx.mark_lost(
             &ctx.root,
             &ctx.server_identity,
