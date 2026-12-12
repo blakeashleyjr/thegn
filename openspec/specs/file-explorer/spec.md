@@ -74,6 +74,11 @@ Puppeteer cache path. Host `PUPPETEER_CACHE_DIR` and
 - **THEN** the preview pane shows the data as a bounded, scrollable table of rows
   and columns
 
+#### Scenario: CSV at the exact row cap is complete
+
+- **WHEN** a CSV contains exactly the preview row limit and no later row
+- **THEN** the preview shows every row without a truncation indicator
+
 #### Scenario: Mermaid renders via the graphics path on a capable terminal
 
 - **WHEN** the user previews a Mermaid document on a terminal that supports kitty

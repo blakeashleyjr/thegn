@@ -148,6 +148,9 @@ impl CsvTable {
     }
 
     fn parse_with_delim(content: &str, delim: u8) -> CsvTable {
+        // `read_capped` preserves a UTF-8 BOM. Treat one leading BOM as a file
+        // marker so it does not make the first quoted header look unquoted.
+        let content = content.strip_prefix('\u{feff}').unwrap_or(content);
         let mut rows: Vec<Vec<String>> = Vec::new();
         let mut row: Vec<String> = Vec::new();
         // Accumulate field content as raw bytes, decoding to UTF-8 at field end:
@@ -1128,6 +1131,14 @@ mod tests {
         // is still a field.
         let t = CsvTable::parse(&p("a.csv"), "\"a,b\",\"\"");
         assert_eq!(t.rows, vec![vec!["a,b".to_string(), String::new()]]);
+    }
+
+    #[test]
+    fn csv_leading_bom_preserves_quoted_header() {
+        let t = CsvTable::parse(&p("a.csv"), "\u{feff}\"Last, First\",Age\nDoe,42\n");
+        assert_eq!(t.rows[0], vec!["Last, First", "Age"]);
+        assert_eq!(t.rows[1], vec!["Doe", "42"]);
+        assert_eq!(t.cols, 2);
     }
 
     #[test]

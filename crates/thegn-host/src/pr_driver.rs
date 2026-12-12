@@ -1457,7 +1457,8 @@ fn refresh_review_tasks(
         .iter()
         .any(|thread| !thread.resolved && !thread.id.trim().is_empty())
         || (snapshot.conversation.threads.is_empty()
-            && thegn_core::pr_review_tasks::requested_change_review(&snapshot).is_some());
+            && (snapshot.conversation.reviews_truncated && has_task
+                || thegn_core::pr_review_tasks::requested_change_review(&snapshot).is_some()));
     ReviewRefresh::Reconciled {
         actionable,
         has_task,

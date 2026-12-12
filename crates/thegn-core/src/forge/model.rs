@@ -693,6 +693,10 @@ pub struct PrConversation {
     pub comments: Vec<PrComment>,
     #[serde(default)]
     pub reviews: Vec<PrReview>,
+    /// True when the provider says more review pages exist. Consumers that
+    /// derive decisions from the full review history must defer those decisions.
+    #[serde(default)]
+    pub reviews_truncated: bool,
     #[serde(default)]
     pub threads: Vec<ReviewThread>,
 }
@@ -905,6 +909,10 @@ pub fn parse_conversation(v: &serde_json::Value) -> PrConversation {
         .iter()
         .filter_map(review_from_node)
         .collect();
+    let reviews_truncated = pr
+        .pointer("/reviews/pageInfo/hasNextPage")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let threads = node_array("/reviewThreads/nodes")
         .iter()
         .map(thread_from_node)
@@ -912,6 +920,7 @@ pub fn parse_conversation(v: &serde_json::Value) -> PrConversation {
     PrConversation {
         comments,
         reviews,
+        reviews_truncated,
         threads,
     }
 }

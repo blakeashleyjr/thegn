@@ -18,6 +18,12 @@ PR-wide unresolved-comments blocker, or per-PR thread fingerprint. A transient
 conversation or diff fetch failure MUST preserve the previous cache and roster
 rather than treating missing data as resolution.
 
+When a provider supplies no review threads, a PR-level `CHANGES_REQUESTED`
+review with a body SHALL remain actionable until the same known reviewer later
+approves or dismisses it. A different reviewer's approval SHALL NOT withdraw
+that request. If the provider reports that more review pages exist, fallback
+work SHALL remain unchanged until the review history is complete.
+
 #### Scenario: An explicitly watched row produces thread tasks
 
 - **WHEN** an explicitly queued pull request has `review` in its resolved watch
@@ -38,6 +44,27 @@ rather than treating missing data as resolution.
 - **WHEN** a watched row already has a durable review task and the next review
   fetch fails
 - **THEN** the prior snapshot and task remain unchanged and unresolved
+
+#### Scenario: A same-reviewer approval resolves PR-level fallback work
+
+- **WHEN** a PR has no provider review threads, a reviewer with a known login
+  later approves after requesting changes, and a PR-level fallback task exists
+- **THEN** the fallback request is no longer actionable and its existing task
+  resolves
+
+#### Scenario: Another reviewer's approval preserves the fallback request
+
+- **WHEN** a PR has no provider review threads and a different reviewer
+  approves after a reviewer with a known login requested changes
+- **THEN** the original request remains actionable and its fallback task stays
+  unresolved
+
+#### Scenario: An incomplete review page preserves fallback work
+
+- **WHEN** the provider reports another review page after a change request and
+  a PR-level fallback task already exists
+- **THEN** thegn leaves that task unchanged until it can inspect the complete
+  review history
 
 ### Requirement: Thread identity deduplicates and revisions update in place
 
