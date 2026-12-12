@@ -137,7 +137,7 @@ pub fn status_path(path: &str) -> String {
 pub const STATUS_PATH_MAX: usize = 60;
 
 /// Quote `path` for safe insertion at a shell prompt: bare when it holds only
-/// shell-safe characters, otherwise single-quoted with embedded quotes escaped.
+/// shell-safe characters and does not start with `=`, otherwise single-quoted with embedded quotes escaped.
 fn shell_quote(path: &str) -> String {
     let safe = |b: u8| {
         b.is_ascii_alphanumeric()
@@ -146,7 +146,9 @@ fn shell_quote(path: &str) -> String {
                 b'/' | b'.' | b'_' | b'-' | b'+' | b'=' | b':' | b'@' | b'%' | b','
             )
     };
-    if path.bytes().all(safe) {
+    // A leading `=` is zsh's EQUALS expansion (`=ls` becomes `/bin/ls`), so a
+    // file named `=foo` would not be typed as the path it is.
+    if !path.starts_with('=') && path.bytes().all(safe) {
         path.to_string()
     } else {
         // POSIX single-quote escaping: end quote, escaped quote, reopen quote.
@@ -243,6 +245,19 @@ mod tests {
         assert_eq!(
             drop_payload(DropTarget::Terminal, &f("-a b")),
             Some("'-a b'".to_string())
+        );
+    }
+
+    #[test]
+    fn terminal_drop_quotes_a_leading_equals_sign() {
+        // zsh expands an unquoted leading `=name` to the command's path.
+        assert_eq!(
+            drop_payload(DropTarget::Terminal, &f("=ls")),
+            Some("'=ls'".to_string())
+        );
+        assert_eq!(
+            drop_payload(DropTarget::Terminal, &f("a=b")),
+            Some("a=b".to_string())
         );
     }
 

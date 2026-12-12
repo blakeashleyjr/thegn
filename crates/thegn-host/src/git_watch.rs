@@ -363,7 +363,7 @@ fn plan_descend_capped(
 /// all of `.thegn` is a one-line change.
 const PANEL_EXCLUDED_PATHS: &[&str] = &[".thegn/pipeline", ".thegn/maintenance"];
 
-fn is_panel_excluded_path(p: &std::path::Path, root: &std::path::Path) -> bool {
+pub(crate) fn is_panel_excluded_path(p: &std::path::Path, root: &std::path::Path) -> bool {
     p.strip_prefix(root).is_ok_and(|relative| {
         PANEL_EXCLUDED_PATHS
             .iter()
@@ -444,8 +444,9 @@ pub(crate) fn watcher_path_triggers_refresh(
         return false;
     }
     // Gitignored build churn is dropped; everything else (real source edits)
-    // refreshes.
-    !ignore.is_ignored(p)
+    // refreshes. Matched by the path's real kind: a dir-only `build/` pattern
+    // must not drop edits to a FILE named `build` that Git still lists.
+    !ignore.is_ignored_as(p, p.is_dir())
 }
 
 /// Off-loop, guarded fast-forward of the canonical main checkout after its branch
