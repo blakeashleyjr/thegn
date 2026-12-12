@@ -99,14 +99,9 @@ impl DetectedToolchainFiles {
             }
         }
 
-        // mise accepts a comma-separated MISE_ENV list and loads one
-        // `mise.<env>.toml` per entry, so every entry joins the identity.
-        for env in mise_env
-            .into_iter()
-            .flat_map(|envs| envs.split(','))
-            .map(str::trim)
-            .filter(|env| safe_env_name(env))
-        {
+        // mise treats commas as the only separators and preserves whitespace
+        // inside each selector, so invalid tokens must not be normalized.
+        for env in parse_mise_env_selection(mise_env).unwrap_or_default() {
             let relative = format!("mise.{env}.toml");
             if readable_regular_file(worktree, &relative).is_some() {
                 config_files.push(relative);
@@ -173,6 +168,29 @@ fn safe_env_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// A MISE_ENV selector did not match the supported profile-name grammar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidMiseEnvSelection;
+
+/// Parse the comma-separated MISE_ENV selectors without normalizing tokens.
+/// Empty tokens are ignored, while a nonempty token outside mise's supported
+/// profile-name grammar invalidates the whole selection.
+pub fn parse_mise_env_selection(
+    value: Option<&str>,
+) -> Result<Vec<String>, InvalidMiseEnvSelection> {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut selection = Vec::new();
+    for token in value.split(',').filter(|token| !token.is_empty()) {
+        if !safe_env_name(token) {
+            return Err(InvalidMiseEnvSelection);
+        }
+        selection.push(token.to_string());
+    }
+    Ok(selection)
 }
 
 fn is_config_name(path: &str) -> bool {
@@ -245,6 +263,17 @@ pub fn config_set_identity(
     worktree: &Path,
     detected: &DetectedToolchainFiles,
 ) -> Option<ConfigSetIdentity> {
+    config_set_identity_with_mise_env(worktree_identity, worktree, detected, &[])
+}
+
+/// Build an identity that also distinguishes the validated, ordered mise
+/// profile selection used to resolve the environment.
+pub fn config_set_identity_with_mise_env(
+    worktree_identity: &str,
+    worktree: &Path,
+    detected: &DetectedToolchainFiles,
+    mise_env: &[String],
+) -> Option<ConfigSetIdentity> {
     let mut contents = detected
         .all_files()
         .into_iter()
@@ -260,7 +289,7 @@ pub fn config_set_identity(
         ));
     }
 
-    config_set_identity_from_bytes(worktree_identity, &contents)
+    config_set_identity_from_bytes_with_mise_env(worktree_identity, &contents, mise_env)
 }
 
 /// Build the same identity as [`config_set_identity`] from declaration bytes
@@ -270,6 +299,16 @@ pub fn config_set_identity(
 pub fn config_set_identity_from_bytes(
     worktree_identity: &str,
     contents: &[(String, Vec<u8>)],
+) -> Option<ConfigSetIdentity> {
+    config_set_identity_from_bytes_with_mise_env(worktree_identity, contents, &[])
+}
+
+/// Build a target-side identity from declaration bytes and the validated,
+/// ordered mise profile selection used to resolve the environment.
+pub fn config_set_identity_from_bytes_with_mise_env(
+    worktree_identity: &str,
+    contents: &[(String, Vec<u8>)],
+    mise_env: &[String],
 ) -> Option<ConfigSetIdentity> {
     if contents.is_empty() {
         return None;
@@ -287,6 +326,13 @@ pub fn config_set_identity_from_bytes(
     let mut hasher = Sha256::new();
     hash_part(&mut hasher, b"thegn-toolchain-config-v1");
     hash_part(&mut hasher, worktree_identity.as_bytes());
+    hash_part(&mut hasher, b"mise-env-selection-v1");
+    for env in mise_env {
+        if !safe_env_name(env) {
+            return None;
+        }
+        hash_part(&mut hasher, env.as_bytes());
+    }
     for (relative, bytes) in &contents {
         hash_part(&mut hasher, relative.as_bytes());
         hash_part(&mut hasher, bytes);
@@ -688,13 +734,57 @@ mod tests {
         write(dir.path(), "mise.ci.toml", "ci");
         write(dir.path(), "mise.staging.toml", "staging");
         write(dir.path(), "mise.other.toml", "other");
-        let got = DetectedToolchainFiles::detect(dir.path(), Some("ci, staging,,../x"));
+        let got = DetectedToolchainFiles::detect(dir.path(), Some("ci,staging"));
         assert_eq!(got.config_files(), &["mise.ci.toml", "mise.staging.toml"]);
 
         let identity = config_set_identity("repo/worktree", dir.path(), &got).unwrap();
         write(dir.path(), "mise.staging.toml", "edited");
         let edited = config_set_identity("repo/worktree", dir.path(), &got).unwrap();
         assert_ne!(identity.hash, edited.hash);
+    }
+
+    #[test]
+    fn mise_env_selection_validation_preserves_exact_comma_tokens() {
+        assert_eq!(
+            parse_mise_env_selection(Some("ci,staging")),
+            Ok(vec!["ci".to_string(), "staging".to_string()])
+        );
+        for invalid in ["ci, staging", "ci\t,staging", "ci,../staging", "ci staging"] {
+            assert!(parse_mise_env_selection(Some(invalid)).is_err(), "{invalid:?}");
+        }
+        assert_eq!(
+            parse_mise_env_selection(Some("ci,,staging,")),
+            Ok(vec!["ci".into(), "staging".into()])
+        );
+        assert!(config_set_identity_from_bytes_with_mise_env(
+            "repo/worktree",
+            &[("mise.ci.toml".into(), b"[env]\n".to_vec())],
+            &["ci".into(), " staging".into()],
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn reversed_mise_env_order_changes_identity() {
+        let dir = temp("env-order");
+        write(dir.path(), "mise.ci.toml", "[env]\nORDER = 'ci'\n");
+        write(dir.path(), "mise.staging.toml", "[env]\nORDER = 'staging'\n");
+        let detected = DetectedToolchainFiles::detect(dir.path(), Some("ci,staging"));
+        let forward = config_set_identity_with_mise_env(
+            "repo/worktree",
+            dir.path(),
+            &detected,
+            &["ci".into(), "staging".into()],
+        )
+        .unwrap();
+        let reverse = config_set_identity_with_mise_env(
+            "repo/worktree",
+            dir.path(),
+            &detected,
+            &["staging".into(), "ci".into()],
+        )
+        .unwrap();
+        assert_ne!(forward.hash, reverse.hash);
     }
 
     #[test]

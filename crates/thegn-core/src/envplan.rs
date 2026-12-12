@@ -103,6 +103,7 @@ pub enum Tier {
 /// where the repo files aren't local. Run with `cd <workdir> && sh -c ...`;
 /// parse with [`detect_from_probe`]. Extend both together.
 pub const DETECT_PROBE_SCRIPT: &str = r#"
+LC_ALL=C; export LC_ALL
 [ -f flake.nix ] && grep -Eq 'devShells?' flake.nix && echo FLAKE_DEVSHELL=1
 [ -f devenv.nix ] && echo DEVENV=1
 [ -f .envrc ] && echo DIRENV=1
@@ -132,10 +133,11 @@ if [ -d conf.d ] && [ ! -L conf.d ]; then
     emit_toolchain_file CONFIG "$file"
   done
 fi
-thegn_ifs=$IFS; IFS=', '; set -f
+thegn_ifs=$IFS; IFS=,; set -f
 for env in ${MISE_ENV:-}; do
   case "$env" in
-    ''|*[!A-Za-z0-9_-]*) ;;
+    '') ;;
+    *[!A-Za-z0-9_-]*) echo MISE_ENV_INVALID=1 ;;
     *) emit_toolchain_file CONFIG "mise.${env}.toml" ;;
   esac
 done
@@ -185,6 +187,11 @@ pub fn detect_from_probe(out: &str) -> EnvRequirements {
         languages,
         devcontainer: has("DEVCONTAINER"),
     }
+}
+
+/// Whether a remote detection probe accepted its ambient `MISE_ENV` selector.
+pub fn mise_env_probe_is_valid(out: &str) -> bool {
+    !out.lines().any(|line| line.trim() == "MISE_ENV_INVALID=1")
 }
 
 pub fn detect(worktree: &Path) -> EnvRequirements {
@@ -1917,14 +1924,20 @@ mod tests {
         assert_eq!(classic.tier(), Tier::Nix);
     }
 
-    #[cfg(unix)]
     #[test]
     fn probe_script_detects_every_comma_separated_mise_env_like_local_detection() {
         let d = tmp("toolchain_mise_env_list");
         for name in ["mise.ci.toml", "mise.staging.toml", "mise.other.toml"] {
             write(&d, name, "declared");
         }
-        let envs = "ci, staging,,../x";
+        let shell = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .status();
+        if !matches!(shell, Ok(status) if status.success()) {
+            return;
+        }
+        let envs = "ci,staging";
         let output = std::process::Command::new("sh")
             .arg("-c")
             .arg(DETECT_PROBE_SCRIPT)
@@ -1942,6 +1955,31 @@ mod tests {
         assert_eq!(local.toolchain_files, remote.toolchain_files);
         // best-effort: test cleanup: scratch removal must never fail the test
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn probe_marks_whitespace_and_unsupported_mise_env_tokens_invalid() {
+        let shell = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .status();
+        if !matches!(shell, Ok(status) if status.success()) {
+            return;
+        }
+        for envs in ["ci, staging", "ci,../staging", "ci\t,staging"] {
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(DETECT_PROBE_SCRIPT)
+                .env("MISE_ENV", envs)
+                .output()
+                .expect("run probe");
+            assert!(output.status.success());
+            assert!(
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .any(|line| line == "MISE_ENV_INVALID=1")
+            );
+        }
     }
 
     #[test]

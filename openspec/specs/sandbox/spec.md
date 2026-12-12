@@ -1457,6 +1457,20 @@ diagnostics.
 - **THEN** both local and remote detection include both files in the identity,
   so editing either one invalidates an earlier approval
 
+#### Scenario: MISE_ENV selector order is part of the activation identity
+
+- **WHEN** `mise.ci.toml` and `mise.staging.toml` define conflicting values and
+  `MISE_ENV` changes from `ci,staging` to `staging,ci`
+- **THEN** the activation identity and cache key change to match mise's profile
+  precedence, so a cached environment from the earlier order is not reused
+
+#### Scenario: Invalid MISE_ENV selectors cannot be evaluated
+
+- **WHEN** a nonempty `MISE_ENV` selector contains whitespace or characters
+  outside the supported profile-name grammar
+- **THEN** local and remote trust checks refuse to resolve or install the mise
+  environment
+
 ### Requirement: Launch activation never waits for mise
 
 Mise detection/resolution and target probes SHALL run off the event loop and
