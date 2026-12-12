@@ -643,14 +643,39 @@ fn section_line(lane: &Lane, action: &SuperviseAction) -> String {
 
 fn validations(row: Option<i64>, want_digest: bool, json: bool) -> Result<()> {
     let db = Db::open()?;
+    match validations_output(&db, row, want_digest, json)? {
+        ValidationsOutput::Json(value) => super::emit_json(&value),
+        ValidationsOutput::Lines(lines) => {
+            for line in lines {
+                outln!("{line}");
+            }
+            Ok(())
+        }
+    }
+}
+
+enum ValidationsOutput {
+    Json(serde_json::Value),
+    Lines(Vec<String>),
+}
+
+fn validations_output(
+    db: &Db,
+    row: Option<i64>,
+    want_digest: bool,
+    json: bool,
+) -> Result<ValidationsOutput> {
     let rows: Vec<i64> = match row {
         Some(id) => vec![id],
         None => db.dispatch_ids_with_validations()?,
     };
 
     let mut vals = Vec::new();
+    let mut lines = Vec::new();
+    let mut recorded = 0usize;
     for id in rows {
         for v in db.validations_for_dispatch(id)? {
+            recorded += 1;
             let digest = if want_digest || json {
                 db.validation_digest(id, &v.task, &v.commit_sha)?
                     .unwrap_or_default()
@@ -667,22 +692,24 @@ fn validations(row: Option<i64>, want_digest: bool, json: bool) -> Result<()> {
                     "digest": digest,
                 }));
             } else {
-                outln!("{}", validation_line(id, &v));
+                lines.push(validation_line(id, &v));
                 if want_digest && !digest.is_empty() {
                     for line in validation_digest_lines(&digest) {
-                        outln!("      {line}");
+                        lines.push(format!("      {line}"));
                     }
                 }
             }
         }
     }
     if json {
-        return super::emit_json(&serde_json::json!({ "validations": vals }));
+        return Ok(ValidationsOutput::Json(
+            serde_json::json!({ "validations": vals }),
+        ));
     }
-    if vals.is_empty() {
-        outln!("no validation runs recorded.");
+    if recorded == 0 {
+        lines.push("no validation runs recorded.".to_string());
     }
-    Ok(())
+    Ok(ValidationsOutput::Lines(lines))
 }
 
 fn validation_line(id: i64, validation: &ValidationRecord) -> String {
@@ -1187,6 +1214,43 @@ mod tests {
             assert!(!text.contains('\x1b'), "{text:?}");
             assert!(!text.contains('\x07'), "{text:?}");
             assert!(!text.contains('\u{202e}'), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn human_validations_listing_omits_the_empty_note_when_runs_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_at(&dir.path().join("sup.db")).unwrap();
+        let ValidationsOutput::Lines(empty) = validations_output(&db, None, false, false).unwrap()
+        else {
+            panic!("plain output expected");
+        };
+        assert_eq!(empty, vec!["no validation runs recorded.".to_string()]);
+
+        let id = insert_row(&db, "code", None, AgentDispatchStatus::Done);
+        db.record_validation(
+            &thegn_core::db_pipeline_supervise::ValidationOutcome {
+                dispatch_id: id,
+                task: "tests",
+                commit_sha: HEAD,
+                class: thegn_core::pipeline_validate::ValidationClass::Green,
+                exit_code: Some(0),
+                digest: "ok",
+            },
+            1,
+        )
+        .unwrap();
+        for row in [None, Some(id)] {
+            let ValidationsOutput::Lines(lines) =
+                validations_output(&db, row, true, false).unwrap()
+            else {
+                panic!("plain output expected");
+            };
+            assert!(lines[0].contains("tests"), "{lines:?}");
+            assert!(
+                !lines.iter().any(|line| line.contains("no validation runs")),
+                "listed runs must not also claim none were recorded: {lines:?}"
+            );
         }
     }
 

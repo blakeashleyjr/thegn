@@ -39,7 +39,11 @@ shared; activating it opens a detail popup listing the shares (the
 From the command line, `thegn share stop <port>` tears down a Tailscale share
 and removes its saved record only after teardown is confirmed; on failure it
 exits nonzero and keeps the record so you can retry. A share started by a
-foreground `thegn share start` ends when that command is interrupted. Use
+foreground `thegn share start` ends when that command is interrupted; if the
+tunnel client cannot be confirmed stopped, the command exits nonzero and keeps
+the saved record as `failed`. If the tunnel client exits on its own, `share
+start` removes the record and exits nonzero, because the port is no longer
+shared. Use
 `thegn share stop <port> --forget` only to remove the saved record; it does not
 touch the tunnel.
 On Linux, `thegn share list` marks a share whose `thegn share start` process
