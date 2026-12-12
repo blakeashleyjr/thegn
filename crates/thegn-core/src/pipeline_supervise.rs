@@ -179,6 +179,12 @@ pub enum EscalationReason {
         /// The stage whose output cannot be validated.
         stage: String,
     },
+    /// A passing validation is required, but the stage has no validation tasks
+    /// to produce the required result.
+    ValidationTasksMissing {
+        /// The stage whose `validate` list is empty.
+        stage: String,
+    },
     /// The chart names a `next` stage that is not configured — config drifted
     /// under a running pipeline.
     StageMissing {
@@ -196,6 +202,7 @@ impl EscalationReason {
             Self::AwaitingApproval { .. } => "awaiting-approval",
             Self::HandoffIncomplete { .. } => "handoff-incomplete",
             Self::ValidationNotPermitted { .. } => "validation-not-permitted",
+            Self::ValidationTasksMissing { .. } => "validation-tasks-missing",
             Self::StageMissing { .. } => "stage-missing",
         }
     }
@@ -229,6 +236,10 @@ impl EscalationReason {
                 "stage {stage} requires a passing validation result, but \
                  [pipeline.supervisor] validate_on_exit is false so nothing will ever record \
                  one — set validate_on_exit = true, or drop the {:?} requirement",
+                Requirement::ValidationGreen.as_str()
+            ),
+            Self::ValidationTasksMissing { stage } => format!(
+                "stage {stage} requires {:?}, but its `validate` list has no entries; add a validation task or remove the requirement",
                 Requirement::ValidationGreen.as_str()
             ),
             Self::StageMissing { name } => {
@@ -460,16 +471,17 @@ fn plan_one(
         return hold(row, "the row's stage is not in the configured chart");
     };
 
-    // 5. A row whose next stage was already dispatched has handed the lane
-    //    on. Several rows of one lane share a worktree, so the child's commits
-    //    move this row's tip too: re-validating here would run tasks in a
-    //    worktree the child's worker may still be writing, and blame this row
-    //    for the child's in-progress tree. Checked before validation for that
-    //    reason, not merely before advancing.
-    if let Some(next_name) = stage.next_name()
-        && lane.child_stages.iter().any(|c| c == next_name)
+    // 5. A recorded child at a different stage means this row handed the lane
+    //    on. Keep using that durable handoff even if the chart's `next` changes
+    //    while the child runs. Same-stage children can be chunks or retries and
+    //    do not prove a handoff. Several rows of one lane share a worktree, so
+    //    re-validating here could run tasks in the child's live tree.
+    if lane
+        .child_stages
+        .iter()
+        .any(|child_stage| child_stage != &lane.stage)
     {
-        return hold(row, "the next stage has already been dispatched");
+        return hold(row, "a later stage has already been dispatched");
     }
 
     // 6. Validation: is anything still owed for the lane's CURRENT tip?
@@ -668,7 +680,7 @@ fn check(
             .is_live(),
         };
         if !ok {
-            return Err(unmet(lane, req, sup));
+            return Err(unmet(lane, req, declared, sup));
         }
         met.push(req);
     }
@@ -680,16 +692,26 @@ fn check(
 /// A missing approval is categorically different from a missing artifact: the
 /// first is the pipeline working as designed and waiting for a person, the
 /// second is a broken handoff. Only the first rings the doorbell.
-fn unmet(lane: &LaneFacts, req: Requirement, sup: &Supervisor) -> EscalationReason {
+fn unmet(
+    lane: &LaneFacts,
+    req: Requirement,
+    declared: &[&str],
+    sup: &Supervisor,
+) -> EscalationReason {
     match req {
         Requirement::Approval => EscalationReason::AwaitingApproval {
             stage: lane.stage.clone(),
             commit_sha: lane.head_sha.clone(),
         },
-        // Reachable only with `validate_on_exit = false` (config validation
-        // refuses that combination, but a config can be loaded without an
-        // explicit validate pass). Calling it a broken handoff would point the
-        // reader at the work instead of at the setting.
+        Requirement::ValidationGreen if declared.is_empty() => {
+            EscalationReason::ValidationTasksMissing {
+                stage: lane.stage.clone(),
+            }
+        }
+        // With tasks declared, config validation refuses this combination,
+        // but a chart can be loaded without an explicit validate pass.
+        // Calling it a broken handoff would point the reader at the work
+        // instead of at the setting.
         Requirement::ValidationGreen if !sup.validate_on_exit => {
             EscalationReason::ValidationNotPermitted {
                 stage: lane.stage.clone(),
@@ -701,21 +723,20 @@ fn unmet(lane: &LaneFacts, req: Requirement, sup: &Supervisor) -> EscalationReas
 
 /// Do two RECORDED commit strings name the same commit?
 ///
-/// Exact (case-insensitive) equality, deliberately **unlike**
-/// [`crate::pipeline_approval`]'s prefix-aware comparison, and the difference
-/// is the point:
+/// Full-string equality after trimming, ignoring case, deliberately **unlike**
+/// the prefix-aware comparison used for approvals:
 ///
 /// * an **approval** may be typed by a person, who has a `rev-parse --short`
 ///   sha to hand, so it must match a full tip by prefix;
 /// * a **validation record** is written by machine from the full tip, and is
-///   keyed in SQLite on exact `commit_sha` equality.
+///   intended to identify that full tip.
 ///
-/// Matching those reads by prefix while writing them by equality is an
-/// asymmetry with a live failure mode: if any writer ever recorded an
-/// abbreviated sha, every run would insert a *new* row at `attempts = 1`, the
-/// newest would always be found, the retry budget would never be reached, and
-/// the lane would re-validate forever. Exact matching here keeps read and write
-/// keyed identically.
+/// SQLite keys validation rows on the unnormalized `commit_sha`. Therefore a
+/// preexisting result that differs only by case or outer whitespace can match
+/// here but have a different storage key from the full, trimmed SHA written by
+/// the executor. The first retry then creates a canonical row at attempt one;
+/// later retries upsert that row and increment its budget. Abbreviated SHAs do
+/// not match this full-string comparison.
 ///
 /// An empty or too-short string matches nothing — an unrecorded commit must
 /// never read as "matches the current tip".
@@ -1463,6 +1484,9 @@ mod tests {
             EscalationReason::ValidationNotPermitted {
                 stage: "code".into(),
             },
+            EscalationReason::ValidationTasksMissing {
+                stage: "code".into(),
+            },
             EscalationReason::StageMissing { name: "n".into() },
         ];
         let mut rt: Vec<&str> = reasons.iter().map(EscalationReason::token).collect();
@@ -1500,7 +1524,16 @@ mod tests {
                 !action.is_mutating(),
                 "validate_on_exit={validate_on_exit}: nothing was validated, yet {action:?}"
             );
-            assert_eq!(action.token(), "escalate", "{action:?}");
+            match action {
+                SuperviseAction::Escalate { why, .. } => {
+                    assert_eq!(why.token(), "validation-tasks-missing");
+                    let message = why.explain();
+                    assert!(message.contains("code"), "{message}");
+                    assert!(message.contains("validate"), "{message}");
+                    assert!(message.contains("no entries"), "{message}");
+                }
+                other => panic!("expected configuration escalation, got {other:?}"),
+            }
         }
     }
 
@@ -1517,7 +1550,30 @@ mod tests {
         assert!(matches!(
             action,
             SuperviseAction::Hold {
-                why: "the next stage has already been dispatched",
+                why: "a later stage has already been dispatched",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_recorded_stage_handoff_still_guards_validation_after_the_chart_changes() {
+        // `code` dispatched `review` into the shared worktree. If the chart
+        // changes `code.next` to `verify` while review is running, the
+        // recorded stage handoff must still prevent validation in that tree.
+        let mut l = lane("code");
+        l.validations = vec![green("nextest", OLD)];
+        l.child_stages = vec!["review".into()];
+        let mut p = chart();
+        p.stages[0].next = Some("verify".into());
+        p.stages.push(stage("verify", None));
+
+        let action = plan(&[l], &p, &sup(), NOW).pop().unwrap();
+        assert_eq!(action.token(), "hold", "{action:?}");
+        assert!(matches!(
+            action,
+            SuperviseAction::Hold {
+                why: "a later stage has already been dispatched",
                 ..
             }
         ));
