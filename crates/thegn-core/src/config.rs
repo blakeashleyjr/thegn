@@ -8080,38 +8080,23 @@ pub use crate::config_repo::{
 };
 pub use crate::config_validate::validate_str;
 
-/// Return the first repo overlay that contains a top-level `automations` key.
-/// Parsing into a generic value is detection-only; the content is never
-/// deserialized as [`AutomationsConfig`] or merged into [`Config`].
+/// Return the unambiguous repo overlay if it contains a top-level
+/// `automations` key. Parsing into a generic value is detection-only; the
+/// content is never deserialized as [`AutomationsConfig`] or merged into
+/// [`Config`].
 fn repo_overlay_with_automations(repo_root: &std::path::Path) -> Option<PathBuf> {
-    for (ext, kind) in [
-        ("toml", "toml"),
-        ("yaml", "yaml"),
-        ("yml", "yaml"),
-        ("json", "json"),
-    ] {
-        let path = repo_root.join(format!(".thegn.{ext}"));
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let value = match kind {
-            "toml" => toml::from_str::<toml::Value>(&text)
-                .ok()
-                .and_then(|value| serde_json::to_value(value).ok()),
-            "yaml" => serde_saphyr::from_str::<serde_json::Value>(&text).ok(),
-            _ => serde_json::from_str::<serde_json::Value>(&text).ok(),
-        };
-        return value
-            .and_then(|value| value.as_object().map(|map| map.contains_key("automations")))
-            .filter(|present| *present)
-            .map(|_| path);
-    }
-    None
+    let discovery = crate::config_repo::discover_repo_overlay(repo_root);
+    let candidate = discovery.selected()?;
+    crate::config_repo::parse_overlay_value(&candidate.body, candidate.format)
+        .ok()
+        .and_then(|value| value.as_object().map(|map| map.contains_key("automations")))
+        .filter(|present| *present)
+        .map(|_| candidate.path.clone())
 }
 
-/// Load and parse a repo-root `.thegn.*` overlay, if present. Tries TOML,
-/// YAML, then JSON (first existing file wins); parse errors warn and are ignored
-/// so a malformed repo file never blocks opening a worktree.
+/// Load and parse the sole repo-root `.thegn.*` overlay, if present. Ambiguous
+/// candidates are refused; parse errors warn and are ignored so a malformed
+/// repo file never blocks opening a worktree.
 pub(crate) fn load_repo_overlay(repo_root: &std::path::Path) -> Option<RepoConfigFile> {
     crate::config_repo::load_repo_overlay(repo_root)
 }
@@ -8139,6 +8124,11 @@ pub use crate::config_repo::RepoOverlayParseError;
 /// changes placement is never silent.
 pub fn repo_overlay_parse_error(repo_root: &Path) -> Option<RepoOverlayParseError> {
     crate::config_repo::repo_overlay_parse_error(repo_root)
+}
+
+/// Return the conflict diagnostic when multiple repo overlay formats exist.
+pub fn repo_overlay_conflict(repo_root: &Path) -> Option<String> {
+    crate::config_repo::discover_repo_overlay(repo_root).conflict_message()
 }
 
 // Compatibility shim for the config unit tests and existing private callers;

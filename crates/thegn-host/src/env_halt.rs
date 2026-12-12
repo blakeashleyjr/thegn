@@ -56,6 +56,21 @@ pub fn env_halt_reason(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
     for w in cfg.repo_automation_warnings(&repo_root) {
         tracing::warn!(target: "thegn::config", path = %repo_root.display(), "{w}");
     }
+    if let Some(conflict) = thegn_core::config::repo_overlay_conflict(&repo_root) {
+        tracing::warn!(
+            target: "thegn::sandbox",
+            path = %repo_root.display(),
+            "HALT: {conflict}"
+        );
+        return Some(SandboxHalt {
+            env_name: "ambiguous repo overlay".to_string(),
+            placement: "unknown".to_string(),
+            reason: conflict,
+            ask: false,
+            dormant: None,
+            sealed_home: false,
+        });
+    }
     if let Some(pe) = thegn_core::config::repo_overlay_parse_error(&repo_root)
         && !pe.selected_env.is_empty()
         && let Some(envc) = cfg.env.get(&pe.selected_env)
@@ -323,7 +338,8 @@ pub(crate) fn remedy_text(class: HaltClass, env_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        HaltClass, classify_halt, remedy_text, unreadable_selection_halt, unresolved_env_reason,
+        HaltClass, classify_halt, env_halt_reason, remedy_text, unreadable_selection_halt,
+        unresolved_env_reason,
     };
     use crate::agent::SandboxHalt;
 
@@ -336,6 +352,22 @@ mod tests {
             dormant: None,
             sealed_home: false,
         }
+    }
+
+    #[test]
+    fn pane_halts_and_names_conflicting_repo_overlay_formats() {
+        let _state = crate::testenv::IsolatedState::new();
+        let repo = tempfile::tempdir().unwrap();
+        let toml_path = repo.path().join(".thegn.toml");
+        let yaml_path = repo.path().join(".thegn.yaml");
+        std::fs::write(&toml_path, "env = \"remote\"\n").unwrap();
+        std::fs::write(&yaml_path, "env: remote\n").unwrap();
+
+        let worktree = repo.path().to_string_lossy();
+        let halt = env_halt_reason(&thegn_core::config::Config::default(), worktree.as_ref())
+            .expect("ambiguous repo placement must halt pane admission");
+        assert!(halt.reason.contains(&toml_path.display().to_string()));
+        assert!(halt.reason.contains(&yaml_path.display().to_string()));
     }
 
     #[test]

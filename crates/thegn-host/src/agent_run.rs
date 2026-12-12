@@ -919,6 +919,11 @@ fn effective_agent_sandbox_at(
     repo_root: &std::path::Path,
     worktree: &std::path::Path,
 ) -> Result<thegn_core::config::SandboxConfig, String> {
+    if let Some(conflict) = thegn_core::config::repo_overlay_conflict(repo_root) {
+        return Err(format!(
+            "refusing to run the queued agent without the repo's sandbox policy: {conflict}"
+        ));
+    }
     if let Some(parse_error) = thegn_core::config::repo_overlay_parse_error(repo_root) {
         return Err(format!(
             "{} failed to parse; refusing to run the queued agent without the repo's sandbox policy",
@@ -2367,6 +2372,29 @@ mod tests {
             dispatch,
             AgentDispatch::InfraHold(reason) if reason.contains("requires a sandbox that hides $HOME")
         ));
+    }
+
+    #[test]
+    fn queue_agent_holds_for_conflicting_repo_overlay_formats() {
+        let _state = crate::testenv::IsolatedState::new();
+        let repo = tempfile::tempdir().unwrap();
+        let toml_path = repo.path().join(".thegn.toml");
+        let yaml_path = repo.path().join(".thegn.yaml");
+        std::fs::write(&toml_path, "[sandbox]\nnetwork = \"none\"\n").unwrap();
+        std::fs::write(&yaml_path, "sandbox:\n  network: none\n").unwrap();
+        let full = thegn_core::config::Config::default();
+
+        let effective = effective_agent_sandbox_at(&full, repo.path(), repo.path());
+        let dispatch = agent_floor_gate_with_effective(
+            &full,
+            repo.path().to_str().unwrap(),
+            thegn_core::config::IsolationFloor::Off,
+            thegn_core::config::OnFloorMiss::Degrade,
+            effective,
+        );
+        assert!(matches!(dispatch, AgentDispatch::InfraHold(reason)
+            if reason.contains(&toml_path.display().to_string())
+                && reason.contains(&yaml_path.display().to_string())));
     }
 
     #[test]

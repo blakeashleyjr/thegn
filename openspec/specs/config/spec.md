@@ -167,9 +167,10 @@ type, and `config set` MUST retain its atomic rollback behavior.
 
 ### Requirement: One configuration format per trust tier
 
-The trusted layers (main file, profile overlay) SHALL be TOML only. The
-repo-root overlay SHALL be read from `.thegn.toml`, `.thegn.yaml`,
-`.thegn.yml`, or `.thegn.json`. Exactly one readable candidate may be loaded.
+The main file and profile overlay SHALL accept TOML, YAML/YML, or JSON using
+the same schema. The repo-root overlay SHALL be read from `.thegn.toml`,
+`.thegn.yaml`, `.thegn.yml`, or `.thegn.json`. Exactly one readable candidate
+may be loaded.
 When more than one `.thegn.*` candidate exists in a repo root, the
 load MUST refuse all of them and report the candidate paths without echoing
 file contents.
@@ -179,11 +180,12 @@ file contents.
 - **WHEN** a repo root contains both `.thegn.toml` and `.thegn.yaml`
 - **THEN** neither file is applied and the diagnostic names both paths
 
-#### Scenario: YAML is not read at the trusted layers
+#### Scenario: YAML is read at trusted layers
 
 - **WHEN** `$XDG_CONFIG_HOME/thegn/` contains a `config.yaml` and no
   `config.toml`
-- **THEN** the load proceeds on defaults exactly as if no config file existed
+- **THEN** the YAML file is loaded using the same schema and precedence as
+  `config.toml`
 
 ### Requirement: Doctor reports configuration health
 
