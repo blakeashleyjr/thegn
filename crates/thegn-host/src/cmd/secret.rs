@@ -438,6 +438,13 @@ fn ssh_rotate(cfg: &Config, account: Option<&str>, dry_run: bool) -> Result<()> 
             "dry run: {} key scope(s), {} live authorization(s)",
             summary.scopes, summary.instances
         ));
+    } else if summary.recovered > 0 {
+        msg::info(&format!(
+            "settled {} interrupted rotation(s) without generating a new key; rotated {} of {} key scope(s); re-run `thegn secret ssh rotate` to rotate the rest",
+            summary.recovered,
+            summary.scopes - summary.recovered,
+            summary.scopes
+        ));
     } else {
         msg::info(&format!(
             "rotated {} key scope(s) across {} live authorization(s)",

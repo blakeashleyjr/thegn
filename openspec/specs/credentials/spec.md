@@ -146,7 +146,8 @@ scope, verify connectivity with the new key before de-authorizing the old one,
 and roll back replacement authorization on authorization/verification failure.
 Before any remote mutation, a value-free recovery entry SHALL persist the
 replacement path/fingerprint and planned retiring path; any interrupted or
-incomplete cleanup remains visible and retryable. A later de-authorization
+incomplete cleanup remains visible and retryable; a pass that only settles an
+interrupted rotation SHALL report it as recovered, not rotated. A later de-authorization
 failure SHALL re-authorize the old key everywhere before local rollback; if
 that repair is incomplete, the verified replacement stays canonical and the
 retiring key remains recorded as auxiliary recovery custody so no instance is
