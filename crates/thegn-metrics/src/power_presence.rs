@@ -32,8 +32,12 @@ fn has_mains(root: &Path) -> bool {
     };
 
     supplies.take(64).flatten().any(|supply| {
-        std::fs::read_to_string(supply.path().join("type"))
-            .is_ok_and(|kind| matches!(kind.trim(), "Mains" | "USB"))
+        std::fs::read_to_string(supply.path().join("type")).is_ok_and(|kind| {
+            // Same rule as the power-supply collector: every USB variant
+            // (`USB_C`, `USB_PD`, `USB_PD_DRP`, `USB_DCP`, ...) is a USB source.
+            let kind = kind.trim();
+            kind == "Mains" || kind.starts_with("USB")
+        })
     })
 }
 
@@ -104,6 +108,24 @@ mod tests {
             let root = temp.path().join(name.replace(' ', "-"));
             setup(&root);
             assert_eq!(probe(&root), expected, "unexpected probe result for {name}");
+        }
+    }
+
+    /// Kernels report USB-C and PD adapters as `USB_C`, `USB_PD` or
+    /// `USB_PD_DRP`; the power-supply collector counts all of them as USB, so
+    /// the presence probe must too.
+    #[test]
+    fn power_presence_probe_accepts_usb_type_variants() {
+        let temp = tempfile::tempdir().unwrap();
+        for kind in ["USB_C", "USB_PD", "USB_PD_DRP", "USB_DCP"] {
+            let root = temp.path().join(kind);
+            mkdir(&root, "class/power_supply/ucsi-source-psy-1");
+            write(
+                &root,
+                "class/power_supply/ucsi-source-psy-1/type",
+                &format!("{kind}\n"),
+            );
+            assert!(probe(&root), "{kind} is a USB power source");
         }
     }
 

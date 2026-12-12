@@ -136,7 +136,7 @@ pub(crate) fn aggregate<'a>(
     let mut physical = (0u64, 0u64);
     let mut all = (0u64, 0u64);
     for (name, rx_bps, tx_bps) in readings {
-        if name == "lo" || name.starts_with("lo") {
+        if crate::net_medium::is_loopback(name) {
             continue;
         }
         all.0 += rx_bps;
@@ -372,5 +372,22 @@ mod tests {
         assert!(rows.iter().all(|row| row.physical && row.up.is_none()));
         assert_eq!(physical, all);
         assert_eq!(all, (6, 11));
+    }
+
+    /// A real link whose name merely starts with `lo` (6LoWPAN's `lowpan0`)
+    /// must be listed and counted; only `lo` and `lo0`-style names are loopback.
+    #[test]
+    fn lo_prefixed_real_link_is_listed_and_counted() {
+        let (rows, physical, all) = aggregate(
+            [("lowpan0", 4, 8), ("lo0", 100, 100), ("lo", 100, 100)].into_iter(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            false,
+        );
+        assert_eq!(
+            rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+            ["lowpan0"]
+        );
+        assert_eq!((physical, all), ((4, 8), (4, 8)));
     }
 }

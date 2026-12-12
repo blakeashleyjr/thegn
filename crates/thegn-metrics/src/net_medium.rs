@@ -135,8 +135,11 @@ fn selection(medium: NetMedium, iface: Option<String>, reason: MediumReason) -> 
     }
 }
 
-fn is_loopback(name: &str) -> bool {
-    name == "lo" || name.starts_with("lo")
+/// `lo` (Linux) or `lo<digits>` (`lo0` on macOS/BSD). A bare `lo` prefix is
+/// not enough: `lowpan0` and user-named links such as `lomain` are real links.
+pub(crate) fn is_loopback(name: &str) -> bool {
+    name.strip_prefix("lo")
+        .is_some_and(|unit| unit.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn is_physical(medium: NetMedium) -> bool {
@@ -241,6 +244,19 @@ mod tests {
         for (name, facts, expected) in fixtures {
             assert_eq!(select_medium(&facts), expected, "{name}");
         }
+    }
+
+    /// Only `lo` and `lo<digits>` are loopback; a 6LoWPAN link named
+    /// `lowpan0` that carries the default route must still be selected.
+    #[test]
+    fn lo_prefixed_real_link_is_not_treated_as_loopback() {
+        assert!(super::is_loopback("lo"));
+        assert!(super::is_loopback("lo0"));
+        assert!(!super::is_loopback("lowpan0"));
+        assert!(!super::is_loopback("local-lan"));
+        let selected = select_medium_explained(&[fact("lowpan0", NetMedium::Unknown, true, true)]);
+        assert_eq!(selected.reason, MediumReason::DefaultRouteNotPhysical);
+        assert_eq!(selected.iface.as_deref(), Some("lowpan0"));
     }
 
     #[test]
