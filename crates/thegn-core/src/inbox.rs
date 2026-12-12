@@ -67,13 +67,19 @@ pub const FIRST_POLL_SURFACE: usize = 20;
 const MAX_DUE_CHARS: usize = 32;
 
 /// Characters stripped outright: C0/C1 controls (whitespace controls become a
-/// space first, see [`sanitize_text`]), zero-width and directional marks,
-/// bidi embeddings/overrides/isolates, and the BOM.
+/// space first, see [`sanitize_text`]), zero-width and directional marks
+/// (including the Arabic letter mark), the word joiner and invisible
+/// operators, bidi embeddings/overrides/isolates, and the BOM.
 fn stripped(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
         )
 }
 
@@ -332,6 +338,17 @@ mod tests {
         assert_eq!(sanitize_text("\u{2028}a\u{00A0}\u{3000}b", 100), "a b");
         assert_eq!(sanitize_text("", 10), "");
         assert_eq!(sanitize_text(" \u{200B} ", 10), "");
+    }
+
+    #[test]
+    fn sanitize_text_strips_arabic_letter_mark_and_invisible_joiners() {
+        assert_eq!(
+            sanitize_text(
+                "a\u{061C}b\u{2060}c\u{2061}d\u{2062}e\u{2063}f\u{2064}g",
+                100
+            ),
+            "abcdefg"
+        );
     }
 
     #[test]
