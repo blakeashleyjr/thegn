@@ -121,34 +121,46 @@ const MAX_TAIL_CHARS: usize = 240;
 /// dropped and the result is bounded, because the bytes come from a remote
 /// host and end up in chrome text.
 fn stderr_tail(stderr: &str) -> String {
-    let line = stderr
-        .split(['\n', '\r'])
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("");
-    let mut clean = String::with_capacity(line.len().min(MAX_TAIL_CHARS * 4));
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' && chars.peek() == Some(&'[') {
-            // CSI sequence (colour, cursor): drop it through its final byte.
-            chars.next();
-            for f in chars.by_ref() {
-                if ('@'..='~').contains(&f) {
-                    break;
+    for line in stderr.split(['\n', '\r']).rev() {
+        let mut clean = String::with_capacity(MAX_TAIL_CHARS);
+        let mut clean_chars = 0;
+        let mut overflow = false;
+        let mut started = false;
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' && chars.peek() == Some(&'[') {
+                // CSI sequence (colour, cursor): drop it through its final byte.
+                chars.next();
+                for f in chars.by_ref() {
+                    if ('@'..='~').contains(&f) {
+                        break;
+                    }
+                }
+            } else if !c.is_control() {
+                if !started && c.is_whitespace() {
+                    continue;
+                }
+                started = true;
+                if clean_chars < MAX_TAIL_CHARS {
+                    clean.push(c);
+                    clean_chars += 1;
+                } else {
+                    overflow = true;
                 }
             }
-        } else if !c.is_control() {
-            clean.push(c);
         }
+        let clean = clean.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        if overflow || clean.chars().count() > MAX_TAIL_CHARS {
+            let mut cut: String = clean.chars().take(MAX_TAIL_CHARS - 1).collect();
+            cut.push('\u{2026}');
+            return cut;
+        }
+        return clean.to_string();
     }
-    let clean = clean.trim();
-    if clean.chars().count() > MAX_TAIL_CHARS {
-        let mut cut: String = clean.chars().take(MAX_TAIL_CHARS - 1).collect();
-        cut.push('\u{2026}');
-        cut
-    } else {
-        clean.to_string()
-    }
+    String::new()
 }
 
 /// One-line human error for a failed exec, naming the real cause. Replaces the
@@ -170,12 +182,17 @@ pub fn describe_exec_failure(
         };
     }
     match exit_code {
-        Some(255) if tail.is_empty() => {
-            format!("{label}: ssh transport dropped (exit 255, no stderr) — network flap?")
-        }
-        Some(255) => match classify_exec(exit_code, false, stderr) {
-            ErrorClass::Permanent => format!("{label}: ssh refused — {tail}"),
-            ErrorClass::Transient => format!("{label}: ssh transport error (exit 255) — {tail}"),
+        Some(255) => match (classify_exec(exit_code, false, stderr), tail.is_empty()) {
+            (ErrorClass::Permanent, true) => {
+                format!("{label}: ssh refused (exit 255, no stderr)")
+            }
+            (ErrorClass::Permanent, false) => format!("{label}: ssh refused — {tail}"),
+            (ErrorClass::Transient, true) => {
+                format!("{label}: ssh transport dropped (exit 255, no stderr) — network flap?")
+            }
+            (ErrorClass::Transient, false) => {
+                format!("{label}: ssh transport error (exit 255) — {tail}")
+            }
         },
         None => {
             if tail.is_empty() {
@@ -300,6 +317,12 @@ mod tests {
     }
 
     #[test]
+    fn formatting_only_stderr_tail_keeps_the_refusal_and_message() {
+        let s = describe_exec_failure("connect", Some(255), false, "Permission denied\n\x1b[0m\n");
+        assert_eq!(s, "connect: ssh refused — Permission denied");
+    }
+
+    #[test]
     fn describe_transient_with_stderr() {
         let s = describe_exec_failure(
             "connect",
@@ -369,5 +392,12 @@ mod tests {
         let s = describe_exec_failure("x", Some(1), false, "warning: a\nerror: the cause\n  \n");
         assert!(s.contains("error: the cause"), "{s}");
         assert!(!s.contains("warning"), "{s}");
+    }
+
+    #[test]
+    fn stderr_tail_caps_long_lines_and_marks_truncation() {
+        let s = stderr_tail(&"x".repeat(MAX_TAIL_CHARS * 10));
+        assert_eq!(s.chars().count(), MAX_TAIL_CHARS);
+        assert!(s.ends_with('\u{2026}'));
     }
 }

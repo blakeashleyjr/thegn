@@ -28,6 +28,10 @@ pub trait NotificationStore {
     /// claim. Used to re-arm on recovery and to discard prior reset periods.
     fn rearm_usage_alerts(&self, account_window: &str, keep_claim_key: Option<&str>) -> Result<()>;
 
+    /// Retire claims belonging to one ended reset period, preserving claims
+    /// already recorded for later periods of the same account window.
+    fn rearm_usage_alert_period(&self, account_window: &str, ended_period: i64) -> Result<()>;
+
     /// Append a notification.  Returns the new row id.
     fn put_notification(
         &self,
