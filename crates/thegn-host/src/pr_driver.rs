@@ -1425,8 +1425,8 @@ fn refresh_review_tasks(
     }
     for upsert in plan.upserts {
         let revised = upsert.existing_id.is_some();
-        match db.upsert_review_task(&upsert) {
-            Ok(_) => {
+        match db.upsert_review_task_with_change(&upsert) {
+            Ok((_, true)) => {
                 if let Err(error) = db.put_review_task_queued_notification(&upsert.event, revised) {
                     tracing::warn!(target: "thegn::prq", %error, source = %upsert.source_key, "review task notification failed");
                 }
@@ -1439,6 +1439,7 @@ fn refresh_review_tasks(
                 );
                 out.review_events.push((upsert.event, revised));
             }
+            Ok((_, false)) => {}
             Err(error) => out.warnings.push(format!(
                 "PR #{} review task could not be persisted: {error}",
                 item.number

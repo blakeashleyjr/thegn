@@ -21,6 +21,12 @@ impl Db {
     /// Insert or revise one durable task, admitting new active rows only below
     /// [`Db::ROSTER_ACTIVE_LIMIT`]; revising an active row is always allowed.
     pub fn upsert_review_task(&self, task: &ReviewTaskUpsert) -> Result<i64> {
+        Ok(self.upsert_review_task_with_change(task)?.0)
+    }
+
+    /// Insert or revise a task and report whether this snapshot changed its
+    /// durable revision. The check runs under the same write lock as the upsert.
+    pub fn upsert_review_task_with_change(&self, task: &ReviewTaskUpsert) -> Result<(i64, bool)> {
         let base = self.conn();
         let tx = if base.is_autocommit() {
             Some(rusqlite::Transaction::new_unchecked(
@@ -38,13 +44,24 @@ impl Db {
             AgentDispatchStatus::WaitingHuman,
             AgentDispatchStatus::PrOpen,
         ];
-        let existing_status: Option<String> = conn
+        let existing: Option<(i64, String, Option<String>, Option<String>)> = conn
             .query_row(
-                "SELECT status FROM agent_dispatches WHERE task_kind=?1 AND source_key=?2",
+                "SELECT id,status,source_revision,pending_source_revision FROM agent_dispatches \
+                 WHERE task_kind=?1 AND source_key=?2",
                 params![REVIEW_TASK_KIND, task.source_key],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
+        if let Some((id, _, Some(source_revision), pending_source_revision)) = &existing
+            && (source_revision == &task.source_revision
+                || pending_source_revision.as_deref() == Some(task.source_revision.as_str()))
+        {
+            if let Some(tx) = tx {
+                tx.commit()?;
+            }
+            return Ok((*id, false));
+        }
+        let existing_status = existing.map(|(_, status, _, _)| status);
         let existing_status = existing_status.map(|stored| AgentDispatchStatus::parse(&stored));
         let existing_is_active = existing_status
             .as_ref()
@@ -147,7 +164,7 @@ impl Db {
         if let Some(tx) = tx {
             tx.commit()?;
         }
-        Ok(id)
+        Ok((id, true))
     }
 
     pub fn list_review_tasks(&self) -> Result<Vec<ReviewTaskRecord>> {
@@ -600,6 +617,31 @@ mod tests {
         assert_eq!(row.status, AgentDispatchStatus::Running);
         assert_eq!(row.source_revision, "r1");
         assert_eq!(row.pending_source_revision.as_deref(), Some("r2"));
+    }
+
+    #[test]
+    fn replayed_revision_preserves_parked_status_and_forge_retry_state() {
+        let db = Db::open_memory().unwrap();
+        let id = db.upsert_review_task(&task("r1", "first")).unwrap();
+        assert!(db.claim_review_task(id, "r1").unwrap());
+
+        let mut stale_plan = task("r2", "second");
+        stale_plan.status = AgentDispatchStatus::Running;
+        db.upsert_review_task(&stale_plan).unwrap();
+        assert!(db.promote_review_task_pending(id).unwrap());
+        assert!(db.claim_review_task(id, "r2").unwrap());
+        assert!(db
+            .record_review_forge_attempt(id, Some(1_234), AgentDispatchStatus::WaitingHuman)
+            .unwrap());
+
+        let (replayed_id, changed) = db.upsert_review_task_with_change(&stale_plan).unwrap();
+        assert_eq!(replayed_id, id);
+        assert!(!changed);
+        let row = db.get_review_task(id).unwrap().unwrap();
+        assert_eq!(row.source_revision, "r2");
+        assert_eq!(row.status, AgentDispatchStatus::WaitingHuman);
+        assert_eq!(row.forge_action_attempts, 1);
+        assert_eq!(row.next_forge_action_at_ms, Some(1_234));
     }
 
     fn seed_active(db: &Db, count: usize) {
