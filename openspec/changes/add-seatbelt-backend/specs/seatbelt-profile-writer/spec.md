@@ -17,3 +17,16 @@ network rules.
 - **AND** the writer escapes quotes and backslashes, rejects control
   characters and unfiltered outbound rules, and preserves the supplied rule
   order
+
+### Requirement: Bounded tagged Seatbelt denial parsing
+
+The core denial parser SHALL accept only bounded NDJSON records, retain the
+process, pid, denied operation, optional target, and recognized run tag, and
+ignore records whose tag is not known to the caller.
+
+#### Scenario: A tagged denial belongs to a known pane
+
+- **WHEN** a valid unified-log NDJSON record ends with a known pane tag and
+  describes a Seatbelt denial
+- **THEN** the parser returns the bounded denial fields and associated tag
+- **AND** malformed, oversized, non-denial, and unknown-tag records are ignored

@@ -418,6 +418,7 @@ pub mod seam;
 pub mod search;
 pub mod seatbelt_sbpl;
 pub mod seatbelt_sbpl_lint;
+pub mod seatbelt_violation;
 pub mod session_fork;
 pub mod session_migration;
 pub mod skills;
