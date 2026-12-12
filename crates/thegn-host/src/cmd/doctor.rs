@@ -6347,6 +6347,10 @@ fn merge_guard_report(cfg: &Config) {
                             "BROKEN — a framework shim is parked at .thegn-orig; \
                              invoked from there it fails migration mode"
                         }
+                        merge_guard::Fault::ChainedConflict => {
+                            "not installed — different foreign hooks are present at the slot and \
+                             .thegn-orig; neither was overwritten"
+                        }
                         merge_guard::Fault::NotInstalled => {
                             "not installed — a sandboxed merge here is unguarded"
                         }
@@ -6372,6 +6376,7 @@ fn merge_guard_json(cfg: &Config) -> serde_json::Value {
         "guard_runs": audit.map(|a| a.guard_runs()),
         "fault": audit.and_then(|a| a.fault()).map(|f| match f {
             thegn_core::merge_guard::Fault::ShimChained => "shim_chained",
+            thegn_core::merge_guard::Fault::ChainedConflict => "chained_conflict",
             thegn_core::merge_guard::Fault::NotInstalled => "not_installed",
         }),
     })

@@ -300,9 +300,12 @@ directory. It refuses a raw `git merge` of the main checkout from inside a
 sandbox and points at `thegn integrate`. Startup never prompts on the raw
 terminal or installs the hook without recorded consent. Until consent is
 recorded, your hooks are left untouched. To enable it, write `yes` to
-`thegn-merge-guard` in the git directory; write `no` to record that choice, or
+`thegn-merge-guard` in the shared git directory (the common directory reported
+by `git rev-parse --git-common-dir`); write `no` to record that choice, or
 set `[git] merge_guard = false` to disable the feature. `thegn doctor` reports
-the hook's state.
+the hook's state. If the hook slot and `.thegn-orig` hold different user hooks,
+startup preserves both and skips installation; `thegn doctor` explains how to
+combine their behavior before restarting.
 
 ## Landing work
 

@@ -1065,9 +1065,13 @@ location metadata without probing remote paths on the local host.
 The system MUST NOT create or modify a repository's `pre-merge-commit` hook
 without an owner "yes" recorded for that repository. Startup MUST NOT ask for
 consent on the raw terminal; without recorded consent, hooks remain untouched
-until the owner explicitly records a choice in the repository's git dir. A
+until the owner explicitly records a choice in the repository's common git dir. A
 non-interactive start with no recorded answer MUST leave the hooks untouched.
 A guard hook of ours already installed MAY keep being refreshed.
+When a foreign hook occupies the installation slot and `.thegn-orig` already
+preserves a different foreign hook, startup MUST preserve both files and skip
+installation. `thegn doctor` MUST report this collision and explain that the
+owner can combine both hooks' behavior into one executable before restarting.
 
 #### Scenario: First interactive start in a repo
 
@@ -1079,3 +1083,11 @@ A guard hook of ours already installed MAY keep being refreshed.
 
 - **WHEN** the recorded answer is no, or the start is non-interactive without an answer
 - **THEN** the hooks directory is not modified
+
+#### Scenario: Two distinct foreign hooks need preserving
+
+- **WHEN** different foreign hooks occupy `pre-merge-commit` and
+  `pre-merge-commit.thegn-orig`
+- **THEN** startup leaves both hooks untouched and skips guard installation
+- **AND** `thegn doctor` reports the collision and explains how to preserve
+  both hooks' behavior before restarting

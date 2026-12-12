@@ -301,8 +301,9 @@ fn read_hook(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 /// Install (or refresh) the merge-guard hook into `hooks_dir`. Idempotent; a
 /// no-op when our hook is current, chains (never clobbers) a foreign hook, and
 /// leaves a pre-commit framework owning the slot it needs. Returns the [`Plan`]
-/// it executed. Errors only on a genuine I/O failure (missing hooks dir,
-/// permissions) — callers should treat that as "skipped".
+/// it executed. Errors on I/O failure or when preserving the displaced hook
+/// would overwrite a different foreign hook already saved at `.thegn-orig` —
+/// callers should treat either as "skipped".
 pub fn install(hooks_dir: &Path) -> std::io::Result<Plan> {
     let hook = hooks_dir.join(HOOK_NAME);
     let legacy = hooks_dir.join(LEGACY_NAME);
@@ -374,6 +375,9 @@ pub enum Fault {
     /// execs it — and a shim invoked outside its own slot fails migration mode.
     /// Every `git merge` in this checkout fails on hook plumbing until it goes.
     ShimChained,
+    /// Both the hook slot and `.thegn-orig` contain different foreign hooks.
+    /// Installation preserves both and skips rather than discarding either.
+    ChainedConflict,
     /// The guard is not anywhere it will be invoked, so a sandbox merge against
     /// the canonical checkout is unguarded.
     NotInstalled,
@@ -386,8 +390,12 @@ impl Fault {
             Fault::ShimChained => {
                 "delete <hooks>/pre-merge-commit.thegn-orig (thegn removes it on next start)"
             }
+            Fault::ChainedConflict => {
+                "combine both hooks into one executable at <hooks>/pre-merge-commit, preserving \
+                 both hooks' behavior; then move the old .thegn-orig aside and restart thegn"
+            }
             Fault::NotInstalled => {
-                "write `yes` to <git-dir>/thegn-merge-guard (with [git] merge_guard = true), \
+                "write `yes` to <git-common-dir>/thegn-merge-guard (with [git] merge_guard = true), \
                  then start thegn in this repo"
             }
         }
@@ -402,6 +410,8 @@ pub struct Audit {
     pub slot: Option<HookKind>,
     pub legacy: Option<HookKind>,
     pub chained: Option<HookKind>,
+    /// Distinct foreign hooks occupy both the slot and `.thegn-orig`.
+    pub chained_conflict: bool,
 }
 
 impl Audit {
@@ -411,6 +421,10 @@ impl Audit {
             slot: slot.map(classify),
             legacy: legacy.map(classify),
             chained: chained.map(classify),
+            chained_conflict: matches!((slot, chained), (Some(slot), Some(chained))
+                if classify(slot) == HookKind::Foreign
+                    && classify(chained) == HookKind::Foreign
+                    && slot != chained),
         }
     }
 
@@ -426,6 +440,9 @@ impl Audit {
     pub fn fault(&self) -> Option<Fault> {
         if self.chained == Some(HookKind::Shim) {
             return Some(Fault::ShimChained);
+        }
+        if !self.guard_runs() && self.chained_conflict {
+            return Some(Fault::ChainedConflict);
         }
         (!self.guard_runs()).then_some(Fault::NotInstalled)
     }
@@ -909,8 +926,20 @@ exec "$INSTALL_PYTHON" -mpre_commit "${ARGS[@]}"
         // [git] merge_guard = true" — but that key defaults to true and startup
         // never installs without a recorded `yes`, so following it did nothing.
         let remedy = Fault::NotInstalled.remedy();
+        assert!(remedy.contains("<git-common-dir>"), "{remedy}");
         assert!(remedy.contains(CONSENT_FILE), "{remedy}");
         assert!(remedy.contains("yes"), "{remedy}");
+    }
+
+    #[test]
+    fn audit_reports_a_preserved_hook_collision_and_recovery() {
+        let audit = Audit::of(Some(b("#!/bin/sh\necho slot\n")), None, Some(b(USER_HOOK)));
+        assert_eq!(audit.fault(), Some(Fault::ChainedConflict));
+        let remedy = Fault::ChainedConflict.remedy();
+        assert!(remedy.contains("combine both hooks"), "{remedy}");
+        assert!(remedy.contains("preserving both hooks' behavior"), "{remedy}");
+        assert!(remedy.contains(".thegn-orig"), "{remedy}");
+        assert!(remedy.contains("restart thegn"), "{remedy}");
     }
 
     #[test]
