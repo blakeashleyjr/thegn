@@ -571,8 +571,8 @@ pub fn chord_hint_for_mode(
     let last_override = |table: &std::collections::BTreeMap<String, String>| {
         table
             .iter()
-            .filter(|(id, _)| rebinds(id))
-            .last()
+            .rev()
+            .find(|(id, _)| rebinds(id))
             .map(|(_, c)| c.clone())
     };
     for layer in cfg.effective_keybinds(None, None) {
@@ -1452,21 +1452,17 @@ fn feed_restarting(matcher: &mut SequenceMatcher, key: Key) -> MatchResult {
 /// onto one chord each, so the case rule stays — pick the spelling you mean.
 pub(crate) fn parse_chord(s: &str) -> Result<Vec<Key>, String> {
     let mut out = Vec::new();
-    // `-` doubles as a separator ("Ctrl-Alt-x") — BETWEEN word characters, or
-    // right after a modifier name when a key follows ("Ctrl-Alt-/",
-    // "Ctrl-Alt--", the display form `chord_hint_for` produces). A `-` that
-    // starts a token ("Ctrl Alt -") stays a literal key instead of dissolving
-    // into a dangling modifier.
+    // `-` doubles as a separator ("Ctrl-Alt-x", and the display form
+    // `chord_hint_for` produces: "Ctrl-Alt-/", "Ctrl-Alt--", "Alt-m-.") when
+    // it ends a non-empty token and another key follows. A `-` that starts a
+    // token ("Ctrl Alt -") stays a literal key instead of dissolving into a
+    // dangling modifier.
     let chars: Vec<char> = s.chars().collect();
     let mut normalized = String::with_capacity(s.len());
     let mut word = String::new();
     for (i, c) in chars.iter().enumerate() {
-        let next = chars.get(i + 1);
-        let separator = *c == '-'
-            && i > 0
-            && ((chars[i - 1].is_ascii_alphanumeric()
-                && next.is_some_and(|n| n.is_ascii_alphanumeric()))
-                || (is_modifier_name(&word) && next.is_some_and(|n| !n.is_whitespace())));
+        let separator =
+            *c == '-' && !word.is_empty() && chars.get(i + 1).is_some_and(|n| !n.is_whitespace());
         if separator || c.is_whitespace() {
             word.clear();
         } else {
@@ -1527,14 +1523,6 @@ pub(crate) fn parse_chord(s: &str) -> Result<Vec<Key>, String> {
     }
 
     Ok(out)
-}
-
-/// Whether `word` is a modifier token `parse_chord` accepts (case-insensitive).
-fn is_modifier_name(word: &str) -> bool {
-    matches!(
-        word.to_ascii_lowercase().as_str(),
-        "ctrl" | "control" | "alt" | "opt" | "option" | "super" | "cmd" | "mod" | "win" | "shift"
-    )
 }
 
 /// The default keymap follows a four-rule modifier grammar so every chord is
