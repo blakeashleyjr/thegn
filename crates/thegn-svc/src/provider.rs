@@ -437,6 +437,10 @@ impl std::fmt::Display for ProviderAuthExpired {
 
 impl std::error::Error for ProviderAuthExpired {}
 
+pub(crate) fn is_provider_auth_expired(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ProviderAuthExpired>().is_some()
+}
+
 /// Preserve provider-specific status meanings while unifying auth refusal at
 /// the lifecycle boundary. A 404 remains an ordinary provider error and
 /// transport failures never become authentication errors.
@@ -663,6 +667,7 @@ impl RemoteProvider for DaytonaProvider {
                     rows.len()
                 )),
                 crate::vps::Inventory::Unknown(reason) => Err(anyhow!(reason)),
+                crate::vps::Inventory::UnknownError(error) => Err(error),
             }
         })
     }
@@ -707,10 +712,16 @@ impl DaytonaProvider {
         .await;
         let body = match fetched {
             Ok(body) => body,
+            Err(error) if is_provider_auth_expired(&error) => {
+                return (Inventory::UnknownError(error), None);
+            }
             Err(error) => return (Inventory::Unknown(format!("{error:#}")), None),
         };
         let ids = match Self::parse_infos(&body) {
             Ok(ids) => ids,
+            Err(error) if is_provider_auth_expired(&error) => {
+                return (Inventory::UnknownError(error), None);
+            }
             Err(error) => return (Inventory::Unknown(format!("{error:#}")), None),
         };
         let announced = body
@@ -1189,6 +1200,13 @@ impl SpritesProvider {
             if response.status() == reqwest::StatusCode::NOT_FOUND {
                 return Ok(true);
             }
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                return Err(lifecycle_status_error(
+                    "sprites",
+                    "GET /sprites/{name} after DELETE",
+                    response.status(),
+                ));
+            }
 
             let now = tokio::time::Instant::now();
             if now >= deadline {
@@ -1309,6 +1327,13 @@ impl SpritesProvider {
                     .send()
                     .await
                 {
+                    Ok(resp) if resp.status() == reqwest::StatusCode::UNAUTHORIZED => {
+                        return Err(lifecycle_status_error(
+                            "sprites",
+                            "GET /sprites/{name} before DELETE",
+                            resp.status(),
+                        ));
+                    }
                     Ok(resp) => resp.status() == reqwest::StatusCode::NOT_FOUND,
                     Err(_) => false,
                 };
@@ -1352,6 +1377,11 @@ impl SpritesProvider {
             if status.is_success() {
                 let confirmed = match self.confirm_sprite_gone(id, budget, poll).await {
                     Ok(confirmed) => confirmed,
+                    Err(error) if is_provider_auth_expired(&error) => {
+                        return Err(error.context(format!(
+                            "sprites: cannot confirm DELETE for {id}; keeping ownership record"
+                        )));
+                    }
                     Err(error) => {
                         tracing::debug!(target: "thegn::sprites", %error, "sprites: delete confirmation GET failed");
                         false
@@ -1500,8 +1530,7 @@ impl RemoteProvider for SpritesProvider {
                             break;
                         }
                         if status == reqwest::StatusCode::UNAUTHORIZED {
-                            let error =
-                                lifecycle_status_error("sprites", "POST /sprites", status);
+                            let error = lifecycle_status_error("sprites", "POST /sprites", status);
                             if ambiguous {
                                 return Err(error.context(
                                     "sprites: an earlier create attempt may have succeeded; its ledger intent is retained",
@@ -1634,6 +1663,7 @@ impl RemoteProvider for SpritesProvider {
                 crate::vps::Inventory::Unknown(reason) => {
                     Err(auth_error.unwrap_or_else(|| anyhow!(reason)))
                 }
+                crate::vps::Inventory::UnknownError(error) => Err(auth_error.unwrap_or(error)),
             }
         })
     }
@@ -1647,11 +1677,15 @@ impl SpritesProvider {
 
     /// The typed `thegn fleet` inventory (the same paged, bounded listing).
     pub async fn sandbox_inventory(&self) -> Result<InventoryReport> {
-        InventoryReport::from_inventory(self.list_infos_detail().await.0)
+        let (inventory, _, auth_error) = self.list_infos_detail().await;
+        if let Some(error) = auth_error {
+            return Err(error);
+        }
+        InventoryReport::from_inventory(inventory)
     }
 
-    /// The name inventory plus, for `DuplicateId`, the offending name (so
-    /// `list()` can keep its legacy message).
+    /// The name inventory plus the duplicate name for legacy list errors and
+    /// any typed auth error needed by lifecycle callers.
     async fn list_inventory_detail(
         &self,
     ) -> (
@@ -1663,7 +1697,8 @@ impl SpritesProvider {
         (inventory.map_rows(|row| row.id), duplicate, auth_error)
     }
 
-    /// The typed inventory plus, for `DuplicateId`, the offending name.
+    /// The typed inventory plus duplicate-name and auth-error details retained
+    /// for the lifecycle adapter when inventory is unavailable.
     async fn list_infos_detail(
         &self,
     ) -> (
@@ -1707,15 +1742,10 @@ impl SpritesProvider {
                 let page = match page {
                     Ok(page) => page,
                     Err(error) => {
-                        let is_auth_error =
-                            error.downcast_ref::<ProviderAuthExpired>().is_some();
+                        let is_auth_error = error.downcast_ref::<ProviderAuthExpired>().is_some();
                         let message = format!("{error:#}");
                         let auth_error = if is_auth_error { Some(error) } else { None };
-                        return (
-                            Inventory::Unknown(message),
-                            None,
-                            auth_error,
-                        );
+                        return (Inventory::Unknown(message), None, auth_error);
                     }
                 };
                 if names.len().saturating_add(page.rows.len()) > crate::vps::MAX_INVENTORY_ROWS {
@@ -5236,6 +5266,7 @@ impl InventoryReport {
                 reason: reason.message().to_string(),
             }),
             Inventory::Unknown(reason) => Err(anyhow!(reason)),
+            Inventory::UnknownError(error) => Err(error),
         }
     }
 }
@@ -6051,40 +6082,44 @@ mod tests {
         DaytonaProvider::new("https://app.daytona.io/api/", "tok", "debian:stable")
     }
 
-    #[test]
-    fn lifecycle_auth_refusals_share_one_typed_error() {
-        for provider in ["sprites", "fly", "vps", "vercel", "machine0"] {
-            for status in [reqwest::StatusCode::UNAUTHORIZED] {
-                let error = lifecycle_status_error(provider, "create", status);
-                let typed = error.downcast_ref::<ProviderAuthExpired>().unwrap();
-                assert_eq!(typed.provider(), provider);
-                assert_eq!(typed.operation(), "create");
-                assert_eq!(typed.status(), status.as_u16());
-            }
+    #[tokio::test]
+    async fn sprites_lifecycle_list_preserves_auth_and_keeps_other_controls_distinct() {
+        for (status, expected_auth) in [
+            ("401 Unauthorized", true),
+            ("404 Not Found", false),
+            ("403 Forbidden", false),
+        ] {
+            let (base, server) = list_response(status, "sensitive response text").await;
+            let error = SpritesProvider::new(&base, "test-token", "sprite")
+                .list()
+                .await
+                .expect_err("failed list must be returned to lifecycle caller");
+            assert_eq!(
+                error.downcast_ref::<ProviderAuthExpired>().is_some(),
+                expected_auth,
+                "{status}: {error:#}"
+            );
+            assert!(!format!("{error:#} {error:?}").contains("sensitive response text"));
+            server.await.unwrap();
         }
     }
 
-    #[test]
-    fn lifecycle_not_found_and_ambiguous_transport_are_not_auth_expiry() {
-        let not_found = lifecycle_status_error(
-            "fly",
-            "GET",
-            reqwest::StatusCode::NOT_FOUND,
-        );
-        assert!(not_found.downcast_ref::<ProviderAuthExpired>().is_none());
-        assert!(not_found.to_string().contains("404"));
+    #[tokio::test]
+    async fn sprites_lifecycle_list_transport_failure_is_ambiguous() {
+        use tokio::net::TcpListener;
 
-        let forbidden = lifecycle_status_error(
-            "vps",
-            "POST",
-            reqwest::StatusCode::FORBIDDEN,
-        );
-        assert!(forbidden.downcast_ref::<ProviderAuthExpired>().is_none());
-        assert!(forbidden.to_string().contains("403"));
-
-        let transport = anyhow!("fly: GET: connection timed out");
-        assert!(transport.downcast_ref::<ProviderAuthExpired>().is_none());
-        assert!(transport.to_string().contains("connection timed out"));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            drop(socket);
+        });
+        let error = SpritesProvider::new(&format!("http://{address}"), "test-token", "sprite")
+            .list()
+            .await
+            .expect_err("closed control connection must fail");
+        assert!(error.downcast_ref::<ProviderAuthExpired>().is_none());
+        server.await.unwrap();
     }
 
     fn sprites() -> SpritesProvider {

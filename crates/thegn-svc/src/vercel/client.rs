@@ -5,9 +5,9 @@
 //! Custody rules (enforced here, asserted by `tests/vercel_mock.rs`):
 //! - the token is sent only as the `Authorization: Bearer` header, only to the
 //!   validated `api_base` authority, and never in a path, query or body;
-//! - error strings carry an operation label, an HTTP status and at most
-//!   [`ERROR_SNIPPET_CHARS`] sanitized characters of the response body (with
-//!   any echo of the token scrubbed), never a URL;
+//! - error strings carry an operation label and HTTP status; ordinary errors
+//!   may include a sanitized response snippet, while 401 errors use fixed
+//!   context and never retain arbitrary response text or a URL;
 //! - redirects are refused (the shared client has `Policy::none`, and a 3xx is
 //!   an error here rather than being followed by hand).
 //!
@@ -1224,15 +1224,14 @@ impl VercelClient {
         body
     }
 
-    /// The sanitized error for `status` and an already-read `body` (same text as today).
+    /// The sanitized error for `status`; a 401 retains only fixed safe context.
     fn error_from(&self, status: reqwest::StatusCode, body: &[u8], op: &str) -> anyhow::Error {
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            let context = self.snippet(&String::from_utf8_lossy(body));
             return crate::provider::lifecycle_status_error_with_context(
                 PROVIDER,
                 op,
                 status,
-                (!context.is_empty()).then_some(context),
+                Some("provider rejected the supplied credentials".to_string()),
             );
         }
         if status.is_redirection() {
@@ -1683,6 +1682,42 @@ mod tests {
         assert!(out.contains("<redacted>"));
         assert!(!out.contains('\n') && !out.contains('\r'));
         assert!(out.chars().count() <= ERROR_SNIPPET_CHARS);
+    }
+
+    #[tokio::test]
+    async fn unauthorized_response_uses_only_fixed_safe_context() {
+        let body =
+            r#"{"error":"authorization failed","token":"other-secret","key":"sensitive-looking"}"#;
+        let response = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+        let base = loopback_response(response, Duration::ZERO).await;
+        let client = VercelClient::new(
+            &base,
+            VercelToken::new("configured-token".into()),
+            Scope {
+                team_id: "team_t".into(),
+                project_id: "prj_t".into(),
+            },
+        )
+        .expect("loopback client");
+        let error = client
+            .get("tg-sensitive", false)
+            .await
+            .expect_err("401 must be returned by the lifecycle request");
+        let typed = error
+            .downcast_ref::<crate::provider::ProviderAuthExpired>()
+            .expect("typed auth refusal");
+        assert_eq!(
+            typed.context(),
+            Some("provider rejected the supplied credentials")
+        );
+        let rendered = format!("{error:#} {error:?}");
+        assert!(!rendered.contains("other-secret"), "{rendered}");
+        assert!(!rendered.contains("sensitive-looking"), "{rendered}");
+        assert!(!rendered.contains("configured-token"), "{rendered}");
     }
 
     #[test]

@@ -113,6 +113,9 @@ fn inventory_gate<T>(kind: &str, inventory: vps::Inventory<T>) -> Result<Vec<T>,
         vps::Inventory::Unknown(reason) => Err(format!(
             "vps reaper: skipped {kind}: provider inventory unknown ({reason}); no provider or ledger actions attempted"
         )),
+        vps::Inventory::UnknownError(error) => Err(format!(
+            "vps reaper: skipped {kind}: provider inventory unknown ({error:#}); no provider or ledger actions attempted"
+        )),
     }
 }
 

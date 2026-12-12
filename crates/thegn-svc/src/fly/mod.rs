@@ -340,7 +340,9 @@ impl FlyProvider {
         if !status.is_success() {
             // The remote error body is neither read nor echoed: it can reflect
             // request values, and allocating it only to discard it is waste.
-            return Err(crate::provider::lifecycle_status_error("fly", "GET", status));
+            return Err(crate::provider::lifecycle_status_error(
+                "fly", "GET", status,
+            ));
         }
         crate::provider::response_json(resp, "fly", "GET").await
     }
@@ -370,7 +372,9 @@ impl FlyProvider {
             .map_err(|error| crate::provider::redacted_transport_error("fly", "POST", &error))?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(crate::provider::lifecycle_status_error("fly", "POST", status));
+            return Err(crate::provider::lifecycle_status_error(
+                "fly", "POST", status,
+            ));
         }
         crate::provider::response_json(resp, "fly", "POST").await
     }
@@ -384,8 +388,10 @@ impl FlyProvider {
     /// 409/422 uniqueness win).
     async fn ensure_app(&self, app: &str, org_slug: &str) -> Result<()> {
         let base = self.spec.api_base()?;
-        if self.get_json(&machines::app_url(&base, app)).await.is_ok() {
-            return Ok(());
+        match self.get_json(&machines::app_url(&base, app)).await {
+            Ok(_) => return Ok(()),
+            Err(error) if crate::provider::is_provider_auth_expired(&error) => return Err(error),
+            Err(_) => {}
         }
         let body = machines::create_app_body(app, org_slug);
         match self.post_json(&machines::apps_url(&base), &body).await {
@@ -788,12 +794,8 @@ impl FlyProvider {
             }
         }
         Err(match last_status {
-            Some(status) => crate::provider::lifecycle_status_error(
-                "fly",
-                "DELETE",
-                status,
-            )
-            .context(format!("fly destroy {id}")),
+            Some(status) => crate::provider::lifecycle_status_error("fly", "DELETE", status)
+                .context(format!("fly destroy {id} (HTTP {status})")),
             None => anyhow!("fly destroy {id} failed (no response)"),
         })
     }
@@ -822,8 +824,21 @@ impl FlyProvider {
                     }),
                 Err(error) => Err(error),
             };
-            if matches!(status, Ok(status) if status == reqwest::StatusCode::NOT_FOUND) {
+            if status
+                .as_ref()
+                .is_ok_and(|status| *status == reqwest::StatusCode::NOT_FOUND)
+            {
                 return Ok(());
+            }
+            if let Ok(status) = status.as_ref()
+                && *status == reqwest::StatusCode::UNAUTHORIZED
+            {
+                return Err(crate::provider::lifecycle_status_error(
+                    "fly",
+                    "GET app after DELETE",
+                    *status,
+                )
+                .context(format!("fly destroy {id}: cannot confirm app removal")));
             }
             let now = tokio::time::Instant::now();
             if now >= deadline {
@@ -942,7 +957,9 @@ impl RemoteProvider for FlyProvider {
             // the reaper can reconcile the leak.
             intent_guard.preserve();
             if let Err(e) = self.ensure_app(&app, &admitted.org_slug).await {
-                if e.to_string().contains("failed (4") {
+                if crate::provider::is_provider_auth_expired(&e)
+                    || e.to_string().contains("failed (4")
+                {
                     thegn_core::managed_ssh::record_revoked(
                         "fly",
                         &thegn_core::managed_ssh::account_label(&self.spec.key_path),
@@ -1629,6 +1646,34 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn ensure_app_returns_auth_refusal_without_falling_through_to_create() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 2048];
+            let count = socket.read(&mut request).await.unwrap();
+            let request = String::from_utf8_lossy(&request[..count]).to_string();
+            let response =
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            socket.write_all(response).await.unwrap();
+            request
+        });
+        let mut fly_spec = spec();
+        fly_spec.api_base = format!("http://{address}");
+        let provider = FlyProvider::new(fly_spec);
+        let error = provider.ensure_app("tg-test-app", "org").await.unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<crate::provider::ProviderAuthExpired>()
+                .is_some()
+        );
+        assert!(server.await.unwrap().starts_with("GET "));
+    }
+
     /// A structurally valid (throwaway) ed25519 public key.
     const TEST_PUBKEY: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn";
@@ -1854,6 +1899,42 @@ mod tests {
             registry::read("tg-fly-leak").is_none(),
             "record must be gone after a successful teardown, not orphaned"
         );
+    }
+
+    #[tokio::test]
+    async fn create_auth_refusal_on_initial_app_lookup_clears_reservation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 2048];
+            let count = socket.read(&mut request).await.unwrap();
+            let request = String::from_utf8_lossy(&request[..count]).to_string();
+            let response =
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            socket.write_all(response).await.unwrap();
+            request
+        });
+        let base = format!("http://{address}");
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: "tg-fly-auth-refusal".into(),
+            skip_ready_wait: true,
+            ..spec()
+        });
+
+        let error = provider.create().await.unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<crate::provider::ProviderAuthExpired>()
+                .is_some()
+        );
+        assert!(registry::read("tg-fly-auth-refusal").is_none());
+        assert!(server.await.unwrap().starts_with("GET "));
     }
 
     #[tokio::test]
