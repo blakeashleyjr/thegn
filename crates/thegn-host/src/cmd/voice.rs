@@ -181,6 +181,29 @@ fn validate_credential_reference(reference: &str) -> Result<()> {
     Ok(())
 }
 
+/// English-only (`.en`) catalogue models ignore the language setting, so
+/// Whisper would transcribe other languages as English.
+fn validate_model_language(model: &str, language: &str) -> Result<()> {
+    anyhow::ensure!(
+        !model.ends_with(".en") || language == "en",
+        "model `{model}` is English-only; use a multilingual model (tiny, base, small) for language `{language}`"
+    );
+    Ok(())
+}
+
+/// The saved `model_path` setting: absolute (the dictation worker does not run
+/// in the setup shell's directory) and exactly the path given (never lossy).
+fn model_path_setting(path: PathBuf, cwd: &std::path::Path) -> Result<String> {
+    let path = if path.is_relative() && !path.starts_with("~") {
+        cwd.join(path)
+    } else {
+        path
+    };
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("model path must be UTF-8"))
+}
+
 fn remove_model(dir: &std::path::Path, name: &str) -> Result<()> {
     models::remove(dir, name)
 }
@@ -282,7 +305,13 @@ pub fn run(cfg: &Config, action: Action, config_path: PathBuf) -> Result<()> {
             voice.kind = provider;
             voice.language = language;
             voice.model = selected;
-            voice.model_path = model_path.map(|p| p.to_string_lossy().into_owned());
+            voice.model_path = match model_path {
+                Some(path) => Some(model_path_setting(
+                    path,
+                    &std::env::current_dir().context("current directory unavailable")?,
+                )?),
+                None => None,
+            };
             voice.live_preview = !final_only;
             if let Some(endpoint) = endpoint {
                 voice.endpoint = endpoint;
@@ -299,6 +328,9 @@ pub fn run(cfg: &Config, action: Action, config_path: PathBuf) -> Result<()> {
                     );
                     #[cfg(voice_native)]
                     thegn_voice::whisper::Engine::validate_language(&voice.language)?;
+                    if voice.model_path.is_none() {
+                        validate_model_language(&voice.model, &voice.language)?;
+                    }
                     let path = models::resolve(&voice)?;
                     if voice.model_path.is_some() {
                         anyhow::ensure!(path.is_file(), "local model path does not exist");
@@ -424,6 +456,33 @@ mod tests {
         assert!(validate_credential_reference("literal-token").is_err());
         assert!(thegn_svc::voice_http::validate_endpoint("http://127.0.0.1:8000/stt").is_ok());
         assert!(thegn_svc::voice_http::validate_endpoint("file:///tmp/audio").is_err());
+    }
+
+    #[test]
+    fn setup_rejects_english_only_models_for_other_languages() {
+        assert!(validate_model_language("base.en", "en").is_ok());
+        assert!(validate_model_language("base", "fr").is_ok());
+        assert!(validate_model_language("small", "auto").is_ok());
+        assert!(validate_model_language("base.en", "fr").is_err());
+        assert!(validate_model_language("tiny.en", "auto").is_err());
+    }
+
+    #[test]
+    fn setup_saves_an_absolute_model_path() {
+        let cwd = std::env::temp_dir().join("work");
+        let expected = cwd.join("models").join("ggml.bin");
+        assert_eq!(
+            model_path_setting(PathBuf::from("models").join("ggml.bin"), &cwd).unwrap(),
+            expected.to_str().unwrap()
+        );
+        assert_eq!(
+            model_path_setting(expected.clone(), std::path::Path::new("elsewhere")).unwrap(),
+            expected.to_str().unwrap()
+        );
+        assert_eq!(
+            model_path_setting(PathBuf::from("~/ggml.bin"), &cwd).unwrap(),
+            "~/ggml.bin"
+        );
     }
 
     #[test]
