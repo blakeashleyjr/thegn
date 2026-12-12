@@ -105,7 +105,9 @@ pub fn parse_ansi(input: &str) -> Vec<StyledLine> {
             }
             '\r' => {} // strip
             '\t' => run.push('\t'),
-            c if (c as u32) < 0x20 => {} // other C0 controls: strip
+            // Other C0 controls, DEL and the C1 range (U+0080–U+009F, which
+            // includes the single-char CSI/OSC introducers) are stripped.
+            c if (c as u32) < 0x20 || ('\u{7f}'..='\u{9f}').contains(&c) => {}
             c => run.push(c),
         }
     }
@@ -205,7 +207,9 @@ fn apply_sgr(params: &str, style: &mut CellStyle) {
 fn read_extended(rest: &[i64]) -> Option<(Rgb, usize)> {
     match rest.first()? {
         5 => {
-            let n = *rest.get(1)? as u8;
+            // An out-of-range index is malformed; never truncate it into a
+            // different (wrong) colour.
+            let n = u8::try_from(*rest.get(1)?).ok()?;
             Some((xterm256(n), 2))
         }
         2 => {
@@ -358,6 +362,19 @@ mod tests {
     fn c0_controls_are_dropped_but_tab_kept() {
         let line = one_line("a\u{0007}\r\tb");
         assert_eq!(line[0].text, "a\tb");
+    }
+
+    #[test]
+    fn c1_controls_and_del_are_stripped() {
+        let line = one_line("a\u{9b}2Jb\u{9d}0;x\u{9c}c\u{7f}d");
+        assert_eq!(line[0].text, "a2Jb0;xcd");
+    }
+
+    #[test]
+    fn out_of_range_256_index_is_not_truncated() {
+        // 300 as u8 would wrap to 44; it must be treated as malformed instead.
+        let line = one_line("\u{1b}[38;5;300mx");
+        assert_eq!(line[0].style.fg, None);
     }
 
     #[test]

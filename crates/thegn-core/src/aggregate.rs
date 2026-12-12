@@ -90,6 +90,8 @@ impl Aggregation {
                 .then(a.file.cmp(&b.file))
                 .then(a.line.cmp(&b.line))
                 .then(a.text.cmp(&b.text))
+                .then(a.worktree.cmp(&b.worktree))
+                .then(a.detail.cmp(&b.detail))
         });
         Aggregation { excerpts }
     }
@@ -351,6 +353,17 @@ mod tests {
         let mut shuffled = input;
         shuffled.reverse();
         assert_eq!(Aggregation::from_excerpts(shuffled), agg);
+    }
+
+    #[test]
+    fn sort_is_stable_for_same_label_different_worktrees() {
+        let mut a = ex("same", ExcerptKind::DirtyFile, "f", "t");
+        a.worktree = "/wt/one".into();
+        let mut b = a.clone();
+        b.worktree = "/wt/two".into();
+        let fwd = Aggregation::from_excerpts(vec![a.clone(), b.clone()]);
+        let rev = Aggregation::from_excerpts(vec![b, a]);
+        assert_eq!(fwd, rev);
     }
 
     #[test]
