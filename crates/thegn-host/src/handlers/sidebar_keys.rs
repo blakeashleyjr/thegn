@@ -1436,13 +1436,18 @@ impl SidebarState {
             self.expanded = false;
             self.persist("sidebar_expanded", "0");
         }
+        let min = crate::layout::SIDEBAR_MIN_WIDTH;
+        let max = crate::layout::sidebar_max_width().max(min);
         let cur = self
             .width
-            .unwrap_or_else(crate::layout::sidebar_default_cols) as i32;
-        let next = (cur + delta).clamp(
-            crate::layout::SIDEBAR_MIN_WIDTH as i32,
-            crate::layout::sidebar_max_width() as i32,
-        ) as usize;
+            .unwrap_or_else(crate::layout::sidebar_default_cols)
+            .clamp(min, max);
+        let nudged = if delta < 0 {
+            cur.saturating_sub(delta.unsigned_abs() as usize)
+        } else {
+            cur.saturating_add(delta as usize)
+        };
+        let next = nudged.clamp(min, max);
         self.width = Some(next);
         self.persist("sidebar_cols", &next.to_string());
         next

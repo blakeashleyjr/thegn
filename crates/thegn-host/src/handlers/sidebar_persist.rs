@@ -505,6 +505,29 @@ mod tests {
         assert_eq!(sb.width, Some(30), "a valid width is kept as stored");
     }
 
+    /// Widths saved on wider terminals remain intact, while layout bounds
+    /// the requested width to the current terminal before shrinking columns.
+    #[test]
+    fn loaded_wide_sidebar_width_is_bounded_by_current_layout() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.set_ui_state(SIDEBAR_SCOPE, "sidebar_cols", &usize::MAX.to_string())
+            .unwrap();
+        let mut sb = SidebarState::default();
+        sb.load(&db, SIDEBAR_SCOPE);
+        assert_eq!(sb.width, Some(usize::MAX));
+
+        let layout = crate::layout::compute_with_width(
+            80,
+            24,
+            true,
+            false,
+            sb.effective_cols(80),
+        );
+        let sidebar = layout.sidebar.expect("sidebar remains visible");
+        assert!(sidebar.cols < 80, "center keeps at least one column");
+        assert!(layout.center.cols >= 1);
+    }
+
     /// The "Other" group's per-project open state round-trips through
     /// `ui_state`: written by `set_other_open`, read back by `load`, with
     /// junk values swept rather than misread.

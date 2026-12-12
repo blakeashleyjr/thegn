@@ -2536,6 +2536,82 @@ mod tests {
         assert_eq!(sb.cursor, 0, "row 1 is the first rail entry (app)");
     }
 
+    /// Visible mode controls reach the same production mode dispatcher as the
+    /// keyboard toggle, and preserve focus outside the sidebar across both
+    /// full → rail and rail → hidden.
+    #[test]
+    fn visible_mode_controls_dispatch_all_mouse_transitions_with_focus_parity() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (mut model, base_rect) = fixture();
+        let rect = crate::compositor::Rect { cols: 60, ..base_rect };
+        let session = crate::session::Session::default();
+        let mut ui = MouseUi::default();
+        let mut sb = SidebarState::default();
+        let mut focus = crate::focus::FocusState {
+            zone: crate::focus::Zone::Center,
+            locked: false,
+        };
+
+        let (_, x, _) = crate::sidebar_view::header_chips(&model, rect)
+            .mode
+            .expect("full sidebar mode chip");
+        let focus_before_click = focus.zone;
+        focus.zone = crate::focus::Zone::Sidebar;
+        let out = on_left_press(
+            &mut ui,
+            &mut sb,
+            &mut model,
+            &session,
+            rect,
+            x,
+            rect.y,
+            false,
+            Instant::now(),
+        );
+        assert!(matches!(out, PressOut::CycleMode));
+        let (visible, _) = crate::run::cycle_sidebar_mode(
+            &mut sb,
+            &mut focus,
+            focus_before_click,
+            80,
+        );
+        sb.sync(&mut model);
+        assert!(visible);
+        assert_eq!(sb.mode, crate::layout::SidebarMode::Rail);
+        assert_eq!(focus.zone, crate::focus::Zone::Center);
+        assert!(model.sidebar_rail);
+
+        focus.zone = crate::focus::Zone::Panel;
+        let focus_before_click = focus.zone;
+        focus.zone = crate::focus::Zone::Sidebar;
+        let out = on_left_press(
+            &mut ui,
+            &mut sb,
+            &mut model,
+            &session,
+            crate::compositor::Rect {
+                cols: crate::layout::RAIL_COLS,
+                ..rect
+            },
+            1,
+            rect.y,
+            false,
+            Instant::now(),
+        );
+        assert!(matches!(out, PressOut::CycleMode));
+        let (visible, _) = crate::run::cycle_sidebar_mode(
+            &mut sb,
+            &mut focus,
+            focus_before_click,
+            80,
+        );
+        sb.sync(&mut model);
+        assert!(!visible);
+        assert_eq!(sb.mode, crate::layout::SidebarMode::Hidden);
+        assert_eq!(focus.zone, crate::focus::Zone::Panel);
+        assert!(!model.sidebar_rail);
+    }
+
     /// A click on the "show more" row flips its group's expansion (and
     /// persists it, so isolate `XDG_STATE_HOME`).
     #[test]
